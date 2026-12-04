@@ -4,6 +4,7 @@ import type { AssignmentTarget, Effort } from "@cow-harness/protocol";
 export interface CatalogModel {
   name: string;
   provider: string;
+  local?: boolean;
   modelId: string;
   effort: boolean;
   available?: boolean;
@@ -14,6 +15,27 @@ export interface CatalogModel {
     cacheReadPerMTok?: number;
     cacheWritePerMTok?: number;
   };
+}
+
+export type HarnessMode = "pure_harness" | "small_coordinator";
+
+export interface ProviderAdapterSummary {
+  id: string;
+  protocol: "anthropic" | "openai-compatible";
+  kind: "local" | "pay_as_you_go";
+  localOrigins: string[];
+  defaultLocalOrigin?: string;
+  credentialEnvNames: string[];
+}
+
+export interface CatalogSettings {
+  models: CatalogModel[];
+  providerAdapters?: ProviderAdapterSummary[];
+}
+
+export interface AssignmentSettings {
+  assignments: AssignmentRow[];
+  mode?: HarnessMode;
 }
 
 interface Assignment {

@@ -10,21 +10,47 @@ import type {
   GroupInput,
   ModelGroup,
   ProviderAccount,
+  ProviderAdapterSummary,
 } from "../src/api/models";
 import { COMPLETE_SETUP, chatEvent, eventId, PROJECT, streamEntry, TS } from "./fixtures";
 
 const ACTOR = "act_01JF3Q2A4B5C6D7E8F9G0H1J2K";
 const API = `/api/projects/${PROJECT}`;
 const CATALOG: CatalogModel[] = [
-  { name: "Plain", provider: "example.test", modelId: "shared-id", effort: false },
-  { name: "Think", provider: "example.test", modelId: "shared-id", effort: true },
+  { name: "Plain", provider: "example.test", modelId: "shared-id", effort: false, local: false },
+  { name: "Think", provider: "example.test", modelId: "shared-id", effort: true, local: false },
   {
     name: "Waiting for key",
     provider: "example.test",
     modelId: "unavailable-id",
     effort: false,
     available: false,
+    local: true,
     unavailableReason: "missing_api_key",
+  },
+];
+const LOCAL_MODEL: CatalogModel = {
+  name: "Local coordinator",
+  provider: "llamacpp",
+  modelId: "example",
+  effort: false,
+  local: true,
+  available: true,
+};
+const PROVIDER_ADAPTERS: ProviderAdapterSummary[] = [
+  {
+    id: "llamacpp",
+    protocol: "openai-compatible",
+    kind: "local",
+    localOrigins: ["http://127.0.0.1:9931"],
+    credentialEnvNames: ["LOCAL_MODEL_ENV"],
+  },
+  {
+    id: "openai-compatible",
+    protocol: "openai-compatible",
+    kind: "pay_as_you_go",
+    localOrigins: [],
+    credentialEnvNames: ["REMOTE_MODEL_ENV"],
   },
 ];
 const INITIAL: AssignmentRow[] = [
@@ -66,7 +92,7 @@ const INITIAL: AssignmentRow[] = [
   },
 ];
 
-function fakeServer() {
+function fakeServer(models: readonly CatalogModel[] = CATALOG) {
   let assignments = INITIAL;
   let groups: ModelGroup[] = [
     { id: "workers", name: "All Workers", targets: ["worker", "search"], builtIn: true },
@@ -94,11 +120,20 @@ function fakeServer() {
       );
     }
     if (path === "/threads") return Response.json({ threads: [] });
-    if (path === "/models") return Response.json({ models: CATALOG });
+    if (path === "/models") return Response.json({ models, providerAdapters: PROVIDER_ADAPTERS });
     if (path === "/model-assignments") {
       if (init?.method !== "POST") {
         const override = assignmentReads.shift();
-        return override === undefined ? Response.json({ assignments }) : override;
+        const coordinator = assignments.find(({ target }) => target === "coordinator");
+        const localCoordinator = models.some(
+          ({ name, local }) => name === coordinator?.model && local,
+        );
+        return override === undefined
+          ? Response.json({
+              assignments,
+              mode: localCoordinator ? "small_coordinator" : "pure_harness",
+            })
+          : override;
       }
       const { change, confirm } = JSON.parse(String(init.body)) as {
         change: ModelAssignmentChange;
@@ -140,7 +175,7 @@ function fakeServer() {
       assignments = assignments.map((row) => {
         const changed = changes.find(({ target }) => target === row.target);
         if (!changed) return row;
-        const model = CATALOG.find(({ name }) => name === changed.to.model);
+        const model = models.find(({ name }) => name === changed.to.model);
         return {
           ...row,
           ...changed.to,
@@ -270,6 +305,65 @@ afterEach(() => {
 });
 
 describe("models", () => {
+  it("switches both modes using only a Coordinator assignment and filters eligible models", async () => {
+    const server = fakeServer([...CATALOG, LOCAL_MODEL]);
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await openModels();
+    const mode = within(screen.getByRole("region", { name: "Harness mode" }));
+    const picker = mode.getByLabelText("Coordinator model for this mode");
+    expect(mode.getByText("Current mode: Pure harness")).toBeTruthy();
+    expect(within(picker).queryByRole("option", { name: LOCAL_MODEL.name })).toBeNull();
+    await user.click(mode.getByRole("radio", { name: "Small Coordinator model" }));
+    expect(within(picker).queryByRole("option", { name: "Think" })).toBeNull();
+    expect(within(picker).queryByRole("option", { name: "Waiting for key" })).toBeNull();
+    await user.selectOptions(picker, LOCAL_MODEL.name);
+    expect(assignmentWrites(server.fetchImpl)).toHaveLength(0);
+    await user.click(mode.getByRole("button", { name: "Save Coordinator mode" }));
+    expect(await mode.findByText("Current mode: Small Coordinator model")).toBeTruthy();
+    expect((screen.getByLabelText("Model for orchestrator") as HTMLSelectElement).value).toBe(
+      "Think",
+    );
+    expect((screen.getByLabelText("Model for worker") as HTMLSelectElement).value).toBe("Plain");
+    await user.click(mode.getByRole("radio", { name: "Pure harness" }));
+    await user.selectOptions(picker, "Plain");
+    await user.click(mode.getByRole("button", { name: "Save Coordinator mode" }));
+    expect(await mode.findByText("Current mode: Pure harness")).toBeTruthy();
+    expect(
+      assignmentWrites(server.fetchImpl).map(([, init]) => JSON.parse(String(init?.body))),
+    ).toEqual([
+      { change: { scope: "one", target: "coordinator", model: LOCAL_MODEL.name } },
+      { change: { scope: "one", target: "coordinator", model: "Plain" } },
+    ]);
+  });
+
+  it("disables the small-model mode when local models are absent or unavailable", async () => {
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    await openModels();
+    const mode = within(screen.getByRole("region", { name: "Harness mode" }));
+    expect(
+      mode.getByRole<HTMLInputElement>("radio", { name: "Small Coordinator model" }).disabled,
+    ).toBe(true);
+    expect(mode.getByText("No available local serving model is configured.")).toBeTruthy();
+    expect(assignmentWrites(server.fetchImpl)).toHaveLength(0);
+  });
+
+  it("shows adapter addresses and credential variable names without editable fields", async () => {
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    await openModels();
+    const adapters = within(screen.getByRole("region", { name: "Provider adapters" }));
+    expect(adapters.getByText("Pay-as-you-go API")).toBeTruthy();
+    expect(adapters.getByText("http://127.0.0.1:9931")).toBeTruthy();
+    expect(adapters.getByText("COW_MODELS")).toBeTruthy();
+    expect(adapters.getByText("LOCAL_MODEL_ENV")).toBeTruthy();
+    expect(adapters.getByText("REMOTE_MODEL_ENV")).toBeTruthy();
+    expect(adapters.queryAllByRole("textbox")).toHaveLength(0);
+    expect(adapters.queryAllByRole("button")).toHaveLength(0);
+    expect(adapters.queryAllByRole("link")).toHaveLength(0);
+    expect(assignmentWrites(server.fetchImpl)).toHaveLength(0);
+  });
+
   it("loads the assignment table, displays server metadata, and saves a single assignment", async () => {
     const { fetchImpl } = fakeServer();
     render(<App fetchImpl={fetchImpl} />);
