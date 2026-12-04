@@ -117,6 +117,76 @@ describe("worker lifecycle recovery", () => {
     expect(later.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
   });
 
+  it.each(["error", "canceled"] as const)(
+    "retries unconfirmed foreground read cleanup after restart without rewriting %s",
+    async (state) => {
+      const f = await durable();
+      const { thread } = await openThread(f);
+      await f.engine.idle();
+      const issue = f.engine.board.createIssue(
+        { projectId: f.projectId, threadId: thread.id, title: "Closed read cleanup" },
+        { threadId: thread.id, actor: { kind: "human", id: f.ownerId }, trust: "principal" },
+      );
+      const read = f.engine.addWorker(testRole("explore"));
+      const meta = {
+        projectId: f.projectId,
+        threadId: thread.id,
+        actor: { kind: "worker", id: read.id } as const,
+        trust: "relay" as const,
+      };
+      const row = f.engine.board.createSession(
+        {
+          issueId: issue.id,
+          workerId: read.id,
+          roleId: "explore",
+          model: "test-model",
+          effort: null,
+          trigger: "worker_call",
+          directiveCommentId: null,
+          branch: null,
+          writes: false,
+          state: "active",
+        },
+        meta,
+      );
+      const payload = { sessionId: row.id, issueId: issue.id };
+      f.engine.log.append({ ...meta, type: "session.read_runtime_owned", payload });
+      f.engine.log.transaction(() => {
+        f.engine.log.append({ ...meta, type: "session.cleanup_failed", payload });
+        f.engine.board.setSessionState(row.id, state, meta);
+      });
+      close(f.engine);
+      f.clock.advance(1_000);
+      const blocked = new Engine(f.options);
+      open.push(blocked);
+      await blocked.idle();
+      expect(
+        blocked.log.list({
+          sessionId: row.id,
+          types: ["session.read_stop_pending", "session.read_stop_blocked_no_stop_handler"],
+        }),
+      ).toHaveLength(2);
+      close(blocked);
+      f.clock.advance(1_000);
+      const stopRecoveredRead = vi.fn(async () => undefined);
+      const recovered = new Engine({ ...f.options, stopRecoveredRead });
+      open.push(recovered);
+      await recovered.idle();
+      expect(stopRecoveredRead).toHaveBeenCalledTimes(1);
+      expect(stopRecoveredRead).toHaveBeenCalledWith(row.id, issue.id, expect.any(AbortSignal));
+      expect(recovered.board.getSession(row.id)?.state).toBe(state);
+      expect(
+        recovered.log.list({ sessionId: row.id, types: ["session.read_runtime_lost"] }),
+      ).toHaveLength(1);
+      close(recovered);
+      f.clock.advance(1_000);
+      const checked = new Engine({ ...f.options, stopRecoveredRead });
+      open.push(checked);
+      await checked.idle();
+      expect(stopRecoveredRead).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("recovers only builtin-owned pending and active read Workers, then reserves fresh sessions", async () => {
     vi.useFakeTimers();
     const waiting = new Promise<never>(() => {});
@@ -631,7 +701,7 @@ describe("decision answer outbox", () => {
     const before = f.model.doGenerateCalls.length;
     if (mode === "legacy") {
       const version = f.engine.database.sqlite.pragma("user_version", { simple: true }) as number;
-      f.engine.database.sqlite.pragma(`user_version = ${version - 1}`);
+      f.engine.database.sqlite.pragma(`user_version = ${version - 2}`);
     }
     close(f.engine);
     const next = new Engine(f.options);
@@ -639,6 +709,88 @@ describe("decision answer outbox", () => {
     await next.idle();
     return { ...f, id, answer, next, before };
   }
+
+  it("retires a recovered queued answer when its thread stops before execution", async () => {
+    const f = await durable();
+    const { call, thread } = await openThread(f);
+    await f.engine.idle();
+    const card = await ok(f, call, "decision_request", {
+      question: "Proceed?",
+      recommended: 0,
+      options: [
+        { label: "Proceed", consequence: "Continue." },
+        { label: "Wait", consequence: "Stop." },
+      ],
+    });
+    const hold = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
+    const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 0);
+    hold.mockRestore();
+    close(f.engine);
+    const before = f.model.doGenerateCalls.length;
+    const next = new Engine(f.options);
+    open.push(next);
+    next.board.setThreadStatus(thread.id, "stopped");
+    await next.idle();
+    expect(f.model.doGenerateCalls).toHaveLength(before);
+    expect(next.log.list({ types: ["decision.answer_started"] })).toHaveLength(0);
+    expect(next.log.list({ types: ["decision.answer_processed"] }).map(({ line }) => line)).toEqual(
+      [
+        expect.objectContaining({
+          causedBy: answer.id,
+          payload: { decisionId: card.decisionId, reason: "thread_closed" },
+        }),
+      ],
+    );
+  });
+
+  it("retries an accepted live answer after its late model reassignment is restored", async () => {
+    const quiet = scriptedModel([]).model;
+    const f = setup({
+      models: {
+        coordinator: { model: quiet },
+        orchestrator: { model: quiet },
+        missing: { model: quiet, unavailableReason: "missing_api_key" },
+      },
+    });
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    await f.engine.idle();
+    const card = await ok(f, call, "decision_request", {
+      question: "Proceed?",
+      recommended: 0,
+      options: [
+        { label: "Proceed", consequence: "Continue." },
+        { label: "Wait", consequence: "Stop." },
+      ],
+    });
+    vi.useFakeTimers();
+    const count = quiet.doGenerateCalls.length;
+    const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 0);
+    const assign = (model: string) =>
+      f.engine.changeModelAssignments(f.projectId, f.ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model,
+      });
+    assign("missing");
+    await f.engine.idle();
+    expect(quiet.doGenerateCalls).toHaveLength(count);
+    expect(
+      f.engine.log.list({ types: ["decision.answer_waiting_on_model"] })[0]?.line.causedBy,
+    ).toBe(answer.id);
+    expect(f.engine.log.list({ types: ["decision.answer_started"] })).toHaveLength(0);
+    assign("orchestrator");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await f.engine.idle();
+    expect(quiet.doGenerateCalls).toHaveLength(count + 1);
+    expect(
+      f.engine.log
+        .list({ types: ["decision.answer_started", "decision.answer_processed"] })
+        .map(({ line }) => line.causedBy),
+    ).toEqual([answer.id, answer.id]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(quiet.doGenerateCalls).toHaveLength(count + 1);
+  });
 
   it("does not mark an answer started if its queued model becomes unavailable", async () => {
     const quiet = scriptedModel([]).model;

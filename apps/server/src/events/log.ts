@@ -160,6 +160,29 @@ export class EventLog {
     return rows.map(toStored);
   }
 
+  hasDecisionAnswerMarker(
+    projectId: string,
+    threadId: string,
+    triggerId: string,
+    types: string[],
+  ): boolean {
+    return (
+      this.#database.db
+        .select({ seq: event.seq })
+        .from(event)
+        .where(
+          and(
+            eq(event.projectId, projectId),
+            eq(event.threadId, threadId),
+            eq(event.causedBy, triggerId),
+            inArray(event.type, types),
+            sql`type IN ('decision.answer_started', 'decision.answer_processed')`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
   subscribe(listener: EventListener): () => void {
     this.#listeners.add(listener);
     return () => {

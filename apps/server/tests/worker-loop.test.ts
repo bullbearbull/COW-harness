@@ -700,19 +700,82 @@ describe("BuiltinWorkers", () => {
     expect(f.workspace.order.filter((action) => action === "finalize:canceled")).toHaveLength(1);
   });
 
+  it("records confirmed discard after storage recovers before attempting finalization", async () => {
+    vi.useFakeTimers();
+    const preparation = gate();
+    const f = fixture(scriptedModel([{ text: DONE }]).model, {
+      prepareCleanupMs: 15,
+      terminalRetryMs: 10,
+    });
+    f.workspace.waitPreparation = preparation.waiting;
+    const append = f.engine.log.append.bind(f.engine.log);
+    let failures = 1;
+    vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
+      if (event.type === "session.prepare_discarded" && failures-- > 0)
+        throw new Error("Fixture discard audit failed.");
+      return append(event);
+    });
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const cancel = expect(f.workers.cancel(f.row.id, "Stop fixture.")).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    await cancel;
+    preparation.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.matching("session.prepare_discarded")).toHaveLength(0);
+    expect(f.workspace.order).not.toContain("finalize:canceled");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+    expect(f.matching("session.finalized")).toHaveLength(1);
+    expect(f.rowNow()?.finalizedAt).not.toBeNull();
+  });
+
+  it("retries late finalization after an effect-free adapter failure", async () => {
+    vi.useFakeTimers();
+    const preparation = gate();
+    const finalize = vi
+      .fn(async () => undefined)
+      .mockRejectedValueOnce(new Error("Fixture empty plan transaction did not commit."));
+    const f = fixture(scriptedModel([{ text: DONE }]).model, {
+      prepareCleanupMs: 15,
+      terminalRetryMs: 10,
+      finalizer: { finalize },
+    });
+    f.workspace.waitPreparation = preparation.waiting;
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const cancel = expect(f.workers.cancel(f.row.id, "Stop fixture.")).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    await cancel;
+    preparation.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(finalize).toHaveBeenCalledTimes(2);
+    expect(f.matching("session.finalized")).toHaveLength(1);
+  });
+
   it("bounds late finalization even when its adapter ignores the abort signal", async () => {
     vi.useFakeTimers();
     const preparation = gate();
     const finalizeGate = gate();
     let lateSignal: AbortSignal | undefined;
+    let checks = 0;
     const mockError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const f = fixture(scriptedModel([{ text: DONE }]).model, {
       prepareCleanupMs: 15,
       finalizationMs: 20,
+      terminalRetryMs: 10,
       finalizer: {
         finalize: async (_session, _outcome, control) => {
           lateSignal = control?.signal;
-          await finalizeGate.waiting;
+          if (++checks === 1) await finalizeGate.waiting;
         },
       },
     });
@@ -730,9 +793,16 @@ describe("BuiltinWorkers", () => {
     await vi.advanceTimersByTimeAsync(20);
     expect(lateSignal?.aborted).toBe(true);
     expect(mockError).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(checks).toBe(1);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
     finalizeGate.open();
     await vi.advanceTimersByTimeAsync(0);
+    expect(checks).toBe(1);
     expect(f.rowNow()?.finalizedAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(checks).toBe(2);
+    expect(f.matching("session.finalized")).toHaveLength(1);
   });
 
   it("only finalizes a canceled preparation after cooperative workspace cleanup", async () => {
@@ -1593,6 +1663,50 @@ describe("BuiltinWorkers", () => {
     });
     toolDone.open();
     await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("still stops correction tools when recording the retain-only outcome fails", async () => {
+    vi.useFakeTimers();
+    const toolDone = gate();
+    const model = scriptedModel([
+      { text: DONE },
+      { calls: [{ name: "git_status", input: {} }] },
+    ]).model;
+    const f = fixture(model, {
+      spec: { tools: ["git_status"], limits: { ...testRole("worker").limits, maxRunMinutes: 1 } },
+      finalizer: {
+        finalize: async (_id, _outcome, control) => {
+          if (!control?.repair) throw new Error("Fixture expected a correction.");
+          await control.repair("Make the reviewed correction.");
+          throw new Error("An unconfirmed correction must not be released.");
+        },
+      },
+    });
+    const update = f.engine.board.updateFinish.bind(f.engine.board);
+    let recordFailure = false;
+    vi.spyOn(f.engine.board, "updateFinish").mockImplementation((id, patch) => {
+      if (recordFailure && patch.retainOnly === true) throw new Error("Fixture write failure.");
+      update(id, patch);
+    });
+    f.workspace.run = () => toolDone.waiting.then(() => ({ ok: true }));
+    const stop = f.workspace.stopAll.bind(f.workspace);
+    let correctionStops = 0;
+    f.workspace.stopAll = async () => {
+      if (recordFailure) {
+        correctionStops++;
+        toolDone.open();
+      }
+      return stop();
+    };
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.workspace.calls).toHaveLength(1);
+    recordFailure = true;
+    f.clock.advance(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(correctionStops).toBeGreaterThan(0);
+    expect(f.engine.board.getFinish(f.row.id)?.retainOnly).toBe(true);
+    expect(f.rowNow()).toMatchObject({ state: "error", finalizedAt: null });
   });
 
   it("records an error rather than a completion when finalization correction cleanup is unverified", async () => {

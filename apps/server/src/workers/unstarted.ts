@@ -131,6 +131,7 @@ interface PendingRead {
   issueId: string;
   previousState: string;
   workspaceNeverEntered: boolean;
+  failedForegroundCleanup: boolean;
   meta: ChangeMeta & { projectId: string };
 }
 
@@ -148,7 +149,6 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
         row === undefined ||
         row.writes ||
         row.branch !== null ||
-        !OPEN_SESSION_STATES.some((state) => state === row.state) ||
         line.trust !== "relay" ||
         line.actor.kind !== "worker" ||
         line.actor.id !== row.workerId ||
@@ -157,6 +157,25 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
         return;
       const issue = board.getIssue(row.issueId);
       if (issue?.projectId !== line.project || issue.threadId !== line.thread) return;
+      const lastCleanup = log
+        .list({
+          projectId: line.project,
+          ...(issue.threadId === null ? {} : { threadId: issue.threadId }),
+          sessionId: row.id,
+          types: ["session.cleanup_failed", "session.read_runtime_lost"],
+          latest: 1,
+        })
+        .at(-1)?.line;
+      const failedForegroundCleanup =
+        (row.state === "error" || row.state === "canceled") &&
+        lastCleanup?.type === "session.cleanup_failed" &&
+        lastCleanup.trust === "relay" &&
+        lastCleanup.actor.kind === "worker" &&
+        lastCleanup.actor.id === row.workerId &&
+        lastCleanup.payload.issueId === row.issueId;
+      if (!failedForegroundCleanup && !OPEN_SESSION_STATES.some((state) => state === row.state))
+        return;
+
       const meta: ChangeMeta & { projectId: string } = {
         projectId: line.project,
         threadId: line.thread,
@@ -168,6 +187,7 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
         sessionId: row.id,
         issueId: row.issueId,
         previousState: row.state,
+        failedForegroundCleanup,
         // Older rows are ambiguous; only the newer protocol guarantees every
         // workspace entry was fenced by the prior durable preparing record.
         workspaceNeverEntered:
@@ -247,7 +267,14 @@ export function recoverLostReadRuntimes(
     if (lifetime.signal.aborted || pending.length === 0) return;
     for (const item of [...pending]) {
       if (lifetime.signal.aborted) return;
-      const { sessionId, issueId, meta, previousState, workspaceNeverEntered } = item;
+      const {
+        sessionId,
+        issueId,
+        meta,
+        previousState,
+        workspaceNeverEntered,
+        failedForegroundCleanup,
+      } = item;
       const availableStop = stop;
       if (!workspaceNeverEntered && availableStop === undefined) {
         try {
@@ -286,9 +313,15 @@ export function recoverLostReadRuntimes(
         awaitingStop = false;
         log.transaction(() => {
           const row = board.getSession(sessionId);
-          if (!row || !OPEN_SESSION_STATES.some((state) => state === row.state)) return;
+          if (!row || row.writes || row.branch !== null) return;
+          const open = OPEN_SESSION_STATES.some((state) => state === row.state);
+          if (
+            !open &&
+            !(failedForegroundCleanup && (row.state === "error" || row.state === "canceled"))
+          )
+            return;
           if (!isReadStopPending(log, meta.projectId, sessionId)) return;
-          board.setSessionState(row.id, "error", meta);
+          if (open) board.setSessionState(row.id, "error", meta);
           board.addActivity(
             {
               sessionId,

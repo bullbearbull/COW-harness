@@ -7,7 +7,7 @@ import { mergeMethods, projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import { decisionRecord } from "../tools/handlers.js";
 
-function threadClosed(thread: ThreadRow): boolean {
+export function threadClosed(thread: ThreadRow): boolean {
   return ["done", "failed", "stopped"].includes(thread.status);
 }
 
@@ -21,19 +21,35 @@ export function decisionAnswerFence(
   const { line } = trigger;
   if (line.type !== "message.decision.answer") return undefined;
   const parsed = MessageEnvelope.safeParse(line.payload);
-  if (!parsed.success || parsed.data.kind !== "decision.answer" || thread === undefined)
+  if (
+    !parsed.success ||
+    parsed.data.kind !== "decision.answer" ||
+    thread === undefined ||
+    line.thread !== thread.id ||
+    line.project !== thread.projectId
+  )
     return false;
   const decisionId = parsed.data.body.decisionId;
   return log.transaction(() => {
-    const observed = log
-      .list({
+    if (
+      log.hasDecisionAnswerMarker(line.project, thread.id, line.id, [
+        "decision.answer_started",
+        "decision.answer_processed",
+      ])
+    )
+      return false;
+    if (threadClosed(thread)) {
+      log.append({
         projectId: line.project,
         threadId: thread.id,
-        types: ["decision.answer_started", "decision.answer_processed"],
-        limit: Number.MAX_SAFE_INTEGER,
-      })
-      .some(({ line: marker }) => marker.causedBy === line.id);
-    if (observed) return false;
+        actor,
+        trust: "relay",
+        type: "decision.answer_processed",
+        payload: { decisionId, reason: "thread_closed" },
+        causedBy: line.id,
+      });
+      return false;
+    }
     log.append({
       projectId: line.project,
       threadId: thread.id,
@@ -57,12 +73,15 @@ function inspectDecisionOutbox(
   eligible: (stored: StoredEvent) => void,
   only?: ReadonlySet<string>,
 ): void {
-  const answers = log.list({
-    types: ["decision.answer_started", "decision.answer_processed"],
-    limit: Number.MAX_SAFE_INTEGER,
-  });
+  const answers =
+    only === undefined
+      ? log.list({
+          types: ["decision.answer_started", "decision.answer_processed"],
+          limit: Number.MAX_SAFE_INTEGER,
+        })
+      : undefined;
   const marked = (type: string) =>
-    new Set(answers.filter(({ line }) => line.type === type).map(({ line }) => line.causedBy));
+    new Set(answers?.filter(({ line }) => line.type === type).map(({ line }) => line.causedBy));
   const started = marked("decision.answer_started");
   const processed = marked("decision.answer_processed");
   const candidates =
@@ -72,7 +91,13 @@ function inspectDecisionOutbox(
   for (const stored of candidates) {
     if (stored === undefined) continue;
     const { line } = stored;
-    if (processed.has(line.id) || line.trust !== "principal" || line.thread === null) continue;
+    const threadId = line.thread;
+    if (line.trust !== "principal" || threadId === null) continue;
+    const hasMarker = (type: string, fromBoot: ReadonlySet<string | undefined>) =>
+      only === undefined
+        ? fromBoot.has(line.id)
+        : log.hasDecisionAnswerMarker(line.project, threadId, line.id, [type]);
+    if (hasMarker("decision.answer_processed", processed)) continue;
     const parsed = MessageEnvelope.safeParse(line.payload);
     if (!parsed.success) continue;
     const envelope = parsed.data;
@@ -101,7 +126,7 @@ function inspectDecisionOutbox(
         payload: { decisionId: card.id, reason },
         causedBy: line.id,
       });
-    if (started.has(line.id)) {
+    if (hasMarker("decision.answer_started", started)) {
       log.transaction(() => {
         close("interrupted");
         messages.post({
@@ -260,9 +285,17 @@ export function recoverDecisionOutbox(options: {
   arm();
   return {
     modelUnavailable(triggerId: string): boolean {
-      if (closed || !inFlight.has(triggerId)) return false;
+      if (closed) return false;
       const stored = log.get(triggerId);
-      if (stored === undefined) return false;
+      if (stored?.line.type !== "message.decision.answer" || stored.line.thread === null)
+        return false;
+      if (
+        log.hasDecisionAnswerMarker(stored.line.project, stored.line.thread, triggerId, [
+          "decision.answer_started",
+          "decision.answer_processed",
+        ])
+      )
+        return true;
       hold(stored);
       arm();
       return true;

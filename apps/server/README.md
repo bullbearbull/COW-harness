@@ -2,7 +2,11 @@
 
 Back up the database before upgrading. If a rollback is needed, stop the upgraded server and restore the
 previous server image together with the pre-upgrade database backup; do not open the upgraded database
-with the older server. Confirm that no Worker finalization is incomplete before downgrading.
+with the older server. Confirm that no Worker finalization is incomplete before downgrading. Restoring the
+backup removes later decision receipts, external-effect evidence, and Worker publication records from the
+database; it does not undo PRs, pushes, or delivered messages. Before resuming work that can have an external
+effect, reconcile PRs and branch heads with the repository host and verify delivered messages in the affected
+channels. Do not retry an uncertain effect merely because its receipt is absent from the restored database.
 
 On restart, read Workers that may have entered their runner workspace stay fenced while cleanup is retried.
 For a deployment that supplies a Worker gateway:

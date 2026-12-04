@@ -385,6 +385,11 @@ WHERE (d.status = 'answered' OR d.answered_at IS NOT NULL) AND NOT EXISTS (
     AND (audit.caused_by = a.id OR json_extract(audit.payload, '$.decisionId') = d.id)
 );
 `,
+  `
+CREATE INDEX IF NOT EXISTS event_decision_answer_marker
+  ON event(project_id, thread_id, caused_by, type)
+  WHERE type IN ('decision.answer_started', 'decision.answer_processed');
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */
