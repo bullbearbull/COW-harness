@@ -1,7 +1,8 @@
 import process from "node:process";
 import { z } from "zod";
 import { getAdapter, permitsProviderKey, providerBaseURL } from "./adapters.js";
-import { isLocalModelConfig, type ModelConfig, readModelApiKey } from "./providers.js";
+import { type CredentialEnvironment, credentialEnvError, readModelKey } from "./credentials.js";
+import { isLocalModelConfig, type ModelConfig } from "./providers.js";
 
 const REQUEST_TIMEOUT_MS = 5000;
 const RESPONSE_LIMIT_BYTES = 128 * 1024;
@@ -44,7 +45,7 @@ type RequestResult =
   | { ok: false; reason: ProbeFailure; httpStatus?: number };
 type ServerCheck =
   | { status: "responded"; httpStatus: number }
-  | { status: "unreachable" | "timeout" | "invalid_base" | "key_transport" };
+  | { status: "unreachable" | "timeout" | "invalid_base" | "key_transport" | "missing_api_key" };
 type ListingCheck =
   | { status: "listed" | "not_listed" | "not_run" }
   | { status: "failed"; reason: ProbeFailure };
@@ -64,7 +65,7 @@ export interface LocalProbeRow {
 
 interface ProbeOptions {
   capabilities?: boolean;
-  env?: Readonly<Record<string, string | undefined>>;
+  env?: CredentialEnvironment;
   timeoutMs?: number;
   responseLimitBytes?: number;
 }
@@ -83,7 +84,14 @@ export async function probeLocalModels(
 ): Promise<LocalProbeRow[]> {
   const local = Object.entries(configs)
     .filter(([, config]) => isLocalModelConfig(config))
-    .map(([name, config]) => ({ name, config, key: readModelApiKey(config.apiKeyEnv, env) }));
+    .map(([name, config]) => {
+      const { apiKeyEnv } = config;
+      if (apiKeyEnv !== undefined) {
+        const error = credentialEnvError(apiKeyEnv);
+        if (error !== undefined) throw new Error(error);
+      }
+      return { name, config, key: readModelKey(apiKeyEnv, env) };
+    });
   const secrets = new Set(local.flatMap(({ key }) => (key === undefined ? [] : [key])));
   const result: LocalProbeRow[] = [];
   for (const { name, config, key } of local) {
@@ -101,6 +109,10 @@ export async function probeLocalModels(
     };
     result.push(row);
     if (base === undefined) continue;
+    if (config.apiKeyEnv !== undefined && key === undefined) {
+      row.server = { status: "missing_api_key" };
+      continue;
+    }
     if (key !== undefined && !permitsProviderKey(base)) {
       row.server = { status: "key_transport" };
       continue;

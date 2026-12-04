@@ -55,7 +55,7 @@ function sendListing(response: ServerResponse, modelId = MODEL): void {
 }
 
 describe("manual local model probe", () => {
-  it("only lists configured local models by default and omits blank keys", async () => {
+  it("only lists configured local models by default without a key name", async () => {
     const requests: (string | undefined)[][] = [];
     await withServer(
       (request, response) => {
@@ -65,10 +65,10 @@ describe("manual local model probe", () => {
       async (baseURL) => {
         const rows = await probeLocalModels(
           {
-            local: config(baseURL, AUTH_ENV),
+            local: config(baseURL),
             cloud: ModelConfig.parse({ adapter: "anthropic", modelId: "unused", baseURL }),
           },
-          { env: { [AUTH_ENV]: " \n" } },
+          { env: {} },
         );
         expect(rows).toEqual([
           {
@@ -85,6 +85,37 @@ describe("manual local model probe", () => {
     );
     expect(requests).toEqual([["GET", "/v1/models", undefined]]);
   });
+
+  it.each([undefined, "", "  \n"])(
+    "does not contact a local model with an unavailable named key %j",
+    async (key) => {
+      const requests: string[] = [];
+      await withServer(
+        (request, response) => {
+          requests.push(request.method ?? "");
+          sendListing(response);
+        },
+        async (baseURL) => {
+          const rows = await probeLocalModels(
+            { local: config(baseURL, AUTH_ENV) },
+            {
+              env: { [AUTH_ENV]: key },
+              capabilities: true,
+            },
+          );
+          expect(rows).toMatchObject([
+            {
+              server: { status: "missing_api_key" },
+              model: { status: "not_run" },
+              tools: { status: "not_run" },
+              json: { status: "not_run" },
+            },
+          ]);
+        },
+      );
+      expect(requests).toEqual([]);
+    },
+  );
 
   it("when requested, makes one tiny tool and one JSON-schema call with the optional loopback key", async () => {
     const credential = randomUUID();

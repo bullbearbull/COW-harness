@@ -7,6 +7,12 @@ import {
   permitsProviderKey,
   providerBaseURL,
 } from "./adapters.js";
+import {
+  type CredentialEnvironment,
+  credentialEnvError,
+  MISSING_PROVIDER_KEY,
+  readModelKey,
+} from "./credentials.js";
 import { validatePaygoConfig } from "./paygo.js";
 import { checkPaygoResponse, PaygoFailure } from "./paygo-errors.js";
 
@@ -22,14 +28,22 @@ interface DiscoverOptions {
   timeoutMs?: number;
   /** Only for generic adapters. Named credentials come from the fixed environment variable. */
   apiKey?: string;
-  env?: Readonly<Record<string, string | undefined>>;
+  /** An explicitly configured key name is required even for a local preset. */
+  apiKeyEnv?: string;
+  env?: CredentialEnvironment;
 }
 
 /** List model IDs from documented discovery endpoints; never infer an API URL. */
 export async function discoverModels(
   adapterId: string,
   baseURL: string | undefined,
-  { fetch: request = fetch, timeoutMs = 5000, apiKey, env = process.env }: DiscoverOptions = {},
+  {
+    fetch: request = fetch,
+    timeoutMs = 5000,
+    apiKey,
+    apiKeyEnv,
+    env = process.env,
+  }: DiscoverOptions = {},
 ): Promise<string[]> {
   const adapter = getAdapter(adapterId);
   const base = providerBaseURL(baseURL ?? adapter?.defaultBaseURL);
@@ -42,7 +56,7 @@ export async function discoverModels(
   let key = apiKey;
   if (adapter.paygo !== undefined) {
     try {
-      validatePaygoConfig(adapter, baseURL, undefined);
+      validatePaygoConfig(adapter, baseURL, apiKeyEnv);
       if (key !== undefined) throw new Error();
     } catch {
       throw new ToolFailure(
@@ -51,12 +65,17 @@ export async function discoverModels(
       );
     }
     const keyEnv = adapter.apiKeyEnv;
-    key = keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
+    key = readModelKey(keyEnv, env);
     if (!key)
       throw new ToolFailure(
         "invalid_input",
         `The ${adapter.id} preset needs the environment variable ${keyEnv}.`,
       );
+  } else if (apiKeyEnv !== undefined) {
+    const error = credentialEnvError(apiKeyEnv);
+    if (error !== undefined) throw new ToolFailure("invalid_input", error);
+    key = readModelKey(apiKeyEnv, env);
+    if (key === undefined) throw new ToolFailure("forbidden", MISSING_PROVIDER_KEY);
   }
   const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
   if (endpoint === null) throw unavailable();

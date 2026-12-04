@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { generateText, isStepCount, jsonSchema, Output, streamText, tool } from "ai";
 import { describe, expect, it, vi } from "vitest";
+import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { ADAPTERS } from "../src/models/adapters.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { discoverModels } from "../src/models/discover.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { setup } from "./helpers.js";
 
 const MODEL = "fixture-sglang";
 const KEY_ENV = "LOCAL_TEST_KEY";
@@ -188,22 +190,133 @@ describe("SGLang local preset", () => {
 });
 
 describe("optional local serving credentials", () => {
-  it.each([undefined, "", "  \n"])("omits a missing or blank environment key %j", async (key) => {
-    const { active } = model(
-      async (input, init) => {
-        await chatRequest(input, init);
-        return chat({ content: "No key needed." });
-      },
-      { keyed: true, key },
-    );
-    expect(active.maskCredential).toBeUndefined();
+  it.each([undefined, "", "  \n"])(
+    "refuses a configured but unavailable key %j before transport",
+    async (key) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const { active, catalog } = model(fetch, { keyed: true, key });
+      expect(active.unavailableReason).toBe("missing_api_key");
+
+      await expect(
+        generateText({
+          model: active.model,
+          prompt: "Reply.",
+          maxRetries: 0,
+        }),
+      ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+      const streaming = streamText({
+        model: active.model,
+        prompt: "Reply.",
+        maxRetries: 0,
+        onError: () => {},
+      });
+      const streamErrors: unknown[] = [];
+      for await (const part of streaming.fullStream) {
+        if (part.type === "error") streamErrors.push(part.error);
+      }
+      expect(streamErrors).toMatchObject([{ statusCode: 401, isRetryable: false }]);
+
+      const connector = new ModelConnector(catalog, new ManualClock("2000-01-01T00:00:00Z"));
+      const workerGenerate = vi.fn();
+      const records: ModelRecord[] = [];
+      await expect(
+        connector.run({
+          role: "orchestrator",
+          model: "active",
+          effort: null,
+          system: "Test.",
+          prompt: "Reply.",
+          tools: {},
+          maxSteps: 1,
+          workerGenerate,
+          record: (entry) => records.push(entry),
+        }),
+      ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+      expect(records).toMatchObject([{ errorKind: "auth", statusCode: 401 }]);
+      expect(workerGenerate).not.toHaveBeenCalled();
+
+      await expect(
+        discoverModels("sglang", undefined, {
+          fetch,
+          apiKeyEnv: KEY_ENV,
+          env: { [KEY_ENV]: key },
+        }),
+      ).rejects.toMatchObject({ error: { code: "forbidden" } });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a missing-key local default registered and reports it through the catalog API", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const { catalog } = model(fetch, { keyed: true });
+    const s = setup({
+      models: catalog,
+      defaults: { coordinator: "active", orchestrator: "active" },
+    });
+    try {
+      const api = createApi(s.engine, { tokens: [{ token: FIXTURE_KEY, personId: s.ownerId }] });
+      const result = await api.request(`/api/projects/${s.projectId}/models`, {
+        headers: { Authorization: `Bearer ${FIXTURE_KEY}` },
+      });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        models: [
+          { name: "active", local: true, available: false, unavailableReason: "missing_api_key" },
+        ],
+      });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("allows requests without a key name, but never follows redirects", async () => {
+    let calls = 0;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      expect(request.url).toBe("http://localhost:30000/v1/chat/completions");
+      expect(request.headers.has("authorization")).toBe(false);
+      expect(request.redirect).toBe("error");
+      if (++calls === 1) return chat({ content: "Local reply." });
+      return Response.redirect("http://localhost:30000/v1/other", 307);
+    };
+    const { active } = model(fetch);
     await expect(
       generateText({
         model: active.model,
         prompt: "Reply.",
         maxRetries: 0,
       }),
-    ).resolves.toMatchObject({ text: "No key needed." });
+    ).resolves.toMatchObject({ text: "Local reply." });
+    await expect(
+      generateText({
+        model: active.model,
+        prompt: "Reply.",
+        maxRetries: 0,
+      }),
+    ).rejects.toMatchObject({ statusCode: 307 });
+    expect(calls).toBe(2);
+  });
+
+  it("uses the named key for discovery without falling back to a raw key", async () => {
+    const request = vi.fn<typeof fetch>(async (input, init) => {
+      const spec = new Request(input, init);
+      expect(spec.redirect).toBe("error");
+      expect(spec.headers.get("Authorization")).toBe(`Bearer ${FIXTURE_KEY}`);
+      return Response.json({ data: [{ id: MODEL }] });
+    });
+    const opts = { fetch: request, apiKey: randomUUID(), apiKeyEnv: KEY_ENV };
+    await expect(discoverModels("sglang", undefined, { ...opts, env: {} })).rejects.toMatchObject({
+      error: { code: "forbidden" },
+    });
+    expect(request).not.toHaveBeenCalled();
+    await expect(
+      discoverModels("sglang", undefined, {
+        ...opts,
+        env: { [KEY_ENV]: FIXTURE_KEY },
+      }),
+    ).resolves.toEqual([MODEL]);
+    expect(request).toHaveBeenCalledOnce();
   });
 
   it("uses bearer authentication on HTTPS LAN URLs without leaking key material into records or errors", async () => {
