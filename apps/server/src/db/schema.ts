@@ -1,5 +1,5 @@
-import type { Effort, RoleId } from "@cow-harness/protocol";
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import type { AssignmentTarget, Effort, RoleId } from "@cow-harness/protocol";
+import { integer, primaryKey, real, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
 
 /**
  * 05 §1. The tables the engine core needs. `migrations.ts` creates them; this
@@ -146,3 +146,45 @@ export const event = sqliteTable("event", {
   payload: text("payload", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
   causedBy: text("caused_by"),
 });
+
+export const modelAssignment = sqliteTable(
+  "model_assignment",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id),
+    target: text("target").$type<AssignmentTarget>().notNull(),
+    model: text("model").notNull(),
+    effort: text("effort").$type<Effort>(),
+    changedBy: text("changed_by")
+      .notNull()
+      .references(() => actor.id),
+    changedAt: text("changed_at").notNull(),
+  },
+  (table) => [unique().on(table.projectId, table.target)],
+);
+
+export const modelGroup = sqliteTable("model_group", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id")
+    .notNull()
+    .references(() => project.id),
+  name: text("name").notNull(),
+  targets: text("targets", { mode: "json" }).$type<AssignmentTarget[]>().notNull(),
+});
+
+export const providerAccount = sqliteTable(
+  "provider_account",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id),
+    provider: text("provider").notNull(),
+    balanceSource: text("balance_source").$type<"provider_api" | "counted">().notNull(),
+    lastBalance: real("last_balance"),
+    checkedAt: text("checked_at"),
+  },
+  (table) => [unique().on(table.projectId, table.provider)],
+);

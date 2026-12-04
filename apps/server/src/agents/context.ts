@@ -1,6 +1,7 @@
 import { type AliasTable, type EventLogLine, MessageKind } from "@cow-harness/protocol";
 import type { ActorRow, Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
+import type { ModelAssignments } from "../models/assignments.js";
 import { roleSpec } from "../settings.js";
 import { coordinatorSystem, orchestratorSystem, PROMPT_VERSIONS } from "./prompts.js";
 
@@ -31,6 +32,7 @@ export interface MoveInput {
 interface Deps {
   log: EventLog;
   board: Board;
+  assignments: ModelAssignments;
 }
 
 export function coordinatorInput(
@@ -131,7 +133,9 @@ export function orchestratorInput(
         )),
     "",
     "Roles you can call with worker_call:",
-    ...(workers.length === 0 ? ["(none)"] : workers.map((worker) => workerLine(worker, aliases))),
+    ...(workers.length === 0
+      ? ["(none)"]
+      : workers.map((worker) => workerLine(worker, aliases, deps.assignments, project.id))),
     "",
     "Decision cards:",
     ...(decisions.length === 0
@@ -160,15 +164,22 @@ export function orchestratorInput(
 }
 
 /** 04 §1. A role, its assigned model and effort, and what a call may choose instead. */
-function workerLine(worker: ActorRow, aliases: AliasTable): string {
+function workerLine(
+  worker: ActorRow,
+  aliases: AliasTable,
+  assignments: ModelAssignments,
+  projectId: string,
+): string {
   const head = `${aliases.alias(worker.id)} @${worker.handle} "${worker.displayName}"`;
   const spec = roleSpec(worker);
-  if (spec === undefined) return `${head} settings: unknown`;
+  const assignment = spec === undefined ? undefined : assignments.current(projectId, spec.id);
+  if (spec === undefined || assignment === undefined) return `${head} settings: unknown`;
+  const otherModels = spec.fallbackModels.filter((model) => model !== assignment.model);
   return [
     head,
-    `model=${spec.defaultModel}`,
-    spec.fallbackModels.length === 0 ? null : `other models: ${spec.fallbackModels.join(", ")}`,
-    `effort=${spec.effort.default} (allowed: ${spec.effort.allowed.join(", ")})`,
+    `model=${assignment.model}`,
+    otherModels.length === 0 ? null : `other models: ${otherModels.join(", ")}`,
+    `effort=${assignment.effort} (allowed: ${spec.effort.allowed.join(", ")})`,
     spec.writesBranch ? "writes the issue branch" : "does not write",
   ]
     .filter((part) => part !== null)

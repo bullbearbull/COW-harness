@@ -174,6 +174,7 @@ export function setup(options: Partial<EngineOptions> = {}): Setup {
   const engine = new Engine({
     databasePath: ":memory:",
     models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
     workers,
     repo,
     clock,

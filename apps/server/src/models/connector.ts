@@ -1,4 +1,5 @@
 import { redactSecrets } from "@cow-harness/policy";
+import type { Effort, RoleId } from "@cow-harness/protocol";
 import {
   APICallError,
   generateText,
@@ -22,18 +23,22 @@ export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
   /** Without a price the connector records tokens but no cost. */
   price?: ModelPrice;
+  /** True to pass the assigned effort to a provider that supports it (04 §1). */
+  effort?: boolean;
 }
 
-/** The roles that call models. Worker roles join when the Worker tool loop does. */
-export type ModelRole = "coordinator" | "orchestrator";
+export type ModelRole = "coordinator" | "orchestrator" | RoleId;
 
-export type ModelEntries = Record<ModelRole, ModelEntry>;
+/** Keys are the names used in model assignments (04 §1). */
+export type ModelCatalog = Readonly<Record<string, ModelEntry>>;
 
 /** One finished model call. */
 export interface ModelStepRecord {
   step: number;
   provider: string;
   model: string;
+  modelName: string;
+  effort: Effort | null;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens: number | null;
@@ -56,6 +61,8 @@ export type ModelErrorKind = "auth" | "rate_limit" | "timeout" | "provider" | "r
 export interface ModelErrorRecord {
   provider: string;
   model: string;
+  modelName: string;
+  effort: Effort | null;
   error: string;
   errorKind: ModelErrorKind;
   statusCode?: number;
@@ -65,6 +72,8 @@ export type ModelRecord = ModelStepRecord | ModelErrorRecord;
 
 export interface ModelRun {
   role: ModelRole;
+  model: string;
+  effort: Effort | null;
   system: string;
   prompt: string;
   tools: ToolSet;
@@ -83,20 +92,54 @@ const ERROR_TEXT_LIMIT = 500;
  * cost per provider are then sums over these records.
  */
 export class ModelConnector {
-  readonly #entries: ModelEntries;
+  readonly #entries: ModelCatalog;
   readonly #clock: Clock;
 
-  constructor(entries: ModelEntries, clock: Clock) {
-    this.#entries = entries;
+  constructor(catalog: ModelCatalog, clock: Clock) {
+    this.#entries = catalog;
     this.#clock = clock;
   }
 
+  has(name: string): boolean {
+    return Object.hasOwn(this.#entries, name);
+  }
+
+  supportsEffort(name: string): boolean {
+    return this.has(name) && this.#entries[name]?.effort === true;
+  }
+
+  list() {
+    return Object.entries(this.#entries)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, entry]) => ({
+        name,
+        provider: entry.model.provider,
+        modelId: entry.model.modelId,
+        effort: entry.effort === true,
+        ...(entry.price === undefined ? {} : { price: entry.price }),
+      }));
+  }
+
   async run(request: ModelRun): Promise<void> {
-    const entry = this.#entries[request.role];
+    const entry = this.has(request.model) ? this.#entries[request.model] : undefined;
+    if (entry === undefined) {
+      const error = `The ${request.role} model "${request.model}" is not registered with the model connector.`;
+      request.record({
+        provider: "none",
+        model: request.model,
+        modelName: request.model,
+        effort: null,
+        error,
+        errorKind: "other",
+      });
+      throw new Error(error);
+    }
+    const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     try {
       await generateText({
         model: entry.model,
+        ...(effort === null ? {} : { reasoning: effort }),
         system: request.system,
         prompt: request.prompt,
         tools: request.tools,
@@ -109,6 +152,8 @@ export class ModelConnector {
             step: step.stepNumber,
             provider: step.model.provider,
             model: step.model.modelId,
+            modelName: request.model,
+            effort,
             ...tokens(step.usage),
             costUsd: costUsd(step.usage, entry.price),
             durationMs: this.#clock.now() - started,
@@ -122,6 +167,8 @@ export class ModelConnector {
       request.record({
         provider: entry.model.provider,
         model: entry.model.modelId,
+        modelName: request.model,
+        effort,
         ...describeError(error),
       });
       throw error;

@@ -1,5 +1,10 @@
-import { checkDecisionAnswer } from "@cow-harness/policy";
-import { type MessageEnvelope, RoleSpec } from "@cow-harness/protocol";
+import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
+import {
+  type AssignmentTarget,
+  type MessageEnvelope,
+  type ModelAssignmentChange,
+  RoleSpec,
+} from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
 import { type ActorRow, Board, type ProjectRow, type ThreadRow } from "./board.js";
@@ -8,7 +13,13 @@ import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
 import { Messages } from "./messages.js";
-import { ModelConnector, type ModelEntries } from "./models/connector.js";
+import {
+  type AssignmentDefaults,
+  type BalanceSource,
+  type GroupInput,
+  ModelAssignments,
+} from "./models/assignments.js";
+import { type ModelCatalog, ModelConnector } from "./models/connector.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "./ports.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
@@ -18,7 +29,8 @@ export interface EngineOptions {
   /** SQLite file, or ":memory:". */
   databasePath: string;
   /** The model for each role; the engine calls them only through its model connector. */
-  models: ModelEntries;
+  models: ModelCatalog;
+  defaults: AssignmentDefaults;
   workers: WorkerGateway;
   repo: RepoHost;
   external?: ExternalMessenger;
@@ -44,6 +56,8 @@ export class Engine {
   readonly log: EventLog;
   readonly board: Board;
   readonly messages: Messages;
+  readonly connector: ModelConnector;
+  readonly assignments: ModelAssignments;
   readonly tools: ToolRunner;
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
@@ -56,10 +70,29 @@ export class Engine {
       now: () => clock.now(),
       random: options.random ?? systemIdSource.random,
     });
+    this.connector = new ModelConnector(options.models, this.clock);
+    for (const target of ["coordinator", "orchestrator"] as const) {
+      if (!this.connector.has(options.defaults[target])) {
+        throw new Error(`The default ${target} model is not registered with the model connector.`);
+      }
+    }
     this.database = openDatabase(options.databasePath);
     this.log = new EventLog(this.database, this.ids, this.clock);
     this.board = new Board(this.database.db, this.log, this.ids, this.clock);
     this.messages = new Messages(this.log, this.ids, this.clock);
+    this.assignments = new ModelAssignments({
+      db: this.database.db,
+      log: this.log,
+      board: this.board,
+      ids: this.ids,
+      clock: this.clock,
+      catalog: options.models,
+      defaults: options.defaults,
+    });
+    for (const { target, model } of this.assignments.staleTurnAssignments()) {
+      const name = JSON.stringify(redactSecrets(model).text);
+      console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
+    }
     this.system =
       this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
       this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
@@ -70,6 +103,7 @@ export class Engine {
         log: this.log,
         board: this.board,
         messages: this.messages,
+        assignments: this.assignments,
         ids: this.ids,
         systemActorId: this.system.id,
         workers: options.workers,
@@ -81,7 +115,8 @@ export class Engine {
       log: this.log,
       board: this.board,
       tools: this.tools,
-      models: new ModelConnector(options.models, this.clock),
+      models: this.connector,
+      assignments: this.assignments,
       maxSteps: options.maxSteps ?? 8,
     };
     this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
@@ -144,6 +179,41 @@ export class Engine {
       throw new ToolFailure("forbidden", "Only the project's owner can act in this project.");
     }
     return project;
+  }
+
+  changeModelAssignments(
+    projectId: string,
+    personId: string,
+    change: ModelAssignmentChange,
+    confirm?: AssignmentTarget[],
+  ) {
+    this.requireMember(projectId, personId);
+    return this.assignments.change(projectId, personId, change, confirm);
+  }
+
+  createModelGroup(projectId: string, personId: string, input: GroupInput) {
+    this.requireMember(projectId, personId);
+    return this.assignments.createGroup(projectId, input);
+  }
+
+  updateModelGroup(projectId: string, personId: string, groupId: string, input: GroupInput) {
+    this.requireMember(projectId, personId);
+    return this.assignments.updateGroup(projectId, groupId, input);
+  }
+
+  deleteModelGroup(projectId: string, personId: string, groupId: string) {
+    this.requireMember(projectId, personId);
+    this.assignments.deleteGroup(projectId, groupId);
+  }
+
+  saveProviderAccount(
+    projectId: string,
+    personId: string,
+    provider: string,
+    balanceSource: BalanceSource,
+  ) {
+    this.requireMember(projectId, personId);
+    return this.assignments.saveAccount(projectId, provider, balanceSource);
   }
 
   postChat(projectId: string, personId: string, text: string): MessageEnvelope {

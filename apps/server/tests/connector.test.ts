@@ -140,6 +140,8 @@ describe("ModelConnector", () => {
     const records: ModelRecord[] = [];
     await connector.run({
       role: "orchestrator",
+      model: "orchestrator",
+      effort: null,
       system: "system",
       prompt: "prompt",
       tools: { echo },
@@ -152,6 +154,8 @@ describe("ModelConnector", () => {
         step: 0,
         provider: "test",
         model: "frontier",
+        modelName: "orchestrator",
+        effort: null,
         inputTokens: 10,
         outputTokens: 5,
         cacheReadTokens: null,
@@ -181,6 +185,8 @@ describe("ModelConnector", () => {
     const records: ModelRecord[] = [];
     await connector.run({
       role: "coordinator",
+      model: "coordinator",
+      effort: null,
       system: "s",
       prompt: "p",
       tools: {},
@@ -209,6 +215,8 @@ describe("ModelConnector", () => {
     await expect(
       connector.run({
         role: "coordinator",
+        model: "coordinator",
+        effort: null,
         system: "s",
         prompt: "p",
         tools: {},
@@ -220,9 +228,69 @@ describe("ModelConnector", () => {
       {
         provider: "anthropic.messages",
         model: "broken",
+        modelName: "coordinator",
+        effort: null,
         error: "invalid x-api-key",
         errorKind: "auth",
         statusCode: 401,
+      },
+    ]);
+  });
+});
+
+describe("catalog assignments", () => {
+  it("passes effort only for a capable model outside the Coordinator", async () => {
+    const { model: capable } = scriptedModel([], "provider-capable");
+    const { model: plain } = scriptedModel([], "provider-plain");
+    const connector = new ModelConnector(
+      { capable: { model: capable, effort: true }, plain: { model: plain } },
+      new ManualClock(0),
+    );
+    const records: ModelRecord[] = [];
+    const base = {
+      system: "s",
+      prompt: "p",
+      tools: {},
+      maxSteps: 1,
+      record: (entry: ModelRecord) => records.push(entry),
+    };
+    await connector.run({ ...base, role: "orchestrator", model: "capable", effort: "high" });
+    await connector.run({ ...base, role: "worker", model: "plain", effort: "high" });
+    await connector.run({ ...base, role: "coordinator", model: "capable", effort: "high" });
+    expect(capable.doGenerateCalls[0]?.reasoning).toBe("high");
+    expect(plain.doGenerateCalls[0]?.reasoning).toBeUndefined();
+    expect(capable.doGenerateCalls[1]?.reasoning).toBeUndefined();
+    expect(records.map(({ modelName, effort }) => ({ modelName, effort }))).toEqual([
+      { modelName: "capable", effort: "high" },
+      { modelName: "plain", effort: null },
+      { modelName: "capable", effort: null },
+    ]);
+  });
+
+  it("records unregistered model names as errors without calling a provider", async () => {
+    const connector = new ModelConnector({}, new ManualClock(0));
+    const records: ModelRecord[] = [];
+    const error = 'The worker model "constructor" is not registered with the model connector.';
+    await expect(
+      connector.run({
+        role: "worker",
+        model: "constructor",
+        effort: "high",
+        system: "s",
+        prompt: "p",
+        tools: {},
+        maxSteps: 1,
+        record: (entry) => records.push(entry),
+      }),
+    ).rejects.toThrow(error);
+    expect(records).toEqual([
+      {
+        provider: "none",
+        model: "constructor",
+        modelName: "constructor",
+        effort: null,
+        error,
+        errorKind: "other",
       },
     ]);
   });
