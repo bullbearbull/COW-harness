@@ -13,6 +13,7 @@ import {
 } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { mask } from "../workers/records.js";
+import { isReadStopPending } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
@@ -52,6 +53,7 @@ export interface WorkerCallDeps {
   board: Board;
   log: EventLog;
   assignments: ModelAssignments;
+  modelAvailable: (model: string) => boolean;
   ids: IdGenerator;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
@@ -130,6 +132,18 @@ export async function dispatchIssueDelegate(
   } catch (error) {
     if (error instanceof DelegateDispatchFailure) return error.outcome;
     throw error;
+  }
+}
+
+export function assertStoredWorkerModel(
+  stored: { model: string | null },
+  modelAvailable: (model: string) => boolean,
+): void {
+  if (stored.model === null || !modelAvailable(stored.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The stored Worker model is unavailable. Check its configuration and credentials.",
+    );
   }
 }
 
@@ -243,14 +257,22 @@ export function prepareWorkerCall(
   const plan = decided.value;
 
   if (plan.kind === "prompt") {
+    if (isReadStopPending(log, row.id, plan.sessionId)) {
+      throw new ToolFailure(
+        "conflict",
+        "The interrupted read Worker is waiting for runner cleanup.",
+      );
+    }
     // 05 §1: the open session must belong to the actor that now holds the
     // role, so the directive never reaches a Worker that was replaced.
-    if (board.getSession(plan.sessionId)?.workerId !== worker.id) {
+    const stored = board.getSession(plan.sessionId);
+    if (stored?.workerId !== worker.id) {
       throw new ToolFailure(
         "conflict",
         "The open session of this role belongs to a Worker that no longer holds the role.",
       );
     }
+    assertStoredWorkerModel(stored, deps.modelAvailable);
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
@@ -324,6 +346,13 @@ export function prepareWorkerCall(
     };
   }
 
+  if (!deps.modelAvailable(plan.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The selected Worker model is unavailable. Check its configuration and credentials.",
+    );
+  }
+
   const startupDeferred = deps.dispatchCanSend?.() === false;
   const writes = spec.writesBranch;
   deps.workers.requireStart?.(writes);
@@ -383,6 +412,13 @@ export function prepareWorkerCall(
       baseRef: settings.baseBranch ?? "main",
       ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
     };
+    if (source === "worker_call" && plan.wait === null && !startupDeferred)
+      log.append({
+        ...changeMeta,
+        projectId: row.id,
+        type: "session.dispatch_reserved",
+        payload: { issueId: issue.id, sessionId: opened.id },
+      });
     if (plan.wait !== null || startupDeferred)
       persistQueued(
         opened.id,
@@ -436,6 +472,15 @@ async function sendWorkerStart(
         ? undefined
         : resolveStartResume(deps, request, lookup.project, lookup.issue);
     const resume = pendingResume === undefined ? undefined : await pendingResume;
+    if (source === "worker_call") {
+      if (board.getSession(sessionId)?.state !== "pending")
+        throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
+      log.append({
+        ...meta,
+        type: "session.dispatching",
+        payload: { sessionId, issueId, external: workers.durableStartEvents !== true },
+      });
+    }
     dispatched = true;
     await workers.start({ ...request, ...resume });
   } catch (error) {

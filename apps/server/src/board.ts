@@ -1237,7 +1237,30 @@ export class Board extends BoardData {
     return this.#db
       .select()
       .from(t.agentSession)
-      .where(and(eq(t.agentSession.workerId, workerId), inArray(t.agentSession.state, [...states])))
+      .where(
+        and(
+          eq(t.agentSession.workerId, workerId),
+          or(
+            inArray(t.agentSession.state, [...states]),
+            and(
+              inArray(t.agentSession.state, ["error", "canceled"]),
+              eq(t.agentSession.writes, false),
+              isNull(t.agentSession.branch),
+              sql`(
+            SELECT e.type FROM event e
+            WHERE json_extract(e.payload, '$.sessionId') = agent_session.id
+              AND json_extract(e.payload, '$.issueId') = agent_session.issue_id
+              AND e.trust = 'relay'
+              AND (
+                (e.type = 'session.cleanup_failed' AND e.actor_kind = 'worker' AND e.actor_id = agent_session.worker_id)
+                OR (e.type = 'session.read_runtime_lost' AND e.actor_kind = 'system')
+              )
+            ORDER BY e.seq DESC LIMIT 1
+          ) = 'session.cleanup_failed'`,
+            ),
+          ),
+        ),
+      )
       .all().length;
   }
 

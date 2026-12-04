@@ -146,7 +146,12 @@ function reopen(s: ReturnType<typeof fixture>, databasePath: string, workers: Wo
     repo: s.repo,
     clock: s.clock,
     random: counterRandom(),
-    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    models: {
+      coordinator: { model: quiet },
+      orchestrator: { model: quiet },
+      "test-model": { model: quiet },
+      "test-model-small": { model: quiet },
+    },
     defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
   });
   engines.push(engine);

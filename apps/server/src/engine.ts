@@ -1,12 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
-  type MessageEnvelope,
+  MessageEnvelope,
   type ModelAssignmentChange,
   RoleSpec,
   ToolError,
 } from "@cow-harness/protocol";
+import { DecisionAnswerModelUnavailable, recoverDecisionOutbox } from "./agents/decision-outbox.js";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
 import {
@@ -59,6 +60,12 @@ import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalizat
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
+import {
+  type LegacyWriteWorkspaceAbsent,
+  type RecoveredReadStop,
+  recoverInterruptedDispatches,
+  recoverLostReadRuntimes,
+} from "./workers/unstarted.js";
 import type { WorkerWorkspace } from "./workers/workspace.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
@@ -72,6 +79,10 @@ export interface EngineOptions {
   enabledPlans?: ReadonlySet<PlanId>;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Authenticated runner stop for an owned read session after engine restart. */
+  stopRecoveredRead?: RecoveredReadStop;
+  /** True only if authenticated inspection confirms neither workspace nor process exists. */
+  legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent;
   /** Single engine deployment: retire borrowed read sessions from its previous process. */
   recoverEphemeralReadRuntime?: boolean;
   /** Only for deployment adapters that cannot safely prepare writable workspaces. */
@@ -118,6 +129,7 @@ export class Engine {
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
+  readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
   readonly #dispatchBootId = randomUUID();
@@ -182,14 +194,27 @@ export class Engine {
               git:
                 "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
             });
-      this.#recovery =
-        finish?.recover().catch(() => {
-          console.error("Worker finalization recovery remains pending.");
-        }) ?? Promise.resolve();
-      // The exclusive file lease is already held, so only this Engine can
-      // retire its predecessor's locally borrowed read runtimes.
       if (options.recoverEphemeralReadRuntime)
         recoverEphemeralReads(this.board, this.log, this.system.id);
+      const readRecovery = recoverLostReadRuntimes(
+        this.board,
+        this.log,
+        this.system.id,
+        options.stopRecoveredRead,
+      );
+      this.registerRecoveredReadStop = readRecovery.registerStop;
+      recoverInterruptedDispatches(this.board, this.log, this.system.id);
+      const finalizationRecovery = finish?.recover().catch(() => {
+        console.error("Worker finalization recovery remains pending.");
+      });
+      this.#recovery = Promise.all([readRecovery.firstPass, finalizationRecovery]).then(() => {});
+      const legacyWriteWorkspaceAbsent =
+        options.legacyWriteWorkspaceAbsent ??
+        (finalization === undefined
+          ? undefined
+          : async (sessionId: string) =>
+              (await finalization.workspace.inspect(sessionId)) === null &&
+              (await finalization.workspace.running(sessionId)) === 0);
       const readOnly = options.readOnlyWorkers;
       const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
       const builtin =
@@ -202,6 +227,7 @@ export class Engine {
               clock: this.clock,
               connector: this.connector,
               workspace,
+              ...(legacyWriteWorkspaceAbsent === undefined ? {} : { legacyWriteWorkspaceAbsent }),
               ...(finish === undefined ? {} : { finalizer: finish }),
             });
       const workers: WorkerGateway =
@@ -209,6 +235,8 @@ export class Engine {
         (readOnly !== undefined && builtin !== undefined && finalization === undefined
           ? {
               ephemeralReadRuntime: true,
+              durableStartEvents: true,
+              cancel: (sessionId, reason) => builtin.cancel(sessionId, reason),
               requireStart: (writes) => readOnly.requireStart(writes),
               start: async (request) => {
                 const session = this.board.getSession(request.sessionId);
@@ -249,6 +277,8 @@ export class Engine {
           systemActorId: this.system.id,
           workers,
           resumeWorker: this.#resumeWorker,
+          modelAvailable: (name) => this.connector.isAvailable(name),
+          legacyWriteWorkspaceAbsent,
           dispatchCanSend: this.#dispatchCanSend,
           dispatchBootId: this.#dispatchBootId,
           workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
@@ -264,12 +294,32 @@ export class Engine {
         assignments: this.assignments,
         maxSteps: options.maxSteps ?? 8,
       };
-      this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-      const detachRouter = new Router(
-        this.board,
-        this.scheduler,
-        options.maxAgentChain ?? 20,
-      ).attach(this.log);
+      let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
+      this.scheduler = new Scheduler(async (agentId, triggerId) => {
+        try {
+          await runMove(moveDeps, agentId, triggerId);
+        } catch (error) {
+          if (
+            !(error instanceof DecisionAnswerModelUnavailable) ||
+            decisionRecovery?.modelUnavailable(triggerId) !== true
+          )
+            throw error;
+        } finally {
+          decisionRecovery?.moveSettled(triggerId);
+        }
+      });
+      const router = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20);
+      const detachRouter = router.attach(this.log);
+      decisionRecovery = recoverDecisionOutbox({
+        board: this.board,
+        log: this.log,
+        messages: this.messages,
+        systemActorId: this.system.id,
+        hasExternal: options.external !== undefined,
+        modelReady: (projectId) =>
+          this.connector.isAvailable(this.assignments.forTurn(projectId, "orchestrator").model),
+        route: (stored) => router.route(stored),
+      });
       const detachRecovery =
         finish === undefined
           ? undefined
@@ -305,6 +355,8 @@ export class Engine {
       });
       this.#detach = () => {
         this.#dispatchClosed = true;
+        readRecovery.close();
+        decisionRecovery?.close();
         detachWorkerReady?.();
         detachDispatch();
         detachRouter();
@@ -377,6 +429,7 @@ export class Engine {
       board: this.board,
       log: this.log,
       assignments: this.assignments,
+      modelAvailable: (name) => this.connector.isAvailable(name),
       ids: this.ids,
       workers: this.#workers,
       resumeWorker: this.#resumeWorker,
@@ -467,6 +520,7 @@ export class Engine {
         board: this.board,
         log: this.log,
         assignments: this.assignments,
+        modelAvailable: (name) => this.connector.isAvailable(name),
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
@@ -497,6 +551,7 @@ export class Engine {
         board: this.board,
         log: this.log,
         assignments: this.assignments,
+        modelAvailable: (name) => this.connector.isAvailable(name),
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
@@ -663,13 +718,47 @@ export class Engine {
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */
-  answerDecision(decisionId: string, personId: string, chosen: number): MessageEnvelope {
+  answerDecision(
+    decisionId: string,
+    personId: string,
+    chosen: number,
+    idempotencyKey?: string,
+  ): MessageEnvelope {
     // The read, the check and the write share one transaction, and the write
     // only answers a card that is still open.
     return this.log.transaction(() => {
       const card = this.board.getDecision(decisionId);
       if (card === undefined) throw notFound(`Decision ${decisionId}`);
       const thread = this.threadFor(card.threadId, personId);
+      const scope = `decision.answer:${card.id}`;
+      const hash = createHash("sha256").update(String(chosen)).digest("hex");
+      if (idempotencyKey !== undefined) {
+        const earlier = this.board.findIdempotent(personId, scope, idempotencyKey);
+        if (earlier !== undefined) {
+          if (earlier.inputHash !== hash) {
+            throw new ToolFailure(
+              "conflict",
+              "This idempotency key was used with a different decision choice.",
+            );
+          }
+          const id = earlier.result.messageId;
+          const saved = typeof id === "string" ? this.log.get(id)?.line : undefined;
+          const result = MessageEnvelope.safeParse(saved?.payload);
+          if (
+            !result.success ||
+            result.data.kind !== "decision.answer" ||
+            result.data.body.decisionId !== card.id ||
+            result.data.body.chosen !== chosen ||
+            result.data.from.kind !== "human" ||
+            result.data.from.id !== personId ||
+            result.data.threadId !== thread.id ||
+            result.data.projectId !== thread.projectId
+          ) {
+            throw new ToolFailure("upstream", "The saved decision response is unavailable.");
+          }
+          return result.data;
+        }
+      }
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
       this.#requireAvailableTurn(thread.projectId, "orchestrator");
@@ -689,6 +778,11 @@ export class Engine {
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");
+      if (idempotencyKey !== undefined) {
+        this.board.saveIdempotent(personId, scope, idempotencyKey, hash, {
+          messageId: envelope.id,
+        });
+      }
       return envelope;
     });
   }

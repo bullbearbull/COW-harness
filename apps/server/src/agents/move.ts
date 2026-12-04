@@ -6,6 +6,11 @@ import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
 import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
 import { coordinatorInput, type MoveInput, orchestratorInput } from "./context.js";
+import {
+  DecisionAnswerModelUnavailable,
+  decisionAnswerFence,
+  threadClosed,
+} from "./decision-outbox.js";
 import { TOOL_DESCRIPTIONS } from "./prompts.js";
 
 export interface MoveDeps {
@@ -39,6 +44,11 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   if (layer === "orchestrator" && thread === undefined)
     throw new Error("orchestrator has no thread");
   const threadId = thread?.id ?? null;
+  const actor = { kind: layer, id: agent.id } as const;
+  if (trigger.line.type === "message.decision.answer" && thread && threadClosed(thread)) {
+    decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
+    return;
+  }
 
   const aliases = new AliasTable();
   const input: MoveInput =
@@ -46,7 +56,6 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
       ? coordinatorInput(deps, projectId, trigger, aliases)
       : orchestratorInput(deps, thread, agent.id, trigger, aliases);
 
-  const actor = { kind: layer, id: agent.id } as const;
   const callBase = { agent: actor, layer, projectId, threadId, triggerEventId };
   const available = new Set<string>(deps.tools.available(layer));
   const tools: ToolSet = {};
@@ -82,6 +91,14 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   // A failed run ends the move; what already ran stays in the log, and the
   // connector records the failure next to the turns so the board can show
   // that the agent stopped.
+  if (
+    trigger.line.type === "message.decision.answer" &&
+    !deps.models.isAvailable(assignment.model)
+  ) {
+    throw new DecisionAnswerModelUnavailable();
+  }
+  const answer = decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
+  if (answer === false) return;
   await deps.models.run({
     role: layer,
     ...assignment,
@@ -93,4 +110,15 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
       turn({ ...entry });
     },
   });
+  if (answer !== undefined) {
+    deps.log.append({
+      projectId,
+      threadId,
+      actor,
+      trust: "relay",
+      type: "decision.answer_processed",
+      payload: { decisionId: answer },
+      causedBy: triggerEventId,
+    });
+  }
 }

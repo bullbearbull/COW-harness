@@ -1,6 +1,7 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
+import { isReadStopPending } from "./unstarted.js";
 
 /** Restore capacity without touching unproven, external, or write runtimes. */
 export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId: string): void {
@@ -35,6 +36,18 @@ export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId
           issue === undefined ||
           issue.projectId !== line.project ||
           issue.threadId !== line.thread
+        )
+          return;
+        // A previously staged or failed cleanup requires the authenticated
+        // recovery path, not the no-process borrowed checkout shortcut.
+        if (
+          isReadStopPending(log, line.project, sessionId) ||
+          log.list({
+            projectId: line.project,
+            sessionId,
+            types: ["session.cleanup_failed"],
+            latest: 1,
+          }).length > 0
         )
           return;
         const meta = {

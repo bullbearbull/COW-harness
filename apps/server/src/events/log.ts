@@ -35,6 +35,10 @@ export interface EventQuery {
   projectId?: string;
   threadId?: string;
   types?: string[];
+  /** Only events with a matching top-level session identifier. */
+  sessionId?: string;
+  /** Only events whose dispatch explicitly targeted an external gateway. */
+  externalDispatch?: true;
   afterSeq?: number;
   /** Only events before this position, for history up to a triggering event. */
   beforeSeq?: number;
@@ -164,6 +168,10 @@ export class EventLog {
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (query.sessionId !== undefined)
+      conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
+    if (query.externalDispatch)
+      conditions.push(sql`json_type(${event.payload}, '$.external') = 'true'`);
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
     if (query.beforeSeq !== undefined) conditions.push(lt(event.seq, query.beforeSeq));
     const where = and(...conditions);
@@ -185,6 +193,29 @@ export class EventLog {
       .limit(query.limit ?? 1000)
       .all();
     return rows.map(toStored);
+  }
+
+  hasDecisionAnswerMarker(
+    projectId: string,
+    threadId: string,
+    triggerId: string,
+    types: string[],
+  ): boolean {
+    return (
+      this.#database.db
+        .select({ seq: event.seq })
+        .from(event)
+        .where(
+          and(
+            eq(event.projectId, projectId),
+            eq(event.threadId, threadId),
+            eq(event.causedBy, triggerId),
+            inArray(event.type, types),
+            sql`type IN ('decision.answer_started', 'decision.answer_processed')`,
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   subscribe(listener: EventListener): () => void {
