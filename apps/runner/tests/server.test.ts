@@ -564,6 +564,45 @@ describe("runner HTTP service", () => {
     });
   });
 
+  it("recovers and removes a first preparation that stopped before creating a worktree", async () => {
+    const fixture = await setup();
+    const { client, root, tracker, workspaces } = fixture;
+    const { path: repo } = await client.ensureRepo(issueId, "sha1");
+    const start = await seedRepo(root, repo);
+    // The branch is already checked out elsewhere in this isolated fixture:
+    // preparation records its generation, then Git refuses to reset that branch.
+    const occupied = path.join(root, "occupied");
+    git(repo, "worktree", "add", "--quiet", "-b", branch, occupied, start);
+    await expect(client.prepare({ issueId, sessionId, branch, start })).rejects.toBeInstanceOf(
+      RunnerError,
+    );
+    const gitStatus = vi.spyOn(workspaces, "runWorktreeGit");
+    const pending = await client.status(issueId);
+    expect(pending).toEqual({
+      worktreeMissing: true,
+      generation: expect.any(String),
+      sessionId,
+      prepareComplete: false,
+    });
+    expect(gitStatus).not.toHaveBeenCalled();
+    if (!pending.worktreeMissing) throw new Error("Fixture must not have a worktree.");
+    const stop = vi
+      .spyOn(tracker, "stopWorkspace")
+      .mockResolvedValue({ skippedOutsideWorkspace: 0 });
+    for (const owner of [undefined, "ses_Other"]) {
+      await expect(client.remove(issueId, pending.generation, owner)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+    }
+    expect(stop).not.toHaveBeenCalled();
+    expect(await client.remove(issueId, pending.generation, sessionId)).toEqual({
+      generationChecked: true,
+    });
+    expect(stop).toHaveBeenCalledOnce();
+    await expect(client.status(issueId)).rejects.toMatchObject({ error: { code: "not_found" } });
+    expect(await readFile(path.join(occupied, "tracked.txt"), "utf8")).toBe("Initial content\n");
+  });
+
   it("retains Git status for a corrupt generation marker without authorizing removal", async () => {
     const fixture = await setup();
     const { client, workspaces, tracker } = fixture;
