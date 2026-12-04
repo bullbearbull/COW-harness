@@ -7,6 +7,7 @@ import type { IncomingMessage, RequestListener, ServerResponse } from "node:http
 import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
+import { isRunnerSessionId } from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
 import type { Workspaces } from "./workspaces.js";
@@ -56,7 +57,6 @@ const statusFor: Record<RunnerErrorCode, number> = {
   upstream: 502,
 };
 const bodyLimit = 2 * 1024 * 1024;
-const sessionPattern = /^ses_[0-9A-Za-z]{1,64}$/u;
 
 type Fields = Record<string, unknown>;
 
@@ -95,7 +95,7 @@ function optionalStrings(value: unknown): string[] | undefined {
 }
 
 function sessionId(value: unknown): string {
-  if (typeof value !== "string" || !sessionPattern.test(value)) return invalid();
+  if (!isRunnerSessionId(value)) return invalid();
   return value;
 }
 
@@ -266,9 +266,10 @@ export function createRunnerHandler({
       case "/v1/workspaces/prepare": {
         const branch = requiredString(data.branch);
         const start = requiredString(data.start);
+        const session = sessionId(data.sessionId);
         return queue(issueId, () => {
           tracker.requireWorkspaceAdmission(work);
-          return workspaces.prepareBranch({ issueId, branch, start });
+          return workspaces.prepareBranch({ issueId, sessionId: session, branch, start });
         });
       }
       case "/v1/workspaces/status":
@@ -320,7 +321,7 @@ export function createRunnerHandler({
     let status: number | undefined;
     try {
       if (path === "/v1/health" && req.method === "GET") {
-        send(res, 200, { ok: true });
+        send(res, 200, { ok: true, workspaceGenerations: true });
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];

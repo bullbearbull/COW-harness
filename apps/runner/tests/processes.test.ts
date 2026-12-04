@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ProcessTracker, runCommand } from "../src/index.js";
 import {
   currentStat,
@@ -315,6 +316,295 @@ it("retains an ownerless failed stop only for that worktree", async () => {
   await expect(tracker.stopAll(session, first, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
   expect(() => tracker.commandAdmission(session, first)).not.toThrow();
 });
+
+it("rejects unsupported workspace cleanup without changing admission", async () => {
+  const { work } = await temp();
+  const tracker = new ProcessTracker();
+  const before = tracker.commandAdmission("ses_Admitted", work);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  if (!platform) throw new Error("Expected the Node platform property.");
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  try {
+    await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+      error: { code: "upstream", message: expect.stringContaining("operating system") },
+    });
+    expect(before).not.toThrow();
+    expect(() => tracker.commandAdmission("ses_New", work)).not.toThrow();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+function syntheticProcess(pid: number, start: string, ppid = 0, pgrp = pid): LinuxProcess {
+  return { pid, start, ppid, pgrp, state: "S" };
+}
+
+const outside = { directory: process.cwd(), identity: { dev: 1n, ino: 1n } };
+const unreadable = () =>
+  Object.assign(new Error("Fixture observation denied."), { code: "EACCES" });
+const runnerUid = () => process.geteuid?.() ?? 1000;
+
+it("does not trace an intermediate PID after its identity changes", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const root = syntheticProcess(2_200_001, "11");
+  const intermediate = syntheticProcess(2_200_002, "12", root.pid);
+  const replacement = { ...intermediate, start: "13" };
+  const child = syntheticProcess(2_200_003, "14", intermediate.pid);
+  const live = new Map([
+    [root.pid, root],
+    [replacement.pid, replacement],
+    [child.pid, child],
+  ]);
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async () => "");
+  const signal = vi.fn((pid: number) => live.delete(pid));
+  const tracker = new ProcessTracker(
+    {
+      table: async () => {
+        const table = new Map(live);
+        if (live.has(root.pid)) table.set(intermediate.pid, intermediate);
+        return table;
+      },
+      readEnvironment,
+      readCwd: async (pid) => {
+        if (pid !== root.pid) throw unreadable();
+        return outside;
+      },
+      readUid: async () => runnerUid() + 1,
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  tracker.bindWorkspace("ses_Tracked", work);
+  tracker.track("ses_Tracked", root.pid);
+  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  expect(readEnvironment.mock.calls).toEqual([[root.pid]]);
+  expect(signal.mock.calls).toEqual([[root.pid, "SIGTERM"]]);
+  expect(live.get(child.pid)).toEqual(child);
+});
+
+it.each(["identity changed", "marker established"] as const)(
+  "retains an unresolved cwd candidate until %s",
+  async (resolution) => {
+    if (process.platform !== "linux") return;
+    const { work } = await temp();
+    const initial = syntheticProcess(2_200_011, "11");
+    let live: LinuxProcess | undefined = initial;
+    let cwd = { directory: work, identity: undefined as undefined | typeof outside.identity };
+    let marker = "";
+    const identity = () => live;
+    const readEnvironment = vi.fn(async () => marker);
+    const signal = vi.fn(() => {
+      live = undefined;
+      return true;
+    });
+    const tracker = new ProcessTracker(
+      {
+        table: async () => (live ? new Map([[live.pid, live]]) : new Map()),
+        readEnvironment,
+        readCwd: async () => cwd,
+        readUid: async () => runnerUid(),
+        readIdentity: async () => identity(),
+      },
+      { readIdentity: identity, signal },
+    );
+    await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+      error: { code: "upstream", message: expect.stringMatching(/verif/) },
+    });
+    expect(readEnvironment).not.toHaveBeenCalled();
+    expect(signal).not.toHaveBeenCalled();
+
+    cwd = outside;
+    await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+      error: { code: "upstream", message: expect.stringMatching(/verif/) },
+    });
+    expect(readEnvironment).not.toHaveBeenCalled();
+    expect(signal).not.toHaveBeenCalled();
+    readEnvironment.mockClear();
+    if (resolution === "identity changed") live = { ...initial, start: "12" };
+    else {
+      cwd = { directory: work, identity: await stat(work, { bigint: true }) };
+      marker = `COW_WORKSPACE=${work}\0`;
+    }
+    await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+    if (resolution === "identity changed") {
+      expect(signal).not.toHaveBeenCalled();
+      expect(readEnvironment).not.toHaveBeenCalled();
+    } else {
+      expect(signal).toHaveBeenCalledExactlyOnceWith(initial.pid, "SIGTERM");
+    }
+  },
+);
+
+it("retains recorded group members after the leader exits without opening unrelated environments", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const leader = syntheticProcess(2_200_021, "11");
+  const member = syntheticProcess(2_200_022, "12", 0, leader.pid);
+  const unrelated = syntheticProcess(2_200_023, "13");
+  const live = new Map([
+    [leader.pid, leader],
+    [member.pid, member],
+    [unrelated.pid, unrelated],
+  ]);
+  let marker = "";
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async (pid: number) => {
+    if (pid !== member.pid) throw new Error("Unrelated environment must not be opened.");
+    return marker;
+  });
+  const signal = vi.fn((pid: number) => live.delete(pid));
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment,
+      readCwd: async () => outside,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  tracker.bindWorkspace("ses_Group", work);
+  tracker.track("ses_Group", leader.pid);
+  live.delete(leader.pid);
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringMatching(/verif/) },
+  });
+  expect(readEnvironment.mock.calls).toEqual([[member.pid]]);
+  expect(signal).not.toHaveBeenCalled();
+
+  marker = `COW_LABEL=fixture\0COW_WORKSPACE=${work}\0`;
+  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  expect(readEnvironment.mock.calls).toEqual([[member.pid], [member.pid]]);
+  expect(signal).toHaveBeenCalledExactlyOnceWith(member.pid, "SIGTERM");
+  expect(live.get(unrelated.pid)).toEqual(unrelated);
+});
+
+it("does not open the environment of an outside descendant lacking group or marker evidence", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const root = syntheticProcess(2_200_051, "11");
+  const detached = syntheticProcess(2_200_052, "12", root.pid);
+  const live = new Map([
+    [root.pid, root],
+    [detached.pid, detached],
+  ]);
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async () => "");
+  const signal = vi.fn((pid: number) => live.delete(pid));
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment,
+      readCwd: async () => outside,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  tracker.bindWorkspace("ses_Parent", work);
+  tracker.track("ses_Parent", root.pid);
+  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  expect(readEnvironment.mock.calls).toEqual([[root.pid]]);
+  expect(signal).toHaveBeenCalledExactlyOnceWith(root.pid, "SIGTERM");
+  expect(live.get(detached.pid)).toEqual(detached);
+});
+
+it("retains a verified marker identity after its cwd moves outside", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const marked = syntheticProcess(2_200_031, "11");
+  const blocked = syntheticProcess(2_200_032, "12");
+  const live = new Map([
+    [marked.pid, marked],
+    [blocked.pid, blocked],
+  ]);
+  let outsideCwd = false;
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async (pid: number) => {
+    if (pid === blocked.pid) throw unreadable();
+    return `COW_WORKSPACE=${work}\0`;
+  });
+  const signal = vi.fn((pid: number) => live.delete(pid));
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment,
+      readCwd: async () => {
+        if (!outsideCwd) throw unreadable();
+        return outside;
+      },
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringMatching(/verif/) },
+  });
+  expect(signal).not.toHaveBeenCalled();
+  outsideCwd = true;
+  live.delete(blocked.pid);
+  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  expect(signal).toHaveBeenCalledExactlyOnceWith(marked.pid, "SIGTERM");
+});
+
+it.each(["observed", "before signal"] as const)(
+  "blocks cleanup when a target candidate belongs to a foreign group (%s)",
+  async (when) => {
+    if (process.platform !== "linux") return;
+    const { work } = await temp();
+    const { work: other } = await temp();
+    const leader = syntheticProcess(2_200_041, "11");
+    const candidate = syntheticProcess(
+      2_200_042,
+      "12",
+      0,
+      when === "observed" ? leader.pid : 2_200_042,
+    );
+    const identity = (pid: number) => (pid === leader.pid ? leader : candidate);
+    let beforeReads = 0;
+    const readForSignal = (pid: number) => {
+      if (pid === candidate.pid && when === "before signal" && ++beforeReads > 1)
+        return { ...candidate, pgrp: leader.pid };
+      return identity(pid);
+    };
+    const readEnvironment = vi.fn(async () => "");
+    const signal = vi.fn(() => {
+      throw new Error("A foreign process must not be signaled.");
+    });
+    const tracker = new ProcessTracker(
+      {
+        table: async () =>
+          new Map([
+            [leader.pid, leader],
+            [candidate.pid, candidate],
+          ]),
+        readEnvironment,
+        readCwd: async (pid) =>
+          pid === candidate.pid
+            ? { directory: work, identity: await stat(work, { bigint: true }) }
+            : outside,
+        readUid: async () => runnerUid(),
+        readIdentity: async (pid) => identity(pid),
+      },
+      { readIdentity: readForSignal, signal },
+    );
+    tracker.bindWorkspace("ses_Foreign", other);
+    tracker.track("ses_Foreign", leader.pid);
+    await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+      error: {
+        code: "upstream",
+        message: expect.stringContaining("another workspace's process group"),
+      },
+    });
+    expect(signal).not.toHaveBeenCalled();
+    if (when === "observed") expect(readEnvironment).not.toHaveBeenCalled();
+    else expect(readEnvironment).toHaveBeenCalledExactlyOnceWith(candidate.pid);
+    expect(() => tracker.requireWorkspaceAdmission(work)).toThrow("stopping its commands");
+  },
+);
 
 it("never uses a cwd match to override a different explicit session owner", async () => {
   const sameCwd = async () => true;

@@ -321,6 +321,27 @@ function newAdmission(): Admission {
   return { closed: false, cleanups: new Map() };
 }
 
+interface WorkspaceAdmission {
+  closed: boolean;
+  confirmed: Map<number, string>;
+  markerVerified: Map<number, string>;
+  unresolvedCwd: Map<number, string>;
+}
+
+function unsupportedWorkspace() {
+  return new RunnerError(
+    "upstream",
+    "The runner cannot verify workspace processes on this operating system.",
+  );
+}
+
+function foreignWorkspaceGroup() {
+  return new RunnerError(
+    "upstream",
+    "A process belongs to another workspace's process group; the workspace was not removed.",
+  );
+}
+
 interface ProcessOperations {
   readIdentity(pid: number): LinuxProcess | undefined;
   signal(pid: number, value: NodeJS.Signals): boolean;
@@ -341,6 +362,7 @@ function traceDescendants(
   table: ReadonlyMap<number, LinuxProcess>,
   roots: ReadonlySet<number>,
   protectedIds: ReadonlySet<number>,
+  readIdentity: (pid: number) => LinuxProcess | undefined,
 ): Set<number> {
   const descendants = new Set(roots);
   const children = new Map<number, LinuxProcess[]>();
@@ -352,7 +374,13 @@ function traceDescendants(
   }
   const queue = [...roots];
   for (const pid of queue) {
-    for (const child of children.get(pid) ?? []) {
+    const linked = children.get(pid);
+    if (!linked?.length) continue;
+    const observed = table.get(pid);
+    const current = readIdentity(pid);
+    if (current === undefined || current.start !== observed?.start || !stillRunning(current))
+      continue;
+    for (const child of linked) {
       if (descendants.has(child.pid)) continue;
       descendants.add(child.pid);
       queue.push(child.pid);
@@ -371,10 +399,7 @@ export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
   private readonly workspaceOwners = new Map<string, string>();
   private readonly admissions = new Map<string, Admission>();
-  private readonly workspaceAdmissions = new Map<
-    string,
-    { closed: boolean; confirmed: Map<number, string> }
-  >();
+  private readonly workspaceAdmissions = new Map<string, WorkspaceAdmission>();
 
   constructor(
     private readonly inspection: WorkspaceInspection = workspaceInspection,
@@ -426,6 +451,8 @@ export class ProcessTracker {
     const admission = this.workspaceAdmissions.get(workspace) ?? {
       closed: false,
       confirmed: new Map<number, string>(),
+      markerVerified: new Map<number, string>(),
+      unresolvedCwd: new Map<number, string>(),
     };
     this.workspaceAdmissions.set(workspace, admission);
     return admission;
@@ -492,7 +519,7 @@ export class ProcessTracker {
   private async find(
     sessionId: string | undefined,
     worktree: string,
-    confirmed: Map<number, string> = new Map(),
+    admission?: WorkspaceAdmission,
   ): Promise<Selection> {
     const workspace = workspaceKey(worktree);
     const workspaceWide = sessionId === undefined;
@@ -503,12 +530,7 @@ export class ProcessTracker {
       if (owns(session)) for (const [group, start] of groups) tracked.set(group, start);
     }
     if (process.platform !== "linux") {
-      if (workspaceWide) {
-        throw new RunnerError(
-          "upstream",
-          "The runner cannot verify workspace processes on this operating system.",
-        );
-      }
+      if (workspaceWide) throw unsupportedWorkspace();
       // Other platforms have no /proc fallback; only tracked groups are observable.
       const groups = [...tracked.keys()].filter((gid) =>
         signal(process.platform === "win32" ? gid : -gid, 0),
@@ -558,7 +580,7 @@ export class ProcessTracker {
         table,
         protect,
         tracked,
-        confirmed,
+        admission ?? this.workspaceAdmission(workspace),
       );
     }
     const forbiddenGroups = new Set(
@@ -606,13 +628,24 @@ export class ProcessTracker {
     return { pids: pids.sort((a, b) => a - b), groups: [...groups], starts };
   }
 
+  private isForeignGroup(workspace: string, gid: number): boolean {
+    for (const [session, groups] of this.tracked) {
+      const owner = this.workspaceOwners.get(session);
+      if (owner === undefined || owner === workspace || !groups.has(gid)) continue;
+      const start = groups.get(gid);
+      const leader = this.operations.readIdentity(gid);
+      if (leader === undefined || start === undefined || leader.start === start) return true;
+    }
+    return false;
+  }
+
   private async findWorkspace(
     workspace: string,
     physical: string,
     table: Map<number, LinuxProcess>,
     protectedIds: Set<number>,
     tracked: ReadonlyMap<number, string | undefined>,
-    confirmed: Map<number, string>,
+    { confirmed, markerVerified, unresolvedCwd }: WorkspaceAdmission,
   ): Promise<Selection> {
     const known = new Map(tracked);
     for (const admission of this.admissions.values()) {
@@ -623,15 +656,21 @@ export class ProcessTracker {
 
     const roots = new Set<number>();
     const unverified = new Set<number>();
+    const groups = new Map<number, boolean>();
     for (const [pid, start] of known) {
       if (protectedIds.has(pid)) continue;
-      // The process table is assembled asynchronously. Recheck every root
-      // against its current start time before trusting any descendant links.
+      // The table is assembled asynchronously; recheck roots before trusting
+      // any descendant links or identifying members of a recorded group.
       const current = this.operations.readIdentity(pid);
+      const original = tracked.get(pid);
+      if (original !== undefined && (current === undefined || current.start === original)) {
+        groups.set(
+          pid,
+          current?.start === original && current.pgrp === pid && stillRunning(current),
+        );
+      }
       if (current === undefined || !stillRunning(current)) continue;
       if (start === undefined) {
-        // It is a candidate, but PID reuse means we need corroborating
-        // workspace evidence before retaining or signaling this identity.
         table.set(pid, current);
         unverified.add(pid);
       } else if (current.start === start) {
@@ -639,36 +678,88 @@ export class ProcessTracker {
         roots.add(pid);
       }
     }
-    const lineage = traceDescendants(table, roots, protectedIds);
+    for (const [pid, start] of unresolvedCwd) {
+      const current = this.operations.readIdentity(pid);
+      if (current === undefined || current.start !== start || !stillRunning(current))
+        unresolvedCwd.delete(pid);
+      else table.set(pid, current);
+    }
+    const lineage = traceDescendants(table, roots, protectedIds, (pid) =>
+      this.operations.readIdentity(pid),
+    );
     const starts = new Map<number, string>();
+    const foreignGroups = new Map<number, boolean>();
     for (const item of table.values()) {
       if (protectedIds.has(item.pid) || !stillRunning(item)) continue;
       const trackedLineage = lineage.has(item.pid);
+      const recordedGroup = groups.has(item.pgrp);
+      const verifiedGroup = groups.get(item.pgrp) === true;
+      const pending = unresolvedCwd.has(item.pid);
+      let previouslyMarked = markerVerified.get(item.pid) === item.start;
+      const knownHere = confirmed.get(item.pid) === item.start;
+      if (previouslyMarked && !recordedGroup) {
+        const uid = await this.inspectLive(item, () => this.inspection.readUid(item.pid));
+        if (uid === undefined) {
+          unresolvedCwd.delete(item.pid);
+          continue;
+        }
+        previouslyMarked = uid === process.geteuid?.();
+      }
+      const foreign = foreignGroups.get(item.pgrp) ?? this.isForeignGroup(workspace, item.pgrp);
+      foreignGroups.set(item.pgrp, foreign);
+      if (foreign && (recordedGroup || pending || previouslyMarked || knownHere))
+        throw foreignWorkspaceGroup();
+
       let matchedCwd = false;
       let uidFallback = false;
-      if (!trackedLineage) {
+      if (!verifiedGroup && !previouslyMarked) {
         let observed: ObservedCwd | undefined;
         try {
           observed = await this.inspection.readCwd(item.pid);
         } catch {
-          // With no observable cwd, use the effective UID to decide whether
-          // markers must be checked. Unknown UID is not proof of absence.
-          const uid = await this.inspectLive(item, () => this.inspection.readUid(item.pid));
-          if (uid === undefined) continue;
-          const runnerUid = process.geteuid?.();
-          if (runnerUid === undefined) throw verificationError();
-          if (uid !== runnerUid) continue;
-          uidFallback = true;
+          if (foreign) continue;
+          if (!pending && !recordedGroup && !trackedLineage && !unverified.has(item.pid)) {
+            // An unreadable cwd only brings another process into scope when
+            // its effective UID matches the runner.
+            const uid = await this.inspectLive(item, () => this.inspection.readUid(item.pid));
+            if (uid === undefined) continue;
+            const runnerUid = process.geteuid?.();
+            if (runnerUid === undefined) throw verificationError();
+            if (uid !== runnerUid) continue;
+            uidFallback = true;
+          }
         }
         if (observed && inWorkspacePath(physical, observed.directory)) {
+          if (foreign) throw foreignWorkspaceGroup();
           const cwd = observed;
-          matchedCwd =
-            (await this.inspectLive(item, () => {
-              if (!cwd.identity) throw verificationError();
-              return observedCwdInside(physical, cwd, true);
-            })) === true;
+          try {
+            matchedCwd =
+              (await this.inspectLive(item, () => {
+                if (!cwd.identity) throw verificationError();
+                return observedCwdInside(physical, cwd, true);
+              })) === true;
+          } catch (error) {
+            unresolvedCwd.set(item.pid, item.start);
+            throw error;
+          }
         }
-        if (!matchedCwd && !unverified.has(item.pid) && !uidFallback) continue;
+        if (foreign) continue;
+        // A readable cwd outside is not by itself sufficient even for
+        // tracked ancestry. Never read its environment without one of the
+        // two independently established kinds of outside-cwd evidence.
+        if (observed && !matchedCwd && !recordedGroup) {
+          if (pending || knownHere) throw verificationError();
+          continue;
+        }
+        if (
+          !matchedCwd &&
+          !trackedLineage &&
+          !unverified.has(item.pid) &&
+          !uidFallback &&
+          !recordedGroup &&
+          !pending
+        )
+          continue;
       }
       const currentIdentity = () =>
         this.inspectLive(item, async () => {
@@ -678,33 +769,49 @@ export class ProcessTracker {
         });
       // Recheck before opening environ, and again before recording membership.
       const before = await currentIdentity();
-      if (before?.start !== item.start || !stillRunning(before)) continue;
-      // Keep the candidate even if environ fails. Retries must look again
-      // rather than losing it if its cwd or ancestry is no longer observable.
-      if (trackedLineage || matchedCwd) confirmed.set(item.pid, item.start);
+      if (before?.start !== item.start || !stillRunning(before)) {
+        unresolvedCwd.delete(item.pid);
+        continue;
+      }
+      const independentlyVerified =
+        previouslyMarked ||
+        trackedLineage ||
+        matchedCwd ||
+        (verifiedGroup && before.pgrp === item.pgrp);
+      if (independentlyVerified) confirmed.set(item.pid, item.start);
       const environment = await this.inspectLive(item, () =>
         this.inspection.readEnvironment(item.pid),
       );
-      if (environment === undefined) continue;
+      if (environment === undefined) {
+        unresolvedCwd.delete(item.pid);
+        continue;
+      }
       const current = await currentIdentity();
-      if (current?.start !== item.start || !stillRunning(current)) continue;
+      if (current?.start !== item.start || !stillRunning(current)) {
+        unresolvedCwd.delete(item.pid);
+        continue;
+      }
+      if (this.isForeignGroup(workspace, current.pgrp)) throw foreignWorkspaceGroup();
 
       const marker = parseMarkers(environment);
       const owner =
         marker.session === undefined ? undefined : this.workspaceOwners.get(marker.session);
       const hasMatchingMarker = marker.workspace === workspace || owner === workspace;
-      if (uidFallback && !unverified.has(item.pid) && !hasMatchingMarker) continue;
+      if (uidFallback && !hasMatchingMarker) continue;
       if (
         (marker.workspace !== undefined && marker.workspace !== workspace) ||
         (owner !== undefined && owner !== workspace) ||
         (marker.workspace === undefined && marker.session !== undefined && owner === undefined) ||
-        (!trackedLineage && !matchedCwd && !hasMatchingMarker)
-      ) {
+        (!independentlyVerified && !hasMatchingMarker)
+      )
         throw verificationError();
-      }
+
+      unresolvedCwd.delete(item.pid);
+      if (hasMatchingMarker) markerVerified.set(item.pid, item.start);
       confirmed.set(item.pid, item.start);
       starts.set(item.pid, item.start);
     }
+    if (unresolvedCwd.size > 0) throw verificationError();
     // Workspace-wide delivery is per verified identity. A group may include
     // processes whose environments were not verified.
     return { pids: [...starts.keys()].sort((a, b) => a - b), groups: [], starts };
@@ -757,12 +864,15 @@ export class ProcessTracker {
 
   /** Stop and verify all commands for a workspace before its queued removal. */
   async stopWorkspace(worktree: string): Promise<void> {
+    if (process.platform !== "linux") throw unsupportedWorkspace();
     const workspace = workspaceKey(worktree);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;
     const { confirmed } = admission;
-    const observe = () => this.find(undefined, worktree, confirmed);
-    await this.stopSelection(observe, 5000, confirmed);
+    const observe = () => this.find(undefined, worktree, admission);
+    await this.stopSelection(observe, 5000, confirmed, (item) => {
+      if (this.isForeignGroup(workspace, item.pgrp)) throw foreignWorkspaceGroup();
+    });
     if ((await observe()).pids.length > 0) {
       throw new RunnerError("upstream", "Some processes of the workspace did not stop.");
     }
@@ -787,6 +897,7 @@ export class ProcessTracker {
     inspect: () => Promise<Selection>,
     grace: number,
     confirmed: Map<number, string>,
+    beforeSignal?: (item: LinuxProcess) => void,
   ): Promise<{ stopped: number }> {
     const stopped = new Set<number>();
     const terms = new Set<string>();
@@ -820,10 +931,15 @@ export class ProcessTracker {
       const groups = new Set(
         found.groups.filter((gid) => value !== "SIGTERM" || !signaledGroups.has(gid)),
       );
+      const starts = new Map(selected.map(({ pid, start }) => [pid, start]));
       const sent = sendLinuxSelection(
         selected,
         groups,
-        (pid) => this.operations.readIdentity(pid),
+        (pid) => {
+          const current = this.operations.readIdentity(pid);
+          if (current && current.start === starts.get(pid)) beforeSignal?.(current);
+          return current;
+        },
         (target) => {
           const delivered = this.operations.signal(target, value);
           if (delivered && target < 0 && value === "SIGTERM") signaledGroups.add(-target);

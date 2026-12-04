@@ -41,6 +41,10 @@ afterEach(async () => {
 
 const issueId = "iss_service";
 const sessionId = "ses_Service";
+
+function compatibleHealth() {
+  return Response.json({ ok: true, workspaceGenerations: true });
+}
 const branch = "cow/service";
 
 function randomToken() {
@@ -95,7 +99,7 @@ async function seedRepo(root: string, repo: string) {
 async function prepare(fixture: Awaited<ReturnType<typeof setup>>) {
   const { path: repo } = await fixture.client.ensureRepo(issueId, "sha1");
   const start = await seedRepo(fixture.root, repo);
-  const prepared = await fixture.client.prepare({ issueId, branch, start });
+  const prepared = await fixture.client.prepare({ issueId, sessionId, branch, start });
   return { start, repo, ...prepared };
 }
 
@@ -237,7 +241,10 @@ describe("runner configuration", () => {
     expect(process.listeners("SIGTERM").filter((listener) => !before.has(listener))).toHaveLength(
       1,
     );
-    await expect(new RunnerClient({ baseUrl, token }).health()).resolves.toEqual({ ok: true });
+    await expect(new RunnerClient({ baseUrl, token }).health()).resolves.toEqual({
+      ok: true,
+      workspaceGenerations: true,
+    });
     await close(server);
     expect(process.listeners("SIGTERM").filter((listener) => !before.has(listener))).toHaveLength(
       0,
@@ -248,7 +255,7 @@ describe("runner configuration", () => {
 describe("runner HTTP service", () => {
   it("keeps health public and rejects missing or incorrect tokens on other paths", async () => {
     const { baseUrl, token, client } = await setup();
-    await expect(client.health()).resolves.toEqual({ ok: true });
+    await expect(client.health()).resolves.toEqual({ ok: true, workspaceGenerations: true });
     for (const authorization of [undefined, `Bearer ${randomToken()}`]) {
       const response = await fetch(`${baseUrl}/v1/repos/ensure`, {
         method: "POST",
@@ -406,6 +413,7 @@ describe("runner HTTP service", () => {
       token: fixture.token,
       fetch: async (target, init) => {
         const response = await fetch(target, init);
+        if (init?.method !== "POST") return response;
         expect(response.status).toBe(200);
         await response.body?.cancel();
         throw new DOMException("Fixture could not read the reply", "TimeoutError");
@@ -420,7 +428,7 @@ describe("runner HTTP service", () => {
     });
     const { path: repo } = await client.ensureRepo(issueId, "sha1");
     git(path.join(root, "source"), "push", "--quiet", repo, "HEAD:refs/heads/main");
-    const newWork = await client.prepare({ issueId, branch, start: original.start });
+    const newWork = await client.prepare({ issueId, sessionId, branch, start: original.start });
     expect(newWork.generation).not.toBe(original.generation);
     await expect(client.remove(issueId, original.generation)).rejects.toMatchObject({
       error: { code: "conflict", message: expect.stringContaining("generation has changed") },
@@ -446,12 +454,15 @@ describe("runner HTTP service", () => {
       token: fixture.token,
       fetch: async (target, init) => {
         const response = await fetch(target, init);
+        if (init?.method !== "POST") return response;
         expect(response.status).toBe(200);
         await response.body?.cancel();
         throw new DOMException("Fixture lost the prepared response", "TimeoutError");
       },
     });
-    await expect(dropped.prepare({ issueId, branch, start: initial.start })).rejects.toMatchObject({
+    await expect(
+      dropped.prepare({ issueId, sessionId, branch, start: initial.start }),
+    ).rejects.toMatchObject({
       error: {
         code: "timeout",
         retryable: false,
@@ -459,8 +470,25 @@ describe("runner HTTP service", () => {
       },
     });
     const current = await client.status(issueId);
-    expect(current).toMatchObject({ head: initial.start, generation: expect.any(String) });
+    expect(current).toMatchObject({
+      head: initial.start,
+      generation: expect.any(String),
+      sessionId,
+    });
     expect(current.generation).not.toBe(initial.generation);
+    const anotherSession = "ses_Another";
+    const replacement = await client.prepare({
+      issueId,
+      sessionId: anotherSession,
+      branch,
+      start: initial.start,
+    });
+    await expect(client.status(issueId)).resolves.toMatchObject({
+      head: initial.start,
+      sessionId: anotherSession,
+      generation: replacement.generation,
+    });
+    expect(replacement.generation).not.toBe(current.generation);
 
     await rm(path.join(path.dirname(workspaces.worktreePath(issueId)), ".workspace-generation"));
     expect(await client.status(issueId)).toEqual({
@@ -469,6 +497,25 @@ describe("runner HTTP service", () => {
       clean: true,
       head: initial.start,
     });
+  });
+
+  it("retains Git status for a corrupt generation marker without authorizing removal", async () => {
+    const fixture = await setup();
+    const { client, workspaces, tracker } = fixture;
+    const { path: work, start, generation } = await prepare(fixture);
+    await writeFile(path.join(path.dirname(work), ".workspace-generation"), "{");
+    await expect(client.status(issueId)).resolves.toEqual({
+      branch,
+      head: start,
+      clean: true,
+      changed: [],
+    });
+    const stop = vi.spyOn(tracker, "stopWorkspace");
+    await expect(client.remove(issueId, generation)).rejects.toMatchObject({
+      error: { code: "conflict", message: "The workspace generation could not be verified." },
+    });
+    expect(stop).not.toHaveBeenCalled();
+    expect(await workspaces.status(issueId)).toMatchObject({ head: start });
   });
 
   it("requires a prepared workspace and validates tool payloads", async () => {
@@ -816,7 +863,7 @@ describe("runner HTTP service", () => {
     },
   );
 
-  it("checks tracked lineage outside the workspace and retains an unreadable candidate", async () => {
+  it("checks tracked lineage with unknown cwd and retains an unreadable candidate", async () => {
     const leader: LinuxProcess = {
       pid: 2_100_011,
       ppid: 0,
@@ -848,8 +895,12 @@ describe("runner HTTP service", () => {
       {
         table: async () => new Map(live),
         readEnvironment,
-        readCwd: async () => ({ directory: process.cwd(), identity: { dev: 1n, ino: 1n } }),
-        readUid: async () => process.geteuid?.() ?? 1000,
+        readCwd: async (pid) => {
+          if (pid === child.pid)
+            throw Object.assign(new Error("Fixture cwd unavailable"), { code: "EACCES" });
+          return { directory: process.cwd(), identity: { dev: 1n, ino: 1n } };
+        },
+        readUid: async () => (process.geteuid?.() ?? 1000) + 1,
         readIdentity: async (pid) => readIdentity(pid),
       },
       { readIdentity, signal: deliver },
@@ -893,9 +944,10 @@ describe("runner HTTP service", () => {
     let present = true;
     let deletedCwd = "";
     let discovered = true;
+    let workspace = "";
     let signalFails = true;
     const readIdentity = vi.fn(() => (present ? live : undefined));
-    const readEnvironment = vi.fn(async () => "");
+    const readEnvironment = vi.fn(async () => `COW_WORKSPACE=${workspace}\0`);
     const deliver = vi.fn(() => {
       if (signalFails) throw new RunnerError("upstream", "Fixture stop failed.");
       present = false;
@@ -913,6 +965,7 @@ describe("runner HTTP service", () => {
     );
     const fixture = await setup({ tracker, commandPath: path.dirname(process.execPath) });
     const { start, path: work, generation } = await prepare(fixture);
+    workspace = work;
     if (process.platform !== "linux") {
       await expect(fixture.client.remove(issueId, generation)).rejects.toMatchObject({
         error: { code: "upstream" },
@@ -933,7 +986,9 @@ describe("runner HTTP service", () => {
     expect(() => tracker.commandAdmission("ses_New", work)).toThrow(
       "The workspace is stopping its commands.",
     );
-    await expect(fixture.client.prepare({ issueId, branch, start })).rejects.toMatchObject({
+    await expect(
+      fixture.client.prepare({ issueId, sessionId, branch, start }),
+    ).rejects.toMatchObject({
       error: { code: "conflict", message: "The workspace is stopping its commands." },
     });
 
@@ -1033,7 +1088,7 @@ describe("runner HTTP service", () => {
       );
       const { path: repo } = await client.ensureRepo(issueId, "sha1");
       git(path.join(root, "source"), "push", "--quiet", repo, "HEAD:refs/heads/main");
-      await expect(client.prepare({ issueId, branch, start })).resolves.toEqual({
+      await expect(client.prepare({ issueId, sessionId, branch, start })).resolves.toEqual({
         path: workspaces.worktreePath(issueId),
         created: true,
         head: start,
@@ -1148,10 +1203,43 @@ describe("runner HTTP client", () => {
     expect(mock).toHaveBeenCalledTimes(5);
   });
 
+  it.each([{ ok: true }, { ok: true, workspaceGenerations: false }])(
+    "does not mutate a runner that fails the generation capability preflight",
+    async (health) => {
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(health));
+      const client = new RunnerClient({
+        baseUrl: "http://127.0.0.1",
+        token: randomToken(),
+        fetch,
+      });
+      for (const write of [
+        () => client.prepare({ issueId, sessionId, branch, start: "base" }),
+        () => client.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+        () => client.remove(issueId),
+      ]) {
+        await expect(write()).rejects.toMatchObject({
+          error: {
+            code: "upstream",
+            message: expect.stringContaining("no mutation was sent"),
+            retryable: false,
+          },
+        });
+      }
+      expect(fetch).toHaveBeenCalledTimes(3);
+      for (const [target, init] of fetch.mock.calls) {
+        expect(String(target)).toBe("http://127.0.0.1/v1/health");
+        expect(init?.method).toBeUndefined();
+      }
+    },
+  );
+
   it("marks only read timeouts as retryable, even though runner tools use POST", async () => {
     const token = randomToken();
-    const mock = vi.fn<typeof globalThis.fetch>(
-      async () => new Response("Timeout", { status: 504 }),
+    let advertiseGenerationSupport = false;
+    const mock = vi.fn<typeof globalThis.fetch>(async (target) =>
+      advertiseGenerationSupport && String(target).endsWith("/v1/health")
+        ? compatibleHealth()
+        : new Response("Timeout", { status: 504 }),
     );
     const client = new RunnerClient({ baseUrl: "http://127.0.0.1", token, fetch: mock });
     const tool = { issueId, sessionId, input: {} };
@@ -1166,11 +1254,12 @@ describe("runner HTTP client", () => {
         error: { code: "timeout", retryable: true },
       });
     }
+    advertiseGenerationSupport = true;
     for (const write of [
       () => client.reset(issueId, "base"),
       () => client.remove(issueId),
       () => client.discard(issueId),
-      () => client.prepare({ issueId, branch, start: "base" }),
+      () => client.prepare({ issueId, sessionId, branch, start: "base" }),
       () => client.ensureRepo(issueId, "sha1"),
       () => client.stopAll(sessionId, issueId),
       () => client.call({ ...tool, tool: "git_commit" }),
@@ -1185,7 +1274,7 @@ describe("runner HTTP client", () => {
         },
       });
     }
-    expect(mock).toHaveBeenCalledTimes(14);
+    expect(mock).toHaveBeenCalledTimes(16);
   });
 
   it.each([
@@ -1219,7 +1308,8 @@ describe("runner HTTP client", () => {
       const client = new RunnerClient({
         baseUrl: "http://127.0.0.1",
         token: randomToken(),
-        fetch: fetcher,
+        fetch: (target) =>
+          String(target).endsWith("/v1/health") ? Promise.resolve(compatibleHealth()) : fetcher(),
       });
       await expect(client.status(issueId)).rejects.toMatchObject({
         error: { code: "upstream", message, retryable: true },
@@ -1294,7 +1384,8 @@ describe("runner HTTP client", () => {
       const client = new RunnerClient({
         baseUrl: "http://127.0.0.1",
         token: randomToken(),
-        fetch: async () => response,
+        fetch: async (target) =>
+          String(target).endsWith("/v1/health") ? compatibleHealth() : response,
       });
       await expect(client.remove(issueId)).rejects.toMatchObject({
         error: {
@@ -1313,13 +1404,13 @@ describe("runner HTTP client", () => {
     [
       "prepare null",
       null,
-      (c: RunnerClient) => c.prepare({ issueId, branch, start: "base" }),
+      (c: RunnerClient) => c.prepare({ issueId, sessionId, branch, start: "base" }),
       "write",
     ],
     [
       "prepare missing generation",
       { path: "/work", head: "1".repeat(40), created: false },
-      (c: RunnerClient) => c.prepare({ issueId, branch, start: "base" }),
+      (c: RunnerClient) => c.prepare({ issueId, sessionId, branch, start: "base" }),
       "write",
     ],
     [
@@ -1368,7 +1459,10 @@ describe("runner HTTP client", () => {
       const client = new RunnerClient({
         baseUrl: "http://127.0.0.1",
         token: randomToken(),
-        fetch: async () => Response.json(body),
+        fetch: async (target) =>
+          _label !== "health" && String(target).endsWith("/v1/health")
+            ? compatibleHealth()
+            : Response.json(body),
       });
       await expect(call(client)).rejects.toMatchObject({
         error: {

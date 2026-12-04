@@ -5,7 +5,7 @@ import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
-import { isGeneration, validateGeneration } from "./generation.js";
+import { isGeneration, isRunnerSessionId, validateGeneration } from "./generation.js";
 
 export interface WorkspacesOptions {
   root: string;
@@ -30,8 +30,34 @@ export interface WorktreeStatus {
   }[];
 }
 
+interface GenerationRecord {
+  generation: string;
+  sessionId?: string;
+}
+
 export interface WorkspaceStatus extends WorktreeStatus {
   generation?: string;
+  sessionId?: string;
+}
+
+const MAX_GENERATION_BYTES = 160;
+
+function parseGenerationRecord(raw: string): GenerationRecord {
+  if (!raw.endsWith("\n")) throw new Error("Incomplete generation record.");
+  const line = raw.slice(0, -1);
+  // Preserve guarded removals using an original token written by an older runner.
+  if (isGeneration(line)) return { generation: line };
+  const data: unknown = JSON.parse(line);
+  if (
+    typeof data !== "object" ||
+    data === null ||
+    !("generation" in data) ||
+    !isGeneration(data.generation) ||
+    !("sessionId" in data) ||
+    !isRunnerSessionId(data.sessionId)
+  )
+    throw new Error("Invalid generation record.");
+  return { generation: data.generation, sessionId: data.sessionId };
 }
 
 export interface GitExecution {
@@ -293,7 +319,7 @@ export class Workspaces {
     return path.join(this.issuePath(issueId), ".workspace-generation");
   }
 
-  private async readGeneration(issueId: string): Promise<string | undefined> {
+  private async readGeneration(issueId: string): Promise<GenerationRecord | undefined> {
     try {
       const marker = await open(
         this.generationMarker(issueId),
@@ -301,14 +327,12 @@ export class Workspaces {
       );
       try {
         const info = await marker.stat();
-        if (!info.isFile() || info.size !== 37)
-          throw new RunnerError("conflict", "The workspace generation could not be verified.");
-        const data = Buffer.alloc(38);
+        if (!info.isFile() || info.size <= 0 || info.size > MAX_GENERATION_BYTES)
+          throw new Error("Invalid generation record size.");
+        const data = Buffer.alloc(MAX_GENERATION_BYTES + 1);
         const { bytesRead } = await marker.read(data, 0, data.length, 0);
-        const raw = data.subarray(0, bytesRead).toString("utf8");
-        if (bytesRead !== 37 || !raw.endsWith("\n") || !isGeneration(raw.slice(0, -1)))
-          throw new RunnerError("conflict", "The workspace generation could not be verified.");
-        return raw.slice(0, -1);
+        if (bytesRead !== info.size) throw new Error("Generation record size changed.");
+        return parseGenerationRecord(data.subarray(0, bytesRead).toString("utf8"));
       } finally {
         await marker.close();
       }
@@ -318,7 +342,7 @@ export class Workspaces {
     }
   }
 
-  private async saveGeneration(issueId: string): Promise<string> {
+  private async saveGeneration(issueId: string, sessionId: string): Promise<string> {
     const generation = randomUUID();
     const target = this.generationMarker(issueId);
     const pending = `${target}.${generation}.tmp`;
@@ -327,7 +351,7 @@ export class Workspaces {
       const file = await open(pending, "wx", 0o600);
       created = true;
       try {
-        await file.writeFile(`${generation}\n`);
+        await file.writeFile(`${JSON.stringify({ generation, sessionId })}\n`);
       } finally {
         await file.close();
       }
@@ -341,7 +365,7 @@ export class Workspaces {
   }
 
   private async verifyGeneration(issueId: string, expected: string): Promise<void> {
-    if ((await this.readGeneration(issueId)) !== expected)
+    if ((await this.readGeneration(issueId))?.generation !== expected)
       throw new RunnerError(
         "conflict",
         "The workspace generation has changed; nothing was removed.",
@@ -350,10 +374,13 @@ export class Workspaces {
 
   async prepareBranch(input: {
     issueId: string;
+    sessionId: string;
     branch: string;
     start: string;
   }): Promise<PreparedWorktree> {
-    const { issueId, branch, start } = input;
+    const { issueId, sessionId, branch, start } = input;
+    if (!isRunnerSessionId(sessionId))
+      throw new RunnerError("invalid_input", "The session ID is invalid.");
     validateBranch(branch);
     await this.requireCommit(
       issueId,
@@ -375,7 +402,7 @@ export class Workspaces {
       }
       // Invalidate stale removals before any Git mutation, even if that
       // mutation later fails or its response is lost.
-      const generation = await this.saveGeneration(issueId);
+      const generation = await this.saveGeneration(issueId, sessionId);
       if (current.head !== start) {
         await this.runWorktreeGit(issueId, ["reset", "--hard", start]);
       }
@@ -388,7 +415,7 @@ export class Workspaces {
       "--format=%(refname)",
       ref,
     ]);
-    const generation = await this.saveGeneration(issueId);
+    const generation = await this.saveGeneration(issueId, sessionId);
     if (refs.toString().split("\n").includes(ref)) {
       await this.git(issueId, repo, ["branch", "-f", branch, start]);
       await this.git(issueId, repo, ["worktree", "add", work, branch]);
@@ -411,8 +438,11 @@ export class Workspaces {
 
   async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
     const status = await this.status(issueId);
-    const generation = await this.readGeneration(issueId);
-    return generation === undefined ? status : { ...status, generation };
+    const generation = await this.readGeneration(issueId).catch((error: unknown) => {
+      if (error instanceof RunnerError && error.error.code === "conflict") return undefined;
+      throw error;
+    });
+    return generation === undefined ? status : { ...status, ...generation };
   }
 
   async discardChanges(issueId: string): Promise<string[]> {

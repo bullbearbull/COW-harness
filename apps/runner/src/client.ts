@@ -1,6 +1,6 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
-import { isGeneration } from "./generation.js";
+import { isGeneration, isRunnerSessionId } from "./generation.js";
 import { isLoopbackHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
@@ -78,6 +78,8 @@ function statusBody(body: unknown): boolean {
     commitId(body.head) &&
     typeof body.clean === "boolean" &&
     (!Object.hasOwn(body, "generation") || isGeneration(body.generation)) &&
+    (!Object.hasOwn(body, "sessionId") ||
+      (isGeneration(body.generation) && isRunnerSessionId(body.sessionId))) &&
     Array.isArray(body.changed) &&
     body.changed.every(
       (item) =>
@@ -238,12 +240,25 @@ export class RunnerClient {
   }
 
   health() {
-    return this.request<{ ok: true }>(
+    return this.request<{ ok: true; workspaceGenerations?: boolean }>(
       "/v1/health",
       "read",
       undefined,
-      (body) => record(body) && body.ok === true,
+      (body) =>
+        record(body) &&
+        body.ok === true &&
+        (!Object.hasOwn(body, "workspaceGenerations") ||
+          typeof body.workspaceGenerations === "boolean"),
     );
+  }
+
+  private async requireGenerationSupport(): Promise<void> {
+    if ((await this.health()).workspaceGenerations !== true) {
+      throw new RunnerError(
+        "upstream",
+        "The runner does not advertise workspace generation support; no mutation was sent.",
+      );
+    }
   }
 
   ensureRepo(issueId: string, objectFormat: "sha1" | "sha256") {
@@ -255,7 +270,8 @@ export class RunnerClient {
     );
   }
 
-  prepare(input: { issueId: string; branch: string; start: string }) {
+  async prepare(input: { issueId: string; sessionId: string; branch: string; start: string }) {
+    await this.requireGenerationSupport();
     return this.request<PreparedWorktree>("/v1/workspaces/prepare", "write", input, preparedBody);
   }
 
@@ -298,7 +314,8 @@ export class RunnerClient {
     );
   }
 
-  remove(issueId: string, generation?: string) {
+  async remove(issueId: string, generation?: string) {
+    await this.requireGenerationSupport();
     return this.request<{ generationChecked?: true }>(
       "/v1/workspaces/remove",
       "write",
