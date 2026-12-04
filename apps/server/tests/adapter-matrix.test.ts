@@ -31,6 +31,7 @@ const cases = {
   vllm: ["fixture-model", "supported", "supported", false],
   lmstudio: ["fixture-model", "supported", "lowered", false],
   mlx: ["fixture-model", "lowered", "lowered", false],
+  sglang: ["fixture-sglang", "supported", "lowered", false],
   zai: ["glm-5.3", "lowered", "supported", true],
   "zai-anthropic": ["glm-5.3", "unsupported", "lowered", true],
   minimax: ["MiniMax-M4", "unsupported", "supported", true],
@@ -231,18 +232,25 @@ describe.each(Object.entries(cases))(
       expect((await result.usage).outputTokens).toBe(4);
     });
 
-    it("does not touch transport on missing keys except for deliberately keyless local models", () => {
+    it("keeps keyless local models available and rejects missing credentials before transport", async () => {
       const fetch = vi.fn<typeof globalThis.fetch>();
       const noKey = () => modelCatalog({ target: config }, { env: {}, fetch });
       if (keyed) expect(noKey).toThrow(/environment variable/);
       else {
-        expect(noKey().target?.local).toBe(true);
-        expect(() =>
-          modelCatalog(
-            { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
-            { env: {}, fetch },
-          ),
-        ).toThrow(/environment variable/);
+        const keyless = noKey().target;
+        expect(keyless).toMatchObject({ local: true });
+        expect(keyless?.unavailableReason).toBeUndefined();
+
+        const configured = modelCatalog(
+          { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
+          { env: {}, fetch },
+        ).target;
+        expect(configured).toMatchObject({ local: true, unavailableReason: "missing_api_key" });
+        expect(fetch).not.toHaveBeenCalled();
+        if (!configured) throw new Error("Missing tested catalog entry.");
+        await expect(
+          generateText({ model: configured.model, prompt, maxRetries: 0 }),
+        ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
       }
       expect(fetch).not.toHaveBeenCalled();
     });

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, open, rm, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { link, lstat, mkdir, open, realpath, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText, jsonSchema, streamText, tool } from "ai";
 import { getAdapter, providerBaseURL } from "./adapters.js";
@@ -111,7 +111,13 @@ async function sample(
         },
       });
       for await (const part of result.fullStream) {
-        if (part.type === "error" || part.type === "abort") failed = true;
+        if (
+          part.type === "error" ||
+          part.type === "abort" ||
+          (part.type === "finish" &&
+            (part.finishReason === "interrupted" || part.rawFinishReason === "interrupted"))
+        )
+          failed = true;
         if (part.type === "text-delta" && first === null && part.text.trim().length > 0)
           first = now();
       }
@@ -373,8 +379,12 @@ async function writeReport(
   cwd: string,
   collect: () => Promise<BenchResult>,
 ): Promise<BenchResult> {
-  const path = resolve(cwd, out);
-  const parent = dirname(path);
+  const requested = resolve(cwd, out);
+  const requestedParent = dirname(requested);
+  await mkdir(requestedParent, { recursive: true, mode: 0o700 });
+  // Validate and use the same physical directory for staging and publication.
+  const parent = await realpath(requestedParent);
+  const path = join(parent, basename(requested));
   try {
     await lstat(path);
     throw Object.assign(new DiagnosticsInputError("Benchmark output path already exists."), {
@@ -384,7 +394,6 @@ async function writeReport(
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
       throw error;
   }
-  await mkdir(parent, { recursive: true, mode: 0o700 });
   const directory = await stat(parent);
   const effectiveUser = process.geteuid?.();
   if (
@@ -395,6 +404,15 @@ async function writeReport(
     throw new DiagnosticsInputError(
       "The benchmark output directory must be writable only by the executing user.",
     );
+  }
+  for (let child = parent, ancestor = dirname(child); child !== ancestor; ) {
+    const { mode } = await stat(ancestor);
+    if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0)
+      throw new DiagnosticsInputError(
+        "The benchmark output directory has a writable ancestor without the sticky bit.",
+      );
+    child = ancestor;
+    ancestor = dirname(child);
   }
   const temporary = join(parent, `.cow-bench-${randomUUID()}.tmp`);
   // Creating the private staging file also checks directory writability before any requests.

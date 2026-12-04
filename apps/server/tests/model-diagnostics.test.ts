@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +28,44 @@ import {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return { ...fs, rm: vi.fn(fs.rm) };
+});
+
+// Exercise the real SDK fullStream. The OpenAI-compatible transport maps
+// unrecognized wire reasons to "other", so inject the normalized provider
+// finish part rather than pretending a wire string will reach fullStream.
+vi.mock("@ai-sdk/openai-compatible", async (importOriginal) => {
+  const sdk = await importOriginal<typeof import("@ai-sdk/openai-compatible")>();
+  return {
+    ...sdk,
+    createOpenAICompatible: (options: Parameters<typeof sdk.createOpenAICompatible>[0]) => {
+      const provider = sdk.createOpenAICompatible(options);
+      return Object.assign((modelId: string) => {
+        const model = provider(modelId);
+        if (modelId !== "fixture-interrupted") return model;
+        const doStream = model.doStream.bind(model);
+        type Stream = Awaited<ReturnType<typeof doStream>>["stream"];
+        type Part = Stream extends ReadableStream<infer Value> ? Value : never;
+        model.doStream = async (input) => {
+          const result = await doStream(input);
+          return {
+            ...result,
+            stream: result.stream.pipeThrough(
+              new TransformStream<Part, Part>({
+                transform(part, controller) {
+                  controller.enqueue(
+                    part.type === "finish"
+                      ? { ...part, finishReason: { unified: "interrupted", raw: undefined } }
+                      : part,
+                  );
+                },
+              }),
+            ),
+          };
+        };
+        return model;
+      }, provider);
+    },
+  };
 });
 
 const legacy = JSON.parse(
@@ -169,6 +217,79 @@ describe("loopback adapter benchmark", () => {
     }
   });
 
+  it.each([
+    ["bench", "normalized"],
+    ["bench", "wire"],
+    ["live", "normalized"],
+    ["live", "wire"],
+  ] as const)(
+    "fails a %s stream that finishes interrupted after text (%s)",
+    async (mode, reason) => {
+      const modelId = reason === "wire" ? "fixture-interrupted-wire" : "fixture-interrupted";
+      const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { stream?: boolean; tools?: unknown[] };
+        if (!body.stream) return Response.json(body.tools?.length ? legacy.toolCall : legacy.text);
+        const [first, last, usage] = streaming.openai.stream;
+        const finish =
+          reason === "wire"
+            ? {
+                id: "fixture-stream",
+                object: "chat.completion.chunk",
+                created: 0,
+                model: modelId,
+                choices: [{ index: 0, delta: {}, finish_reason: "interrupted" }],
+              }
+            : last;
+        const events = [first, finish, usage]
+          .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+          .join("");
+        return new Response(`${events}data: [DONE]\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      });
+      const baseURL = "http://127.0.0.1:1/v1";
+      let time = 0;
+      const now = () => {
+        time += 10;
+        return time;
+      };
+      if (mode === "bench") {
+        const result = await runBenchmark({ baseURL, modelId, runs: 1, fetch, now });
+        expect(result.samples.at(-1)).toMatchObject({
+          scenario: "stream",
+          passed: false,
+          firstTokenMs: null,
+          tokensPerSecond: null,
+        });
+        expect(result.scenarios.at(-1)).toMatchObject({
+          passed: 0,
+          runs: 1,
+          medianLatencyMs: null,
+        });
+        expect(result.medianFirstTokenMs).toBeNull();
+        expect(result.medianTokensPerSecond).toBeNull();
+      } else {
+        const rows = await runLiveDiagnostics({
+          env: {
+            COW_ADAPTER_LIVE_OPENAI_API_KEY: randomUUID(),
+            COW_ADAPTER_LIVE_OPENAI_BASE_URL: baseURL,
+            COW_ADAPTER_LIVE_OPENAI_MODEL: modelId,
+          },
+          adapter: "openai-compatible",
+          fetch,
+          now,
+        });
+        expect(rows.map(({ scenario, status }) => [scenario, status])).toEqual([
+          ["text", "pass"],
+          ["tool", "pass"],
+          ["stream", "fail"],
+        ]);
+        expect(liveExitCode(rows)).toBe(1);
+      }
+      expect(fetch).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it("refuses existing or unusable output paths before the first request", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -209,6 +330,56 @@ describe("loopback adapter benchmark", () => {
     },
   );
 
+  it.each([0o770, 0o702])(
+    "refuses a writable nonsticky ancestor of the actual output directory (mode %i)",
+    async (mode) => {
+      const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+      const ancestor = join(directory, "shared");
+      const output = join(ancestor, "nested", "private");
+      const alias = join(directory, "alias");
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      try {
+        await mkdir(output, { recursive: true, mode: 0o700 });
+        await chmod(ancestor, mode);
+        await symlink(output, alias, "dir");
+        await expect(
+          runBenchmarkToFile(
+            { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", fetch },
+            join(alias, "bench.json"),
+            directory,
+          ),
+        ).rejects.toThrow(/output directory has a writable ancestor without the sticky bit/i);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(await readdir(output)).toEqual([]);
+      } finally {
+        await chmod(ancestor, 0o700);
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("allows a private output directory under a writable sticky ancestor", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const ancestor = join(directory, "shared");
+    const output = join(ancestor, "private");
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(legacy.text));
+    try {
+      await mkdir(output, { recursive: true, mode: 0o700 });
+      await chmod(ancestor, 0o1777);
+      const result = await runBenchmarkToFile(
+        { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch },
+        join(output, "bench.json"),
+        directory,
+      );
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(await readdir(output)).toEqual(["bench.json"]);
+      expect(JSON.parse(await readFile(join(output, "bench.json"), "utf8"))).toEqual(result);
+    } finally {
+      await chmod(ancestor, 0o700);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the published report successful when staging cleanup fails", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
     const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(legacy.text));
@@ -223,7 +394,9 @@ describe("loopback adapter benchmark", () => {
       const staged = (await readdir(directory)).find((name) => name.startsWith(".cow-bench-"));
       expect(staged).toMatch(/^\.cow-bench-.*\.tmp$/);
       expect(warning).toHaveBeenCalledOnce();
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining(join(directory, staged ?? "")));
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining(join(await realpath(directory), staged ?? "")),
+      );
       expect(await readFile(join(directory, "bench.json"), "utf8")).toBe(
         await readFile(join(directory, staged ?? ""), "utf8"),
       );
