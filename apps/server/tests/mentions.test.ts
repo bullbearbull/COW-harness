@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +11,12 @@ import { createApi } from "../src/api/app.js";
 import { handlesIn } from "../src/board/mentions.js";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
 import { Engine } from "../src/engine.js";
-import { unconnectedWorkers, type WorkerGateway, WorkerPromptRejected } from "../src/ports.js";
+import {
+  unconnectedWorkers,
+  type WorkerGateway,
+  WorkerPromptRejected,
+  WorkerStartRejected,
+} from "../src/ports.js";
 import { recoverInterruptedBoardDispatches } from "../src/tools/board-dispatch.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
@@ -179,6 +186,8 @@ describe("board posts and Worker mentions", () => {
     ["~~~\r@worker\r~~~", []],
     ["~~~\r\n@worker\r\n~~~\n@search", ["search"]],
     ["`example`!@worker and a!@search", ["worker"]],
+    ["<https://example.test/`> @worker `open` @search", ["worker", "search"]],
+    ["`before <https://example.test/`> @worker <urn:test/@hidden> @search", ["worker", "search"]],
     ["~~~\n    ~~~\n@worker\n   ~~~\n@search", ["search"]],
     ["> ~~~\n> @worker\n\nPlease @search", ["search"]],
     ["~~~\n@worker\n\nPlease @search", []],
@@ -203,6 +212,19 @@ describe("board posts and Worker mentions", () => {
     ],
   ])("enforces Markdown fence, paragraph and email context: %s", (markup, expected) => {
     expect([...handlesIn(markup)]).toEqual(expected);
+  });
+
+  it("does not finalize a receipt for an unkeyed comment with no dispatches", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const finalize = vi.spyOn(s.board, "finalizeBoardPostReceipt");
+    const path = `/issues/${issue.id}/comments`;
+    const draft = { body: "Plain text without Worker directives." };
+    await json(s.request(path, "POST", draft), 201);
+    expect(finalize).not.toHaveBeenCalled();
+    const keyed = await json(s.request(path, "POST", draft, "indexed-receipt"), 201);
+    expect(finalize).toHaveBeenCalledOnce();
+    expect(await json(s.request(path, "POST", draft, "indexed-receipt"), 201)).toEqual(keyed);
   });
 
   it("starts one Worker per role in a person's new issue, provides only the issue directive, and records the owner inbox", async () => {
@@ -697,6 +719,103 @@ describe("board posts and Worker mentions", () => {
     ]);
   });
 
+  it.each(["observed", "rejected", "unknown"] as const)(
+    "orders follow-ups behind a waits:false start that is later %s",
+    async (result) => {
+      const s = fixture();
+      const issue = s.issue();
+      const path = `/issues/${issue.id}/comments`;
+      const entered = deferred();
+      const reply = deferred();
+      const mock = vi.spyOn(s.workers, "start").mockImplementationOnce(async (request) => {
+        entered.resolve();
+        await reply.promise;
+        if (result === "rejected") throw new WorkerStartRejected();
+        if (result === "observed") {
+          s.board.setSessionState(request.sessionId, "active", {
+            ...s.meta,
+            projectId: s.projectId,
+          });
+        }
+        throw new Error("Fixture lost start acknowledgement.");
+      });
+      const start = json(
+        s.request(path, "POST", { body: "@worker start" }, "immediate-start"),
+        201,
+      );
+      await entered.promise;
+      const follow = { body: "@worker don't overtake" };
+      const before = await json(s.request(path, "POST", follow, "immediate-follow"), 201);
+      expect(before.mentionDispatches).toMatchObject([{ status: "pending" }]);
+      expect(s.workers.prompted).toHaveLength(0);
+      reply.resolve();
+      const posted = await start;
+      expect(posted.mentionDispatches).toMatchObject([
+        {
+          status: result === "observed" ? "started" : result === "rejected" ? "failed" : "unknown",
+        },
+      ]);
+      await s.engine.idle();
+      expect(mock).toHaveBeenCalledOnce();
+      expect(s.workers.prompted.map(({ text }) => text)).toEqual(
+        result === "observed" ? [follow.body] : [],
+      );
+      expect(s.engine.log.list({ types: ["session.start_unknown"] })).toHaveLength(
+        result === "unknown" ? 1 : 0,
+      );
+      const replay = await json(s.request(path, "POST", follow, "immediate-follow"), 201);
+      expect(replay.mentionDispatches).toMatchObject([
+        {
+          status: result === "observed" ? "prompted" : "failed",
+        },
+      ]);
+    },
+  );
+
+  it("rejects queued branchless exploration if an issue branch appears before dispatch", async () => {
+    const s = fixture();
+    s.engine.addWorker(
+      testRole("explore", {
+        limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 },
+      }),
+    );
+    const first = await json(
+      s.request(s.issues, "POST", {
+        title: "Occupying slot",
+        description: "@explore first",
+      }),
+      201,
+    );
+    const second = await json(
+      s.request(s.issues, "POST", {
+        title: "Queued without a branch",
+        description: "@explore later",
+      }),
+      201,
+    );
+    expect(second.mentionDispatches).toMatchObject([{ status: "pending" }]);
+    expect(s.board.listBoardDispatches(second.issue.id)).toMatchObject([
+      {
+        recipe: { waits: true, request: { branch: null } },
+      },
+    ]);
+    s.board.updateIssue(second.issue.id, { branch: "cow/other-branch" }, s.meta);
+    releaseSearch(s, first);
+    await s.engine.idle();
+    expect(s.workers.started.map(({ directive }) => directive)).toEqual(["@explore first"]);
+    expect(s.board.listBoardDispatches(second.issue.id)).toMatchObject([
+      {
+        phase: "settled",
+        outcome: { status: "failed" },
+      },
+    ]);
+    expect(s.engine.log.list({ types: ["session.start_released"] })).toMatchObject([
+      {
+        line: { payload: { reason: "changed_branch" } },
+      },
+    ]);
+  });
+
   it("holds reservations across unconnected startups and drains on gateway readiness", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cow-board-ready-"));
     const db = join(dir, "board.sqlite");
@@ -945,6 +1064,188 @@ describe("board posts and Worker mentions", () => {
         "Deferred PATCH",
       ]);
       closeFixture(engine);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])(
+    "keeps startup gated after exhausted settlement retries (recovery succeeds: %s)",
+    async (retry) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-board-recovery-timer-"));
+      const db = join(dir, "board.sqlite");
+      const one = fixture(setup({ databasePath: db }));
+      try {
+        const { first, pending } = await twoSearchIssues(one);
+        const other = one.issue();
+        vi.spyOn(console, "error").mockImplementation(() => undefined);
+        vi.spyOn(one.board, "settleBoardDispatch").mockImplementationOnce(() => {
+          throw new Error("Fixture leaves an inherited durable send.");
+        });
+        const ghost = await json(
+          one.request(`/issues/${other.id}/comments`, "POST", {
+            body: "@worker previous boot",
+          }),
+          201,
+        );
+        const gateway = new FakeWorkers();
+        const engine = reopen(one, db, gateway);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        vi.spyOn(engine, "boardCalls", "get").mockReturnValue({
+          ...engine.boardCalls,
+          dispatchRetryDelay: async (ms) => {
+            one.clock.advance(ms);
+          },
+        });
+        const real = engine.board.settleBoardDispatch.bind(engine.board);
+        const settle = vi.spyOn(engine.board, "settleBoardDispatch");
+        let writes = 0;
+        settle.mockImplementation((...args) => {
+          if (++writes <= 4) throw new Error("Fixture settlement write unavailable.");
+          return real(...args);
+        });
+        engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+          ...one.meta,
+          projectId: one.projectId,
+        });
+        await engine.recoverBoardDispatches();
+        expect(writes).toBe(3);
+        expect(engine.board.listBoardDispatches(ghost.comment.id)).toMatchObject([
+          { phase: "sending" },
+        ]);
+        expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+          { phase: "reserved" },
+        ]);
+        expect(gateway.started).toHaveLength(0);
+        if (retry) {
+          await vi.advanceTimersByTimeAsync(99);
+          expect(writes).toBe(3);
+          await vi.advanceTimersByTimeAsync(1);
+          await engine.idle();
+          expect(writes).toBeGreaterThan(4);
+          expect(engine.board.listBoardDispatches(ghost.comment.id)).toMatchObject([
+            { phase: "settled" },
+          ]);
+          expect(gateway.started.map(({ directive }) => directive)).toEqual(["@search queued"]);
+        } else {
+          closeFixture(engine);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(writes).toBe(3);
+        }
+      } finally {
+        vi.useRealTimers();
+        for (const engine of engines.splice(0)) engine.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("resumes immediate reserved starts after readiness drops during startup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-board-mid-scan-ready-"));
+    const db = join(dir, "board.sqlite");
+    const one = fixture(setup({ databasePath: db }));
+    try {
+      one.engine.addWorker(testRole("search"));
+      const issue = one.issue();
+      vi.spyOn(one.engine, "boardCalls", "get").mockReturnValue({
+        ...one.engine.boardCalls,
+        dispatchRetryDelay: async (ms) => {
+          one.clock.advance(ms);
+        },
+      });
+      vi.spyOn(one.board, "claimBoardDispatch").mockImplementation(() => {
+        throw new Error("Fixture retains both known-unsent reservations.");
+      });
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const before = await json(
+        one.request(`/issues/${issue.id}/comments`, "POST", {
+          body: "@worker and @search later",
+        }),
+        201,
+      );
+      expect(one.board.listBoardDispatches(before.comment.id)).toMatchObject([
+        { phase: "reserved", recipe: { waits: false } },
+        { phase: "reserved", recipe: { waits: false } },
+      ]);
+
+      let ready = true;
+      let notify = () => {};
+      const gateway = Object.assign(new FakeWorkers(), {
+        isReady: () => ready,
+        onReady: (listener: () => void) => {
+          notify = listener;
+          return () => {
+            notify = () => {};
+          };
+        },
+      });
+      const start = gateway.start.bind(gateway);
+      vi.spyOn(gateway, "start").mockImplementationOnce(async (request) => {
+        await start(request);
+        ready = false;
+      });
+      const engine = reopen(one, db, gateway);
+      await engine.recoverBoardDispatches();
+      expect(gateway.started.map(({ role }) => role)).toEqual(["worker"]);
+      expect(engine.board.listBoardDispatches(before.comment.id)).toMatchObject([
+        { phase: "settled" },
+        { phase: "reserved" },
+      ]);
+      ready = true;
+      notify();
+      await engine.recoverBoardDispatches();
+      expect(gateway.started.map(({ role }) => role)).toEqual(["worker", "search"]);
+      closeFixture(engine);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a second Engine for one SQLite file and releases on close and process death", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-engine-lease-"));
+    const db = join(dir, "board.sqlite");
+    const one = fixture(setup({ databasePath: db }));
+    try {
+      expect(() => setup({ databasePath: db })).toThrow("already open by another COW Engine");
+      closeFixture(one.engine);
+      const child = spawn(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `import { openDatabase } from "./src/db/open.ts";
+        const handle = openDatabase(process.argv[1], { engineLease: true });
+        console.log("fixture lease held", handle.sqlite.open);
+        setInterval(() => {}, 1000);`,
+          db,
+        ],
+        { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const exited = once(child, "exit");
+      try {
+        const ready = await Promise.race([
+          once(child.stdout, "data").then(([data]) => String(data)),
+          exited.then(() => {
+            throw new Error("Fixture lease process exited before readiness.");
+          }),
+        ]);
+        expect(ready).toContain("fixture lease held true");
+        expect(() => setup({ databasePath: db })).toThrow("already open by another COW Engine");
+      } finally {
+        child.kill("SIGKILL");
+        await exited;
+      }
+      const quiet = scriptedModel([]).model;
+      const survivor = new Engine({
+        databasePath: db,
+        models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+        repo: one.repo,
+      });
+      expect(survivor.board.getProject(one.projectId)).toBeDefined();
+      survivor.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -206,7 +206,13 @@ function scanProse(text: string, result: Set<string>): void {
     if (end !== undefined) ends.set(run.index, end + openWidth);
     next.set(length, run.index);
   }
-  const autolinks = emailRanges(text).filter(({ autolink }) => autolink === true);
+  const uris = [...text.matchAll(/<[a-z][a-z0-9+.-]{1,31}:[^<>\s\p{Cc}]*>/giu)]
+    .filter((match) => !escaped(text, match.index))
+    .map((match) => ({ index: match.index, end: match.index + match[0].length }));
+  const autolinks = [
+    ...emailRanges(text).filter(({ autolink }) => autolink === true),
+    ...uris,
+  ].sort((a, b) => a.index - b.index || b.end - a.end);
   const code: TextRange[] = [];
   let link = 0;
   let proseStart = 0;
@@ -231,7 +237,15 @@ function scanProse(text: string, result: Set<string>): void {
     proseStart = end;
   }
 
-  const excluded = [...emailRanges(text, code), ...code].sort((a, b) => a.index - b.index);
+  let span = 0;
+  const proseUris = uris.filter(({ index }) => {
+    for (let range = code[span]; range !== undefined && range.end <= index; range = code[++span]) {}
+    const enclosing = code[span];
+    return enclosing === undefined || index < enclosing.index;
+  });
+  const excluded = [...emailRanges(text, code), ...code, ...proseUris].sort(
+    (a, b) => a.index - b.index,
+  );
   let nextRange = 0;
   let excludedEnd = 0;
   const token = /@([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)/gu;

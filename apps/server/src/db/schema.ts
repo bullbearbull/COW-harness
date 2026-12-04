@@ -5,7 +5,16 @@ import type {
   Effort,
   RoleId,
 } from "@cow-harness/protocol";
-import { integer, primaryKey, real, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import {
+  index,
+  integer,
+  primaryKey,
+  real,
+  sqliteTable,
+  text,
+  unique,
+} from "drizzle-orm/sqlite-core";
 import type { DispatchOutcome, DispatchRecipe } from "../board/dispatch-record.js";
 
 /**
@@ -140,7 +149,10 @@ export const idempotency = sqliteTable(
     result: text("result", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
     createdAt: text("created_at").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.actorId, table.tool, table.key] })],
+  (table) => [
+    primaryKey({ columns: [table.actorId, table.tool, table.key] }),
+    index("idempotency_board_post").on(sql`json_extract(${table.result}, '$.boardPostId')`),
+  ],
 );
 
 export const event = sqliteTable("event", {

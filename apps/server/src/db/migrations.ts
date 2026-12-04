@@ -397,6 +397,9 @@ ALTER TABLE issue_pull ADD COLUMN status_basis TEXT;
   `
 ALTER TABLE board_dispatch ADD COLUMN sending_boot_id TEXT;
 `,
+  `
+CREATE INDEX idempotency_board_post ON idempotency(json_extract(result, '$.boardPostId'));
+`,
 ];
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main

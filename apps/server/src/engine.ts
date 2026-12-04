@@ -83,6 +83,8 @@ export interface EngineOptions {
 }
 
 const SYSTEM_HANDLE = "engine";
+const DISPATCH_RECOVERY_RETRY_MIN_MS = 100;
+const DISPATCH_RECOVERY_RETRY_MAX_MS = 5000;
 
 /**
  * The engine core (02 §2): the event log, the board tables, messages with
@@ -112,6 +114,10 @@ export class Engine {
   readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
   #dispatchRecovery: Promise<void> | undefined;
   #dispatchRecovered = false;
+  #dispatchReservationsScanned = false;
+  readonly #dispatchRecoveryAbort = new AbortController();
+  #dispatchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  #dispatchRecoveryBackoff = DISPATCH_RECOVERY_RETRY_MIN_MS;
   #drain: Promise<void> | undefined;
   #drainRequested = false;
   #dispatchClosed = false;
@@ -130,145 +136,154 @@ export class Engine {
         throw new Error(`The default ${target} model is not registered with the model connector.`);
       }
     }
-    this.database = openDatabase(options.databasePath);
-    this.log = new EventLog(this.database, this.ids, this.clock);
-    this.board = new Board(this.database.db, this.log, this.ids, this.clock);
-    this.messages = new Messages(this.log, this.ids, this.clock);
-    this.assignments = new ModelAssignments({
-      db: this.database.db,
-      log: this.log,
-      board: this.board,
-      ids: this.ids,
-      clock: this.clock,
-      catalog: options.models,
-      defaults: options.defaults,
-    });
-    for (const { target, model } of this.assignments.staleTurnAssignments()) {
-      const name = JSON.stringify(redactSecrets(model).text);
-      console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
-    }
-    this.system =
-      this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
-      this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
-    const finalization = options.finalization;
-    const finish =
-      finalization === undefined
-        ? undefined
-        : new WorkerFinalizer({
-            board: this.board,
-            log: this.log,
-            ids: this.ids,
-            repo: options.repo,
-            messages: this.messages,
-            workspace: finalization.workspace,
-            systemActorId: this.system.id,
-            git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
-          });
-    this.#recovery =
-      finish?.recover().catch(() => {
-        console.error("Worker finalization recovery remains pending.");
-      }) ?? Promise.resolve();
-    const workers: WorkerGateway =
-      options.workers ??
-      (finish === undefined || finalization === undefined
-        ? unconnectedWorkers
-        : new BuiltinWorkers({
-            board: this.board,
-            log: this.log,
-            ids: this.ids,
-            clock: this.clock,
-            connector: this.connector,
-            workspace: finalization.workspace,
-            finalizer: finish,
-          }));
-    this.#workers = workers;
-    // A fresh database has nothing for a startup scan to reconcile. Any
-    // existing reservations must be classified before event-driven draining.
-    this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
-    this.#resumeWorker =
-      finish === undefined
-        ? undefined
-        : async (project, issue, branch) => {
-            const remote = await hostCall(() =>
-              this.#repo.branchHead(projectRepo(project), branch),
-            );
-            const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
-            return {
-              ...(remote === null ? {} : { resumeFrom: remote }),
-              ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
-            };
-          };
-    this.tools = new ToolRunner(
-      this.log,
-      this.board,
-      createHandlers({
+    this.database = openDatabase(options.databasePath, { engineLease: true });
+    try {
+      this.log = new EventLog(this.database, this.ids, this.clock);
+      this.board = new Board(this.database.db, this.log, this.ids, this.clock);
+      this.messages = new Messages(this.log, this.ids, this.clock);
+      this.assignments = new ModelAssignments({
+        db: this.database.db,
         log: this.log,
         board: this.board,
-        messages: this.messages,
-        assignments: this.assignments,
         ids: this.ids,
-        systemActorId: this.system.id,
-        workers,
-        resumeWorker: this.#resumeWorker,
-        dispatchCanSend: this.#dispatchCanSend,
-        dispatchBootId: this.#dispatchBootId,
-        workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
-        repo: options.repo,
-        external: options.external,
-      }),
-    );
-    const moveDeps = {
-      log: this.log,
-      board: this.board,
-      tools: this.tools,
-      models: this.connector,
-      assignments: this.assignments,
-      maxSteps: options.maxSteps ?? 8,
-    };
-    this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
-      this.log,
-    );
-    const detachRecovery =
-      finish === undefined
-        ? undefined
-        : this.log.subscribe(({ line }) => {
-            let cleanup: Promise<void>;
-            if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
-              cleanup = finish.cleanupClosed(line.payload.issueId);
-            } else if (
-              line.type === "session.finalized" &&
-              line.actor.kind === "worker" &&
-              typeof line.payload.sessionId === "string"
-            ) {
-              cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
-            } else return;
-            const task = cleanup
-              .catch(() => {
-                console.error("Retained Worker cleanup remains pending.");
-              })
-              .finally(() => this.#cleanup.delete(task));
-            this.#cleanup.add(task);
-          });
-    const detachDispatch = this.log.subscribe(({ line }) => {
-      if (
-        line.type === "session.finalized" ||
-        (line.type === "session.updated" && changesDrainReadiness(line.payload.state))
-      )
-        this.#requestDrain();
-    });
-    const detachWorkerReady = workers.onReady?.(() => {
-      void this.recoverBoardDispatches().catch(() => {
-        console.error("The engine could not resume Worker dispatch recovery.");
+        clock: this.clock,
+        catalog: options.models,
+        defaults: options.defaults,
       });
-    });
-    this.#detach = () => {
-      this.#dispatchClosed = true;
-      detachWorkerReady?.();
-      detachDispatch();
-      detachRouter();
-      detachRecovery?.();
-    };
+      for (const { target, model } of this.assignments.staleTurnAssignments()) {
+        const name = JSON.stringify(redactSecrets(model).text);
+        console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
+      }
+      this.system =
+        this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
+        this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+      const finalization = options.finalization;
+      const finish =
+        finalization === undefined
+          ? undefined
+          : new WorkerFinalizer({
+              board: this.board,
+              log: this.log,
+              ids: this.ids,
+              repo: options.repo,
+              messages: this.messages,
+              workspace: finalization.workspace,
+              systemActorId: this.system.id,
+              git:
+                "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
+            });
+      this.#recovery =
+        finish?.recover().catch(() => {
+          console.error("Worker finalization recovery remains pending.");
+        }) ?? Promise.resolve();
+      const workers: WorkerGateway =
+        options.workers ??
+        (finish === undefined || finalization === undefined
+          ? unconnectedWorkers
+          : new BuiltinWorkers({
+              board: this.board,
+              log: this.log,
+              ids: this.ids,
+              clock: this.clock,
+              connector: this.connector,
+              workspace: finalization.workspace,
+              finalizer: finish,
+            }));
+      this.#workers = workers;
+      // A fresh database has nothing for a startup scan to reconcile. Any
+      // existing reservations must be classified before event-driven draining.
+      this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
+      this.#dispatchReservationsScanned = this.#dispatchRecovered;
+      this.#resumeWorker =
+        finish === undefined
+          ? undefined
+          : async (project, issue, branch) => {
+              const remote = await hostCall(() =>
+                this.#repo.branchHead(projectRepo(project), branch),
+              );
+              const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
+              return {
+                ...(remote === null ? {} : { resumeFrom: remote }),
+                ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
+              };
+            };
+      this.tools = new ToolRunner(
+        this.log,
+        this.board,
+        createHandlers({
+          log: this.log,
+          board: this.board,
+          messages: this.messages,
+          assignments: this.assignments,
+          ids: this.ids,
+          systemActorId: this.system.id,
+          workers,
+          resumeWorker: this.#resumeWorker,
+          dispatchCanSend: this.#dispatchCanSend,
+          dispatchBootId: this.#dispatchBootId,
+          workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
+          repo: options.repo,
+          external: options.external,
+        }),
+      );
+      const moveDeps = {
+        log: this.log,
+        board: this.board,
+        tools: this.tools,
+        models: this.connector,
+        assignments: this.assignments,
+        maxSteps: options.maxSteps ?? 8,
+      };
+      this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
+      const detachRouter = new Router(
+        this.board,
+        this.scheduler,
+        options.maxAgentChain ?? 20,
+      ).attach(this.log);
+      const detachRecovery =
+        finish === undefined
+          ? undefined
+          : this.log.subscribe(({ line }) => {
+              let cleanup: Promise<void>;
+              if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
+                cleanup = finish.cleanupClosed(line.payload.issueId);
+              } else if (
+                line.type === "session.finalized" &&
+                line.actor.kind === "worker" &&
+                typeof line.payload.sessionId === "string"
+              ) {
+                cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
+              } else return;
+              const task = cleanup
+                .catch(() => {
+                  console.error("Retained Worker cleanup remains pending.");
+                })
+                .finally(() => this.#cleanup.delete(task));
+              this.#cleanup.add(task);
+            });
+      const detachDispatch = this.log.subscribe(({ line }) => {
+        if (
+          line.type === "session.finalized" ||
+          (line.type === "session.updated" && changesDrainReadiness(line.payload.state))
+        )
+          this.#requestDrain();
+      });
+      const detachWorkerReady = workers.onReady?.(() => {
+        void this.recoverBoardDispatches().catch(() => {
+          console.error("The engine could not resume Worker dispatch recovery.");
+        });
+      });
+      this.#detach = () => {
+        this.#dispatchClosed = true;
+        detachWorkerReady?.();
+        detachDispatch();
+        detachRouter();
+        detachRecovery?.();
+      };
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
   }
 
   // Setup
@@ -337,27 +352,52 @@ export class Engine {
       resumeWorker: this.#resumeWorker,
       dispatchBootId: this.#dispatchBootId,
       dispatchCanSend: this.#dispatchCanSend,
+      dispatchRecoverySignal: this.#dispatchRecoveryAbort.signal,
     };
   }
 
   async recoverBoardDispatches(): Promise<void> {
     if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-    if (!this.#dispatchRecovered || this.#dispatchRecovery !== undefined) {
+    if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {
+      clearTimeout(this.#dispatchRecoveryTimer);
+      this.#dispatchRecoveryTimer = undefined;
       this.#dispatchRecovery ??= (async () => {
         await this.#recovery;
         if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-        const settled = await recoverInterruptedBoardDispatches(this.boardCalls);
-        if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-        this.#dispatchRecovered = true;
-        await recoverReservedBoardDispatches(this.boardCalls);
-      })().finally(() => {
-        this.#dispatchRecovery = undefined;
-      });
+        if (!this.#dispatchRecovered) {
+          const settled = await recoverInterruptedBoardDispatches(this.boardCalls);
+          if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+          this.#dispatchRecovered = true;
+        }
+        this.#dispatchReservationsScanned = await recoverReservedBoardDispatches(this.boardCalls);
+      })()
+        .catch(() => {
+          if (!this.#dispatchClosed)
+            console.error("The engine could not resume Worker dispatch recovery.");
+        })
+        .finally(() => {
+          this.#dispatchRecovery = undefined;
+          if (!this.#dispatchReservationsScanned) this.#scheduleDispatchRecovery();
+        });
       await this.#dispatchRecovery;
     }
     if (!this.#dispatchRecovered) return;
     this.#requestDrain();
     await this.#drain;
+  }
+
+  #scheduleDispatchRecovery(): void {
+    if (this.#dispatchClosed || this.#workers.isReady?.() === false || this.#dispatchRecoveryTimer)
+      return;
+    this.#dispatchRecoveryTimer = setTimeout(() => {
+      this.#dispatchRecoveryTimer = undefined;
+      void this.recoverBoardDispatches();
+    }, this.#dispatchRecoveryBackoff);
+    this.#dispatchRecoveryTimer.unref();
+    this.#dispatchRecoveryBackoff = Math.min(
+      this.#dispatchRecoveryBackoff * 2,
+      DISPATCH_RECOVERY_RETRY_MAX_MS,
+    );
   }
 
   #requestDrain(): void {
@@ -633,7 +673,10 @@ export class Engine {
 
   close(): void {
     this.#detach();
-    this.database.sqlite.close();
+    this.#dispatchRecoveryAbort.abort();
+    clearTimeout(this.#dispatchRecoveryTimer);
+    this.#dispatchRecoveryTimer = undefined;
+    this.database.close();
   }
 }
 

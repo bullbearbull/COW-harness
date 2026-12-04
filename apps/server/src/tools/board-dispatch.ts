@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
@@ -16,13 +17,16 @@ type Mode = "original" | "retry" | "startup" | "drain";
 // Short, bounded retries apply only before a durable send can be observed.
 const CLAIM_BACKOFF_MS = [20, 40] as const;
 
-function startUnknownPrompt(sessionId: string): DispatchOutcome {
+function undeliveredStartPrompt(sessionId: string, start: "unknown" | "failed"): DispatchOutcome {
   return {
     status: "failed",
     sessionId,
     error: {
       code: "conflict",
-      message: "The Worker start could not be confirmed; the queued directive was not delivered.",
+      message:
+        start === "unknown"
+          ? "The Worker start could not be confirmed; the queued directive was not delivered."
+          : "The Worker did not start; the queued directive was not delivered.",
     },
   };
 }
@@ -98,7 +102,7 @@ function finish(
   deps: WorkerCallDeps,
   row: BoardDispatchRow,
   phase: "reserved" | "sending",
-  outcome: DispatchOutcome,
+  proposed: DispatchOutcome,
   post: NonNullable<ReturnType<typeof originalPost>>,
   reason?: string,
 ) {
@@ -106,6 +110,15 @@ function finish(
   const { issue, meta } = post;
   const ids = { issueId: issue.id, sessionId: row.sessionId };
   log.transaction(() => {
+    // A real Worker activity can arrive before the gateway acknowledgement.
+    // Read durable evidence in this same transaction before ending the lease.
+    const observed =
+      row.recipe.kind === "start" &&
+      proposed.status === "unknown" &&
+      board.getSession(row.sessionId)?.startObserved === true;
+    const outcome: DispatchOutcome = observed
+      ? { status: "started", sessionId: row.sessionId }
+      : proposed;
     if (!board.settleBoardDispatch(row.id, phase, outcome)) return;
     if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
       // This request was never sent: release only its own pending lease.
@@ -117,23 +130,29 @@ function finish(
       if (row.source === "delegate" && reason === "resume_lookup_failed") {
         log.append({ ...meta, type: "session.start_rejected", payload: ids });
       }
-    } else if (reason === "interrupted_send") {
+    } else if (
+      outcome.status === "unknown" &&
+      (row.recipe.kind === "start" || reason === "interrupted_send")
+    ) {
       log.append({
         ...meta,
         type: row.recipe.kind === "start" ? "session.start_unknown" : "session.prompt_unknown",
-        payload: { ...ids, reason },
+        payload: { ...ids, ...(reason === undefined ? {} : { reason }) },
       });
     }
-    if (reason === "start_unknown") {
+    if (reason === "start_unknown" || reason === "start_failed") {
       log.append({
         ...meta,
         type: "session.prompt_undelivered",
         payload: { ...ids, dispatchId: row.id, reason },
       });
     }
-    if (row.recipe.kind === "start" && row.recipe.waits && outcome.status === "unknown") {
-      // Fail closed in the same transaction: never leave known-unsent
-      // follow-ups blocked by a start that can no longer be safely repeated.
+    if (
+      row.recipe.kind === "start" &&
+      (outcome.status === "unknown" || outcome.status === "failed")
+    ) {
+      // Never deliver known-unsent follow-ups without a confirmed start.
+      const why = outcome.status === "unknown" ? "start_unknown" : "start_failed";
       for (const prompt of board.queuedWorkerPrompts(row.sessionId)) {
         const pending = originalPost(deps, prompt);
         if (pending !== undefined)
@@ -141,9 +160,9 @@ function finish(
             deps,
             prompt,
             "reserved",
-            startUnknownPrompt(row.sessionId),
+            undeliveredStartPrompt(row.sessionId, outcome.status),
             pending,
-            "start_unknown",
+            why,
           );
       }
     }
@@ -191,12 +210,12 @@ function unavailable(
     return "missing_worker";
   if (row.recipe.kind === "prompt") {
     if (board.isQueuedWorkerPrompt(row)) {
-      if (board.isQueuedWorkerStartUnconfirmed(session.id)) return "start_unknown";
+      if (board.isWorkerStartUnconfirmed(session.id)) return "start_unknown";
       if (board.hasEarlierQueuedWorkerPrompt(row)) return "wait";
     }
     if (
       !session.startObserved &&
-      (board.hasUnconfirmedQueuedWorkerStart(session.id) ||
+      (board.hasUnconfirmedWorkerStart(session.id) ||
         (mode === "drain" && session.state === "pending"))
     )
       return "wait";
@@ -236,7 +255,11 @@ function unavailable(
   }
   if (
     (request.branch !== null && request.branch !== issue.branch) ||
-    (request.readBranch !== undefined && request.readBranch !== issue.branch)
+    (request.readBranch !== undefined && request.readBranch !== issue.branch) ||
+    (row.recipe.waits &&
+      row.roleId === "explore" &&
+      request.readBranch === undefined &&
+      issue.branch !== null)
   )
     return "changed_branch";
   return undefined;
@@ -257,8 +280,7 @@ async function process(
     if (
       drainSession &&
       deps.board.getBoardDispatch(before.id)?.phase === "settled" &&
-      ((before.recipe.kind === "start" && before.recipe.waits) ||
-        deps.board.isQueuedWorkerPrompt(before))
+      (before.recipe.kind === "start" || deps.board.isQueuedWorkerPrompt(before))
     ) {
       // Completion on any path (including a keyed retry) wakes the next
       // directive for this session, without waiting on unrelated Workers.
@@ -309,7 +331,7 @@ async function processReserved(
   const reason = unavailable(deps, row, post, mode);
   if (reason === "wait") return;
   if (reason === "start_unknown") {
-    finish(deps, row, "reserved", startUnknownPrompt(row.sessionId), post, reason);
+    finish(deps, row, "reserved", undeliveredStartPrompt(row.sessionId, "unknown"), post, reason);
     return;
   }
   if (reason !== undefined) {
@@ -447,10 +469,10 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
     row.phase === "sending" && row.sendingBootId !== deps.dispatchBootId;
   const delay =
     deps.dispatchRetryDelay ??
-    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    ((ms: number) => sleep(ms, undefined, { signal: deps.dispatchRecoverySignal }));
   for (const candidate of board.boardDispatchesToRecover().filter(inherited)) {
     for (let attempt = 0; ; attempt++) {
-      if (deps.workers.isReady?.() === false) return false;
+      if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
       const row = board.getBoardDispatch(candidate.id);
       if (row === undefined || !inherited(row)) break;
       try {
@@ -486,8 +508,9 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
 }
 
 /** Recover known-unsent reservations after the delivery barrier opens. */
-export async function recoverReservedBoardDispatches(deps: WorkerCallDeps): Promise<void> {
+export async function recoverReservedBoardDispatches(deps: WorkerCallDeps): Promise<boolean> {
   for (const row of deps.board.boardDispatchesToRecover()) {
+    if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
     if (row.phase !== "reserved") continue;
     try {
       await process(deps, row, "startup");
@@ -495,6 +518,7 @@ export async function recoverReservedBoardDispatches(deps: WorkerCallDeps): Prom
       console.error("The engine could not recover a board dispatch.");
     }
   }
+  return deps.workers.isReady?.() !== false;
 }
 
 /** A drain only attempts known-unsent queued work, never an uncertain send. */
@@ -558,7 +582,8 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
       delegate,
       deps.dispatchCanSend?.() === false ||
         deps.board.isQueuedWorkerPrompt(delegate) ||
-        deps.board.hasUnconfirmedQueuedWorkerStart(delegate.sessionId),
+        (delegate.recipe.kind === "prompt" &&
+          deps.board.hasUnconfirmedWorkerStart(delegate.sessionId)),
     );
   if (Array.isArray(result.mentionDispatches)) {
     const byMention = new Map(rows.map((row) => [row.mentionId, row]));
@@ -575,7 +600,8 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
               row,
               deps.dispatchCanSend?.() === false ||
                 deps.board.isQueuedWorkerPrompt(row) ||
-                deps.board.hasUnconfirmedQueuedWorkerStart(row.sessionId),
+                (row.recipe.kind === "prompt" &&
+                  deps.board.hasUnconfirmedWorkerStart(row.sessionId)),
             ),
           };
     });

@@ -57,6 +57,7 @@ export interface WorkerCallDeps {
   resumeWorker?: WorkerResume | undefined;
   dispatchRetryDelay?: (ms: number) => Promise<void>;
   dispatchBootId?: string;
+  dispatchRecoverySignal?: AbortSignal;
   dispatchCanSend?: () => boolean;
 }
 
@@ -253,7 +254,7 @@ export function prepareWorkerCall(
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
-    if (board.isQueuedWorkerStartUnconfirmed(plan.sessionId)) {
+    if (board.isWorkerStartUnconfirmed(plan.sessionId)) {
       throw new ToolFailure("conflict", "The Worker start could not be confirmed.");
     }
     const promptMeta = { projectId: row.id, ...changeMeta };
@@ -270,7 +271,7 @@ export function prepareWorkerCall(
         deps.dispatchCanSend?.() === false ||
         board.hasPendingQueuedWorkerPrompt(plan.sessionId) ||
         (board.getSession(plan.sessionId)?.startObserved === false &&
-          board.hasUnconfirmedQueuedWorkerStart(plan.sessionId));
+          board.hasUnconfirmedWorkerStart(plan.sessionId));
       if (waiting)
         persistQueued(
           plan.sessionId,
@@ -443,7 +444,9 @@ async function sendWorkerStart(
           if (request.branch !== null) board.finalizeSession(sessionId, meta);
         });
         if (source === "delegate") log.append({ ...meta, type: "session.start_rejected", payload });
-      } else {
+      } else if (lookup !== undefined) {
+        // Durable board starts reconcile this outcome with late evidence
+        // in the same transaction that writes the dispatch receipt.
         log.append({ ...meta, type: "session.start_unknown", payload });
       }
     } catch (recordingError) {

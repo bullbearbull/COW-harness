@@ -833,7 +833,7 @@ export class Board extends BoardData {
         .set({ startObserved: true })
         .where(eq(t.agentSession.id, sessionId))
         .run();
-      if (this.hasUnknownQueuedWorkerStart(sessionId)) {
+      if (this.hasUnknownWorkerStart(sessionId)) {
         this.#log.append({
           ...meta,
           projectId: issue.projectId,
@@ -1404,7 +1404,7 @@ export class Board extends BoardData {
       .all();
   }
 
-  hasUnconfirmedQueuedWorkerStart(sessionId: string): boolean {
+  hasUnconfirmedWorkerStart(sessionId: string): boolean {
     return (
       this.#db
         .select({ id: t.boardDispatch.id })
@@ -1413,7 +1413,6 @@ export class Board extends BoardData {
           and(
             eq(t.boardDispatch.sessionId, sessionId),
             sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
-            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
             inArray(t.boardDispatch.phase, ["reserved", "sending"]),
           ),
         )
@@ -1421,14 +1420,13 @@ export class Board extends BoardData {
     );
   }
 
-  isQueuedWorkerStartUnconfirmed(sessionId: string): boolean {
+  isWorkerStartUnconfirmed(sessionId: string): boolean {
     return (
-      this.getSession(sessionId)?.startObserved === false &&
-      this.hasUnknownQueuedWorkerStart(sessionId)
+      this.getSession(sessionId)?.startObserved === false && this.hasUnknownWorkerStart(sessionId)
     );
   }
 
-  private hasUnknownQueuedWorkerStart(sessionId: string): boolean {
+  private hasUnknownWorkerStart(sessionId: string): boolean {
     return (
       this.#db
         .select({ id: t.boardDispatch.id })
@@ -1438,7 +1436,6 @@ export class Board extends BoardData {
             eq(t.boardDispatch.sessionId, sessionId),
             eq(t.boardDispatch.phase, "settled"),
             sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
-            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
             sql`json_extract(${t.boardDispatch.outcome}, '$.status') = 'unknown'`,
           ),
         )

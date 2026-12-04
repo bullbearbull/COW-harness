@@ -24,6 +24,32 @@ describe("merging the mentions migration history after main", () => {
     }
   });
 
+  it("uses the new post-id expression index when finding receipts to recover", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(MIGRATIONS.slice(0, 10).join("\n"));
+      db.pragma("user_version = 10");
+      migrate(db);
+      const plan = db
+        .prepare(`
+        EXPLAIN QUERY PLAN SELECT * FROM idempotency
+         WHERE (tool LIKE 'api.issue.create:%' OR tool LIKE 'api.comment.create:%'
+           OR tool LIKE 'tool.issue.create:%' OR tool LIKE 'tool.comment.create:%')
+           AND json_extract(result, '$.boardPostId') = ?
+      `)
+        .all("fixture-post");
+      expect(plan).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            detail: expect.stringContaining("USING INDEX idempotency_board_post"),
+          }),
+        ]),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
   it.each([
     { version: 7, branch: false },
     { version: 7, branch: true },
