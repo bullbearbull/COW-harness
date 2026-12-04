@@ -57,7 +57,9 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
   await write("second.txt", "feature\n");
   const head = await commit("Develop");
   await push("cow/change");
-  const adapter = new LocalGitRepoHost({ repos: { [REPO]: bare } });
+  const reopen = (executable?: string) =>
+    new LocalGitRepoHost({ repos: { [REPO]: bare }, git: executable });
+  const adapter = reopen();
   const open = (title = "Feature") =>
     adapter.openPullRequest({
       repo: REPO,
@@ -66,7 +68,36 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
       title,
       body: "Details",
     });
-  return { adapter, open, base, head, checkout, write, move, commit, push, bareGit };
+  const workGit = (...args: string[]) => git(work, ...args);
+  const wrapper = async (branch: string, sha: string) => {
+    const path = join(directory, "merge-git.mjs");
+    const source = `#!/usr/bin/env node
+import { execFileSync, spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+if (args[2] === "commit-tree") {
+  execFileSync("git", [...args.slice(0, 2), "update-ref", ${JSON.stringify(`refs/heads/${branch}`)}, ${JSON.stringify(sha)}]);
+}
+const result = spawnSync("git", args, { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`;
+    await writeFile(path, source, { mode: 0o700 });
+    return path;
+  };
+  return {
+    adapter,
+    reopen,
+    open,
+    base,
+    head,
+    checkout,
+    write,
+    move,
+    commit,
+    push,
+    bareGit,
+    workGit,
+    wrapper,
+  };
 }
 
 afterEach(async () => {
@@ -112,6 +143,10 @@ describe("local git repo host", () => {
       error: { code: "not_found" },
     });
     await expect(f.adapter.pullRequestStatus(REPO, 1)).resolves.toMatchObject({
+      headSha: moved,
+      mergeable: null,
+    });
+    await expect(f.reopen().pullRequestStatus(REPO, 1)).resolves.toMatchObject({
       headSha: moved,
       mergeable: null,
     });
@@ -164,6 +199,85 @@ describe("local git repo host", () => {
       error: { code: "conflict", message: "The pull request head changed; nothing was merged." },
     });
     await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
+  });
+
+  it.each(["head", "base"] as const)(
+    "keeps the PR open when its %s moves during a merge",
+    async (moving) => {
+      const f = await fixture();
+      const opened = await f.open();
+      if (moving === "base") await f.checkout("main");
+      await f.write("advance.txt", "another normal commit\n");
+      const advance = await f.commit("Advance branch");
+      await f.push("cow/pending");
+      const branch = moving === "head" ? "cow/change" : "main";
+      const adapter = f.reopen(await f.wrapper(branch, advance));
+      await expect(
+        adapter.mergePullRequest({
+          repo: REPO,
+          pr: opened.number,
+          headSha: f.head,
+          method: "squash",
+        }),
+      ).rejects.toMatchObject({
+        error: {
+          code: "conflict",
+          message:
+            moving === "head"
+              ? "The pull request head changed; nothing was merged."
+              : "The base branch moved; try again.",
+        },
+      });
+      await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(
+        moving === "head" ? f.base : advance,
+      );
+      await expect(f.reopen().pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
+        state: "open",
+        headSha: moving === "head" ? advance : f.head,
+      });
+    },
+  );
+
+  it("reloads numbered and merged pull requests from Git without worktree files", async () => {
+    const f = await fixture();
+    const first = await f.open();
+    const second = f.reopen();
+    await expect(second.pullRequestStatus(REPO, first.number)).resolves.toMatchObject({
+      state: "open",
+      headSha: f.head,
+    });
+    await expect(
+      second.openPullRequest({
+        repo: REPO,
+        base: "main",
+        head: "cow/change",
+        title: "Second",
+        body: "Details",
+      }),
+    ).resolves.toMatchObject({ number: 2 });
+    const { sha } = await second.mergePullRequest({
+      repo: REPO,
+      pr: first.number,
+      headSha: f.head,
+      method: "squash",
+    });
+    await second.deleteBranch({ repo: REPO, branch: "cow/change", sha: f.head });
+    const third = f.reopen();
+    await expect(third.branchHead(REPO, "main")).resolves.toBe(sha);
+    await expect(third.pullRequestStatus(REPO, first.number)).resolves.toMatchObject({
+      state: "merged",
+      headSha: f.head,
+      mergeable: null,
+    });
+    await expect(third.pullRequestStatus(REPO, 2)).resolves.toMatchObject({
+      state: "open",
+      headSha: f.head,
+      mergeable: null,
+    });
+    expect(await f.bareGit("for-each-ref", "--format=%(refname)", "refs/cow")).toBe(
+      "refs/cow/pull-requests",
+    );
+    expect(await f.workGit("status", "--porcelain", "--untracked-files=all")).toBe("");
   });
 
   it("reports conflicting changes without moving the base", async () => {

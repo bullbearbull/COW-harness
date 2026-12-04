@@ -17,6 +17,7 @@ type Method = "GET" | "POST" | "PUT";
 const UPDATE_REFS =
   "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 const GITHUB_API = "https://api.github.com";
+const TIMEOUT_STATUSES = new Set([408, 504, 522, 524]);
 
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
 const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
@@ -77,19 +78,17 @@ async function tryJson(response: Response): Promise<unknown> {
 export class GitHubRepoHost implements RepoHost {
   private readonly token: string;
   private readonly apiUrl: string;
-  private readonly graphqlUrl: string;
+  private readonly graphqlUrl: string | undefined;
   private readonly apiVersion: string;
   private readonly timeoutMs: number;
   private readonly fetcher: typeof fetch;
 
   constructor(options: GitHubOptions) {
     const apiUrl = (options.apiUrl ?? GITHUB_API).replace(/\/+$/, "");
-    if (apiUrl !== GITHUB_API && !options.graphqlUrl?.trim()) {
-      throw new RepoHostError("invalid_input", "A custom GitHub API URL requires a GraphQL URL.");
-    }
     this.token = options.token;
     this.apiUrl = apiUrl;
-    this.graphqlUrl = options.graphqlUrl ?? `${GITHUB_API}/graphql`;
+    this.graphqlUrl =
+      options.graphqlUrl?.trim() || (apiUrl === GITHUB_API ? `${GITHUB_API}/graphql` : undefined);
     this.apiVersion = options.apiVersion ?? "2022-11-28";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetcher = options.fetch ?? globalThis.fetch;
@@ -253,6 +252,12 @@ export class GitHubRepoHost implements RepoHost {
     const prefix = repoPath(input.repo);
     validateBranch(input.branch);
     validateSha(input.sha);
+    if (!this.graphqlUrl) {
+      throw new RepoHostError(
+        "invalid_input",
+        "A custom GitHub API URL requires a GraphQL URL to delete a branch.",
+      );
+    }
     const repositoryId = str(obj(await this.rest(prefix)).node_id);
     const variables = {
       input: {
@@ -268,27 +273,46 @@ export class GitHubRepoHost implements RepoHost {
     };
     let detail = "";
     let outcomeUnknown = true;
+    let timedOut = false;
     try {
       const response = await this.request(this.graphqlUrl, "POST", {
         query: UPDATE_REFS,
         variables,
       });
-      if (response.status !== 200) outcomeUnknown = false;
-      const value = obj(await tryJson(response));
-      const errors = value.errors == null ? [] : list(value.errors);
-      if (errors.length > 0) {
-        outcomeUnknown = false;
-        detail = this.detail(obj(errors[0]).message);
-      } else if (response.status === 200) {
-        obj(obj(value.data).updateRefs);
-        return;
+      if (TIMEOUT_STATUSES.has(response.status)) {
+        timedOut = true;
+      } else {
+        if (response.status !== 200) outcomeUnknown = false;
+        const value = obj(await tryJson(response));
+        const errors = value.errors == null ? [] : list(value.errors);
+        if (errors.length > 0) {
+          outcomeUnknown = false;
+          detail = this.detail(obj(errors[0]).message);
+        } else if (response.status === 200) {
+          obj(obj(value.data).updateRefs);
+          return;
+        }
       }
     } catch (error) {
       if (!(error instanceof RepoHostError)) throw error;
+      timedOut ||= error.error.code === "timeout";
       detail = this.detail(error.message);
     }
-    const current = await this.branchHead(input.repo, input.branch);
+    const unknownTimeout = () =>
+      new RepoHostError(
+        "timeout",
+        "The GitHub branch deletion timed out; its outcome is unknown.",
+        true,
+      );
+    let current: string | null;
+    try {
+      current = await this.branchHead(input.repo, input.branch);
+    } catch (error) {
+      if (timedOut && error instanceof RepoHostError) throw unknownTimeout();
+      throw error;
+    }
     if (current === null && outcomeUnknown) return;
+    if (timedOut) throw unknownTimeout();
     if (current !== input.sha) throw new RepoHostError("conflict", BRANCH_CHANGED);
     throw new RepoHostError(
       "upstream",

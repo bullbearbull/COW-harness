@@ -164,6 +164,8 @@ describe("GitHub repo host", () => {
     ["timeout", () => new DOMException("Request timed out", "TimeoutError")],
     ["transport failure", () => new TypeError("Connection lost")],
     ["unparseable body", () => new Response("incomplete")],
+    ["gateway timeout", () => new Response("Gateway Timeout", { status: 504 })],
+    ["edge timeout", () => json({ errors: [{ message: "Timed out" }] }, { status: 524 })],
     ["missing mutation payload", () => json({ data: { updateRefs: null } })],
   ] as const)("accepts an absent ref after an unknown outcome (%s)", async (_label, response) => {
     const { adapter, fetch } = host(
@@ -195,21 +197,45 @@ describe("GitHub repo host", () => {
     ).rejects.toMatchObject({ error: { code: "conflict" } });
   });
 
-  it("requires a GraphQL URL with a custom API URL before issuing requests", () => {
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    expect(
-      () =>
-        new GitHubRepoHost({ token: TOKEN, apiUrl: "https://git.example.invalid/api/v3", fetch }),
-    ).toThrow(
-      expect.objectContaining({
-        error: {
-          code: "invalid_input",
-          message: expect.not.stringContaining(TOKEN),
-          retryable: false,
-        },
-      }),
+  it.each([
+    ["still present", () => commitRef(HEAD)],
+    ["at a different revision", () => commitRef(BASE)],
+    ["lookup failed", () => new Response("Unavailable", { status: 503 })],
+  ])("reports an unknown outcome when deletion timed out and the ref is %s", async (_, ref) => {
+    const { adapter, fetch } = host(
+      json({ node_id: "repository-id" }),
+      new Response("Upstream timed out", { status: 504 }),
+      ref(),
     );
-    expect(fetch).not.toHaveBeenCalled();
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "timeout",
+        message: expect.stringContaining("outcome is unknown"),
+        retryable: true,
+      },
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads a custom REST endpoint without GraphQL and requires it only for deletion", async () => {
+    const apiUrl = "https://git.example.invalid/api/v3";
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(commitRef(HEAD));
+    const adapter = new GitHubRepoHost({ token: TOKEN, apiUrl, fetch });
+    await expect(adapter.branchHead(REPO, "cow/change")).resolves.toBe(HEAD);
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: expect.not.stringContaining(TOKEN),
+        retryable: false,
+      },
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      `${apiUrl}/repos/${REPO}/git/ref/heads/cow/change`,
+    ]);
   });
 
   it("uses the provided GraphQL URL with a custom REST API URL", async () => {
