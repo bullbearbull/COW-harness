@@ -109,12 +109,16 @@ interface DecisionAnswer { decisionId: Id; chosen: number }
 
 ```ts
 type GuardedAction =
-  | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: "squash" }  // 병합 방식은 검토 필요(02의 R7)
+  | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: MergeMethod }
   | { type: "branch.delete"; repo: string; branch: string; sha: string }
   | { type: "message.external"; channel: string; to: string[]; body: string };
+
+// 프로젝트 설정에서 허용한 방식만 쓴다. 기본은 squash 하나다(02의 R7).
+type MergeMethod = "squash" | "merge" | "rebase";
 ```
 
 - 카드 하나에 답은 한 번이다. `principal`만 답할 수 있다.
+- `pr.merge`의 `method`는 프로젝트 설정이 허용한 방식이어야 한다. 엔진은 카드를 올릴 때 확인해 허용 밖이면 `decision_request`를 `invalid_input`으로 거부하고, 실행 직전에 다시 확인한다.
 - 사람이 `executes: true`인 선택지를 고르면 Orchestrator가 `decision_execute`를 부른다. 엔진은 실행 직전에 상태를 다시 본다. `pr.merge`는 PR의 지금 head가 `headSha`와 다르면 실행하지 않고, 카드에 그 사실을 남긴다. Orchestrator는 새 head로 카드를 다시 올린다.
 - 사람이 카드 대신 말로 답해도 `GuardedAction`은 실행되지 않는다. 말이 허락인지는 엔진이 확인할 수 없으므로, 되돌릴 수 없는 일은 카드 선택으로만 한다. Orchestrator는 사람에게 열린 카드에서 고르도록 안내한다.
 - Orchestrator는 답을 기다리는 동안 되돌릴 수 있는 일(브랜치, 초안 PR, 파일 수정)은 추천안대로 계속한다.
@@ -146,8 +150,8 @@ type GuardedAction =
 | `request_thread(text, citeMessageIds?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |
 | `board_query(filter)` | 게시판을 읽는다 | 예 |
-| `worker_list()` | Worker 목록, 능력, 한도, 지금 쓸 수 있는지 | 예 |
-| `worker_call(issueId, workerId, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. 같은 Worker의 열린 세션이 있으면 그 세션에 `prompt`로 들어간다. 브랜치에 쓰는 Worker는 브랜치에 쓰는 다른 Worker의 세션이 열려 있으면 `conflict`다. 브랜치에 쓰지 않는 Worker는 `branchSlug`를 받지 않고(넘기면 `invalid_input`), 다른 세션과 함께 열린다. `branchSlug`는 이슈에 묶기 전에 경계 검사를 거치고, 걸리면 `invalid_input`이다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다. 브랜치에 쓰는 열린 세션이 없을 때 브랜치에 쓰는 다른 Worker를 부르면 넘기기다. 엔진이 이전 브랜치의 원격 head에서 새 Worker의 접두어로 새 브랜치를 만든다(P2) | 예 |
+| `role_list()` | 역할 목록. 역할마다 배정된 모델과 effort, 이번 호출에 고를 수 있는 모델과 effort, 한도, 지금 쓸 수 있는지 | 예 |
+| `worker_call(issueId, role, model?, effort?, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. `model`과 `effort`를 비우면 새 세션은 역할의 배정값을 쓰고, 열린 세션에 들어갈 때는 그 세션의 값을 그대로 쓴다. 넘기면 사람이 그 역할에 허용한 범위(04의 1절) 안이어야 하고, 밖이면 `forbidden`이다. 같은 역할의 열린 세션이 있으면 그 세션에 `prompt`로 들어가고, 그 세션과 다른 모델이나 effort를 넘기면 `conflict`다. 브랜치에 쓰지 않는 역할은 `branchSlug`를 받지 않고(넘기면 `invalid_input`), 다른 세션과 함께 열린다. `branchSlug`는 이슈의 첫 worker 호출에서만 쓴다. 이슈에 묶기 전에 경계 검사를 거치고, 걸리면 `invalid_input`이다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다. 넘기기는 같은 브랜치에서 이어 간다(P2) | 예 |
 | `worker_prompt(sessionId, text)`, `worker_cancel(sessionId, reason)` | 세션에 말을 더하거나 멈춘다 | 예 |
 | `repo_branch_verify(repo, branch, base, allowedPaths)` | 원격 head, 커밋, 바뀐 파일, 범위 밖 파일, 경계 검사 결과 | 예 |
 | `checks_run(repo, ref, profile)` | 확인 명령을 돌린다. 명령마다 종료 코드와 출력 끝부분 | 예 |
@@ -157,11 +161,11 @@ type GuardedAction =
 | `decision_execute(decisionId)` | 사람이 고른 카드의 `GuardedAction`을 실행한다 | 아니오, P1 |
 | `memory_read(subject?)`, `memory_write(subject, content)` | 기억을 읽고 쓴다 | 예 |
 
-`worker_call`의 `reason`은 이 Worker를 고른 이유다. 이벤트 기록에 남아서, 나중에 배분을 돌아볼 때 쓴다.
+`worker_call`의 `reason`에는 일의 난이도 판단과, 그 역할·모델·effort를 고른 이유를 적는다(02의 R16). 이벤트 기록에 남아서, 나중에 배분을 돌아볼 때 쓴다.
 
 ### Worker
 
-Worker는 하네스 도구를 직접 부르지 않는다. 프로세스 Worker는 자기 도구(파일, 터미널)를 쓰고, 엔진은 ACP 권한 요청으로 그것을 허락하거나 막는다. 원격·수동 Worker는 게시판 API로 활동과 결과를 남긴다. 자세한 내용은 04에 있다.
+Worker는 위의 하네스 도구를 부르지 않는다. 역할별 도구 묶음(04의 1절)만 쓰고, 도구 호출마다 엔진 정책을 거친 뒤 러너에서 실행된다(search의 웹 검색은 엔진이 부른다). 활동과 결과는 엔진이 게시판에 남긴다. 자세한 내용은 04의 4절에 있고, 다음 버전의 바깥 에이전트는 04의 8절을 따른다.
 
 ## 6. 도구 결과와 오류
 
