@@ -534,9 +534,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             model: session.model ?? "", // none on sessions recorded before roles
             ...(session.effort === null ? {} : { effort: session.effort }),
             state: session.state as SessionState,
-            // 02 P2: the engine records no finalization yet, so a finished
-            // branch-writing session keeps holding the branch.
-            finalized: false,
+            // 02 P2: a finished branch-writing session holds the branch until
+            // its finalization record is written (04 §4 step 5).
+            finalized: session.finalizedAt !== null,
           })),
         },
         {
@@ -558,6 +558,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const changeMeta = meta(call);
 
       if (plan.kind === "prompt") {
+        // 05 §1: the open session must belong to the actor that now holds the
+        // role, so the directive never reaches a Worker that was replaced.
+        if (board.getSession(plan.sessionId)?.workerId !== worker.id) {
+          throw new ToolFailure(
+            "conflict",
+            "The open session of this role belongs to a Worker that no longer holds the role.",
+          );
+        }
         log.transaction(() =>
           board.addComment({ issueId: issue.id, body: input.directive }, changeMeta),
         );
@@ -617,7 +625,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
           });
         } catch (error) {
-          board.setSessionState(session.id, "error", { ...changeMeta, projectId: row.id });
+          const sessionMeta = { ...changeMeta, projectId: row.id };
+          log.transaction(() => {
+            board.setSessionState(session.id, "error", sessionMeta);
+            // 04 §4 step 5: a Worker that never started has nothing to push,
+            // so its finalization record is written now and frees the branch.
+            if (writes) board.finalizeSession(session.id, sessionMeta);
+          });
           throw error;
         }
       }

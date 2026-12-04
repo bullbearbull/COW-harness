@@ -442,6 +442,43 @@ describe("worker_call", () => {
     expect(s.workers.prompted).toEqual([{ sessionId: first.sessionId, text: "Also add a test." }]);
   });
 
+  it("does not prompt an open session held by a Worker that no longer has the role", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const meta = { actor: call.agent, trust: "relay" as const, threadId: call.threadId };
+    const replaced = s.engine.board.createActor({
+      kind: "worker",
+      handle: "legacy-coder",
+      displayName: "Old Coder",
+    });
+    const comment = s.engine.board.addComment({ issueId, body: directive }, meta);
+    s.engine.board.createSession(
+      {
+        issueId,
+        workerId: replaced.id,
+        roleId: "worker",
+        model: "test-model",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: comment.id,
+        writes: true,
+        branch: null,
+        state: "active",
+      },
+      meta,
+    );
+    const error = await fails(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "Also add a test.",
+      reason: "Same role.",
+    });
+    expect(error.code).toBe("conflict");
+    expect(s.workers.prompted).toEqual([]);
+    expect(s.engine.board.listComments(issueId)).toHaveLength(1);
+  });
+
   it("keeps one writing session per issue and lets other roles read alongside", async () => {
     const s = setup();
     const { call } = await openThread(s);
@@ -574,6 +611,31 @@ describe("worker_call", () => {
     expect(error.code).toBe("upstream");
     const [session] = s.engine.board.listSessions(issueId);
     expect(session?.state).toBe("error");
+  });
+
+  it("frees the branch for the next call when the Worker cannot start", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    s.workers.failNext = true;
+    await fails(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      branchSlug: "fix-export",
+      reason: "It writes code.",
+    });
+    const [failed] = s.engine.board.listSessions(issueId);
+    expect(failed?.finalizedAt).not.toBeNull();
+    const retry = await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      reason: "Try again.",
+    });
+    expect(retry).toMatchObject({ kind: "open", branch: "cow/fix-export", queued: false });
+    expect(retry).not.toHaveProperty("wait");
+    expect(s.workers.started).toHaveLength(1);
   });
 
   it("keeps the issue unchanged when a keyed call cannot create its session", async () => {

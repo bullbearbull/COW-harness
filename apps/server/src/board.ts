@@ -440,6 +440,7 @@ export class Board {
           writes: input.writes,
           branch: input.branch,
           headSha: null,
+          finalizedAt: null,
           result: null,
           createdAt: now,
           updatedAt: now,
@@ -489,6 +490,29 @@ export class Board {
         sessionId: id,
         issueId: before.issueId,
         state: { from: before.state, to: state },
+      });
+    });
+  }
+
+  /**
+   * 04 §4 step 5, 02 P2: the finalization record of a branch-writing session,
+   * which releases the issue's branch. It is written once.
+   */
+  finalizeSession(id: string, meta: ChangeMeta & { projectId: string }) {
+    this.#log.transaction(() => {
+      const before = this.getSession(id);
+      if (before === undefined) throw new Error("session disappeared");
+      if (before.finalizedAt !== null) return;
+      const now = this.#clock.iso();
+      this.#db
+        .update(t.agentSession)
+        .set({ finalizedAt: now, updatedAt: now })
+        .where(eq(t.agentSession.id, id))
+        .run();
+      this.#event("session.finalized", meta.projectId, meta, {
+        sessionId: id,
+        issueId: before.issueId,
+        headSha: before.headSha,
       });
     });
   }

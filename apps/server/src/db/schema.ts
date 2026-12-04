@@ -96,6 +96,8 @@ export const agentSession = sqliteTable("agent_session", {
   writes: integer("writes", { mode: "boolean" }).notNull(),
   branch: text("branch"),
   headSha: text("head_sha"),
+  /** 04 §4 step 5: when the finalization record that releases the branch was written. */
+  finalizedAt: text("finalized_at"),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
