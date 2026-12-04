@@ -10,6 +10,7 @@ import { isGeneration, isRunnerSessionId, validateGeneration } from "./generatio
 export interface WorkspacesOptions {
   root: string;
   git?: string;
+  guardedGitTimeoutMs?: number;
   identity?: { name: string; email: string };
 }
 
@@ -157,7 +158,7 @@ function execute(
   cwd: string,
   home: string,
   args: string[],
-  opts?: { maxBuffer?: number; allowTruncated?: boolean },
+  opts?: { maxBuffer?: number; allowTruncated?: boolean; timeoutMs?: number },
 ) {
   return new Promise<GitExecution>((resolve, reject) => {
     execFile(
@@ -175,6 +176,9 @@ function execute(
       ],
       {
         cwd,
+        ...(opts?.timeoutMs === undefined
+          ? {}
+          : { timeout: opts.timeoutMs, killSignal: "SIGKILL" as const }),
         encoding: "buffer",
         env: {
           PATH: process.env.PATH ?? "",
@@ -194,6 +198,10 @@ function execute(
           errorCode(error) === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
         ) {
           resolve({ stdout, truncated: true });
+        } else if (opts?.timeoutMs !== undefined && error.killed && error.signal === "SIGKILL") {
+          reject(
+            new RunnerError("timeout", "The guarded workspace Git operation timed out.", true),
+          );
         } else {
           reject(new RunnerError("upstream", "The workspace Git operation failed."));
         }
@@ -242,6 +250,7 @@ export class Workspaces {
   readonly identity: { name: string; email: string };
   private readonly root: string;
   private readonly program: string;
+  private readonly guardedGitTimeoutMs: number;
 
   constructor(options: WorkspacesOptions) {
     if (!path.isAbsolute(options.root)) {
@@ -249,6 +258,7 @@ export class Workspaces {
     }
     this.root = options.root;
     this.program = options.git ?? "git";
+    this.guardedGitTimeoutMs = options.guardedGitTimeoutMs ?? 4_000;
     this.identity = options.identity ?? defaultIdentity;
   }
 
@@ -294,6 +304,7 @@ export class Workspaces {
     options?: {
       maxBuffer?: number;
       allowTruncated?: boolean;
+      timeoutMs?: number;
     },
   ) {
     return execute(this.program, cwd, this.homePath(issueId), args, options);
@@ -302,9 +313,12 @@ export class Workspaces {
   async runWorktreeGit(
     issueId: string,
     args: string[],
-    options?: { maxBuffer?: number; allowTruncated?: boolean },
+    options?: { maxBuffer?: number; allowTruncated?: boolean; guarded?: boolean },
   ): Promise<GitExecution> {
-    return this.git(issueId, await this.requireWorktree(issueId), args, options);
+    return this.git(issueId, await this.requireWorktree(issueId), args, {
+      ...options,
+      ...(options?.guarded ? { timeoutMs: this.guardedGitTimeoutMs } : {}),
+    });
   }
 
   async requireWorktree(
@@ -563,15 +577,19 @@ export class Workspaces {
   }
 
   async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
-    const { stdout } = await this.runWorktreeGit(issueId, [
-      ...(includeIgnored ? ["--no-optional-locks"] : []),
-      "status",
-      ...(includeIgnored ? ["--ignored"] : []),
-      "--porcelain=v2",
-      "-z",
-      "--untracked-files=all",
-      "--branch",
-    ]);
+    const { stdout } = await this.runWorktreeGit(
+      issueId,
+      [
+        ...(includeIgnored ? ["--no-optional-locks"] : []),
+        "status",
+        ...(includeIgnored ? ["--ignored"] : []),
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--branch",
+      ],
+      { guarded: includeIgnored },
+    );
     return parseStatus(stdout);
   }
 

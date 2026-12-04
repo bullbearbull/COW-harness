@@ -1,4 +1,4 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -11,7 +11,7 @@ const readToken = "second-placeholder-fixture-value";
 const issueId = "iss_read";
 const sessionId = "ses_read";
 
-async function fixture(readEnabled = false) {
+async function fixture(readEnabled = false, timeoutFixture = false) {
   const { root } = await temp();
   const workspaces = new Workspaces({ root });
   const bare = await workspaces.ensureRepo(issueId, "sha1");
@@ -30,9 +30,17 @@ async function fixture(readEnabled = false) {
   git(bare, "worktree", "add", "--detach", work, head);
 
   // Use the real request handler without a socket or a live runner service.
+  let guardedWorkspaces = workspaces;
+  if (timeoutFixture) {
+    const program = path.join(root, "slow-git");
+    await writeFile(program, "#!/bin/sh\nexec sleep 10\n");
+    await chmod(program, 0o700);
+    guardedWorkspaces = new Workspaces({ root, git: program, guardedGitTimeoutMs: 40 });
+  }
+  const tracker = new ProcessTracker();
   const handle = createRunnerHandler({
-    workspaces,
-    tracker: new ProcessTracker(),
+    workspaces: guardedWorkspaces,
+    tracker,
     token,
     ...(readEnabled ? { readToken } : {}),
     commandPath: path.dirname(process.execPath),
@@ -69,6 +77,7 @@ async function fixture(readEnabled = false) {
     head,
     root,
     work,
+    tracker,
     reader: new RunnerClient({
       baseUrl: "https://runner.example.invalid",
       token: readToken,
@@ -78,6 +87,57 @@ async function fixture(readEnabled = false) {
 }
 
 describe("guarded detached checkout reads", () => {
+  it("fails closed while a reaped command's tracked group is alive or unverifiable", async () => {
+    const { client, tracker, head, work } = await fixture();
+    const realGuard = tracker.requireStoppedWorkspaceGroups.bind(tracker);
+    const gid = 424242;
+    tracker.bindWorkspace(sessionId, work);
+    tracker.track(sessionId, gid);
+    const survivor = { pid: gid + 1, ppid: 1, pgrp: gid, start: "42", state: "S" };
+    const snapshot = vi
+      .fn<() => Promise<Map<number, typeof survivor>>>()
+      .mockResolvedValueOnce(new Map([[survivor.pid, survivor]]))
+      .mockRejectedValueOnce(new Error("unverifiable process table"))
+      .mockResolvedValue(new Map());
+    const groupExists = vi
+      .fn<(_group: number) => boolean>()
+      .mockReturnValueOnce(true)
+      .mockReturnValue(false);
+    vi.spyOn(tracker, "requireStoppedWorkspaceGroups").mockImplementation((workspace) =>
+      realGuard(workspace, snapshot, groupExists),
+    );
+    const call = {
+      issueId,
+      sessionId,
+      tool: "git_status" as const,
+      input: {},
+      expectedDetachedHead: head,
+    };
+    await expect(client.call(call)).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(client.call(call)).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(client.call(call)).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(client.call(call)).resolves.toMatchObject({ detachedHead: head });
+    expect(snapshot).toHaveBeenCalledTimes(6);
+    expect(groupExists.mock.calls).toEqual([[gid], [gid]]);
+  });
+
+  it("clears the issue queue after a guarded Git subprocess times out", async () => {
+    const { client, head } = await fixture(false, true);
+    const call = {
+      issueId,
+      sessionId,
+      tool: "git_status" as const,
+      input: {},
+      expectedDetachedHead: head,
+    };
+    await expect(client.call(call)).rejects.toMatchObject({
+      error: { code: "timeout", retryable: true },
+    });
+    await expect(client.call(call)).rejects.toMatchObject({
+      error: { code: "timeout", retryable: true },
+    });
+  });
+
   it("advertises and proves the requested detached SHA, and leaves normal reads compatible", async () => {
     const { client, head } = await fixture();
     const call = { issueId, sessionId, tool: "read_file" as const, input: { path: "readme.txt" } };

@@ -38,9 +38,10 @@ Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
 Compose opts both sides into non-loopback HTTP with
 `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose, configure the runner
-URL and read token together when Worker writes are off; the server never falls
-back to the full token in that mode. With no runner client, omit the URL and
-both runner credentials on the API server. Prefer HTTPS for a remote link.
+URL and read token together to enable guarded reads. The server never reads or
+uses the full token, regardless of the write setting. A URL without a read
+token leaves runner reads disabled with `missing_read_credential` in health.
+Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
 Keep both ports off public interfaces unless a corresponding access design
 has been approved. For the UI/API, use a TLS-terminating proxy before exposing
 the loopback service beyond its host.
@@ -65,16 +66,16 @@ A read-only Worker can use a clean detached checkout that a trusted operator
 has already provisioned for that issue inside the runner volume. It must match
 the branch head returned by the repository host, and must have no changes,
 untracked files, or ignored files. Prepare it before dispatch. A guarded
-read is rejected while a runner command's child is still running in that
-workspace. Keep the runner exclusive to the engine and trusted provisioner,
+read is rejected while a runner command or its tracked process group is
+alive or the group cannot be verified. Guarded Git subprocesses are timed out
+so a stalled Git operation releases the issue queue. Keep the runner exclusive to the engine and trusted provisioner,
 and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
 The runner HTTP API does not clone, fetch, push, or exchange bundles.
 `COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
-A separate writes-enabled server configuration requires the full runner
-credential and still refuses write sessions until the runner supports
+The server refuses write sessions regardless of that flag until it supports
 cancelable preparation, exact session ownership, independent process
-verification, and archive-based finalization.
+verification, and archive-based finalization. The flag does not change credential selection.
 
 Prefer prebuilt or offline inputs. If outbound access is approved, use a
 separate, restricted egress network or proxy in a deployment override rather

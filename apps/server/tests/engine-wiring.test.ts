@@ -50,20 +50,14 @@ afterEach(() => {
 describe("runner startup wiring", () => {
   it("allows the absent runner, rejects a partial or invalid pair, and opts into private HTTP explicitly", () => {
     expect(configureRunner({})).toEqual({ client: undefined, probe: undefined, writes: false });
-    for (const env of [
-      { COW_RUNNER_TOKEN: RUNNER_TOKEN },
-      { COW_RUNNER_URL: runnerEnv.COW_RUNNER_URL },
-    ]) {
-      expect(() => configureRunner(env)).toThrow("must be set together");
-    }
+    const unreadable = Object.defineProperty({}, "COW_RUNNER_TOKEN", {
+      get() {
+        throw new Error("The API must not read the full credential.");
+      },
+    });
+    expect(configureRunner(unreadable).client).toBeUndefined();
     expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: "too short" })).toThrow(
       "24",
-    );
-    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: "" })).toThrow(
-      "COW_RUNNER_READ_TOKEN must be set together",
-    );
-    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: RUNNER_TOKEN })).toThrow(
-      "must differ",
     );
     expect(() =>
       configureRunner({
@@ -86,7 +80,27 @@ describe("runner startup wiring", () => {
     );
   });
 
-  it.each([false, true])("selects only the expected bearer (write opt-in: %s)", async (writes) => {
+  it("starts without a read credential and reports a safe disabled reason", async () => {
+    const env = Object.defineProperty(
+      { COW_RUNNER_URL: runnerEnv.COW_RUNNER_URL, COW_WORKER_WRITES: "1" },
+      "COW_RUNNER_TOKEN",
+      {
+        get() {
+          throw new Error("The API must not read the full credential.");
+        },
+      },
+    );
+    const request = vi.fn<typeof globalThis.fetch>();
+    const { client, probe } = configureRunner(env, request);
+    expect(client).toBeUndefined();
+    await expect(probe?.()).resolves.toEqual({
+      status: "unavailable",
+      reason: "missing_read_credential",
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("selects only the read bearer (write opt-in: %s)", async (writes) => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
       Response.json({ result: {}, detachedHead: HEAD }),
     );
@@ -105,7 +119,7 @@ describe("runner startup wiring", () => {
       `${runnerEnv.COW_RUNNER_URL}/v1/tools/git_status`,
       expect.objectContaining({
         headers: expect.objectContaining({
-          authorization: `Bearer ${writes ? RUNNER_TOKEN : READ_TOKEN}`,
+          authorization: `Bearer ${READ_TOKEN}`,
         }),
       }),
     );

@@ -24,7 +24,7 @@ const READ_TOOLS = new Set<WorkerToolName>([
 export type RunnerHealth =
   | { status: "not_configured" }
   | { status: "ready"; readOnlyWorkspaces: boolean }
-  | { status: "unavailable"; reason: "timeout" | "probe_failed" };
+  | { status: "unavailable"; reason: "timeout" | "probe_failed" | "missing_read_credential" };
 
 type Scope = { issueId: string; head?: string };
 
@@ -32,19 +32,20 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   const writes = flag(env, "COW_WORKER_WRITES");
   const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
   const baseUrl = env.COW_RUNNER_URL;
-  const fullToken = env.COW_RUNNER_TOKEN;
-  const readToken = env.COW_RUNNER_READ_TOKEN;
-  if (!baseUrl && !fullToken && !readToken) return { client: undefined, probe: undefined, writes };
-  const tokenName = writes ? "COW_RUNNER_TOKEN" : "COW_RUNNER_READ_TOKEN";
-  const token = writes ? fullToken : readToken;
-  if (!baseUrl || !token) {
-    throw new Error(`COW_RUNNER_URL and ${tokenName} must be set together.`);
+  const token = env.COW_RUNNER_READ_TOKEN;
+  if (!baseUrl) return { client: undefined, probe: undefined, writes };
+  if (!token?.trim()) {
+    return {
+      client: undefined,
+      probe: async (): Promise<RunnerHealth> => ({
+        status: "unavailable",
+        reason: "missing_read_credential",
+      }),
+      writes,
+    };
   }
   if (!/^[!-~]{24,}$/u.test(token)) {
-    throw new Error(`${tokenName} must be at least 24 visible ASCII characters.`);
-  }
-  if (readToken && readToken === fullToken) {
-    throw new Error("COW_RUNNER_READ_TOKEN must differ from COW_RUNNER_TOKEN.");
+    throw new Error("COW_RUNNER_READ_TOKEN must be at least 24 visible ASCII characters.");
   }
   const options = { baseUrl, token, allowPrivateNetwork, fetch };
   try {

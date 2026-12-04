@@ -265,19 +265,29 @@ export function createRunnerHandler({
             maxResults: optionalNumber(input.maxResults),
           });
         case "git_status":
-          return gitStatus(workspaces, issueId);
+          return gitStatus(workspaces, issueId, expected !== undefined);
         case "git_diff":
-          return gitDiff(workspaces, issueId, {
-            staged: optionalBoolean(input.staged),
-            paths: optionalStrings(input.paths),
-          });
+          return gitDiff(
+            workspaces,
+            issueId,
+            {
+              staged: optionalBoolean(input.staged),
+              paths: optionalStrings(input.paths),
+            },
+            expected !== undefined,
+          );
         case "git_commit":
           return gitCommit(workspaces, issueId, {
             message: requiredString(input.message),
             paths: optionalStrings(input.paths),
           });
         case "git_log":
-          return gitLog(workspaces, issueId, { max: optionalNumber(input.max) });
+          return gitLog(
+            workspaces,
+            issueId,
+            { max: optionalNumber(input.max) },
+            expected !== undefined,
+          );
       }
     };
     // Admitted file and Git operations finish before removal can enter this queue.
@@ -289,6 +299,7 @@ export function createRunnerHandler({
         // The check and read share admission with workspace mutations. The only
         // supported provisioner is a trusted operator who does not edit live
         // worktrees outside the runner's queue.
+        await tracker.requireStoppedWorkspaceGroups(workspaces.worktreePath(issueId));
         const checkout = await workspaces.status(issueId, true);
         if (checkout.branch !== null || checkout.head !== expected || !checkout.clean) {
           throw new RunnerError("conflict", "The exact clean detached checkout is not available.");
