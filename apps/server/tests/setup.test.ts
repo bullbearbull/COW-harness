@@ -1,0 +1,269 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createApi } from "../src/api/app.js";
+import type { SetupOptions } from "../src/api/setup.js";
+import {
+  ModelCatalogConfig,
+  modelCatalog,
+  providerCredentialStatus,
+} from "../src/models/providers.js";
+import { setup } from "./helpers.js";
+
+const OWNER_TOKEN = "example-owner-token";
+const OTHER_TOKEN = "example-other-token";
+const engines: ReturnType<typeof setup>["engine"][] = [];
+
+afterEach(() => {
+  for (const engine of engines.splice(0)) engine.close();
+});
+
+function fixture(options: SetupOptions = {}, engineOptions?: Parameters<typeof setup>[0]) {
+  const s = setup(engineOptions);
+  engines.push(s.engine);
+  const outsider = s.engine.addPerson({ handle: "outsider", displayName: "Another account" });
+  const app = createApi(s.engine, {
+    tokens: [
+      { token: OWNER_TOKEN, personId: s.ownerId },
+      { token: OTHER_TOKEN, personId: outsider.id },
+    ],
+    setup: options,
+  });
+  return {
+    ...s,
+    app,
+    outsider,
+    status: `/api/setup/status?projectId=${s.projectId}`,
+    owner: `/api/projects/${s.projectId}/setup/owner`,
+    repo: `/api/projects/${s.projectId}/setup/repository`,
+  };
+}
+
+function request(token = OWNER_TOKEN, body?: object): RequestInit {
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  return body === undefined ? { headers } : { headers, method: "PUT", body: JSON.stringify(body) };
+}
+
+describe("first-run API", () => {
+  it("requires a token and checks ownership before either reading status or saving fields", async () => {
+    const probe = vi.fn(async () => "a".repeat(40));
+    const s = fixture({ branchHead: probe });
+    expect((await s.app.request(s.status)).status).toBe(401);
+    expect((await s.app.request(s.status, request(OTHER_TOKEN))).status).toBe(403);
+    expect((await s.app.request("/api/setup/status", request(OTHER_TOKEN))).status).toBe(404);
+    expect((await s.app.request("/api/setup/status", request())).status).toBe(200);
+    expect(
+      (await s.app.request(s.owner, request(OTHER_TOKEN, { displayName: "New name" }))).status,
+    ).toBe(403);
+    expect(
+      (await s.app.request(s.repo, request(OTHER_TOKEN, { repo: "org/demo", baseBranch: "main" })))
+        .status,
+    ).toBe(403);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("reports the first incomplete step, updates status, and preserves unrelated project settings", async () => {
+    let present = false;
+    const probe = vi.fn(async () => "a".repeat(40));
+    const s = fixture({
+      branchHead: probe,
+      credentialStatus: () => [{ envName: "DEMO_KEY", present }],
+    });
+    const project = s.engine.createProject({
+      key: "DEMO",
+      name: "Demo",
+      ownerId: s.ownerId,
+      settings: { branchTemplate: "work/<slug>" },
+    });
+    const status = `/api/setup/status?projectId=${project.id}`;
+    expect(await (await s.app.request(status, request())).json()).toMatchObject({
+      steps: { owner: true, repository: false, providers: false, assignments: false },
+      nextStep: "repository",
+    });
+    const saved = await s.app.request(
+      `/api/projects/${project.id}/setup/repository`,
+      request(OWNER_TOKEN, { repo: "org/demo", baseBranch: "release/next" }),
+    );
+    expect(saved.status).toBe(200);
+    expect(probe).toHaveBeenCalledExactlyOnceWith("org/demo", "release/next");
+    expect(s.engine.board.getProject(project.id)?.settings).toEqual({
+      repo: "org/demo",
+      baseBranch: "release/next",
+      branchTemplate: "work/<slug>",
+    });
+    expect(await (await s.app.request(status, request())).json()).toMatchObject({
+      repository: { repo: "org/demo", baseBranch: "release/next" },
+      nextStep: "providers",
+    });
+    present = true;
+    expect(await (await s.app.request(status, request())).json()).toMatchObject({
+      nextStep: "assignments",
+    });
+    const modelResponse = await s.app.request(`/api/projects/${project.id}/model-assignments`, {
+      headers: { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" },
+      method: "POST",
+      body: JSON.stringify({ change: { scope: "one", target: "worker", model: "coordinator" } }),
+    });
+    expect(modelResponse.status).toBe(200);
+    expect(await (await s.app.request(status, request())).json()).toMatchObject({
+      steps: { owner: true, repository: true, providers: true, assignments: true },
+      nextStep: null,
+    });
+  });
+
+  it("keeps assignments incomplete while a configured role points to a model with a missing key", async () => {
+    const configs = ModelCatalogConfig.parse({
+      missing: { adapter: "anthropic", modelId: "first", apiKeyEnv: "MISSING_KEY" },
+      present: { adapter: "anthropic", modelId: "second", apiKeyEnv: "PRESENT_KEY" },
+    });
+    const env = { PRESENT_KEY: ["fixture", "key"].join("-") };
+    const fakeFetch = vi.fn<typeof fetch>();
+    const s = fixture(
+      { credentialStatus: () => providerCredentialStatus(configs, env) },
+      {
+        models: modelCatalog(configs, { env, fetch: fakeFetch }),
+        defaults: { coordinator: "missing", orchestrator: "present" },
+      },
+    );
+    s.engine.board.setProjectRepository(s.projectId, { repo: "org/demo", baseBranch: "main" });
+    s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+      scope: "one",
+      target: "worker",
+      model: "present",
+    });
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      nextStep: "assignments",
+      steps: { assignments: false, providers: true },
+      workerRoleConfigured: true,
+    });
+    const catalog = await s.app.request(`/api/projects/${s.projectId}/models`, request());
+    expect(await catalog.json()).toMatchObject({
+      models: [
+        { name: "missing", available: false, unavailableReason: "missing_api_key" },
+        { name: "present", available: true },
+      ],
+    });
+    s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+      scope: "one",
+      target: "coordinator",
+      model: "present",
+    });
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      nextStep: null,
+    });
+    expect(fakeFetch).not.toHaveBeenCalled();
+  });
+
+  it("allows updating only the owner's display name and never echoes unexpected fields", async () => {
+    const s = fixture();
+    s.engine.board.setPersonDisplayName(s.ownerId, "");
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      steps: { owner: false },
+      nextStep: "owner",
+    });
+    const saved = await s.app.request(
+      s.owner,
+      request(OWNER_TOKEN, { displayName: "  Workspace owner  " }),
+    );
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ displayName: "Workspace owner" });
+    expect(s.engine.board.getActor(s.ownerId)?.displayName).toBe("Workspace owner");
+    const invalid = await s.app.request(
+      s.owner,
+      request(OWNER_TOKEN, { displayName: "A name", ["secret-" + "field"]: "secret-value" }),
+    );
+    expect(invalid.status).toBe(400);
+    expect(await invalid.text()).not.toContain("secret");
+    expect(s.engine.board.getActor(s.ownerId)?.displayName).toBe("Workspace owner");
+  });
+
+  it("exposes just credential env names and presence, with no values or extra metadata", async () => {
+    const fakeValue = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+    const s = fixture({
+      credentialStatus: () => [
+        { envName: "DEMO_KEY", present: true, rawValue: fakeValue, length: fakeValue.length },
+        { envName: "MISSING_KEY", present: false },
+        { envName: "not a variable", present: true },
+        { envName: "COW_OWNER_TOKEN", present: true },
+      ],
+    });
+    const response = await s.app.request(s.status, request());
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const text = await response.text();
+    expect(text).not.toContain(fakeValue);
+    expect(JSON.parse(text)).toMatchObject({ steps: { providers: true } });
+    expect(JSON.parse(text).providers).toEqual([
+      { envName: "DEMO_KEY", present: true },
+      { envName: "MISSING_KEY", present: false },
+    ]);
+  });
+
+  it("derives only effective catalog apiKeyEnv names and presence without loading a provider", () => {
+    const configs = ModelCatalogConfig.parse({
+      first: { adapter: "anthropic", modelId: "first" },
+      same: { adapter: "anthropic", modelId: "second" },
+      custom: { adapter: "openai-compatible", modelId: "text", apiKeyEnv: "custom_Key" },
+      blank: { adapter: "openai-compatible", modelId: "text", apiKeyEnv: "BLANK_KEY" },
+      keyless: { adapter: "llamacpp", modelId: "local" },
+    });
+    const value = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+    expect(
+      providerCredentialStatus(configs, { ANTHROPIC_API_KEY: value, BLANK_KEY: "  " }),
+    ).toEqual([
+      { envName: "ANTHROPIC_API_KEY", present: true },
+      { envName: "BLANK_KEY", present: false },
+      { envName: "custom_Key", present: false },
+    ]);
+  });
+
+  it("reports the host is not connected and does not save when the reader has not been wired", async () => {
+    const s = fixture();
+    const response = await s.app.request(
+      s.repo,
+      request(OWNER_TOKEN, { repo: "org/demo", baseBranch: "main" }),
+    );
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      error: { message: expect.stringContaining("not connected yet") },
+    });
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+  });
+
+  it("does not change repository settings when the branch is missing or verification throws", async () => {
+    const fakeValue = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+    const probe = vi
+      .fn<NonNullable<SetupOptions["branchHead"]>>()
+      .mockResolvedValueOnce("a".repeat(40))
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error(fakeValue))
+      .mockResolvedValueOnce("not a commit");
+    const s = fixture({ branchHead: probe });
+    const save = (baseBranch: string) =>
+      s.app.request(s.repo, request(OWNER_TOKEN, { repo: "org/demo", baseBranch }));
+    expect((await save("main")).status).toBe(200);
+    expect((await save("missing")).status).toBe(404);
+    const error = await save("network");
+    expect(error.status).toBe(502);
+    expect(await error.text()).not.toContain(fakeValue);
+    expect((await save("malformed")).status).toBe(502);
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({
+      repo: "org/demo",
+      baseBranch: "main",
+    });
+  });
+
+  it("rejects credentials, untrusted repository addresses, and invalid refs before the read", async () => {
+    const probe = vi.fn(async () => "a".repeat(40));
+    const s = fixture({ branchHead: probe });
+    for (const invalid of [
+      { repo: "org/demo", baseBranch: "main", token: "not a valid field" },
+      { repo: "https://example.test/org/demo", baseBranch: "main" },
+      { repo: "org/..", baseBranch: "main" },
+      { repo: "org/demo", baseBranch: "release/../main" },
+      { repo: "org/demo", baseBranch: "refs/heads/main" },
+      { repo: "org/demo", baseBranch: "wrong.lock" },
+    ]) {
+      expect((await s.app.request(s.repo, request(OWNER_TOKEN, invalid))).status).toBe(400);
+    }
+    expect(probe).not.toHaveBeenCalled();
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+  });
+});

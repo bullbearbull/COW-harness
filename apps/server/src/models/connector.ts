@@ -10,6 +10,7 @@ import {
   type ToolSet,
 } from "ai";
 import type { Clock } from "../clock.js";
+import { missingProviderKeyError } from "./credentials.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -23,6 +24,7 @@ export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
+  unavailableReason?: "missing_api_key";
   /** Masks the exact configured credential without exposing it to the connector. */
   maskCredential?: (text: string) => string;
   /** Without a price the connector records tokens but no cost. */
@@ -109,6 +111,10 @@ export class ModelConnector {
     return Object.hasOwn(this.#entries, name);
   }
 
+  isAvailable(name: string): boolean {
+    return this.has(name) && this.#entries[name]?.unavailableReason === undefined;
+  }
+
   supportsEffort(name: string): boolean {
     return this.has(name) && this.#entries[name]?.effort === true;
   }
@@ -123,6 +129,10 @@ export class ModelConnector {
         adapter: entry.adapter ?? entry.model.provider,
         local: entry.local ?? false,
         effort: entry.effort === true,
+        available: entry.unavailableReason === undefined,
+        ...(entry.unavailableReason === undefined
+          ? {}
+          : { unavailableReason: entry.unavailableReason }),
         ...(entry.price === undefined ? {} : { price: entry.price }),
       }));
   }
@@ -145,6 +155,7 @@ export class ModelConnector {
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     try {
+      if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       await (request.workerGenerate ?? generateText)({
         model: entry.model,
         ...(effort === null ? {} : { reasoning: effort }),

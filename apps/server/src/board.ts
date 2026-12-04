@@ -129,6 +129,18 @@ export class Board extends BoardData {
     return this.#db.select().from(t.actor).where(eq(t.actor.id, id)).get();
   }
 
+  setPersonDisplayName(id: string, displayName: string): void {
+    const person = this.#db
+      .update(t.actor)
+      .set({ displayName })
+      .where(and(eq(t.actor.id, id), eq(t.actor.kind, "human")))
+      .returning({ id: t.actor.id })
+      .get();
+    if (person === undefined) {
+      throw new ToolFailure("not_found", "The project owner was not found.");
+    }
+  }
+
   /** 05 §1. A Worker is one role, and its handle is the role id. */
   getWorkerByRole(role: RoleId): ActorRow | undefined {
     return this.#db
@@ -178,6 +190,18 @@ export class Board extends BoardData {
 
   getProject(id: string): ProjectRow | undefined {
     return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
+  }
+
+  setProjectRepository(id: string, repository: { repo: string; baseBranch: string }): void {
+    this.#log.transaction(() => {
+      const project = this.getProject(id);
+      if (project === undefined) throw new ToolFailure("not_found", "The project was not found.");
+      this.#db
+        .update(t.project)
+        .set({ settings: { ...project.settings, ...repository } })
+        .where(eq(t.project.id, id))
+        .run();
+    });
   }
 
   listProjects(): ProjectRow[] {

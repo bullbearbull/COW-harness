@@ -2,7 +2,6 @@ import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
-import { isReservedServerSecretEnv } from "../settings.js";
 import {
   getAdapter,
   KEY_TRANSPORT_ERROR,
@@ -10,6 +9,12 @@ import {
   providerBaseURL,
 } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
+import {
+  type CredentialEnvironment,
+  credentialEnvError,
+  missingProviderKeyError,
+  readModelKey,
+} from "./credentials.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -20,11 +25,10 @@ const Price = z.strictObject({
 });
 
 const BaseURL = z.url().refine((value) => providerBaseURL(value) !== undefined);
-const RESERVED_KEY_ERROR = "apiKeyEnv must refer to a dedicated model key.";
-const ApiKeyEnv = z
-  .string()
-  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
-  .refine((name) => !isReservedServerSecretEnv(name), RESERVED_KEY_ERROR);
+const ApiKeyEnv = z.string().superRefine((name, ctx) => {
+  const error = credentialEnvError(name);
+  if (error !== undefined) ctx.addIssue({ code: "custom", message: error });
+});
 const Options = {
   baseURL: BaseURL.optional(),
   apiKeyEnv: ApiKeyEnv.optional(),
@@ -55,8 +59,30 @@ export const ModelConfig = z.union([AdapterModelConfig, LegacyModelConfig]);
 export type ModelConfig = z.infer<typeof ModelConfig>;
 export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConfig);
 
+export interface ProviderCredentialStatus {
+  envName: string;
+  present: boolean;
+}
+
+/** The same variable selection as the catalog, projected to names and booleans only. */
+export function providerCredentialStatus(
+  configs: Readonly<Record<string, ModelConfig>>,
+  env: CredentialEnvironment = process.env,
+): ProviderCredentialStatus[] {
+  const names = new Set<string>();
+  for (const config of Object.values(configs)) {
+    const adapter = getAdapter("adapter" in config ? config.adapter : config.provider);
+    const envName = config.apiKeyEnv ?? adapter?.apiKeyEnv;
+    if (envName !== undefined && credentialEnvError(envName) === undefined) names.add(envName);
+  }
+  return [...names].sort().map((envName) => ({
+    envName,
+    present: readModelKey(envName, env) !== undefined,
+  }));
+}
+
 interface CatalogOptions {
-  env?: Readonly<Record<string, string | undefined>>;
+  env?: CredentialEnvironment;
   fetch?: typeof fetch;
 }
 
@@ -81,21 +107,32 @@ function modelEntry(
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
-  if (keyEnv !== undefined && isReservedServerSecretEnv(keyEnv)) {
-    throw new Error(RESERVED_KEY_ERROR);
+  if (keyEnv !== undefined) {
+    const error = credentialEnvError(keyEnv);
+    if (error !== undefined) throw new Error(error);
   }
-  const apiKey =
-    keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
-  if (keyEnv !== undefined && !apiKey && (!local || config.apiKeyEnv !== undefined)) {
-    throw new Error(`Model "${name}" needs the environment variable ${keyEnv}.`);
-  }
 
   const legacyBaseURL =
     "provider" in config && config.provider === "anthropic" ? env.ANTHROPIC_BASE_URL : undefined;
   const base = providerBaseURL(config.baseURL ?? legacyBaseURL ?? adapter.defaultBaseURL);
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
-  if (apiKey && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
+  if (keyEnv !== undefined && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
+
+  const apiKey = readModelKey(keyEnv, env);
+  const metadata = {
+    adapter: adapter.id,
+    local,
+    effort: config.effort ?? adapter.capabilities.reasoningEffort,
+    ...(config.price === undefined ? {} : { price: config.price }),
+  };
+  if (keyEnv !== undefined && apiKey === undefined) {
+    return {
+      ...metadata,
+      model: missingKeyModel(legacyCompatible ? config.name : adapter.id, modelId),
+      unavailableReason: "missing_api_key",
+    };
+  }
 
   const baseURL = base.href.replace(/\/$/, "");
   const providerFetch: typeof fetch | undefined = apiKey
@@ -122,11 +159,24 @@ function modelEntry(
         })(modelId);
 
   return {
+    ...metadata,
     model,
-    adapter: adapter.id,
-    local,
-    effort: config.effort ?? adapter.capabilities.reasoningEffort,
-    ...(config.price === undefined ? {} : { price: config.price }),
     ...(apiKey ? { maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>") } : {}),
+  };
+}
+
+// Missing credentials never construct a live SDK provider. Direct SDK callers
+// as well as the engine's connector fail locally for generation and streaming.
+function missingKeyModel(provider: string, modelId: string): ModelEntry["model"] {
+  const refuse = async (): Promise<never> => {
+    throw missingProviderKeyError();
+  };
+  return {
+    specificationVersion: "v4",
+    provider,
+    modelId,
+    supportedUrls: {},
+    doGenerate: refuse,
+    doStream: refuse,
   };
 }

@@ -141,6 +141,7 @@ describe("HTTP API", () => {
           modelId: "scripted",
           adapter: "test",
           local: false,
+          available: true,
           effort: false,
         },
         {
@@ -149,6 +150,7 @@ describe("HTTP API", () => {
           modelId: "scripted",
           adapter: "test",
           local: false,
+          available: true,
           effort: false,
         },
       ],

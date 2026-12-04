@@ -9,6 +9,7 @@ import type {
   ModelGroup,
   ProviderAccount,
 } from "./models";
+import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
 
 export interface Connection {
@@ -45,6 +46,22 @@ export class ApiClient {
     private readonly connection: Connection,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
+
+  setupStatus(signal?: AbortSignal): Promise<SetupStatus> {
+    return this.request(
+      `/api/setup/status?projectId=${encodeURIComponent(this.connection.projectId)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  saveOwnerName(displayName: string): Promise<{ displayName: string }> {
+    return this.request(this.projectEndpoint("/setup/owner"), { displayName }, undefined, "PUT");
+  }
+
+  saveRepository(settings: RepositorySettings): Promise<RepositorySettings> {
+    return this.request(this.projectEndpoint("/setup/repository"), settings, undefined, "PUT");
+  }
 
   postChat(text: string): Promise<MessageReceipt> {
     return this.request(`${projectPath(this.connection)}/chat`, { text });

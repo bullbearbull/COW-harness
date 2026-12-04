@@ -127,3 +127,17 @@ fieldset label {
 .table-scroll label {
   display: grid;
 }
+
+.setup-steps {
+  padding-inline-start: 1.5rem;
+}
+
+.setup-steps [aria-current="step"] {
+  font-weight: 700;
+}
+
+.setup-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}

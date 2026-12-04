@@ -10,6 +10,7 @@ import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
+import { SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
@@ -73,7 +74,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   }
 
   return connection ? (
-    <Workspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
+    <ConnectedWorkspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
     <ConnectForm onConnect={connect} initialError={error} />
   );
@@ -85,8 +86,22 @@ interface WorkspaceProps {
   onDisconnect: () => void;
 }
 
-function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
+function ConnectedWorkspace(props: WorkspaceProps) {
+  const { connection, fetchImpl, onDisconnect } = props;
   const api = useMemo(() => new ApiClient(connection, fetchImpl), [connection, fetchImpl]);
+  return (
+    <SetupGate api={api} onDisconnect={onDisconnect}>
+      <Workspace {...props} api={api} />
+    </SetupGate>
+  );
+}
+
+function Workspace({
+  connection,
+  fetchImpl,
+  onDisconnect,
+  api,
+}: WorkspaceProps & { api: ApiClient }) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });

@@ -1,0 +1,204 @@
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { App } from "../src/App";
+import type { AssignmentRow, CatalogModel } from "../src/api/models";
+import { SETUP_STEPS, type SetupStatus } from "../src/api/setup";
+import { COMPLETE_SETUP, PROJECT } from "./fixtures";
+
+const PROJECT_API = `/api/projects/${PROJECT}`;
+const STATUS_API = `/api/setup/status?projectId=${PROJECT}`;
+const MODELS: CatalogModel[] = [
+  { name: "Example", effort: false, provider: "demo", modelId: "one" },
+  { name: "Second", effort: true, provider: "demo", modelId: "two" },
+];
+
+beforeEach(() => {
+  sessionStorage.clear();
+  sessionStorage.setItem(
+    "cow.connection",
+    JSON.stringify({ baseUrl: "", token: "example-token", projectId: PROJECT }),
+  );
+});
+afterEach(cleanup);
+
+function fake(setup: SetupStatus) {
+  let data = structuredClone(setup);
+  const targets: AssignmentRow["target"][] = setup.workerRoleConfigured
+    ? ["coordinator", "orchestrator", "worker"]
+    : ["coordinator", "orchestrator"];
+  let assignments: AssignmentRow[] = targets.map((target) => ({
+    target,
+    model: target === "worker" && !setup.steps.assignments ? "Missing" : "Example",
+    effort: null,
+    effortSupported: false,
+    registered: target !== "worker" || setup.steps.assignments,
+    changedBy: null,
+    changedAt: null,
+  }));
+
+  function update(patch: Partial<SetupStatus["steps"]>, updates: Partial<SetupStatus> = {}) {
+    const steps = { ...data.steps, ...patch };
+    data = { ...data, ...updates, steps, nextStep: SETUP_STEPS.find((key) => !steps[key]) ?? null };
+  }
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const path = String(input);
+    if (path === STATUS_API) return Response.json(data);
+    if (path === `${PROJECT_API}/setup/owner`) {
+      const owner = JSON.parse(String(init?.body)) as SetupStatus["owner"];
+      update({ owner: true }, { owner });
+      return Response.json(owner);
+    }
+    if (path === `${PROJECT_API}/setup/repository`) {
+      const repository = JSON.parse(String(init?.body)) as SetupStatus["repository"];
+      if (repository?.baseBranch === "host-offline") {
+        return Response.json(
+          {
+            error: {
+              message:
+                "The repository host is not connected yet, so the base branch could not be verified.",
+            },
+          },
+          { status: 502 },
+        );
+      }
+      if (repository?.baseBranch === "missing") {
+        return Response.json({ error: { message: "Branch not found." } }, { status: 404 });
+      }
+      update({ repository: true }, { repository });
+      return Response.json(repository);
+    }
+    if (path === `${PROJECT_API}/models`) return Response.json({ models: MODELS });
+    if (path === `${PROJECT_API}/model-assignments`) {
+      if (init?.method === "POST") {
+        const { change } = JSON.parse(String(init.body));
+        assignments = assignments.map((row) =>
+          row.target === change.target ? { ...row, registered: true, model: change.model } : row,
+        );
+        update({ assignments: assignments.every(({ registered }) => registered) });
+      }
+      return Response.json({ assignments });
+    }
+    if (path === `${PROJECT_API}/threads`) return Response.json({ threads: [] });
+    if (path === `${PROJECT_API}/events`) return new Response(new ReadableStream());
+    return new Response(null, { status: 404 });
+  });
+
+  return {
+    fetchImpl,
+    makeProviderPresent: () => update({ providers: true }, { providers: COMPLETE_SETUP.providers }),
+  };
+}
+
+it("gates the workspace for incomplete setup, starts at the first unfinished step, and can revisit owner", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    repository: null,
+    steps: { ...COMPLETE_SETUP.steps, repository: false },
+    nextStep: "repository",
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "First-run setup" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Repository" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Project chat" })).toBeNull();
+  expect(server.fetchImpl.mock.calls.map(([path]) => path)).toEqual([STATUS_API]);
+  await user.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Owner display name").value).toBe(
+    "Workspace owner",
+  );
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByRole("heading", { name: "Repository" })).toBeTruthy();
+  await user.type(screen.getByLabelText("Repository (owner/name)"), "org/demo");
+  const branch = screen.getByLabelText("Base branch");
+  await user.clear(branch);
+  await user.type(branch, "missing");
+  await user.click(screen.getByRole("button", { name: "Verify and save repository" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Branch not found.");
+  expect(screen.queryByRole("heading", { name: "Project chat" })).toBeNull();
+  await user.clear(branch);
+  await user.type(branch, "main");
+  await user.click(screen.getByRole("button", { name: "Verify and save repository" }));
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+});
+
+it("surfaces an unconnected repository host without advancing to the next step", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    repository: null,
+    steps: { ...COMPLETE_SETUP.steps, repository: false },
+    nextStep: "repository",
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  await user.type(await screen.findByLabelText("Repository (owner/name)"), "org/demo");
+  const branch = screen.getByLabelText("Base branch");
+  await user.clear(branch);
+  await user.type(branch, "host-offline");
+  await user.click(screen.getByRole("button", { name: "Verify and save repository" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("not connected yet");
+  expect(screen.getByRole("heading", { name: "Repository" })).toBeTruthy();
+});
+
+it("shows only credential status, rechecks it, and reuses the Role assignment editor", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    providers: [{ envName: "DEMO_KEY", present: false }],
+    steps: { ...COMPLETE_SETUP.steps, providers: false, assignments: false },
+    nextStep: "providers",
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Model providers" })).toBeTruthy();
+  expect(screen.getByText("DEMO_KEY")).toBeTruthy();
+  expect(screen.getByText(/: Key missing/)).toBeTruthy();
+  expect(screen.getByText(".env")).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Check again" }));
+  expect(screen.getByRole("heading", { name: "Model providers" })).toBeTruthy();
+  server.makeProviderPresent();
+  await user.click(screen.getByRole("button", { name: "Check again" }));
+  expect(await screen.findByRole("heading", { name: "Role assignments" })).toBeTruthy();
+  await user.selectOptions(await screen.findByLabelText("Model for worker"), "Second");
+  await user.click(screen.getByRole("button", { name: "Save worker" }));
+  expect(server.fetchImpl).toHaveBeenCalledWith(
+    `${PROJECT_API}/model-assignments`,
+    expect.objectContaining({
+      method: "POST",
+      body: '{"change":{"scope":"one","target":"worker","model":"Second"}}',
+    }),
+  );
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+});
+
+it("keeps setup incomplete and shows server-registration guidance when there is no Worker role", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    workerRoleConfigured: false,
+    steps: { ...COMPLETE_SETUP.steps, assignments: false },
+    nextStep: "assignments",
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByText(/Worker role configuration required/)).toBeTruthy();
+  expect(screen.getByText("Engine.addWorker")).toBeTruthy();
+  expect(screen.queryByLabelText("Model for worker")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
+  expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "POST")).toBe(false);
+});
+
+it("opens the existing workspace without the wizard when setup is complete", async () => {
+  const server = fake(COMPLETE_SETUP);
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "First-run setup" })).toBeNull();
+});
+
+it("fails closed on a setup-status error and does not start workspace traffic", async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 503 }));
+  render(<App fetchImpl={fetchImpl} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("503");
+  expect(fetchImpl.mock.calls.map(([path]) => path)).toEqual([STATUS_API]);
+  expect(screen.getByRole("button", { name: "Retry setup status" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Project chat" })).toBeNull();
+});
