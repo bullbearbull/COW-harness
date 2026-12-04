@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import { ok, openThread, setup } from "./helpers.js";
+import { fakePullStatus, ok, openThread, setup } from "./helpers.js";
 
-const repo = "owner/repository";
+const repo = "acme/app";
 const approved = "a".repeat(40);
 const current = "b".repeat(40);
 const base = "c".repeat(40);
@@ -110,16 +110,18 @@ describe("merge review API", () => {
       files,
       truncated: true,
     });
-    const status = vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce({
-      headSha: approved,
-      state: "open",
-      mergeable: true,
-      checks: [
-        { name: "Typecheck", status: "completed", conclusion: "success" },
-        { name: "Tests", status: "completed", conclusion: "failure" },
-        { name: "Review", status: "queued", conclusion: null },
-      ],
-    });
+    const status = vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus(repo, 5, {
+        headSha: approved,
+        state: "open",
+        mergeable: true,
+        checks: [
+          { name: "Typecheck", status: "completed", conclusion: "success" },
+          { name: "Tests", status: "completed", conclusion: "failure" },
+          { name: "Review", status: "queued", conclusion: null },
+        ],
+      }),
+    );
     const before = s.engine.log.list().length;
     const response = await s.get();
     expect(response.status).toBe(200);
@@ -160,6 +162,30 @@ describe("merge review API", () => {
     });
     expect(s.repo.merged).toEqual([]);
     expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+  });
+
+  it("does not show a card that completed during host reads as mergeable", async () => {
+    const s = await fixture();
+    s.engine.answerDecision(s.decisionId, s.ownerId, 0);
+    vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus(repo, 5, { headSha: approved, state: "open", mergeable: true }),
+    );
+    vi.spyOn(s.repo, "pullRequestDiff").mockImplementationOnce(async () => {
+      s.engine.board.recordExecution(
+        s.decisionId,
+        { ok: true, detail: { mergeSha: base } },
+        {
+          actor: { kind: "system", id: s.engine.system.id },
+          threadId: s.call.threadId,
+          projectId: s.projectId,
+          trust: "relay",
+        },
+      );
+      return { headSha: approved, baseSha: base, files: [], truncated: false };
+    });
+    const response = await s.get();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ headChanged: false, mergeable: false });
   });
 
   it("reports an answered hold as ineligible even at the approved revision", async () => {
@@ -243,6 +269,36 @@ describe("merge review API", () => {
     const response = await s.get();
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: { code: "conflict", retryable: true } });
+  });
+
+  it("shows reconciliation even when the current review looks mergeable", async () => {
+    const s = await fixture();
+    s.engine.answerDecision(s.decisionId, s.ownerId, 0);
+    vi.spyOn(s.repo, "pullRequestHead").mockResolvedValue(approved);
+    vi.spyOn(s.repo, "mergePullRequest").mockRejectedValueOnce(
+      new ToolFailure("timeout", "Receipt lost."),
+    );
+    const result = await s.engine.tools.run(
+      s.call,
+      "decision_execute",
+      { decisionId: s.decisionId },
+      "tool_reconcile_fixture",
+    );
+    expect(result.ok).toBe(false);
+    vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus(repo, 5, { headSha: approved }),
+    );
+    vi.spyOn(s.repo, "pullRequestDiff").mockResolvedValueOnce({
+      headSha: approved,
+      baseSha: base,
+      files: [],
+      truncated: false,
+    });
+    expect(await (await s.get()).json()).toMatchObject({
+      headChanged: false,
+      reconciliationRequired: true,
+      mergeable: false,
+    });
   });
 
   it("requires the owner before making repository reads and reports missing records", async () => {

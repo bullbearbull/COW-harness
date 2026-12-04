@@ -29,14 +29,25 @@ import {
   ModelAssignments,
 } from "./models/assignments.js";
 import { type ModelCatalog, ModelConnector } from "./models/connector.js";
-import type { ExternalMessenger, RepoHost, WorkerGateway } from "./ports.js";
+import {
+  type ExternalMessenger,
+  type RepoHost,
+  unconnectedWorkers,
+  type WorkerGateway,
+} from "./ports.js";
+import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
-import { prepareWorkerCall } from "./tools/worker-dispatch.js";
+import { prepareWorkerCall, type WorkerResume } from "./tools/worker-dispatch.js";
+import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
+import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
+import { WorkerFinalizer } from "./workers/finalize.js";
+import { BuiltinWorkers } from "./workers/loop.js";
 
-export { BuiltinWorkers } from "./workers/loop.js";
+export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
+export { BuiltinWorkers, EngineGit, WorkerFinalizer };
 
 export interface EngineOptions {
   /** SQLite file, or ":memory:". */
@@ -44,7 +55,11 @@ export interface EngineOptions {
   /** The model for each role; the engine calls them only through its model connector. */
   models: ModelCatalog;
   defaults: AssignmentDefaults;
-  workers: WorkerGateway;
+  workers?: WorkerGateway;
+  finalization?: {
+    workspace: FinalizationWorkspace;
+    git: FinalizationGit | EngineGitOptions;
+  };
   repo: RepoHost;
   external?: ExternalMessenger;
   clock?: Clock;
@@ -75,11 +90,13 @@ export class Engine {
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
   readonly #detach: () => void;
+  readonly #recovery: Promise<void>;
+  readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
+  readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
 
   constructor(options: EngineOptions) {
-    this.#workers = options.workers;
     this.#repo = options.repo;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
@@ -113,6 +130,51 @@ export class Engine {
     this.system =
       this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
       this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+    const finalization = options.finalization;
+    const finish =
+      finalization === undefined
+        ? undefined
+        : new WorkerFinalizer({
+            board: this.board,
+            log: this.log,
+            ids: this.ids,
+            repo: options.repo,
+            messages: this.messages,
+            workspace: finalization.workspace,
+            systemActorId: this.system.id,
+            git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
+          });
+    this.#recovery =
+      finish?.recover().catch(() => {
+        console.error("Worker finalization recovery remains pending.");
+      }) ?? Promise.resolve();
+    const workers =
+      options.workers ??
+      (finish === undefined || finalization === undefined
+        ? unconnectedWorkers
+        : new BuiltinWorkers({
+            board: this.board,
+            log: this.log,
+            ids: this.ids,
+            clock: this.clock,
+            connector: this.connector,
+            workspace: finalization.workspace,
+            finalizer: finish,
+          }));
+    this.#workers = workers;
+    this.#resumeWorker =
+      finish === undefined
+        ? undefined
+        : async (project, issue, branch) => {
+            const remote = await hostCall(() =>
+              this.#repo.branchHead(projectRepo(project), branch),
+            );
+            const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
+            return {
+              ...(remote === null ? {} : { resumeFrom: remote }),
+              ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
+            };
+          };
     this.tools = new ToolRunner(
       this.log,
       this.board,
@@ -123,7 +185,9 @@ export class Engine {
         assignments: this.assignments,
         ids: this.ids,
         systemActorId: this.system.id,
-        workers: options.workers,
+        workers,
+        resumeWorker: this.#resumeWorker,
+        workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
         repo: options.repo,
         external: options.external,
       }),
@@ -137,9 +201,34 @@ export class Engine {
       maxSteps: options.maxSteps ?? 8,
     };
     this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    this.#detach = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
+    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
       this.log,
     );
+    const detachRecovery =
+      finish === undefined
+        ? undefined
+        : this.log.subscribe(({ line }) => {
+            let cleanup: Promise<void>;
+            if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
+              cleanup = finish.cleanupClosed(line.payload.issueId);
+            } else if (
+              line.type === "session.finalized" &&
+              line.actor.kind === "worker" &&
+              typeof line.payload.sessionId === "string"
+            ) {
+              cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
+            } else return;
+            const task = cleanup
+              .catch(() => {
+                console.error("Retained Worker cleanup remains pending.");
+              })
+              .finally(() => this.#cleanup.delete(task));
+            this.#cleanup.add(task);
+          });
+    this.#detach = () => {
+      detachRouter();
+      detachRecovery?.();
+    };
   }
 
   // Setup
@@ -211,6 +300,7 @@ export class Engine {
         assignments: this.assignments,
         ids: this.ids,
         workers: this.#workers,
+        resumeWorker: this.#resumeWorker,
       },
       project,
       issue,
@@ -299,9 +389,12 @@ export class Engine {
   async mergeReview(decisionId: string, personId: string) {
     const card = this.board.getDecision(decisionId);
     if (card === undefined) throw notFound("The decision card");
-    this.threadFor(card.threadId, personId);
+    const thread = this.threadFor(card.threadId, personId);
     const { action } = decisionRecord(card);
     if (action?.type !== "pr.merge") throw notFound("The merge review");
+    const project = this.board.getProject(thread.projectId);
+    if (project === undefined) throw notFound("The project");
+    projectRepo(project, action.repo);
     const [status, diff] = await Promise.all([
       this.#repo.pullRequestStatus(action.repo, action.pr),
       this.#repo.pullRequestDiff(action.repo, action.pr),
@@ -320,19 +413,24 @@ export class Engine {
         true,
       );
     }
-    // Repository reads can wait while the owner answers or the card is closed.
-    const current = this.board.getDecision(decisionId);
+    // The card and membership may change while repository calls are in progress.
+    const current = this.board.getDecision(card.id);
     if (current === undefined) throw notFound("The decision card");
-    const record = decisionRecord(current);
+    this.threadFor(current.threadId, personId);
+    const currentRecord = decisionRecord(current);
     const headChanged = action.headSha !== diff.headSha;
     const declined =
-      record.answer !== undefined && record.options[record.answer.chosen]?.executes !== true;
-    const reconciliationRequired = mergeNeedsReconciliation(current.execution);
+      currentRecord.answer !== undefined &&
+      currentRecord.options[currentRecord.answer.chosen]?.executes !== true;
+    const reconciliationRequired = mergeNeedsReconciliation(
+      current.execution,
+      this.board.getExternal(effectKey("decision", card.id))?.result === null,
+    );
     const notEligible =
       reconciliationRequired ||
       headChanged ||
-      record.closed ||
-      record.executed ||
+      currentRecord.closed ||
+      currentRecord.executed ||
       declined ||
       status.state !== "open";
     return {
@@ -380,8 +478,10 @@ export class Engine {
   }
 
   /** Resolves when no agent move is queued or running. */
-  idle(): Promise<void> {
-    return this.scheduler.idle();
+  async idle(): Promise<void> {
+    await this.#recovery;
+    await this.scheduler.idle();
+    await Promise.all(this.#cleanup);
   }
 
   close(): void {

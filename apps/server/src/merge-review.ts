@@ -5,9 +5,13 @@ export type MergeAction = Extract<GuardedAction, { type: "pr.merge" }>;
 
 export const MERGE_OUTCOME_UNKNOWN = "merge_outcome_unknown";
 export const RECONCILIATION_REQUIRED =
-  "The previous merge outcome is still unknown. It requires confirmation before another review.";
+  "The previous merge outcome is still unknown. It requires confirmation before another review. Reconcile it before retrying.";
 
-export function mergeNeedsReconciliation(execution: Record<string, unknown> | null): boolean {
+export function mergeNeedsReconciliation(
+  execution: Record<string, unknown> | null,
+  unfinishedEffect: boolean,
+): boolean {
+  if (unfinishedEffect) return true;
   if (execution?.ok !== false || execution.outcome === "no_effect") return false;
   if (execution.outcome === "result_unknown") return true;
   const { detail } = execution;

@@ -1,10 +1,23 @@
 import { RoleListResult } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
+import {
+  BranchDeleteNoEffectError,
+  MergeNoEffectError,
+} from "../../../packages/repo-host/src/errors.js";
 import type { ExternalMessenger } from "../src/ports.js";
+import { effectClaim, effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import type { ToolCall } from "../src/tools/runner.js";
-import { coordinatorCall, fails, ok, openThread, type Setup, setup, testRole } from "./helpers.js";
+import {
+  coordinatorCall,
+  fails,
+  fakePullStatus,
+  ok,
+  openThread,
+  type Setup,
+  setup,
+  testRole,
+} from "./helpers.js";
 
 const REPO = "acme/app";
 type Call = Omit<ToolCall, "callEventId">;
@@ -30,7 +43,11 @@ describe("ToolRunner", () => {
   it("names a protocol tool that this engine does not have yet", async () => {
     const s = setup();
     const { call } = await openThread(s);
-    const error = await fails(s, call, "pr_status", { repo: REPO, pr: 1 });
+    const error = await fails(s, call, "checks_run", {
+      repo: REPO,
+      ref: "main",
+      profile: "default",
+    });
     expect(error.code).toBe("not_found");
   });
 
@@ -174,6 +191,59 @@ describe("decision cards", () => {
     return card.decisionId as string;
   }
 
+  it("does not claim or dispatch a decision withdrawn during a pending live read", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const mutation = vi.spyOn(s.repo, "mergePullRequest");
+    vi.spyOn(s.repo, "pullRequestHead").mockImplementationOnce(async () => {
+      s.engine.board.withdrawDecision(decisionId);
+      return "a".repeat(40);
+    });
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "forbidden",
+      message: expect.stringContaining("withdrawn"),
+    });
+    expect(mutation).not.toHaveBeenCalled();
+    expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+  });
+
+  it("releases only a pre-send branch-deletion refusal and can retry the same card", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const branch = "cow/old";
+    const sha = "a".repeat(40);
+    s.repo.branches.set(`${REPO}:${branch}`, sha);
+    const card = await ok(s, call, "decision_request", {
+      question: "Remove the old fixture branch?",
+      options: [
+        { label: "Remove", consequence: "Deletes this branch.", executes: true },
+        { label: "Keep", consequence: "Leaves it unchanged." },
+      ],
+      recommended: 1,
+      action: { type: "branch.delete", repo: REPO, branch, sha },
+    });
+    const decisionId = String(card.decisionId);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const mutation = vi
+      .spyOn(s.repo, "deleteBranch")
+      .mockRejectedValueOnce(
+        new BranchDeleteNoEffectError("invalid_input", "Fixture mutation endpoint not configured."),
+      );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "invalid_input",
+      retryable: true,
+    });
+    expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({
+      outcome: "no_effect",
+    });
+    expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+    await ok(s, call, "decision_execute", { decisionId });
+    expect(mutation).toHaveBeenCalledTimes(2);
+    expect(s.repo.deleted).toEqual([{ repo: REPO, branch, sha }]);
+  });
+
   it("executes only after the person picks the option that executes", async () => {
     const s = setup();
     const { thread, call } = await openThread(s);
@@ -247,16 +317,18 @@ describe("decision cards", () => {
         },
       ],
     });
-    vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce({
-      headSha: head,
-      state: "open",
-      mergeable: true,
-      checks: [
-        { name: "Provider check name", status: "completed", conclusion: "success" },
-        { name: "Lint", status: "completed", conclusion: "failure" },
-        { name: "Tests", status: "queued", conclusion: null },
-      ],
-    });
+    vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus("acme/app", 1, {
+        headSha: head,
+        state: "open",
+        mergeable: true,
+        checks: [
+          { name: "Provider check name", status: "completed", conclusion: "success" },
+          { name: "Lint", status: "completed", conclusion: "failure" },
+          { name: "Tests", status: "queued", conclusion: null },
+        ],
+      }),
+    );
 
     const moved = await fails(s, call, "decision_execute", { decisionId });
     expect(moved.code).toBe("conflict");
@@ -410,7 +482,7 @@ describe("decision cards", () => {
       executedAt: null,
       execution: { ok: false, outcome: "no_effect" },
     });
-    expect(s.engine.log.list({ types: ["decision.refused"] })[0]?.line.payload).toMatchObject({
+    expect(s.engine.log.list({ types: ["decision.no_effect"] })[0]?.line.payload).toMatchObject({
       outcome: "no_effect",
     });
 
@@ -497,7 +569,8 @@ describe("decision cards", () => {
         ok: false,
         outcome: "result_unknown",
         detail: {
-          message: "The merge landed, but its record could not be finalized.",
+          message: expect.stringContaining("Reconcile"),
+          adapterMessage: "The merge landed, but its record could not be finalized.",
           reason: "merge_outcome_unknown",
         },
       },
@@ -556,6 +629,101 @@ describe("decision cards", () => {
     ).toHaveLength(0);
     expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
     await s.engine.idle();
+  });
+
+  it("reconciles a durable merge claim without redispatching when execution was not recorded", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const key = effectKey("decision", decisionId);
+    const headSha = "a".repeat(40);
+    const mergeSha = "d".repeat(40);
+    const action = { type: "pr.merge", repo: REPO, pr: 1, headSha, method: "squash" };
+    expect(effectClaim(s.engine.board, key, action)).toBeNull();
+
+    const merge = vi.spyOn(s.repo, "mergePullRequest");
+    const movedHead = vi.spyOn(s.repo, "pullRequestHead");
+    const evidence = vi.spyOn(s.repo, "pullRequestMergeResult");
+    const review = await s.engine.mergeReview(decisionId, s.ownerId);
+    expect(review).toMatchObject({ reconciliationRequired: true, mergeable: false });
+    movedHead.mockClear();
+
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    expect(s.engine.board.getDecision(decisionId)?.execution).toBeNull();
+    expect(s.engine.board.getExternal(key)?.result).toBeNull();
+
+    evidence.mockResolvedValueOnce({ mergeSha, mergedHeadSha: headSha });
+    const result = { mergeSha, reconciled: true, mergedHeadSha: headSha };
+    expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject(result);
+    expect(s.engine.board.getExternal(key)?.result).toEqual(result);
+    expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({
+      ok: true,
+      detail: result,
+    });
+    expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+    expect(merge).not.toHaveBeenCalled();
+    expect(movedHead).not.toHaveBeenCalled();
+  });
+
+  it("retries the same approved card only when the host certifies no change occurred", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const merge = vi
+      .spyOn(s.repo, "mergePullRequest")
+      .mockRejectedValueOnce(
+        new MergeNoEffectError("conflict", "Required checks are pending.", true),
+      );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      retryable: true,
+    });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { outcome: "no_effect" },
+      executedAt: null,
+    });
+    expect(s.engine.log.list({ types: ["decision.no_effect"] })).toHaveLength(1);
+    await ok(s, call, "decision_execute", { decisionId });
+    expect(merge).toHaveBeenCalledTimes(2);
+    expect(s.repo.merged).toHaveLength(1);
+  });
+
+  it("shows reconciliation before checking a moved head after an unconfirmed adapter failure", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const head = vi.spyOn(s.repo, "pullRequestHead");
+    const merge = vi.spyOn(s.repo, "mergePullRequest").mockRejectedValueOnce(
+      // Text alone cannot prove what happened on a disconnected adapter.
+      new ToolFailure("conflict", "The pull request head changed; nothing was merged."),
+    );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    s.repo.heads.set(`${REPO}#1`, "c".repeat(40));
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { outcome: "result_unknown" },
+      executedAt: null,
+    });
+    expect(s.engine.log.list({ types: ["decision.result_unknown"] })).toHaveLength(1);
+    expect(
+      s.engine.log.list({ types: ["decision.refused", "message.decision.close"] }),
+    ).toHaveLength(0);
   });
 
   it("takes one answer per card", async () => {

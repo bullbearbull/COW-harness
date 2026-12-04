@@ -66,6 +66,7 @@ export const ADAPTERS: Readonly<Record<string, ProviderAdapter>> = {
   vllm: local("vllm", 8000, true),
   lmstudio: local("lmstudio", 1234, false),
   mlx: local("mlx", 8080, false, false),
+  sglang: local("sglang", 30000, false),
   ...PAYGO_ADAPTERS,
 };
 

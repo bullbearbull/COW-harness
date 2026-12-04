@@ -24,3 +24,19 @@ export class MergeNoEffectError extends RepoHostError {
     this.name = "MergeNoEffectError";
   }
 }
+
+/** The adapter knows that the attempted pull request creation made no change. */
+export class PullOpenNoEffectError extends RepoHostError {
+  constructor(code: ErrorCode, message: string, retryable = false) {
+    super(code, message, retryable);
+    this.name = "PullOpenNoEffectError";
+  }
+}
+
+/** The adapter refused branch deletion before it sent any mutation. */
+export class BranchDeleteNoEffectError extends RepoHostError {
+  constructor(code: ErrorCode, message: string, retryable = true) {
+    super(code, message, retryable);
+    this.name = "BranchDeleteNoEffectError";
+  }
+}

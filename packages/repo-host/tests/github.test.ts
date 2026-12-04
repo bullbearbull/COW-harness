@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { BranchDeleteNoEffectError, MergeNoEffectError } from "../src/errors.js";
 import { GitHubRepoHost, RepoHostError } from "../src/index.js";
 
 const REPO = "owner/repository";
@@ -52,6 +53,21 @@ function reviewComparison(files: unknown[], base = BASE): Response {
 }
 
 const merge = { repo: REPO, pr: 5, headSha: HEAD, method: "squash" } as const;
+
+it("identifies the repository host from the configured API, not a project push URL", () => {
+  expect(new GitHubRepoHost({ token: "fixture" }).repositoryIdentity("acme/app")).toEqual({
+    host: "github.com",
+    name: "acme/app",
+  });
+  const enterprise = new GitHubRepoHost({
+    token: "fixture",
+    apiUrl: "https://git.example.test:8443/api/v3",
+  });
+  expect(enterprise.repositoryIdentity("acme/app")).toEqual({
+    host: "git.example.test:8443",
+    name: "acme/app",
+  });
+});
 
 describe("GitHub pull request diff", () => {
   it("pins file and patch evidence to the two commit SHAs and only reads the files page", async () => {
@@ -206,6 +222,21 @@ describe("GitHub repo host", () => {
       `${ROOT}/pulls/5`,
       expect.objectContaining({ method: "GET", body: undefined }),
     );
+  });
+
+  it("distinguishes definitive merge refusals from unconfirmed transport responses", async () => {
+    const { adapter } = host(
+      json({ message: "Pending checks." }, { status: 405 }),
+      json({}, { status: 409 }),
+      json({ merged: false, sha: null }),
+      json({}, { status: 503 }),
+    );
+    await expect(adapter.mergePullRequest(merge)).rejects.toBeInstanceOf(MergeNoEffectError);
+    await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({ reason: "head_changed" });
+    await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      reason: "merge_refused",
+    });
+    await expect(adapter.mergePullRequest(merge)).rejects.not.toBeInstanceOf(MergeNoEffectError);
   });
 
   it("reads exact branch refs with encoded components", async () => {
@@ -417,12 +448,25 @@ describe("GitHub repo host", () => {
       error: {
         code: "invalid_input",
         message: expect.not.stringContaining(TOKEN),
-        retryable: false,
+        retryable: true,
       },
     });
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       `${apiUrl}/repos/${REPO}/git/ref/heads/cow/change`,
     ]);
+  });
+
+  it("certifies a missing GraphQL configuration refused deletion before any mutation", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const adapter = new GitHubRepoHost({
+      token: TOKEN,
+      apiUrl: "https://git.example.test/api/v3",
+      fetch,
+    });
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toBeInstanceOf(BranchDeleteNoEffectError);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("uses the provided GraphQL URL with a custom REST API URL", async () => {
@@ -489,7 +533,7 @@ describe("GitHub repo host", () => {
         html_url: "https://host.invalid/pr",
         merged: true,
         state: "closed",
-        head: { ref: "cow/change", sha: HEAD },
+        head: { ref: "cow/change", sha: HEAD, repo: { full_name: "fork/app" } },
         base: { ref: "main" },
         mergeable: null,
       }),
@@ -511,6 +555,7 @@ describe("GitHub repo host", () => {
       url: "https://host.invalid/pr",
       state: "merged",
       headRef: "cow/change",
+      headRepo: "fork/app",
       baseRef: "main",
       headSha: HEAD,
       mergeable: null,

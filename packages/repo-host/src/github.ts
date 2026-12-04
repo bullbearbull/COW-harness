@@ -1,5 +1,5 @@
 import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
-import { MergeNoEffectError, RepoHostError } from "./errors.js";
+import { BranchDeleteNoEffectError, MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -8,6 +8,7 @@ import type {
   PullRequestOpened,
   PullRequestStatus,
   RepoHost,
+  RepositoryIdentity,
 } from "./types.js";
 
 export interface GitHubOptions {
@@ -119,6 +120,35 @@ export class GitHubRepoHost implements RepoHost {
     this.fetcher = options.fetch ?? globalThis.fetch;
   }
 
+  repositoryIdentity(repo: string): RepositoryIdentity {
+    validateRepo(repo);
+    let api: URL;
+    try {
+      api = new URL(this.apiUrl);
+    } catch {
+      throw new RepoHostError(
+        "forbidden",
+        "The GitHub API address is invalid for Git publication.",
+      );
+    }
+    if (api.protocol !== "https:" || api.username || api.password) {
+      throw new RepoHostError(
+        "forbidden",
+        "The GitHub API host is not verified for Git publication.",
+      );
+    }
+    return {
+      host: api.host === "api.github.com" ? "github.com" : api.host,
+      name: repo,
+    };
+  }
+
+  sameRepositoryName(expected: string, observed: string): boolean {
+    validateRepo(expected);
+    validateRepo(observed);
+    return expected.toLowerCase() === observed.toLowerCase();
+  }
+
   private detail(value: unknown, privateFields: string[] = []): string {
     if (typeof value !== "string") return "";
     let clean = value;
@@ -185,6 +215,7 @@ export class GitHubRepoHost implements RepoHost {
           detail
             ? `The pull request cannot be merged: ${detail}`
             : "The pull request cannot be merged.",
+          true,
         );
       }
       return new RepoHostError(
@@ -312,16 +343,33 @@ export class GitHubRepoHost implements RepoHost {
   }
 
   async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
-    const prefix = repoPath(input.repo);
-    validateBranch(input.branch);
-    validateSha(input.sha);
-    if (!this.graphqlUrl) {
-      throw new RepoHostError(
+    const graphql = this.graphqlUrl;
+    if (!graphql) {
+      throw new BranchDeleteNoEffectError(
         "invalid_input",
         "A custom GitHub API URL requires a GraphQL URL to delete a branch.",
       );
     }
-    const repositoryId = str(obj(await this.rest(prefix)).node_id);
+    let repositoryId: string;
+    let prefix: string;
+    try {
+      prefix = repoPath(input.repo);
+      validateBranch(input.branch);
+      validateSha(input.sha);
+      repositoryId = str(obj(await this.rest(prefix)).node_id);
+    } catch (error) {
+      if (error instanceof RepoHostError) {
+        throw new BranchDeleteNoEffectError(
+          error.error.code,
+          error.error.message,
+          error.error.retryable,
+        );
+      }
+      throw new BranchDeleteNoEffectError(
+        "upstream",
+        "GitHub branch deletion could not be prepared.",
+      );
+    }
     const variables = {
       input: {
         repositoryId,
@@ -338,7 +386,7 @@ export class GitHubRepoHost implements RepoHost {
     let outcomeUnknown = true;
     let timedOut = false;
     try {
-      const response = await this.request(this.graphqlUrl, "POST", {
+      const response = await this.request(graphql, "POST", {
         query: UPDATE_REFS,
         variables,
       });
@@ -503,6 +551,8 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
     const head = obj(data.head);
     const headSha = str(head.sha);
+    const headRepo = head.repo == null ? null : str(obj(head.repo).full_name);
+    if (headRepo !== null) validateRepo(headRepo);
     const commit = `${prefix}/commits/${encodeURIComponent(headSha)}`;
     const [runs, combined, reviews, comments] = await Promise.all([
       this.rest(`${commit}/check-runs?per_page=100`),
@@ -519,6 +569,7 @@ export class GitHubRepoHost implements RepoHost {
       url: str(data.html_url),
       state,
       headRef: str(head.ref),
+      headRepo,
       baseRef: str(obj(data.base).ref),
       headSha,
       mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,

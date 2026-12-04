@@ -10,6 +10,7 @@ import {
   type ToolSet,
 } from "ai";
 import type { Clock } from "../clock.js";
+import { missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure } from "./paygo-errors.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
@@ -24,6 +25,7 @@ export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
+  unavailableReason?: "missing_api_key";
   /** Masks the exact configured credential without exposing it to the connector. */
   maskCredential?: (text: string) => string;
   /** Without a price the connector records tokens but no cost. */
@@ -124,6 +126,9 @@ export class ModelConnector {
         adapter: entry.adapter ?? entry.model.provider,
         local: entry.local ?? false,
         effort: entry.effort === true,
+        ...(entry.unavailableReason === undefined
+          ? {}
+          : { available: false, unavailableReason: entry.unavailableReason }),
         ...(entry.price === undefined ? {} : { price: entry.price }),
       }));
   }
@@ -146,6 +151,7 @@ export class ModelConnector {
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     try {
+      if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       await (request.workerGenerate ?? generateText)({
         model: entry.model,
         ...(effort === null ? {} : { reasoning: effort }),
