@@ -37,7 +37,7 @@ import {
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
-import { recoverBoardDispatches } from "./tools/board-dispatch.js";
+import { drainBoardDispatches, recoverBoardDispatches } from "./tools/board-dispatch.js";
 import { preparePostMentions } from "./tools/board-post.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
@@ -97,6 +97,9 @@ export class Engine {
   readonly #workers: WorkerGateway;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  #drain: Promise<void> | undefined;
+  #drainRequested = false;
+  #dispatchClosed = false;
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
@@ -227,7 +230,16 @@ export class Engine {
               .finally(() => this.#cleanup.delete(task));
             this.#cleanup.add(task);
           });
+    const detachDispatch = this.log.subscribe(({ line }) => {
+      if (
+        line.type === "session.finalized" ||
+        (line.type === "session.updated" && changesDrainReadiness(line.payload.state))
+      )
+        this.#requestDrain();
+    });
     this.#detach = () => {
+      this.#dispatchClosed = true;
+      detachDispatch();
       detachRouter();
       detachRecovery?.();
     };
@@ -300,8 +312,31 @@ export class Engine {
     };
   }
 
-  recoverBoardDispatches(): Promise<void> {
-    return recoverBoardDispatches(this.boardCalls);
+  async recoverBoardDispatches(): Promise<void> {
+    await this.#recovery;
+    await recoverBoardDispatches(this.boardCalls);
+    this.#requestDrain();
+    await this.#drain;
+  }
+
+  #requestDrain(): void {
+    if (this.#dispatchClosed) return;
+    this.#drainRequested = true;
+    if (this.#drain) return;
+    this.#drain = Promise.resolve()
+      .then(async () => {
+        while (this.#drainRequested && !this.#dispatchClosed) {
+          this.#drainRequested = false;
+          await drainBoardDispatches(this.boardCalls);
+        }
+      })
+      .catch(() => {
+        console.error("The engine could not drain Worker reservations.");
+      })
+      .finally(() => {
+        this.#drain = undefined;
+        if (this.#drainRequested && !this.#dispatchClosed) this.#requestDrain();
+      });
   }
 
   preparePostMentions(
@@ -330,7 +365,12 @@ export class Engine {
     );
   }
 
-  prepareIssueDelegate(issue: IssueRow, delegateId: string, meta: ChangeMeta) {
+  prepareIssueDelegate(
+    issue: IssueRow,
+    delegateId: string,
+    meta: ChangeMeta,
+    persistQueued = false,
+  ) {
     const project = this.requireMember(issue.projectId, meta.actor.id);
     const worker = this.board.getActor(delegateId);
     if (worker?.kind !== "worker") throw notFound("The worker");
@@ -351,6 +391,8 @@ export class Engine {
       meta,
       "delegate",
       worker.id,
+      null,
+      persistQueued,
     );
   }
 
@@ -539,10 +581,23 @@ export class Engine {
     await this.#recovery;
     await this.scheduler.idle();
     await Promise.all(this.#cleanup);
+    while (this.#drain) await this.#drain;
   }
 
   close(): void {
     this.#detach();
     this.database.sqlite.close();
   }
+}
+
+function changesDrainReadiness(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || !("to" in value)) return false;
+  return (
+    value.to === "complete" ||
+    value.to === "error" ||
+    value.to === "canceled" ||
+    ("from" in value &&
+      value.from === "pending" &&
+      (value.to === "active" || value.to === "awaitingInput"))
+  );
 }

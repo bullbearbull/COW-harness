@@ -1,0 +1,47 @@
+import Database from "better-sqlite3";
+import { describe, expect, it } from "vitest";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
+
+describe("merging the mentions migration history after main", () => {
+  it.each([
+    { version: 7, branch: false },
+    { version: 7, branch: true },
+    { version: 8, branch: true },
+  ])(
+    "preserves data and both schema histories from v$version (branch=$branch)",
+    ({ branch, version }) => {
+      const db = new Database(":memory:");
+      try {
+        const replay = (index: number) => {
+          const sql = MIGRATIONS[index - 1];
+          if (sql === undefined) throw new Error("Missing fixture migration.");
+          db.exec(sql);
+        };
+        for (let index = 1; index <= 6; index++) replay(index);
+        db.prepare(
+          "INSERT INTO external_effect (key, input_hash, created_at) VALUES (?, ?, ?)",
+        ).run("fixture-key", "fixture-hash", "2000-01-01T00:00:00Z");
+        replay(branch ? 8 : 7);
+        if (version === 8) replay(9);
+        db.pragma(`user_version = ${version}`);
+        migrate(db);
+        migrate(db);
+        expect(db.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+        expect(
+          db
+            .prepare("SELECT input_hash, project_id FROM external_effect WHERE key = ?")
+            .get("fixture-key"),
+        ).toEqual({ input_hash: "fixture-hash", project_id: null });
+        expect(db.prepare("SELECT * FROM board_dispatch").all()).toEqual([]);
+        const columns = (table: string) =>
+          (db.pragma(`table_info(${table})`) as { name: string }[]).map(({ name }) => name);
+        expect(columns("agent_session")).toEqual(
+          expect.arrayContaining(["last_activity_at", "start_observed"]),
+        );
+        expect(columns("issue_pull")).toContain("status_basis");
+      } finally {
+        db.close();
+      }
+    },
+  );
+});

@@ -8,8 +8,11 @@ function asciiLower(value: string): string {
 /** Extract handles from prose, never from a fenced block or matched code span. */
 export function handlesIn(body: string): Set<string> {
   const result = new Set<string>();
-  let fence: { marker: string; quoteDepth: number } | undefined;
+  let fence: { marker: string; quoteDepth: number; listIndent: number } | undefined;
   let prose: string[] = [];
+  let lastQuote = 0;
+  const listIndents: number[] = [];
+  const listIndent = () => listIndents.at(-1) ?? 0;
   const flush = () => {
     scanProse(prose.join("\n"), result);
     prose = [];
@@ -17,11 +20,25 @@ export function handlesIn(body: string): Set<string> {
   for (const line of body.split(/\r?\n/)) {
     const quote = /^(?: {0,3}>[ \t]?)+/.exec(line)?.[0] ?? "";
     const quoteDepth = [...quote].filter((character) => character === ">").length;
-    const text = line.slice(quote.length);
-    if (fence !== undefined && quoteDepth < fence.quoteDepth) fence = undefined;
+    let text = expandTabs(line.slice(quote.length));
+    const indentation = /^ */.exec(text)?.[0].length ?? 0;
+    const newItem = /^ *(?:[-+*]|\d{1,9}[.)])[ \t]+(?=\S)/.exec(text);
+    if (lastQuote !== quoteDepth) {
+      listIndents.length = 0;
+      flush();
+    }
+    lastQuote = quoteDepth;
+    if (
+      fence !== undefined &&
+      (quoteDepth < fence.quoteDepth ||
+        (fence.listIndent > 0 && text.trim() !== "" && indentation < fence.listIndent))
+    )
+      fence = undefined;
     if (fence !== undefined) {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(text)?.[1];
+      const inside = text.slice(fence.listIndent);
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(inside)?.[1];
       if (
+        quoteDepth === fence.quoteDepth &&
         close !== undefined &&
         close[0] === fence.marker[0] &&
         close.length >= fence.marker.length
@@ -30,14 +47,37 @@ export function handlesIn(body: string): Set<string> {
       }
       continue;
     }
-    const delimiter = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?(`{3,}|~{3,})(.*)$/.exec(text);
+    if (newItem !== null && indentation <= listIndent() + 3) {
+      while (listIndent() > indentation) listIndents.pop();
+      if (indentation <= listIndent() + 3) {
+        flush();
+        listIndents.push(newItem[0].length);
+        text = text.slice(listIndent());
+      }
+    } else if (listIndent() > 0 && indentation >= listIndent()) {
+      text = text.slice(listIndent());
+    } else if (
+      listIndent() > 0 &&
+      text.trim() !== "" &&
+      (prose.length === 0 || /^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/.test(text))
+    ) {
+      // A nonempty paragraph may continue lazily without list indentation.
+      // A new block cannot; return to its surviving container first.
+      flush();
+      while (listIndent() > indentation) listIndents.pop();
+      text = text.slice(listIndent());
+    }
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text);
     const marker = delimiter?.[1];
     const rest = delimiter?.[2] ?? "";
     if (marker !== undefined && (marker[0] !== "`" || !rest.includes("`"))) {
       flush();
-      fence = { marker, quoteDepth };
+      fence = { marker, quoteDepth, listIndent: listIndent() };
     } else if (text.trim() === "") {
       flush();
+    } else if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:- *- *-+|_ *_ *_+|\* *\* *\*+) *$)/.test(text)) {
+      flush();
+      scanProse(text, result);
     } else if (prose.length > 0 || !/^(?: {4}| {0,3}\t)/.test(text)) {
       // Indentation cannot open a code block inside an existing paragraph.
       prose.push(text);
@@ -45,6 +85,15 @@ export function handlesIn(body: string): Set<string> {
   }
   flush();
   return result;
+}
+
+function expandTabs(line: string): string {
+  let column = 0;
+  return line.replace(/[^\t]+|\t/g, (part) => {
+    const width = part === "\t" ? 4 - (column % 4) : part.length;
+    column += width;
+    return part === "\t" ? " ".repeat(width) : part;
+  });
 }
 
 function escaped(text: string, at: number): boolean {

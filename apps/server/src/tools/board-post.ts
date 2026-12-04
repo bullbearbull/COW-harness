@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { type ErrorCode, RoleId as Role, type RoleId } from "@cow-harness/protocol";
 import { mentionedActors } from "../board/mentions.js";
 import type { ChangeMeta, IssueRow, ProjectRow } from "../board.js";
-import { boardDispatchOutcome, postIssue, runPostDispatches } from "./board-dispatch.js";
+import { boardDispatchOutcome, finalizedPostResult, runPostDispatches } from "./board-dispatch.js";
 import { ToolFailure } from "./errors.js";
 import { canonicalJson } from "./runner.js";
 import {
@@ -55,14 +55,18 @@ export async function runBoardPost<T extends Record<string, unknown>>(
         replay.replayLegacy === undefined
           ? undefined
           : board.findIdempotent(actorId, "issue_save", key);
-      if (
-        legacy !== undefined &&
-        legacy.inputHash === hash &&
-        typeof legacy.result.data === "object" &&
-        legacy.result.data !== null &&
-        replay.replayLegacy?.(legacy.result.data as Record<string, unknown>)
-      ) {
-        return { earlier: legacy.result.data as T };
+      if (legacy !== undefined) {
+        if (legacy.inputHash !== hash)
+          throw new ToolFailure(
+            "conflict",
+            "This idempotency key was used with a different input.",
+          );
+        if (
+          typeof legacy.result.data === "object" &&
+          legacy.result.data !== null &&
+          replay.replayLegacy?.(legacy.result.data as Record<string, unknown>)
+        )
+          return { earlier: legacy.result.data as T };
       }
     }
     const post = reserve();
@@ -77,32 +81,17 @@ export async function runBoardPost<T extends Record<string, unknown>>(
 
   const { postId, provisional } = attempt.post;
   const rows = await runPostDispatches(deps, postId, attempt.mode);
-  if (rows.length === 0) return provisional;
-  const current = postIssue(deps, rows);
-  const result: Record<string, unknown> = { ...provisional };
-  if (current !== undefined) {
-    if (typeof result.issue === "object" && result.issue !== null) {
-      result.issue = { ...result.issue, statusId: current.statusId, updatedAt: current.updatedAt };
-    } else if (result.id === current.id) {
-      result.statusId = current.statusId;
+  return log.transaction(() => {
+    if (key !== undefined) {
+      const saved = board.findIdempotent(actorId, scope, key)?.result;
+      if (saved !== undefined && !Object.hasOwn(saved, "boardPostId")) return saved as T;
     }
-  }
-  const delegate = rows.find(({ source }) => source === "delegate");
-  if (delegate !== undefined) result.dispatch = boardDispatchOutcome(delegate);
-  if (Array.isArray(result.mentionDispatches)) {
-    const byMention = new Map(rows.map((row) => [row.mentionId, row]));
-    result.mentionDispatches = (result.mentionDispatches as MentionOutcome[]).map((entry) => {
-      const row = byMention.get(entry.mentionId);
-      return row === undefined
-        ? entry
-        : {
-            mentionId: entry.mentionId,
-            role: entry.role,
-            ...boardDispatchOutcome(row),
-          };
-    });
-  }
-  return result as T;
+    const final = finalizedPostResult(deps, rows, provisional);
+    if (rows.every((row) => row.phase === "settled")) {
+      board.finalizeBoardPostReceipt(postId, () => final);
+    }
+    return final;
+  });
 }
 
 type MentionOutcome = { mentionId: string; role: RoleId } & (

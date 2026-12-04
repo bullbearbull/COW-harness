@@ -299,7 +299,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       const dispatch =
         delegate &&
         (delegate !== before.delegateId || board.canRetryIssueDelegate(before, delegate))
-          ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
+          ? engine.prepareIssueDelegate(changed, delegate, changeMeta, true)
           : undefined;
       return { changed: board.getIssue(changed.id) ?? changed, dispatch };
     });

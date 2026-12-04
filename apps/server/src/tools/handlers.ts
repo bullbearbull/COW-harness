@@ -972,6 +972,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const repo = projectRepo(row, input.repo);
       const startingIssue = ownIssue(input.issueId, call);
       const firstBasis = board.issueStatusRevision(startingIssue);
+      const startingLink = board.pullLink(startingIssue.id, repo, input.pr);
       const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
       assertProjectBase(row, status.baseRef);
       const change = { ...meta(call), projectId: row.id };
@@ -996,7 +997,15 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           },
           change,
         );
-        updateLinkedIssue(board, issue, linked, previous, firstBasis, change);
+        updateLinkedIssue(
+          board,
+          issue,
+          linked,
+          previous,
+          firstBasis,
+          change,
+          startingLink === undefined,
+        );
         return linked;
       });
     },

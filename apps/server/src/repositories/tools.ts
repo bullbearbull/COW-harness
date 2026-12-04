@@ -117,10 +117,12 @@ export function updateLinkedIssue(
   previous: IssuePullRow | undefined,
   firstBasis: string | undefined,
   meta: ChangeMeta & { projectId: string },
+  useFirstBasis = false,
 ): void {
   // Previously linked rows with no recorded basis cannot prove that a
   // person has not changed their status. Preserve them rather than guessing.
-  const expected = previous === undefined ? firstBasis : (previous.statusBasis ?? undefined);
+  const expected =
+    useFirstBasis || previous === undefined ? firstBasis : (previous.statusBasis ?? undefined);
   if (expected === undefined) return;
   if (previous === undefined) board.setPullStatusBasis(issue.id, link.repo, link.pr, expected);
   if (previous?.state === link.state && previous.relation === link.relation) return;

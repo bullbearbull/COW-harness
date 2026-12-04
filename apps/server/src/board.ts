@@ -898,7 +898,10 @@ export class Board extends BoardData {
         .set({ state, updatedAt: this.#clock.iso() })
         .where(eq(t.agentSession.id, id))
         .run();
-      if (before.state === "pending" && (state === "active" || state === "complete"))
+      if (
+        before.state === "pending" &&
+        (state === "active" || state === "complete" || state === "awaitingInput")
+      )
         this.advanceIssueForSession(id, meta);
       this.#event("session.updated", meta.projectId, meta, {
         sessionId: id,
@@ -1357,6 +1360,99 @@ export class Board extends BoardData {
       .where(inArray(t.boardDispatch.phase, ["reserved", "sending"]))
       .orderBy(asc(t.boardDispatch.id))
       .all();
+  }
+
+  queuedWorkerPrompts(sessionId: string): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, sessionId),
+          eq(t.boardDispatch.phase, "reserved"),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+        ),
+      )
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  hasUnconfirmedQueuedWorkerStart(sessionId: string): boolean {
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, sessionId),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
+            or(
+              inArray(t.boardDispatch.phase, ["reserved", "sending"]),
+              sql`json_extract(${t.boardDispatch.outcome}, '$.status') = 'unknown'`,
+            ),
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  countQueuedWorkerStarts(workerId: string): number {
+    return (
+      this.#db
+        .select({ count: sql<number>`count(*)` })
+        .from(t.agentSession)
+        .where(
+          and(
+            eq(t.agentSession.workerId, workerId),
+            eq(t.agentSession.state, "pending"),
+            eq(t.agentSession.startObserved, false),
+            sql`exists (
+        select 1 from ${t.boardDispatch} where ${t.boardDispatch.sessionId} = ${t.agentSession.id}
+        and ${t.boardDispatch.phase} = 'reserved'
+        and json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'
+        and json_extract(${t.boardDispatch.recipe}, '$.waits') = 1
+      )`,
+          ),
+        )
+        .get()?.count ?? 0
+    );
+  }
+
+  finalizeBoardPostReceipt(
+    postId: string,
+    build: (data: Record<string, unknown>) => Record<string, unknown>,
+  ): void {
+    const rows = this.#db
+      .select()
+      .from(t.idempotency)
+      .where(
+        and(
+          or(
+            like(t.idempotency.tool, "api.issue.create:%"),
+            like(t.idempotency.tool, "api.comment.create:%"),
+            like(t.idempotency.tool, "tool.issue.create:%"),
+            like(t.idempotency.tool, "tool.comment.create:%"),
+          ),
+          sql`json_extract(${t.idempotency.result}, '$.boardPostId') = ${postId}`,
+        ),
+      )
+      .all();
+    for (const row of rows) {
+      const data = row.result.data;
+      if (typeof data !== "object" || data === null) continue;
+      this.#db
+        .update(t.idempotency)
+        .set({ result: build(data as Record<string, unknown>) })
+        .where(
+          and(
+            eq(t.idempotency.actorId, row.actorId),
+            eq(t.idempotency.tool, row.tool),
+            eq(t.idempotency.key, row.key),
+          ),
+        )
+        .run();
+    }
   }
 
   claimBoardDispatch(id: string): boolean {

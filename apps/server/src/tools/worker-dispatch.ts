@@ -116,7 +116,12 @@ export async function dispatchIssueDelegate(
   if (dispatch === undefined) return undefined;
   try {
     const result = await dispatch.run();
-    const status = result.kind === "prompt" ? "prompted" : result.queued ? "pending" : "started";
+    const status =
+      "queued" in result && result.queued
+        ? "pending"
+        : result.kind === "prompt"
+          ? "prompted"
+          : "started";
     return { status, sessionId: result.sessionId };
   } catch (error) {
     if (error instanceof DelegateDispatchFailure) return error.outcome;
@@ -134,8 +139,36 @@ export function prepareWorkerCall(
   source: "worker_call" | "delegate" | "mention",
   expectedWorkerId?: string,
   directiveCommentId: string | null = null,
+  persistQueuedDelegate = false,
 ) {
   const { log, board, ids } = deps;
+  const persistQueued = (
+    sessionId: string,
+    roleId: WorkerStart["role"],
+    recipe: DispatchRecipe,
+    commentId?: string,
+  ) => {
+    if (source !== "worker_call" && !persistQueuedDelegate) return;
+    const post =
+      commentId === undefined
+        ? log.append({
+            ...changeMeta,
+            projectId: row.id,
+            type: "session.directive_queued",
+            payload: { issueId: issue.id, sessionId, directive: input.directive },
+          })
+        : log.authoredPost(row.id, commentId, "comment")?.line;
+    if (!post) throw new ToolFailure("upstream", "The Worker directive could not be reserved.");
+    board.reserveBoardDispatch({
+      postId: commentId ?? post.id,
+      postEventId: post.id,
+      sessionId,
+      roleId,
+      source: "delegate",
+      mentionId: null,
+      recipe,
+    });
+  };
   const worker = board.getWorkerByRole(input.role);
   if (worker === undefined) throw notFound(`Role ${input.role}`);
   if (expectedWorkerId !== undefined && worker.id !== expectedWorkerId)
@@ -220,17 +253,31 @@ export function prepareWorkerCall(
     const promptMeta = { projectId: row.id, ...changeMeta };
     const payload = { issueId: issue.id, sessionId: plan.sessionId };
     const attempt = log.transaction(() => {
-      if (source === "worker_call") {
-        board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
-      }
+      const comment =
+        source === "worker_call"
+          ? board.addComment({ issueId: issue.id, body: input.directive }, changeMeta)
+          : undefined;
       // This reservation commits before dispatch so concurrent identical
       // PATCHes cannot both spend the same rejected attempt.
-      return log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
+      const event = log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
+      const waiting =
+        board.getSession(plan.sessionId)?.startObserved === false &&
+        board.hasUnconfirmedQueuedWorkerStart(plan.sessionId);
+      if (waiting)
+        persistQueued(
+          plan.sessionId,
+          spec.id,
+          { kind: "prompt", attemptId: event.id },
+          comment?.id,
+        );
+      return { ...event, waiting };
     });
     return {
       sessionId: plan.sessionId,
       recipe: { kind: "prompt", attemptId: attempt.id } as const satisfies DispatchRecipe,
       run: async () => {
+        if (attempt.waiting && (source === "worker_call" || persistQueuedDelegate))
+          return { sessionId: plan.sessionId, kind: "prompt" as const, queued: true };
         try {
           await deps.workers.prompt(plan.sessionId, input.directive, { requireRuntime: true });
         } catch (error) {
@@ -274,7 +321,7 @@ export function prepareWorkerCall(
     checkOutbound(board, log, row, branch, "branch_name", changeMeta);
   }
 
-  const session = log.transaction(() => {
+  const { session, request } = log.transaction(() => {
     const comment =
       source === "worker_call"
         ? board.addComment({ issueId: issue.id, body: input.directive }, changeMeta)
@@ -306,21 +353,23 @@ export function prepareWorkerCall(
       },
       changeMeta,
     );
-    return opened;
+    const request: Omit<WorkerStart, "directive"> = {
+      sessionId: opened.id,
+      issueId: issue.id,
+      workerId: worker.id,
+      role: spec.id,
+      model: plan.model,
+      effort: plan.effort,
+      branch,
+      initialPromptRecorded: true,
+      baseRef: settings.baseBranch ?? "main",
+      ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
+    };
+    if (plan.wait !== null)
+      persistQueued(opened.id, spec.id, { kind: "start", request, waits: true }, comment?.id);
+    return { session: opened, request };
   });
 
-  const request: Omit<WorkerStart, "directive"> = {
-    sessionId: session.id,
-    issueId: issue.id,
-    workerId: worker.id,
-    role: spec.id,
-    model: plan.model,
-    effort: plan.effort,
-    branch,
-    initialPromptRecorded: true,
-    baseRef: settings.baseBranch ?? "main",
-    ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
-  };
   return {
     sessionId: session.id,
     recipe: { kind: "start", request, waits: plan.wait !== null } as const satisfies DispatchRecipe,
