@@ -11,6 +11,7 @@ import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
+import { maskValue } from "../tools/redact.js";
 
 export interface AppendInput {
   projectId: ProjectId;
@@ -93,7 +94,7 @@ export class EventLog {
       schema: PROTOCOL_SCHEMA_VERSION,
       actor: input.actor,
       trust: input.trust,
-      payload: input.payload,
+      payload: auditPayload(input.type, input.payload),
       ...(input.causedBy === undefined ? {} : { causedBy: input.causedBy }),
     });
     const inserted = this.#database.db
@@ -181,8 +182,18 @@ function toStored(row: typeof event.$inferSelect): StoredEvent {
     schema: row.schemaVersion,
     actor: { kind: row.actorKind as EventLogLine["actor"]["kind"], id: row.actorId },
     trust: row.trust as EventLogLine["trust"],
-    payload: row.payload,
+    payload: auditPayload(row.type, row.payload),
     ...(row.causedBy === null ? {} : { causedBy: row.causedBy }),
   };
   return { seq: row.seq, line };
+}
+
+// Historical rows are append-only; project the same safe representation on reads.
+function auditPayload(type: string, payload: Record<string, unknown>): Record<string, unknown> {
+  if (type !== "tool.call" && type !== "tool.result") return payload;
+  const { inputHash, ...values } = payload;
+  return {
+    ...(maskValue(values) as Record<string, unknown>),
+    ...(typeof inputHash === "string" && /^[0-9a-f]{64}$/.test(inputHash) ? { inputHash } : {}),
+  };
 }

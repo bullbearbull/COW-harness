@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
-import { ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
+import { canonicalJson } from "../src/tools/runner.js";
+import { fails, ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
 
 const TOKEN = "owner-token-0123456789abcdef";
 const OTHER_TOKEN = "other-token-0123456789abcdef";
@@ -607,6 +609,76 @@ describe("HTTP API", () => {
       expect(s.engine.board.getDecision(cardId)?.chosen).toBe(1);
       expect(s.engine.log.list({ ...query, types: ["message.decision.answer"] })).toHaveLength(1);
     } finally {
+      s.engine.close();
+    }
+  });
+
+  it("keeps denied PR bodies redacted in storage, live SSE, replay, and REST", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call, thread } = await openThread(s);
+    await s.engine.idle();
+    const endpoint = `/api/projects/${s.projectId}/events`;
+    const checkpoint = s.engine.log.list({ projectId: s.projectId }).at(-1);
+    if (checkpoint === undefined) throw new Error("no checkpoint");
+    const request = () =>
+      app.request(endpoint, { headers: { ...headers(), "Last-Event-ID": checkpoint.line.id } });
+
+    const syntheticToken = `ghp${"_"}${"a1B2".repeat(9)}`;
+    const input = {
+      repo: "acme/app",
+      base: "main",
+      head: "coder/fix-export",
+      title: "Fix export",
+      body: `Fixture text ${syntheticToken} ends here.`,
+    };
+    const inputHash = createHash("sha256").update(canonicalJson(input)).digest("hex");
+    const live = sseReader(await request());
+    try {
+      const denial = await fails(s, call, "pr_open", input);
+      expect(denial).toMatchObject({ code: "forbidden", message: expect.stringMatching(/^P6:/) });
+      expect(s.repo.opened).toEqual([]);
+
+      const recent = s.engine.log.list({ projectId: s.projectId, afterSeq: checkpoint.seq });
+      expect(recent.map(({ line }) => line.type)).toEqual([
+        "tool.call",
+        "policy.boundary_checked", // title; a P6 denial short-circuits the body boundary check
+        "tool.result",
+      ]);
+      expect(recent[0]?.line.payload).toMatchObject({
+        input: { ...input, body: "Fixture text <SECRET> ends here." },
+        inputHash,
+      });
+      expect(JSON.stringify(recent)).not.toContain(syntheticToken);
+
+      const rawRows = s.engine.database.sqlite
+        .prepare("SELECT payload FROM event WHERE seq > ? ORDER BY seq")
+        .all(checkpoint.seq);
+      expect(JSON.stringify(rawRows)).not.toContain(syntheticToken);
+      expect(JSON.stringify(rawRows)).toContain(inputHash);
+      expect(JSON.stringify(rawRows)).toContain("<SECRET>");
+
+      const liveEvents = await live.next(recent.length);
+      expect(liveEvents.map((event) => JSON.parse(event.data ?? "{}"))).toEqual(
+        recent.map(({ line }) => line),
+      );
+      const replay = sseReader(await request());
+      try {
+        expect(await replay.next(recent.length)).toEqual(liveEvents);
+      } finally {
+        await replay.close();
+      }
+
+      const rest = await app.request(`/api/threads/${thread.id}`, { headers: headers() });
+      expect(rest.status).toBe(200);
+      expect(await rest.text()).not.toContain(syntheticToken);
+
+      const normal = { ...input, body: "A normal PR body." };
+      await ok(s, call, "pr_open", normal);
+      const latestCall = s.engine.log.list({ types: ["tool.call"], latest: 1 }).at(0)?.line.payload;
+      expect(latestCall).toEqual({ tool: "pr_open", callId: expect.any(String), input: normal });
+    } finally {
+      await live.close();
       s.engine.close();
     }
   });

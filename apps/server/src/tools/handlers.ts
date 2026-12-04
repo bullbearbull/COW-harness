@@ -53,7 +53,6 @@ import {
   effectKey,
   hostCall,
   issuePaths,
-  maskValue,
   projectRepo,
   safeHostError,
   updateLinkedIssue,
@@ -62,6 +61,7 @@ import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
+import { maskValue } from "./redact.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
 import { prepareWorkerCall, type WorkerResume } from "./worker-dispatch.js";
 

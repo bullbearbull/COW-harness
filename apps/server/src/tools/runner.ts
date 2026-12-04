@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { redactSecrets } from "@cow-harness/policy";
 import {
   type ActorRef,
   type AnyToolResult,
@@ -11,6 +12,7 @@ import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
 import { projectToolAuditInput } from "./project.js";
+import { maskValue } from "./redact.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -91,6 +93,13 @@ export class ToolRunner {
     input: unknown,
     callId: string,
   ): Promise<AnyToolResult> {
+    const projected = projectToolAuditInput(this.#board, call.projectId, tool, input);
+    const safeInput = maskValue(projected);
+    const inputJson = canonicalJson(input ?? null);
+    const inputHash =
+      canonicalJson(safeInput) === inputJson
+        ? undefined
+        : createHash("sha256").update(inputJson).digest("hex");
     const recorded = this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -100,7 +109,8 @@ export class ToolRunner {
       payload: {
         tool,
         callId,
-        input: projectToolAuditInput(this.#board, call.projectId, tool, input),
+        input: safeInput,
+        ...(inputHash === undefined ? {} : { inputHash }),
       },
       causedBy: call.triggerEventId,
     });
@@ -147,7 +157,7 @@ export class ToolRunner {
     const input = parsed.data as ToolInputs[ToolName] & { idempotencyKey?: string };
 
     const key = input.idempotencyKey;
-    if (key === undefined) return await handler(input, call);
+    if (key === undefined) return maskValue(await handler(input, call));
 
     // 03 §6. A repeated key returns the first result instead of acting again.
     const { idempotencyKey: _ignored, ...rest } = input;
@@ -157,11 +167,12 @@ export class ToolRunner {
       if (earlier.inputHash !== hash) {
         throw new ToolFailure("conflict", "This idempotency key was used with a different input.");
       }
-      return earlier.result.data;
+      return maskValue(earlier.result.data);
     }
     const save = (data: unknown) => {
-      this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
-      return data;
+      const safe = maskValue(data);
+      this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: safe ?? null });
+      return safe;
     };
     // A handler that waits on a port cannot hold a transaction open. It runs
     // outside one, so that each of its own transactions still rolls back on
@@ -174,10 +185,13 @@ export class ToolRunner {
 }
 
 export function toToolError(error: unknown): ToolError {
-  if (error instanceof ToolFailure) return error.error;
+  if (error instanceof ToolFailure) {
+    return { ...error.error, message: redactSecrets(error.error.message).text };
+  }
   // An engine bug or an unexpected port failure. Keep the details in the
   // server log; the agent only learns that the call failed.
-  console.error("tool call failed", error);
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  console.error("tool call failed", redactSecrets(message).text);
   return { code: "upstream", message: "The engine could not run this tool.", retryable: false };
 }
 

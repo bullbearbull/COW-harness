@@ -87,6 +87,60 @@ describe("ToolRunner", () => {
     await s.engine.idle();
   });
 
+  it("masks persisted tool results and messages while comparing the original retry input", async () => {
+    const s = setup();
+    try {
+      const chat = s.engine.postChat(s.projectId, s.ownerId, "Please fix the export button.");
+      await s.engine.idle();
+      const call = coordinatorCall(s, chat.id);
+      const input = {
+        title: "Fix export",
+        goal: `Uses ${FAKE_KEY}.`,
+        citeMessageIds: [chat.id],
+        idempotencyKey: "masked-export",
+      };
+      const handler = vi.fn(({ goal }: { goal: string }) => ({ nested: [{ text: goal }] }));
+      const runner = new ToolRunner(s.engine.log, s.engine.board, { thread_open: handler });
+      const first = await runner.run(call, "thread_open", input, "first");
+      expect(handler.mock.calls[0]?.[0].goal).toBe(input.goal);
+      expect(first).toEqual({ ok: true, data: { nested: [{ text: "Uses <SECRET>." }] } });
+      expect(await runner.run(call, "thread_open", input, "same")).toEqual(first);
+      expect(handler).toHaveBeenCalledTimes(1);
+      const altered = { ...input, goal: `Uses ${["AKIA", "PONMLKJIHGFEDCBA"].join("")}.` };
+      expect(await runner.run(call, "thread_open", altered, "altered")).toMatchObject({
+        ok: false,
+        error: { code: "conflict" },
+      });
+
+      const receipt = s.engine.board.findIdempotent(
+        call.agent.id,
+        "thread_open",
+        input.idempotencyKey,
+      );
+      expect(receipt?.result).toEqual({ data: { nested: [{ text: "Uses <SECRET>." }] } });
+      const errorRunner = new ToolRunner(s.engine.log, s.engine.board, {
+        thread_open: () => {
+          throw new ToolFailure("upstream", `Fixture ${FAKE_KEY} failed.`);
+        },
+      });
+      const error = await errorRunner.run(
+        call,
+        "thread_open",
+        { ...input, idempotencyKey: "masked-error" },
+        "error",
+      );
+      expect(error).toMatchObject({
+        ok: false,
+        error: { code: "upstream", message: "Fixture <SECRET> failed." },
+      });
+      const events = s.engine.log.list({ types: ["tool.call", "tool.result"] });
+      expect(JSON.stringify(events)).not.toContain(FAKE_KEY);
+      expect(events.at(-1)?.line.payload.result).toEqual(error);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("keeps no thread when its replay record cannot be saved", async () => {
     const s = setup();
     const chat = s.engine.postChat(s.projectId, s.ownerId, "Please fix the export button.");
