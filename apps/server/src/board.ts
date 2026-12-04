@@ -14,11 +14,13 @@ import type {
   Trust,
 } from "@cow-harness/protocol";
 import { and, asc, eq, inArray } from "drizzle-orm";
+import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { ToolFailure } from "./tools/errors.js";
 
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
@@ -29,16 +31,19 @@ export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
 
-/** 05 §1. The default statuses; `id` is what `issue_save.statusId` takes. */
-export const DEFAULT_STATUSES = [
-  { id: "backlog", name: "Backlog", type: "backlog" },
-  { id: "todo", name: "Todo", type: "unstarted" },
-  { id: "in_progress", name: "In Progress", type: "started" },
-  { id: "in_review", name: "In Review", type: "review" },
-  { id: "done", name: "Done", type: "completed" },
-  { id: "canceled", name: "Canceled", type: "canceled" },
-  { id: "duplicate", name: "Duplicate", type: "canceled" },
-] as const;
+export {
+  DEFAULT_STATUSES,
+  type DocumentRow,
+  type IssueFilter,
+  type IssueRelationRow,
+  type LabelRow,
+  type LinkRow,
+  type MemoryRow,
+  type MentionRow,
+  type NewActivity,
+  type NewLink,
+  type TeamRow,
+} from "./board/data.js";
 
 /** Who caused a board change, for its event (06 §1). */
 export interface ChangeMeta {
@@ -50,6 +55,7 @@ export interface ChangeMeta {
 
 export interface NewIssue {
   projectId: ProjectId;
+  teamId?: string | undefined;
   title: string;
   description?: string | undefined;
   statusId?: string | undefined;
@@ -75,20 +81,21 @@ export type IssuePatch = Partial<
     | "branch"
     | "branchWorkerId"
   >
->;
+> & { teamId?: string | undefined };
 
 /**
  * The board and thread tables (05 §1). Every change that 06 §1 lists
  * (`issue.*`, `comment.*`, `session.*`, `decision.*`) writes its event in the
  * same transaction. Callers check permissions and policies first.
  */
-export class Board {
+export class Board extends BoardData {
   readonly #db: Db;
   readonly #log: EventLog;
   readonly #ids: IdGenerator;
   readonly #clock: Clock;
 
   constructor(db: Db, log: EventLog, ids: IdGenerator, clock: Clock) {
+    super(db, log, ids, clock);
     this.#db = db;
     this.#log = log;
     this.#ids = ids;
@@ -160,12 +167,11 @@ export class Board {
         })
         .returning()
         .get();
-      DEFAULT_STATUSES.forEach((status, position) => {
-        this.#db
-          .insert(t.status)
-          .values({ projectId: row.id, ...status, position })
-          .run();
-      });
+      this.insertTeam(
+        { id: defaultTeamId(row.id), key: row.key, name: row.name, projectId: row.id },
+        true,
+        { actor: { kind: "human", id: input.ownerId }, trust: "principal", threadId: null },
+      );
       return row;
     });
   }
@@ -187,11 +193,21 @@ export class Board {
   }
 
   /** The first status of a type, by position (05 §5 moves issues by type). */
-  statusOfType(projectId: string, type: string): StatusRow | undefined {
+  statusOfType(
+    projectId: string,
+    type: string,
+    teamId = defaultTeamId(projectId),
+  ): StatusRow | undefined {
     return this.#db
       .select()
       .from(t.status)
-      .where(and(eq(t.status.projectId, projectId), eq(t.status.type, type)))
+      .where(
+        and(
+          eq(t.status.projectId, projectId),
+          eq(t.status.type, type),
+          eq(t.status.teamId, teamId),
+        ),
+      )
       .orderBy(asc(t.status.position))
       .get();
   }
@@ -272,6 +288,14 @@ export class Board {
     return this.#log.transaction(() => {
       const project = this.getProject(input.projectId);
       if (project === undefined) throw new Error("project disappeared");
+      const team = this.teamForProject(project.id, input.teamId);
+      const initial =
+        input.statusId === undefined
+          ? this.statusOfType(project.id, "backlog", team.id)
+          : this.getStatus(project.id, input.statusId);
+      if (!initial || initial.teamId !== team.id) {
+        throw new ToolFailure("invalid_input", "The issue status must belong to its team.");
+      }
       this.#db
         .update(t.project)
         .set({ nextIssueNumber: project.nextIssueNumber + 1 })
@@ -283,10 +307,11 @@ export class Board {
         .values({
           id: this.#ids.next("iss"),
           projectId: project.id,
+          teamId: team.id,
           number: project.nextIssueNumber,
           title: input.title,
           description: input.description ?? "",
-          statusId: input.statusId ?? "backlog",
+          statusId: initial.id,
           priority: input.priority ?? 0,
           assigneeId: input.assigneeId ?? null,
           delegateId: input.delegateId ?? null,
@@ -343,8 +368,25 @@ export class Board {
     return this.#log.transaction(() => {
       const before = this.getIssue(id);
       if (before === undefined) throw new Error("issue disappeared");
+      const team = this.teamForProject(
+        before.projectId,
+        patch.teamId ?? before.teamId ?? undefined,
+      );
+      const moving = team.id !== before.teamId;
+      let applied = patch;
+      if (moving || patch.statusId !== undefined) {
+        const requested = this.getStatus(before.projectId, patch.statusId ?? before.statusId);
+        const suitable =
+          requested && moving && requested.teamId !== team.id
+            ? this.statusOfType(before.projectId, requested.type, team.id)
+            : requested;
+        if (!suitable || suitable.teamId !== team.id) {
+          throw new ToolFailure("invalid_input", "The issue status must belong to its team.");
+        }
+        applied = { ...patch, teamId: team.id, statusId: suitable.id };
+      }
       const changes: Record<string, { from: unknown; to: unknown }> = {};
-      for (const [key, value] of Object.entries(patch) as [keyof IssuePatch, unknown][]) {
+      for (const [key, value] of Object.entries(applied) as [keyof IssuePatch, unknown][]) {
         if (value === undefined) continue;
         const from = before[key];
         if (JSON.stringify(from) !== JSON.stringify(value)) changes[key] = { from, to: value };
@@ -352,7 +394,7 @@ export class Board {
       if (Object.keys(changes).length === 0) return before;
       const row = this.#db
         .update(t.issue)
-        .set({ ...patch, updatedAt: this.#clock.iso() })
+        .set({ ...applied, updatedAt: this.#clock.iso() })
         .where(eq(t.issue.id, id))
         .returning()
         .get();

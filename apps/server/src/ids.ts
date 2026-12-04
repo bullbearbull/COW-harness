@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { IdPrefix } from "@cow-harness/protocol";
 
 /** Row IDs for the 05 §1 model tables, not used in protocol messages or tools. */
-export type LocalIdPrefix = "mas" | "grp" | "pac";
+export type LocalIdPrefix = "mas" | "grp" | "pac" | "tem" | "lbl" | "men" | "lnk" | "doc" | "mem";
 
 /** Crockford base32, the ULID alphabet. */
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
