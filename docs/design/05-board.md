@@ -68,7 +68,7 @@ interface IssueSpec {
 
 | 세션 상태 | 언제 |
 | --- | --- |
-| `pending` | 세션이 만들어졌고 첫 활동이 아직 없음, 또는 동시 실행 한도로 기다림 |
+| `pending` | 세션이 만들어졌고 Worker가 보낸 첫 활동이 아직 없음, 또는 동시 실행 한도로 기다림 |
 | `active` | 마지막 활동이 `thought`, `action`, `prompt` |
 | `awaitingInput` | 마지막 활동이 `elicitation` |
 | `complete` | 마지막 활동이 `response` |
@@ -76,7 +76,7 @@ interface IssueSpec {
 | `stale` | `active` 세션에 30분 동안 활동이 없음. 새 활동이 오면 그 활동으로 상태를 다시 정한다 |
 | `canceled` | Orchestrator나 사람이 멈춤 |
 
-상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다. `complete`, `error`, `canceled`는 끝난 상태다. 끝난 세션은 `stale`이 되지 않고 다시 열리지도 않는다. 그 뒤의 호출은 새 세션을 연다(3절). 동시 실행 한도로 기다리는 세션은 `prompt`가 더해져도 실행을 시작할 때까지 `pending`이고, `pending` 세션은 `stale`이 되지 않는다.
+상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다. `complete`, `error`, `canceled`는 끝난 상태다. 끝난 세션은 `stale`이 되지 않고 다시 열리지도 않는다. 그 뒤의 호출은 새 세션을 연다(3절). 세션을 열 때 남기는 지시 `prompt`(아래)는 상태를 바꾸지 않는다. 세션은 Worker가 보낸 첫 활동이 와야 `active`가 된다. 동시 실행 한도로 기다리는 세션은 `prompt`가 더해져도 실행을 시작할 때까지 `pending`이고, `pending` 세션은 `stale`이 되지 않는다.
 
 | 활동 | 누가 | 내용 |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ interface IssueSpec {
 
 - `@이름`은 이슈 본문과 댓글에서 찾는다. 이름이 Worker면 세션을 연다. 사람이면 알림만 보낸다.
 - Worker를 부를 수 있는 것은 사람과 Orchestrator뿐이다. Worker가 쓴 글의 `@이름`은 화면에 표시만 하고 세션을 열지 않는다. Worker끼리 서로 부르지 않게 하려는 것이다.
-- 한 이슈에서 열린 세션은 Worker와 상관없이 하나다(P2). 같은 Worker의 세션이 열려 있으면 새 호출은 그 세션의 `prompt`가 된다. 다른 Worker의 세션이 열려 있으면 새 호출은 세션을 열지 않고, 부른 사람이나 Orchestrator에게 그 사실을 알린다. 끝난 세션 뒤의 새 호출은 새 세션을 열고, 앞 세션의 브랜치를 `resumeFrom`으로 넘긴다.
+- 한 이슈에서 열린 세션은 Worker와 상관없이 하나다(P2). 같은 Worker의 세션이 열려 있으면 새 호출은 그 세션의 `prompt`가 된다. 다른 Worker의 세션이 열려 있으면 새 호출은 세션을 열지 않고, 부른 사람이나 Orchestrator에게 그 사실을 알린다. 끝난 세션 뒤의 새 호출은 새 세션을 열고, 앞 세션의 브랜치를 `resumeFrom`으로 넘긴다. 그때 다른 Worker를 부르면 넘기기다(P2, 04의 5절).
 - 이슈의 `delegate`를 Worker로 정해도 세션이 열린다. 부른 댓글이 없으므로 이슈 본문이 지시가 된다(4절). 세션 잠금도 @호출과 같이 적용된다.
 - 세션이 시작될 때 이슈가 `backlog`나 `unstarted` 상태면 첫 `started` 상태(In Progress)로 옮긴다.
 

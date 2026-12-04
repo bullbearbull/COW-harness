@@ -147,7 +147,7 @@ type GuardedAction =
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |
 | `board_query(filter)` | 게시판을 읽는다 | 예 |
 | `worker_list()` | Worker 목록, 능력, 한도, 지금 쓸 수 있는지 | 예 |
-| `worker_call(issueId, workerId, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. 같은 Worker의 열린 세션이 있으면 그 세션에 `prompt`로 들어가고, 다른 Worker의 세션이 열려 있으면 `conflict`다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다(P2) | 예 |
+| `worker_call(issueId, workerId, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. 같은 Worker의 열린 세션이 있으면 그 세션에 `prompt`로 들어가고, 다른 Worker의 세션이 열려 있으면 `conflict`다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다. 열린 세션이 없을 때 다른 Worker를 부르면 넘기기다. 엔진이 이전 브랜치의 원격 head에서 새 Worker의 접두어로 새 브랜치를 만든다(P2) | 예 |
 | `worker_prompt(sessionId, text)`, `worker_cancel(sessionId, reason)` | 세션에 말을 더하거나 멈춘다 | 예 |
 | `repo_branch_verify(repo, branch, base, allowedPaths)` | 원격 head, 커밋, 바뀐 파일, 범위 밖 파일, 경계 검사 결과 | 예 |
 | `checks_run(repo, ref, profile)` | 확인 명령을 돌린다. 명령마다 종료 코드와 출력 끝부분 | 예 |
