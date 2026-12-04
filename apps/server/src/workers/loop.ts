@@ -18,7 +18,7 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
-import type { WorkerGateway, WorkerStart } from "../ports.js";
+import { type WorkerGateway, WorkerPromptRejected, type WorkerStart } from "../ports.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
@@ -187,7 +187,7 @@ export class BuiltinWorkers implements WorkerGateway {
       session?.acceptingPrompts === false ||
       session?.canceled !== undefined
     ) {
-      throw new ToolFailure("conflict", "The Worker session is closed.");
+      throw new WorkerPromptRejected("conflict");
     }
     if (text.trim().length === 0) {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");

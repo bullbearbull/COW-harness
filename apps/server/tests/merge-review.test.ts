@@ -35,10 +35,55 @@ async function fixture() {
   const path = `/api/decisions/${decisionId}/merge-review`;
   const get = (url = path, token = ownerToken) =>
     api.request(url, { headers: { Authorization: `Bearer ${token}` } });
-  return { ...s, ...thread, api, get, path, decisionId, visitorToken, options };
+  return { ...s, ...thread, api, get, path, decisionId, ownerToken, visitorToken, options };
 }
 
 describe("merge review API", () => {
+  it("serves a read-only merge review and a delegated board issue on the same engine", async () => {
+    const s = await fixture();
+    try {
+      s.repo.heads.set(`${repo}#5`, approved);
+      const directive = "Prepare notes for review.";
+      const created = await s.api.request(`/api/projects/${s.projectId}/issues`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${s.ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Review notes",
+          description: directive,
+          delegateId: s.workerId,
+        }),
+      });
+      expect(created.status).toBe(201);
+      const { issue, dispatch } = await created.json();
+      expect(issue).toMatchObject({ description: directive, delegateId: s.workerId });
+      expect(dispatch).toMatchObject({ status: "started" });
+      expect(s.workers.started).toMatchObject([
+        { sessionId: dispatch.sessionId, issueId: issue.id, directive },
+      ]);
+      expect(s.engine.board.listActivities(dispatch.sessionId)).toMatchObject([
+        { type: "prompt", body: directive, authorId: s.ownerId },
+      ]);
+      expect(
+        s.engine.log.list({ types: ["policy.boundary_checked"] }).map(({ line }) => line.payload),
+      ).toEqual([{ kind: "branch_name", ok: true, nameCoverage: "list" }]);
+
+      const eventCount = s.engine.log.list().length;
+      const review = await s.get();
+      expect(review.status).toBe(200);
+      expect(await review.json()).toMatchObject({
+        decisionId: s.decisionId,
+        currentHeadSha: approved,
+        headChanged: false,
+        mergeable: true,
+      });
+      expect(s.engine.log.list()).toHaveLength(eventCount);
+      expect(s.repo.merged).toEqual([]);
+      expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("returns bounded current files and normalized checks for the exact approved head, without changing state", async () => {
     const s = await fixture();
     const files = [

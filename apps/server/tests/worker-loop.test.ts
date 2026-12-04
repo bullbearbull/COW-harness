@@ -3,7 +3,12 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
-import { unconnectedRepo, unconnectedWorkers, type WorkerStart } from "../src/ports.js";
+import {
+  unconnectedRepo,
+  unconnectedWorkers,
+  WorkerPromptRejected,
+  type WorkerStart,
+} from "../src/ports.js";
 import { readWorkerResult } from "../src/workers/context.js";
 import { RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
@@ -780,9 +785,9 @@ describe("BuiltinWorkers", () => {
         .filter((entry) => entry.type === "prompt")
         .at(-1),
     ).toMatchObject({ authorId: f.orchestrator.id });
-    await expect(f.workers.prompt(f.row.id, "Too late")).rejects.toMatchObject({
-      error: { code: "conflict" },
-    });
+    const refusal = f.workers.prompt(f.row.id, "Too late");
+    await expect(refusal).rejects.toBeInstanceOf(WorkerPromptRejected);
+    await expect(refusal).rejects.toMatchObject({ error: { code: "conflict" } });
   });
 
   it("has waiting prompts queued before listeners start the worker", async () => {

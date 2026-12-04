@@ -82,10 +82,11 @@ export const Activity = z.discriminatedUnion("type", [
     type: z.literal("error"),
     body: Text,
   }),
-  // A word added to the session by a person or the Orchestrator.
+  // An initial directive snapshot or a later prompt from a person or Orchestrator.
+  // The initial issue description may be empty; follow-up input rejects blanks.
   ActivityBase.extend({
     type: z.literal("prompt"),
-    body: Text,
+    body: z.string(),
   }),
 ]);
 export type Activity = z.infer<typeof Activity>;

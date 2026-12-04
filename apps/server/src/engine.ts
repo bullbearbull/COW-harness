@@ -8,7 +8,14 @@ import {
 } from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
-import { type ActorRow, Board, type ProjectRow, type ThreadRow } from "./board.js";
+import {
+  type ActorRow,
+  Board,
+  type ChangeMeta,
+  type IssueRow,
+  type ProjectRow,
+  type ThreadRow,
+} from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
@@ -28,10 +35,12 @@ import {
   unconnectedWorkers,
   type WorkerGateway,
 } from "./ports.js";
-import { effectKey, projectRepo } from "./repositories/tools.js";
+import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
+import { roleSpec } from "./settings.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
+import { prepareWorkerCall, type WorkerResume } from "./tools/worker-dispatch.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
@@ -83,6 +92,8 @@ export class Engine {
   readonly #detach: () => void;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
+  readonly #workers: WorkerGateway;
+  readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
 
   constructor(options: EngineOptions) {
@@ -150,6 +161,20 @@ export class Engine {
             workspace: finalization.workspace,
             finalizer: finish,
           }));
+    this.#workers = workers;
+    this.#resumeWorker =
+      finish === undefined
+        ? undefined
+        : async (project, issue, branch) => {
+            const remote = await hostCall(() =>
+              this.#repo.branchHead(projectRepo(project), branch),
+            );
+            const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
+            return {
+              ...(remote === null ? {} : { resumeFrom: remote }),
+              ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
+            };
+          };
     this.tools = new ToolRunner(
       this.log,
       this.board,
@@ -161,6 +186,7 @@ export class Engine {
         ids: this.ids,
         systemActorId: this.system.id,
         workers,
+        resumeWorker: this.#resumeWorker,
         workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
         repo: options.repo,
         external: options.external,
@@ -259,6 +285,30 @@ export class Engine {
       throw new ToolFailure("forbidden", "Only the project's owner can act in this project.");
     }
     return project;
+  }
+
+  prepareIssueDelegate(issue: IssueRow, delegateId: string, meta: ChangeMeta) {
+    const project = this.requireMember(issue.projectId, meta.actor.id);
+    const worker = this.board.getActor(delegateId);
+    if (worker?.kind !== "worker") throw notFound("The worker");
+    const role = roleSpec(worker);
+    if (role === undefined) throw new ToolFailure("forbidden", "The role has no usable settings.");
+    return prepareWorkerCall(
+      {
+        board: this.board,
+        log: this.log,
+        assignments: this.assignments,
+        ids: this.ids,
+        workers: this.#workers,
+        resumeWorker: this.#resumeWorker,
+      },
+      project,
+      issue,
+      { role: role.id, directive: issue.description ?? "" },
+      meta,
+      "delegate",
+      worker.id,
+    );
   }
 
   changeModelAssignments(
