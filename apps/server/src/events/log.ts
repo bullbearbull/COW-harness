@@ -11,7 +11,7 @@ import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
-import { maskValue } from "../tools/redact.js";
+import { maskToolInput, maskValue } from "../tools/redact.js";
 
 export interface AppendInput {
   projectId: ProjectId;
@@ -191,9 +191,13 @@ function toStored(row: typeof event.$inferSelect): StoredEvent {
 // Historical rows are append-only; project the same safe representation on reads.
 function auditPayload(type: string, payload: Record<string, unknown>): Record<string, unknown> {
   if (type !== "tool.call" && type !== "tool.result") return payload;
-  const { inputHash, ...values } = payload;
+  if (type === "tool.result") return maskValue(payload) as Record<string, unknown>;
+  const { input, inputHash, ...values } = payload;
   return {
     ...(maskValue(values) as Record<string, unknown>),
-    ...(typeof inputHash === "string" && /^[0-9a-f]{64}$/.test(inputHash) ? { inputHash } : {}),
+    input: maskToolInput(input),
+    ...(input != null && typeof inputHash === "string" && /^[0-9a-f]{64}$/.test(inputHash)
+      ? { inputHash }
+      : {}),
   };
 }

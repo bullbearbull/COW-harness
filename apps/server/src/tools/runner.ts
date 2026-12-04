@@ -12,7 +12,7 @@ import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
 import { projectToolAuditInput } from "./project.js";
-import { maskValue } from "./redact.js";
+import { maskToolInput, maskValue } from "./redact.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -94,12 +94,13 @@ export class ToolRunner {
     callId: string,
   ): Promise<AnyToolResult> {
     const projected = projectToolAuditInput(this.#board, call.projectId, tool, input);
-    const safeInput = maskValue(projected);
-    const inputJson = canonicalJson(input ?? null);
+    const safeInput = maskToolInput(projected);
     const inputHash =
-      canonicalJson(safeInput) === inputJson
+      projected === null || canonicalJson(safeInput) === canonicalJson(projected)
         ? undefined
-        : createHash("sha256").update(inputJson).digest("hex");
+        : createHash("sha256")
+            .update(canonicalJson(input ?? null))
+            .digest("hex");
     const recorded = this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,

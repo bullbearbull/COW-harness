@@ -59,6 +59,30 @@ it("reconnects after the delay with the last event ID and aborts its pending str
   expect(canceled).toHaveBeenCalledOnce();
 });
 
+it("accepts a tool.call frame with its optional input hash", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const line: EventLogLine = {
+    ...chatEvent(1, "Fixture"),
+    type: "tool.call",
+    trust: "relay",
+    payload: {
+      tool: "thread_open",
+      callId: "fixture",
+      input: { title: "<SECRET>" },
+      inputHash: "ab".repeat(32),
+    },
+  };
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(response(new TextEncoder().encode(streamEntry(line))));
+  openEventStream({ connection, onEvent, signal: controller.signal, fetchImpl });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onEvent).toHaveBeenCalledExactlyOnceWith(line);
+  controller.abort();
+});
+
 it.each([400, 401, 403, 404, 422])("closes on %i without retrying", async (status) => {
   vi.useFakeTimers();
   const onStatus = vi.fn();

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   type ActorKind,
@@ -24,6 +25,15 @@ import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
 import { effectKey } from "./repositories/tools.js";
 import { ToolFailure } from "./tools/errors.js";
+import { maskValue } from "./tools/redact.js";
+
+// Historic keys were unrestricted strings up to 128 UTF-16 code units. A
+// storage-only namespace longer than that keeps every raw legacy key distinct
+// from every digest, even if a legacy key deliberately resembles a hash.
+function idempotencyDigest(key: string): string {
+  const digest = createHash("sha256").update(key, "utf16le").digest("hex");
+  return `cow-harness:tool-idempotency:storage-only:version-1:sha256-utf16le-hex:${digest}`;
+}
 
 export class RepositoryChangeConflict extends ToolFailure {
   constructor(readonly pendingRepositoryEffects: number) {
@@ -1234,17 +1244,30 @@ export class Board extends BoardData {
     tool: string,
     key: string,
   ): { inputHash: string; result: Record<string, unknown> } | undefined {
-    return this.#db
-      .select({ inputHash: t.idempotency.inputHash, result: t.idempotency.result })
-      .from(t.idempotency)
-      .where(
-        and(
-          eq(t.idempotency.actorId, actorId),
-          eq(t.idempotency.tool, tool),
-          eq(t.idempotency.key, key),
-        ),
-      )
-      .get();
+    const whereKey = (storedKey: string) =>
+      and(
+        eq(t.idempotency.actorId, actorId),
+        eq(t.idempotency.tool, tool),
+        eq(t.idempotency.key, storedKey),
+      );
+    const lookup = (storedKey: string) =>
+      this.#db
+        .select({ inputHash: t.idempotency.inputHash, result: t.idempotency.result })
+        .from(t.idempotency)
+        .where(whereKey(storedKey))
+        .get();
+    const digest = idempotencyDigest(key);
+    // Move old receipts lazily and atomically. No downtime or table-wide
+    // rewrite is needed, and the original input hash and result are kept.
+    return this.#log.transaction(() => {
+      const existing = lookup(digest);
+      if (existing !== undefined) return existing;
+      const legacy = lookup(key);
+      if (legacy === undefined) return undefined;
+      const result = maskValue(legacy.result) as Record<string, unknown>;
+      this.#db.update(t.idempotency).set({ key: digest, result }).where(whereKey(key)).run();
+      return { ...legacy, result };
+    });
   }
 
   saveIdempotent(
@@ -1256,7 +1279,14 @@ export class Board extends BoardData {
   ): void {
     this.#db
       .insert(t.idempotency)
-      .values({ actorId, tool, key, inputHash, result, createdAt: this.#clock.iso() })
+      .values({
+        actorId,
+        tool,
+        key: idempotencyDigest(key),
+        inputHash,
+        result,
+        createdAt: this.#clock.iso(),
+      })
       .run();
   }
 
