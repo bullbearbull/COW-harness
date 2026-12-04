@@ -1,3 +1,4 @@
+import type { Effort, RoleId } from "@cow-harness/protocol";
 import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 /**
@@ -85,6 +86,10 @@ export const agentSession = sqliteTable("agent_session", {
   id: text("id").primaryKey(),
   issueId: text("issue_id").notNull(),
   workerId: text("worker_id").notNull(),
+  roleId: text("role_id").$type<RoleId>().notNull(),
+  /** Null only on sessions recorded before roles had models (migration 2). */
+  model: text("model"),
+  effort: text("effort").$type<Effort>(),
   trigger: text("trigger").notNull(),
   directiveCommentId: text("directive_comment_id"),
   state: text("state").notNull(),

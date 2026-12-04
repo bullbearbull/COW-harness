@@ -7,7 +7,7 @@ import type { ToolName } from "../tools/runner.js";
  */
 export const PROMPT_VERSIONS = {
   coordinator: "coordinator.v1",
-  orchestrator: "orchestrator.v1",
+  orchestrator: "orchestrator.v2",
 } as const;
 
 const ALIAS_NOTE =
@@ -62,9 +62,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   request_thread: "Ask the Coordinator for a new thread.",
   issue_save: "Create an issue (no id) or change one of this thread's issues.",
   comment_save: "Comment on one of this thread's issues.",
-  worker_list: "List the Workers.",
+  role_list: "List the Worker roles with their models, effort and limits.",
   worker_call:
-    "Call a Worker on an issue with a directive. Calling the same Worker again adds to its open session.",
+    "Call a Worker role on an issue with a directive. Leave model and effort empty to use the role's assignment. Calling a role that has an open session on the issue adds to that session.",
   worker_prompt: "Add a message to a Worker session.",
   worker_cancel: "Stop a Worker session.",
   repo_branch_verify: "Check a branch on the repository host.",

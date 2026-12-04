@@ -156,6 +156,17 @@ BEGIN
   SELECT RAISE(ABORT, 'event log is append-only');
 END;
 `,
+  // 04 §1, 05 §1: a session runs as one role with one model and effort. A
+  // session recorded before roles takes its role from whether it wrote to a
+  // branch and has no model.
+  `
+ALTER TABLE agent_session ADD COLUMN role_id TEXT NOT NULL DEFAULT 'worker'
+  CHECK (role_id IN ('worker', 'explore', 'search', 'demo-tester'));
+UPDATE agent_session SET role_id = 'explore' WHERE writes = 0;
+ALTER TABLE agent_session ADD COLUMN model TEXT;
+ALTER TABLE agent_session ADD COLUMN effort TEXT
+  CHECK (effort IN ('low', 'medium', 'high', 'max'));
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

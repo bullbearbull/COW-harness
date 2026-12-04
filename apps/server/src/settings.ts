@@ -1,10 +1,12 @@
 import {
   type BoundaryConfig,
   DEFAULT_BOUNDARY_ENABLED,
+  DEFAULT_MERGE_METHODS,
   type ToggleCategory,
 } from "@cow-harness/policy";
+import { MergeMethod, RoleSpec } from "@cow-harness/protocol";
 import { z } from "zod";
-import type { ActorRow, ProjectRow, WorkerSpec } from "./board.js";
+import type { ActorRow, ProjectRow } from "./board.js";
 
 const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
 
@@ -13,6 +15,10 @@ export const ProjectSettings = z.looseObject({
   /** The repository and base branch Workers start from (04 §4.1 `baseRef`). */
   repo: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** 04 §5. The branch name template; `<slug>` is replaced by the issue's slug. */
+  branchTemplate: z.string().includes("<slug>").optional(),
+  /** 02 R7, 03 §4. The merge methods a decision card may use. */
+  mergeMethods: z.array(MergeMethod).min(1).optional(),
   /** 02 P5. Lists and switches for the boundary check. */
   boundary: z
     .strictObject({
@@ -52,19 +58,21 @@ export function boundaryConfig(project: ProjectRow, people: ActorRow[]): Boundar
   };
 }
 
-/** 04 §1. A Worker's settings as stored on its actor row. */
-export const WorkerSpecSchema = z.strictObject({
-  capabilities: z.array(z.string()),
-  branchPrefix: z.string().min(1),
-  maxConcurrent: z.number().int().positive(),
-});
+/** 04 §5. The default branch name template. */
+export const DEFAULT_BRANCH_TEMPLATE = "cow/<slug>";
 
-export function workerSpec(actor: ActorRow): WorkerSpec | undefined {
-  const parsed = WorkerSpecSchema.safeParse(actor.workerSpec);
-  return parsed.success ? parsed.data : undefined;
+/** 04 §5. The branch name for a slug, from the project's template. */
+export function branchName(settings: ProjectSettings, slug: string): string {
+  return (settings.branchTemplate ?? DEFAULT_BRANCH_TEMPLATE).replace("<slug>", slug);
 }
 
-/** 02 P2. A Worker whose capabilities include `code` writes to a branch. */
-export function writesBranch(spec: WorkerSpec): boolean {
-  return spec.capabilities.includes("code");
+/** 02 R7. The merge methods the project allows; squash alone unless set. */
+export function mergeMethods(settings: ProjectSettings): readonly MergeMethod[] {
+  return settings.mergeMethods ?? DEFAULT_MERGE_METHODS;
+}
+
+/** 04 §1. A Worker actor's role settings, or undefined when they do not parse. */
+export function roleSpec(actor: ActorRow): RoleSpec | undefined {
+  const parsed = RoleSpec.safeParse(actor.workerSpec);
+  return parsed.success ? parsed.data : undefined;
 }

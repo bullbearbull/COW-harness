@@ -35,7 +35,7 @@ describe("a request from chat to a Worker", () => {
               name: "worker_call",
               input: {
                 issueId: aliasNear(prompt, /(i_\d+)/),
-                workerId: aliasNear(prompt, /(a_\d+) @coder/),
+                role: aliasNear(prompt, /a_\d+ @(worker) \S+ \S+ model=test-model /),
                 directive: "Make the export button save the file, with a test.",
                 branchSlug: "fix-export",
                 reason: "It writes code.",
@@ -68,14 +68,14 @@ describe("a request from chat to a Worker", () => {
     const [issue] = s.engine.board.listIssuesOfThread(thread.id);
     expect(issue).toMatchObject({
       title: "Export button saves nothing",
-      branch: "coder/fix-export",
+      branch: "cow/fix-export",
       delegateId: s.workerId,
     });
     expect(s.workers.started).toEqual([
       expect.objectContaining({
         issueId: issue?.id,
         workerId: s.workerId,
-        branch: "coder/fix-export",
+        branch: "cow/fix-export",
       }),
     ]);
     const replies = s.engine.log.list({ threadId: thread.id, types: ["message.thread.message"] });

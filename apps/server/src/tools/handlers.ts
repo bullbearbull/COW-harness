@@ -1,6 +1,7 @@
 import {
   checkBoundary,
   checkDecisionExecute,
+  checkMergeMethod,
   checkSecrets,
   type DecisionRecord,
   decideWorkerCall,
@@ -31,7 +32,13 @@ import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { Messages } from "../messages.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
-import { boundaryConfig, projectSettings, workerSpec, writesBranch } from "../settings.js";
+import {
+  boundaryConfig,
+  branchName,
+  mergeMethods,
+  projectSettings,
+  roleSpec,
+} from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
 
@@ -389,6 +396,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           const secrets = checkSecrets(request.action.body);
           if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
         }
+        // 03 §4: a merge uses a method the project allows.
+        if (request.action !== undefined) {
+          const method = checkMergeMethod(
+            request.action,
+            mergeMethods(projectSettings(project(call))),
+          );
+          if (!method.ok) throw ToolFailure.fromDenial(method);
+        }
         const decisionId = ids.next("dec");
         const envelope = messages.post({
           projectId: call.projectId,
@@ -437,15 +452,16 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const card = ownDecision(input.decisionId, call);
       const record = decisionRecord(card);
+      const allowed = mergeMethods(projectSettings(project(call)));
       // First the checks that need no live state, so that an unanswered card
       // never reaches the repository host (02 P1).
-      const precheck = checkDecisionExecute(record, mirrorOf(record.action));
+      const precheck = checkDecisionExecute(record, mirrorOf(record.action), allowed);
       if (!precheck.ok) throw ToolFailure.fromDenial(precheck);
       const action = precheck.value;
       const changeMeta = { ...meta(call), projectId: call.projectId };
 
       const live = await readLive(deps, action);
-      const check = checkDecisionExecute(record, live);
+      const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
         // 03 §4: a moved head is kept on the card for the person to see.
         board.recordExecution(
@@ -480,14 +496,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const row = project(call);
       const issue = ownIssue(input.issueId, call);
-      const worker = board.getActor(input.workerId);
-      if (worker === undefined || worker.kind !== "worker")
-        throw notFound(`Worker ${input.workerId}`);
-      if (worker.disabled) throw new ToolFailure("forbidden", "The Worker is disabled.");
-      const spec = workerSpec(worker);
+      const worker = board.getWorkerByRole(input.role);
+      if (worker === undefined) throw notFound(`Role ${input.role}`);
+      if (worker.disabled) throw new ToolFailure("forbidden", "The role is disabled.");
+      const spec = roleSpec(worker);
       if (spec === undefined)
-        throw new ToolFailure("forbidden", "The Worker has no usable settings.");
-      const writes = writesBranch(spec);
+        throw new ToolFailure("forbidden", "The role has no usable settings.");
+      const settings = projectSettings(row);
 
       let requested: string | undefined;
       if (input.branchSlug !== undefined) {
@@ -497,7 +512,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             "branchSlug must be lowercase English letters joined by '-'.",
           );
         }
-        requested = spec.branchPrefix + input.branchSlug;
+        requested = branchName(settings, input.branchSlug);
         checkOutbound(row, requested, "branch_name");
       }
 
@@ -506,28 +521,36 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const holder = board.issueOfBranch(requested);
         if (holder !== undefined) owners.set(requested, holder.id);
       }
+      const sessions = board.listSessions(issue.id);
       const decided = decideWorkerCall(
         {
           issueId: issue.id,
           branch: issue.branch,
-          branchWorkerId: issue.branchWorkerId,
-          sessions: board.listSessions(issue.id).map((session) => ({
+          // 04 §4 step 5: a session's head_sha is the head the engine pushed for it.
+          branchPushed: sessions.some((session) => session.headSha !== null),
+          sessions: sessions.map((session) => ({
             sessionId: session.id,
-            workerId: session.workerId,
+            roleId: session.roleId,
+            model: session.model ?? "", // none on sessions recorded before roles
+            ...(session.effort === null ? {} : { effort: session.effort }),
             state: session.state as SessionState,
-            writes: session.writes,
+            // 02 P2: the engine records no finalization yet, so a finished
+            // branch-writing session keeps holding the branch.
+            finalized: false,
           })),
         },
         {
           caller: call.agent.kind,
-          workerId: worker.id,
-          writes,
+          role: input.role,
+          ...(input.model === undefined ? {} : { model: input.model }),
+          ...(input.effort === undefined ? {} : { effort: input.effort }),
           ...(requested === undefined ? {} : { branch: requested }),
         },
+        spec,
         owners,
         {
           openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),
-          maxConcurrent: spec.maxConcurrent,
+          maxConcurrent: spec.limits.maxConcurrent,
         },
       );
       if (!decided.ok) throw ToolFailure.fromDenial(decided);
@@ -542,20 +565,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         return { sessionId: plan.sessionId, kind: "prompt" };
       }
 
-      let branch: string | null = null;
-      let handoffFrom: { workerId: string; branch: string } | undefined;
-      if (writes && plan.kind === "handoff") {
-        handoffFrom = { workerId: plan.fromWorkerId, branch: plan.fromBranch };
-        branch = handoffBranch(
-          board,
-          spec.branchPrefix,
-          plan.fromWorkerId,
-          plan.fromBranch,
-          randomSlug,
-        );
-      } else if (writes && plan.kind === "open") {
-        branch = plan.branch ?? spec.branchPrefix + randomSlug();
-      }
+      const writes = spec.writesBranch;
+      // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
+      const branch = writes ? (plan.branch ?? branchName(settings, randomSlug())) : null;
       // 04 §5: a branch name is checked before it is bound to the issue.
       if (branch !== null && branch !== issue.branch && branch !== requested) {
         checkOutbound(row, branch, "branch_name");
@@ -564,10 +576,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const session = log.transaction(() => {
         const comment = board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
         const patch: IssuePatch = { delegateId: worker.id };
-        if (branch !== null) {
-          patch.branch = branch;
-          patch.branchWorkerId = worker.id;
-        }
+        if (branch !== null) patch.branch = branch;
         // 05 §5: starting a session moves a waiting issue to In Progress.
         const status = board.getStatus(row.id, issue.statusId);
         if (status?.type === "backlog" || status?.type === "unstarted") {
@@ -579,6 +588,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           {
             issueId: issue.id,
             workerId: worker.id,
+            roleId: spec.id,
+            model: plan.model,
+            effort: plan.effort,
             trigger: "worker_call",
             directiveCommentId: comment.id,
             writes,
@@ -589,18 +601,20 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         );
       });
 
-      // 04 §6: over the Worker's limit the session waits as pending.
-      if (!plan.queued) {
+      // 04 §6, 02 P2: a session that has to wait stays pending.
+      if (plan.wait === null) {
         try {
           await deps.workers.start({
             sessionId: session.id,
             issueId: issue.id,
             workerId: worker.id,
+            role: spec.id,
+            model: plan.model,
+            effort: plan.effort,
             directive: input.directive,
             branch,
-            baseRef: projectSettings(row).baseBranch ?? "main",
+            baseRef: settings.baseBranch ?? "main",
             ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
-            ...(handoffFrom === undefined ? {} : { handoffFrom }),
           });
         } catch (error) {
           board.setSessionState(session.id, "error", { ...changeMeta, projectId: row.id });
@@ -611,7 +625,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         sessionId: session.id,
         kind: plan.kind,
         branch,
-        queued: plan.queued,
+        model: plan.model,
+        effort: plan.effort,
+        handoff: plan.handoff,
+        queued: plan.wait !== null,
+        ...(plan.wait === null ? {} : { wait: plan.wait }),
       };
     },
 
@@ -690,26 +708,4 @@ async function perform(deps: HandlerDeps, action: GuardedAction): Promise<Record
       return {};
     }
   }
-}
-
-/**
- * 04 §5. A handoff branch is the new Worker's prefix plus the previous slug,
- * with a short random tail if that name is taken.
- */
-function handoffBranch(
-  board: Board,
-  prefix: string,
-  fromWorkerId: string,
-  fromBranch: string,
-  randomSlug: () => string,
-): string {
-  const fromActor = board.getActor(fromWorkerId);
-  const fromPrefix = fromActor === undefined ? undefined : workerSpec(fromActor)?.branchPrefix;
-  const slug =
-    fromPrefix !== undefined && fromBranch.startsWith(fromPrefix)
-      ? fromBranch.slice(fromPrefix.length)
-      : (fromBranch.split("/").at(-1) ?? fromBranch);
-  const name = prefix + slug;
-  if (name !== fromBranch && board.issueOfBranch(name) === undefined) return name;
-  return `${name}-${randomSlug().slice("task-".length)}`;
 }

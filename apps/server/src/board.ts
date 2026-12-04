@@ -3,8 +3,11 @@ import type {
   ActorRef,
   ChecklistUpdate,
   DecisionRequest,
+  Effort,
   IssueSpec,
   ProjectId,
+  RoleId,
+  RoleSpec,
   SessionState,
   ThreadId,
   ThreadState,
@@ -25,13 +28,6 @@ export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
-
-/** 04 §1. The part of a Worker's settings the engine core reads. */
-export interface WorkerSpec {
-  capabilities: string[]; // "code" means the Worker writes to a branch (02 P2)
-  branchPrefix: string;
-  maxConcurrent: number;
-}
 
 /** 05 §1. The default statuses; `id` is what `issue_save.statusId` takes. */
 export const DEFAULT_STATUSES = [
@@ -105,7 +101,7 @@ export class Board {
     kind: ActorKind;
     handle: string;
     displayName: string;
-    workerSpec?: WorkerSpec;
+    workerSpec?: RoleSpec;
   }): ActorRow {
     return this.#db
       .insert(t.actor)
@@ -124,6 +120,15 @@ export class Board {
 
   getActor(id: string): ActorRow | undefined {
     return this.#db.select().from(t.actor).where(eq(t.actor.id, id)).get();
+  }
+
+  /** 05 §1. A Worker is one role, and its handle is the role id. */
+  getWorkerByRole(role: RoleId): ActorRow | undefined {
+    return this.#db
+      .select()
+      .from(t.actor)
+      .where(and(eq(t.actor.kind, "worker"), eq(t.actor.handle, role)))
+      .get();
   }
 
   listActors(kind?: ActorKind): ActorRow[] {
@@ -405,6 +410,9 @@ export class Board {
     input: {
       issueId: string;
       workerId: string;
+      roleId: RoleId;
+      model: string;
+      effort: Effort | null;
       trigger: string;
       directiveCommentId: string;
       writes: boolean;
@@ -423,6 +431,9 @@ export class Board {
           id: this.#ids.next("ses"),
           issueId: input.issueId,
           workerId: input.workerId,
+          roleId: input.roleId,
+          model: input.model,
+          effort: input.effort,
           trigger: input.trigger,
           directiveCommentId: input.directiveCommentId,
           state: input.state,
@@ -439,6 +450,9 @@ export class Board {
         sessionId: row.id,
         issueId: row.issueId,
         workerId: row.workerId,
+        roleId: row.roleId,
+        model: row.model,
+        effort: row.effort,
         state: row.state,
         writes: row.writes,
         branch: row.branch,
