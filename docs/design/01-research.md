@@ -7,7 +7,7 @@
 ### 요약
 
 - 에이전트는 워크스페이스의 앱 사용자다. 사람처럼 @호출되고, 이슈를 위임(delegate)받는다. 이슈를 에이전트에게 맡기면 담당자(assignee)가 아니라 위임 대상(delegate)이 정해져서, 책임은 사람에게 남는다.
-- @호출이나 위임이 생기면 `AgentSession`이 자동으로 만들어지고, 에이전트에게 `created` 웹훅이 간다. 사람이 그 세션에 말을 더하면 `prompted` 웹훅이 간다. 웹훅 수신 쪽은 5초 안에 응답해야 한다.
+- 이슈에 그 에이전트의 세션이 없을 때 @호출이나 위임이 생기면 `AgentSession`이 자동으로 만들어지고, 에이전트에게 `created` 웹훅이 간다. 세션이 이미 있는 외부 에이전트를 댓글로 다시 @호출하면 새 세션을 만들지 않고 가장 최근 세션에 후속으로 들어간다(2026-09-24 변경). 사람이 세션에 말을 더하면 `prompted` 웹훅이 간다. 웹훅 수신 쪽은 5초 안에 응답해야 한다.
 - `created`를 받고 10초 안에 첫 활동을 보내지 않으면 세션이 응답 없음으로 보인다. 그 뒤로는 30분 동안 활동이 없으면 `stale`이 되고, 새 활동을 보내면 회복된다.
 - 세션 상태는 `pending`, `active`, `awaitingInput`, `error`, `complete`, `stale` 여섯 가지다. 에이전트가 상태를 직접 바꾸지 않고, 마지막 활동에 따라 Linear가 정한다.
 - 에이전트가 보내는 활동은 다섯 종류다. `thought`(생각), `action`(도구 실행, 결과는 선택), `elicitation`(사람에게 질문), `response`(끝난 결과), `error`(실패). 사람이 보낸 말은 `prompt` 활동이고, 에이전트는 만들 수 없다. `thought`와 `action`은 다음 활동이 오면 사라지는 임시(ephemeral) 활동으로 보낼 수 있다.
@@ -24,7 +24,7 @@
 
 ### 바꿀 점
 
-- Linear에서는 @호출 하나가 세션 하나를 만든다. 같은 이슈에서 짧은 답글로 다시 부르기만 해도 에이전트 쪽에 새 작업 공간과 새 브랜치가 생길 수 있다. COW-harness는 같은 이슈에서 같은 Worker의 세션이 열려 있으면 새 호출을 그 세션의 `prompt`로 넣는다. 다른 Worker는 그 세션이 끝날 때까지 부를 수 없다.
+- Linear에서는 같은 이슈에서 외부 에이전트를 댓글로 다시 @호출하면, 그 에이전트의 가장 최근 세션(진행 중이든 끝났든)에 후속 `prompt`로 들어간다(2026-09-24 변경). 다른 에이전트는 같은 이슈에서 따로 세션을 연다. COW-harness도 같은 Worker를 다시 부르면 열린 세션의 `prompt`로 넣는다. 다른 점은, 한 Worker의 세션이 열려 있는 동안 다른 Worker를 부를 수 없게 한다는 것이다. 검토 필요: 이 제한은 이 저장소의 개발 방식에서 왔다(02의 R9).
 - 취소 상태(`canceled`)를 더한다. 사람이나 Orchestrator가 멈춘 세션을 실패(`error`)와 구분하기 위해서다.
 
 ## 2. Vibe Kanban
@@ -106,6 +106,7 @@ desplega-ai의 `agent-swarm` 저장소(MIT 라이선스)를 읽었다.
 - Linear Developers, "Getting Started": <https://linear.app/developers/agents>
 - Linear Developers, "Developing the Agent Interaction": <https://linear.app/developers/agent-interaction>
 - Linear Developers, "Interaction Best Practices": <https://linear.app/developers/agent-best-practices>
+- Linear Changelog, "New controls for Linear coding agent" (2026-09-24): <https://linear.app/changelog/2026-09-24-new-controls-for-linear-coding-agent>
 - Vibe Kanban README: <https://github.com/BloopAI/vibe-kanban>
 - Vibe Kanban, "Goodbye bloop" (2026-04-10): <https://www.vibekanban.com/blog/shutdown>
 - Agent Swarm README: <https://github.com/desplega-ai/agent-swarm>

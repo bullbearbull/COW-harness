@@ -12,7 +12,7 @@ interface WorkerSpec {
   displayName: string;
   connection: "process" | "remote" | "manual";
   capabilities: ("code" | "review" | "research" | "docs" | "ui")[];
-  branchPrefix?: string;            // 코드를 바꾸는 Worker는 필수. 예: "claude-code/"
+  branchPrefix?: string;            // 코드를 바꾸는 Worker는 필수(검토 필요, 02의 P3). 예: "claude-code/"
   limits: {
     maxRunMinutes: number;          // 한 번 실행 한도
     maxConcurrent: number;          // 동시에 열 수 있는 세션 수
