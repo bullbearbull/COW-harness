@@ -100,6 +100,7 @@ export interface ModelRun {
   tools: ToolSet;
   /** Model calls in this run. */
   maxSteps: number;
+  signal?: AbortSignal | undefined;
   workerGenerate?: typeof generateText<ToolSet>;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord) => void;
@@ -236,6 +237,7 @@ export class ModelConnector {
         prompt: request.prompt,
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
+        ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
         onStepStart: () => {
           started = this.#clock.now();
         },

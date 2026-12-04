@@ -25,7 +25,13 @@ export interface MoveDeps {
  * only. The model connector makes the calls; each call it records is logged
  * as a `model.turn` with references instead of the prompt text.
  */
-export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: string) {
+export async function runMove(
+  deps: MoveDeps,
+  agentId: string,
+  triggerEventId: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
   const agent = deps.board.getActor(agentId);
   const trigger = deps.log.get(triggerEventId);
   if (agent === undefined || trigger === undefined) throw new Error("move target disappeared");
@@ -57,6 +63,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
       description: TOOL_DESCRIPTIONS[definition.name as ToolName],
       inputSchema: jsonSchema<unknown>(parameters),
       execute: async (raw: unknown, { toolCallId }: { toolCallId: string }) => {
+        signal?.throwIfAborted();
         const result = await deps.tools.run(
           callBase,
           definition.name,
@@ -89,8 +96,9 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
     prompt: input.prompt,
     tools,
     maxSteps: deps.maxSteps,
+    signal,
     record: (entry) => {
-      turn({ ...entry });
+      if (!signal?.aborted) turn({ ...entry });
     },
   });
 }

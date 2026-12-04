@@ -49,6 +49,13 @@ erDiagram
 | `provider_account` | `id`, `project_id`, `provider`, `balance_source`, `last_balance`, `checked_at` | 모델 공급자 계정. `balance_source`는 `provider_api`(공급자 조회 API) 또는 `counted`(COW-harness가 센 사용량)다. 사용량과 비용은 이벤트 기록(`model.turn`)에서 모은다. 키는 여기에 두지 않는다(07의 2절) |
 | `event` | `id`, `project_id`, `thread_id`, `ts`, `type`, `schema_version`, `actor`, `trust`, `payload`, `caused_by` | 고칠 수 없는 이벤트 기록. `schema_version`은 기록할 때의 `packages/protocol` 스키마 버전. 06 |
 
+Router는 깨우기 대상과 프로젝트별 연쇄 한도를 판정해 트리거 이벤트와 같은 트랜잭션에
+`agent_wake` 행을 저장한다. 행은 에이전트·트리거 쌍으로 중복을 막고 시도 수와
+대기·시작·종료 시각을 남긴다. 재시작 시 대기는 재개한다. 실행 도중 중단된 행은 해당
+에이전트·트리거의 `tool.call` 기록이 없을 때만 한 번 다시 실행하며, 그 외에는
+`agent.wake_interrupted`에 운영자 확인 필요를 기록하고 자동 실행하지 않는다.
+종료 시 메모리 대기를 정리하되 미완료 행은 다음 시작에 복구하도록 남긴다.
+
 `issue.spec`은 Orchestrator가 쓰는 구조화된 명세다. 이슈 본문은 사람이 읽는 글이고, 엔진이 검사에 쓰는 값은 여기에 둔다.
 
 ```ts

@@ -8,6 +8,7 @@ import {
 } from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
+import { WakeStore } from "./agents/wakes.js";
 import {
   type ActorRow,
   Board,
@@ -202,10 +203,17 @@ export class Engine {
       assignments: this.assignments,
       maxSteps: options.maxSteps ?? 8,
     };
-    this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
-      this.log,
+    const wakes = new WakeStore(this.database.db, this.clock);
+    this.scheduler = new Scheduler(
+      (agentId, triggerId, signal) => runMove(moveDeps, agentId, triggerId, signal),
+      wakes,
     );
+    const detachRouter = new Router(
+      this.board,
+      this.scheduler,
+      wakes,
+      options.maxAgentChain ?? 20,
+    ).attach(this.log, this.system.id);
     const detachRecovery =
       finish === undefined
         ? undefined

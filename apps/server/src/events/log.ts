@@ -56,6 +56,7 @@ export class EventLog {
   readonly #ids: IdGenerator;
   readonly #clock: Clock;
   readonly #listeners = new Set<EventListener>();
+  readonly #beforeCommit = new Set<EventListener>();
   #pending: StoredEvent[] | null = null;
 
   constructor(database: OpenedDatabase, ids: IdGenerator, clock: Clock) {
@@ -75,7 +76,15 @@ export class EventLog {
     this.#pending = pending;
     let result: T;
     try {
-      result = this.#database.sqlite.transaction(fn)();
+      result = this.#database.sqlite.transaction(() => {
+        const value = fn();
+        // At this point associated rows (for example a newly opened thread)
+        // exist, but neither the events nor work derived from them have committed.
+        for (const stored of pending) {
+          for (const prepare of this.#beforeCommit) prepare(stored);
+        }
+        return value;
+      })();
     } finally {
       this.#pending = null;
     }
@@ -84,6 +93,7 @@ export class EventLog {
   }
 
   append(input: AppendInput): EventLogLine {
+    if (this.#pending === null) return this.transaction(() => this.append(input));
     const line = EventLogLine.parse({
       id: input.id ?? this.#ids.next("evt"),
       ts: input.ts ?? this.#clock.iso(),
@@ -114,8 +124,7 @@ export class EventLog {
       .returning({ seq: event.seq })
       .get();
     const stored = { seq: inserted.seq, line };
-    if (this.#pending !== null) this.#pending.push(stored);
-    else this.#announce(stored);
+    this.#pending.push(stored);
     return line;
   }
 
@@ -150,6 +159,12 @@ export class EventLog {
       .limit(query.limit ?? 1000)
       .all();
     return rows.map(toStored);
+  }
+
+  /** Prepare derived database rows inside the same transaction as the event. */
+  subscribeBeforeCommit(listener: EventListener): () => void {
+    this.#beforeCommit.add(listener);
+    return () => this.#beforeCommit.delete(listener);
   }
 
   subscribe(listener: EventListener): () => void {

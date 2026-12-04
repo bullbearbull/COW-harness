@@ -1,0 +1,249 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MockLanguageModelV4 } from "ai/test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Router, Scheduler } from "../src/agents/scheduler.js";
+import { WakeStore } from "../src/agents/wakes.js";
+import { ManualClock } from "../src/clock.js";
+import { agentWake } from "../src/db/schema.js";
+import { Engine } from "../src/engine.js";
+import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
+
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  for (const close of cleanup.splice(0).reverse()) close();
+  vi.restoreAllMocks();
+});
+
+function fixture(maxAgentChain?: number) {
+  const dir = mkdtempSync(join(tmpdir(), "cow-wake-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const random = counterRandom();
+  const quiet = scriptedModel([]);
+  const start = (model = quiet.model) => {
+    clock.advance(1_000);
+    const engine = new Engine({
+      databasePath: join(dir, "fixture.sqlite"),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      repo: new FakeRepo(),
+      clock,
+      random,
+      ...(maxAgentChain === undefined ? {} : { maxAgentChain }),
+    });
+    cleanup.push(() => {
+      if (engine.database.sqlite.open) engine.close();
+    });
+    return engine;
+  };
+  const engine = start();
+  const owner = engine.addPerson({ handle: "owner", displayName: "Fixture owner" });
+  const project = engine.createProject({
+    key: "WAKE",
+    name: "Wake fixture",
+    ownerId: owner.id,
+    settings: {},
+  });
+  return { engine, owner, project, start, clock, quiet };
+}
+
+const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
+
+describe("durable routing", () => {
+  it("commits the wake with its trigger and resumes it after immediate shutdown", async () => {
+    const { engine, owner, project, start, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Queued fixture");
+    expect(rows(engine)).toMatchObject([{ triggerId: trigger.id, state: "queued", attempts: 0 }]);
+    engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(next)).toMatchObject([{ state: "done", attempts: 1 }]);
+    next.close();
+    await start().idle();
+    expect(quiet.prompts).toHaveLength(1);
+  });
+
+  it("rolls the trigger and its prepared wake back together, before scheduling either", async () => {
+    const { engine, owner, project, quiet } = fixture();
+    const unsubscribe = engine.log.subscribeBeforeCommit(({ line }) => {
+      if (line.type === "message.chat.message") {
+        expect(rows(engine)).toMatchObject([{ triggerId: line.id, state: "queued" }]);
+        throw new Error("fixture transaction abort");
+      }
+    });
+    expect(() => engine.postChat(project.id, owner.id, "Rollback fixture")).toThrow(
+      "fixture transaction abort",
+    );
+    unsubscribe();
+    await engine.idle();
+    expect(engine.log.list({ types: ["message.chat.message"] })).toEqual([]);
+    expect(rows(engine)).toEqual([]);
+    expect(quiet.prompts).toEqual([]);
+  });
+
+  it("replays a running wake without tool evidence once, but not after a second interruption", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Interrupted fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.close();
+
+    let entered!: () => void;
+    const running = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const signalModel = new MockLanguageModelV4({
+      doGenerate: async () => {
+        entered();
+        return new Promise<never>(() => {});
+      },
+    });
+    const retry = start(signalModel);
+    await running;
+    expect(rows(retry)).toMatchObject([{ state: "running", attempts: 2 }]);
+    expect(retry.log.list({ types: ["agent.wake_interrupted"] })[0]?.line.payload).toMatchObject({
+      status: "queued_for_retry",
+    });
+    retry.close();
+    const stopped = start();
+    await stopped.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(stopped)).toMatchObject([{ state: "failed", attempts: 2 }]);
+    expect(
+      stopped.log.list({ types: ["agent.wake_interrupted"] }).at(-1)?.line.payload,
+    ).toMatchObject({
+      status: "operator_review_required",
+      reason: "retry_limit",
+    });
+  });
+
+  it("never replays a running wake with tool.call evidence", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Tool fence fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      type: "tool.call",
+      actor: { kind: "coordinator", id: project.coordinatorId },
+      trust: "relay",
+      causedBy: trigger.id,
+      payload: { tool: "thread_list", callId: "fixture-call", input: {} },
+    });
+    engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line).toMatchObject({
+      causedBy: trigger.id,
+      payload: { status: "operator_review_required", reason: "tool_call_recorded", attempts: 1 },
+    });
+  });
+
+  it("does not make duplicate moves from a repeated committed notification", async () => {
+    const { engine, owner, project, quiet, clock } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Dedup fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    const router = new Router(engine.board, engine.scheduler, store, 20);
+    const stored = engine.log.get(trigger.id);
+    if (stored === undefined) throw new Error("fixture trigger missing");
+    router.route(stored);
+    router.route(stored);
+    await engine.idle();
+    router.route(stored);
+    await engine.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(engine)).toMatchObject([{ state: "done", attempts: 1 }]);
+  });
+
+  it("keeps running and queued wakes durable when closing", async () => {
+    let enter!: (signal: AbortSignal | undefined) => void;
+    const entered = new Promise<AbortSignal | undefined>((resolve) => {
+      enter = resolve;
+    });
+    const startedModel = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        enter(options.abortSignal);
+        return new Promise<never>(() => {});
+      },
+    });
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    seed.close();
+    const engine = start(startedModel);
+    engine.postChat(project.id, owner.id, "Running fixture");
+    engine.postChat(project.id, owner.id, "Waiting fixture");
+    const signal = await entered;
+    const idle = engine.idle();
+    expect(rows(engine).map((row) => row.state)).toEqual(["running", "queued"]);
+    engine.close();
+    expect(signal?.aborted).toBe(true);
+    await idle;
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(2);
+    expect(rows(next)).toMatchObject([
+      { attempts: 2, state: "done" },
+      { attempts: 1, state: "done" },
+    ]);
+  });
+
+  it("keeps a failed move terminal instead of replaying it", async () => {
+    const { engine, clock, owner, project } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Fixture");
+    // Claim synchronously before Engine's own scheduled microtask.
+    const store = new WakeStore(engine.database.db, clock);
+    const attempt = store.start(project.coordinatorId, trigger.id);
+    if (!attempt) throw new Error("fixture attempt missing");
+    store.finish(project.coordinatorId, trigger.id, attempt, "failed");
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, store);
+    scheduler.enqueue(project.coordinatorId, trigger.id);
+    await scheduler.idle();
+    expect(run).not.toHaveBeenCalled();
+    expect(rows(engine)).toMatchObject([{ state: "failed", attempts: 1 }]);
+  });
+});
+
+it("retains the per-project agent chain limit across restarts and resets it for a person", async () => {
+  const { engine, owner, project, quiet, start } = fixture(1);
+  const coordinator = { kind: "coordinator" as const, id: project.coordinatorId };
+  const relay = (e: Engine) =>
+    e.messages.post({
+      projectId: project.id,
+      from: { kind: "system", id: e.system.id },
+      to: coordinator,
+      kind: "chat.message",
+      trust: "relay",
+      body: { text: "Relay fixture" },
+    });
+  relay(engine);
+  await engine.idle();
+  engine.close();
+  const next = start();
+  relay(next);
+  await next.idle();
+  expect(quiet.prompts).toHaveLength(1);
+  next.postChat(project.id, owner.id, "Reset");
+  relay(next);
+  await next.idle();
+  expect(quiet.prompts).toHaveLength(3);
+});
+
+it("still rolls back nested transactions from existing callers", () => {
+  const { engine } = setup();
+  cleanup.push(() => engine.close());
+  expect(() =>
+    engine.log.transaction(() => {
+      engine.log.transaction(() => {
+        engine.addPerson({ handle: "temp", displayName: "Temporary" });
+      });
+      throw new Error("outer rollback");
+    }),
+  ).toThrow("outer rollback");
+  expect(engine.board.listActors("human").some(({ handle }) => handle === "temp")).toBe(false);
+});
