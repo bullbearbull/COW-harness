@@ -1,0 +1,93 @@
+{
+  "text": {
+    "id": "chatcmpl-fixture-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "fixture-openai-compatible",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "A short reply."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12,
+      "completion_tokens": 4,
+      "total_tokens": 16
+    }
+  },
+  "toolCall": {
+    "id": "chatcmpl-fixture-2",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "fixture-openai-compatible",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_fixture_1",
+              "type": "function",
+              "function": {
+                "name": "echo",
+                "arguments": "{\"text\":\"ping\"}"
+              }
+            }
+          ]
+        },
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12,
+      "completion_tokens": 4,
+      "total_tokens": 16
+    }
+  },
+  "afterTool": {
+    "id": "chatcmpl-fixture-3",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "fixture-openai-compatible",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "The tool returned pong."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12,
+      "completion_tokens": 4,
+      "total_tokens": 16
+    }
+  },
+  "rateLimit": {
+    "error": {
+      "message": "Too many fixture requests.",
+      "type": "rate_limit_error",
+      "code": 429
+    }
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "fixture-openai-compatible",
+        "object": "model",
+        "created": 0,
+        "owned_by": "fixture"
+      }
+    ]
+  }
+}

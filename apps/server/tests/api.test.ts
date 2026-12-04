@@ -128,8 +128,22 @@ describe("HTTP API", () => {
     expect(catalog.status).toBe(200);
     expect(await catalog.json()).toEqual({
       models: [
-        { name: "coordinator", provider: "test", modelId: "scripted", effort: false },
-        { name: "orchestrator", provider: "test", modelId: "scripted", effort: false },
+        {
+          name: "coordinator",
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          effort: false,
+        },
+        {
+          name: "orchestrator",
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          effort: false,
+        },
       ],
     });
     const initial = await get(path);
