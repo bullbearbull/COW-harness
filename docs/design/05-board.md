@@ -219,7 +219,9 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 
 파일마다 `path`, `status`, `additions`, `deletions`, `patch`, `patchTruncated`가 있다. 이름을 바꾼 파일은 `previousPath`도 있다. 패치가 없으면 `patch`는 `null`이다. 최대 파일 200개, 파일당 패치 16 KiB, 전체 패치 128 KiB이며 일부를 잘랐으면 `truncated`가 참이다.
 
-파일과 검사 결과는 응답의 `currentHeadSha`에 해당한다. 카드의 head와 다르면 `headChanged`가 참이고 `mergeable`은 거짓이다. 저장소 호스트에서 병합 가능 여부를 아직 알 수 없으면 `mergeable`은 `null`이다. 조회는 카드에 답하거나 병합하지 않는다. 조회 중 head가 바뀌어 파일과 검사를 같은 head로 맞출 수 없으면 409를 돌려준다.
+파일과 검사 결과는 응답의 `currentHeadSha`에 해당한다. 카드의 head와 다르면 `headChanged`가 참이고 `mergeable`은 거짓이다. 저장소 호스트에서 병합 가능 여부를 아직 알 수 없으면 `mergeable`은 `null`이다. 조회는 카드에 답하거나 병합하지 않는다. 저장소를 읽은 뒤 카드 자격을 다시 확인한다. GitHub 파일 목록과 패치는 고정된 base/head 커밋 비교에서만 읽으며, 읽는 중 두 리비전 중 하나가 바뀌면 다시 읽어야 한다. 파일과 검사를 같은 head로 맞출 수 없으면 409를 돌려준다.
+
+앞선 병합의 결과가 확인되지 않으면 `reconciliationRequired`가 참이고 `mergeable`은 거짓이다. 해당 카드를 다시 실행하면 호스트의 PR 상태만 읽는다. 실제 병합 커밋이 확인될 때만 기존 결정을 마무리하고, 아니면 사람 확인이 필요한 상태로 두며 새 검토를 요청하지 않는다.
 
 ## 7. 화면
 

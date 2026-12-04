@@ -20,7 +20,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
-import { reviewChecks } from "./merge-review.js";
+import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
   type AssignmentDefaults,
@@ -300,8 +300,7 @@ export class Engine {
     const card = this.board.getDecision(decisionId);
     if (card === undefined) throw notFound("The decision card");
     this.threadFor(card.threadId, personId);
-    const record = decisionRecord(card);
-    const action = record.action;
+    const { action } = decisionRecord(card);
     if (action?.type !== "pr.merge") throw notFound("The merge review");
     const [status, diff] = await Promise.all([
       this.#repo.pullRequestStatus(action.repo, action.pr),
@@ -321,17 +320,28 @@ export class Engine {
         true,
       );
     }
+    // Repository reads can wait while the owner answers or the card is closed.
+    const current = this.board.getDecision(decisionId);
+    if (current === undefined) throw notFound("The decision card");
+    const record = decisionRecord(current);
     const headChanged = action.headSha !== diff.headSha;
     const declined =
       record.answer !== undefined && record.options[record.answer.chosen]?.executes !== true;
+    const reconciliationRequired = mergeNeedsReconciliation(current.execution);
     const notEligible =
-      headChanged || record.closed || record.executed || declined || status.state !== "open";
+      reconciliationRequired ||
+      headChanged ||
+      record.closed ||
+      record.executed ||
+      declined ||
+      status.state !== "open";
     return {
       decisionId: card.id,
       pinnedHeadSha: action.headSha,
       currentHeadSha: diff.headSha,
       baseSha: diff.baseSha,
       headChanged,
+      ...(reconciliationRequired ? { reconciliationRequired: true } : {}),
       mergeable: notEligible ? false : status.mergeable,
       checks: reviewChecks(status.checks),
       files: diff.files,

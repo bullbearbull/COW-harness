@@ -41,21 +41,25 @@ function reviewFile(filename: string, fields: Record<string, unknown> = {}) {
   };
 }
 
-function nextPage(data: unknown[]): Response {
-  return json(data, { headers: { link: `<${ROOT}/pulls/5/files?page=2>; rel="next"` } });
+function reviewComparison(files: unknown[], base = BASE): Response {
+  // Further comparison pages contain commits only, not more changed files.
+  return json(
+    { files, base_commit: { sha: base } },
+    {
+      headers: { link: `<${ROOT}/compare/${base}...${HEAD}?page=2>; rel="next"` },
+    },
+  );
 }
 
 const merge = { repo: REPO, pr: 5, headSha: HEAD, method: "squash" } as const;
 
 describe("GitHub pull request diff", () => {
-  it("reads all pages and returns rename, deletion, and binary file metadata", async () => {
+  it("pins file and patch evidence to the two commit SHAs and only reads the files page", async () => {
     const { adapter, fetch } = host(
       reviewRevision(4),
-      nextPage([
+      reviewComparison([
         reviewFile("new.txt", { status: "renamed", previous_filename: "old.txt" }),
         reviewFile("deleted.txt", { status: "removed", additions: 0 }),
-      ]),
-      json([
         reviewFile("added.txt", { status: "added", deletions: 0 }),
         reviewFile("fixture.bin", {
           status: "added",
@@ -87,21 +91,18 @@ describe("GitHub pull request diff", () => {
     });
     expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       [`${ROOT}/pulls/5`, "GET"],
-      [`${ROOT}/pulls/5/files?per_page=100&page=1`, "GET"],
-      [`${ROOT}/pulls/5/files?per_page=100&page=2`, "GET"],
+      [`${ROOT}/compare/${BASE}...${HEAD}?per_page=1&page=1`, "GET"],
       [`${ROOT}/pulls/5`, "GET"],
     ]);
   });
 
-  it("stops paging at the file cap and bounds each patch and the aggregate in valid UTF-8", async () => {
-    const page = (offset: number) =>
-      Array.from({ length: 100 }, (_, index) =>
-        reviewFile(`file-${offset + index}.txt`, { patch: "가".repeat(6000) }),
-      );
+  it("limits the comparison file page, each patch and the aggregate in valid UTF-8", async () => {
+    const files = Array.from({ length: 210 }, (_, index) =>
+      reviewFile(`file-${index}.txt`, { patch: "가".repeat(6000) }),
+    );
     const { adapter, fetch } = host(
       reviewRevision(210),
-      nextPage(page(0)),
-      nextPage(page(100)),
+      reviewComparison(files),
       reviewRevision(210),
     );
     const patchList = await adapter.pullRequestDiff(REPO, 5);
@@ -117,24 +118,46 @@ describe("GitHub pull request diff", () => {
     }
     expect(total).toBeLessThanOrEqual(128 * 1024);
     expect(patchList.files.at(-1)?.patch).toBeNull();
-    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
-  it("reports pull request file list 404 as not found", async () => {
-    const { adapter } = host(reviewRevision(1), json({}, { status: 404 }));
+  it("reports a pinned comparison 404 as not found if both PR revisions still match", async () => {
+    const { adapter } = host(reviewRevision(1), json({}, { status: 404 }), reviewRevision(1));
     await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
       error: { code: "not_found" },
     });
   });
 
-  it("discards a file list when the PR revision changed while reading it", async () => {
+  it.each(["head", "base", "head after missing comparison"] as const)(
+    "discards a comparison when the PR revision changed while reading it (%s)",
+    async (changed) => {
+      const another = "c".repeat(40);
+      const { adapter, fetch } = host(
+        reviewRevision(1),
+        changed === "head after missing comparison"
+          ? json({}, { status: 404 })
+          : reviewComparison([reviewFile("file.txt")]),
+        changed === "base" ? reviewRevision(1, HEAD, another) : reviewRevision(1, another),
+      );
+      await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
+        error: { code: "conflict", retryable: true },
+      });
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        `${ROOT}/pulls/5`,
+        `${ROOT}/compare/${BASE}...${HEAD}?per_page=1&page=1`,
+        `${ROOT}/pulls/5`,
+      ]);
+    },
+  );
+
+  it("rejects compare evidence claiming a different base", async () => {
     const { adapter } = host(
       reviewRevision(1),
-      json([reviewFile("file.txt")]),
-      reviewRevision(1, "c".repeat(40)),
+      reviewComparison([reviewFile("file.txt")], "c".repeat(40)),
+      reviewRevision(1),
     );
     await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
-      error: { code: "conflict", retryable: true },
+      error: { code: "upstream", message: expect.stringContaining("unexpected base") },
     });
   });
 });
@@ -518,6 +541,23 @@ describe("GitHub repo host", () => {
       `${ROOT}/commits/${HEAD}/status`,
       `${ROOT}/pulls/5/reviews?per_page=100`,
       `${ROOT}/pulls/5/comments?per_page=100`,
+    ]);
+  });
+
+  it.each([false, true])("reads merge evidence with one GET only (merged=%s)", async (merged) => {
+    const mergeSha = "c".repeat(40);
+    const { adapter, fetch } = host(
+      json({
+        merged,
+        merge_commit_sha: mergeSha,
+        head: { sha: HEAD },
+      }),
+    );
+    await expect(adapter.pullRequestMergeResult(REPO, 5)).resolves.toEqual(
+      merged ? { headSha: HEAD, mergeSha } : null,
+    );
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`${ROOT}/pulls/5`, "GET"],
     ]);
   });
 

@@ -75,6 +75,11 @@ export interface RepoHost {
     body: string;
   }): Promise<PullRequestOpened>;
   pullRequestHead(repo: string, pr: number): Promise<string>;
+  /** Read a confirmed merge outcome without merging, comparing, or writing. */
+  pullRequestMergeResult(
+    repo: string,
+    pr: number,
+  ): Promise<{ mergeSha: string; headSha: string } | null>;
   mergePullRequest(input: {
     repo: string;
     pr: number;

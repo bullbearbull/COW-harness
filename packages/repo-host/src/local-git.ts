@@ -115,6 +115,15 @@ function parseFiles(output: string): BranchComparison["files"] {
   return files;
 }
 
+function exactPatchPaths(paths: string[]): string[] {
+  return [
+    ...paths.map((path) => `:(top,literal)${path}`),
+    ...paths
+      .filter((path) => !paths.some((other) => other.startsWith(`${path}/`)))
+      .map((path) => `:(top,exclude,glob)${path.replace(/[\\*?[\]]/g, "\\$&")}/**`),
+  ];
+}
+
 function diffKey(path: string, previousPath?: string): string {
   return JSON.stringify([previousPath ?? null, path]);
 }
@@ -485,6 +494,17 @@ export class LocalGitRepoHost implements RepoHost {
     return head;
   }
 
+  async pullRequestMergeResult(
+    repo: string,
+    pr: number,
+  ): ReturnType<RepoHost["pullRequestMergeResult"]> {
+    const path = this.path(repo);
+    const pull = this.pull((await this.readPulls(path)).pulls, pr);
+    return pull.state === "merged" && pull.mergeSha !== undefined
+      ? { mergeSha: pull.mergeSha, headSha: pull.headSha }
+      : null;
+  }
+
   async mergePullRequest(
     input: Parameters<RepoHost["mergePullRequest"]>[0],
   ): Promise<{ sha: string }> {
@@ -594,7 +614,6 @@ export class LocalGitRepoHost implements RepoHost {
     const headSha = await this.requireBranch(path, pull.head);
     const mergeBase = (await this.requireOutput(path, ["merge-base", baseSha, headSha])).trim();
     const diff = [
-      "--literal-pathspecs",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -630,7 +649,16 @@ export class LocalGitRepoHost implements RepoHost {
       const paths = row.previousPath === undefined ? [row.path] : [row.previousPath, row.path];
       const patch = await this.command(
         path,
-        [...diff, "--patch", "--unified=3", ...range, "--", ...paths],
+        [
+          ...diff,
+          "--patch",
+          "--unified=3",
+          // A nested rename must keep both literal paths, but not other statuses below them.
+          ...(row.status === "renamed" ? ["--diff-filter=R"] : []),
+          ...range,
+          "--",
+          ...exactPatchPaths(paths),
+        ],
         undefined,
         MAX_PATCH_BYTES,
         true,
@@ -666,6 +694,9 @@ export class LocalGitRepoHost implements RepoHost {
       headRef: pull.head,
       baseRef: pull.base,
       headSha: head ?? pull.headSha,
+      ...(pull.state === "merged" && pull.mergeSha !== undefined
+        ? { mergeSha: pull.mergeSha }
+        : {}),
       mergeable,
       checks: [],
       reviews: [],

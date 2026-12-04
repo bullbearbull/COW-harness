@@ -58,10 +58,6 @@ function num(value: unknown): number {
   return value;
 }
 
-const DIFF_PAGE_SIZE = 100;
-// A bounded safeguard for proxies that return short or empty pages with a next link.
-const MAX_DIFF_PAGES = 20;
-
 function pullFile(value: unknown): Omit<PullRequestFile, "patchTruncated"> {
   const row = obj(value);
   const status =
@@ -245,6 +241,21 @@ export class GitHubRepoHost implements RepoHost {
     return str(obj(obj(await this.rest(`${prefix}/pulls/${pr}`)).head).sha);
   }
 
+  async pullRequestMergeResult(
+    repo: string,
+    pr: number,
+  ): ReturnType<RepoHost["pullRequestMergeResult"]> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+    // GitHub exposes a test merge SHA before the PR actually merges.
+    if (data.merged !== true || typeof data.merge_commit_sha !== "string") return null;
+    validateSha(data.merge_commit_sha);
+    const headSha = str(obj(data.head).sha);
+    validateSha(headSha);
+    return { mergeSha: data.merge_commit_sha, headSha };
+  }
+
   async mergePullRequest(
     input: Parameters<RepoHost["mergePullRequest"]>[0],
   ): Promise<{ sha: string }> {
@@ -426,25 +437,16 @@ export class GitHubRepoHost implements RepoHost {
       };
     };
     const before = await readRevision();
-    const preview = new DiffPreview();
-    let more = false;
-    for (let page = 1; page <= MAX_DIFF_PAGES; page++) {
-      const response = await this.request(
-        `${this.apiUrl}${prefix}/pulls/${pr}/files?per_page=${DIFF_PAGE_SIZE}&page=${page}`,
-        "GET",
-      );
-      if (!response.ok) throw await this.httpError(response);
-      const entries = list(await tryJson(response));
-      const available = MAX_DIFF_FILES - preview.files.length;
-      for (const row of entries.slice(0, available)) preview.add(pullFile(row));
-      // Use the link as a continuation signal; never forward credentials to a returned URL.
-      more = /;\s*rel="next"(?:\s*[,;]|\s*$)/u.test(response.headers.get("link") ?? "");
-      preview.truncated ||= entries.length > available;
-      if (!more || preview.files.length === MAX_DIFF_FILES) break;
-    }
-    preview.truncated ||=
-      more || (before.changedFiles !== undefined && before.changedFiles > preview.files.length);
-
+    validateSha(before.headSha);
+    validateSha(before.baseSha);
+    // The comparison uses immutable commits, not the moving pull-request files URL.
+    // GitHub returns the complete available file list on page one (up to 300);
+    // per_page affects only the commits, which are not used here.
+    const [comparison] = await Promise.allSettled([
+      this.rest(
+        `${prefix}/compare/${encodeURIComponent(before.baseSha)}...${encodeURIComponent(before.headSha)}?per_page=1&page=1`,
+      ),
+    ]);
     const after = await readRevision();
     if (after.headSha !== before.headSha || after.baseSha !== before.baseSha) {
       throw new RepoHostError(
@@ -453,6 +455,17 @@ export class GitHubRepoHost implements RepoHost {
         true,
       );
     }
+    if (comparison.status === "rejected") throw comparison.reason;
+    const data = obj(comparison.value);
+    if (str(obj(data.base_commit).sha) !== before.baseSha) {
+      throw new RepoHostError("upstream", "GitHub returned a diff for an unexpected base commit.");
+    }
+    const entries = list(data.files);
+    const preview = new DiffPreview();
+    for (const row of entries.slice(0, MAX_DIFF_FILES)) preview.add(pullFile(row));
+    preview.truncated ||=
+      entries.length > MAX_DIFF_FILES ||
+      (before.changedFiles !== undefined && before.changedFiles > preview.files.length);
     return {
       headSha: before.headSha,
       baseSha: before.baseSha,

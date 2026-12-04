@@ -30,7 +30,15 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
-import { type MergeAction, replacementReview } from "../merge-review.js";
+import {
+  MERGE_OUTCOME_UNKNOWN,
+  type MergeAction,
+  mergeNeedsReconciliation,
+  observedMerge,
+  RECONCILIATION_REQUIRED,
+  replacementReview,
+  STALE_HEAD_REFUSAL,
+} from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
@@ -141,7 +149,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
     const closed = log.transaction(() => {
       const current = ownDecision(card.id, call);
-      if (current.status === "withdrawn" || current.executedAt !== null) return false;
+      if (
+        current.status === "withdrawn" ||
+        current.executedAt !== null ||
+        mergeNeedsReconciliation(current.execution)
+      )
+        return false;
       board.withdrawDecision(card.id);
       board.recordExecution(
         card.id,
@@ -184,6 +197,32 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       body: { text },
       trust: "relay",
       causedBy: call.callEventId,
+    });
+  }
+
+  async function reconcileMerge(
+    call: ToolCall,
+    decisionId: string,
+    action: MergeAction,
+    changeMeta: ChangeMeta & { projectId: string },
+  ) {
+    const result = await observedMerge(deps.repo, action);
+    if (result === undefined) throw new ToolFailure("conflict", RECONCILIATION_REQUIRED);
+    return log.transaction(() => {
+      const current = ownDecision(decisionId, call);
+      if (
+        current.status !== "answered" ||
+        current.executedAt !== null ||
+        !mergeNeedsReconciliation(current.execution)
+      ) {
+        throw new ToolFailure("conflict", "The decision changed during merge reconciliation.");
+      }
+      board.recordExecution(
+        decisionId,
+        { ok: true, detail: { type: action.type, ...result } },
+        changeMeta,
+      );
+      return { decisionId, executed: true, type: action.type, ...result };
     });
   }
 
@@ -505,7 +544,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const action = precheck.value;
       const changeMeta = { ...meta(call), projectId: call.projectId };
 
+      if (action.type === "pr.merge" && mergeNeedsReconciliation(card.execution)) {
+        return reconcileMerge(call, card.id, action, changeMeta);
+      }
       const live = await readLive(deps, action);
+      const current = ownDecision(card.id, call);
+      if (action.type === "pr.merge" && mergeNeedsReconciliation(current.execution)) {
+        return reconcileMerge(call, card.id, action, changeMeta);
+      }
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
         if (
@@ -531,27 +577,38 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const reported = ToolError.safeParse(
           error instanceof Error && "error" in error ? error.error : undefined,
         );
-        const staleHeadRefusal = "The pull request head changed; nothing was merged.";
         if (
           action.type === "pr.merge" &&
           reported.data?.code === "conflict" &&
-          reported.data.message === staleHeadRefusal
+          reported.data.message === STALE_HEAD_REFUSAL
         ) {
           // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
           const head = GitSha.safeParse(
             await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
           );
           if (head.success && head.data !== action.headSha) {
-            await pendReplacementMerge(call, thread, card, action, head.data, staleHeadRefusal);
-            throw new ToolFailure("conflict", staleHeadRefusal);
+            await pendReplacementMerge(call, thread, card, action, head.data, STALE_HEAD_REFUSAL);
+            throw new ToolFailure("conflict", STALE_HEAD_REFUSAL);
           }
         }
         const failure = reported.data ?? toToolError(error);
+        // Once the merge was dispatched, only a confirmed stale-head refusal proves no effect.
+        const uncertainMerge =
+          action.type === "pr.merge" &&
+          !(failure.code === "conflict" && failure.message === STALE_HEAD_REFUSAL);
         board.recordExecution(
           card.id,
-          { ok: false, detail: { code: failure.code, message: failure.message } },
+          {
+            ok: false,
+            detail: {
+              code: failure.code,
+              message: failure.message,
+              ...(uncertainMerge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
+            },
+          },
           changeMeta,
         );
+        if (uncertainMerge) throw new ToolFailure(failure.code, RECONCILIATION_REQUIRED);
         throw error instanceof ToolFailure ? error : new ToolFailure(failure.code, failure.message);
       }
       board.recordExecution(

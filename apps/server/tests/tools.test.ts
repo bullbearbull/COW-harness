@@ -390,8 +390,10 @@ describe("decision cards", () => {
     const decisionId = await mergeCard(s, call);
     s.engine.answerDecision(decisionId, s.ownerId, 0);
     await s.engine.idle();
-    vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
-      s.repo.heads.set(`${REPO}#1`, "c".repeat(40));
+    const moved = "c".repeat(40);
+    const mergeSha = "d".repeat(40);
+    const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+      s.repo.heads.set(`${REPO}#1`, moved);
       throw new ToolFailure("conflict", "The merge landed, but its record could not be finalized.");
     });
     expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
@@ -399,10 +401,48 @@ describe("decision cards", () => {
       status: "answered",
       execution: {
         ok: false,
-        detail: { message: "The merge landed, but its record could not be finalized." },
+        detail: {
+          message: "The merge landed, but its record could not be finalized.",
+          reason: "merge_outcome_unknown",
+        },
       },
     });
-    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(0);
+
+    const status = vi.spyOn(s.repo, "pullRequestMergeResult");
+    const diff = vi.spyOn(s.repo, "pullRequestDiff");
+    const unknown = await fails(s, call, "decision_execute", { decisionId });
+    expect(unknown).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("requires confirmation"),
+    });
+    expect(status).toHaveBeenCalledExactlyOnceWith(REPO, 1);
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      executedAt: null,
+    });
+
+    status.mockResolvedValueOnce({ headSha: moved, mergeSha: "not-a-commit" });
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
+
+    status.mockResolvedValueOnce({ headSha: moved, mergeSha });
+    expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject({
+      executed: true,
+      type: "pr.merge",
+      mergeSha,
+      reconciled: true,
+      observedHeadSha: moved,
+    });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { ok: true, detail: { mergeSha, reconciled: true } },
+    });
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(diff).not.toHaveBeenCalled();
+    expect(
+      s.engine.log.list({ types: ["message.thread.message", "message.decision.close"] }),
+    ).toHaveLength(0);
+    expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+    await s.engine.idle();
   });
 
   it("takes one answer per card", async () => {

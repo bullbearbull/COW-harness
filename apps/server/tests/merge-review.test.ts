@@ -9,6 +9,14 @@ const approved = "a".repeat(40);
 const current = "b".repeat(40);
 const base = "c".repeat(40);
 
+function gate() {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, resolve: () => release() };
+}
+
 async function fixture() {
   const s = setup();
   const thread = await openThread(s);
@@ -163,6 +171,64 @@ describe("merge review API", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ headChanged: false, mergeable: false });
     expect(s.repo.merged).toEqual([]);
+  });
+
+  it("rechecks a concurrent wait answer after the repository finishes reading", async () => {
+    const s = await fixture();
+    const started = gate();
+    const finish = gate();
+    try {
+      s.repo.heads.set(`${repo}#5`, approved);
+      vi.spyOn(s.repo, "pullRequestDiff").mockImplementationOnce(async () => {
+        started.resolve();
+        await finish.promise;
+        return { headSha: approved, baseSha: base, files: [], truncated: false };
+      });
+      const pending = s.get();
+      await started.promise;
+      s.engine.answerDecision(s.decisionId, s.ownerId, 1);
+      finish.resolve();
+      const response = await pending;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        headChanged: false,
+        currentHeadSha: approved,
+        mergeable: false,
+      });
+      await s.engine.idle();
+      expect(s.repo.merged).toEqual([]);
+    } finally {
+      finish.resolve();
+      s.engine.close();
+    }
+  });
+
+  it.each([
+    { code: "timeout", reason: "merge_outcome_unknown" },
+    { code: "conflict", message: "The merge record could not be finalized." },
+  ])("keeps an ambiguous merge ineligible for replacement review: %j", async (detail) => {
+    const s = await fixture();
+    try {
+      s.repo.heads.set(`${repo}#5`, approved);
+      s.engine.answerDecision(s.decisionId, s.ownerId, 0);
+      s.engine.board.recordExecution(
+        s.decisionId,
+        { ok: false, detail },
+        { projectId: s.projectId, threadId: s.thread.id, actor: s.call.agent, trust: "relay" },
+      );
+      const result = await s.get();
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        headChanged: false,
+        reconciliationRequired: true,
+        mergeable: false,
+      });
+      await s.engine.idle();
+      expect(s.repo.merged).toEqual([]);
+      expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("answered");
+    } finally {
+      s.engine.close();
+    }
   });
 
   it("returns no diff if the checks and file preview are from different revisions", async () => {
