@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
@@ -632,7 +632,14 @@ describe("HTTP API", () => {
       title: "Fix export",
       body: `Fixture text ${syntheticToken} ends here.`,
     };
-    const inputHash = createHash("sha256").update(canonicalJson(input)).digest("hex");
+    const installationKey = s.engine.database.sqlite
+      .prepare("SELECT key FROM audit_installation WHERE singleton = 1")
+      .pluck()
+      .get();
+    if (!Buffer.isBuffer(installationKey)) throw new Error("missing audit key");
+    const inputHash = createHmac("sha256", installationKey)
+      .update(canonicalJson(input))
+      .digest("hex");
     const live = sseReader(await request());
     try {
       const denial = await fails(s, call, "pr_open", input);
