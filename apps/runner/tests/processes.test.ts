@@ -651,12 +651,91 @@ it("keeps session admission closed when its possible member has an inconclusive 
   );
   expect(sampleReads).toBeGreaterThan(0);
 
+  // The next teardown cannot even read the first cwd observation. Retained
+  // suspicion must prevent read failure from appearing to be a successful stop.
+  await expect(tracker.stopAll(session, work, { graceMs: 0 })).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringMatching(/could not be verified/) },
+  });
+  expect(() => tracker.commandAdmission(session, work)).toThrow(
+    "The session is stopping its commands.",
+  );
+
   // The same PID is now a different identity; no signal or attribution is safe.
   live = { ...member, start: "27" };
   sampleReads = 0;
   await expect(tracker.stopAll(session, work, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
   expect(() => tracker.commandAdmission(session, work)).not.toThrow();
   expect(signal).not.toHaveBeenCalled();
+});
+
+it("does not claim a session process from a recycled group number alone", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const original = syntheticProcess(2_200_095, "25");
+  const replacement = { ...original, start: "29" };
+  const outsideMember = syntheticProcess(2_200_096, "30", replacement.pid, replacement.pid);
+  let live = new Map([[original.pid, original]]);
+  const identity = (pid: number) => live.get(pid);
+  const signal = vi.fn(() => true);
+  const readCwd = vi.fn(async () => outside);
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment: async () => "",
+      readCwd,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  const session = "ses_ReusedGroup";
+  tracker.bindWorkspace(session, work);
+  tracker.track(session, original.pid);
+  live = new Map([
+    [replacement.pid, replacement],
+    [outsideMember.pid, outsideMember],
+  ]);
+  await expect(tracker.stopAll(session, work, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
+  expect(readCwd).toHaveBeenCalledWith(outsideMember.pid, await realpath(work));
+  expect(signal).not.toHaveBeenCalled();
+});
+
+it("takes a confirmed session identity through escalation without rereading its cwd", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const member = syntheticProcess(2_200_097, "31");
+  let phase: "working" | "moved" | "exited" = "working";
+  const identity = (pid: number) => (pid === member.pid && phase !== "exited" ? member : undefined);
+  const readCwd = vi.fn(async () =>
+    phase === "working"
+      ? { directory: work, identity: await stat(work, { bigint: true }) }
+      : outside,
+  );
+  const signal = vi.fn((_pid: number, value: NodeJS.Signals) => {
+    phase = value === "SIGTERM" ? "moved" : "exited";
+    return true;
+  });
+  const tracker = new ProcessTracker(
+    {
+      table: async () => (phase === "exited" ? new Map() : new Map([[member.pid, member]])),
+      readEnvironment: async () => "",
+      readCwd,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => {
+        if (phase === "exited") throw Object.assign(new Error("Exited."), { code: "ESRCH" });
+        return identity(pid);
+      },
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopAll("ses_ConfirmedMover", work, { graceMs: 0 })).resolves.toEqual({
+    stopped: 1,
+  });
+  expect(readCwd).toHaveBeenCalledOnce();
+  expect(signal.mock.calls).toEqual([
+    [member.pid, "SIGTERM"],
+    [member.pid, "SIGKILL"],
+  ]);
 });
 
 it("ignores an unrelated live process with exclusively outside unstable observations", async () => {
