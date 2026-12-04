@@ -1,11 +1,11 @@
-/** An explicit remote API address must use HTTPS before any credentials are sent. */
-export function normalizeApiAddress(value: string): string {
+/** The effective API address must be protected before any credentials are sent. */
+export function normalizeApiAddress(value: string, pageOrigin?: string): string {
   const address = value.trim();
-  if (address === "") return "";
+  const sameOrigin = address === "";
   const invalid = "Enter an HTTPS API address without credentials, query, or fragment.";
   let url: URL;
   try {
-    url = new URL(address);
+    url = new URL(sameOrigin ? (pageOrigin ?? window.location.origin) : address);
   } catch {
     throw new Error(invalid);
   }
@@ -27,5 +27,6 @@ export function normalizeApiAddress(value: string): string {
   if (url.protocol === "http:" && !loopback) {
     throw new Error("Use HTTPS for a remote API address. HTTP is allowed only for loopback.");
   }
+  if (sameOrigin) return "";
   return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
 }

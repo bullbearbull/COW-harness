@@ -4,13 +4,14 @@ import type { Connection } from "../api/client";
 
 interface Props {
   onConnect: (connection: Connection) => void;
+  initialError?: string;
 }
 
-export function ConnectForm({ onConnect }: Props) {
+export function ConnectForm({ onConnect, initialError }: Props) {
   const [baseUrl, setBaseUrl] = useState("");
   const [token, setToken] = useState("");
   const [projectId, setProjectId] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(initialError ?? "");
 
   function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

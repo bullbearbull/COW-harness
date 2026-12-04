@@ -12,10 +12,15 @@ import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
 
-function storedConnection(): Connection | null {
+interface ConnectionState {
+  connection: Connection | null;
+  error?: string;
+}
+
+function storedConnection(): ConnectionState {
   try {
     const raw = sessionStorage.getItem(CONNECTION_KEY);
-    if (raw === null) return null;
+    if (raw === null) return { connection: null };
     const value = JSON.parse(raw) as Partial<Connection> | null;
     if (
       value &&
@@ -23,20 +28,29 @@ function storedConnection(): Connection | null {
       typeof value.token === "string" &&
       typeof value.projectId === "string"
     ) {
-      return {
-        baseUrl: normalizeApiAddress(value.baseUrl),
-        token: value.token,
-        projectId: value.projectId,
-      };
+      try {
+        return {
+          connection: {
+            baseUrl: normalizeApiAddress(value.baseUrl),
+            token: value.token,
+            projectId: value.projectId,
+          },
+        };
+      } catch (failure) {
+        return {
+          connection: null,
+          error: failure instanceof Error ? failure.message : "Invalid API address.",
+        };
+      }
     }
   } catch {
     // Storage can be unavailable; the connection form still works.
   }
-  return null;
+  return { connection: null };
 }
 
 export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
-  const [connection, setConnection] = useState(storedConnection);
+  const [{ connection, error }, setConnection] = useState(storedConnection);
 
   function connect(value: Connection) {
     try {
@@ -44,7 +58,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
     } catch {
       // Use the connection in memory when storage is unavailable.
     }
-    setConnection(value);
+    setConnection({ connection: value });
   }
 
   function disconnect() {
@@ -53,13 +67,13 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
     } catch {
       // The in-memory connection is cleared even if storage is unavailable.
     }
-    setConnection(null);
+    setConnection({ connection: null });
   }
 
   return connection ? (
     <Workspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
-    <ConnectForm onConnect={connect} />
+    <ConnectForm onConnect={connect} initialError={error} />
   );
 }
 
