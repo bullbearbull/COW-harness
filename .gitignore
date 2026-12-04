@@ -1,0 +1,75 @@
+# 이 파일은 실수로 커밋하는 것을 막는 첫 번째 장치일 뿐이다.
+# `git add -f`로 강제로 넣으면 막지 못하므로, 푸시 전 비밀값 검사도 함께 쓴다.
+
+# ---------------------------------------------------------------
+# 학습용 대화 기록: 원본이든 거른 것이든 절대 커밋하지 않는다
+# (docs/design/06-transcripts.md 4절)
+# ---------------------------------------------------------------
+# 원본 대화, 거른 결과, 자리표시 대응표, 이름 목록을 모두 여기에 둔다
+training/data/
+# 어디에 두었든 대화 기록 디렉터리와 파일
+transcripts/
+*transcript*.json
+!*.schema.json
+conversations.json
+# 이벤트 내보내기와 학습 샘플은 JSONL이다.
+# 직접 만든 가짜 예시만 fixtures/ 아래에 둘 수 있다
+*.jsonl
+!**/fixtures/**/*.jsonl
+
+# 학습 결과물: 학습한 대화를 외워 내놓을 수 있으므로 올리지 않는다
+training/outputs/
+training/checkpoints/
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+wandb/
+mlruns/
+
+# ---------------------------------------------------------------
+# 비밀값
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+.claude/settings.local.json
+
+# ---------------------------------------------------------------
+# 로컬 데이터: 이벤트 기록 DB와 로그에는 대화 내용이 들어간다
+# ---------------------------------------------------------------
+/data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+logs/
+*.log
+
+# ---------------------------------------------------------------
+# 빌드, 의존성, 편집기, 운영체제
+# ---------------------------------------------------------------
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.vite/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
