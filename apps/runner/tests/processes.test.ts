@@ -416,15 +416,18 @@ it.each(["identity changed", "marker established"] as const)(
     expect(readEnvironment).not.toHaveBeenCalled();
     expect(signal).not.toHaveBeenCalled();
 
-    cwd = outside;
+    // An outside-looking pathname without a verified identity is still inconclusive.
+    cwd = { directory: outside.directory, identity: undefined };
     await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
       error: { code: "upstream", message: expect.stringMatching(/verif/) },
     });
     expect(readEnvironment).not.toHaveBeenCalled();
     expect(signal).not.toHaveBeenCalled();
     readEnvironment.mockClear();
-    if (resolution === "identity changed") live = { ...initial, start: "12" };
-    else {
+    if (resolution === "identity changed") {
+      live = { ...initial, start: "12" };
+      cwd = outside;
+    } else {
       cwd = { directory: work, identity: await stat(work, { bigint: true }) };
       marker = `COW_WORKSPACE=${work}\0`;
     }
@@ -555,6 +558,105 @@ it("does not count a mixed cwd sample as occupancy of a workspace", async () => 
   expect(lookup.mock.calls).toEqual(
     Array.from({ length: 3 }, () => [["/workspace (deleted)"], ["/workspace"]]).flat(),
   );
+});
+
+it("uses the component boundary and skips all stat lookups for stable outside cwd paths", async () => {
+  const identity = { dev: 1n, ino: 2n };
+  const statProcCwd = vi.fn(async () => identity);
+  const lookup = vi.fn(async () => identity);
+  for (const directory of ["/workspace-other", "/workspace-out/sub (deleted)"]) {
+    await expect(
+      readStableCwd(async () => directory, statProcCwd, lookup, "/workspace"),
+    ).resolves.toMatchObject({ directory, outsideByPath: true });
+  }
+  expect(statProcCwd).not.toHaveBeenCalled();
+  expect(lookup).not.toHaveBeenCalled();
+  await expect(
+    readStableCwd(async () => "/workspace (deleted)", statProcCwd, lookup, "/workspace"),
+  ).resolves.toMatchObject({ identity });
+  expect(statProcCwd).toHaveBeenCalledTimes(2);
+  expect(lookup).toHaveBeenCalledOnce();
+});
+
+it("clears a formerly unstable untracked cwd when a fresh observation proves it outside", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const untracked = syntheticProcess(2_200_094, "25");
+  const identity = (pid: number) => (pid === untracked.pid ? untracked : undefined);
+  const procDirectory = { dev: 1n, ino: 2n };
+  const readEnvironment = vi.fn(async () => "");
+  const signal = vi.fn(() => true);
+  let outsideNow = false;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map([[untracked.pid, untracked]]),
+      readEnvironment,
+      readCwd: async (_pid, boundary) =>
+        readStableCwd(
+          async () => (outsideNow ? "/outside/stable" : path.join(work, "suspected")),
+          async () => procDirectory,
+          async () => ({ dev: 1n, ino: 3n }),
+          boundary,
+        ),
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringContaining("path and identity disagree") },
+  });
+  outsideNow = true;
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
+  expect(readEnvironment).not.toHaveBeenCalled();
+  expect(signal).not.toHaveBeenCalled();
+});
+
+it("keeps session admission closed when its possible member has an inconclusive cwd", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const member = syntheticProcess(2_200_095, "26");
+  let live: LinuxProcess | undefined = member;
+  const identity = (pid: number) => (pid === member.pid ? live : undefined);
+  const signal = vi.fn(() => true);
+  let sampleReads = 0;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map([[member.pid, member]]),
+      readEnvironment: async () => "",
+      readCwd: async (_pid, boundary) =>
+        readStableCwd(
+          async () => {
+            sampleReads += 1;
+            if (sampleReads !== 1) throw unreadable();
+            return path.join(work, "possible");
+          },
+          async () => ({ dev: 1n, ino: 2n }),
+          async () => ({ dev: 1n, ino: 3n }),
+          boundary,
+        ),
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  const session = "ses_UncertainCwd";
+  const check = tracker.commandAdmission(session, work);
+  await expect(tracker.stopAll(session, work, { graceMs: 0 })).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringMatching(/could not be verified/) },
+  });
+  expect(check).toThrow("The session is stopping its commands.");
+  expect(() => tracker.commandAdmission(session, work)).toThrow(
+    "The session is stopping its commands.",
+  );
+  expect(sampleReads).toBeGreaterThan(0);
+
+  // The same PID is now a different identity; no signal or attribution is safe.
+  live = { ...member, start: "27" };
+  sampleReads = 0;
+  await expect(tracker.stopAll(session, work, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
+  expect(() => tracker.commandAdmission(session, work)).not.toThrow();
+  expect(signal).not.toHaveBeenCalled();
 });
 
 it("ignores an unrelated live process with exclusively outside unstable observations", async () => {

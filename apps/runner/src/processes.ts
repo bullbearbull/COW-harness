@@ -147,12 +147,13 @@ type ProcCwdIdentity = DirectoryIdentity & { nlink?: bigint };
 interface ObservedCwd {
   directory: string;
   identity: DirectoryIdentity | undefined;
+  outsideByPath?: true;
 }
 
 interface WorkspaceInspection {
   table(): Promise<Map<number, LinuxProcess>>;
   readEnvironment(pid: number): Promise<string>;
-  readCwd(pid: number): Promise<ObservedCwd>;
+  readCwd(pid: number, workspaceBoundary?: string): Promise<ObservedCwd>;
   readUid(pid: number): Promise<number>;
   readIdentity(pid: number): Promise<LinuxProcess | undefined>;
 }
@@ -201,6 +202,7 @@ export async function readStableCwd(
   readDirectory: () => Promise<string>,
   readIdentity: () => Promise<ProcCwdIdentity | undefined>,
   lookup: (candidate: string) => Promise<DirectoryIdentity> = statCwdDirectory,
+  workspaceBoundary?: string,
 ): Promise<ObservedCwd> {
   const paths = new Set<string>();
   const identities: DirectoryIdentity[] = [];
@@ -215,26 +217,44 @@ export async function readStableCwd(
     return identity;
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const directory = await observePath();
-    const identity = await observeIdentity();
-    if ((await observePath()) !== directory) continue;
-    const repeated = await observeIdentity();
-    if ((await observePath()) !== directory) continue;
-    if (identity === undefined && repeated === undefined) return { directory, identity };
-    if (
-      identity !== undefined &&
-      repeated !== undefined &&
-      sameDirectory(identity, repeated) &&
-      (await cwdPathMatches(directory, identity, repeated, lookup)) &&
-      (await observePath()) === directory
-    ) {
-      return { directory, identity };
+    try {
+      const directory = await observePath();
+      if (
+        workspaceBoundary !== undefined &&
+        path.isAbsolute(directory) &&
+        !inWorkspacePath(workspaceBoundary, directory)
+      ) {
+        // /proc exposes the physical cwd. Outside paths are only a negative
+        // finding, never a basis for identifying or signaling a member.
+        if ((await observePath()) === directory) {
+          return { directory, identity: undefined, outsideByPath: true };
+        }
+        continue;
+      }
+      const identity = await observeIdentity();
+      if ((await observePath()) !== directory) continue;
+      const repeated = await observeIdentity();
+      if ((await observePath()) !== directory) continue;
+      if (identity === undefined && repeated === undefined) return { directory, identity };
+      if (
+        identity !== undefined &&
+        repeated !== undefined &&
+        sameDirectory(identity, repeated) &&
+        (await cwdPathMatches(directory, identity, repeated, lookup)) &&
+        (await observePath()) === directory
+      ) {
+        return { directory, identity };
+      }
+    } catch (error) {
+      if (paths.size === 0) throw error;
+      // Keep earlier evidence even when later procfs reads fail. A complete
+      // subsequent observation can resolve it; failing reads alone cannot.
     }
   }
   throw new CwdObservationChanged(paths, identities);
 }
 
-async function readCwd(pid: number): Promise<ObservedCwd> {
+async function readCwd(pid: number, workspaceBoundary?: string): Promise<ObservedCwd> {
   const procCwd = `/proc/${pid}/cwd`;
   return readStableCwd(
     () => readlink(procCwd),
@@ -246,6 +266,8 @@ async function readCwd(pid: number): Promise<ObservedCwd> {
         return undefined;
       }
     },
+    statCwdDirectory,
+    workspaceBoundary,
   );
 }
 
@@ -619,6 +641,7 @@ export class ProcessTracker {
     sessionId: string | undefined,
     worktree: string,
     admission?: WorkspaceAdmission,
+    sessionConfirmed?: ReadonlyMap<number, string>,
   ): Promise<Selection> {
     const workspace = workspaceKey(worktree);
     const workspaceWide = sessionId === undefined;
@@ -665,12 +688,16 @@ export class ProcessTracker {
       if (inspected !== undefined) {
         throw new RunnerError("upstream", "The workspace process directory could not be verified.");
       }
-      if (workspaceWide) resolved = await physicalPathForMissing(workspace);
+      if (workspaceWide || sessionConfirmed !== undefined)
+        resolved = await physicalPathForMissing(workspace);
     }
     if (resolved !== undefined && path.parse(resolved).root === resolved) {
       throw new RunnerError("forbidden", "A filesystem root is not a workspace.");
     }
-    const table = workspaceWide ? await this.inspection.table() : await processTable();
+    const table =
+      workspaceWide || sessionConfirmed !== undefined
+        ? await this.inspection.table()
+        : await processTable();
     const protect = protectedPids(table);
     if (workspaceWide) {
       // An absent worktree still has a known path and may have live deleted cwds.
@@ -711,22 +738,85 @@ export class ProcessTracker {
       if (candidateGroups.has(item.pgrp)) {
         groups.add(item.pgrp);
       } else {
-        const marker = await processMarkers(item.pid);
+        const marker: { session?: string; workspace?: string } =
+          sessionConfirmed === undefined
+            ? await processMarkers(item.pid)
+            : await this.inspection.readEnvironment(item.pid).then(parseMarkers, () => ({}));
         // Only unmarked children may be matched by their isolated worktree.
         if (
           !(await matchesSessionOrCwd(sessionId, marker.session, () =>
-            cwdInside(item.pid, resolved),
+            sessionConfirmed === undefined
+              ? cwdInside(item.pid, resolved)
+              : this.sessionCwdInside(
+                  item,
+                  resolved ?? workspace,
+                  tracked.has(item.pgrp) || sessionConfirmed.get(item.pid) === item.start,
+                ),
           ))
         )
           continue;
       }
       // Do not select a different process that reused this PID during the scan.
-      const current = currentStat(item.pid);
+      const current =
+        sessionConfirmed === undefined
+          ? currentStat(item.pid)
+          : await this.inspectLive(item, async () => {
+              const identity = await this.inspection.readIdentity(item.pid);
+              if (identity === undefined) throw verificationError();
+              return identity;
+            });
       if (current?.start !== item.start || !stillRunning(current)) continue;
       pids.push(item.pid);
       starts.set(item.pid, item.start);
     }
     return { pids: pids.sort((a, b) => a - b), groups: [...groups], starts };
+  }
+
+  private async sessionCwdInside(
+    item: LinuxProcess,
+    workspace: string,
+    confirmed: boolean,
+  ): Promise<boolean> {
+    let observed: ObservedCwd;
+    try {
+      observed = await this.inspection.readCwd(item.pid, confirmed ? undefined : workspace);
+    } catch (error) {
+      const possible =
+        confirmed ||
+        (error instanceof CwdObservationChanged &&
+          ([...error.paths].some((directory) => inWorkspacePath(workspace, directory)) ||
+            (error.identities.length > 0 &&
+              (await this.cwdMayMatchWorkspaceIdentity(workspace, error.identities)))));
+      if (possible) {
+        await this.inspectLive(item, async () => {
+          throw error;
+        });
+      }
+      return false;
+    }
+    const possible = inWorkspacePath(workspace, observed.directory);
+    if (!possible && !confirmed) return false;
+    const matched = await this.inspectLive(item, async () => {
+      if (observed.identity === undefined) throw verificationError();
+      const inside = await observedCwdInside(workspace, observed, true);
+      if (!inside && (confirmed || isInside(workspace, observed.directory)))
+        throw verificationError();
+      return inside;
+    });
+    return matched === true;
+  }
+
+  private async cwdMayMatchWorkspaceIdentity(
+    workspace: string,
+    identities: readonly DirectoryIdentity[],
+  ): Promise<boolean> {
+    try {
+      const root = await statCwdDirectory(workspace);
+      return identities.some((identity) => sameDirectory(identity, root));
+    } catch (error) {
+      if (hasExited(error)) return false;
+      throw verificationError();
+    }
   }
 
   private isForeignGroup(workspace: string, gid: number): boolean {
@@ -817,7 +907,10 @@ export class ProcessTracker {
       if (!verifiedGroup) {
         let observed: ObservedCwd | undefined;
         try {
-          observed = await this.inspection.readCwd(item.pid);
+          observed = await this.inspection.readCwd(
+            item.pid,
+            recordedGroup || knownHere ? undefined : physical,
+          );
         } catch (error) {
           if (error instanceof CwdObservationChanged) {
             const couldBelong =
@@ -877,7 +970,8 @@ export class ProcessTracker {
         }
         if (foreign) {
           if (pending) {
-            if (observed?.identity === undefined) throw foreignWorkspaceGroup();
+            if (observed?.identity === undefined && observed?.outsideByPath !== true)
+              throw foreignWorkspaceGroup();
             // A stable outside observation resolves the specific stale cwd
             // suspicion; the other workspace's process remains untouched.
             unresolvedCwd.delete(item.pid);
@@ -888,7 +982,12 @@ export class ProcessTracker {
         // tracked ancestry. A recorded group can justify marker verification;
         // ancestry-only candidates are reported, not inspected or signaled.
         if (observed && !matchedCwd && !recordedGroup) {
-          if (pending || knownHere) throw verificationError();
+          if (knownHere) throw verificationError();
+          if (pending) {
+            if (observed.identity === undefined && observed.outsideByPath !== true)
+              throw verificationError();
+            unresolvedCwd.delete(item.pid);
+          }
           if (trackedLineage || unverified.has(item.pid)) {
             skippedOutsideWorkspace.add(`${item.pid}:${item.start}`);
           }
@@ -987,7 +1086,7 @@ export class ProcessTracker {
     this.admissions.set(sessionId, admission);
     admission.closed = true;
     cleanup.cleaning = this.stopSelection(
-      () => this.find(sessionId, worktree),
+      () => this.find(sessionId, worktree, undefined, cleanup.confirmed),
       grace,
       cleanup.confirmed,
     );
