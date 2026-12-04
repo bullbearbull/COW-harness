@@ -39,6 +39,8 @@ export const DEFAULT_BOUNDARY_ENABLED: Record<ToggleCategory, boolean> = {
 /** 06 §4. A name detector returns the ranges of name candidates it found. */
 export type NameDetector = (text: string) => { start: number; end: number }[];
 
+type NameCheck = "off" | "listed" | "detector";
+
 export interface BoundaryFinding {
   category: BoundaryCategory;
   start: number;
@@ -251,7 +253,9 @@ export function checkBoundary(
   kind: OutboundKind,
   config: BoundaryConfig,
   detector?: NameDetector,
-): { ok: true } | { ok: false; findings: BoundaryFinding[]; denial: PolicyDenial } {
+):
+  | { ok: true; nameCheck: NameCheck }
+  | { ok: false; nameCheck: NameCheck; findings: BoundaryFinding[]; denial: PolicyDenial } {
   const normalized = text.normalize("NFC");
   let transformed = normalized;
   for (const snippet of config.allowedSnippets) {
@@ -261,6 +265,7 @@ export function checkBoundary(
   }
 
   const enabled = config.enabled;
+  const nameCheck = enabled.person_name ? (detector === undefined ? "listed" : "detector") : "off";
   const findings: BoundaryFinding[] = [];
 
   // Name ranges are always located, whatever the category settings: a disabled
@@ -312,7 +317,7 @@ export function checkBoundary(
   for (const finding of findings) finding.line = lineAt(starts, finding.start);
   findings.sort((a, b) => a.start - b.start || a.end - b.end);
 
-  if (findings.length === 0) return { ok: true };
+  if (findings.length === 0) return { ok: true, nameCheck };
 
   const line = findings[0]?.line ?? 1;
   const category = findings[0]?.category ?? "unknown_name";
@@ -323,6 +328,7 @@ export function checkBoundary(
 
   return {
     ok: false,
+    nameCheck,
     findings,
     denial: {
       ok: false,

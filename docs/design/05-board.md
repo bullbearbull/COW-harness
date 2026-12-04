@@ -45,8 +45,8 @@ erDiagram
 | `decision` | `id`, `thread_id`, `issue_id`, `request`, `status`, `chosen`, `answered_by`, `answered_at`, `executed_at`, `execution` | 03의 결정 카드. `status`는 `open`, `answered`, `withdrawn` |
 | `memory` | `id`, `project_id`, `subject`, `content`, `updated_by` | 주제 하나에 문서 하나 |
 | `model_assignment` | `id`, `project_id`, `target`, `model`, `effort`, `changed_by`, `changed_at` | 모델 배정(02의 R17). `target`은 `coordinator`, `orchestrator` 또는 역할 id다. Coordinator 배정의 `effort`는 늘 비어 있다. 바꿀 때마다 이전 값과 새 값이 이벤트 기록에 남는다 |
-| `model_group` | `id`, `project_id`, `name`, `targets` | 사람이 정한 대상 묶음. 기본 묶음은 "Worker 전체"다 |
-| `provider_account` | `id`, `project_id`, `provider`, `balance_source`, `last_balance`, `checked_at` | 모델 공급자 계정. `balance_source`는 공급자의 조회 API 또는 COW-harness가 센 사용량이다. 사용량과 비용은 이벤트 기록(`model.turn`)에서 모은다. 키는 여기에 두지 않는다(07의 2절) |
+| `model_group` | `id`, `project_id`, `name`, `targets` | 사람이 정한 대상 묶음. 기본 묶음은 "Worker 전체"다. 기본 묶음은 id `workers`이고, 그때 등록된 역할 전부를 담으며, 고치거나 지울 수 없다. |
+| `provider_account` | `id`, `project_id`, `provider`, `balance_source`, `last_balance`, `checked_at` | 모델 공급자 계정. `balance_source`는 `provider_api`(공급자 조회 API) 또는 `counted`(COW-harness가 센 사용량)다. 사용량과 비용은 이벤트 기록(`model.turn`)에서 모은다. 키는 여기에 두지 않는다(07의 2절) |
 | `event` | `id`, `project_id`, `thread_id`, `ts`, `type`, `schema_version`, `actor`, `trust`, `payload`, `caused_by` | 고칠 수 없는 이벤트 기록. `schema_version`은 기록할 때의 `packages/protocol` 스키마 버전. 06 |
 
 `issue.spec`은 Orchestrator가 쓰는 구조화된 명세다. 이슈 본문은 사람이 읽는 글이고, 엔진이 검사에 쓰는 값은 여기에 둔다.

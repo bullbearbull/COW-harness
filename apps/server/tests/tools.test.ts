@@ -1,3 +1,4 @@
+import { RoleListResult } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExternalMessenger } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
@@ -316,6 +317,91 @@ describe("decision cards", () => {
     expect(executed.code).toBe("forbidden");
     expect(sent).toEqual([]);
     expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({ ok: false });
+  });
+});
+
+describe("role_list", () => {
+  it("lists assignments, unique allowed models and current session capacity", async () => {
+    const s = setup();
+    s.engine.addWorker(testRole("search"));
+    s.engine.addWorker(testRole("explore"));
+    const { call } = await openThread(s);
+    const list = async () => RoleListResult.parse(await ok(s, call, "role_list", {})).roles;
+    expect(s.engine.tools.available("orchestrator")).toContain("role_list");
+    expect(s.engine.tools.available("coordinator")).not.toContain("role_list");
+
+    const roles = await list();
+    expect(roles.map(({ role }) => role)).toEqual(["worker", "explore", "search"]);
+    expect(roles[0]).toEqual({
+      role: "worker",
+      displayName: "Test worker",
+      model: "test-model",
+      effort: "medium",
+      allowedModels: ["test-model", "test-model-small"],
+      allowedEfforts: ["low", "medium", "high"],
+      limits: testRole("worker").limits,
+      available: true,
+    });
+
+    for (const title of ["Export button", "Import button"]) {
+      await ok(s, call, "worker_call", {
+        issueId: await newIssue(s, call, title),
+        role: "worker",
+        directive: "Update the button.",
+        reason: "This needs a code edit.",
+      });
+    }
+    expect((await list())[0]).toMatchObject({
+      available: false,
+      detail: "All 2 session slots are in use; a new call waits for one to end.",
+    });
+
+    s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+      scope: "one",
+      target: "worker",
+      model: "orchestrator",
+      effort: "high",
+    });
+    s.engine.addWorker(
+      testRole("demo-tester", { fallbackModels: ["orchestrator", "coordinator"] }),
+    );
+    s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+      scope: "one",
+      target: "demo-tester",
+      model: "orchestrator",
+    });
+    const updated = await list();
+    expect(updated[0]).toMatchObject({
+      model: "orchestrator",
+      effort: "high",
+      allowedModels: ["orchestrator", "test-model-small"],
+      available: false,
+    });
+    expect(updated.at(-1)).toMatchObject({
+      role: "demo-tester",
+      allowedModels: ["orchestrator", "coordinator"],
+    });
+  });
+
+  it("lists disabled roles as unavailable and ignores invalid role settings", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const worker = s.engine.board.getWorkerByRole("worker");
+    if (worker === undefined) throw new Error("missing worker");
+    const invalid = s.engine.addWorker(testRole("search"));
+    vi.spyOn(s.engine.board, "getWorkerByRole").mockImplementation((role) => {
+      if (role === "worker") return { ...worker, disabled: true };
+      if (role === "search") return { ...invalid, workerSpec: {} };
+      return undefined;
+    });
+
+    const { roles } = RoleListResult.parse(await ok(s, call, "role_list", {}));
+    expect(roles).toHaveLength(1);
+    expect(roles[0]).toMatchObject({
+      role: "worker",
+      available: false,
+      detail: "The role is disabled.",
+    });
   });
 });
 

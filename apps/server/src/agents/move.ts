@@ -34,8 +34,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   }
   const layer: Layer = agent.kind;
   const projectId = trigger.line.project;
-  const assignment = deps.assignments.current(projectId, layer);
-  if (assignment === undefined) throw new Error("The model assignment disappeared.");
+  const assignment = deps.assignments.forTurn(projectId, layer);
   const thread = layer === "orchestrator" ? deps.board.threadOfOrchestrator(agent.id) : undefined;
   if (layer === "orchestrator" && thread === undefined)
     throw new Error("orchestrator has no thread");

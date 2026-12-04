@@ -18,7 +18,7 @@ describe("move input", () => {
     if (trigger === undefined) throw new Error("no trigger");
 
     const input = coordinatorInput(
-      { log: s.engine.log, board: s.engine.board },
+      { log: s.engine.log, board: s.engine.board, assignments: s.engine.assignments },
       s.projectId,
       trigger,
       new AliasTable(),
@@ -38,7 +38,7 @@ describe("move input", () => {
     if (trigger === undefined) throw new Error("no trigger");
 
     const input = orchestratorInput(
-      { log: s.engine.log, board: s.engine.board },
+      { log: s.engine.log, board: s.engine.board, assignments: s.engine.assignments },
       thread,
       thread.orchestratorId,
       trigger,
