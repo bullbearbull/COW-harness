@@ -13,7 +13,8 @@ import { configuredRepoHost } from "./repositories/configured-host.js";
 import { type WebUiHealth, withWebUi } from "./web-static.js";
 import {
   configureRunner,
-  type RunnerHealth,
+  missingRunnerCredentialGateway,
+  observeRunnerHealth,
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
@@ -89,8 +90,11 @@ const engine = new Engine({
       : { orchestratorEffort: env.COW_ORCHESTRATOR_EFFORT }),
   },
   repo,
+  recoverEphemeralReadRuntime: true,
   ...(client === undefined || probe === undefined
-    ? {}
+    ? probe === undefined
+      ? {}
+      : { workers: missingRunnerCredentialGateway(writes) }
     : {
         readOnlyWorkers: {
           workspace: (board) =>
@@ -125,12 +129,7 @@ const project =
     ...(repository === undefined ? {} : { settings: { repo: repository } }),
   });
 
-const runner = (await probe?.()) ?? ({ status: "not_configured" } satisfies RunnerHealth);
-if (runner.status === "unavailable") {
-  console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);
-} else if (runner.status === "ready" && !runner.readOnlyWorkspaces) {
-  console.warn("The runner does not advertise verified detached read-only checkouts.");
-}
+const runnerHealth = observeRunnerHealth(probe);
 let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
@@ -138,7 +137,7 @@ const app = createApi(engine, {
     credentialStatus: () => providerCredentialStatus(configs),
     ...(repository === undefined ? {} : { branchHead: repo.branchHead }),
   },
-  serviceHealth: () => ({ runner, web: webHealth }),
+  serviceHealth: () => ({ runner: runnerHealth.current(), web: webHealth }),
 });
 const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {
   onStatus(health) {
@@ -158,5 +157,12 @@ serve(
     console.log(
       `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
     );
+    void runnerHealth.check().then((runner) => {
+      if (runner.status === "unavailable") {
+        console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);
+      } else if (runner.status === "ready" && !runner.readOnlyWorkspaces) {
+        console.warn("The runner does not advertise verified detached read-only checkouts.");
+      }
+    });
   },
 );

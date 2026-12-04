@@ -1,8 +1,8 @@
 import { validateBranch, validateSha } from "../../../../packages/repo-host/src/names.js";
-import { RunnerClient } from "../../../runner/src/client.js";
+import { RunnerClient, validatedRunnerUrl } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { Board } from "../board.js";
-import type { RepoHost } from "../ports.js";
+import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.js";
 import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
@@ -23,10 +23,40 @@ const READ_TOOLS = new Set<WorkerToolName>([
 
 export type RunnerHealth =
   | { status: "not_configured" }
+  | { status: "checking" }
   | { status: "ready"; readOnlyWorkspaces: boolean }
   | { status: "unavailable"; reason: "timeout" | "probe_failed" | "missing_read_credential" };
 
 type Scope = { issueId: string; head?: string };
+
+export function missingRunnerCredentialGateway(writesEnabled: boolean): WorkerGateway {
+  return {
+    ...unconnectedWorkers,
+    requireStart(writes) {
+      requireReadOnlyWorker(writes, writesEnabled);
+      throw new ToolFailure("forbidden", "The runner read credential is not configured.");
+    },
+  };
+}
+
+/** Public health starts safely and never delays API startup. */
+export function observeRunnerHealth(probe?: () => Promise<RunnerHealth>) {
+  let state: RunnerHealth =
+    probe === undefined ? { status: "not_configured" } : { status: "checking" };
+  return {
+    current: () => state,
+    check: async () => {
+      if (probe !== undefined) {
+        try {
+          state = await probe();
+        } catch {
+          state = { status: "unavailable", reason: "probe_failed" };
+        }
+      }
+      return state;
+    },
+  };
+}
 
 export function configureRunner(env: Environment, fetch?: typeof globalThis.fetch) {
   const writes = flag(env, "COW_WORKER_WRITES");
@@ -34,6 +64,13 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_READ_TOKEN;
   if (!baseUrl) return { client: undefined, probe: undefined, writes };
+  try {
+    validatedRunnerUrl(baseUrl, allowPrivateNetwork);
+  } catch {
+    throw new Error(
+      "COW_RUNNER_URL must be a valid HTTP(S) runner address; non-loopback HTTP requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1 and a private address or single-label host. Use HTTPS for any other host.",
+    );
+  }
   if (!token?.trim()) {
     return {
       client: undefined,
@@ -48,15 +85,9 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
     throw new Error("COW_RUNNER_READ_TOKEN must be at least 24 visible ASCII characters.");
   }
   const options = { baseUrl, token, allowPrivateNetwork, fetch };
-  try {
-    const client = new RunnerClient({ ...options, timeoutMs: READ_MS });
-    const health = new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
-    return { client, probe: () => probeRunner(health), writes };
-  } catch {
-    throw new Error(
-      "COW_RUNNER_URL must be a valid HTTP(S) runner address; non-loopback HTTP requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1.",
-    );
-  }
+  const client = new RunnerClient({ ...options, timeoutMs: READ_MS });
+  const health = new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
+  return { client, probe: () => probeRunner(health), writes };
 }
 
 function flag(env: Environment, key: string): boolean {

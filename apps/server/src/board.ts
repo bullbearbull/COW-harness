@@ -725,6 +725,7 @@ export class Board extends BoardData {
       writes: boolean;
       branch: string | null;
       state: SessionState;
+      runtime?: "ephemeral_read";
     },
     meta: ChangeMeta,
   ): SessionRow {
@@ -765,6 +766,7 @@ export class Board extends BoardData {
         state: row.state,
         writes: row.writes,
         branch: row.branch,
+        ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
       });
       return row;
     });

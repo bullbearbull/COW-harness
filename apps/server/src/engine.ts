@@ -47,6 +47,7 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
 import type { WorkerWorkspace } from "./workers/workspace.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
@@ -60,6 +61,8 @@ export interface EngineOptions {
   enabledPlans?: ReadonlySet<PlanId>;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Single engine deployment: retire borrowed read sessions from its previous process. */
+  recoverEphemeralReadRuntime?: boolean;
   /** Only for deployment adapters that cannot safely prepare writable workspaces. */
   readOnlyWorkers?: {
     workspace(board: Board): WorkerWorkspace;
@@ -157,6 +160,8 @@ export class Engine {
       finish?.recover().catch(() => {
         console.error("Worker finalization recovery remains pending.");
       }) ?? Promise.resolve();
+    if (options.recoverEphemeralReadRuntime)
+      recoverEphemeralReads(this.board, this.log, this.system.id);
     const readOnly = options.readOnlyWorkers;
     const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
     const builtin =
@@ -175,6 +180,7 @@ export class Engine {
       options.workers ??
       (readOnly !== undefined && builtin !== undefined && finalization === undefined
         ? {
+            ephemeralReadRuntime: true as const,
             requireStart: (writes: boolean) => readOnly.requireStart(writes),
             start: async (request: Parameters<WorkerGateway["start"]>[0]) => {
               const session = this.board.getSession(request.sessionId);

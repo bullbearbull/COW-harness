@@ -1,18 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import { createApi } from "../src/api/app.js";
-import type { Engine } from "../src/engine.js";
+import { Engine, type EngineOptions } from "../src/engine.js";
 import { credentialEnvError } from "../src/models/credentials.js";
 import { unconnectedRepo } from "../src/ports.js";
 import { configuredRepoHost } from "../src/repositories/configured-host.js";
 import { effectKey } from "../src/repositories/tools.js";
 import {
   configureRunner,
+  missingRunnerCredentialGateway,
+  observeRunnerHealth,
   probeRunner,
+  type RunnerHealth,
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
@@ -100,6 +103,80 @@ describe("runner startup wiring", () => {
       reason: "missing_read_credential",
     });
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps health checking while the probe is unresolved, then publishes the safe outcome", async () => {
+    const probe = latch<RunnerHealth>();
+    const health = observeRunnerHealth(() => probe.promise);
+    const checking = health.check();
+    expect(health.current()).toEqual({ status: "checking" });
+    const ready = { status: "ready", readOnlyWorkspaces: true } as const;
+    probe.resolve(ready);
+    await expect(checking).resolves.toEqual(ready);
+    expect(health.current()).toEqual(ready);
+    const failed = observeRunnerHealth(async () => {
+      throw new Error("sensitive fixture");
+    });
+    await expect(failed.check()).resolves.toEqual({
+      status: "unavailable",
+      reason: "probe_failed",
+    });
+  });
+
+  it("rejects non-private plaintext startup even if the read token is absent", () => {
+    const absent = {
+      COW_RUNNER_URL: "http://public.example.invalid",
+      COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+    };
+    expect(() => configureRunner(absent)).toThrow(/Use HTTPS/u);
+    expect(() => configureRunner({ ...absent, COW_RUNNER_READ_TOKEN: READ_TOKEN })).toThrow(
+      /Use HTTPS/u,
+    );
+  });
+
+  it("rejects write reservations for human and tool dispatch when the read credential is absent", async () => {
+    const s = setup({
+      workers: missingRunnerCredentialGateway(true),
+      models: {
+        coordinator: { model: scriptedModel([]).model },
+        orchestrator: { model: scriptedModel([]).model },
+        "test-model": { model: scriptedModel([]).model },
+      },
+    });
+    engines.push(s.engine);
+    const { call, thread } = await openThread(s);
+    const meta = {
+      actor: { kind: "human" as const, id: s.ownerId },
+      trust: "principal" as const,
+      threadId: thread.id,
+    };
+    const issue = s.engine.board.createIssue(
+      { projectId: s.projectId, threadId: thread.id, title: "Fixture" },
+      meta,
+    );
+    const api = createApi(s.engine, { tokens: [{ token: "api-fixture", personId: s.ownerId }] });
+    const response = await api.request(`/api/issues/${issue.id}`, {
+      method: "PATCH",
+      headers: { authorization: "Bearer api-fixture", "content-type": "application/json" },
+      body: JSON.stringify({ delegateId: s.workerId }),
+    });
+    expect(response.status).toBe(403);
+    const tool = await s.engine.tools.run(
+      call,
+      "worker_call",
+      {
+        issueId: issue.id,
+        role: "worker",
+        directive: "Apply fixture edit.",
+        reason: "Fixture Worker can carry out the changes.",
+      },
+      "missing_credential_tool",
+    );
+    expect(tool).toMatchObject({
+      ok: false,
+      error: { code: "forbidden", message: expect.stringContaining("does not support") },
+    });
+    expect(s.engine.board.listSessions(issue.id)).toEqual([]);
   });
 
   it.each([false, true])("selects only the read bearer (write opt-in: %s)", async (writes) => {
@@ -264,6 +341,18 @@ describe("scoped repository host wiring", () => {
     );
   });
 
+  it("refuses an out-of-scope branch deletion as a known no-effect result", async () => {
+    const request = vi.fn<typeof globalThis.fetch>();
+    const { repo } = configuredRepoHost(githubEnv, request);
+    await expect(
+      repo.deleteBranch({ repo: "outside/fixture", branch: "cow/fixture", sha: HEAD }),
+    ).rejects.toMatchObject({
+      name: "BranchDeleteNoEffectError",
+      error: { code: "forbidden" },
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("treats an empty GitHub API URL as the official default", () => {
     const { repo } = configuredRepoHost({ ...githubEnv, COW_GITHUB_API_URL: "" });
     expect(repo.repositoryIdentity?.("Example/Fixture")).toMatchObject({ host: "github.com" });
@@ -335,7 +424,10 @@ describe("scoped repository host wiring", () => {
       const work = join(dir, "source");
       await mkdir(work);
       const git = (...args: string[]) =>
-        execFileSync("git", ["-C", work, ...args], { encoding: "utf8" }).trim();
+        execFileSync("git", ["-C", work, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull },
+        }).trim();
       git("init", "--quiet", "--initial-branch=main");
       git(
         "-c",
@@ -397,6 +489,104 @@ function workspaceFixture(fetch: typeof globalThis.fetch) {
 }
 
 describe("runner-backed read-only Workspaces", () => {
+  it.each(["pending", "active"] as const)(
+    "releases the previous ephemeral %s reservation and starts a new read Worker",
+    async (state) => {
+      const dir = await mkdtemp(join(tmpdir(), "cow-wire-recovery-"));
+      const opts: EngineOptions = {
+        databasePath: join(dir, "engine.sqlite"),
+        models: {
+          coordinator: { model: scriptedModel([]).model },
+          orchestrator: { model: scriptedModel([]).model },
+          "test-model": {
+            model: scriptedModel([{ text: JSON.stringify({ status: "done", summary: "Read." }) }])
+              .model,
+          },
+        },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+        repo: new FakeRepo(),
+        recoverEphemeralReadRuntime: true,
+        readOnlyWorkers: {
+          workspace: () => ({
+            prepare: async () => ({ head: HEAD }),
+            discardPreparation: async () => {},
+            call: async () => ({}),
+            stopAll: async () => ({ stopped: 0 }),
+          }),
+          requireStart: (writes) => requireReadOnlyWorker(writes, false),
+        },
+      };
+      let engine: Engine | undefined;
+      try {
+        engine = new Engine(opts);
+        const owner = engine.addPerson({ handle: "fixture", displayName: "Fixture" });
+        const project = engine.createProject({ key: "APP", name: "Fixture", ownerId: owner.id });
+        const reader = engine.addWorker(
+          testRole("explore", { limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 } }),
+        );
+        const meta = {
+          actor: { kind: "human" as const, id: owner.id },
+          trust: "principal" as const,
+          threadId: null,
+        };
+        const issue = engine.board.createIssue(
+          {
+            projectId: project.id,
+            threadId: null,
+            title: "Read fixture",
+            description: "Read this fixture.",
+          },
+          meta,
+        );
+        // Reserve through the real dispatch gate, then simulate shutdown before a pending request can complete.
+        engine.prepareIssueDelegate(issue, reader.id, meta);
+        const previous = engine.board.listSessions(issue.id)[0];
+        if (previous === undefined) throw new Error("Missing previous reservation.");
+        if (state === "active")
+          engine.board.setSessionState(previous.id, "active", { ...meta, projectId: project.id });
+        const unrelated = engine.board.createIssue(
+          { projectId: project.id, threadId: null, title: "Unverified runtime" },
+          meta,
+        );
+        const otherWorker = engine.addWorker(testRole("worker"));
+        const remote = engine.board.createSession(
+          {
+            issueId: unrelated.id,
+            workerId: otherWorker.id,
+            roleId: "worker",
+            model: "test-model",
+            effort: null,
+            trigger: "delegate",
+            directiveCommentId: null,
+            writes: false,
+            branch: null,
+            state: "active",
+          },
+          meta,
+        );
+        engine.close();
+        engine = new Engine(opts);
+        expect(engine.board.getSession(previous.id)?.state).toBe("error");
+        expect(engine.board.getSession(remote.id)?.state).toBe("active");
+        expect(
+          engine.log.list({ projectId: project.id, types: ["session.read_runtime_interrupted"] }),
+        ).toMatchObject([{ line: { payload: { sessionId: previous.id, previousState: state } } }]);
+        const refreshed = engine.board.getIssue(issue.id);
+        if (refreshed === undefined) throw new Error("Missing persisted issue.");
+        const retry = await engine.prepareIssueDelegate(refreshed, reader.id, meta)();
+        expect(retry).toMatchObject({ kind: "open", queued: false });
+        expect(retry.sessionId).not.toBe(previous.id);
+        const reopened = engine;
+        await vi.waitFor(() =>
+          expect(reopened.board.getSession(retry.sessionId)?.state).toBe("complete"),
+        );
+      } finally {
+        engine?.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("translates only read tools with authenticated exact issue, session and SHA and refuses a late call after stop", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async (url) =>
       String(url).endsWith("/health")

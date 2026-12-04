@@ -1260,19 +1260,30 @@ describe("runner HTTP client", () => {
         ok: true,
       });
     }
-    const baseUrl = "http://runner.private.invalid:8788";
-    expect(() => new RunnerClient({ baseUrl, token, fetch: mock })).toThrow(
-      "private network opt-in",
-    );
-    await expect(
-      new RunnerClient({
-        baseUrl,
-        token,
-        allowPrivateNetwork: true,
-        fetch: mock,
-      }).health(),
-    ).resolves.toEqual({ ok: true });
-    expect(mock).toHaveBeenCalledTimes(5);
+    for (const baseUrl of [
+      "http://runner:8788",
+      "http://10.1.2.3",
+      "http://172.31.2.3",
+      "http://192.168.2.3",
+      "http://[fd00::9]",
+    ]) {
+      expect(() => new RunnerClient({ baseUrl, token, fetch: mock })).toThrow("Plain HTTP");
+      await expect(
+        new RunnerClient({ baseUrl, token, allowPrivateNetwork: true, fetch: mock }).health(),
+      ).resolves.toEqual({ ok: true });
+    }
+    for (const baseUrl of [
+      "http://runner.private.invalid:8788",
+      "http://192.0.2.1",
+      "http://172.32.2.3",
+      "http://[2001:db8::1]",
+      "http://[fe80::1]",
+    ]) {
+      expect(
+        () => new RunnerClient({ baseUrl, token, allowPrivateNetwork: true, fetch: mock }),
+      ).toThrow("Plain HTTP");
+    }
+    expect(mock).toHaveBeenCalledTimes(9);
   });
 
   it.each([{ ok: true }, { ok: true, workspaceGenerations: false }])(

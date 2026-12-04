@@ -159,7 +159,12 @@ function execute(
   cwd: string,
   home: string,
   args: string[],
-  opts?: { maxBuffer?: number; allowTruncated?: boolean; timeoutMs?: number },
+  opts?: {
+    maxBuffer?: number;
+    allowTruncated?: boolean;
+    timeoutMs?: number;
+    boundWorktree?: boolean;
+  },
 ) {
   return new Promise<GitExecution>((resolve, reject) => {
     execFile(
@@ -173,6 +178,7 @@ function execute(
         "commit.gpgsign=false",
         "--no-pager",
         "--literal-pathspecs",
+        ...(opts?.boundWorktree ? [`--work-tree=${cwd}`] : []),
         ...args,
       ],
       {
@@ -225,17 +231,28 @@ function unverifiedSubmodule() {
 function guardedSubmodulePaths(index: Buffer): string[] {
   if (index.length === 0) return [];
   if (index[index.length - 1] !== 0) throw unverifiedSubmodule();
-  const records = new TextDecoder("utf8", { fatal: true }).decode(index).split("\0").slice(0, -1);
   const submodules: string[] = [];
-  for (const record of records) {
+  for (let offset = 0; offset < index.length; ) {
+    const end = index.indexOf(0, offset);
+    const separator = index.indexOf(9, offset);
+    if (end < 0 || separator < 0 || separator >= end - 1) throw unverifiedSubmodule();
+    // Parse only the ASCII metadata; ordinary filenames need not be UTF-8.
     // -v exposes assume-unchanged as lowercase and skip-worktree as S.
-    const entry = /^H ([0-7]{6}) (?:[a-f0-9]{40}|[a-f0-9]{64}) 0\t([\s\S]+)$/u.exec(record);
+    const prefix = index.subarray(offset, separator).toString("latin1");
+    const entry = /^H ([0-7]{6}) (?:[a-f0-9]{40}|[a-f0-9]{64}) 0$/u.exec(prefix);
     if (!entry)
       throw new RunnerError(
         "conflict",
         "The workspace index contains a nonstandard tracked entry.",
       );
-    if (entry[1] === "160000" && entry[2] !== undefined) submodules.push(entry[2]);
+    if (entry[1] === "160000") {
+      submodules.push(
+        new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
+          index.subarray(separator + 1, end),
+        ),
+      );
+    }
+    offset = end + 1;
   }
   return submodules;
 }
@@ -375,6 +392,7 @@ export class Workspaces {
       maxBuffer?: number;
       allowTruncated?: boolean;
       timeoutMs?: number;
+      boundWorktree?: boolean;
     },
   ) {
     return execute(this.program, cwd, this.homePath(issueId), args, options);
@@ -385,9 +403,10 @@ export class Workspaces {
     args: string[],
     options?: { maxBuffer?: number; allowTruncated?: boolean; guarded?: boolean },
   ): Promise<GitExecution> {
-    return this.git(issueId, await this.requireWorktree(issueId), args, {
+    const work = await this.requireWorktree(issueId);
+    return this.git(issueId, options?.guarded ? await realpath(work) : work, args, {
       ...options,
-      ...(options?.guarded ? { timeoutMs: this.guardedGitTimeoutMs } : {}),
+      ...(options?.guarded ? { timeoutMs: this.guardedGitTimeoutMs, boundWorktree: true } : {}),
     });
   }
 
@@ -706,6 +725,7 @@ export class Workspaces {
           seen.add(child);
           const { stdout: index } = await this.git(issueId, child, GUARDED_INDEX, {
             timeoutMs: timeRemaining(),
+            boundWorktree: true,
           });
           await visit(child, guardedSubmodulePaths(index), depth + 1);
           const { stdout: status } = await this.git(
@@ -720,7 +740,7 @@ export class Workspaces {
               "-z",
               "--untracked-files=all",
             ],
-            { timeoutMs: timeRemaining() },
+            { timeoutMs: timeRemaining(), boundWorktree: true },
           );
           // Without --branch the only acceptable result is empty. Unknown or
           // malformed output cannot be mistaken for proof of a clean child.

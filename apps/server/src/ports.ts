@@ -50,6 +50,8 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Only the in-process borrowed read runtime may record this restart proof. */
+  ephemeralReadRuntime?: true;
   /** Synchronous deployment capability check before reserving a new session. */
   requireStart?(writes: boolean): void;
   start(request: WorkerStart): Promise<void>;

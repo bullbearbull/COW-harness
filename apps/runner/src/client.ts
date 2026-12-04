@@ -1,9 +1,38 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
-import { isLoopbackHost } from "./network.js";
+import { isLoopbackHost, privateRunnerHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
+
+export function validatedRunnerUrl(baseUrl: string, allowPrivateNetwork = false): URL {
+  const invalidUrl = () =>
+    new RunnerError("invalid_input", "The runner URL must use HTTP or HTTPS.");
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    throw invalidUrl();
+  }
+  if (
+    (base.protocol !== "http:" && base.protocol !== "https:") ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash
+  ) {
+    throw invalidUrl();
+  }
+  if (base.protocol === "http:" && !isLoopbackHost(base.hostname)) {
+    if (!allowPrivateNetwork || !privateRunnerHost(base.hostname)) {
+      throw new RunnerError(
+        "invalid_input",
+        "Plain HTTP requires a loopback runner or an opted-in private address or single-label host.",
+      );
+    }
+  }
+  return base;
+}
 
 export interface RunnerClientOptions {
   baseUrl: string;
@@ -148,33 +177,7 @@ export class RunnerClient {
     allowPrivateNetwork = false,
     fetch = globalThis.fetch,
   }: RunnerClientOptions) {
-    const invalidUrl = () =>
-      new RunnerError("invalid_input", "The runner URL must use HTTP or HTTPS.");
-    let base: URL;
-    try {
-      base = new URL(baseUrl);
-    } catch {
-      throw invalidUrl();
-    }
-    if (
-      (base.protocol !== "http:" && base.protocol !== "https:") ||
-      base.username ||
-      base.password ||
-      base.search ||
-      base.hash
-    ) {
-      throw invalidUrl();
-    }
-    if (
-      base.protocol === "http:" &&
-      !isLoopbackHost(base.hostname) &&
-      allowPrivateNetwork !== true
-    ) {
-      throw new RunnerError(
-        "invalid_input",
-        "Plain HTTP to a non-loopback runner requires private network opt-in.",
-      );
-    }
+    const base = validatedRunnerUrl(baseUrl, allowPrivateNetwork);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
       throw new RunnerError("invalid_input", "The runner timeout is invalid.");
     }

@@ -129,6 +129,8 @@ export function configuredRepoHost(
       deleteBranch: async (input) => {
         if (mode === "local-git")
           throw new BranchDeleteNoEffectError("forbidden", localRefusal, false);
+        if (!inScope(input.repo))
+          throw new BranchDeleteNoEffectError("forbidden", outsideScope, false);
         if (!hasGitHubGraphql) {
           throw new BranchDeleteNoEffectError(
             "invalid_input",
@@ -136,7 +138,7 @@ export function configuredRepoHost(
             false,
           );
         }
-        return host.deleteBranch({ ...input, repo: name(input.repo) });
+        return host.deleteBranch({ ...input, repo: repository });
       },
     },
   };

@@ -71,7 +71,10 @@ runner's `COW_RUNNER_ROOT=/runner-data/workspaces` is a writable subdirectory
 of its named volume. The runner receives no provider credentials or repository
 tokens; the full and read-only runner tokens are its only secrets.
 
-The internal endpoint `COW_RUNNER_URL=http://runner:8788` is plain HTTP.
+The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read
+token in plaintext over the isolated Compose network. Never let it cross an
+untrusted network. With explicit opt-in, plaintext is limited to loopback,
+single-label hosts, and private IP literals; use HTTPS for any other host.
 Only the runner gets the full credential in the default Compose deployment.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
@@ -102,7 +105,8 @@ permanent pin; the Worker still resolves the branch at run time. If outstanding
 repository operations block the change, resolve those before reconnecting.
 
 A read-only Worker can use a clean detached checkout that a trusted operator
-has already provisioned for that issue inside the runner volume. It must match
+has already provisioned at `$COW_RUNNER_ROOT/issues/<issueId>/work`, with the
+runner home at `$COW_RUNNER_ROOT/issues/<issueId>/home`. It must match
 the branch head returned by the repository host, and must have no changes,
 untracked files, or ignored files. Prepare it before dispatch. A guarded
 read is rejected while a runner command or its tracked process group is
@@ -111,6 +115,8 @@ so a stalled Git operation releases the issue queue. Keep the runner exclusive t
 and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
 The runner HTTP API does not clone, fetch, push, or exchange bundles.
+On server restart, the engine closes only sessions recorded as belonging to its
+ephemeral read runtime. Older or unverified reservations are left untouched.
 `COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
 The server refuses write sessions regardless of that flag until it supports
 cancelable preparation, exact session ownership, independent process

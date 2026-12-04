@@ -265,6 +265,9 @@ export function prepareWorkerCall(
         writes,
         branch,
         state: "pending",
+        ...(!writes && deps.workers.ephemeralReadRuntime
+          ? { runtime: "ephemeral_read" as const }
+          : {}),
       },
       changeMeta,
     );

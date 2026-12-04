@@ -52,6 +52,8 @@ async function fixture(
       `const oid = ${JSON.stringify(head)}; const mode = ${JSON.stringify(gitFixture)};`,
       "const cwd = process.cwd(); const options = process.argv.slice(2);",
       "if (![root, child, nested].includes(cwd)) process.exit(6);",
+      // Simulate a different configured worktree unless the guarded argv pins the inspected directory.
+      'if (!options.includes("--work-tree=" + cwd)) process.exit(11);',
       'if (options.includes("ls-files")) {',
       ' if (!options.includes("--stage")) process.exit(7);',
       ' const submodule = cwd === root ? "vendor" : cwd === child ? "nested" : "";',
@@ -140,6 +142,27 @@ describe("guarded detached checkout reads", () => {
         ["ls-files", "-v", "--stage", "-z", "--cached"],
         { guarded: true },
       );
+    },
+  );
+
+  it.each(["100644", "160000"])(
+    "decodes only required submodule paths from the NUL index (%s)",
+    async (kind) => {
+      const { client, head, workspaces } = await fixture();
+      vi.spyOn(workspaces, "runWorktreeGit").mockResolvedValueOnce({
+        stdout: Buffer.concat([Buffer.from(`H ${kind} ${head} 0\t`), Buffer.from([0xff, 0])]),
+        truncated: false,
+      });
+      const read = client.call({
+        issueId,
+        sessionId,
+        expectedDetachedHead: head,
+        tool: "read_file",
+        input: { path: "readme.txt" },
+      });
+      if (kind === "160000")
+        await expect(read).rejects.toMatchObject({ error: { code: "conflict" } });
+      else await expect(read).resolves.toMatchObject({ detachedHead: head });
     },
   );
 
