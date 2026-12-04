@@ -157,8 +157,10 @@ export class ToolRunner {
       if (earlier.inputHash !== hash) {
         throw new ToolFailure("conflict", "This idempotency key was used with a different input.");
       }
-      return earlier.result.data;
+      if (tool !== "pr_open") return earlier.result.data;
     }
+    // A PR receipt must be reconciled against its current state before replay.
+    if (tool === "pr_open") return await handler(input, call);
     const save = (data: unknown) => {
       this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
       return data;

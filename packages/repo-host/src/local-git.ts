@@ -506,6 +506,22 @@ export class LocalGitRepoHost implements RepoHost {
     throw new RepoHostError("conflict", "The local pull request records changed; try again.");
   }
 
+  async findOpenPullRequest(input: Parameters<RepoHost["openPullRequest"]>[0]) {
+    validateBranch(input.base);
+    validateBranch(input.head);
+    const path = this.path(input.repo);
+    const candidates = (await this.readPulls(path)).pulls.flatMap((pull, index) =>
+      pull.state === "open" &&
+      pull.head === input.head &&
+      pull.base === input.base &&
+      pull.title === input.title &&
+      pull.body === input.body
+        ? [{ number: index + 1, url: pullUrl(input.repo, index + 1), headSha: pull.headSha }]
+        : [],
+    );
+    return candidates.length === 1 ? (candidates[0] ?? null) : null;
+  }
+
   async pullRequestHead(repo: string, pr: number): Promise<string> {
     const path = this.path(repo);
     const { pull, head } = await this.currentPull(path, pr);

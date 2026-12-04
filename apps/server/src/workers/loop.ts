@@ -25,6 +25,7 @@ import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "
 import {
   type FinishControl,
   type FinishResult,
+  publicationRefusalMessage,
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
@@ -40,6 +41,11 @@ import {
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
+  pinPublication?(
+    sessionId: string,
+    resumeFrom: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void>;
   finalize(
     sessionId: string,
     outcome: "done" | "canceled" | "error",
@@ -346,6 +352,8 @@ export class BuiltinWorkers implements WorkerGateway {
       if (session.canceled !== undefined) controller.abort();
       checkTime();
       if (first) {
+        if (row.writes)
+          await this.#deps.finalizer?.pinPublication?.(row.id, request.resumeFrom, signal);
         this.#event(session, "session.preparing", {});
         session.preparationStarted = true;
         await this.#prepareWorkspace(
@@ -1011,7 +1019,9 @@ export class BuiltinWorkers implements WorkerGateway {
           session,
           {
             type: "error",
-            body: "Publication refused: the push URL does not match the repository host. Checked changes were retained.",
+            body:
+              publicationRefusalMessage(verified.publicationRefused) +
+              (verified.unpushedRef === undefined ? "" : " Checked changes were retained."),
           },
           "error",
         );

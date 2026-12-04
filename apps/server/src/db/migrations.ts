@@ -359,6 +359,11 @@ UPDATE worker_finish SET checkpoints_pending = 1
 ALTER TABLE external_effect ADD COLUMN project_id TEXT REFERENCES project(id);
 CREATE INDEX external_effect_pending_project ON external_effect(project_id) WHERE result IS NULL;
 `,
+  `
+ALTER TABLE agent_session ADD COLUMN publication_anchor TEXT;
+ALTER TABLE external_effect ADD COLUMN attempt TEXT;
+ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

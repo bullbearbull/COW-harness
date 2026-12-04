@@ -91,6 +91,10 @@ export interface RepoHost {
     title: string;
     body: string;
   }): Promise<PullRequestOpened>;
+  /** Find only an exact, uniquely matching open pull after a lost create response. */
+  findOpenPullRequest?(
+    input: Parameters<RepoHost["openPullRequest"]>[0],
+  ): Promise<PullRequestOpened | null>;
   pullRequestHead(repo: string, pr: number): Promise<string>;
   /** Read immutable merge evidence without merging or writing. */
   pullRequestMergeResult(repo: string, pr: number): Promise<PullRequestMergeResult | null>;

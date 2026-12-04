@@ -863,7 +863,7 @@ export class Board extends BoardData {
       unpushedRef?: string;
       filesChanged: string[];
       remoteConflict?: boolean;
-      publicationRefused?: "repository_mismatch";
+      publicationRefused?: NonNullable<FinishRow["publicationRefusal"]>;
     },
   ) {
     this.#log.transaction(() => {
@@ -906,7 +906,7 @@ export class Board extends BoardData {
   claimExternal(
     key: string,
     inputHash: string,
-    repository?: { projectId: string; repo: string; baseBranch?: string },
+    repository?: { projectId: string; repo: string; baseBranch?: string; attempt?: string },
   ) {
     return this.#log.transaction(() => {
       if (repository !== undefined) {
@@ -931,10 +931,11 @@ export class Board extends BoardData {
           inputHash,
           createdAt: this.#clock.iso(),
           projectId: repository?.projectId ?? null,
+          attempt: repository?.attempt ?? null,
           result: null,
         })
         .run();
-      return { fresh: true as const };
+      return { fresh: true as const, attempt: repository?.attempt ?? null };
     });
   }
 
@@ -947,6 +948,18 @@ export class Board extends BoardData {
       .delete(t.externalEffect)
       .where(and(eq(t.externalEffect.key, key), isNull(t.externalEffect.result)))
       .run();
+  }
+
+  /** Used only after the host proves the recorded PR is closed and unmerged. */
+  replaceClosedPullClaim(key: string, prior: number): boolean {
+    const stored = this.getExternal(key);
+    if (!key.startsWith("pull-open:") || stored?.result?.number !== prior) return false;
+    return (
+      this.#db
+        .delete(t.externalEffect)
+        .where(and(eq(t.externalEffect.key, key), eq(t.externalEffect.inputHash, stored.inputHash)))
+        .run().changes === 1
+    );
   }
 
   finishExternal(key: string, result: Record<string, unknown>) {
@@ -997,6 +1010,23 @@ export class Board extends BoardData {
     });
   }
 
+  pinSessionPublication(
+    sessionId: string,
+    anchor: NonNullable<SessionRow["publicationAnchor"]>,
+  ): void {
+    this.#db
+      .update(t.agentSession)
+      .set({ publicationAnchor: anchor })
+      .where(
+        and(
+          eq(t.agentSession.id, sessionId),
+          eq(t.agentSession.writes, true),
+          isNull(t.agentSession.publicationAnchor),
+        ),
+      )
+      .run();
+  }
+
   beginFinish(
     sessionId: string,
     outcome: FinishRow["outcome"],
@@ -1041,7 +1071,15 @@ export class Board extends BoardData {
   updateFinish(
     sessionId: string,
     patch: Partial<
-      Pick<FinishRow, "rejected" | "plan" | "proposal" | "checkpointsPending" | "retainOnly">
+      Pick<
+        FinishRow,
+        | "rejected"
+        | "plan"
+        | "proposal"
+        | "checkpointsPending"
+        | "retainOnly"
+        | "publicationRefusal"
+      >
     >,
   ): void {
     this.#db.update(t.workerFinish).set(patch).where(eq(t.workerFinish.sessionId, sessionId)).run();
