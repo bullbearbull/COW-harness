@@ -1,4 +1,14 @@
+import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
+import type {
+  AssignmentChangeResult,
+  AssignmentRow,
+  BalanceSource,
+  CatalogModel,
+  GroupInput,
+  ModelGroup,
+  ProviderAccount,
+} from "./models";
 import type { ThreadDetail, ThreadView } from "./types";
 
 export interface Connection {
@@ -62,22 +72,96 @@ export class ApiClient {
     return this.request(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, { chosen });
   }
 
+  async listModels(): Promise<CatalogModel[]> {
+    return (await this.request<{ models: CatalogModel[] }>(this.projectEndpoint("/models"))).models;
+  }
+
+  async listAssignments(): Promise<AssignmentRow[]> {
+    const result = await this.request<{ assignments: AssignmentRow[] }>(
+      this.projectEndpoint("/model-assignments"),
+    );
+    return result.assignments;
+  }
+
+  changeAssignments(
+    change: ModelAssignmentChange,
+    confirm?: AssignmentTarget[],
+  ): Promise<AssignmentChangeResult> {
+    return this.request(this.projectEndpoint("/model-assignments"), { change, confirm });
+  }
+
+  async listGroups(): Promise<ModelGroup[]> {
+    return (await this.request<{ groups: ModelGroup[] }>(this.projectEndpoint("/model-groups")))
+      .groups;
+  }
+
+  async createGroup(input: GroupInput): Promise<ModelGroup> {
+    const result = await this.request<{ group: ModelGroup }>(
+      this.projectEndpoint("/model-groups"),
+      input,
+    );
+    return result.group;
+  }
+
+  async updateGroup(id: string, input: GroupInput): Promise<ModelGroup> {
+    const result = await this.request<{ group: ModelGroup }>(
+      this.projectEndpoint(`/model-groups/${encodeURIComponent(id)}`),
+      input,
+      undefined,
+      "PUT",
+    );
+    return result.group;
+  }
+
+  async deleteGroup(id: string): Promise<void> {
+    await this.request<void>(
+      this.projectEndpoint(`/model-groups/${encodeURIComponent(id)}`),
+      undefined,
+      undefined,
+      "DELETE",
+    );
+  }
+
+  async listAccounts(): Promise<ProviderAccount[]> {
+    const result = await this.request<{ accounts: ProviderAccount[] }>(
+      this.projectEndpoint("/provider-accounts"),
+    );
+    return result.accounts;
+  }
+
+  async saveAccount(provider: string, balanceSource: BalanceSource): Promise<ProviderAccount> {
+    const result = await this.request<{ account: ProviderAccount }>(
+      this.projectEndpoint(`/provider-accounts/${encodeURIComponent(provider)}`),
+      { balanceSource },
+      undefined,
+      "PUT",
+    );
+    return result.account;
+  }
+
+  private projectEndpoint(endpoint: string): string {
+    return `${projectPath(this.connection)}${endpoint}`;
+  }
+
   private async request<T>(
     path: string,
-    body?: Record<string, unknown>,
+    body?: object,
     signal?: AbortSignal,
+    method = body === undefined ? "GET" : "POST",
   ): Promise<T> {
     const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
     if (body !== undefined) headers.set("Content-Type", "application/json");
     const fetchImpl = this.fetchImpl;
     const response = await fetchImpl(url, {
-      method: body === undefined ? "GET" : "POST",
+      method,
       headers,
       signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (response.ok) return (await response.json()) as T;
+    if (response.ok) {
+      return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
+    }
 
     const result = (await response.json().catch(() => null)) as ErrorResponse | null;
     const error = result?.error;

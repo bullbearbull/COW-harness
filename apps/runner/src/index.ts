@@ -1,5 +1,7 @@
 // Worker process execution and workspace management.
 
+export { RunnerClient, type RunnerClientOptions, type RunnerToolCall } from "./client.js";
+
 export {
   type CommandContext,
   type CommandInput,
@@ -8,6 +10,7 @@ export {
   type CommandRule,
   runCommand,
 } from "./commands.js";
+export { loadRunnerConfig, type RunnerConfig } from "./config.js";
 export { RunnerError, type RunnerErrorCode } from "./errors.js";
 export {
   type CodeMatch,
@@ -32,6 +35,8 @@ export {
   gitLog,
   gitStatus,
 } from "./git-tools.js";
+export { startRunner } from "./main.js";
 export { resolveInside } from "./paths.js";
 export { ProcessTracker } from "./processes.js";
+export { createRunnerHandler, type RunnerHandlerOptions, type RunnerTool } from "./server.js";
 export { Workspaces, type WorkspacesOptions, type WorktreeStatus } from "./workspaces.js";
