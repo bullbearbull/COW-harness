@@ -12,6 +12,7 @@ import {
 import type { Clock } from "../clock.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
+import { PaygoFailure } from "./paygo-errors.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -233,6 +234,8 @@ export class ModelConnector {
         effort,
         ...failure,
       });
+      const cause = RetryError.isInstance(error) ? error.lastError : error;
+      if (cause instanceof PaygoFailure) throw cause;
       // SDK errors can carry whole upstream responses and request metadata.
       if (entry.maskCredential !== undefined) throw credentialSafeError(failure);
       throw error;
@@ -305,7 +308,7 @@ export function describeError(
     const status = cause.statusCode;
     return {
       error: message,
-      errorKind: kindOfStatus(status),
+      errorKind: cause instanceof PaygoFailure ? cause.kind : kindOfStatus(status),
       ...(status === undefined ? {} : { statusCode: status }),
     };
   }

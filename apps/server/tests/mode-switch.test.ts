@@ -115,6 +115,74 @@ describe("Coordinator mode", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("combines unavailable PAYGO models with the existing local mode without provider requests", async () => {
+    const paygo = [
+      ["zai", "ZAI_API_KEY", "glm-5.3"],
+      ["minimax", "MINIMAX_API_KEY", "MiniMax-M4"],
+      ["stepfun", "STEPFUN_API_KEY", "step-5"],
+      ["qwencloud", "QWENCLOUD_API_KEY", "qwen4-max"],
+    ] as const;
+    const remotes = paygo.flatMap(([provider, envName, modelId]) => [
+      { adapter: provider, envName, modelId, protocol: "openai-compatible" },
+      { adapter: `${provider}-anthropic`, envName, modelId, protocol: "anthropic" },
+    ]);
+    const remotesConfig = Object.fromEntries(
+      remotes.map(({ adapter, modelId }) => [adapter, { adapter, modelId }]),
+    );
+    const s = fixture({
+      ...catalog(),
+      ...modelCatalog(ModelCatalogConfig.parse(remotesConfig), { env: {}, fetch }),
+    });
+    const catalogResponse = await s.api.request(`${s.projectPath}/models`, { headers });
+    expect(catalogResponse.status).toBe(200);
+    const { models, providerAdapters } = await catalogResponse.json();
+    for (const { adapter, envName, modelId, protocol } of remotes) {
+      expect(models).toContainEqual(
+        expect.objectContaining({
+          name: adapter,
+          adapter,
+          modelId,
+          local: false,
+          available: false,
+          unavailableReason: "missing_api_key",
+        }),
+      );
+      expect(providerAdapters).toContainEqual({
+        id: adapter,
+        protocol,
+        kind: "pay_as_you_go",
+        localOrigins: [],
+        credentialEnvNames: [envName],
+      });
+    }
+
+    const path = `${s.projectPath}/model-assignments`;
+    const before = s.engine.assignments
+      .list(s.projectId)
+      .filter(({ target }) => target !== "coordinator");
+    for (const [model, mode] of [
+      ["local", "small_coordinator"],
+      // A previously saved unavailable PAYGO assignment still classifies as non-local.
+      ["qwencloud-anthropic", "pure_harness"],
+    ] as const) {
+      const result = await s.api.request(path, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ change: { scope: "one", target: "coordinator", model } }),
+      });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        applied: true,
+        changes: [{ target: "coordinator" }],
+      });
+      expect(await (await s.api.request(path, { headers })).json()).toMatchObject({ mode });
+      expect(
+        s.engine.assignments.list(s.projectId).filter(({ target }) => target !== "coordinator"),
+      ).toEqual(before);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("returns only read-only adapter metadata, safe local origins and relevant variable names", async () => {
     const models = catalog();
     const sample = models.local;

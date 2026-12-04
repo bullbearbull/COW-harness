@@ -207,6 +207,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
     return c.json({ messageId: envelope.id }, 201);
   });
 
+  app.get("/api/decisions/:decisionId/merge-review", async (c) => {
+    const review = await engine.mergeReview(c.req.param("decisionId"), c.get("personId"));
+    c.header("Cache-Control", "no-store");
+    return c.json(review);
+  });
+
   app.post("/api/decisions/:decisionId/answer", async (c) => {
     const body = parse(AnswerBody, await readJson(c.req.raw));
     const envelope = engine.answerDecision(

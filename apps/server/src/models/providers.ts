@@ -15,6 +15,8 @@ import {
   missingProviderKeyError,
   readModelKey,
 } from "./credentials.js";
+import { effortMap, validatePaygoConfig } from "./paygo.js";
+import { paygoModel } from "./paygo-model.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -103,6 +105,7 @@ function modelEntry(
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
   if (adapter === undefined) throw new Error(`Model "${name}" has an unknown adapter.`);
+  validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
@@ -127,7 +130,11 @@ function modelEntry(
     local,
     ...(showOrigin ? { localOrigin: base.origin } : {}),
     ...(keyEnv === undefined ? {} : { credentialEnvName: keyEnv }),
-    effort: config.effort ?? adapter.capabilities.reasoningEffort,
+    effort:
+      adapter.paygo === undefined
+        ? (config.effort ?? adapter.capabilities.reasoningEffort)
+        : config.effort !== false &&
+          effortMap(adapter.paygo, adapter.protocol, modelId) !== undefined,
     ...(config.price === undefined ? {} : { price: config.price }),
   };
   if (keyEnv !== undefined && apiKey === undefined) {
@@ -139,15 +146,29 @@ function modelEntry(
   }
 
   const baseURL = base.href.replace(/\/$/, "");
-  const providerFetch: typeof fetch | undefined = apiKey
-    ? (input, init) => {
-        const destination = URL.parse(input instanceof Request ? input.url : input);
-        if (destination === null || !permitsProviderKey(destination)) {
-          throw new Error(KEY_TRANSPORT_ERROR);
-        }
-        return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
-      }
-    : customFetch;
+  const providerFetchWithKey: typeof fetch = (input, init) => {
+    const destination = URL.parse(input instanceof Request ? input.url : input);
+    if (destination === null || !permitsProviderKey(destination)) {
+      throw new Error(KEY_TRANSPORT_ERROR);
+    }
+    return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
+  };
+  if (adapter.paygo !== undefined && apiKey !== undefined) {
+    return {
+      ...metadata,
+      ...paygoModel({
+        adapter,
+        provider: adapter.paygo,
+        modelId,
+        baseURL,
+        apiKey,
+        enableEffort: config.effort !== false,
+        fetch: providerFetchWithKey,
+      }),
+      maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
+    };
+  }
+  const providerFetch = apiKey ? providerFetchWithKey : customFetch;
   const transport = {
     baseURL,
     ...(apiKey ? { apiKey } : {}),
