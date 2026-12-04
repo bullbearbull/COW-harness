@@ -1,4 +1,7 @@
-import { expect, it } from "vitest";
+import { mkdir, realpath } from "node:fs/promises";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { observedCommandExit, verifyLinuxChildCwd } from "../src/commands.js";
 import { ProcessTracker, runCommand } from "../src/index.js";
 import { temp } from "./fixture.js";
 
@@ -87,4 +90,67 @@ it("returns a timed-out result rather than throwing", async () => {
   );
   expect(run).toMatchObject({ timedOut: true, exitCode: null });
   expect((await ctx.tracker.stopAll(ctx.sessionId, ctx.worktree)).stopped).toBe(0);
+});
+
+it("rejects an empty session before requesting command admission", async () => {
+  const ctx = await context();
+  const start = vi.spyOn(ctx.tracker, "commandAdmission");
+  await expect(
+    runCommand(
+      { ...ctx, sessionId: "" },
+      { allow: [{ program: "node" }] },
+      { argv: ["node", "--version"] },
+    ),
+  ).rejects.toMatchObject({ error: { code: "invalid_input" } });
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("uses the verified launch directory for an ordinary subdirectory command", async () => {
+  const ctx = await context();
+  const folder = path.join(ctx.worktree, "nested");
+  await mkdir(folder);
+  const result = await runCommand(
+    ctx,
+    { allow: [{ program: "node" }] },
+    {
+      argv: ["node", "-e", "process.stdout.write(process.cwd())"],
+      cwd: "nested",
+    },
+  );
+  expect(result.stdout).toBe(await realpath(folder));
+});
+
+it("only accepts an observed in-workspace directory or a confirmed quick exit", () => {
+  const root = path.resolve("workspace");
+  const sibling = path.resolve("sibling");
+  expect(
+    verifyLinuxChildCwd(
+      root,
+      () => root,
+      () => false,
+    ),
+  ).toBe(true);
+  expect(
+    verifyLinuxChildCwd(
+      root,
+      () => sibling,
+      () => true,
+    ),
+  ).toBe(false);
+  const unavailable = () => {
+    throw new Error("unavailable");
+  };
+  expect(verifyLinuxChildCwd(root, unavailable, () => false)).toBe(false);
+  expect(verifyLinuxChildCwd(root, unavailable, () => true)).toBe(true);
+});
+
+it("keeps the observed exit status separate from the output deadline", () => {
+  expect(observedCommandExit({ exitCode: 0, signalCode: null })).toEqual({
+    exitCode: 0,
+    signal: null,
+  });
+  expect(observedCommandExit({ exitCode: null, signalCode: "SIGTERM" })).toEqual({
+    exitCode: null,
+    signal: "SIGTERM",
+  });
 });

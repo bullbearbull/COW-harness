@@ -1,5 +1,13 @@
+import path from "node:path";
 import { expect, it } from "vitest";
 import { ProcessTracker, runCommand } from "../src/index.js";
+import {
+  type LinuxProcess,
+  matchesSessionOrCwd,
+  matchesWorkspaceDirectory,
+  retainProcessIdentities,
+  sendLinuxSelection,
+} from "../src/processes.js";
 import { temp } from "./fixture.js";
 
 it.runIf(process.platform === "linux")(
@@ -10,7 +18,7 @@ it.runIf(process.platform === "linux")(
     const sessionId = "ses_process_fixture";
     const source = [
       "const {spawn} = require('node:child_process');",
-      "const child = spawn(process.execPath, ['-e','setInterval(() => {}, 1000)'], {detached: true, stdio: 'ignore'});",
+      "const child = spawn(process.execPath, ['-e','setInterval(() => {}, 1000)'], {detached: true, stdio: 'ignore', cwd: process.env.HOME});",
       "console.log(child.pid); child.unref();",
     ].join(" ");
     try {
@@ -59,3 +67,97 @@ it.runIf(process.platform === "linux")(
     }
   },
 );
+
+it("treats the deleted suffix as a literal name unless directory identities match", async () => {
+  const prefix = path.resolve("workspace");
+  const inode = { dev: 3n, ino: 19n };
+  const same = () => Promise.resolve(inode);
+  const other = () => Promise.resolve({ dev: 3n, ino: 20n });
+  expect(await matchesWorkspaceDirectory(prefix, `${prefix} (deleted)`, inode, other)).toBe(false);
+  expect(await matchesWorkspaceDirectory(prefix, `${prefix} (deleted)`, inode, same)).toBe(true);
+  const literal = path.join(prefix, "literal (deleted)");
+  expect(
+    await matchesWorkspaceDirectory(prefix, literal, inode, (name) =>
+      name === literal ? same() : other(),
+    ),
+  ).toBe(true);
+});
+
+function processSample(pid: number, start: string, pgrp = 400): LinuxProcess {
+  return { pid, start, pgrp, ppid: 300, state: "S" };
+}
+
+it("retains confirmed live identities without rediscovery and drops recycled or exited IDs", () => {
+  const first = processSample(401, "32");
+  const second = processSample(402, "32");
+  const gone = { ...processSample(403, "50"), state: "Z" };
+  const confirmed = new Map([
+    [first.pid, first.start],
+    [second.pid, "11"],
+    [gone.pid, gone.start],
+  ]);
+  const table = new Map([
+    [first.pid, first],
+    [second.pid, second],
+    [gone.pid, gone],
+  ]);
+  expect(retainProcessIdentities(confirmed, new Map(), (pid) => table.get(pid))).toEqual([first]);
+  expect([...confirmed]).toEqual([[first.pid, first.start]]);
+});
+
+it("uses PID delivery only when no successful group send covered the identity", () => {
+  const first = processSample(401, "32");
+  const second = processSample(402, "33", 402);
+  const reused = processSample(403, "44");
+  const table = new Map([
+    [first.pid, first],
+    [second.pid, second],
+    [reused.pid, { ...reused, start: "55" }],
+  ]);
+  const delivery: number[] = [];
+  expect(
+    sendLinuxSelection(
+      [first, second, reused],
+      new Set([400]),
+      (pid) => table.get(pid),
+      (target) => {
+        delivery.push(target);
+        return true;
+      },
+    ),
+  ).toEqual([first.pid, second.pid]);
+  expect(delivery).toEqual([-400, 402]);
+  delivery.length = 0;
+  sendLinuxSelection(
+    [first],
+    new Set([400]),
+    (pid) => table.get(pid),
+    (target) => {
+      delivery.push(target);
+      return target > 0;
+    },
+  );
+  expect(delivery).toEqual([-400, 401]);
+});
+
+it("invalidates earlier command admissions when session cleanup begins", async () => {
+  const { work } = await temp();
+  const tracker = new ProcessTracker();
+  const sessionId = "ses_admission";
+  const original = tracker.commandAdmission(sessionId);
+  const cleanup = tracker.stopAll(sessionId, work, { graceMs: 0 });
+  expect(original).toThrow("The session is stopping its commands.");
+  expect(() => tracker.commandAdmission(sessionId)).toThrow(
+    "The session is stopping its commands.",
+  );
+  await cleanup;
+  expect(original).toThrow("The session is stopping its commands.");
+  expect(tracker.commandAdmission(sessionId)).not.toThrow();
+});
+
+it("never uses a cwd match to override a different explicit session owner", async () => {
+  const sameCwd = async () => true;
+  expect(await matchesSessionOrCwd("ses_one", "ses_other", sameCwd)).toBe(false);
+  expect(await matchesSessionOrCwd("ses_one", "ses_one", async () => false)).toBe(true);
+  expect(await matchesSessionOrCwd("ses_one", undefined, sameCwd)).toBe(true);
+});

@@ -1,6 +1,6 @@
 import { RunnerError } from "./errors.js";
 import { resolveInside, workspaceRelative } from "./paths.js";
-import { parseLog, type Workspaces, type WorktreeStatus } from "./workspaces.js";
+import { parseLog, validateSha, type Workspaces, type WorktreeStatus } from "./workspaces.js";
 
 async function normalizedPaths(ws: Workspaces, issueId: string, paths?: string[]) {
   const work = ws.worktreePath(issueId);
@@ -45,6 +45,8 @@ export interface GitCommitInput {
   paths?: string[];
 }
 
+const pendingCommits = new Set<string>();
+
 export async function gitCommit(
   ws: Workspaces,
   issueId: string,
@@ -54,46 +56,66 @@ export async function gitCommit(
   if (!message.trim() || message.length > 10_000 || message.includes("\0")) {
     throw new RunnerError("invalid_input", "The commit message is invalid.");
   }
-  const paths = await normalizedPaths(ws, issueId, input.paths);
-  const only = paths.length > 0;
-  await ws.runWorktreeGit(issueId, ["add", "-A", "--", ...(only ? paths : ["."])]);
-  const { stdout: pending } = await ws.runWorktreeGit(issueId, [
-    "diff",
-    "--cached",
-    "--name-only",
-    "-z",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--",
-    ...paths,
-  ]);
-  if (!pending.length) throw new RunnerError("conflict", "There is nothing to commit.");
+  const workspace = ws.worktreePath(issueId);
+  if (pendingCommits.has(workspace)) {
+    throw new RunnerError("conflict", "A Git commit is already running in the workspace.");
+  }
+  pendingCommits.add(workspace);
+  try {
+    const paths = await normalizedPaths(ws, issueId, input.paths);
+    const only = paths.length > 0;
+    // This is not a rollback transaction: Git may leave staging or a completed
+    // commit after a failure. The owner holds the worktree lease and must
+    // reconcile its index and branch before retrying a failed commit.
+    await ws.runWorktreeGit(issueId, ["add", "-A", "--", ...(only ? paths : ["."])]);
+    const { stdout: pending } = await ws.runWorktreeGit(issueId, [
+      "diff",
+      "--cached",
+      "--name-only",
+      "-z",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--",
+      ...paths,
+    ]);
+    if (!pending.length) throw new RunnerError("conflict", "There is nothing to commit.");
 
-  await ws.runWorktreeGit(issueId, [
-    "-c",
-    `user.name=${ws.identity.name}`,
-    "-c",
-    `user.email=${ws.identity.email}`,
-    "commit",
-    "--no-verify",
-    "-m",
-    message,
-    ...(only ? ["--only", "--", ...paths] : []),
-  ]);
-  const { stdout: head } = await ws.runWorktreeGit(issueId, ["rev-parse", "HEAD"]);
-  const { stdout: names } = await ws.runWorktreeGit(issueId, [
-    "show",
-    "--name-only",
-    "-z",
-    "--format=",
-    "--no-ext-diff",
-    "--no-textconv",
-    "HEAD",
-  ]);
-  return {
-    sha: head.toString().trim(),
-    filesChanged: names.toString().split("\0").filter(Boolean),
-  };
+    const { stdout: receipt } = await ws.runWorktreeGit(issueId, [
+      "-c",
+      "core.abbrev=no",
+      "-c",
+      "color.ui=false",
+      "-c",
+      `user.name=${ws.identity.name}`,
+      "-c",
+      `user.email=${ws.identity.email}`,
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+      ...(only ? ["--only", "--", ...paths] : []),
+    ]);
+    const sha = /^\[[^\r\n]* ([0-9a-f]{40}|[0-9a-f]{64})\]/u.exec(receipt.toString())?.[1];
+    if (sha === undefined) {
+      throw new RunnerError(
+        "upstream",
+        "Git committed without a readable receipt. Check the workspace state.",
+      );
+    }
+    validateSha(sha);
+    const { stdout: names } = await ws.runWorktreeGit(issueId, [
+      "show",
+      "--name-only",
+      "-z",
+      "--format=",
+      "--no-ext-diff",
+      "--no-textconv",
+      sha,
+    ]);
+    return { sha, filesChanged: names.toString().split("\0").filter(Boolean) };
+  } finally {
+    pendingCommits.delete(workspace);
+  }
 }
 
 export async function gitLog(

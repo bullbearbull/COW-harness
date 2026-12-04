@@ -1,7 +1,24 @@
-import { mkdir, symlink, writeFile as writeLocal } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readFile as readLocal,
+  realpath,
+  symlink,
+  writeFile as writeLocal,
+} from "node:fs/promises";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "../src/index.js";
+import { isMissingSearchDescendant } from "../src/files.js";
+import {
+  deleteFile,
+  editFile,
+  listDir,
+  RunnerError,
+  readFile,
+  searchCode,
+  writeFile,
+} from "../src/index.js";
+import { verifyWorkspaceHandle, withWorkspaceDirectory } from "../src/paths.js";
 import { temp } from "./fixture.js";
 
 it("reads plain text and line ranges without leaking paths", async () => {
@@ -112,3 +129,63 @@ it("limits line previews and skips long lines during regex searches", async () =
     { path: "long", line: 2, text: "keyword ok" },
   ]);
 });
+
+it("does not write malformed UTF-8 and preserves the BOM of a valid edited file", async () => {
+  const { work } = await temp();
+  const source = Buffer.from([0xe9, 0x20, 0x79, 0x65, 0x73]);
+  const malformed = path.join(work, "malformed");
+  await writeLocal(malformed, source);
+  await expect(
+    editFile(work, { path: "malformed", oldText: "yes", newText: "no" }),
+  ).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+  expect(await readLocal(malformed)).toEqual(source);
+  const marked = path.join(work, "marked");
+  await writeLocal(marked, "\uFEFFyes");
+  await editFile(work, { path: "marked", oldText: "yes", newText: "done" });
+  expect(await readLocal(marked, "utf8")).toBe("\uFEFFdone");
+});
+
+it("only recovers from missing descendants, not root or regex errors", async () => {
+  const { work } = await temp();
+  const translated = new RunnerError("not_found", "Test entry not found.");
+  expect(isMissingSearchDescendant(false, translated)).toBe(true);
+  expect(isMissingSearchDescendant(false, { code: "ENOENT" })).toBe(true);
+  expect(isMissingSearchDescendant(true, translated)).toBe(false);
+  expect(isMissingSearchDescendant(false, new RunnerError("timeout", "Test deadline."))).toBe(
+    false,
+  );
+  await expect(searchCode(work, { path: "missing", query: "text" })).rejects.toMatchObject({
+    error: { code: "not_found" },
+  });
+});
+
+it.runIf(process.platform === "linux")(
+  "rejects a mismatched opened file or parent without reading data",
+  async () => {
+    const { root, work } = await temp();
+    const canonical = await realpath(work);
+    const inside = path.join(canonical, "known");
+    const neighbor = path.join(root, "neighbor");
+    await writeLocal(inside, "fixture");
+    await writeLocal(neighbor, "fixture");
+    const valid = await open(inside, "r");
+    const invalid = await open(neighbor, "r");
+    try {
+      await expect(verifyWorkspaceHandle(canonical, valid, inside)).resolves.toBeUndefined();
+      await expect(verifyWorkspaceHandle(canonical, invalid)).rejects.toMatchObject({
+        error: { code: "forbidden" },
+      });
+    } finally {
+      await valid.close();
+      await invalid.close();
+    }
+    const link = path.join(canonical, "link");
+    await symlink(root, link, "dir");
+    const entered = () => Promise.reject(new Error("An unverified parent callback ran."));
+    await expect(withWorkspaceDirectory(canonical, link, false, entered)).rejects.toMatchObject({
+      code: "ENOTDIR",
+    });
+  },
+);
