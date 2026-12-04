@@ -20,12 +20,22 @@ import {
   ModelAssignments,
 } from "./models/assignments.js";
 import { type ModelCatalog, ModelConnector } from "./models/connector.js";
-import type { ExternalMessenger, RepoHost, WorkerGateway } from "./ports.js";
+import {
+  type ExternalMessenger,
+  type RepoHost,
+  unconnectedWorkers,
+  type WorkerGateway,
+} from "./ports.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
+import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
+import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
+import { WorkerFinalizer } from "./workers/finalize.js";
+import { BuiltinWorkers } from "./workers/loop.js";
 
-export { BuiltinWorkers } from "./workers/loop.js";
+export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
+export { BuiltinWorkers, EngineGit, WorkerFinalizer };
 
 export interface EngineOptions {
   /** SQLite file, or ":memory:". */
@@ -33,7 +43,11 @@ export interface EngineOptions {
   /** The model for each role; the engine calls them only through its model connector. */
   models: ModelCatalog;
   defaults: AssignmentDefaults;
-  workers: WorkerGateway;
+  workers?: WorkerGateway;
+  finalization?: {
+    workspace: FinalizationWorkspace;
+    git: FinalizationGit | EngineGitOptions;
+  };
   repo: RepoHost;
   external?: ExternalMessenger;
   clock?: Clock;
@@ -64,6 +78,8 @@ export class Engine {
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
   readonly #detach: () => void;
+  readonly #recovery: Promise<void>;
+  readonly #cleanup = new Set<Promise<void>>();
 
   constructor(options: EngineOptions) {
     this.clock = options.clock ?? systemClock;
@@ -98,6 +114,37 @@ export class Engine {
     this.system =
       this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
       this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+    const finalization = options.finalization;
+    const finish =
+      finalization === undefined
+        ? undefined
+        : new WorkerFinalizer({
+            board: this.board,
+            log: this.log,
+            ids: this.ids,
+            repo: options.repo,
+            messages: this.messages,
+            workspace: finalization.workspace,
+            systemActorId: this.system.id,
+            git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
+          });
+    this.#recovery =
+      finish?.recover().catch(() => {
+        console.error("Worker finalization recovery remains pending.");
+      }) ?? Promise.resolve();
+    const workers =
+      options.workers ??
+      (finish === undefined || finalization === undefined
+        ? unconnectedWorkers
+        : new BuiltinWorkers({
+            board: this.board,
+            log: this.log,
+            ids: this.ids,
+            clock: this.clock,
+            connector: this.connector,
+            workspace: finalization.workspace,
+            finalizer: finish,
+          }));
     this.tools = new ToolRunner(
       this.log,
       this.board,
@@ -108,7 +155,8 @@ export class Engine {
         assignments: this.assignments,
         ids: this.ids,
         systemActorId: this.system.id,
-        workers: options.workers,
+        workers,
+        workerReady: finish === undefined ? undefined : this.#recovery,
         repo: options.repo,
         external: options.external,
       }),
@@ -122,9 +170,26 @@ export class Engine {
       maxSteps: options.maxSteps ?? 8,
     };
     this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    this.#detach = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
+    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
       this.log,
     );
+    const detachRecovery =
+      finish === undefined
+        ? undefined
+        : this.log.subscribe(({ line }) => {
+            if (line.type !== "issue.updated" || typeof line.payload.issueId !== "string") return;
+            const task = finish
+              .cleanupClosed(line.payload.issueId)
+              .catch(() => {
+                console.error("Retained Worker cleanup remains pending.");
+              })
+              .finally(() => this.#cleanup.delete(task));
+            this.#cleanup.add(task);
+          });
+    this.#detach = () => {
+      detachRouter();
+      detachRecovery?.();
+    };
   }
 
   // Setup
@@ -288,8 +353,10 @@ export class Engine {
   }
 
   /** Resolves when no agent move is queued or running. */
-  idle(): Promise<void> {
-    return this.scheduler.idle();
+  async idle(): Promise<void> {
+    await this.#recovery;
+    await this.scheduler.idle();
+    await Promise.all(this.#cleanup);
   }
 
   close(): void {

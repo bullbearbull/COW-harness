@@ -217,6 +217,41 @@ CREATE TABLE provider_account (
   UNIQUE (project_id, provider)
 );
 `,
+  `
+CREATE TABLE external_effect (
+  key TEXT PRIMARY KEY,
+  input_hash TEXT NOT NULL,
+  result TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE issue_pull (
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL CHECK (pr > 0),
+  url TEXT NOT NULL,
+  relation TEXT NOT NULL CHECK (relation IN ('closes', 'contributes')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+  head_sha TEXT NOT NULL,
+  PRIMARY KEY (issue_id, repo, pr)
+);
+CREATE INDEX issue_pull_remote ON issue_pull(repo, pr);
+
+CREATE TABLE worker_finish (
+  session_id TEXT PRIMARY KEY REFERENCES agent_session(id),
+  outcome TEXT NOT NULL CHECK (outcome IN ('done', 'error', 'canceled')),
+  rejected INTEGER NOT NULL DEFAULT 0,
+  plan TEXT,
+  proposal TEXT,
+  consumed TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE issue_unpushed (
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  ref TEXT PRIMARY KEY,
+  sha TEXT NOT NULL
+);
+  `,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

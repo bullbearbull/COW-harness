@@ -13,7 +13,7 @@ import type {
   ThreadState,
   Trust,
 } from "@cow-harness/protocol";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
@@ -28,6 +28,8 @@ export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
+export type IssuePullRow = typeof t.issuePull.$inferSelect;
+export type FinishRow = typeof t.workerFinish.$inferSelect;
 
 /** 05 §1. The default statuses; `id` is what `issue_save.statusId` takes. */
 export const DEFAULT_STATUSES = [
@@ -498,7 +500,11 @@ export class Board {
    * 04 §4 step 5, 02 P2: the finalization record of a branch-writing session,
    * which releases the issue's branch. It is written once.
    */
-  finalizeSession(id: string, meta: ChangeMeta & { projectId: string }) {
+  finalizeSession(
+    id: string,
+    meta: ChangeMeta & { projectId: string },
+    detail?: { headSha: string | null; unpushedRef?: string; filesChanged: string[] },
+  ) {
     this.#log.transaction(() => {
       const before = this.getSession(id);
       if (before === undefined) throw new Error("session disappeared");
@@ -506,15 +512,156 @@ export class Board {
       const now = this.#clock.iso();
       this.#db
         .update(t.agentSession)
-        .set({ finalizedAt: now, updatedAt: now })
+        .set({
+          finalizedAt: now,
+          updatedAt: now,
+          ...(detail === undefined ? {} : { headSha: detail.headSha }),
+        })
         .where(eq(t.agentSession.id, id))
         .run();
       this.#event("session.finalized", meta.projectId, meta, {
         sessionId: id,
         issueId: before.issueId,
-        headSha: before.headSha,
+        headSha: detail === undefined ? before.headSha : detail.headSha,
+        ...(detail === undefined
+          ? {}
+          : {
+              filesChanged: detail.filesChanged,
+              ...(detail.unpushedRef === undefined ? {} : { unpushedRef: detail.unpushedRef }),
+            }),
       });
     });
+  }
+
+  claimExternal(key: string, inputHash: string) {
+    return this.#log.transaction(() => {
+      const before = this.#db
+        .select()
+        .from(t.externalEffect)
+        .where(eq(t.externalEffect.key, key))
+        .get();
+      if (before !== undefined) return { fresh: false as const, ...before };
+      this.#db
+        .insert(t.externalEffect)
+        .values({ key, inputHash, createdAt: this.#clock.iso(), result: null })
+        .run();
+      return { fresh: true as const };
+    });
+  }
+
+  finishExternal(key: string, result: Record<string, unknown>) {
+    this.#db.update(t.externalEffect).set({ result }).where(eq(t.externalEffect.key, key)).run();
+  }
+
+  listPullLinks(repo: string, pr: number): IssuePullRow[] {
+    return this.#db
+      .select()
+      .from(t.issuePull)
+      .where(and(eq(t.issuePull.repo, repo), eq(t.issuePull.pr, pr)))
+      .all();
+  }
+
+  linkPull(input: IssuePullRow, meta: ChangeMeta & { projectId: string }): IssuePullRow {
+    return this.#log.transaction(() => {
+      const linked = this.#db
+        .insert(t.issuePull)
+        .values(input)
+        .onConflictDoUpdate({
+          target: [t.issuePull.issueId, t.issuePull.repo, t.issuePull.pr],
+          set: {
+            url: input.url,
+            relation: input.relation,
+            state: input.state,
+            headSha: input.headSha,
+          },
+        })
+        .returning()
+        .get();
+      this.#event("issue.pull_linked", meta.projectId, meta, { ...linked });
+      return linked;
+    });
+  }
+
+  beginFinish(
+    sessionId: string,
+    outcome: FinishRow["outcome"],
+    consumed: string[] = [],
+  ): FinishRow {
+    this.#db
+      .insert(t.workerFinish)
+      .values({ sessionId, outcome, consumed, rejected: false, plan: null, proposal: null })
+      .onConflictDoNothing()
+      .run();
+    const row = this.#db
+      .select()
+      .from(t.workerFinish)
+      .where(eq(t.workerFinish.sessionId, sessionId))
+      .get();
+    if (row === undefined) throw new Error("Worker finalization record is missing.");
+    return row;
+  }
+
+  updateFinish(
+    sessionId: string,
+    patch: Partial<Pick<FinishRow, "rejected" | "plan" | "proposal">>,
+  ): void {
+    this.#db.update(t.workerFinish).set(patch).where(eq(t.workerFinish.sessionId, sessionId)).run();
+  }
+
+  unfinished(): { session: SessionRow; finish: FinishRow | null }[] {
+    return this.#db
+      .select({ session: t.agentSession, finish: t.workerFinish })
+      .from(t.agentSession)
+      .leftJoin(t.workerFinish, eq(t.workerFinish.sessionId, t.agentSession.id))
+      .where(
+        and(
+          eq(t.agentSession.writes, true),
+          or(
+            isNull(t.agentSession.finalizedAt),
+            and(
+              isNotNull(t.workerFinish.sessionId),
+              inArray(t.agentSession.state, ["active", "pending", "awaitingInput", "stale"]),
+            ),
+          ),
+        ),
+      )
+      .orderBy(asc(t.agentSession.createdAt), asc(t.agentSession.id))
+      .all();
+  }
+
+  listClosedRecoveryIssues(): IssueRow[] {
+    return this.#db
+      .selectDistinct({ issue: t.issue })
+      .from(t.issue)
+      .innerJoin(t.issueUnpushed, eq(t.issueUnpushed.issueId, t.issue.id))
+      .innerJoin(
+        t.status,
+        and(eq(t.status.projectId, t.issue.projectId), eq(t.status.id, t.issue.statusId)),
+      )
+      .where(inArray(t.status.type, ["completed", "canceled"]))
+      .all()
+      .map(({ issue }) => issue);
+  }
+
+  listUnpushed(issueId: string) {
+    return this.#db
+      .select()
+      .from(t.issueUnpushed)
+      .where(eq(t.issueUnpushed.issueId, issueId))
+      .orderBy(asc(t.issueUnpushed.ref))
+      .all();
+  }
+
+  recordUnpushed(issueId: string, ref: string, sha: string) {
+    this.#db.insert(t.issueUnpushed).values({ issueId, ref, sha }).onConflictDoNothing().run();
+  }
+
+  clearUnpushed(issueId: string, refs: string[]) {
+    if (refs.length === 0) return;
+    this.#db
+      .delete(t.issueUnpushed)
+      .where(and(eq(t.issueUnpushed.issueId, issueId), inArray(t.issueUnpushed.ref, refs)))
+      .run();
   }
 
   countSessions(workerId: string, states: readonly SessionState[]): number {

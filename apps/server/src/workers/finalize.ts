@@ -1,0 +1,596 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { checkSecrets, redactSecrets } from "@cow-harness/policy";
+import { Activity } from "@cow-harness/protocol";
+import { z } from "zod";
+import type { Board, FinishRow, IssueRow, ProjectRow, SessionRow } from "../board.js";
+import type { EventLog } from "../events/log.js";
+import type { IdGenerator } from "../ids.js";
+import type { Messages } from "../messages.js";
+import type { RepoHost } from "../ports.js";
+import {
+  allowedFile,
+  boundaryResult,
+  hostCall,
+  issuePaths,
+  projectRepo,
+} from "../repositories/tools.js";
+import { projectSettings } from "../settings.js";
+import { notFound, ToolFailure } from "../tools/errors.js";
+import type {
+  FinalizationGit,
+  FinalizationWorkspace,
+  FinishControl,
+  FinishResult,
+  Quarantine,
+  TerminalOutcome,
+} from "./finalization-ports.js";
+
+export interface FinalizerOptions {
+  board: Board;
+  log: EventLog;
+  ids: IdGenerator;
+  repo: RepoHost;
+  workspace: FinalizationWorkspace;
+  git: FinalizationGit;
+  systemActorId: string;
+  messages?: Messages;
+  attempts?: number;
+  repairAttempts?: number;
+  retryDelayMs?: number;
+}
+
+interface Target {
+  row: SessionRow;
+  issue: IssueRow;
+  project: ProjectRow;
+  repo: string;
+  branch: string;
+  base: string;
+  unpushed: string;
+  reset: string;
+}
+
+const Plan = z.strictObject({
+  headSha: z.string().nullable(),
+  filesChanged: z.array(z.string()),
+  resetHead: z.string().nullable(),
+  unpushedSha: z.string().nullable(),
+  consume: z.boolean(),
+});
+type Plan = z.infer<typeof Plan>;
+const Proposal = z.strictObject({
+  base: z.string(),
+  expected: z.string().nullable(),
+  candidate: z.string(),
+});
+
+export class WorkerFinalizer {
+  readonly #deps: FinalizerOptions;
+  readonly #inFlight = new Map<string, Promise<FinishResult>>();
+
+  constructor(deps: FinalizerOptions) {
+    this.#deps = deps;
+  }
+
+  finalize(
+    sessionId: string,
+    outcome: TerminalOutcome,
+    control: FinishControl = {},
+  ): Promise<FinishResult> {
+    const existing = this.#inFlight.get(sessionId);
+    if (existing !== undefined) return existing;
+    const started = this.#finish(sessionId, outcome, control).finally(() =>
+      this.#inFlight.delete(sessionId),
+    );
+    this.#inFlight.set(sessionId, started);
+    return started;
+  }
+
+  /** Resume durable finalization, never restart a model or a never-started queue entry. */
+  async recover(): Promise<void> {
+    const { log, board } = this.#deps;
+    const started = new Map(
+      log.list({ types: ["session.started"], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => {
+        const refs = z.array(z.string()).safeParse(line.payload.unpushedRefs);
+        return [line.payload.sessionId, refs.success ? refs.data : []] as const;
+      }),
+    );
+    for (const { session, finish } of board.unfinished()) {
+      if (finish === null && session.state === "pending" && !started.has(session.id)) continue;
+      const outcome =
+        finish?.outcome ??
+        (session.state === "complete"
+          ? "done"
+          : session.state === "canceled"
+            ? "canceled"
+            : "error");
+      try {
+        const result = await this.finalize(session.id, outcome, {
+          unpushedRefs: started.get(session.id) ?? [],
+        });
+        if (
+          session.state !== "canceled" &&
+          session.state !== "complete" &&
+          session.state !== "error"
+        ) {
+          const target = this.#target(session.id);
+          const state = outcome === "done" ? "complete" : outcome;
+          log.transaction(() => {
+            const activity = Activity.parse({
+              id: this.#deps.ids.next("acv"),
+              sessionId: session.id,
+              authorId: this.#deps.systemActorId,
+              ...(outcome === "done"
+                ? {
+                    type: "response",
+                    body: {
+                      status: "done",
+                      summary: "Worker finalization recovered after an interrupted engine run.",
+                      ...(result.headSha === null
+                        ? {}
+                        : {
+                            branch: result.branch,
+                            headSha: result.headSha,
+                            filesChanged: result.filesChanged,
+                          }),
+                    },
+                  }
+                : {
+                    type: "error",
+                    body: "Worker finalization recovered after an interrupted engine run.",
+                  }),
+            });
+            log.append({
+              ...this.#meta(target),
+              type: "activity.created",
+              payload: { ...activity },
+            });
+            board.setSessionState(session.id, state, this.#meta(target));
+          });
+        }
+      } catch (error) {
+        this.#eventForSession(session, "session.finalize_failed", {
+          error:
+            error instanceof ToolFailure
+              ? redactSecrets(error.error.message).text
+              : "Worker finalization could not resume.",
+        });
+      }
+    }
+    for (const row of board.listClosedRecoveryIssues()) await this.cleanupClosed(row.id);
+  }
+
+  async cleanupClosed(issueId: string): Promise<void> {
+    const { board, git } = this.#deps;
+    const issue = board.getIssue(issueId);
+    if (issue === undefined) return;
+    const state = board.getStatus(issue.projectId, issue.statusId)?.type;
+    if (state !== "completed" && state !== "canceled") return;
+    if (
+      board.listSessions(issueId).some((session) => session.writes && session.finalizedAt === null)
+    )
+      return;
+    const refs = board.listUnpushed(issueId);
+    for (const { ref } of refs) await git.drop(issue.projectId, ref);
+    board.clearUnpushed(
+      issueId,
+      refs.map(({ ref }) => ref),
+    );
+  }
+
+  async #finish(
+    id: string,
+    outcome: TerminalOutcome,
+    control: FinishControl,
+  ): Promise<FinishResult> {
+    const { board, log, workspace, git } = this.#deps;
+    const target = this.#target(id);
+    const start = board.beginFinish(id, outcome, control.unpushedRefs ?? []);
+    if (target.row.finalizedAt !== null) {
+      const plan = Plan.safeParse(start.plan);
+      return {
+        branch: target.branch,
+        headSha: target.row.headSha,
+        filesChanged: plan.success ? plan.data.filesChanged : [],
+        ...(start.rejected ? { rejected: true } : {}),
+        ...(plan.success && plan.data.unpushedSha !== null ? { unpushedRef: target.unpushed } : {}),
+      };
+    }
+    await this.#quiet(target);
+    let plan: Plan;
+    if (start.plan !== null) {
+      plan = Plan.parse(start.plan);
+    } else {
+      const prior = start.proposal === null ? undefined : Proposal.parse(start.proposal);
+      const remote =
+        prior === undefined
+          ? await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch))
+          : prior.expected;
+      const baseSha =
+        prior?.base ??
+        remote ??
+        (await hostCall(() => this.#deps.repo.branchHead(target.repo, target.base)));
+      if (baseSha === null) throw notFound("The project base branch");
+      // A previous attempt can retain a ref before the board transaction.
+      const unpushed = await git.retained(target.project.id, target.unpushed);
+      if (unpushed !== null) {
+        const reset = await git.retained(target.project.id, target.reset);
+        if (reset === null)
+          throw new ToolFailure("upstream", "The trusted workspace reset checkpoint is missing.");
+        plan = {
+          headSha: remote,
+          filesChanged: [],
+          resetHead: reset,
+          unpushedSha: unpushed,
+          consume: false,
+        };
+      } else {
+        plan = await this.#plan(target, start, remote, baseSha, control);
+      }
+      board.updateFinish(id, { plan: { ...plan } });
+    }
+
+    if (plan.resetHead !== null) {
+      const persistent = board.beginFinish(id, outcome);
+      const seed = await git.seed(target.project.id, target.reset, plan.resetHead);
+      await workspace.restore({
+        sessionId: id,
+        issueId: target.issue.id,
+        branch: target.branch,
+        head: plan.resetHead,
+        recreate: persistent.rejected,
+        seed,
+      });
+    }
+    await this.#quiet(target);
+    await git.purge?.(id);
+    // Recheck the actual PR-facing ref; never turn a moved remote ref into
+    // a verified Worker result or release a branch with an unrecorded plan.
+    if (plan.unpushedSha === null) {
+      const current = await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch));
+      if (current !== plan.headSha) {
+        throw new ToolFailure("conflict", "The remote branch changed during finalization.");
+      }
+    }
+
+    const remaining = board.listUnpushed(target.issue.id);
+    const consumed =
+      plan.consume && start.outcome === "done"
+        ? remaining.filter(({ ref }) => start.consumed.includes(ref)).map(({ ref }) => ref)
+        : [];
+    for (const consumedRef of consumed) await git.drop(target.project.id, consumedRef);
+    log.transaction(() => {
+      if (plan.unpushedSha !== null)
+        board.recordUnpushed(target.issue.id, target.unpushed, plan.unpushedSha);
+      board.clearUnpushed(target.issue.id, consumed);
+      board.finalizeSession(id, this.#meta(target), {
+        headSha: plan.headSha,
+        filesChanged: plan.filesChanged,
+        ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
+      });
+    });
+    // Scratch reset data is safe and redundant once the board record is committed.
+    try {
+      if (plan.resetHead !== null) await git.drop(target.project.id, target.reset);
+      await this.cleanupClosed(target.issue.id);
+    } catch {
+      this.#event(target, "session.cleanup_pending", {});
+    }
+    return {
+      branch: target.branch,
+      headSha: plan.headSha,
+      filesChanged: plan.filesChanged,
+      ...(board.beginFinish(id, outcome).rejected ? { rejected: true } : {}),
+      ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
+    };
+  }
+
+  async #plan(
+    target: Target,
+    progress: FinishRow,
+    remote: string | null,
+    base: string,
+    control: FinishControl,
+  ): Promise<Plan> {
+    const { board, workspace, git } = this.#deps;
+    const repairs = this.#deps.repairAttempts ?? 2;
+    const canRepair = progress.outcome === "done" && control.repair !== undefined;
+    let repairCount = 0;
+    let rejectedPreviously = progress.rejected;
+    while (true) {
+      let state = await workspace.inspect(target.row.id);
+      if (state === null)
+        throw new ToolFailure("not_found", "The worker workspace is missing before inspection.");
+      this.#paired(target, state.branch);
+      if (state.dirtyPaths.length > 0) {
+        if (canRepair && repairCount < repairs) {
+          repairCount++;
+          await this.#repair(
+            target,
+            control,
+            "Finish or remove uncommitted changes in the issue workspace. Commit only work that is in the stated issue scope. Do not push.",
+          );
+          continue;
+        }
+        const discarded = await workspace.discard(target.row.id);
+        this.#activity(
+          target,
+          "discard_uncommitted",
+          discarded.map((file) => redactSecrets(file).text),
+        );
+        state = await workspace.inspect(target.row.id);
+        if (state === null || state.dirtyPaths.length > 0) {
+          throw new ToolFailure(
+            "conflict",
+            "Uncommitted changes remained in the Worker workspace.",
+          );
+        }
+        this.#paired(target, state.branch);
+      }
+      if (state.head === base && !rejectedPreviously) {
+        return {
+          headSha: remote,
+          filesChanged: [],
+          resetHead: null,
+          unpushedSha: null,
+          consume: false,
+        };
+      }
+      const bundle = await workspace.bundle(target.row.id, target.branch);
+      const quarantine = await git.inspect({
+        projectId: target.project.id,
+        sessionId: target.row.id,
+        branch: target.branch,
+        from: base,
+        head: state.head,
+        bundle,
+      });
+      let instruction: string | undefined;
+      try {
+        let accepted = base;
+        for (const sha of await quarantine.commits()) {
+          const commit = await quarantine.scan(sha);
+          const problem = this.#check(target, commit);
+          if (problem !== undefined) {
+            rejectedPreviously = true;
+            board.updateFinish(target.row.id, { rejected: true });
+            this.#event(target, "session.commit_rejected", {
+              sha,
+              paths: problem.files,
+              rule: problem.rule,
+            });
+            this.#activity(target, "commit_rejected", [sha, problem.rule, ...problem.files]);
+            if (canRepair && repairCount < repairs) {
+              instruction =
+                "Rewrite or remove the rejected commit " +
+                sha +
+                ". Do not include the rejected value in your response or in a new commit. Do not push." +
+                (problem.files.length === 0
+                  ? ""
+                  : `\nAffected files:\n${problem.files.join("\n")}`);
+            }
+            break;
+          }
+          if (commit.descendsFromBase) accepted = sha;
+        }
+
+        if (instruction === undefined) {
+          const changed =
+            accepted === base
+              ? []
+              : (await quarantine.files(base, accepted)).map((file) => redactSecrets(file).text);
+          let pushed = false;
+          let recovery: string | null = null;
+          if (accepted !== base) {
+            board.updateFinish(target.row.id, {
+              proposal: { base, expected: remote, candidate: accepted },
+            });
+            pushed = await this.#push(target, quarantine, remote, accepted);
+            if (!pushed) {
+              await quarantine.keep(target.reset, base);
+              await quarantine.keep(target.unpushed, accepted);
+              recovery = accepted;
+              this.#event(target, "session.push_deferred", {
+                ref: target.unpushed,
+                reason: "push_not_confirmed",
+              });
+              this.#activity(target, "push_deferred", [
+                target.unpushed,
+                "The host did not confirm the push.",
+              ]);
+            }
+          }
+          const resetHead = pushed ? accepted : base;
+          const restore = rejectedPreviously || (accepted !== base && !pushed);
+          if (restore && recovery === null) await quarantine.keep(target.reset, resetHead);
+          return {
+            headSha: pushed ? accepted : remote,
+            filesChanged: pushed ? changed : [],
+            resetHead: restore ? resetHead : null,
+            unpushedSha: recovery,
+            consume: pushed,
+          };
+        }
+      } finally {
+        await quarantine.close();
+      }
+      repairCount++;
+      await this.#repair(target, control, instruction);
+    }
+  }
+
+  #check(
+    target: Target,
+    commit: Awaited<ReturnType<Quarantine["scan"]>>,
+  ): { rule: string; files: string[] } | undefined {
+    const { board } = this.#deps;
+    const pathScope = issuePaths(target.issue);
+    if (!checkSecrets(commit.message).ok) return { rule: "secret", files: [] };
+    if (
+      !boundaryResult(board, target.project, commit.message, "commit_message").ok ||
+      !boundaryResult(board, target.project, target.branch, "branch_name").ok
+    ) {
+      return { rule: "boundary", files: [] };
+    }
+    const leaks = commit.files.filter(
+      ({ path, contents }) =>
+        !checkSecrets(path).ok || contents.some((body) => !checkSecrets(body).ok),
+    );
+    if (leaks.length > 0)
+      return { rule: "secret", files: leaks.map(({ path }) => redactSecrets(path).text) };
+    const outside =
+      pathScope === undefined
+        ? []
+        : commit.files.filter(({ path }) => !allowedFile(path, pathScope));
+    if (outside.length > 0)
+      return { rule: "path_scope", files: outside.map(({ path }) => redactSecrets(path).text) };
+    return undefined;
+  }
+
+  async #push(
+    target: Target,
+    quarantine: Quarantine,
+    expected: string | null,
+    sha: string,
+  ): Promise<boolean> {
+    const { repo, attempts = 3, retryDelayMs = 500 } = this.#deps;
+    for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+      try {
+        const actual = await repo.branchHead(target.repo, target.branch);
+        if (actual === sha) return true;
+        if (actual === expected) {
+          await quarantine.push(target.project, target.branch, sha);
+          if ((await repo.branchHead(target.repo, target.branch)) === sha) return true;
+        }
+      } catch {
+        // A lost Git response may have applied the update. The next attempt
+        // always looks at the actual remote ref before repeating the push.
+      }
+      if (attempt + 1 < attempts) await delay(retryDelayMs);
+    }
+    try {
+      return (await repo.branchHead(target.repo, target.branch)) === sha;
+    } catch {
+      return false;
+    }
+  }
+
+  async #quiet(target: Target): Promise<void> {
+    await this.#deps.workspace.stopAll(target.row.id);
+    if ((await this.#deps.workspace.running(target.row.id)) !== 0) {
+      throw new ToolFailure("conflict", "The session still has running processes.");
+    }
+  }
+
+  async #repair(target: Target, control: FinishControl, instruction: string): Promise<void> {
+    try {
+      await control.repair?.(instruction);
+    } catch {
+      this.#activity(target, "repair_stopped", [
+        "The Worker did not finish the requested correction.",
+      ]);
+    } finally {
+      await this.#quiet(target);
+    }
+  }
+
+  #paired(target: Target, actual: string | null): void {
+    if (actual !== target.branch)
+      throw new ToolFailure("forbidden", "The worktree is not on the issue's paired branch.");
+  }
+
+  #target(id: string): Target {
+    const { board } = this.#deps;
+    const row = board.getSession(id);
+    if (row === undefined) throw notFound("The Worker session");
+    const issue = board.getIssue(row.issueId);
+    if (issue === undefined) throw notFound("The Worker issue");
+    const project = board.getProject(issue.projectId);
+    if (project === undefined) throw notFound("The Worker project");
+    const base = projectSettings(project).baseBranch ?? "main";
+    if (!row.writes || row.branch === null || row.branch !== issue.branch || row.branch === base) {
+      throw new ToolFailure("forbidden", "The finalization is not for an authorized issue branch.");
+    }
+    return {
+      row,
+      issue,
+      project,
+      base,
+      repo: projectRepo(project),
+      branch: row.branch,
+      unpushed: `refs/cow/unpushed/${id}`,
+      reset: `refs/cow/reset/${id}`,
+    };
+  }
+
+  #meta(target: Target) {
+    return {
+      actor: { kind: "system" as const, id: this.#deps.systemActorId },
+      trust: "relay" as const,
+      projectId: target.project.id,
+      threadId: target.issue.threadId,
+    };
+  }
+
+  #event(target: Target, type: string, data: Record<string, unknown>): void {
+    this.#deps.log.append({
+      ...this.#meta(target),
+      type,
+      payload: { sessionId: target.row.id, issueId: target.issue.id, ...data },
+    });
+  }
+
+  #eventForSession(row: SessionRow, type: string, data: Record<string, unknown>) {
+    const issue = this.#deps.board.getIssue(row.issueId);
+    if (issue === undefined) return;
+    this.#deps.log.append({
+      projectId: issue.projectId,
+      threadId: issue.threadId,
+      type,
+      actor: { kind: "system", id: this.#deps.systemActorId },
+      trust: "relay",
+      payload: { sessionId: row.id, issueId: issue.id, ...data },
+    });
+  }
+
+  #activity(target: Target, action: string, lines: string[]) {
+    const activity = Activity.parse({
+      id: this.#deps.ids.next("acv"),
+      sessionId: target.row.id,
+      authorId: this.#deps.systemActorId,
+      type: "action",
+      action,
+      result: lines
+        .map((line) => redactSecrets(line).text)
+        .join("\n")
+        .slice(0, 6000),
+    });
+    const line = this.#deps.log.append({
+      ...this.#meta(target),
+      type: "activity.created",
+      payload: { ...activity },
+    });
+    const { board, messages } = this.#deps;
+    const thread =
+      target.issue.threadId === null ? undefined : board.getThread(target.issue.threadId);
+    if (
+      messages !== undefined &&
+      thread !== undefined &&
+      (action === "commit_rejected" || action === "push_deferred")
+    ) {
+      for (const to of [
+        { kind: "orchestrator" as const, id: thread.orchestratorId },
+        { kind: "human" as const, id: target.project.ownerId },
+      ]) {
+        messages.post({
+          ...this.#meta(target),
+          from: this.#meta(target).actor,
+          to,
+          kind: "session.event",
+          body: { sessionId: target.row.id, issueId: target.issue.id, activity },
+          causedBy: line.id,
+        });
+      }
+    }
+  }
+}

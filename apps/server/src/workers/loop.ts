@@ -22,6 +22,7 @@ import type { WorkerGateway, WorkerStart } from "../ports.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
+import type { FinishControl, FinishResult } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
 import {
   checkWorkerTool,
@@ -35,7 +36,11 @@ import {
 import type { WorkerWorkspace } from "./workspace.js";
 
 export interface SessionFinalizer {
-  finalize(sessionId: string, outcome: "done" | "canceled" | "error"): Promise<void>;
+  finalize(
+    sessionId: string,
+    outcome: "done" | "canceled" | "error",
+    control?: FinishControl,
+  ): Promise<undefined | FinishResult>;
 }
 
 interface WorkerDeps {
@@ -79,6 +84,7 @@ interface Runtime {
   firstTimer?: ReturnType<typeof setTimeout>;
   canceled: string | undefined;
   closing: boolean;
+  repairing: boolean;
 }
 
 const CLOSED = new Set(["complete", "canceled", "error"]);
@@ -116,6 +122,7 @@ export class BuiltinWorkers implements WorkerGateway {
       inWorkspaceCall: false,
       canceled: undefined,
       closing: false,
+      repairing: false,
     };
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
@@ -215,7 +222,7 @@ export class BuiltinWorkers implements WorkerGateway {
     let outcome: Outcome;
     try {
       if (first) {
-        this.#event(session, "session.started", {});
+        this.#event(session, "session.started", { unpushedRefs: request.unpushedRefs ?? [] });
         this.#emit(session, {
           type: "prompt",
           body: mask(request.directive, Number.MAX_SAFE_INTEGER),
@@ -269,6 +276,10 @@ export class BuiltinWorkers implements WorkerGateway {
           issueId: issue.id,
           branch: row.branch,
           baseRef: request.baseRef,
+          ...(request.resumeFrom === undefined ? {} : { resumeFrom: request.resumeFrom }),
+          ...(request.unpushedRefs === undefined
+            ? {}
+            : { unpushedRefs: [...request.unpushedRefs] }),
           ...(request.readBranch === undefined ? {} : { readBranch: request.readBranch }),
         });
         checkTime();
@@ -343,7 +354,8 @@ export class BuiltinWorkers implements WorkerGateway {
     let correcting = false;
     session.firstTimer = setTimeout(() => {
       session.firstTimer = undefined;
-      if (!signal.aborted && !session.closing) this.#event(session, "session.unresponsive", {});
+      if (!signal.aborted && (!session.closing || session.repairing))
+        this.#event(session, "session.unresponsive", {});
     }, this.#deps.limits?.firstActivityMs ?? 10_000);
     while (true) {
       checkTime();
@@ -359,7 +371,7 @@ export class BuiltinWorkers implements WorkerGateway {
         tools,
         maxSteps: spec.limits.maxSteps,
         record: (entry) => {
-          if (signal.aborted || session.closing) return;
+          if (signal.aborted || (session.closing && !session.repairing)) return;
           const payload =
             "text" in entry && entry.text !== undefined
               ? { ...entry, text: mask(entry.text, Number.MAX_SAFE_INTEGER) }
@@ -391,7 +403,7 @@ export class BuiltinWorkers implements WorkerGateway {
             },
             onStepFinish: async (step) => {
               await options.onStepFinish?.(step);
-              if (signal.aborted || session.closing) return;
+              if (signal.aborted || (session.closing && !session.repairing)) return;
               last = step;
               this.#observe(session, correcting ? new Set<WorkerToolName>() : available, step);
             },
@@ -504,7 +516,8 @@ export class BuiltinWorkers implements WorkerGateway {
       let result: unknown;
       try {
         checkTime();
-        if (session.closing) throw new ToolFailure("conflict", "The Worker session is closing.");
+        if (session.closing && !session.repairing)
+          throw new ToolFailure("conflict", "The Worker session is closing.");
         const checked = checkWorkerTool(available, settings.workerCommands, name, raw);
         session.inWorkspaceCall = true;
         try {
@@ -536,6 +549,37 @@ export class BuiltinWorkers implements WorkerGateway {
     session.firstTimer = undefined;
   }
 
+  async #repair(session: Runtime, instruction: string): Promise<void> {
+    const { board, workspace, clock } = this.#deps;
+    const project = board.getProject(session.projectId);
+    const spec = session.spec;
+    if (project === undefined || spec === undefined || !spec.writesBranch) {
+      throw new ToolFailure("conflict", "The Worker cannot run a finalization correction.");
+    }
+    const settings = projectSettings(project);
+    const signal = new AbortController();
+    const max = spec.limits.maxRunMinutes * MINUTE;
+    const expires = clock.now() + max;
+    const timedOut = new ToolFailure("timeout", "The Worker correction exceeded its time limit.");
+    const stopTimer = watchDeadline(max, () => signal.abort(timedOut));
+    const check = () => {
+      if (clock.now() >= expires && !signal.signal.aborted) signal.abort(timedOut);
+      signal.signal.throwIfAborted();
+    };
+    session.repairing = true;
+    session.prompts.push({ role: "user", content: instruction });
+    this.#emit(session, { type: "prompt", body: instruction });
+    try {
+      await this.#generate(session, spec, settings, workerToolNames(spec), signal.signal, check);
+    } finally {
+      session.repairing = false;
+      stopTimer();
+      this.#firstActivity(session);
+      if (session.inWorkspaceCall) await workspace.stopAll(session.row.id);
+      await session.toolTail;
+    }
+  }
+
   async #finish(session: Runtime, outcome: Outcome): Promise<void> {
     if (session.closing) return;
     session.closing = true;
@@ -554,12 +598,20 @@ export class BuiltinWorkers implements WorkerGateway {
       finalizerFailure = "The engine could not verify that Worker tools stopped.";
     }
     let finalized = false;
+    let verified: undefined | FinishResult;
     if (session.writes && stopped) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
         try {
-          await this.#deps.finalizer.finalize(session.row.id, outcome.kind);
+          verified = await this.#deps.finalizer.finalize(session.row.id, outcome.kind, {
+            ...(outcome.kind === "done"
+              ? { repair: (instruction) => this.#repair(session, instruction) }
+              : {}),
+            ...(session.request.unpushedRefs === undefined
+              ? {}
+              : { unpushedRefs: session.request.unpushedRefs }),
+          });
           finalized = true;
         } catch (error) {
           finalizerFailure = mask(
@@ -587,7 +639,27 @@ export class BuiltinWorkers implements WorkerGateway {
               : (finalizerFailure ?? "Worker cleanup failed.");
           this.#emit(session, { type: "error", body: body || "The Worker run failed." }, "error");
         } else {
-          this.#emit(session, { type: "response", body: outcome.result }, "complete");
+          const result =
+            verified === undefined || verified.headSha === null
+              ? outcome.result
+              : {
+                  ...outcome.result,
+                  branch: verified.branch,
+                  headSha: verified.headSha,
+                  filesChanged: verified.filesChanged,
+                };
+          const risks = [
+            ...(result.risks ?? []),
+            ...(verified?.rejected ? ["At least one commit was rejected during checks."] : []),
+            ...(verified?.unpushedRef
+              ? ["Checked changes are retained locally; the push was not confirmed."]
+              : []),
+          ];
+          this.#emit(
+            session,
+            { type: "response", body: risks.length === 0 ? result : { ...result, risks } },
+            "complete",
+          );
         }
       });
     } finally {

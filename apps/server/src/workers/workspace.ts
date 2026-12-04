@@ -6,6 +6,8 @@ export interface WorkspacePrepare {
   issueId: string;
   branch: string | null;
   baseRef: string;
+  resumeFrom?: string;
+  unpushedRefs?: string[];
   readBranch?: string;
 }
 

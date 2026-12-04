@@ -36,6 +36,19 @@ import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import {
+  allowedFile,
+  assertProjectBase,
+  boundaryResult,
+  effectClaim,
+  effectKey,
+  hostCall,
+  issuePaths,
+  maskValue,
+  projectRepo,
+  safeHostError,
+  updateLinkedIssue,
+} from "../repositories/tools.js";
+import {
   boundaryConfig,
   branchName,
   mergeMethods,
@@ -43,7 +56,7 @@ import {
   roleSpec,
 } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
-import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
+import type { ToolCall, ToolHandlers } from "./runner.js";
 
 export interface HandlerDeps {
   log: EventLog;
@@ -54,6 +67,7 @@ export interface HandlerDeps {
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
   workers: WorkerGateway;
+  workerReady?: Promise<void> | undefined;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;
 }
@@ -99,7 +113,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   /** 02 §3. An Orchestrator works only in its own thread. */
   function ownThread(call: ToolCall): ThreadRow {
     if (call.threadId === null) throw new ToolFailure("forbidden", "This tool needs a thread.");
-    return threadInProject(call.threadId, call);
+    const thread = threadInProject(call.threadId, call);
+    if (thread.orchestratorId !== call.agent.id)
+      throw new ToolFailure("forbidden", "The Orchestrator does not own this thread.");
+    return thread;
   }
 
   function issueInProject(issueId: string, call: ToolCall): IssueRow {
@@ -402,6 +419,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         }
         // 03 §4: a merge uses a method the project allows.
         if (request.action !== undefined) {
+          if (request.action.type !== "message.external")
+            projectRepo(project(call), request.action.repo);
           const method = checkMergeMethod(
             request.action,
             mergeMethods(projectSettings(project(call))),
@@ -463,8 +482,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (!precheck.ok) throw ToolFailure.fromDenial(precheck);
       const action = precheck.value;
       const changeMeta = { ...meta(call), projectId: call.projectId };
+      if (action.type !== "message.external") projectRepo(project(call), action.repo);
+      else {
+        if (deps.external === undefined)
+          throw new ToolFailure("upstream", "No external message channel is configured.");
+        const secret = checkSecrets(action.body);
+        if (!secret.ok) {
+          const failure = ToolFailure.fromDenial(secret.denial);
+          board.recordExecution(card.id, { ok: false, detail: { ...failure.error } }, changeMeta);
+          throw failure;
+        }
+      }
 
-      const live = await readLive(deps, action);
+      const live = await hostCall(() => readLive(deps, action));
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
         // 03 §4: a moved head is kept on the card for the person to see.
@@ -476,11 +506,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         throw ToolFailure.fromDenial(check);
       }
 
+      // Claim before dispatch. An adapter timeout or a crash after sending
+      // is not permission to repeat the once-approved effect.
+      const key = effectKey("decision", card.id);
+      if (effectClaim(board, key, action) !== null) {
+        throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
+      }
       let detail: Record<string, unknown>;
       try {
-        detail = await perform(deps, action);
+        detail = await perform(deps, action, card.id);
       } catch (error) {
-        const failure = toToolError(error);
+        const failure = safeHostError(error).error;
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: failure.code, message: failure.message } },
@@ -488,11 +524,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         );
         throw error instanceof ToolFailure ? error : new ToolFailure(failure.code, failure.message);
       }
-      board.recordExecution(
-        card.id,
-        { ok: true, detail: { type: action.type, ...detail } },
-        changeMeta,
-      );
+      log.transaction(() => {
+        board.recordExecution(
+          card.id,
+          { ok: true, detail: { type: action.type, ...detail } },
+          changeMeta,
+        );
+        board.finishExternal(key, detail);
+      });
       return { decisionId: card.id, executed: true, type: action.type, ...detail };
     },
 
@@ -529,6 +568,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
     worker_call: async (input, call) => {
       ownThread(call);
+      await deps.workerReady;
       const row = project(call);
       const issue = ownIssue(input.issueId, call);
       const worker = board.getWorkerByRole(input.role);
@@ -648,6 +688,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       // 04 §6, 02 P2: a session that has to wait stays pending.
       if (plan.wait === null) {
         try {
+          const resume =
+            writes && branch !== null && deps.workerReady !== undefined
+              ? await hostCall(() => deps.repo.branchHead(projectRepo(row), branch))
+              : null;
+          const refs =
+            writes && deps.workerReady !== undefined
+              ? board.listUnpushed(issue.id).map(({ ref }) => ref)
+              : [];
           await deps.workers.start({
             sessionId: session.id,
             issueId: issue.id,
@@ -658,6 +706,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             directive: input.directive,
             branch,
             baseRef: settings.baseBranch ?? "main",
+            ...(resume === null ? {} : { resumeFrom: resume }),
+            ...(refs.length === 0 ? {} : { unpushedRefs: refs }),
             ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
           });
         } catch (error) {
@@ -683,19 +733,139 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       };
     },
 
+    repo_branch_verify: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      assertProjectBase(row, input.base);
+      const issue = board.issueOfBranch(input.branch);
+      if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId) {
+        throw new ToolFailure("forbidden", "The branch is not paired to an issue in this thread.");
+      }
+      const compared = await hostCall(() =>
+        deps.repo.compareBranches(repo, input.base, input.branch),
+      );
+      const spec = issuePaths(issue);
+      const outside = [
+        ...new Set(
+          compared.files
+            .flatMap((entry) =>
+              entry.previousPath === undefined ? [entry.path] : [entry.path, entry.previousPath],
+            )
+            .filter(
+              (file) =>
+                !allowedFile(file, input.allowedPaths) ||
+                (spec !== undefined && !allowedFile(file, spec)),
+            ),
+        ),
+      ];
+      const checked = [
+        boundaryResult(board, row, input.branch, "branch_name"),
+        ...compared.commits.map(({ message }) =>
+          boundaryResult(board, row, message, "commit_message"),
+        ),
+      ];
+      const boundary = {
+        ok: !compared.commitsTruncated && checked.every((result) => result.ok),
+        checks: checked.map((entry) => ({
+          ok: entry.ok,
+          nameCheck: entry.nameCheck,
+          findings: entry.ok
+            ? []
+            : entry.findings.map(({ category, line }) => ({ category, line })),
+        })),
+      };
+      return maskValue({
+        ...compared,
+        outsidePaths: outside,
+        boundary,
+        verified: boundary.ok && !compared.filesTruncated && outside.length === 0,
+      });
+    },
+
     pr_open: async (input, call) => {
       ownThread(call);
       const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      assertProjectBase(row, input.base);
+      if (input.head === input.base)
+        throw new ToolFailure("forbidden", "A pull request cannot use the base as its head.");
       checkOutbound(row, input.title, "pr_title");
       checkOutbound(row, input.body, "pr_body");
-      const opened = await deps.repo.openPullRequest({
-        repo: input.repo,
-        head: input.head,
-        base: input.base,
-        title: input.title,
-        body: input.body,
+      const key = effectKey("pull-open", row.id, repo, input.head, input.base);
+      const prior = effectClaim(board, key, { title: input.title, body: input.body });
+      if (prior !== null) return prior;
+      const opened = await hostCall(() =>
+        deps.repo.openPullRequest({
+          repo,
+          head: input.head,
+          base: input.base,
+          title: input.title,
+          body: input.body,
+        }),
+      );
+      const result = { number: opened.number, url: opened.url, headSha: opened.headSha };
+      board.finishExternal(key, result);
+      return result;
+    },
+
+    pr_link_issue: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      const issue = ownIssue(input.issueId, call);
+      const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
+      assertProjectBase(row, status.baseRef);
+      if (input.relation === "closes" && issue.branch !== status.headRef) {
+        throw new ToolFailure(
+          "forbidden",
+          "Only the pull request for the issue's paired branch may close it.",
+        );
+      }
+      const change = { ...meta(call), projectId: row.id };
+      return log.transaction(() => {
+        const linked = board.linkPull(
+          {
+            issueId: issue.id,
+            repo,
+            pr: input.pr,
+            url: status.url,
+            relation: input.relation,
+            state: status.state,
+            headSha: status.headSha,
+          },
+          change,
+        );
+        updateLinkedIssue(board, issue, status, input.relation, change);
+        return linked;
       });
-      return { number: opened.number, url: opened.url, headSha: opened.headSha };
+    },
+
+    pr_status: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
+      assertProjectBase(row, status.baseRef);
+      const change = { ...meta(call), projectId: row.id };
+      log.transaction(() => {
+        for (const link of board.listPullLinks(repo, input.pr)) {
+          const issue = board.getIssue(link.issueId);
+          if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
+            continue;
+          if (link.headSha !== status.headSha || link.state !== status.state) {
+            board.linkPull({ ...link, state: status.state, headSha: status.headSha }, change);
+          }
+          updateLinkedIssue(board, issue, status, link.relation, change);
+        }
+      });
+      return maskValue({
+        ...status,
+        botFindings: [
+          ...status.reviews.filter((review) => review.authorIsBot),
+          ...status.reviewComments.filter((comment) => comment.authorIsBot),
+        ],
+      });
     },
   };
 }
@@ -733,7 +903,11 @@ async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveS
   }
 }
 
-async function perform(deps: HandlerDeps, action: GuardedAction): Promise<Record<string, unknown>> {
+async function perform(
+  deps: HandlerDeps,
+  action: GuardedAction,
+  actionId: string,
+): Promise<Record<string, unknown>> {
   switch (action.type) {
     case "pr.merge": {
       const merged = await deps.repo.mergePullRequest({
@@ -754,7 +928,12 @@ async function perform(deps: HandlerDeps, action: GuardedAction): Promise<Record
       // 02 P6, once more right before the text leaves.
       const secrets = checkSecrets(action.body);
       if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
-      await deps.external.send({ channel: action.channel, to: action.to, body: action.body });
+      await deps.external.send({
+        channel: action.channel,
+        to: action.to,
+        body: action.body,
+        actionId,
+      });
       return {};
     }
   }

@@ -1,0 +1,126 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { checkBoundary, type OutboundKind, redactSecrets } from "@cow-harness/policy";
+import { IssueSpec, ToolError } from "@cow-harness/protocol";
+import type { PullRequestStatus } from "../../../../packages/repo-host/src/types.js";
+import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
+import { boundaryConfig, projectSettings } from "../settings.js";
+import { ToolFailure } from "../tools/errors.js";
+import { canonicalJson } from "../tools/runner.js";
+
+export function projectRepo(project: ProjectRow, requested?: string): string {
+  const repo = projectSettings(project).repo;
+  if (repo === undefined || (requested !== undefined && requested !== repo)) {
+    throw new ToolFailure(
+      "forbidden",
+      "The repository is not the project's configured repository.",
+    );
+  }
+  return repo;
+}
+
+export function assertProjectBase(project: ProjectRow, base: string): void {
+  if (base !== (projectSettings(project).baseBranch ?? "main")) {
+    throw new ToolFailure("forbidden", "The base branch does not match the project configuration.");
+  }
+}
+
+export function safeHostError(error: unknown): ToolFailure {
+  const raw: unknown =
+    error !== null && typeof error === "object" && "error" in error ? error.error : undefined;
+  const known = ToolError.safeParse(raw);
+  if (known.success) {
+    const { code, message, retryable } = known.data;
+    return new ToolFailure(code, redactSecrets(message).text.slice(0, 500), retryable);
+  }
+  return new ToolFailure(
+    "upstream",
+    "The repository or messaging adapter did not return a verified result.",
+  );
+}
+
+export async function hostCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw safeHostError(error);
+  }
+}
+
+export function maskValue(value: unknown): unknown {
+  if (typeof value === "string") return redactSecrets(value).text;
+  if (Array.isArray(value)) return value.map(maskValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, value]) => [key, maskValue(value)]));
+  }
+  return value;
+}
+
+export function effectKey(scope: string, ...parts: string[]): string {
+  return `${scope}:${createHash("sha256").update(canonicalJson(parts)).digest("hex")}`;
+}
+
+export function effectClaim(board: Board, key: string, details: unknown) {
+  const hash = createHash("sha256").update(canonicalJson(details)).digest("hex");
+  const result = board.claimExternal(key, hash);
+  if (result.fresh) return null;
+  if (result.inputHash !== hash)
+    throw new ToolFailure("conflict", "The operation was already requested with different data.");
+  if (result.result === null) {
+    throw new ToolFailure(
+      "conflict",
+      "The outside effect may already have happened. Reconcile it before issuing another operation.",
+    );
+  }
+  return result.result;
+}
+
+export function boundaryResult(
+  board: Board,
+  project: ProjectRow,
+  text: string,
+  kind: OutboundKind,
+) {
+  return checkBoundary(text, kind, boundaryConfig(project, board.listActors("human")));
+}
+
+function allowedPattern(pattern: string): boolean {
+  return (
+    pattern !== "" &&
+    !path.posix.isAbsolute(pattern) &&
+    !path.win32.isAbsolute(pattern) &&
+    !pattern.split(/[\\/]/u).some((part) => part === "..") &&
+    !pattern.includes("\0")
+  );
+}
+
+export function allowedFile(file: string, patterns: readonly string[]): boolean {
+  return (
+    allowedPattern(file) &&
+    patterns.some((pattern) => allowedPattern(pattern) && path.posix.matchesGlob(file, pattern))
+  );
+}
+
+export function issuePaths(issue: IssueRow): string[] | undefined {
+  const typed = IssueSpec.safeParse(issue.spec);
+  return typed.success ? typed.data.allowedPaths : undefined;
+}
+
+export function updateLinkedIssue(
+  board: Board,
+  issue: IssueRow,
+  status: PullRequestStatus,
+  relation: "contributes" | "closes",
+  meta: ChangeMeta & { projectId: string },
+): void {
+  const current = board.getStatus(issue.projectId, issue.statusId)?.type;
+  if (current === "completed" || current === "canceled") return;
+  const next =
+    status.state === "merged" && relation === "closes"
+      ? "completed"
+      : status.state === "open"
+        ? "review"
+        : undefined;
+  const id = next === undefined ? undefined : board.statusOfType(issue.projectId, next)?.id;
+  if (id !== undefined) board.updateIssue(issue.id, { statusId: id }, meta);
+}

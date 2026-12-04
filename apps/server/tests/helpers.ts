@@ -126,6 +126,40 @@ export class FakeRepo implements RepoHost {
   async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
     this.deleted.push(input);
   }
+  async compareBranches(
+    _repo: string,
+    _base: string,
+    _head: string,
+  ): ReturnType<RepoHost["compareBranches"]> {
+    return {
+      baseSha: "b".repeat(40),
+      headSha: "a".repeat(40),
+      mergeBaseSha: "b".repeat(40),
+      aheadBy: 0,
+      behindBy: 0,
+      files: [],
+      commits: [],
+      filesTruncated: false,
+      commitsTruncated: false,
+    };
+  }
+
+  async pullRequestStatus(repo: string, pr: number): ReturnType<RepoHost["pullRequestStatus"]> {
+    const input = this.opened[pr - 1];
+    if (!input) throw new Error("no such pull request");
+    return {
+      number: pr,
+      url: `https://example.test/${repo}/pull/${pr}`,
+      state: "open",
+      baseRef: input.base,
+      headRef: input.head,
+      headSha: await this.pullRequestHead(repo, pr),
+      mergeable: true,
+      checks: [],
+      reviews: [],
+      reviewComments: [],
+    };
+  }
 }
 
 /** A role's settings for tests (04 §1). Only the worker role writes to a branch. */
@@ -182,7 +216,12 @@ export function setup(options: Partial<EngineOptions> = {}): Setup {
     ...options,
   });
   const owner = engine.addPerson({ handle: "jane", displayName: "Jane Roe" });
-  const project = engine.createProject({ key: "APP", name: "Example App", ownerId: owner.id });
+  const project = engine.createProject({
+    key: "APP",
+    name: "Example App",
+    ownerId: owner.id,
+    settings: { repo: "acme/app" },
+  });
   const worker = engine.addWorker(testRole("worker"));
   return {
     engine,

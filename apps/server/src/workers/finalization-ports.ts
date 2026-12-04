@@ -1,0 +1,71 @@
+import type { ProjectRow } from "../board.js";
+import type { WorkerWorkspace } from "./workspace.js";
+
+export type TerminalOutcome = "done" | "error" | "canceled";
+
+export interface FinalizationWorkspace extends WorkerWorkspace {
+  /** Inspect the exact session's worktree. Missing is meaningful during recovery. */
+  inspect(
+    sessionId: string,
+  ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
+  /** Process identity is checked independently of the delivery of stop signals. */
+  running(sessionId: string): Promise<number>;
+  discard(sessionId: string): Promise<string[]>;
+  /** One self-contained Git bundle of the checked branch, not a repository directory. */
+  bundle(sessionId: string, branch: string): Promise<Uint8Array>;
+  /** Recreate removes the old repo/worktree and all rejected objects before import. */
+  restore(input: {
+    sessionId: string;
+    issueId: string;
+    branch: string;
+    head: string;
+    recreate: boolean;
+    seed: Uint8Array;
+  }): Promise<void>;
+}
+
+export interface CommitScan {
+  sha: string;
+  message: string;
+  descendsFromBase: boolean;
+  files: { path: string; contents: string[] }[];
+}
+
+export interface Quarantine {
+  commits(): Promise<string[]>;
+  scan(sha: string): Promise<CommitScan>;
+  files(from: string, to: string): Promise<string[]>;
+  /** Only publish an exact checked SHA to the project's own branch. */
+  push(project: ProjectRow, branch: string, sha: string): Promise<void>;
+  /** Bundle reachable checked objects into an engine-only durable ref. */
+  keep(ref: string, sha: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface FinalizationGit {
+  inspect(input: {
+    projectId: string;
+    sessionId: string;
+    branch: string;
+    from: string;
+    head: string;
+    bundle: Uint8Array;
+  }): Promise<Quarantine>;
+  retained(projectId: string, ref: string): Promise<string | null>;
+  seed(projectId: string, ref: string, sha: string): Promise<Uint8Array>;
+  drop(projectId: string, ref: string): Promise<void>;
+  purge?(sessionId: string): Promise<void>;
+}
+
+export interface FinishResult {
+  branch: string;
+  headSha: string | null;
+  filesChanged: string[];
+  rejected?: boolean;
+  unpushedRef?: string;
+}
+
+export interface FinishControl {
+  repair?(instruction: string): Promise<void>;
+  unpushedRefs?: string[];
+}

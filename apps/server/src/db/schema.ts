@@ -188,3 +188,46 @@ export const providerAccount = sqliteTable(
   },
   (table) => [unique().on(table.projectId, table.provider)],
 );
+
+/** Durable dispatch claim: an uncertain outside result is never sent again. */
+export const externalEffect = sqliteTable("external_effect", {
+  key: text("key").primaryKey(),
+  inputHash: text("input_hash").notNull(),
+  result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const issuePull = sqliteTable(
+  "issue_pull",
+  {
+    issueId: text("issue_id")
+      .notNull()
+      .references(() => issue.id),
+    repo: text("repo").notNull(),
+    pr: integer("pr").notNull(),
+    url: text("url").notNull(),
+    relation: text("relation").$type<"closes" | "contributes">().notNull(),
+    state: text("state").$type<"open" | "closed" | "merged">().notNull(),
+    headSha: text("head_sha").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.issueId, t.repo, t.pr] })],
+);
+
+export const workerFinish = sqliteTable("worker_finish", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references(() => agentSession.id),
+  outcome: text("outcome").$type<"done" | "error" | "canceled">().notNull(),
+  rejected: integer("rejected", { mode: "boolean" }).notNull(),
+  plan: text("plan", { mode: "json" }).$type<Record<string, unknown>>(),
+  proposal: text("proposal", { mode: "json" }).$type<Record<string, unknown>>(),
+  consumed: text("consumed", { mode: "json" }).$type<string[]>().notNull(),
+});
+
+export const issueUnpushed = sqliteTable("issue_unpushed", {
+  issueId: text("issue_id")
+    .notNull()
+    .references(() => issue.id),
+  ref: text("ref").primaryKey(),
+  sha: text("sha").notNull(),
+});
