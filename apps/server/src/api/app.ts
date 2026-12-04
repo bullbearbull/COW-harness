@@ -118,12 +118,19 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
 
   app.get("/api/projects/:projectId/models", (c) => {
     engine.requireMember(c.req.param("projectId"), c.get("personId"));
-    return c.json({ models: engine.connector.list() });
+    return c.json({
+      models: engine.connector.list(),
+      providerAdapters: engine.connector.listAdapters(),
+    });
   });
 
   app.get("/api/projects/:projectId/model-assignments", (c) => {
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
-    return c.json({ assignments: engine.assignments.list(project.id) });
+    const coordinator = engine.assignments.current(project.id, "coordinator");
+    return c.json({
+      assignments: engine.assignments.list(project.id),
+      mode: engine.connector.harnessMode(coordinator?.model),
+    });
   });
 
   app.post("/api/projects/:projectId/model-assignments", async (c) => {

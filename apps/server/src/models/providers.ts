@@ -120,9 +120,13 @@ function modelEntry(
   if (keyEnv !== undefined && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
 
   const apiKey = readModelKey(keyEnv, env);
+  const showOrigin =
+    local && (apiKey === undefined || !base.origin.toLowerCase().includes(apiKey.toLowerCase()));
   const metadata = {
     adapter: adapter.id,
     local,
+    ...(showOrigin ? { localOrigin: base.origin } : {}),
+    ...(keyEnv === undefined ? {} : { credentialEnvName: keyEnv }),
     effort: config.effort ?? adapter.capabilities.reasoningEffort,
     ...(config.price === undefined ? {} : { price: config.price }),
   };
