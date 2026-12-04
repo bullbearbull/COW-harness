@@ -160,6 +160,70 @@ describe("GitHub repo host", () => {
     expect(fetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   });
 
+  it.each([
+    ["timeout", () => new DOMException("Request timed out", "TimeoutError")],
+    ["transport failure", () => new TypeError("Connection lost")],
+    ["unparseable body", () => new Response("incomplete")],
+    ["missing mutation payload", () => json({ data: { updateRefs: null } })],
+  ] as const)("accepts an absent ref after an unknown outcome (%s)", async (_label, response) => {
+    const { adapter, fetch } = host(
+      json({ node_id: "repository-id" }),
+      response(),
+      json({}, { status: 404 }),
+    );
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).resolves.toBeUndefined();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      ROOT,
+      "https://api.github.com/graphql",
+      `${ROOT}/git/ref/heads/cow/change`,
+    ]);
+  });
+
+  it.each([
+    ["GraphQL errors", () => json({ errors: [{ message: "Mutation rejected" }] })],
+    ["HTTP rejection", () => json({ message: "Mutation rejected" }, { status: 403 })],
+  ] as const)("keeps conflict for an absent ref after %s", async (_label, response) => {
+    const { adapter } = host(
+      json({ node_id: "repository-id" }),
+      response(),
+      json({}, { status: 404 }),
+    );
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+  });
+
+  it("requires a GraphQL URL with a custom API URL before issuing requests", () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    expect(
+      () =>
+        new GitHubRepoHost({ token: TOKEN, apiUrl: "https://git.example.invalid/api/v3", fetch }),
+    ).toThrow(
+      expect.objectContaining({
+        error: {
+          code: "invalid_input",
+          message: expect.not.stringContaining(TOKEN),
+          retryable: false,
+        },
+      }),
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("uses the provided GraphQL URL with a custom REST API URL", async () => {
+    const apiUrl = "https://git.example.invalid/api/v3";
+    const graphqlUrl = "https://git.example.invalid/api/graphql";
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(json({ node_id: "repository-id" }))
+      .mockResolvedValueOnce(json({ data: { updateRefs: { clientMutationId: null } } }));
+    const adapter = new GitHubRepoHost({ token: TOKEN, apiUrl, graphqlUrl, fetch });
+    await adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([`${apiUrl}/repos/${REPO}`, graphqlUrl]);
+  });
+
   it("pins comparison to the two heads and translates the returned lists", async () => {
     const files = Array.from({ length: 299 }, (_, index) => ({
       filename: `untouched-${index}`,

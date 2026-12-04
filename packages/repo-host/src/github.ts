@@ -16,6 +16,7 @@ type Method = "GET" | "POST" | "PUT";
 
 const UPDATE_REFS =
   "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+const GITHUB_API = "https://api.github.com";
 
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
 const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
@@ -82,9 +83,13 @@ export class GitHubRepoHost implements RepoHost {
   private readonly fetcher: typeof fetch;
 
   constructor(options: GitHubOptions) {
+    const apiUrl = (options.apiUrl ?? GITHUB_API).replace(/\/+$/, "");
+    if (apiUrl !== GITHUB_API && !options.graphqlUrl?.trim()) {
+      throw new RepoHostError("invalid_input", "A custom GitHub API URL requires a GraphQL URL.");
+    }
     this.token = options.token;
-    this.apiUrl = (options.apiUrl ?? "https://api.github.com").replace(/\/+$/, "");
-    this.graphqlUrl = options.graphqlUrl ?? "https://api.github.com/graphql";
+    this.apiUrl = apiUrl;
+    this.graphqlUrl = options.graphqlUrl ?? `${GITHUB_API}/graphql`;
     this.apiVersion = options.apiVersion ?? "2022-11-28";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetcher = options.fetch ?? globalThis.fetch;
@@ -262,20 +267,28 @@ export class GitHubRepoHost implements RepoHost {
       },
     };
     let detail = "";
+    let outcomeUnknown = true;
     try {
       const response = await this.request(this.graphqlUrl, "POST", {
         query: UPDATE_REFS,
         variables,
       });
+      if (response.status !== 200) outcomeUnknown = false;
       const value = obj(await tryJson(response));
       const errors = value.errors == null ? [] : list(value.errors);
-      if (response.status === 200 && errors.length === 0) return;
-      if (errors.length > 0) detail = this.detail(obj(errors[0]).message);
+      if (errors.length > 0) {
+        outcomeUnknown = false;
+        detail = this.detail(obj(errors[0]).message);
+      } else if (response.status === 200) {
+        obj(obj(value.data).updateRefs);
+        return;
+      }
     } catch (error) {
       if (!(error instanceof RepoHostError)) throw error;
       detail = this.detail(error.message);
     }
     const current = await this.branchHead(input.repo, input.branch);
+    if (current === null && outcomeUnknown) return;
     if (current !== input.sha) throw new RepoHostError("conflict", BRANCH_CHANGED);
     throw new RepoHostError(
       "upstream",
