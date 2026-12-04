@@ -1,0 +1,80 @@
+import { ToolFailure } from "./tools/errors.js";
+
+/**
+ * What the engine core needs from Workers and the repository host. The real
+ * connections (the Worker runner, GitHub) come in later issues; tests use
+ * fakes. A port reports a failure by throwing `ToolFailure` with code
+ * `upstream`, `timeout` or `not_found`.
+ */
+
+export interface WorkerStart {
+  sessionId: string;
+  issueId: string;
+  workerId: string;
+  directive: string;
+  /** null for a session that does not write to a branch (02 P2). */
+  branch: string | null;
+  baseRef: string;
+  /**
+   * For a session that does not write: the issue's paired branch, whose pushed
+   * head the runner checks out detached (04 §5). Absent when the issue has none.
+   */
+  readBranch?: string;
+  /** Set when the issue moves to another Worker (02 P2 handoff). */
+  handoffFrom?: { workerId: string; branch: string };
+}
+
+export interface WorkerGateway {
+  start(request: WorkerStart): Promise<void>;
+  prompt(sessionId: string, text: string): Promise<void>;
+}
+
+export interface PullRequestOpened {
+  number: number;
+  url: string;
+  headSha: string;
+}
+
+export interface RepoHost {
+  openPullRequest(input: {
+    repo: string;
+    head: string;
+    base: string;
+    title: string;
+    body: string;
+  }): Promise<PullRequestOpened>;
+  /** The pull request's head right now (03 §4 re-check before a merge). */
+  pullRequestHead(repo: string, pr: number): Promise<string>;
+  mergePullRequest(input: {
+    repo: string;
+    pr: number;
+    headSha: string;
+    method: "squash";
+  }): Promise<{ sha: string }>;
+  /** The branch's head right now, or null when the branch does not exist. */
+  branchHead(repo: string, branch: string): Promise<string | null>;
+  deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
+}
+
+/** Sends a `message.external` action (03 §4). Optional: without it such cards cannot run. */
+export interface ExternalMessenger {
+  send(input: { channel: string; to: string[]; body: string }): Promise<void>;
+}
+
+/** Stand-ins until the Worker runner and the repository host are connected. */
+export const unconnectedWorkers: WorkerGateway = {
+  start: () => Promise.reject(notConnected("Workers are")),
+  prompt: () => Promise.reject(notConnected("Workers are")),
+};
+
+export const unconnectedRepo: RepoHost = {
+  openPullRequest: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
+  mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
+  branchHead: () => Promise.reject(notConnected("The repository host is")),
+  deleteBranch: () => Promise.reject(notConnected("The repository host is")),
+};
+
+function notConnected(what: string): ToolFailure {
+  return new ToolFailure("upstream", `${what} not connected to this engine yet.`);
+}

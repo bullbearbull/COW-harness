@@ -7,5 +7,20 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.113",
+    "@ai-sdk/openai-compatible": "^3.0.98",
+    "@cow-harness/policy": "workspace:*",
+    "@cow-harness/protocol": "workspace:*",
+    "@hono/node-server": "^2.1.11",
+    "ai": "^7.0.188",
+    "better-sqlite3": "^13.2.0",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.23",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0"
   }
 }

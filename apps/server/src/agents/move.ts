@@ -1,0 +1,92 @@
+import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
+import { jsonSchema, type ToolSet, tool } from "ai";
+import type { Board } from "../board.js";
+import type { EventLog } from "../events/log.js";
+import type { ModelConnector } from "../models/connector.js";
+import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
+import { coordinatorInput, type MoveInput, orchestratorInput } from "./context.js";
+import { TOOL_DESCRIPTIONS } from "./prompts.js";
+
+export interface MoveDeps {
+  log: EventLog;
+  board: Board;
+  tools: ToolRunner;
+  models: ModelConnector;
+  /** Model calls in one move (06 §2: one move is one event in, one answer out). */
+  maxSteps: number;
+}
+
+/**
+ * Runs one move of a Coordinator or Orchestrator: the model reads its input
+ * for one triggering event and calls tools until it stops (02 §2, 06 §2).
+ * Ids are shown and taken as aliases from a table that lives for this move
+ * only. The model connector makes the calls; each call it records is logged
+ * as a `model.turn` with references instead of the prompt text.
+ */
+export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: string) {
+  const agent = deps.board.getActor(agentId);
+  const trigger = deps.log.get(triggerEventId);
+  if (agent === undefined || trigger === undefined) throw new Error("move target disappeared");
+  if (agent.kind !== "coordinator" && agent.kind !== "orchestrator") {
+    throw new Error(`actor kind ${agent.kind} does not make moves`);
+  }
+  const layer: Layer = agent.kind;
+  const projectId = trigger.line.project;
+  const thread = layer === "orchestrator" ? deps.board.threadOfOrchestrator(agent.id) : undefined;
+  if (layer === "orchestrator" && thread === undefined)
+    throw new Error("orchestrator has no thread");
+  const threadId = thread?.id ?? null;
+
+  const aliases = new AliasTable();
+  const input: MoveInput =
+    thread === undefined
+      ? coordinatorInput(deps, projectId, trigger, aliases)
+      : orchestratorInput(deps, thread, agent.id, trigger, aliases);
+
+  const actor = { kind: layer, id: agent.id } as const;
+  const callBase = { agent: actor, layer, projectId, threadId, triggerEventId };
+  const available = new Set<string>(deps.tools.available(layer));
+  const tools: ToolSet = {};
+  for (const definition of toolDefinitions(layer)) {
+    if (!available.has(definition.name)) continue;
+    const { $schema: _dialect, ...parameters } = definition.parameters;
+    tools[definition.name] = tool({
+      description: TOOL_DESCRIPTIONS[definition.name as ToolName],
+      inputSchema: jsonSchema<unknown>(parameters),
+      execute: async (raw: unknown, { toolCallId }: { toolCallId: string }) => {
+        const result = await deps.tools.run(
+          callBase,
+          definition.name,
+          aliases.resolveDeep(raw),
+          toolCallId,
+        );
+        return aliases.aliasDeep(result);
+      },
+    });
+  }
+
+  const turn = (payload: Record<string, unknown>) =>
+    deps.log.append({
+      projectId,
+      threadId,
+      type: "model.turn",
+      actor,
+      trust: "relay",
+      payload: { role: layer, refs: input.refs, ...payload },
+      causedBy: triggerEventId,
+    });
+
+  // A failed run ends the move; what already ran stays in the log, and the
+  // connector records the failure next to the turns so the board can show
+  // that the agent stopped.
+  await deps.models.run({
+    role: layer,
+    system: input.system,
+    prompt: input.prompt,
+    tools,
+    maxSteps: deps.maxSteps,
+    record: (entry) => {
+      turn({ ...entry });
+    },
+  });
+}

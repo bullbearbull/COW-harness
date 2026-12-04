@@ -1,0 +1,179 @@
+import { createHash } from "node:crypto";
+import {
+  type ActorRef,
+  type AnyToolResult,
+  CoordinatorToolName,
+  OrchestratorToolName,
+  type ToolError,
+  ToolInputs,
+} from "@cow-harness/protocol";
+import type { Board } from "../board.js";
+import type { EventLog } from "../events/log.js";
+import { ToolFailure } from "./errors.js";
+
+export type Layer = "coordinator" | "orchestrator";
+export type ToolName = keyof ToolInputs;
+
+/** The agent move a tool call belongs to. */
+export interface ToolCall {
+  agent: ActorRef;
+  layer: Layer;
+  projectId: string;
+  /** The Orchestrator's thread; null for the Coordinator. */
+  threadId: string | null;
+  /** The event that started this move (06 §1 `causedBy`). */
+  triggerEventId: string;
+  /** The `tool.call` event of this call, filled in by the runner. */
+  callEventId: string;
+}
+
+export type ToolHandler<K extends ToolName> = (
+  input: ToolInputs[K],
+  call: ToolCall,
+) => unknown | Promise<unknown>;
+
+export type ToolHandlers = { [K in ToolName]?: ToolHandler<K> };
+
+const LAYER_TOOLS: Record<Layer, readonly string[]> = {
+  coordinator: CoordinatorToolName.options,
+  orchestrator: OrchestratorToolName.options,
+};
+
+/**
+ * Runs one tool call for an agent (02 §7, 03 §6):
+ * layer check → input check → idempotency → handler → `ToolResult`.
+ * The call and its result are both written to the event log (P9). Calls from
+ * one agent run one at a time, so that a step with several tool calls changes
+ * the board in a fixed order and an idempotency key is never raced.
+ */
+export class ToolRunner {
+  readonly #log: EventLog;
+  readonly #board: Board;
+  readonly #handlers: ToolHandlers;
+  readonly #queues = new Map<string, Promise<unknown>>();
+
+  constructor(log: EventLog, board: Board, handlers: ToolHandlers) {
+    this.#log = log;
+    this.#board = board;
+    this.#handlers = handlers;
+  }
+
+  /** The tools a layer may call that this engine implements, in protocol order. */
+  available(layer: Layer): ToolName[] {
+    return LAYER_TOOLS[layer].filter((name) => name in this.#handlers) as ToolName[];
+  }
+
+  run(
+    call: Omit<ToolCall, "callEventId">,
+    tool: string,
+    input: unknown,
+    callId: string,
+  ): Promise<AnyToolResult> {
+    const key = call.agent.id;
+    const previous = this.#queues.get(key) ?? Promise.resolve();
+    const next = previous.then(() => this.#run(call, tool, input, callId));
+    const settled = next.catch(() => undefined);
+    this.#queues.set(key, settled);
+    void settled.then(() => {
+      if (this.#queues.get(key) === settled) this.#queues.delete(key);
+    });
+    return next;
+  }
+
+  async #run(
+    call: Omit<ToolCall, "callEventId">,
+    tool: string,
+    input: unknown,
+    callId: string,
+  ): Promise<AnyToolResult> {
+    const recorded = this.#log.append({
+      projectId: call.projectId,
+      threadId: call.threadId,
+      type: "tool.call",
+      actor: call.agent,
+      trust: "relay",
+      payload: { tool, callId, input: input ?? null },
+      causedBy: call.triggerEventId,
+    });
+    const full: ToolCall = { ...call, callEventId: recorded.id };
+
+    let result: AnyToolResult;
+    try {
+      result = { ok: true, data: await this.#execute(full, tool, input) };
+    } catch (error) {
+      result = { ok: false, error: toToolError(error) };
+    }
+
+    this.#log.append({
+      projectId: call.projectId,
+      threadId: call.threadId,
+      type: "tool.result",
+      actor: call.agent,
+      trust: "relay",
+      payload: { callId, tool, result },
+      causedBy: recorded.id,
+    });
+    return result;
+  }
+
+  async #execute(call: ToolCall, tool: string, raw: unknown): Promise<unknown> {
+    if (!LAYER_TOOLS[call.layer].includes(tool)) {
+      throw new ToolFailure("forbidden", `The ${call.layer} cannot use ${tool}.`);
+    }
+    const handler = this.#handlers[tool as ToolName] as ToolHandler<ToolName> | undefined;
+    if (handler === undefined) {
+      throw new ToolFailure("not_found", `${tool} is not available in this engine yet.`);
+    }
+    const parsed = ToolInputs.shape[tool as ToolName].safeParse(raw);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .slice(0, 5)
+        .map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`)
+        .join("; ");
+      throw new ToolFailure("invalid_input", `Input does not match ${tool}: ${detail}.`);
+    }
+    const input = parsed.data as ToolInputs[ToolName] & { idempotencyKey?: string };
+
+    const key = input.idempotencyKey;
+    if (key === undefined) return await handler(input, call);
+
+    // 03 §6. A repeated key returns the first result instead of acting again.
+    const { idempotencyKey: _ignored, ...rest } = input;
+    const hash = createHash("sha256").update(canonicalJson(rest)).digest("hex");
+    const earlier = this.#board.findIdempotent(call.agent.id, tool, key);
+    if (earlier !== undefined) {
+      if (earlier.inputHash !== hash) {
+        throw new ToolFailure("conflict", "This idempotency key was used with a different input.");
+      }
+      return earlier.result.data;
+    }
+    const data = await handler(input, call);
+    this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
+    return data;
+  }
+}
+
+export function toToolError(error: unknown): ToolError {
+  if (error instanceof ToolFailure) return error.error;
+  // An engine bug or an unexpected port failure. Keep the details in the
+  // server log; the agent only learns that the call failed.
+  console.error("tool call failed", error);
+  return { code: "upstream", message: "The engine could not run this tool.", retryable: false };
+}
+
+/** JSON with object keys sorted, so equal inputs hash the same. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortKeys(value));
+}
+
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, sortKeys((value as Record<string, unknown>)[key])]),
+    );
+  }
+  return value;
+}

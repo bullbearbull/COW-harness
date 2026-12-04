@@ -1,0 +1,238 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { type ErrorCode, MessageKind, ThreadState } from "@cow-harness/protocol";
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { streamSSE } from "hono/streaming";
+import { z } from "zod";
+import type { DecisionRow, ThreadRow } from "../board.js";
+import type { Engine } from "../engine.js";
+import type { StoredEvent } from "../events/log.js";
+import { ToolFailure } from "../tools/errors.js";
+
+/** A person's API token. Agents do not use the HTTP API. */
+export interface ApiToken {
+  token: string;
+  personId: string;
+}
+
+export interface ApiOptions {
+  tokens: ApiToken[];
+  /** How often an idle event stream sends a keep-alive comment. */
+  keepAliveMs?: number;
+}
+
+const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
+  invalid_input: 400,
+  not_found: 404,
+  forbidden: 403,
+  conflict: 409,
+  limit: 429,
+  upstream: 502,
+  timeout: 504,
+};
+
+const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
+const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
+const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
+const PAGE = 500;
+
+type Env = { Variables: { personId: string } };
+
+/**
+ * 05 §6. The HTTP API for people: project chat, threads and their cards,
+ * answering a card, and the event stream (Server-Sent Events, resumable with
+ * `Last-Event-ID`). Every request needs a person's bearer token; what the
+ * request does is then `principal` (02 §4).
+ */
+export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
+  const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
+  const keepAliveMs = options.keepAliveMs ?? 15_000;
+  const app = new Hono<Env>();
+
+  app.onError((error, c) => {
+    if (error instanceof ToolFailure)
+      return c.json({ error: error.error }, STATUS[error.error.code]);
+    if (error instanceof HTTPException) return error.getResponse();
+    console.error("api request failed", error);
+    return c.json(
+      { error: { code: "upstream", message: "The engine failed.", retryable: false } },
+      500,
+    );
+  });
+
+  app.use("/api/*", async (c, next) => {
+    const header = c.req.header("Authorization") ?? "";
+    const match = /^Bearer (\S+)$/.exec(header);
+    const presented = match?.[1] === undefined ? undefined : digest(match[1]);
+    let personId: string | undefined;
+    if (presented !== undefined) {
+      for (const [known, id] of tokens) {
+        if (timingSafeEqual(Buffer.from(known, "hex"), Buffer.from(presented, "hex")))
+          personId = id;
+      }
+    }
+    if (personId === undefined) {
+      return c.json(
+        { error: { code: "forbidden", message: "A valid token is required.", retryable: false } },
+        401,
+      );
+    }
+    c.set("personId", personId);
+    await next();
+  });
+
+  app.post("/api/projects/:projectId/chat", async (c) => {
+    const body = parse(TextBody, await readJson(c.req.raw));
+    const envelope = engine.postChat(c.req.param("projectId"), c.get("personId"), body.text);
+    return c.json({ messageId: envelope.id }, 201);
+  });
+
+  app.get("/api/projects/:projectId/threads", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    const status = c.req.query("status");
+    const parsed = status === undefined ? undefined : parse(ThreadState, status);
+    return c.json({ threads: engine.board.listThreads(project.id, parsed).map(threadView) });
+  });
+
+  app.get("/api/threads/:threadId", (c) => {
+    const thread = engine.threadFor(c.req.param("threadId"), c.get("personId"));
+    const messages = engine.log.list({ threadId: thread.id, types: MESSAGE_TYPES, latest: 100 });
+    return c.json({
+      thread: threadView(thread),
+      decisions: engine.board.listDecisions(thread.id).map(decisionView),
+      messages: messages.map(({ line }) => line.payload),
+    });
+  });
+
+  app.post("/api/threads/:threadId/messages", async (c) => {
+    const body = parse(TextBody, await readJson(c.req.raw));
+    const envelope = engine.postThreadMessage(
+      c.req.param("threadId"),
+      c.get("personId"),
+      body.text,
+    );
+    return c.json({ messageId: envelope.id }, 201);
+  });
+
+  app.post("/api/decisions/:decisionId/answer", async (c) => {
+    const body = parse(AnswerBody, await readJson(c.req.raw));
+    const envelope = engine.answerDecision(
+      c.req.param("decisionId"),
+      c.get("personId"),
+      body.chosen,
+    );
+    return c.json({ messageId: envelope.id }, 201);
+  });
+
+  app.get("/api/projects/:projectId/events", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    const since = c.req.header("Last-Event-ID") ?? c.req.query("since");
+    let after = 0;
+    if (since !== undefined && since !== "") {
+      const known = engine.log.get(since);
+      if (known === undefined || known.line.project !== project.id) {
+        throw new ToolFailure("invalid_input", "The event to resume from is not in this project.");
+      }
+      after = known.seq;
+    }
+
+    return streamSSE(c, async (stream) => {
+      // Subscribe before reading the backlog so nothing falls between the two.
+      const fresh: StoredEvent[] = [];
+      let wake: (() => void) | undefined;
+      const unsubscribe = engine.log.subscribe((stored) => {
+        if (stored.line.project !== project.id) return;
+        fresh.push(stored);
+        wake?.();
+      });
+      stream.onAbort(() => {
+        unsubscribe();
+        wake?.();
+      });
+      const send = async (stored: StoredEvent) => {
+        if (stored.seq <= after) return;
+        await stream.writeSSE({
+          id: stored.line.id,
+          event: stored.line.type,
+          data: JSON.stringify(stored.line),
+        });
+        after = stored.seq;
+      };
+      try {
+        for (;;) {
+          const page = engine.log.list({ projectId: project.id, afterSeq: after, limit: PAGE });
+          for (const stored of page) await send(stored);
+          if (page.length < PAGE) break;
+        }
+        while (!stream.aborted) {
+          while (fresh.length > 0) {
+            const next = fresh.shift();
+            if (next !== undefined) await send(next);
+          }
+          const timedOut = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(true), keepAliveMs);
+            wake = () => {
+              clearTimeout(timer);
+              resolve(false);
+            };
+          });
+          wake = undefined;
+          if (timedOut && !stream.aborted) await stream.write(": keep-alive\n\n");
+        }
+      } finally {
+        unsubscribe();
+      }
+    });
+  });
+
+  return app;
+}
+
+function digest(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    throw new ToolFailure("invalid_input", "The request body is not JSON.");
+  }
+}
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+      .join("; ");
+    throw new ToolFailure("invalid_input", `The request does not match: ${detail}.`);
+  }
+  return parsed.data;
+}
+
+function threadView(thread: ThreadRow) {
+  return {
+    id: thread.id,
+    title: thread.title,
+    goal: thread.goal,
+    status: thread.status,
+    checklist: thread.checklist,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+  };
+}
+
+function decisionView(card: DecisionRow) {
+  return {
+    id: card.id,
+    status: card.status,
+    request: card.request,
+    requestMessageId: card.requestEventId,
+    chosen: card.chosen,
+    answeredAt: card.answeredAt,
+    executedAt: card.executedAt,
+    execution: card.execution,
+  };
+}
