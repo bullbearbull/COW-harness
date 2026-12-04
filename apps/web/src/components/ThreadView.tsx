@@ -1,0 +1,96 @@
+import type { MessageEnvelope } from "@cow-harness/protocol";
+import type { ApiClient } from "../api/client";
+import type { ThreadDetail } from "../api/types";
+import { DecisionCard } from "./DecisionCard";
+import { MessageForm } from "./MessageForm";
+import { ACTOR_LABELS } from "./ProjectChat";
+
+interface Props {
+  detail: ThreadDetail;
+  api: ApiClient;
+  reload: () => Promise<void>;
+}
+
+const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
+
+function messageText(message: MessageEnvelope): string {
+  switch (message.kind) {
+    case "chat.message":
+    case "thread.message":
+    case "thread.note":
+    case "thread.request":
+      return message.body.text;
+    case "thread.open":
+      return message.body.goal;
+    case "thread.report":
+      return `${message.body.outcome}: ${message.body.summary}`;
+    case "checklist.update":
+      return "Checklist updated";
+    case "decision.request":
+      return message.body.question;
+    case "decision.answer":
+      return `Chose option ${message.body.chosen + 1}`;
+    case "decision.close":
+      return `Card withdrawn: ${message.body.reason}`;
+    case "session.event":
+      return `Session activity: ${message.body.activity.type}`;
+  }
+}
+
+export function ThreadView({ detail, api, reload }: Props) {
+  const { thread, decisions, messages } = detail;
+  const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
+
+  return (
+    <section aria-label={thread.title}>
+      <h2>{thread.title}</h2>
+      <p>Status: {thread.status}</p>
+      <p>{thread.goal}</p>
+      {thread.checklist && (
+        <section aria-label="Checklist">
+          <h3>{thread.checklist.title}</h3>
+          <ul>
+            {thread.checklist.steps.map((step, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: duplicate step text is valid and list items have no component state.
+              <li key={`${index}:${step.text}`}>
+                <span role="img" aria-label={step.state}>
+                  {CHECKLIST_MARK[step.state]}
+                </span>{" "}
+                {step.text}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <ol className="messages">
+        {messages.map((message) => {
+          const decision = message.kind === "decision.request" ? cards.get(message.id) : undefined;
+          return (
+            <li key={message.id}>
+              <strong>{ACTOR_LABELS[message.from.kind]}</strong>{" "}
+              <time dateTime={message.ts}>{message.ts}</time>
+              {decision ? (
+                <DecisionCard
+                  decision={decision}
+                  onChoose={async (index) => {
+                    await api.answerDecision(decision.id, index);
+                    await reload();
+                  }}
+                />
+              ) : (
+                <p>{messageText(message)}</p>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <MessageForm
+        label="Thread message"
+        onSend={async (text) => {
+          await api.postThreadMessage(thread.id, text);
+          await reload();
+        }}
+      />
+    </section>
+  );
+}
