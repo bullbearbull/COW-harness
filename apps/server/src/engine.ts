@@ -7,7 +7,7 @@ import {
   RoleSpec,
   ToolError,
 } from "@cow-harness/protocol";
-import { recoverDecisionOutbox } from "./agents/decision-outbox.js";
+import { DecisionAnswerModelUnavailable, recoverDecisionOutbox } from "./agents/decision-outbox.js";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
 import {
@@ -233,17 +233,32 @@ export class Engine {
       assignments: this.assignments,
       maxSteps: options.maxSteps ?? 8,
     };
-    this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
+    let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
+    this.scheduler = new Scheduler(async (agentId, triggerId) => {
+      try {
+        await runMove(moveDeps, agentId, triggerId);
+      } catch (error) {
+        if (
+          !(error instanceof DecisionAnswerModelUnavailable) ||
+          decisionRecovery?.modelUnavailable(triggerId) !== true
+        )
+          throw error;
+      } finally {
+        decisionRecovery?.moveSettled(triggerId);
+      }
+    });
     const router = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20);
     const detachRouter = router.attach(this.log);
-    recoverDecisionOutbox(
-      this.board,
-      this.log,
-      this.messages,
-      router,
-      this.system.id,
-      options.external !== undefined,
-    );
+    decisionRecovery = recoverDecisionOutbox({
+      board: this.board,
+      log: this.log,
+      messages: this.messages,
+      systemActorId: this.system.id,
+      hasExternal: options.external !== undefined,
+      modelReady: (projectId) =>
+        this.connector.isAvailable(this.assignments.forTurn(projectId, "orchestrator").model),
+      route: (stored) => router.route(stored),
+    });
     const detachRecovery =
       finish === undefined
         ? undefined
@@ -267,6 +282,7 @@ export class Engine {
           });
     this.#detach = () => {
       readRecovery.close();
+      decisionRecovery?.close();
       detachRouter();
       detachRecovery?.();
     };

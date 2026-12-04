@@ -5,5 +5,15 @@ previous server image together with the pre-upgrade database backup; do not open
 with the older server. Confirm that no Worker finalization is incomplete before downgrading.
 
 On restart, read Workers that may have entered their runner workspace stay fenced while cleanup is retried.
-A deployment must register an authenticated read-stop handler for those sessions to be released; without
-one the engine keeps the pending marker instead of treating an unverified stop as success.
+For a deployment that supplies a Worker gateway:
+
+1. After creating the Engine and wiring its authenticated Runner client, call
+   `engine.registerRecoveredReadStop(handler)` in the server integration. Do so as part of startup.
+2. The handler must use authenticated Runner transport and confirm that the exact session and issue
+   have stopped (or were authoritatively verified absent). Honor its abort signal and reject on
+   unknown state, timeout, or a failed stop. Do not report success simply because a request was sent.
+3. Without a handler, or when the Runner cannot confirm the stop, inspect the session activity and
+   restore authenticated Runner access before retrying. The slot stays held until recovery is
+   confirmed; do not clear the pending marker by hand.
+
+The stock server entry point does not wire a Worker gateway and rejects all Worker starts.

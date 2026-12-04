@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runMove } from "../src/agents/move.js";
 import { ManualClock } from "../src/clock.js";
 import { BuiltinWorkers, Engine, type EngineOptions } from "../src/engine.js";
+import { ModelConnector } from "../src/models/connector.js";
 import { effectKey } from "../src/repositories/tools.js";
 import { prepareWorkerCall } from "../src/tools/worker-dispatch.js";
 import {
@@ -208,6 +209,13 @@ describe("worker lifecycle recovery", () => {
     expect(disconnected.board.getSession(pending.id)?.state).toBe("pending");
     expect(disconnected.board.getSession(active.id)?.state).toBe("active");
     expect(disconnected.log.list({ types: ["session.read_stop_pending"] })).toHaveLength(2);
+    for (const row of [pending, active]) {
+      expect(
+        disconnected.board.pageActivities(row.id, { includeEphemeral: false, limit: 20 }).rows,
+      ).toContainEqual(
+        expect.objectContaining({ body: expect.stringContaining("no authenticated stop handler") }),
+      );
+    }
     expect(
       (
         await fails({ ...f, engine: disconnected }, call, "worker_prompt", {
@@ -223,7 +231,7 @@ describe("worker lifecycle recovery", () => {
     let pendingAttempts = 0;
     const stopRecoveredRead = vi.fn(async (sessionId: string) => {
       if (sessionId === pending.id) {
-        if (pendingAttempts++ === 0) throw new Error("Fixture stop failed.");
+        if (pendingAttempts++ < 2) throw new Error("Fixture stop failed.");
         await confirmation;
       }
     });
@@ -241,11 +249,19 @@ describe("worker lifecycle recovery", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(stopRecoveredRead).toHaveBeenCalledTimes(3);
     expect(next.board.getSession(pending.id)?.state).toBe("pending");
+    expect(
+      next.board.pageActivities(pending.id, { includeEphemeral: false, limit: 20 }).rows,
+    ).toContainEqual(
+      expect.objectContaining({ body: expect.stringContaining("after repeated attempts") }),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(stopRecoveredRead).toHaveBeenCalledTimes(4);
     confirm();
     await vi.advanceTimersByTimeAsync(0);
     expect(stopRecoveredRead.mock.calls.map(([id]) => id)).toEqual([
       pending.id,
       active.id,
+      pending.id,
       pending.id,
     ]);
     expect(next.board.getSession(pending.id)?.state).toBe("error");
@@ -455,11 +471,58 @@ describe("worker lifecycle recovery", () => {
       code: "upstream",
       message: expect.stringContaining("stored Worker model"),
     });
+    const promptError = await fails(f, call, "worker_prompt", {
+      sessionId: session.id,
+      text: "Use the already assigned model.",
+    });
+    expect(promptError).toMatchObject({
+      code: "upstream",
+      message: expect.stringContaining("stored Worker model"),
+    });
     expect(f.workers.prompted).toHaveLength(0);
     expect(
       f.engine.log.list({ types: ["comment.created", "session.prompt_attempted"] }),
     ).toHaveLength(0);
     expect(f.engine.board.getSession(session.id)?.state).toBe("pending");
+  });
+
+  it("keeps legacy pending reads without runner cancellation and records one operator activity", async () => {
+    const f = setup();
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Legacy read" });
+    const row = f.engine.board.createSession(
+      {
+        issueId: String(issue.id),
+        workerId: f.workerId,
+        roleId: "worker",
+        model: "test-model",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: null,
+        branch: null,
+        writes: false,
+        state: "pending",
+      },
+      { actor: call.agent, trust: "relay", threadId: call.threadId },
+    );
+    const input = { sessionId: row.id, reason: "No longer needed." };
+    expect((await fails(f, call, "worker_cancel", input)).code).toBe("upstream");
+    expect((await fails(f, call, "worker_cancel", input)).code).toBe("upstream");
+    expect(f.engine.board.getSession(row.id)).toMatchObject({
+      state: "pending",
+      finalizedAt: null,
+    });
+    const { rows } = f.engine.board.pageActivities(row.id, { includeEphemeral: false, limit: 20 });
+    expect(
+      rows.filter(
+        (activity) =>
+          activity.type === "error" && activity.body.includes("Operator confirmation required"),
+      ),
+    ).toHaveLength(1);
+    expect(f.engine.log.list({ sessionId: row.id, types: ["session.unstarted_released"] })).toEqual(
+      [],
+    );
   });
 
   it("cancels legacy pending writes only after verifying no workspace or running command", async () => {
@@ -626,6 +689,78 @@ describe("decision answer outbox", () => {
       f.engine.log.list({ types: ["decision.answer_started", "decision.answer_processed"] }),
     ).toHaveLength(0);
   });
+
+  it.each([false, true])(
+    "waits durably for an unavailable recovered decision model (queued race: %s)",
+    async (race) => {
+      const f = await durable();
+      const { call } = await openThread(f);
+      await f.engine.idle();
+      const card = await ok(f, call, "decision_request", {
+        question: "Proceed?",
+        recommended: 0,
+        options: [
+          { label: "Proceed", consequence: "Continue." },
+          { label: "Wait", consequence: "Stop." },
+        ],
+      });
+      const hold = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
+      const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 0);
+      hold.mockRestore();
+      close(f.engine);
+      f.clock.advance(1_000);
+      vi.useFakeTimers();
+      const count = f.model.doGenerateCalls.length;
+      const available = ModelConnector.prototype.isAvailable;
+      let ready = false;
+      let checks = 0;
+      const readiness = vi
+        .spyOn(ModelConnector.prototype, "isAvailable")
+        .mockImplementation(function (this: ModelConnector, name: string) {
+          if (name !== "orchestrator") return available.call(this, name);
+          return ready || (race && checks++ === 0);
+        });
+      const types = ["decision.answer_started", "decision.answer_processed"];
+      const marker = "decision.answer_waiting_on_model";
+
+      const next = new Engine(f.options);
+      open.push(next);
+      await next.idle();
+      expect(f.model.doGenerateCalls).toHaveLength(count);
+      expect(next.log.list({ types })).toHaveLength(0);
+      expect(next.log.list({ types: [marker] }).map(({ line }) => line)).toEqual([
+        expect.objectContaining({
+          causedBy: answer.id,
+          payload: { decisionId: card.decisionId, reason: "model_unavailable" },
+        }),
+      ]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(next.log.list({ types: [marker] })).toHaveLength(1);
+      expect(next.log.list({ types })).toHaveLength(0);
+
+      close(next);
+      await vi.advanceTimersByTimeAsync(30_000);
+      f.clock.advance(1_000);
+      const restarted = new Engine(f.options);
+      open.push(restarted);
+      await restarted.idle();
+      expect(restarted.log.list({ types: [marker] })).toHaveLength(1);
+      expect(restarted.log.list({ types })).toHaveLength(0);
+
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await restarted.idle();
+      expect(f.model.doGenerateCalls).toHaveLength(count + 1);
+      expect(restarted.log.list({ types }).map(({ line }) => [line.type, line.causedBy])).toEqual([
+        ["decision.answer_started", answer.id],
+        ["decision.answer_processed", answer.id],
+      ]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await restarted.idle();
+      expect(f.model.doGenerateCalls).toHaveLength(count + 1);
+      readiness.mockRestore();
+    },
+  );
 
   it("migrates pre-fence answers to processed without waking a model", async () => {
     const f = await unansweredMove("legacy");

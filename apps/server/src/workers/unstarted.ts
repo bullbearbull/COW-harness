@@ -7,31 +7,23 @@ type SessionMeta = ChangeMeta & { projectId: string };
 export type LegacyWriteWorkspaceAbsent = (sessionId: string) => Promise<boolean>;
 
 function pendingProof(log: EventLog, sessionId: string, projectId: string) {
-  const related = log
-    .list({
-      projectId,
-      types: [
-        "session.dispatch_reserved",
-        "session.dispatch_queued",
-        "session.started",
-        "session.preparing",
-        "session.prepared",
-        "session.start_unknown",
-        "session.dispatching",
-        "session.read_runtime_owned",
-      ],
-      limit: Number.MAX_SAFE_INTEGER,
-    })
-    .filter(({ line }) => line.payload.sessionId === sessionId);
-  const reserved = (type: string) =>
-    type === "session.dispatch_reserved" || type === "session.dispatch_queued";
+  const query = { projectId, sessionId, latest: 1 };
   return {
-    legacy: !related.some(({ line }) => reserved(line.type)),
-    unsafe: related.some(
-      ({ line }) =>
-        !reserved(line.type) &&
-        (line.type !== "session.dispatching" || line.payload.external === true),
-    ),
+    legacy:
+      log.list({ ...query, types: ["session.dispatch_reserved", "session.dispatch_queued"] })
+        .length === 0,
+    unsafe:
+      log.list({
+        ...query,
+        types: [
+          "session.started",
+          "session.preparing",
+          "session.prepared",
+          "session.start_unknown",
+          "session.read_runtime_owned",
+        ],
+      }).length > 0 ||
+      log.list({ ...query, types: ["session.dispatching"], externalDispatch: true }).length > 0,
   };
 }
 
@@ -71,9 +63,14 @@ export async function cancelUnstartedWorker(
   row: SessionRow,
   meta: SessionMeta,
   workspaceAbsent: LegacyWriteWorkspaceAbsent | undefined,
+  requireReadDispatchEvidence = false,
 ): Promise<boolean> {
   const proof = pendingProof(log, row.id, meta.projectId);
   if (proof.unsafe || row.state !== "pending" || row.headSha !== null) return false;
+  if (proof.legacy && !row.writes && requireReadDispatchEvidence) {
+    recordReadBlock(board, log, row.id, row.issueId, meta, "legacy_no_cancel_handler");
+    return false;
+  }
   if (!proof.legacy || !row.writes)
     return releaseUnstartedWorker(board, log, row, meta, "canceled");
   if (workspaceAbsent === undefined) return false;
@@ -124,10 +121,8 @@ export type RecoveredReadStop = (
 
 export function isReadStopPending(log: EventLog, projectId: string, sessionId: string): boolean {
   return (
-    log
-      .list({ projectId, types: LOST_READ_EVENTS, limit: Number.MAX_SAFE_INTEGER })
-      .filter(({ line }) => line.payload.sessionId === sessionId)
-      .at(-1)?.line.type === "session.read_stop_pending"
+    log.list({ projectId, sessionId, types: LOST_READ_EVENTS, latest: 1 }).at(-1)?.line.type ===
+    "session.read_stop_pending"
   );
 }
 
@@ -142,14 +137,6 @@ interface PendingRead {
 /** Record the cleanup barrier durably before attempting the authenticated stop port. */
 function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: string): PendingRead[] {
   const pending = new Map<string, PendingRead>();
-  const mayHaveEntered = new Set(
-    log
-      .list({
-        types: ["session.preparing", "session.prepared"],
-        limit: Number.MAX_SAFE_INTEGER,
-      })
-      .map(({ line }) => line.payload.sessionId),
-  );
   for (const { line } of log.list({
     types: ["session.read_runtime_owned"],
     limit: Number.MAX_SAFE_INTEGER,
@@ -186,7 +173,12 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
         workspaceNeverEntered:
           row.state === "pending" &&
           line.payload.workspaceEntryFenced === true &&
-          !mayHaveEntered.has(row.id),
+          log.list({
+            projectId: meta.projectId,
+            sessionId: row.id,
+            types: ["session.preparing", "session.prepared"],
+            latest: 1,
+          }).length === 0,
         meta,
       };
       pending.set(row.id, item);
@@ -200,6 +192,34 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
     });
   }
   return [...pending.values()];
+}
+
+const READ_BLOCK_MESSAGES = {
+  legacy_no_cancel_handler:
+    "Operator confirmation required: this older read session has no dispatch evidence and no runner cancel handler.",
+  no_stop_handler:
+    "Operator confirmation required: the interrupted read session is holding its slot because no authenticated stop handler is registered.",
+  stop_retries_failed:
+    "The interrupted read session is holding its slot because the runner did not confirm a stop after repeated attempts.",
+} as const;
+
+function recordReadBlock(
+  board: Board,
+  log: EventLog,
+  sessionId: string,
+  issueId: string,
+  meta: SessionMeta,
+  reason: keyof typeof READ_BLOCK_MESSAGES,
+): void {
+  log.transaction(() => {
+    const type = `session.read_stop_blocked_${reason}`;
+    if (log.list({ projectId: meta.projectId, sessionId, types: [type], latest: 1 }).length) return;
+    board.addActivity(
+      { sessionId, authorId: meta.actor.id, type: "error", body: READ_BLOCK_MESSAGES[reason] },
+      meta,
+    );
+    log.append({ ...meta, type, payload: { issueId, sessionId, reason } });
+  });
 }
 
 /**
@@ -217,6 +237,7 @@ export function recoverLostReadRuntimes(
   close: () => void;
 } {
   const pending = stageLostReadRuntimes(board, log, systemActorId);
+  const failures = new Map<string, number>();
   const lifetime = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = STOP_BASE_DELAY_MS;
@@ -228,11 +249,19 @@ export function recoverLostReadRuntimes(
       if (lifetime.signal.aborted) return;
       const { sessionId, issueId, meta, previousState, workspaceNeverEntered } = item;
       const availableStop = stop;
-      if (!workspaceNeverEntered && availableStop === undefined) continue;
+      if (!workspaceNeverEntered && availableStop === undefined) {
+        try {
+          recordReadBlock(board, log, sessionId, issueId, meta, "no_stop_handler");
+        } catch {
+          // Activity storage failure must not defeat the admission fence.
+        }
+        continue;
+      }
       let timer: ReturnType<typeof setTimeout> | undefined;
       const attempt = new AbortController();
       const abort = () => attempt.abort();
       lifetime.signal.addEventListener("abort", abort, { once: true });
+      let awaitingStop = !workspaceNeverEntered;
       try {
         if (!workspaceNeverEntered && availableStop !== undefined) {
           const timed = new Promise<never>((_, reject) => {
@@ -254,6 +283,7 @@ export function recoverLostReadRuntimes(
         }
         if (lifetime.signal.aborted) return;
         if (attempt.signal.aborted) throw new Error("Read stop timed out.");
+        awaitingStop = false;
         log.transaction(() => {
           const row = board.getSession(sessionId);
           if (!row || !OPEN_SESSION_STATES.some((state) => state === row.state)) return;
@@ -282,8 +312,20 @@ export function recoverLostReadRuntimes(
           });
         });
         pending.splice(pending.indexOf(item), 1);
+        failures.delete(sessionId);
       } catch {
-        // Retain the durable marker (without logging arbitrary transport errors).
+        // Retain the durable marker; never log arbitrary transport errors.
+        if (!lifetime.signal.aborted && awaitingStop) {
+          const count = (failures.get(sessionId) ?? 0) + 1;
+          failures.set(sessionId, count);
+          if (count >= 2) {
+            try {
+              recordReadBlock(board, log, sessionId, issueId, meta, "stop_retries_failed");
+            } catch {
+              // Keep retrying even if the diagnostic cannot be stored.
+            }
+          }
+        }
       } finally {
         clearTimeout(timer);
         lifetime.signal.removeEventListener("abort", abort);

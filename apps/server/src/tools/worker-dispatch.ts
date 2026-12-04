@@ -102,6 +102,18 @@ export async function dispatchIssueDelegate(dispatch: PreparedDispatch | undefin
   }
 }
 
+export function assertStoredWorkerModel(
+  stored: { model: string | null },
+  modelAvailable: (model: string) => boolean,
+): void {
+  if (stored.model === null || !modelAvailable(stored.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The stored Worker model is unavailable. Check its configuration and credentials.",
+    );
+  }
+}
+
 /** Reserve the session synchronously in the caller's transaction; dispatch after commit. */
 export function prepareWorkerCall(
   deps: WorkerCallDeps,
@@ -191,12 +203,7 @@ export function prepareWorkerCall(
         "The open session of this role belongs to a Worker that no longer holds the role.",
       );
     }
-    if (stored.model === null || !deps.modelAvailable(stored.model)) {
-      throw new ToolFailure(
-        "upstream",
-        "The stored Worker model is unavailable. Check its configuration and credentials.",
-      );
-    }
+    assertStoredWorkerModel(stored, deps.modelAvailable);
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }

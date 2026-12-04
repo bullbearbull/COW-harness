@@ -4,8 +4,8 @@ import type { EventLog, StoredEvent } from "../events/log.js";
 import type { Messages } from "../messages.js";
 import { effectKey, projectRepo } from "../repositories/tools.js";
 import { mergeMethods, projectSettings } from "../settings.js";
+import { ToolFailure } from "../tools/errors.js";
 import { decisionRecord } from "../tools/handlers.js";
-import type { Router } from "./scheduler.js";
 
 function threadClosed(thread: ThreadRow): boolean {
   return ["done", "failed", "stopped"].includes(thread.status);
@@ -47,14 +47,15 @@ export function decisionAnswerFence(
   });
 }
 
-/** Only replay committed owner answers whose orchestrator move has not started. */
-export function recoverDecisionOutbox(
+/** Only consider committed owner answers whose orchestrator move has not started. */
+function inspectDecisionOutbox(
   board: Board,
   log: EventLog,
   messages: Messages,
-  router: Router,
   systemActorId: string,
   hasExternal: boolean,
+  eligible: (stored: StoredEvent) => void,
+  only?: ReadonlySet<string>,
 ): void {
   const answers = log.list({
     types: ["decision.answer_started", "decision.answer_processed"],
@@ -64,10 +65,12 @@ export function recoverDecisionOutbox(
     new Set(answers.filter(({ line }) => line.type === type).map(({ line }) => line.causedBy));
   const started = marked("decision.answer_started");
   const processed = marked("decision.answer_processed");
-  for (const stored of log.list({
-    types: ["message.decision.answer"],
-    limit: Number.MAX_SAFE_INTEGER,
-  })) {
+  const candidates =
+    only === undefined
+      ? log.list({ types: ["message.decision.answer"], limit: Number.MAX_SAFE_INTEGER })
+      : [...only].map((id) => log.get(id));
+  for (const stored of candidates) {
+    if (stored === undefined) continue;
     const { line } = stored;
     if (processed.has(line.id) || line.trust !== "principal" || line.thread === null) continue;
     const parsed = MessageEnvelope.safeParse(line.payload);
@@ -81,6 +84,8 @@ export function recoverDecisionOutbox(
       card?.threadId !== line.thread ||
       thread?.projectId !== line.project ||
       project?.ownerId !== envelope.from.id ||
+      envelope.to.kind !== "orchestrator" ||
+      envelope.to.id !== thread.orchestratorId ||
       card.answeredBy !== envelope.from.id ||
       card.chosen !== envelope.body.chosen
     )
@@ -164,6 +169,113 @@ export function recoverDecisionOutbox(
       close("thread_closed");
       continue;
     }
-    router.route(stored);
+    eligible(stored);
   }
+}
+
+/** Model readiness failed before an answer acquired the durable dispatch fence. */
+export class DecisionAnswerModelUnavailable extends ToolFailure {
+  constructor() {
+    super(
+      "conflict",
+      "The assigned model is unavailable; the decision answer was not started.",
+      true,
+    );
+  }
+}
+
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+const WAITING = "decision.answer_waiting_on_model";
+
+export function recoverDecisionOutbox(options: {
+  board: Board;
+  log: EventLog;
+  messages: Messages;
+  systemActorId: string;
+  hasExternal: boolean;
+  modelReady: (projectId: string) => boolean;
+  route: (stored: StoredEvent) => void;
+}) {
+  const { board, log, messages, systemActorId, hasExternal, modelReady, route } = options;
+  const waiting = new Set<string>();
+  const inFlight = new Set<string>();
+  const marked = new Set(
+    log.list({ types: [WAITING], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => line.causedBy),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let delay = RETRY_BASE_MS;
+  let closed = false;
+
+  const hold = ({ line }: StoredEvent) => {
+    if (marked.has(line.id)) {
+      waiting.add(line.id);
+      return;
+    }
+    const parsed = MessageEnvelope.safeParse(line.payload);
+    if (!parsed.success || parsed.data.kind !== "decision.answer") return;
+    log.append({
+      projectId: line.project,
+      threadId: line.thread,
+      actor: { kind: "system", id: systemActorId },
+      trust: "relay",
+      type: WAITING,
+      payload: { decisionId: parsed.data.body.decisionId, reason: "model_unavailable" },
+      causedBy: line.id,
+    });
+    marked.add(line.id);
+    waiting.add(line.id);
+  };
+
+  const enqueue = (stored: StoredEvent) => {
+    const id = stored.line.id;
+    if (inFlight.has(id)) return;
+    if (!modelReady(stored.line.project)) {
+      hold(stored);
+      return;
+    }
+    inFlight.add(id);
+    route(stored);
+  };
+
+  function arm() {
+    if (closed || timer !== undefined || waiting.size === 0) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const pending = new Set(waiting);
+      waiting.clear();
+      try {
+        inspectDecisionOutbox(board, log, messages, systemActorId, hasExternal, enqueue, pending);
+      } catch {
+        for (const id of pending) if (!inFlight.has(id)) waiting.add(id);
+        console.error("Decision answer recovery remains pending.");
+      }
+      arm();
+    }, delay);
+    timer.unref();
+    delay = Math.min(delay * 2, RETRY_MAX_MS);
+  }
+
+  inspectDecisionOutbox(board, log, messages, systemActorId, hasExternal, enqueue);
+  arm();
+  return {
+    modelUnavailable(triggerId: string): boolean {
+      if (closed || !inFlight.has(triggerId)) return false;
+      const stored = log.get(triggerId);
+      if (stored === undefined) return false;
+      hold(stored);
+      arm();
+      return true;
+    },
+    moveSettled(triggerId: string): void {
+      inFlight.delete(triggerId);
+      if (waiting.size === 0 && inFlight.size === 0) delay = RETRY_BASE_MS;
+    },
+    close(): void {
+      closed = true;
+      clearTimeout(timer);
+      waiting.clear();
+      inFlight.clear();
+    },
+  };
 }

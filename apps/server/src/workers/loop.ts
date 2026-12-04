@@ -111,6 +111,9 @@ interface Runtime {
   deadline?: Deadline;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
+  terminalCommitted?: boolean;
+  latePreparationDiscarded?: Outcome["kind"];
+  lateFinalization?: Promise<void>;
   spec?: RoleSpec;
   history: ModelMessage[];
   prompts: ModelMessage[];
@@ -531,29 +534,48 @@ export class BuiltinWorkers implements WorkerGateway {
       void confirmation
         .then(async () => {
           this.#event(session, "session.prepare_discarded", { outcome, late: true });
-          if (!session.writes || this.#deps.finalizer === undefined) return;
+          session.latePreparationDiscarded = outcome;
           await session.finishing?.catch(() => undefined);
-          await withCleanupDeadline(
-            this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
-            new ToolFailure("timeout", "The late Worker finalization did not finish in time."),
-            async (signal) => {
-              const finalizer = this.#deps.finalizer;
-              if (finalizer === undefined) return;
-              await finalizer.finalize(
-                session.row.id,
-                outcome === "canceled" ? "canceled" : "error",
-                { preparationDiscarded: true, signal, deferRelease: true },
-              );
-              signal.throwIfAborted();
-              this.#deps.board.finalizeSession(session.row.id, this.#meta(session));
-            },
-          );
+          await this.#releaseAfterLateDiscard(session);
         })
         .catch(() => {
           console.error("Could not confirm a late Worker preparation discard.");
         });
       throw error;
     }
+  }
+
+  async #releaseAfterLateDiscard(session: Runtime): Promise<void> {
+    const { finalizer, board } = this.#deps;
+    const outcome = session.latePreparationDiscarded;
+    // A durable discard proves that preparation stopped. It cannot substitute
+    // for the separate terminal transaction that records this Worker's outcome.
+    if (
+      !session.writes ||
+      finalizer === undefined ||
+      outcome === undefined ||
+      !session.terminalCommitted ||
+      session.terminal?.finalized === true ||
+      session.lateFinalization !== undefined
+    )
+      return;
+    session.lateFinalization = withCleanupDeadline(
+      this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
+      new ToolFailure("timeout", "The late Worker finalization did not finish in time."),
+      async (signal) => {
+        await abortable(
+          finalizer.finalize(session.row.id, outcome === "canceled" ? "canceled" : "error", {
+            preparationDiscarded: true,
+            signal,
+            deferRelease: true,
+          }),
+          signal,
+        );
+        signal.throwIfAborted();
+        board.finalizeSession(session.row.id, this.#meta(session));
+      },
+    );
+    await session.lateFinalization;
   }
 
   async #generate(
@@ -838,6 +860,8 @@ export class BuiltinWorkers implements WorkerGateway {
         board.updateFinish(session.row.id, { retainOnly: true });
       }
     } catch (cause) {
+      // A subsequent stop failure must not hide a failed correction from recovery.
+      board.updateFinish(session.row.id, { retainOnly: true });
       failure = { cause };
     } finally {
       removePrompt(session.prompts, prompt);
@@ -854,10 +878,7 @@ export class BuiltinWorkers implements WorkerGateway {
       throw new RepairCleanupFailure();
     }
     if (retainOnly) return "retain_only";
-    if (failure !== undefined) {
-      board.updateFinish(session.row.id, { retainOnly: true });
-      throw failure.cause;
-    }
+    if (failure !== undefined) throw failure.cause;
     return undefined;
   }
 
@@ -1016,7 +1037,11 @@ export class BuiltinWorkers implements WorkerGateway {
         await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
       }
     }
+    session.terminalCommitted = true;
     this.#runs.delete(session.row.id);
+    void this.#releaseAfterLateDiscard(session).catch(() => {
+      console.error("Could not finalize after the confirmed late Worker discard.");
+    });
     if (terminal.outcome.kind === "canceled" && terminal.cleanupError !== undefined) {
       throw terminal.cleanupError;
     }

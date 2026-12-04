@@ -68,7 +68,11 @@ import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
-import { prepareWorkerCall, type WorkerResume } from "./worker-dispatch.js";
+import {
+  assertStoredWorkerModel,
+  prepareWorkerCall,
+  type WorkerResume,
+} from "./worker-dispatch.js";
 
 const UNKNOWN_EFFECT = "The first attempt's result is unknown. Reconcile it before retrying.";
 
@@ -836,9 +840,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     },
 
     worker_prompt: async (input, call) => {
+      const initial = ownSession(input.sessionId, call);
+      await deps.workerReady?.(initial.issueId);
       const session = ownSession(input.sessionId, call);
-      await deps.workerReady?.(session.issueId);
-      ownSession(input.sessionId, call);
       if (isReadStopPending(log, call.projectId, session.id)) {
         throw new ToolFailure(
           "conflict",
@@ -847,9 +851,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }
       if (input.text.trim() === "")
         throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
-      if (!OPEN_SESSION_STATES.some((state) => state === board.getSession(session.id)?.state)) {
+      if (!OPEN_SESSION_STATES.some((state) => state === session.state)) {
         throw new ToolFailure("conflict", "The Worker session is closed.");
       }
+      assertStoredWorkerModel(session, deps.modelAvailable);
       await deps.workers.prompt(session.id, input.text);
       return { sessionId: session.id };
     },
@@ -877,6 +882,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             projectId: call.projectId,
           },
           deps.legacyWriteWorkspaceAbsent,
+          true,
         ))
       ) {
         throw new ToolFailure(

@@ -6,7 +6,7 @@ import {
   type ThreadId,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
@@ -35,6 +35,10 @@ export interface EventQuery {
   projectId?: string;
   threadId?: string;
   types?: string[];
+  /** Only events with a matching top-level session identifier. */
+  sessionId?: string;
+  /** Only events whose dispatch explicitly targeted an external gateway. */
+  externalDispatch?: true;
   afterSeq?: number;
   /** Only events before this position, for history up to a triggering event. */
   beforeSeq?: number;
@@ -129,6 +133,10 @@ export class EventLog {
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (query.sessionId !== undefined)
+      conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
+    if (query.externalDispatch)
+      conditions.push(sql`json_type(${event.payload}, '$.external') = 'true'`);
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
     if (query.beforeSeq !== undefined) conditions.push(lt(event.seq, query.beforeSeq));
     const where = and(...conditions);
