@@ -8,7 +8,7 @@ import {
   providerBaseURL,
 } from "./adapters.js";
 import { validatePaygoConfig } from "./paygo.js";
-import { checkPaygoResponse } from "./paygo-errors.js";
+import { checkPaygoResponse, PaygoFailure } from "./paygo-errors.js";
 
 const ModelList = z.object({
   data: z.array(z.object({ id: z.string().min(1) })),
@@ -92,7 +92,8 @@ export async function discoverModels(
       endpoint.searchParams.set("after_id", list.last_id);
     }
     throw new Error("too many model list pages");
-  } catch {
+  } catch (error) {
+    if (error instanceof PaygoFailure) throw error;
     throw unavailable();
   }
 }

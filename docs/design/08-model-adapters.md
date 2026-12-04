@@ -42,7 +42,7 @@ llama.cpp의 최신 공식 서버 기본 포트는 `9931`이다. 예전 빌드�
 | StepFun | 양쪽: `step-5`는 low / medium / high / max. `step-5-preview`, `step-3.7-flash`는 low / medium / high / high. `step-3.5-flash-2603`은 low / high / high / high. `step-3.5-flash`는 미전송. Chat에는 지원 계열의 문서화된 `deepseek-style` 추론 응답을 사용한다. | 다섯 모델의 Chat에서 `json_object`, `json_schema`를 사용한다. Messages에는 최종 출력 스키마 명세가 없다. [JSON 모드 및 스키마](https://platform.stepfun.ai/docs/en/guides/developer/json-mode) |
 | QwenCloud | `qwen4-max`는 low / high / high / xhigh, `qwen3.8-max`·`qwen3.8-flash`는 low / medium / xhigh / xhigh. Kimi·GLM·DeepSeek는 지원이 명시된 ID와 해당 프로토콜의 단계로 변환한다. `thinking_budget`을 동시에 보내지 않는다. [Chat 단계와 예외](https://docs.qwencloud.com/api-reference/chat/openai-chat) · [Messages 단계와 예외](https://docs.qwencloud.com/api-reference/chat/anthropic) | 공개 명세에 있는 모델만 Chat `response_format` 또는 Messages `output_config.format`을 사용한다. Messages에서 문서화된 엄격 스키마만 켜며, 비엄격 대체 동작에 의존하지 않는다. [Chat 구조화 출력](https://docs.qwencloud.com/developer-guides/text-generation/structured-output) · [Messages 구조화 출력](https://docs.qwencloud.com/api-reference/chat/anthropic) |
 
-스키마 미지원 응답을 스키마를 강제할 수 있는 응답으로 취급하지 않는다. JSON Object 모드에서는 형식만 요청하며 필드 검증은 클라이언트 역할이다. Messages에서 앱이 출력 한도를 따로 요청하지 않으면 SDK가 낯선 모델에 적용하는 기본값 4,096 토큰을 사용한다. 이 값은 공급자의 최대 모델 한도가 아니다.
+스키마 미지원 응답을 스키마를 강제할 수 있는 응답으로 취급하지 않는다. JSON Object 모드에서는 형식을 요청하고, 스키마가 지정된 경우 JSON Schema를 지시문에 넣는다. 이는 필드를 강제하지 않으므로 검증은 클라이언트 역할이다. Messages에서 앱이 출력 한도를 따로 요청하지 않으면 SDK가 낯선 모델에 적용하는 기본값 4,096 토큰을 사용한다. 이 값은 공급자의 최대 모델 한도가 아니다.
 
 ### 사용량과 오류
 
@@ -55,7 +55,7 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 | StepFun | HTTP 401 | HTTP 429 | HTTP 402는 잔액 부족. 입력 문맥 길이 전용 코드는 공개 오류표에 없어 일반 400 오류와 구분하지 않는다. 출력 잘림은 완료 이유로만 확인한다. [공식 오류표](https://platform.stepfun.ai/docs/en/api-reference/error-codes) |
 | QwenCloud | HTTP 401/403, `InvalidApiKey`·`invalid_api_key` | HTTP 429, `Throttling.RateQuota`·`Throttling.AllocationQuota` | `Arrearage`·`isv.OUT_OF_SERVICE`는 잔액 문제, `insufficient_quota`는 사용 한도, `context_length_exceeded`는 입력 초과. [공식 오류표](https://docs.qwencloud.com/api-reference/preparation/error-messages) |
 
-키가 없으면 환경 변수 이름만 알려주고 요청하지 않는다. 알려진 오류는 실제 HTTP 상태와 구분 가능한 안내 문구를 남긴다. 잔액·할당량·입력 문제는 자동 재시도하지 않는다. 키나 공급자의 원문 오류 본문을 정규화된 오류에 실어 보내지 않는다. 스트리밍 도중에는 공급자가 보고한 완료 이유를 사용하며 HTTP 오류 코드가 없는 이벤트에 잔액·한도 상태를 추정하지 않는다.
+키가 없으면 환경 변수 이름만 알려주고 요청하지 않는다. 모델 목록 조회와 생성에서 분류된 오류는 실제 HTTP 상태와 정리된 안내 문구를 남긴다. 응답 본문이 64 KiB를 넘으면 별도 분류를 건너뛰고 원래 응답을 그대로 처리한다. 잔액·할당량·입력 문제는 자동 재시도하지 않는다. 키나 공급자의 원문 오류 본문을 정규화된 오류에 실어 보내지 않는다. 스트리밍 도중에는 공급자가 보고한 완료 이유를 사용하며 HTTP 오류 코드가 없는 이벤트에 잔액·한도 상태를 추정하지 않는다.
 
 ## 설정과 비밀값
 
@@ -82,7 +82,7 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 
 `fixtures/providers/`의 JSON은 문서의 응답 형식을 본떠 만든 예시다. 테스트는 가짜 응답으로 단일·복수 도구 호출과 결과 연결, 스트리밍 조각과 캐시 사용량, 단계·형식의 전송 또는 생략, 오류 구분과 모델 목록을 확인한다. 실제 서버의 모델별 도구 품질, 추론 동작, 스트리밍 호환성과 인증 성공은 이 테스트로 확인하지 않는다. 실제 키를 쓰는 연결 확인은 아래 라이브 명령으로 분리한다.
 
-호환성 매트릭스는 15개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
+호환성 매트릭스는 15개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
 
 실패했다고 프로토콜이나 모델을 바꾸지 않는다. 명시한 대체 모델은 Orchestrator가 허용한 정책 및 기존 대체 조건을 모두 충족할 때만 사용한다.
 

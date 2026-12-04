@@ -125,13 +125,20 @@ export function paygoModel(options: PaygoModelOptions) {
               },
             };
 
-          const needsJsonInstruction =
-            json && (output === "json_object" || format.schema === undefined);
+          const jsonInstruction =
+            json && (output === "json_object" || format.schema === undefined)
+              ? format.schema === undefined
+                ? "Return a JSON object."
+                : `Return a JSON object. Match this JSON Schema:\n${JSON.stringify(format.schema)}`
+              : undefined;
           return {
             ...plain,
-            ...(needsJsonInstruction
-              ? { prompt: [{ role: "system", content: "Return a JSON object." }, ...plain.prompt] }
+            ...(json && output === "json_object" && format.schema !== undefined
+              ? { responseFormat: { type: "json" as const } }
               : {}),
+            ...(jsonInstruction === undefined
+              ? {}
+              : { prompt: [{ role: "system", content: jsonInstruction }, ...plain.prompt] }),
             ...(effort === undefined
               ? {}
               : { providerOptions: { [name]: { reasoningEffort: effort } } }),

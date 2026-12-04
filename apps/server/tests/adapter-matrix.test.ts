@@ -178,6 +178,18 @@ describe.each(Object.entries(cases))(
         expect(body?.response_format).toMatchObject({
           type: json === "lowered" ? "json_object" : "json_schema",
         });
+        if (id === "zai" && json === "lowered") {
+          expect(body?.response_format).toEqual({ type: "json_object" });
+          const messages = body?.messages as Array<{ role: string; content: string }>;
+          const marker = "Match this JSON Schema:\n";
+          const instruction = messages.find(
+            (message) => message.role === "system" && message.content.includes(marker),
+          );
+          expect(instruction).toBeDefined();
+          expect(JSON.parse(instruction?.content.split(marker)[1] ?? "null")).toEqual(
+            schema.jsonSchema,
+          );
+        }
       }
     });
 
