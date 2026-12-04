@@ -14,9 +14,13 @@
 4. Check both services with
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps`.
    The server's `/api/health` and the runner's `/v1/health` are independent
-   liveness checks. The runner health endpoint is used inside its container;
-   there is no runner port on the host. The server starts after the runner is
-   healthy, but an engine-to-runner call is not wired or tested by these checks.
+   liveness checks. The server also probes the runner with a two-second
+   limit at startup. Under `runner` in `/api/health`, `ready` reports the
+   startup probe and whether the runner advertises guarded detached reads.
+   `unavailable` reports a bounded failure reason without blocking server
+   startup. This public probe does not test the runner token. The `web`
+   field reports `api_only` if the built UI is missing or cannot be read.
+   There is no runner port on the host.
 
 ## Network and repository access
 
@@ -28,24 +32,44 @@ of its named volume. The runner receives no provider credentials or repository
 tokens; its token is the only secret passed to it.
 
 The internal endpoint `COW_RUNNER_URL=http://runner:8788` is plain HTTP. Both
-services receive the same `COW_RUNNER_TOKEN`. The server does not yet use these
-settings; connector wiring and the owner's decision on internal TLS are
-pending. Keep both ports off public interfaces unless a corresponding access
-design has been approved. For the UI/API, use a TLS-terminating proxy before
-exposing the loopback service beyond its host.
+services receive the same `COW_RUNNER_TOKEN`. Compose opts both sides into
+non-loopback HTTP with `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose,
+set the runner URL and token together or omit both, and prefer HTTPS for a
+remote link. Keep both ports off public interfaces unless a corresponding
+access design has been approved. For the UI/API, use a TLS-terminating proxy
+before exposing the loopback service beyond its host.
 
-The runner currently initializes a local bare repository and prepares a
-worktree only after the requested start commit exists locally. Its HTTP API
-does not clone, fetch, push, or accept an inbound bundle. The preparer must
-seed the bare repository inside the runner volume, for example from a
-trusted local bundle; a runner distribution/transport endpoint is not part of
-this package. The intended production flow leaves upstream fetches, credentials
-and pushes on the server/engine side. No runner internet route is needed to
-initialize or check an already seeded workspace. External downloads during a
-project's setup are separate; prefer prebuilt or offline inputs. If outbound
-access is approved, use a separate, restricted egress network or proxy in a
-deployment override rather than changing the default internal link.
+To select a repository host, set `COW_REPO_HOST=github` or `local-git` and
+`COW_REPO_OWNER` and `COW_REPO_NAME` for a single repository. GitHub needs
+`COW_GITHUB_TOKEN` in the server environment only. It accepts an optional
+HTTPS `COW_GITHUB_API_URL` without embedded credentials. Local Git needs an
+absolute `COW_LOCAL_GIT_DIR` pointing to a mounted Git directory inside the
+server; use a read-only mount. This mode cannot publish branches, delete
+branches, or open or merge pull requests. Omitting `COW_REPO_HOST` leaves the
+repository host disconnected. A new project receives the configured repository
+name; startup does not change an existing project's repository.
+
+A read-only Worker can use a clean detached checkout that a trusted operator
+has already provisioned for that issue inside the runner volume. It must match
+the branch head returned by the repository host, and must have no changes,
+untracked files, or ignored files. Prepare it before dispatch. Keep this runner exclusive to the engine and trusted
+provisioner, and do not make administrative changes while an issue is
+being read. The adapter never creates, resets, or
+removes that checkout. It admits no command, commit, or file-write tools.
+The runner HTTP API does not clone, fetch, push, or exchange bundles.
+`COW_WORKER_WRITES` defaults to off; setting it to `1` still refuses write
+sessions until the runner supports cancelable preparation, exact session
+ownership, independent process verification, and archive-based finalization.
+
+Prefer prebuilt or offline inputs. If outbound access is approved, use a
+separate, restricted egress network or proxy in a deployment override rather
+than changing the default internal link.
 
 The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
+
+Before rolling back the engine, reconcile all unresolved claims for decision
+effects with their external outcomes. An older engine cannot open the new
+schema; to roll back, restore a compatible database backup from before the
+upgrade. Do not point the older engine at the upgraded volume.

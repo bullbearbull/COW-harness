@@ -1,0 +1,286 @@
+import { validateBranch, validateSha } from "../../../../packages/repo-host/src/names.js";
+import { RunnerClient } from "../../../runner/src/client.js";
+import { RunnerError } from "../../../runner/src/errors.js";
+import type { Board } from "../board.js";
+import type { RepoHost } from "../ports.js";
+import { hostCall, projectRepo } from "../repositories/tools.js";
+import { projectSettings } from "../settings.js";
+import { ToolFailure } from "../tools/errors.js";
+import type { WorkerToolName } from "./tools.js";
+import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
+
+type Environment = Readonly<Record<string, string | undefined>>;
+const HEALTH_MS = 2_000;
+const READ_MS = 10_000;
+const READ_TOOLS = new Set<WorkerToolName>([
+  "read_file",
+  "list_dir",
+  "search_code",
+  "git_status",
+  "git_diff",
+  "git_log",
+]);
+
+export type RunnerHealth =
+  | { status: "not_configured" }
+  | { status: "ready"; readOnlyWorkspaces: boolean }
+  | { status: "unavailable"; reason: "timeout" | "probe_failed" };
+
+type Scope = { issueId: string; head?: string };
+
+export function configureRunner(env: Environment, fetch?: typeof globalThis.fetch) {
+  const writes = flag(env, "COW_WORKER_WRITES");
+  const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
+  const baseUrl = env.COW_RUNNER_URL;
+  const token = env.COW_RUNNER_TOKEN;
+  if (!baseUrl && !token) return { client: undefined, probe: undefined, writes };
+  if (!baseUrl || !token) {
+    throw new Error("COW_RUNNER_URL and COW_RUNNER_TOKEN must be set together.");
+  }
+  if (!/^[!-~]{24,}$/u.test(token)) {
+    throw new Error("COW_RUNNER_TOKEN must be at least 24 visible ASCII characters.");
+  }
+  const options = { baseUrl, token, allowPrivateNetwork, fetch };
+  try {
+    const client = new RunnerClient({ ...options, timeoutMs: READ_MS });
+    const health = new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
+    return { client, probe: () => probeRunner(health), writes };
+  } catch {
+    throw new Error(
+      "COW_RUNNER_URL must be a valid HTTP(S) runner address; non-loopback HTTP requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1.",
+    );
+  }
+}
+
+function flag(env: Environment, key: string): boolean {
+  const value = env[key];
+  if (value === undefined || value === "" || value === "0") return false;
+  if (value === "1") return true;
+  throw new Error(`${key} must be 0 or 1.`);
+}
+
+export async function probeRunner(
+  runner: Pick<RunnerClient, "health">,
+  timeoutMs = HEALTH_MS,
+): Promise<RunnerHealth> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const health = await Promise.race([
+      Promise.resolve().then(() => runner.health()),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new RunnerError("timeout", "Runner probe timed out.")),
+          timeoutMs,
+        );
+      }),
+    ]);
+    if (health.ok !== true) return { status: "unavailable", reason: "probe_failed" };
+    return { status: "ready", readOnlyWorkspaces: health.readOnlyDetachedHead === true };
+  } catch (error) {
+    // Neither a transport exception nor upstream message is safe to log.
+    return {
+      status: "unavailable",
+      reason:
+        error instanceof RunnerError && error.error.code === "timeout" ? "timeout" : "probe_failed",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function requireReadOnlyWorker(writes: boolean, enabled: boolean): void {
+  if (writes) {
+    throw new ToolFailure(
+      "forbidden",
+      enabled
+        ? "Worker writes cannot start: the runner does not support cancelable session-owned preparation and verified process and archive finalization."
+        : "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+    );
+  }
+}
+
+function checkSession(sessionId: string): void {
+  if (!/^ses_[0-9A-Za-z]{1,64}$/u.test(sessionId)) {
+    throw new ToolFailure("invalid_input", "Invalid Worker session ID.");
+  }
+}
+
+async function readRunner<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    // Runner responses are not trusted to relay arbitrary data to the engine.
+    if (error instanceof RunnerError) {
+      const code = error.error.code;
+      if (code === "conflict" || code === "not_found") {
+        throw new ToolFailure(
+          code,
+          "The required clean detached runner checkout is not available.",
+        );
+      }
+      if (code === "timeout") {
+        throw new ToolFailure(code, "The runner read timed out.", true);
+      }
+      if (code === "invalid_input" || code === "forbidden" || code === "limit") {
+        throw new ToolFailure(code, "The runner refused the read.", error.error.retryable);
+      }
+    }
+    throw new ToolFailure("upstream", "The runner did not confirm the read.", true);
+  }
+}
+
+/** An existing read-only checkout is borrowed, never created, moved or removed. */
+export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
+  readonly #sessions = new Map<string, Scope>();
+  readonly #client: Pick<RunnerClient, "call">;
+  readonly #readHead: (input: WorkspacePrepare) => Promise<string>;
+  readonly #probe: () => Promise<RunnerHealth>;
+
+  constructor(options: {
+    client: Pick<RunnerClient, "call">;
+    readHead: (input: WorkspacePrepare) => Promise<string>;
+    probe: () => Promise<RunnerHealth>;
+  }) {
+    this.#client = options.client;
+    this.#readHead = options.readHead;
+    this.#probe = options.probe;
+  }
+
+  async prepare(input: WorkspacePrepare, signal: AbortSignal): Promise<{ head: string }> {
+    checkSession(input.sessionId);
+    if (!/^iss_[0-9A-Za-z]{1,64}$/u.test(input.issueId)) {
+      throw new ToolFailure("invalid_input", "Invalid Worker issue ID.");
+    }
+    if (
+      input.branch !== null ||
+      input.resumeFrom !== undefined ||
+      (input.unpushedRefs?.length ?? 0) !== 0
+    ) {
+      throw new ToolFailure(
+        "forbidden",
+        "The runner adapter cannot prepare or restore a writable workspace.",
+      );
+    }
+    if (this.#sessions.has(input.sessionId)) {
+      throw new ToolFailure("conflict", "The Worker already has a runner checkout.");
+    }
+    signal.throwIfAborted();
+    const scope: Scope = { issueId: input.issueId };
+    this.#sessions.set(input.sessionId, scope);
+    const check = () => {
+      signal.throwIfAborted();
+      if (this.#sessions.get(input.sessionId) !== scope) {
+        throw new ToolFailure(
+          "conflict",
+          "The runner checkout is no longer reserved for this session.",
+        );
+      }
+    };
+    try {
+      const health = await this.#probe();
+      check();
+      if (health.status !== "ready" || !health.readOnlyWorkspaces) {
+        throw new ToolFailure("upstream", "The runner cannot verify detached read-only checkouts.");
+      }
+      const head = await this.#readHead(input);
+      check();
+      try {
+        validateSha(head);
+      } catch {
+        throw new ToolFailure("upstream", "The repository did not return an exact commit.");
+      }
+      // The guard and read execute together on the runner. Require a proof even
+      // after the health check, e.g. if the runner was downgraded meanwhile.
+      await readRunner(() =>
+        this.#client.call({
+          issueId: input.issueId,
+          sessionId: input.sessionId,
+          tool: "git_status",
+          input: {},
+          expectedDetachedHead: head,
+        }),
+      );
+      check();
+      scope.head = head;
+      return { head };
+    } catch (error) {
+      if (this.#sessions.get(input.sessionId) === scope) this.#sessions.delete(input.sessionId);
+      throw error;
+    }
+  }
+
+  async discardPreparation(sessionId: string): Promise<void> {
+    checkSession(sessionId);
+    // Invalidate an in-flight, read-only borrow. No remote preparation was
+    // started, so there is no issue-scoped workspace to reset or remove.
+    this.#sessions.delete(sessionId);
+  }
+
+  async stopAll(sessionId: string): Promise<{ stopped: number }> {
+    await this.discardPreparation(sessionId);
+    // No tools that spawn tracked processes are admitted by this adapter.
+    // The Worker loop still waits for its pending read to settle.
+    return { stopped: 0 };
+  }
+
+  async call(sessionId: string, tool: WorkerToolName, input: unknown): Promise<unknown> {
+    checkSession(sessionId);
+    if (!READ_TOOLS.has(tool)) {
+      throw new ToolFailure("forbidden", "This runner checkout is read-only.");
+    }
+    const scope = this.#sessions.get(sessionId);
+    if (scope?.head === undefined) {
+      throw new ToolFailure("conflict", "The Worker has no verified runner checkout.");
+    }
+    const { result } = await readRunner(() =>
+      this.#client.call({
+        issueId: scope.issueId,
+        sessionId,
+        tool,
+        input,
+        expectedDetachedHead: scope.head,
+      }),
+    );
+    if (this.#sessions.get(sessionId) !== scope) {
+      throw new ToolFailure("conflict", "The Worker no longer owns this read checkout.");
+    }
+    return result;
+  }
+}
+
+export async function resolveReadHead(
+  board: Board,
+  repo: RepoHost,
+  input: WorkspacePrepare,
+): Promise<string> {
+  const session = board.getSession(input.sessionId);
+  const issue = board.getIssue(input.issueId);
+  const project = issue === undefined ? undefined : board.getProject(issue.projectId);
+  if (
+    session?.issueId !== input.issueId ||
+    session.writes ||
+    session.branch !== null ||
+    issue === undefined ||
+    project === undefined
+  ) {
+    throw new ToolFailure(
+      "forbidden",
+      "The runner checkout does not match the read-only Worker session.",
+    );
+  }
+  const settings = projectSettings(project);
+  const base = settings.baseBranch ?? "main";
+  if (input.baseRef !== base || (input.readBranch ?? null) !== issue.branch) {
+    throw new ToolFailure("forbidden", "The runner checkout scope has changed.");
+  }
+  const branch = input.readBranch ?? base;
+  const repository = projectRepo(project);
+  const head = await hostCall(async () => {
+    validateBranch(branch);
+    return repo.branchHead(repository, branch);
+  });
+  if (head === null) {
+    throw new ToolFailure("not_found", "The Worker could not find the configured branch head.");
+  }
+  return head;
+}

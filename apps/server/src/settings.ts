@@ -12,7 +12,7 @@ import type { ActorRow, ProjectRow } from "./board.js";
 const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
   "COW_OWNER_TOKEN",
   "COW_RUNNER_TOKEN",
-  // Register repository-host credential names here when its environment binding is added.
+  "COW_GITHUB_TOKEN",
 ]);
 
 export function isReservedServerSecretEnv(name: string): boolean {

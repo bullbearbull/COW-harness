@@ -8,8 +8,15 @@ import { z } from "zod";
 import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
-import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
-import { withWebUi } from "./web-static.js";
+import { configuredRepoHost } from "./repositories/configured-host.js";
+import { type WebUiHealth, withWebUi } from "./web-static.js";
+import {
+  configureRunner,
+  type RunnerHealth,
+  RunnerReadOnlyWorkspace,
+  requireReadOnlyWorker,
+  resolveReadHead,
+} from "./workers/runner-workspace.js";
 
 /**
  * Server entry. Settings come from the environment (07 §2). The model catalog
@@ -62,6 +69,8 @@ function parseModels(json: string) {
 }
 
 const env = Env.parse(process.env);
+const { repo, repository } = configuredRepoHost(process.env);
+const { client, probe, writes } = configureRunner(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
 const models = parseModels(env.COW_MODELS);
 const engine = new Engine({
@@ -74,8 +83,20 @@ const engine = new Engine({
       ? {}
       : { orchestratorEffort: env.COW_ORCHESTRATOR_EFFORT }),
   },
-  workers: unconnectedWorkers,
-  repo: unconnectedRepo,
+  repo,
+  ...(client === undefined || probe === undefined
+    ? {}
+    : {
+        readOnlyWorkers: {
+          workspace: (board) =>
+            new RunnerReadOnlyWorkspace({
+              client,
+              probe,
+              readHead: (input) => resolveReadHead(board, repo, input),
+            }),
+          requireStart: (requestedWrites) => requireReadOnlyWorker(requestedWrites, writes),
+        },
+      }),
 });
 
 const known = engine.board
@@ -92,10 +113,32 @@ const owner =
   known ?? engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
 const project =
   existing ??
-  engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
+  engine.createProject({
+    key: env.COW_PROJECT_KEY,
+    name: env.COW_PROJECT_NAME,
+    ownerId: owner.id,
+    ...(repository === undefined ? {} : { settings: { repo: repository } }),
+  });
 
-const app = createApi(engine, { tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }] });
-const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)));
+const runner = (await probe?.()) ?? ({ status: "not_configured" } satisfies RunnerHealth);
+if (runner.status === "unavailable") {
+  console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);
+} else if (runner.status === "ready" && !runner.readOnlyWorkspaces) {
+  console.warn("The runner does not advertise verified detached read-only checkouts.");
+}
+let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
+const app = createApi(engine, {
+  tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
+  serviceHealth: () => ({ runner, web: webHealth }),
+});
+const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {
+  onStatus(health) {
+    webHealth = health;
+    if (health.status === "api_only") {
+      console.warn(`The web UI is unavailable (${health.reason}); serving the API only.`);
+    }
+  },
+});
 serve(
   {
     fetch: (request, { incoming }) => web(request, incoming.url),

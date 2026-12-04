@@ -1,12 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  type open,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
-import { withWebUi } from "../src/web-static.js";
+import { type WebUiHealth, withWebUi } from "../src/web-static.js";
 import { setup } from "./helpers.js";
 
 const pending: string[] = [];
@@ -103,6 +112,43 @@ describe("same-origin web build", () => {
     expect(fetch).toBe(api.fetch);
     expect(await (await fetch(new Request(`${ORIGIN}/api/health`))).json()).toEqual({ ok: true });
     expect((await fetch(new Request(`${ORIGIN}/projects/example`))).status).toBe(404);
+  });
+
+  it.each([
+    ["EACCES", "access_denied"],
+    ["EIO", "io_error"],
+  ])("falls back to API-only when opening the index throws %s", async (code, reason) => {
+    const { dist, state } = await fixture();
+    let web: WebUiHealth = { status: "ready" };
+    const api = createApi(state.engine, {
+      tokens: [],
+      serviceHealth: () => ({ runner: { status: "not_configured" }, web }),
+    });
+    try {
+      const status = vi.fn((health: WebUiHealth) => {
+        web = health;
+      });
+      const files = {
+        realpath,
+        stat,
+        open: vi.fn<typeof open>(async () => {
+          throw Object.assign(new Error("sensitive filesystem path"), { code });
+        }),
+      };
+      const fetch = await withWebUi(api.fetch, dist, { files, onStatus: status });
+      expect(fetch).toBe(api.fetch);
+      expect(status).toHaveBeenCalledWith({ status: "api_only", reason });
+      const health = await fetch(new Request(`${ORIGIN}/api/health`));
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({
+        ok: true,
+        runner: { status: "not_configured" },
+        web: { status: "api_only", reason },
+      });
+      expect((await fetch(new Request(`${ORIGIN}/`))).status).toBe(404);
+    } finally {
+      state.engine.close();
+    }
   });
 
   it("rejects unsafe raw paths over HTTP before URL normalization can hide them", async () => {

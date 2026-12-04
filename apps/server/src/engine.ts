@@ -34,6 +34,7 @@ import {
   type RepoHost,
   unconnectedWorkers,
   type WorkerGateway,
+  WorkerStartRejected,
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
@@ -45,6 +46,7 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import type { WorkerWorkspace } from "./workers/workspace.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -56,6 +58,11 @@ export interface EngineOptions {
   models: ModelCatalog;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Only for deployment adapters that cannot safely prepare writable workspaces. */
+  readOnlyWorkers?: {
+    workspace(board: Board): WorkerWorkspace;
+    requireStart(writes: boolean): void;
+  };
   finalization?: {
     workspace: FinalizationWorkspace;
     git: FinalizationGit | EngineGitOptions;
@@ -148,19 +155,34 @@ export class Engine {
       finish?.recover().catch(() => {
         console.error("Worker finalization recovery remains pending.");
       }) ?? Promise.resolve();
-    const workers =
-      options.workers ??
-      (finish === undefined || finalization === undefined
-        ? unconnectedWorkers
+    const readOnly = options.readOnlyWorkers;
+    const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
+    const builtin =
+      workspace === undefined
+        ? undefined
         : new BuiltinWorkers({
             board: this.board,
             log: this.log,
             ids: this.ids,
             clock: this.clock,
             connector: this.connector,
-            workspace: finalization.workspace,
-            finalizer: finish,
-          }));
+            workspace,
+            ...(finish === undefined ? {} : { finalizer: finish }),
+          });
+    const workers =
+      options.workers ??
+      (readOnly !== undefined && builtin !== undefined && finalization === undefined
+        ? {
+            requireStart: (writes: boolean) => readOnly.requireStart(writes),
+            start: async (request: Parameters<WorkerGateway["start"]>[0]) => {
+              const session = this.board.getSession(request.sessionId);
+              if (request.branch !== null || session?.writes !== false)
+                throw new WorkerStartRejected();
+              return builtin.start(request);
+            },
+            prompt: (sessionId: string, text: string) => builtin.prompt(sessionId, text),
+          }
+        : (builtin ?? unconnectedWorkers));
     this.#workers = workers;
     this.#resumeWorker =
       finish === undefined

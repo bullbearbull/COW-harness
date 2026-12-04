@@ -225,7 +225,10 @@ describe("runner configuration", () => {
     expect(process.listeners("SIGTERM").filter((listener) => !before.has(listener))).toHaveLength(
       1,
     );
-    await expect(new RunnerClient({ baseUrl, token }).health()).resolves.toEqual({ ok: true });
+    await expect(new RunnerClient({ baseUrl, token }).health()).resolves.toEqual({
+      ok: true,
+      readOnlyDetachedHead: true,
+    });
     await close(server);
     expect(process.listeners("SIGTERM").filter((listener) => !before.has(listener))).toHaveLength(
       0,
@@ -236,7 +239,7 @@ describe("runner configuration", () => {
 describe("runner HTTP service", () => {
   it("keeps health public and rejects missing or incorrect tokens on other paths", async () => {
     const { baseUrl, token, client } = await setup();
-    await expect(client.health()).resolves.toEqual({ ok: true });
+    await expect(client.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
     for (const authorization of [undefined, `Bearer ${randomToken()}`]) {
       const response = await fetch(`${baseUrl}/v1/repos/ensure`, {
         method: "POST",

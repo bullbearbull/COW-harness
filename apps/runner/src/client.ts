@@ -18,6 +18,13 @@ export interface RunnerToolCall {
   tool: RunnerTool;
   input: unknown;
   allow?: CommandRule[];
+  /** Require proof that a guarded read used this exact detached commit. */
+  expectedDetachedHead?: string;
+}
+
+export interface RunnerHealth {
+  ok: true;
+  readOnlyDetachedHead?: true;
 }
 
 const readOnlyTools = new Set<RunnerTool>([
@@ -187,7 +194,12 @@ export class RunnerClient {
   }
 
   health() {
-    return this.request<{ ok: true }>("/v1/health", "read");
+    return this.request<RunnerHealth>(
+      "/v1/health",
+      "read",
+      undefined,
+      (body) => typeof body === "object" && body !== null && "ok" in body && body.ok === true,
+    );
   }
 
   ensureRepo(issueId: string, objectFormat: "sha1" | "sha256") {
@@ -234,7 +246,13 @@ export class RunnerClient {
   }
 
   call<T = unknown>({ tool, ...input }: RunnerToolCall) {
-    return this.request<{ result: T }>(
+    const expected = input.expectedDetachedHead;
+    if (expected !== undefined && !readOnlyTools.has(tool)) {
+      return Promise.reject(
+        new RunnerError("forbidden", "The detached checkout only supports read tools."),
+      );
+    }
+    return this.request<{ result: T; detachedHead?: string }>(
       `/v1/tools/${encodeURIComponent(tool)}`,
       readOnlyTools.has(tool) ? "read" : "write",
       input,
@@ -243,7 +261,11 @@ export class RunnerClient {
         body !== null &&
         !Array.isArray(body) &&
         Object.hasOwn(body, "result") &&
-        Object.keys(body).length === 1,
+        (expected === undefined
+          ? Object.keys(body).length === 1
+          : Object.keys(body).length === 2 &&
+            "detachedHead" in body &&
+            body.detachedHead === expected),
     );
   }
 }

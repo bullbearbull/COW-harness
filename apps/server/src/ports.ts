@@ -50,6 +50,8 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Synchronous deployment capability check before reserving a new session. */
+  requireStart?(writes: boolean): void;
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string): Promise<void>;
 }

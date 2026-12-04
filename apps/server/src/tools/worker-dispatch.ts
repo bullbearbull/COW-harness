@@ -229,6 +229,7 @@ export function prepareWorkerCall(
   }
 
   const writes = spec.writesBranch;
+  deps.workers.requireStart?.(writes);
   // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
   const branch = writes
     ? (plan.branch ?? branchName(settings, `task-${ids.ulid().slice(-6).toLowerCase()}`))

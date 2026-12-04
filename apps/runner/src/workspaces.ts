@@ -136,7 +136,7 @@ function parseStatus(stdout: Buffer): WorktreeStatus {
     } else if (record.startsWith("# branch.head ")) {
       const name = record.slice("# branch.head ".length);
       result.branch = name === "(detached)" ? null : name;
-    } else if (record.startsWith("? ")) {
+    } else if (record.startsWith("? ") || record.startsWith("! ")) {
       result.changed.push({ path: record.slice(2), kind: "untracked" });
     } else if (record.startsWith("u ")) {
       result.changed.push({ path: pathAfter(record, 10), kind: "conflicted" });
@@ -321,9 +321,11 @@ export class Workspaces {
     return { path: work, head: start, created: true };
   }
 
-  async status(issueId: string): Promise<WorktreeStatus> {
+  async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
     const { stdout } = await this.runWorktreeGit(issueId, [
+      ...(includeIgnored ? ["--no-optional-locks"] : []),
       "status",
+      ...(includeIgnored ? ["--ignored"] : []),
       "--porcelain=v2",
       "-z",
       "--untracked-files=all",

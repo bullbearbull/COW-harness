@@ -1,0 +1,118 @@
+import { isAbsolute } from "node:path";
+import {
+  BranchDeleteNoEffectError,
+  GitHubRepoHost,
+  LocalGitRepoHost,
+  MergeNoEffectError,
+  PullOpenNoEffectError,
+  RepoHostError,
+  validateRepo,
+} from "../../../../packages/repo-host/src/index.js";
+import { type RepoHost, unconnectedRepo } from "../ports.js";
+
+type Environment = Readonly<Record<string, string | undefined>>;
+
+export interface ConfiguredRepoHost {
+  repo: RepoHost;
+  /** Scope for new project settings. Never replaces an existing project setting. */
+  repository?: string;
+}
+
+function tokenFrom(env: Environment): string {
+  const token = env.COW_GITHUB_TOKEN;
+  if (token === undefined || !/^[!-~]+$/u.test(token)) {
+    throw new Error("Set COW_GITHUB_TOKEN in the server environment.");
+  }
+  return token;
+}
+
+function configuredApi(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const invalid = () =>
+    new Error("COW_GITHUB_API_URL must be an HTTPS URL without credentials, query or fragment.");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw invalid();
+  }
+  if (url.protocol !== "https:" || url.username || url.password || /[?#]/u.test(value)) {
+    throw invalid();
+  }
+  return url.href;
+}
+
+export function configuredRepoHost(
+  env: Environment,
+  fetch?: typeof globalThis.fetch,
+): ConfiguredRepoHost {
+  const mode = env.COW_REPO_HOST;
+  if (mode === undefined || mode === "") return { repo: unconnectedRepo };
+  if (mode !== "github" && mode !== "local-git") {
+    throw new Error("COW_REPO_HOST must be github or local-git.");
+  }
+  if (
+    !env.COW_REPO_OWNER ||
+    !env.COW_REPO_NAME ||
+    env.COW_REPO_OWNER.includes("/") ||
+    env.COW_REPO_NAME.includes("/")
+  ) {
+    throw new Error("Set COW_REPO_OWNER and COW_REPO_NAME for the configured repository host.");
+  }
+  const repository = `${env.COW_REPO_OWNER}/${env.COW_REPO_NAME}`;
+  validateRepo(repository);
+  let host: RepoHost;
+  if (mode === "github") {
+    host = new GitHubRepoHost({
+      token: tokenFrom(env),
+      apiUrl: configuredApi(env.COW_GITHUB_API_URL),
+      fetch,
+    });
+  } else {
+    const path = env.COW_LOCAL_GIT_DIR;
+    if (path === undefined || !isAbsolute(path) || path.includes("\0")) {
+      throw new Error("COW_LOCAL_GIT_DIR must be an absolute Git directory inside the server.");
+    }
+    host = new LocalGitRepoHost({ repos: { [repository]: path } });
+  }
+  const name = (requested: string) => {
+    if (host.sameRepositoryName?.(repository, requested) ?? repository === requested)
+      return repository;
+    throw new RepoHostError("forbidden", "The repository is outside the configured host scope.");
+  };
+  const localRefusal = "Repository publication is disabled for the local-git host.";
+  return {
+    repository,
+    repo: {
+      ...(host.repositoryIdentity === undefined
+        ? {}
+        : {
+            repositoryIdentity: (requested: string) => host.repositoryIdentity?.(name(requested)),
+          }),
+      ...(host.sameRepositoryName === undefined
+        ? {}
+        : {
+            sameRepositoryName: (expected: string, observed: string) =>
+              host.sameRepositoryName?.(expected, observed) === true,
+          }),
+      branchHead: async (repo, branch) => host.branchHead(name(repo), branch),
+      compareBranches: async (repo, base, head) => host.compareBranches(name(repo), base, head),
+      pullRequestHead: async (repo, pr) => host.pullRequestHead(name(repo), pr),
+      pullRequestDiff: async (repo, pr) => host.pullRequestDiff(name(repo), pr),
+      pullRequestStatus: async (repo, pr) => host.pullRequestStatus(name(repo), pr),
+      openPullRequest: async (input) => {
+        if (mode === "local-git") throw new PullOpenNoEffectError("forbidden", localRefusal);
+        return host.openPullRequest({ ...input, repo: name(input.repo) });
+      },
+      mergePullRequest: async (input) => {
+        if (mode === "local-git") throw new MergeNoEffectError("forbidden", localRefusal);
+        return host.mergePullRequest({ ...input, repo: name(input.repo) });
+      },
+      deleteBranch: async (input) => {
+        if (mode === "local-git")
+          throw new BranchDeleteNoEffectError("forbidden", localRefusal, false);
+        return host.deleteBranch({ ...input, repo: name(input.repo) });
+      },
+    },
+  };
+}

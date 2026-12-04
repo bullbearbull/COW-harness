@@ -9,7 +9,7 @@ import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
-import type { Workspaces } from "./workspaces.js";
+import { validateSha, type Workspaces } from "./workspaces.js";
 
 export interface RunnerHandlerOptions {
   workspaces: Workspaces;
@@ -33,6 +33,14 @@ const TOOLS = [
 ] as const;
 export type RunnerTool = (typeof TOOLS)[number];
 const tools = new Set<string>(TOOLS);
+const readTools = new Set<RunnerTool>([
+  "read_file",
+  "list_dir",
+  "search_code",
+  "git_status",
+  "git_diff",
+  "git_log",
+]);
 
 const paths = new Set([
   "/v1/health",
@@ -176,6 +184,13 @@ export function createRunnerHandler({
   async function callTool(tool: RunnerTool, issueId: string, data: Fields) {
     const session = sessionId(data.sessionId);
     const input = fields(data.input);
+    const expected = optionalString(data.expectedDetachedHead);
+    if (expected !== undefined) {
+      validateSha(expected);
+      if (!readTools.has(tool)) {
+        throw new RunnerError("forbidden", "The detached checkout only supports read tools.");
+      }
+    }
     requireNotRemoving(issueId);
     if (tool === "run_command") {
       // Serialize admission and spawn, but let removal stop a running command
@@ -248,8 +263,19 @@ export function createRunnerHandler({
       }
     };
     // Admitted file and Git operations finish before removal can enter this queue.
-    const result = await queue(issueId, perform);
-    return { result };
+    return queue(issueId, async () => {
+      if (expected !== undefined) {
+        // The check and read share admission with workspace mutations. The only
+        // supported provisioner is a trusted operator who does not edit live
+        // worktrees outside the runner's queue.
+        const checkout = await workspaces.status(issueId, true);
+        if (checkout.branch !== null || checkout.head !== expected || !checkout.clean) {
+          throw new RunnerError("conflict", "The exact clean detached checkout is not available.");
+        }
+      }
+      const result = await perform();
+      return expected === undefined ? { result } : { result, detachedHead: expected };
+    });
   }
 
   async function dispatch(path: string, data: Fields, tool?: RunnerTool): Promise<unknown> {
@@ -315,7 +341,7 @@ export function createRunnerHandler({
     let status: number | undefined;
     try {
       if (path === "/v1/health" && req.method === "GET") {
-        send(res, 200, { ok: true });
+        send(res, 200, { ok: true, readOnlyDetachedHead: true });
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
