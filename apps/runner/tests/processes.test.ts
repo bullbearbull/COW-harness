@@ -84,6 +84,38 @@ it("treats the deleted suffix as a literal name unless directory identities matc
   ).toBe(true);
 });
 
+it("does not treat a deleted cwd inside the workspace as outside during cleanup", async () => {
+  const work = path.resolve("workspace");
+  const identity = { dev: 3n, ino: 19n };
+  const disappeared = async () => {
+    throw Object.assign(new Error("Directory is gone"), { code: "ENOENT" });
+  };
+  expect(
+    await matchesWorkspaceDirectory(
+      work,
+      path.join(work, "gone (deleted)"),
+      identity,
+      disappeared,
+      true,
+    ),
+  ).toBe(true);
+  expect(
+    await matchesWorkspaceDirectory(work, `${work} (deleted)`, identity, disappeared, true),
+  ).toBe(true);
+  expect(
+    await matchesWorkspaceDirectory(
+      work,
+      `${work} (deleted)`,
+      identity,
+      async () => identity,
+      true,
+    ),
+  ).toBe(false);
+  expect(
+    await matchesWorkspaceDirectory(work, `${work}-other (deleted)`, identity, disappeared, true),
+  ).toBe(false);
+});
+
 function processSample(pid: number, start: string, pgrp = 400): LinuxProcess {
   return { pid, start, pgrp, ppid: 300, state: "S" };
 }

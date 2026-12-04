@@ -2,7 +2,13 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside, resolveWorkspacePath, withWorkspaceDirectory } from "./paths.js";
-import { checkSessionId, currentStat, type ProcessTracker, stillRunning } from "./processes.js";
+import {
+  checkSessionId,
+  currentStat,
+  type ProcessTracker,
+  stillRunning,
+  workspaceKey,
+} from "./processes.js";
 
 export interface CommandRule {
   program: string;
@@ -113,6 +119,15 @@ export async function runCommand(
   options: CommandOptions,
   input: CommandInput,
 ): Promise<CommandResult> {
+  return (await startCommand(ctx, options, input)).completion;
+}
+
+/** Resolves after the command has been registered, without waiting for its exit. */
+export async function startCommand(
+  ctx: CommandContext,
+  options: CommandOptions,
+  input: CommandInput,
+): Promise<{ completion: Promise<CommandResult> }> {
   checkSessionId(ctx.sessionId);
   const [program, ...args] = input.argv;
   if (!program || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
@@ -149,6 +164,7 @@ export async function runCommand(
   try {
     const launched = await withWorkspaceDirectory(cwd.root, cwd.physical, false, async (bound) => {
       checkAdmission();
+      ctx.tracker.bindWorkspace(ctx.sessionId, ctx.worktree);
       // Box the running command so the cwd descriptor is released immediately
       // after synchronous spawn/track, not held until command completion.
       const completion = launch(
@@ -166,7 +182,7 @@ export async function runCommand(
       void completion.catch(() => {});
       return { completion };
     });
-    return launched.completion;
+    return launched;
   } catch (error) {
     if (error instanceof RunnerError) throw error;
     const code = errorCode(error);
@@ -208,6 +224,7 @@ function launch(
         LANG: "C.UTF-8",
         CI: "1",
         COW_SESSION: ctx.sessionId,
+        COW_WORKSPACE: workspaceKey(ctx.worktree),
       },
     });
     let timedOut = false;
