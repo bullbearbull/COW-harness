@@ -14,6 +14,7 @@ export function MessageForm({ label, onSend }: Props) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -22,9 +23,19 @@ export function MessageForm({ label, onSend }: Props) {
     setError("");
     try {
       await onSend(text);
+      setOutcomeUnknown(false);
       setText((current) => (current === text ? "" : current));
     } catch (failure) {
-      setError(errorMessage(failure));
+      const rejected =
+        failure instanceof ApiError &&
+        failure.status >= 400 &&
+        failure.status < 500 &&
+        failure.status !== 408;
+      if (rejected) {
+        setError(errorMessage(failure));
+      } else {
+        setOutcomeUnknown(true);
+      }
     } finally {
       setSending(false);
     }
@@ -41,8 +52,14 @@ export function MessageForm({ label, onSend }: Props) {
         />
       </label>
       <button type="submit" disabled={sending || !text.trim()}>
-        Send
+        {outcomeUnknown ? "Send again" : "Send"}
       </button>
+      {outcomeUnknown && (
+        <p role="alert">
+          Delivery could not be confirmed. Check the conversation before sending again to avoid a
+          duplicate.
+        </p>
+      )}
       {error && <p role="alert">{error}</p>}
     </form>
   );

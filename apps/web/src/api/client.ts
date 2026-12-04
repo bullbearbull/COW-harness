@@ -1,3 +1,4 @@
+import { normalizeApiAddress } from "./address";
 import type { ThreadDetail, ThreadView } from "./types";
 
 export interface Connection {
@@ -19,7 +20,7 @@ export class ApiError extends Error {
 }
 
 export function apiUrl(connection: Connection, path: string): string {
-  return `${connection.baseUrl.replace(/\/+$/, "")}${path}`;
+  return `${normalizeApiAddress(connection.baseUrl)}${path}`;
 }
 
 export function projectPath(connection: Connection): string {
@@ -39,16 +40,18 @@ export class ApiClient {
     return this.request(`${projectPath(this.connection)}/chat`, { text });
   }
 
-  async listThreads(status?: string): Promise<ThreadView[]> {
+  async listThreads(status?: string, signal?: AbortSignal): Promise<ThreadView[]> {
     const query = status === undefined ? "" : `?status=${encodeURIComponent(status)}`;
     const result = await this.request<{ threads: ThreadView[] }>(
       `${projectPath(this.connection)}/threads${query}`,
+      undefined,
+      signal,
     );
     return result.threads;
   }
 
-  getThread(threadId: string): Promise<ThreadDetail> {
-    return this.request(`/api/threads/${encodeURIComponent(threadId)}`);
+  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, undefined, signal);
   }
 
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
@@ -59,13 +62,19 @@ export class ApiClient {
     return this.request(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, { chosen });
   }
 
-  private async request<T>(path: string, body?: Record<string, unknown>): Promise<T> {
+  private async request<T>(
+    path: string,
+    body?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
     if (body !== undefined) headers.set("Content-Type", "application/json");
     const fetchImpl = this.fetchImpl;
-    const response = await fetchImpl(apiUrl(this.connection, path), {
+    const response = await fetchImpl(url, {
       method: body === undefined ? "GET" : "POST",
       headers,
+      signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.ok) return (await response.json()) as T;

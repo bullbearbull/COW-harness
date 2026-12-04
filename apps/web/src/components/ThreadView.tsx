@@ -8,7 +8,8 @@ import { ACTOR_LABELS } from "./ProjectChat";
 interface Props {
   detail: ThreadDetail;
   api: ApiClient;
-  reload: () => Promise<void>;
+  reload: () => void;
+  stale: boolean;
 }
 
 const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
@@ -37,7 +38,7 @@ function messageText(message: MessageEnvelope): string {
   }
 }
 
-export function ThreadView({ detail, api, reload }: Props) {
+export function ThreadView({ detail, api, reload, stale }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
 
@@ -72,10 +73,9 @@ export function ThreadView({ detail, api, reload }: Props) {
               {decision ? (
                 <DecisionCard
                   decision={decision}
-                  onChoose={async (index) => {
-                    await api.answerDecision(decision.id, index);
-                    await reload();
-                  }}
+                  stale={stale}
+                  onChoose={(index) => api.answerDecision(decision.id, index)}
+                  onAccepted={reload}
                 />
               ) : (
                 <p>{messageText(message)}</p>
@@ -88,7 +88,7 @@ export function ThreadView({ detail, api, reload }: Props) {
         label="Thread message"
         onSend={async (text) => {
           await api.postThreadMessage(thread.id, text);
-          await reload();
+          reload();
         }}
       />
     </section>

@@ -5,31 +5,41 @@ import { errorMessage } from "./MessageForm";
 interface Props {
   decision: DecisionView;
   onChoose: (index: number) => Promise<unknown>;
+  onAccepted: () => void;
+  stale: boolean;
 }
 
-export function DecisionCard({ decision, onChoose }: Props) {
+export function DecisionCard({ decision, onChoose, onAccepted, stale }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [accepted, setAccepted] = useState<number | null>(null);
   const { request, status, chosen, execution } = decision;
 
+  const open = status === "open" && accepted === null;
+  const answered = status === "answered" || (status === "open" && accepted !== null);
+  const choice = status === "answered" ? chosen : accepted;
+
   async function choose(index: number) {
-    if (busy || status !== "open") return;
+    if (busy || stale || !open) return;
     setBusy(true);
     setError("");
     try {
       await onChoose(index);
+      setAccepted(index);
     } catch (failure) {
       setError(errorMessage(failure));
+      return;
     } finally {
       setBusy(false);
     }
+    onAccepted();
   }
 
   return (
     <section className="decision" aria-label={request.question}>
       <h3>{request.question}</h3>
       {request.reason && <p>{request.reason}</p>}
-      {status === "answered" && <p>Answered</p>}
+      {answered && <p>Answered</p>}
       {status === "withdrawn" && <p>Withdrawn</p>}
       <ol>
         {request.options.map((option, index) => (
@@ -37,13 +47,13 @@ export function DecisionCard({ decision, onChoose }: Props) {
           <li key={`${index}:${option.label}`}>
             <strong>{option.label}</strong>
             {request.recommended === index && <span> (Recommended)</span>}
-            {status === "answered" && chosen === index && <span> (Chosen)</span>}
+            {answered && choice === index && <span> (Chosen)</span>}
             <p>{option.consequence}</p>
-            {status === "open" && (
+            {open && (
               <button
                 type="button"
                 aria-label={`Choose ${option.label}`}
-                disabled={busy}
+                disabled={busy || stale}
                 onClick={() => void choose(index)}
               >
                 Choose

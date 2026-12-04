@@ -24,6 +24,13 @@ export function openEventStream(options: EventStreamOptions): void {
 
   async function connect() {
     if (signal.aborted) return;
+    let url: string;
+    try {
+      url = apiUrl(connection, `${projectPath(connection)}/events`);
+    } catch {
+      onStatus?.("closed", "Invalid API address.");
+      return;
+    }
     onStatus?.("connecting");
     while (!signal.aborted) {
       try {
@@ -32,18 +39,18 @@ export function openEventStream(options: EventStreamOptions): void {
           Accept: "text/event-stream",
         });
         if (lastId !== undefined) headers.set("Last-Event-ID", lastId);
-        const response = await fetchImpl(apiUrl(connection, `${projectPath(connection)}/events`), {
+        const response = await fetchImpl(url, {
           headers,
           signal,
         });
         if (signal.aborted) return;
-        if (response.status === 401 || response.status === 403 || response.status === 404) {
-          onStatus?.("closed", `Event stream unavailable (${response.status}).`);
+        const status = response.status;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          onStatus?.("closed", `Event stream unavailable (${status}).`);
           return;
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
 
-        attempt = 0;
         onStatus?.("open");
         const decoder = new TextDecoder();
         const parser = createSseParser(({ id, data }) => {
@@ -57,6 +64,7 @@ export function openEventStream(options: EventStreamOptions): void {
           }
           const parsed = EventLogLine.safeParse(value);
           if (parsed.success) {
+            attempt = 0;
             if (id === undefined) lastId = parsed.data.id;
             onEvent(parsed.data);
           } else {
