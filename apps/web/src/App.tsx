@@ -5,7 +5,7 @@ import { ApiClient, type Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
-import { addTurn, type ModelUsage } from "./api/usage";
+import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
@@ -103,7 +103,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   useEffect(() => {
     const controller = new AbortController();
     const seen = new Set<string>();
-    const seenTurns = new Set<string>();
+    const acceptTurn = recentTurnIds();
     const assignments = createRefreshQueue(async () => {
       if (!controller.signal.aborted) setAssignmentRevision((revision) => revision + 1);
     });
@@ -141,8 +141,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
       },
       onEvent: (line) => {
         if (line.type === "model.assignment") assignments.schedule();
-        if (line.type === "model.turn" && !seenTurns.has(line.id)) {
-          seenTurns.add(line.id);
+        if (line.type === "model.turn" && acceptTurn(line.id)) {
           setUsage((previous) => addTurn(previous, line.payload));
         }
         if (line.thread !== null || line.type === "message.thread.open") list.schedule();

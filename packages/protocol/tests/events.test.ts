@@ -198,6 +198,26 @@ describe("06 §1 event log line", () => {
     ).toBe(true);
   });
 
+  it("accepts only bounded metadata in a boundary check event", () => {
+    const event = { ...eventLine(), type: "policy.boundary_checked" };
+    for (const nameCoverage of ["list", "list_and_detector"]) {
+      const payload = { kind: "pr_body", ok: false, nameCoverage };
+      expect(EventLogLine.safeParse({ ...event, payload }).success).toBe(true);
+      expect(
+        EventLogLine.safeParse({ ...event, payload: { ...payload, text: "omitted" } }).success,
+      ).toBe(false);
+    }
+    expect(
+      EventLogLine.safeParse({ ...event, payload: { kind: "pr_body", ok: true } }).success,
+    ).toBe(false);
+    expect(
+      EventLogLine.safeParse({
+        ...event,
+        payload: { kind: "pr_body", ok: true, nameCoverage: "unknown" },
+      }).success,
+    ).toBe(false);
+  });
+
   it("keeps other payloads loose because per-type payloads are not defined", () => {
     expect(
       EventLogLine.safeParse({

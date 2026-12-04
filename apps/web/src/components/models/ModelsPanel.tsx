@@ -49,7 +49,7 @@ export function ModelsPanel({
     };
   }, [api]);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (): Promise<boolean> => {
     const version = ++latest.current;
     try {
       const next = await api.listAssignments();
@@ -57,8 +57,10 @@ export function ModelsPanel({
         setAssignments(next);
         setAssignmentsError("");
       }
+      return true;
     } catch (failure) {
       if (version === latest.current) setAssignmentsError(errorMessage(failure));
+      return false;
     }
   }, [api]);
 
@@ -74,6 +76,12 @@ export function ModelsPanel({
     initialRevision.current = revision;
     void reload();
   }, [revision, reload]);
+
+  async function reloadGroups(): Promise<ModelGroup[]> {
+    const groups = await api.listGroups();
+    setData((previous) => (previous === null ? null : { ...previous, groups }));
+    return groups;
+  }
 
   async function save(change: ModelAssignmentChange) {
     await api.changeAssignments(change);
@@ -131,13 +139,19 @@ export function ModelsPanel({
                 assignments={assignments}
                 models={data.models}
                 groups={data.groups}
-                save={save}
                 api={api}
                 reload={reload}
+                reloadGroups={reloadGroups}
               />
             </>
           )}
-          <Groups groups={data.groups} api={api} onSave={replaceGroup} onDelete={deleteGroup} />
+          <Groups
+            groups={data.groups}
+            api={api}
+            reloadGroups={reloadGroups}
+            onSave={replaceGroup}
+            onDelete={deleteGroup}
+          />
           <Accounts accounts={data.accounts} api={api} onSave={replaceAccount} />
         </>
       )}

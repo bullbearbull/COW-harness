@@ -132,43 +132,99 @@ function Assignment({
   );
 }
 
+type BulkChange = Extract<ModelAssignmentChange, { scope: "all" | "group" }>;
+
+function bulkChanges(
+  assignments: readonly AssignmentRow[],
+  group: ModelGroup | undefined,
+  change: BulkChange,
+): AssignmentChangeRecord[] {
+  const targets = group === undefined ? undefined : new Set(group.targets);
+  return assignments.flatMap(({ target, model, effort }) => {
+    if (targets !== undefined && !targets.has(target)) return [];
+    const from = { model, effort };
+    const to = {
+      model: change.model ?? model,
+      effort: target === "coordinator" ? null : (change.effort ?? effort),
+    };
+    return from.model === to.model && from.effort === to.effort ? [] : [{ target, from, to }];
+  });
+}
+
+function assignmentLabel({ model, effort }: AssignmentChangeRecord["from"]): string {
+  return effort === null ? model : `${model} (effort: ${effort})`;
+}
+
 export function BulkAssignments({
   assignments,
   models,
   groups,
-  save,
   api,
   reload,
+  reloadGroups,
 }: {
   assignments: AssignmentRow[];
   models: CatalogModel[];
   groups: ModelGroup[];
-  save: Save;
   api: ApiClient;
-  reload: () => Promise<void>;
+  reload: () => Promise<boolean>;
+  reloadGroups: () => Promise<ModelGroup[]>;
 }) {
   const [groupId, setGroupId] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<Effort | null>(null);
+  const [preview, setPreview] = useState<{
+    change: BulkChange;
+    changes: AssignmentChangeRecord[];
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
   const [error, setError] = useState("");
   const selected = models.find(({ name }) => name === model);
   const canSetEffort = selected === undefined || selected.effort;
   const changedEffort = canSetEffort ? (effort ?? undefined) : undefined;
-  const groupMissing = groupId !== "" && !groups.some(({ id }) => id === groupId);
+  const group = groups.find(({ id }) => id === groupId);
+  const groupMissing = groupId !== "" && group === undefined;
+  const fieldsSet = model !== "" || changedEffort !== undefined;
+  const change: BulkChange = {
+    ...(groupId === "" ? { scope: "all" } : { scope: "group", groupId }),
+    ...(model ? { model } : {}),
+    ...(changedEffort === undefined ? {} : { effort: changedEffort }),
+  };
+  const changes = groupMissing || !fieldsSet ? [] : bulkChanges(assignments, group, change);
 
-  async function apply() {
-    if (busy || groupMissing || (!model && changedEffort === undefined)) return;
+  function resetPreview() {
+    setPreview(null);
+    if (!needsRefresh) setError("");
+  }
+
+  async function refreshAfterConflict() {
+    const [assigned, grouped] = await Promise.allSettled([reload(), reloadGroups()]);
+    const failed =
+      assigned.status === "rejected" || !assigned.value || grouped.status === "rejected";
+    setNeedsRefresh(failed);
+    setError(
+      failed ? `${PREVIEW_CONFLICT} Refresh the lists before continuing.` : PREVIEW_CONFLICT,
+    );
+  }
+
+  async function confirm() {
+    if (busy || preview === null || preview.changes.length === 0) return;
     setBusy(true);
+    setPreview(null);
     setError("");
     try {
-      await save({
-        ...(groupId === "" ? { scope: "all" } : { scope: "group", groupId }),
-        ...(model ? { model } : {}),
-        ...(changedEffort === undefined ? {} : { effort: changedEffort }),
-      });
+      await api.changeAssignments(
+        preview.change,
+        preview.changes.map(({ target }) => target),
+      );
+      await reload();
     } catch (failure) {
-      setError(errorMessage(failure));
+      if (failure instanceof ApiError && (failure.status === 409 || failure.status === 404)) {
+        await refreshAfterConflict();
+      } else {
+        setError(errorMessage(failure));
+      }
     } finally {
       setBusy(false);
     }
@@ -180,7 +236,10 @@ export function BulkAssignments({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          void apply();
+          if (!busy && !needsRefresh && changes.length > 0) {
+            setPreview({ change, changes });
+            setError("");
+          }
         }}
       >
         <label>
@@ -188,7 +247,10 @@ export function BulkAssignments({
           <select
             value={groupId}
             disabled={busy}
-            onChange={(event) => setGroupId(event.target.value)}
+            onChange={(event) => {
+              setGroupId(event.target.value);
+              resetPreview();
+            }}
           >
             <option value="">All</option>
             {groupMissing && <option value={groupId}>Removed group</option>}
@@ -204,23 +266,56 @@ export function BulkAssignments({
           value={model}
           options={modelNames(models)}
           empty="Keep current model"
-          onChange={setModel}
+          onChange={(value) => {
+            setModel(value);
+            resetPreview();
+          }}
           disabled={busy}
         />
         <EffortSelect
           label="Bulk effort"
           value={effort}
           empty="Keep current effort"
-          onChange={setEffort}
+          onChange={(value) => {
+            setEffort(value);
+            resetPreview();
+          }}
           disabled={busy}
           unsupported={!canSetEffort}
         />
-        <button
-          type="submit"
-          disabled={busy || groupMissing || (!model && changedEffort === undefined)}
-        >
-          Apply
+        <button type="submit" disabled={busy || needsRefresh || changes.length === 0}>
+          Preview bulk change
         </button>
+        {!groupMissing && fieldsSet && changes.length === 0 && preview === null && (
+          <p>No affected assignments.</p>
+        )}
+        {preview !== null && (
+          <section aria-label="Bulk change preview">
+            <p>Affected assignments:</p>
+            <ul>
+              {preview.changes.map(({ target, from, to }) => (
+                <li key={target}>
+                  {target}: {assignmentLabel(from)} → {assignmentLabel(to)}
+                </li>
+              ))}
+            </ul>
+            <button type="button" disabled={busy} onClick={() => void confirm()}>
+              Confirm bulk change
+            </button>
+          </section>
+        )}
+        {needsRefresh && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              void refreshAfterConflict().finally(() => setBusy(false));
+            }}
+          >
+            Refresh assignment and group lists
+          </button>
+        )}
         {error && <p role="alert">{error}</p>}
       </form>
       <ReplaceModel assignments={assignments} models={models} api={api} reload={reload} />
@@ -239,7 +334,7 @@ function ReplaceModel({
   assignments: AssignmentRow[];
   models: CatalogModel[];
   api: ApiClient;
-  reload: () => Promise<void>;
+  reload: () => Promise<boolean>;
 }) {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
