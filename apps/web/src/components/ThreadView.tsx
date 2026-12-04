@@ -75,6 +75,7 @@ export function ThreadView({ detail, api, reload, stale, revision }: Props) {
                 <WorkspaceDecisionCard
                   api={api}
                   decision={decision}
+                  threadId={thread.id}
                   revision={revision}
                   stale={stale}
                   onAccepted={reload}
