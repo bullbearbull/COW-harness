@@ -27,7 +27,7 @@ export {
   DecisionRequestShape,
   GuardedAction,
 } from "./decisions.js";
-export { EventLogLine, EventPayload, EventType } from "./events.js";
+export { EventLogLine } from "./events.js";
 export {
   ActivityId,
   ActorId,
@@ -44,7 +44,7 @@ export {
   ThreadId,
   ULID_PATTERN,
 } from "./ids.js";
-export { toJsonSchema } from "./json-schema.js";
+export { toJsonSchema, toolDefinitions } from "./json-schema.js";
 export {
   type BodyOf,
   ChecklistStep,
@@ -60,7 +60,7 @@ export {
   ThreadOpen,
   ThreadReport,
 } from "./messages.js";
-export { Activity, ActivityKind, AgentSession, SessionState } from "./session.js";
+export { Activity, ActivityKind, SessionState } from "./session.js";
 export {
   AnyToolResult,
   ErrorCode,
@@ -78,8 +78,9 @@ export {
   DecisionCloseInput,
   DecisionExecuteInput,
   DecisionRequestInput,
-  GuardedToolCall,
+  IdempotencyKey,
   IssueSaveInput,
+  IssueSpec,
   MemoryReadInput,
   MemoryWriteInput,
   OrchestratorToolName,
@@ -92,6 +93,7 @@ export {
   ThreadListInput,
   ThreadNoteInput,
   ThreadOpenInput,
+  ThreadOpenResult,
   ThreadReadInput,
   ThreadReplyInput,
   type ToolInputOf,

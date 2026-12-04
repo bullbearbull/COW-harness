@@ -3,14 +3,15 @@ import { describe, expect, it } from "vitest";
 import {
   Activity,
   ActorRef,
-  AgentSession,
   AnyToolResult,
   ChecklistUpdateInput,
   DecisionRequestInput,
   ErrorCode,
   GuardedAction,
+  IssueSaveInput,
   OutputRef,
   ThreadOpenInput,
+  ThreadOpenResult,
   Timestamp,
   ToolError,
   ToolInputs,
@@ -24,14 +25,15 @@ const SHA40 = "a".repeat(40);
 const SHA64 = "b".repeat(64);
 const SHA256 = "c".repeat(64);
 
+const ACT = "act_01JF3Q2C0RD1NAT0R00000000A";
+const SESSION = "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K";
+const ISSUE = "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K";
+const ACTIVITY = "acv_01JF3Q2A4B5C6D7E8F9G0H1J2K";
+
 describe("common", () => {
   it("parses the 06 §1 actor and trust", () => {
-    expect(ActorRef.parse({ kind: "coordinator", id: "act_01JF3Q2C0RD1NAT0R00000000A" }).kind).toBe(
-      "coordinator",
-    );
-    expect(ActorRef.safeParse({ kind: "bot", id: "act_01JF3Q2C0RD1NAT0R00000000A" }).success).toBe(
-      false,
-    );
+    expect(ActorRef.parse({ kind: "coordinator", id: ACT }).kind).toBe("coordinator");
+    expect(ActorRef.safeParse({ kind: "bot", id: ACT }).success).toBe(false);
     for (const trust of ["principal", "cited", "relay", "external"]) {
       expect(Trust.safeParse(trust).success).toBe(true);
     }
@@ -109,6 +111,34 @@ describe("WorkerResult (04 §3)", () => {
     expect(WorkerResult.safeParse({ status: "done", summary: "ok" }).success).toBe(true);
   });
 
+  it("requires a branch or a patch when filesChanged is non-empty", () => {
+    expect(
+      WorkerResult.safeParse({ status: "done", summary: "x", filesChanged: ["src/a.ts"] }).success,
+    ).toBe(false);
+    // patch only passes
+    expect(
+      WorkerResult.safeParse({
+        status: "done",
+        summary: "x",
+        filesChanged: ["src/a.ts"],
+        patch: { attachmentId: "att_1", sha256: SHA256 },
+      }).success,
+    ).toBe(true);
+    // branch only passes
+    expect(
+      WorkerResult.safeParse({
+        status: "done",
+        summary: "x",
+        filesChanged: ["src/a.ts"],
+        branch: "claude-code/safari",
+      }).success,
+    ).toBe(true);
+    // no files changed needs neither
+    expect(WorkerResult.safeParse({ status: "done", summary: "x", filesChanged: [] }).success).toBe(
+      true,
+    );
+  });
+
   it("rejects unknown statuses, empty summaries and bad hashes", () => {
     expect(WorkerResult.safeParse({ status: "cancelled", summary: "x" }).success).toBe(false);
     expect(WorkerResult.safeParse({ status: "done", summary: "" }).success).toBe(false);
@@ -129,59 +159,52 @@ describe("WorkerResult (04 §3)", () => {
   });
 });
 
-describe("session and activity (05 §2)", () => {
-  it("accepts documented session states and activity kinds", () => {
-    for (const state of [
-      "pending",
-      "active",
-      "awaitingInput",
-      "complete",
-      "error",
-      "stale",
-      "canceled",
-    ]) {
-      expect(
-        AgentSession.safeParse({
-          id: "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-          issueId: "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-          workerId: "act_01JF3Q2C0RD1NAT0R00000000A",
-          trigger: "mention",
-          state,
-        }).success,
-        state,
-      ).toBe(true);
-    }
-    for (const type of ["thought", "action", "elicitation", "response", "error", "prompt"]) {
-      expect(
-        Activity.safeParse({
-          id: "acv_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-          sessionId: "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-          type,
-          body: "",
-          authorId: "act_01JF3Q2C0RD1NAT0R00000000A",
-        }).success,
-        type,
-      ).toBe(true);
-    }
-  });
+describe("activity (05 §2)", () => {
+  const base = { id: ACTIVITY, sessionId: SESSION, authorId: ACT };
 
-  it("rejects lowercase waiting and plan states in place of activities", () => {
-    expect(
-      AgentSession.safeParse({
-        id: "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-        issueId: "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-        workerId: "act_01JF3Q2C0RD1NAT0R00000000A",
-        trigger: "m",
-        state: "awaiting_input",
-      }).success,
-    ).toBe(false);
+  it("accepts each activity kind with its documented body", () => {
+    expect(Activity.safeParse({ ...base, type: "thought", body: "hmm" }).success).toBe(true);
+    expect(Activity.safeParse({ ...base, type: "action", action: "edit" }).success).toBe(true);
     expect(
       Activity.safeParse({
-        id: "acv_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-        sessionId: "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-        type: "plan",
-        body: "",
-        authorId: "act_01JF3Q2C0RD1NAT0R00000000A",
+        ...base,
+        type: "action",
+        action: "edit",
+        parameter: "a.ts",
+        result: "ok",
+      }).success,
+    ).toBe(true);
+    expect(Activity.safeParse({ ...base, type: "elicitation", body: "?" }).success).toBe(true);
+    expect(Activity.safeParse({ ...base, type: "error", body: "boom" }).success).toBe(true);
+    expect(Activity.safeParse({ ...base, type: "prompt", body: "go" }).success).toBe(true);
+    expect(
+      Activity.safeParse({
+        ...base,
+        type: "response",
+        body: { status: "done", summary: "s" },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects a response whose body is not a WorkerResult", () => {
+    expect(Activity.safeParse({ ...base, type: "response", body: "text" }).success).toBe(false);
+  });
+
+  it("rejects ephemeral on kinds that do not carry it", () => {
+    expect(
+      Activity.safeParse({ ...base, type: "elicitation", body: "?", ephemeral: true }).success,
+    ).toBe(false);
+  });
+
+  it("rejects an empty body, an unknown kind and a bad id prefix", () => {
+    expect(Activity.safeParse({ ...base, type: "thought", body: "" }).success).toBe(false);
+    expect(Activity.safeParse({ ...base, type: "plan", body: "x" }).success).toBe(false);
+    expect(
+      Activity.safeParse({
+        ...base,
+        id: "ses_01JF3Q2A4B5C6D7E8F9G0H1J2K",
+        type: "error",
+        body: "x",
       }).success,
     ).toBe(false);
   });
@@ -199,18 +222,7 @@ describe("tool inputs and results (03 §5-6)", () => {
     expect(ThreadOpenInput.safeParse({ title: "t", goal: "g" }).success).toBe(false);
   });
 
-  it("takes an optional idempotencyKey on creating tools", () => {
-    const input = {
-      issueId: "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-      workerId: "claude-code",
-      directive: "do it",
-      reason: "best fit",
-    };
-    expect(WorkerCallInput.safeParse(input).success).toBe(true);
-    expect(WorkerCallInput.safeParse({ ...input, reason: "" }).success).toBe(false);
-    expect(ToolInputs.shape.worker_call.safeParse({ ...input, idempotencyKey: "k1" }).success).toBe(
-      true,
-    );
+  it("requires at least one cite on thread_open", () => {
     expect(
       ToolInputs.shape.thread_open.safeParse({
         title: "t",
@@ -218,7 +230,46 @@ describe("tool inputs and results (03 §5-6)", () => {
         citeMessageIds: [],
         idempotencyKey: "k1",
       }).success,
+    ).toBe(false);
+    expect(
+      ToolInputs.shape.thread_open.safeParse({
+        title: "t",
+        goal: "g",
+        citeMessageIds: ["evt_01JF3Q7Y6X5W4V3T2S1R0Q9P8N"],
+        idempotencyKey: "k1",
+      }).success,
     ).toBe(true);
+  });
+
+  it("takes an optional idempotencyKey on creating tools", () => {
+    const input = {
+      issueId: ISSUE,
+      workerId: ACT,
+      directive: "do it",
+      reason: "best fit",
+    };
+    expect(WorkerCallInput.safeParse(input).success).toBe(true);
+    expect(WorkerCallInput.safeParse({ ...input, reason: "" }).success).toBe(false);
+    expect(WorkerCallInput.safeParse({ ...input, workerId: "claude-code" }).success).toBe(false);
+    expect(ToolInputs.shape.worker_call.safeParse({ ...input, idempotencyKey: "k1" }).success).toBe(
+      true,
+    );
+    expect(
+      ToolInputs.shape.worker_call.safeParse({ ...input, idempotencyKey: "x".repeat(129) }).success,
+    ).toBe(false);
+  });
+
+  it("requires a title only when issue_save has no id", () => {
+    expect(IssueSaveInput.safeParse({ title: "New issue" }).success).toBe(true);
+    expect(IssueSaveInput.safeParse({ id: ISSUE, statusId: "status-1" }).success).toBe(true);
+    expect(IssueSaveInput.safeParse({ description: "no title or id" }).success).toBe(false);
+    expect(
+      ToolInputs.shape.issue_save.safeParse({
+        title: "New issue",
+        spec: { allowedPaths: ["src/**"], doNot: ["main"], reportItems: ["summary"] },
+      }).success,
+    ).toBe(true);
+    expect(ToolInputs.shape.issue_save.safeParse({ title: "t", priority: -1 }).success).toBe(false);
   });
 
   it("validates checklist steps and pr_link_issue relations", () => {
@@ -234,10 +285,15 @@ describe("tool inputs and results (03 §5-6)", () => {
       ToolInputs.shape.pr_link_issue.safeParse({
         repo: "o/n",
         pr: 3,
-        issueId: "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K",
+        issueId: ISSUE,
         relation: "links",
       }).success,
     ).toBe(false);
+  });
+
+  it("filters thread_list by ThreadState", () => {
+    expect(ToolInputs.shape.thread_list.safeParse({ state: "review_ready" }).success).toBe(true);
+    expect(ToolInputs.shape.thread_list.safeParse({ state: "open" }).success).toBe(false);
   });
 
   it("carries the decision card as the decision_request input", () => {
@@ -252,6 +308,13 @@ describe("tool inputs and results (03 §5-6)", () => {
     };
     expect(DecisionRequestInput.safeParse(input).success).toBe(true);
     expect(ToolInputs.shape.decision_request.safeParse(input).success).toBe(true);
+    // The card's cross-field rules still apply.
+    expect(ToolInputs.shape.decision_request.safeParse({ ...input, recommended: 2 }).success).toBe(
+      false,
+    );
+    expect(
+      ToolInputs.shape.decision_request.safeParse({ ...input, idempotencyKey: "k1" }).success,
+    ).toBe(true);
   });
 
   it("wraps data or an error in ToolResult", () => {
@@ -281,5 +344,16 @@ describe("tool inputs and results (03 §5-6)", () => {
     expect(ToolError.safeParse({ code: "conflict", message: "", retryable: false }).success).toBe(
       false,
     );
+  });
+
+  it("accepts a thread_open result", () => {
+    const result = ToolResult(ThreadOpenResult);
+    expect(
+      result.safeParse({
+        ok: true,
+        data: { threadId: "thr_01JF3Q2A4B5C6D7E8F9G0H1J2K" },
+      }).success,
+    ).toBe(true);
+    expect(result.safeParse({ ok: true, data: { threadId: "t_1" } }).success).toBe(false);
   });
 });

@@ -1,46 +1,67 @@
 import { z } from "zod";
-import { Text } from "./common.js";
-import { DecisionRequest, GuardedAction } from "./decisions.js";
-import { DecisionId, IssueId } from "./ids.js";
+import { OutputRef, Text, ThreadState } from "./common.js";
+import { checkDecisionRequest, DecisionRequestShape } from "./decisions.js";
+import { ActorId, CommentId, DecisionId, EventId, IssueId, SessionId, ThreadId } from "./ids.js";
 
 /**
  * 03 §6. Every input whose shape this package can pin down. Fields the docs do
- * not shape (issue, comment and memory bodies, board filters, check profiles)
- * stay loose and are listed for the engine and board issues to decide.
+ * not shape (comment and memory bodies, board filters, check profiles) stay
+ * loose and are listed for the engine and board issues to decide.
  */
+
+/** 03 §6. A key that makes a retried create return the first result. */
+export const IdempotencyKey = z.string().min(1).max(128);
+export type IdempotencyKey = z.infer<typeof IdempotencyKey>;
+
+/** 05 §1 `issue.spec`. What the engine checks against; the issue body is prose. */
+export const IssueSpec = z.strictObject({
+  allowedPaths: z.array(Text),
+  doNot: z.array(Text).optional(),
+  branchSlug: Text.optional(),
+  checkProfile: Text.optional(),
+  reportItems: z.array(Text).optional(),
+});
+export type IssueSpec = z.infer<typeof IssueSpec>;
+
+// Results this package can pin down (03 §6). Others stay loose for the engine.
+
+/** 06 §2. The new thread from `thread_open`. */
+export const ThreadOpenResult = z.strictObject({
+  threadId: ThreadId,
+});
+export type ThreadOpenResult = z.infer<typeof ThreadOpenResult>;
 
 // Coordinator tools (03 §5).
 
 export const ThreadOpenInput = z.strictObject({
   title: Text,
   goal: Text,
-  citeMessageIds: z.array(Text),
+  citeMessageIds: z.array(EventId).min(1),
   constraints: z.array(Text).optional(),
 });
 export type ThreadOpenInput = z.infer<typeof ThreadOpenInput>;
 
 export const ThreadNoteInput = z.strictObject({
-  threadId: Text,
+  threadId: ThreadId,
   text: Text,
-  citeMessageIds: z.array(Text).optional(),
+  citeMessageIds: z.array(EventId).optional(),
 });
 export type ThreadNoteInput = z.infer<typeof ThreadNoteInput>;
 
 export const ThreadListInput = z.strictObject({
-  // Thread state filter; loose because this is the shared 02 §6 ThreadState.
-  state: Text.optional(),
+  state: ThreadState.optional(),
 });
 export type ThreadListInput = z.infer<typeof ThreadListInput>;
 
 export const ThreadReadInput = z.strictObject({
-  threadId: Text,
+  threadId: ThreadId,
   cursor: Text.optional(),
 });
 export type ThreadReadInput = z.infer<typeof ThreadReadInput>;
 
 export const ChatReplyInput = z.strictObject({
   text: Text,
-  outputs: z.array(Text).optional(), // output refs; loose
+  outputs: z.array(OutputRef).optional(),
 });
 export type ChatReplyInput = z.infer<typeof ChatReplyInput>;
 
@@ -64,7 +85,7 @@ export type BoardQueryInput = z.infer<typeof BoardQueryInput>;
 
 export const ThreadReplyInput = z.strictObject({
   text: Text,
-  outputs: z.array(Text).optional(), // output refs; loose
+  outputs: z.array(OutputRef).optional(),
 });
 export type ThreadReplyInput = z.infer<typeof ThreadReplyInput>;
 
@@ -79,8 +100,15 @@ export const ChecklistUpdateInput = z.strictObject({
 });
 export type ChecklistUpdateInput = z.infer<typeof ChecklistUpdateInput>;
 
-export const DecisionRequestInput = DecisionRequest;
-export type DecisionRequestInput = z.infer<typeof DecisionRequest>;
+/** 03 §3-4. The decision card and its cross-field rules, plus an idempotency key. */
+export const DecisionRequestInput = DecisionRequestShape.extend({
+  idempotencyKey: IdempotencyKey.optional(),
+}).superRefine((value, ctx) => {
+  for (const issue of checkDecisionRequest(value)) {
+    ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+  }
+});
+export type DecisionRequestInput = z.infer<typeof DecisionRequestInput>;
 
 export const DecisionCloseInput = z.strictObject({
   decisionId: DecisionId,
@@ -91,25 +119,47 @@ export type DecisionCloseInput = z.infer<typeof DecisionCloseInput>;
 export const ReportInput = z.strictObject({
   outcome: z.enum(["result", "blocked", "question"]),
   summary: Text,
-  outputs: z.array(Text), // output refs; loose
+  outputs: z.array(OutputRef),
 });
 export type ReportInput = z.infer<typeof ReportInput>;
 
 export const RequestThreadInput = z.strictObject({
   text: Text,
-  citeMessageIds: z.array(Text).optional(),
+  citeMessageIds: z.array(EventId).optional(),
 });
 export type RequestThreadInput = z.infer<typeof RequestThreadInput>;
 
-export const IssueSaveInput = z.strictObject({
-  issue: z.record(z.string(), z.unknown()), // IssueSpec (05 §1) is not defined as a message type yet
-});
+/**
+ * 03 §5. Issue fields (05 §1) flattened into the input. With no `id` this
+ * creates an issue, so `title` is required.
+ */
+export const IssueSaveInput = z
+  .strictObject({
+    id: IssueId.optional(),
+    title: Text.optional(),
+    description: z.string().optional(),
+    statusId: Text.optional(),
+    priority: z.number().int().nonnegative().optional(),
+    assigneeId: ActorId.optional(),
+    delegateId: ActorId.optional(),
+    parentId: IssueId.optional(),
+    spec: IssueSpec.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.id === undefined && value.title === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["title"],
+        message: "title is required when issue_save has no id",
+      });
+    }
+  });
 export type IssueSaveInput = z.infer<typeof IssueSaveInput>;
 
 export const CommentSaveInput = z.strictObject({
   issueId: IssueId,
   body: Text,
-  parentId: Text.optional(),
+  parentId: CommentId.optional(),
 });
 export type CommentSaveInput = z.infer<typeof CommentSaveInput>;
 
@@ -118,7 +168,7 @@ export type WorkerListInput = z.infer<typeof WorkerListInput>;
 
 export const WorkerCallInput = z.strictObject({
   issueId: IssueId,
-  workerId: Text,
+  workerId: ActorId,
   directive: Text,
   branchSlug: Text.optional(), // lowercase letters and `-`; the policy issue enforces it
   reason: Text, // why this Worker was chosen; recorded in the event log
@@ -126,13 +176,13 @@ export const WorkerCallInput = z.strictObject({
 export type WorkerCallInput = z.infer<typeof WorkerCallInput>;
 
 export const WorkerPromptInput = z.strictObject({
-  sessionId: Text,
+  sessionId: SessionId,
   text: Text,
 });
 export type WorkerPromptInput = z.infer<typeof WorkerPromptInput>;
 
 export const WorkerCancelInput = z.strictObject({
-  sessionId: Text,
+  sessionId: SessionId,
   reason: Text,
 });
 export type WorkerCancelInput = z.infer<typeof WorkerCancelInput>;
@@ -226,7 +276,7 @@ export type OrchestratorToolName = z.infer<typeof OrchestratorToolName>;
  */
 export const ToolInputs = z.strictObject({
   // Coordinator
-  thread_open: ThreadOpenInput.extend({ idempotencyKey: Text.optional() }),
+  thread_open: ThreadOpenInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
   thread_note: ThreadNoteInput,
   thread_list: ThreadListInput,
   thread_read: ThreadReadInput,
@@ -237,19 +287,19 @@ export const ToolInputs = z.strictObject({
   // Orchestrator
   thread_reply: ThreadReplyInput,
   checklist_update: ChecklistUpdateInput,
-  decision_request: DecisionRequestInput.extend({ idempotencyKey: Text.optional() }),
+  decision_request: DecisionRequestInput,
   decision_close: DecisionCloseInput,
   report: ReportInput,
   request_thread: RequestThreadInput,
-  issue_save: IssueSaveInput.extend({ idempotencyKey: Text.optional() }),
+  issue_save: IssueSaveInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
   comment_save: CommentSaveInput,
   worker_list: WorkerListInput,
-  worker_call: WorkerCallInput.extend({ idempotencyKey: Text.optional() }),
+  worker_call: WorkerCallInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
   worker_prompt: WorkerPromptInput,
   worker_cancel: WorkerCancelInput,
   repo_branch_verify: RepoBranchVerifyInput,
   checks_run: ChecksRunInput,
-  pr_open: PrOpenInput.extend({ idempotencyKey: Text.optional() }),
+  pr_open: PrOpenInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
   pr_link_issue: PrLinkIssueInput,
   pr_status: PrStatusInput,
   decision_execute: DecisionExecuteInput,
@@ -262,13 +312,3 @@ export type ToolName = z.infer<typeof ToolName>;
 
 /** Tool input for a tool name. */
 export type ToolInputOf<K extends keyof ToolInputs> = ToolInputs[K];
-
-/**
- * 03 §4-5. A tool call that executes a GuardedAction. This is the guarded
- * shape and it is not part of `ToolInputs`.
- */
-export const GuardedToolCall = z.strictObject({
-  decisionId: DecisionId,
-  action: GuardedAction,
-});
-export type GuardedToolCall = z.infer<typeof GuardedToolCall>;

@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { ActorId, IssueId, SessionId } from "./ids.js";
+import { Text } from "./common.js";
+import { ActivityId, ActorId, SessionId } from "./ids.js";
+import { WorkerResult } from "./worker-result.js";
 
 /** 05 §2. The engine sets state from the last activity and time; Workers never set it. */
 export const SessionState = z.enum([
@@ -27,40 +29,51 @@ export const ActivityKind = z.enum([
 ]);
 export type ActivityKind = z.infer<typeof ActivityKind>;
 
-/**
- * 05 §2. Shape of an agent session (`agent_session`). The docs give columns,
- * not a TypeScript interface, so fields the docs do not shape are loose.
- */
-export const AgentSession = z.strictObject({
-  id: SessionId,
-  issueId: IssueId,
-  workerId: ActorId,
-  trigger: z.string(), // how the session was opened; not shaped by the docs
-  directiveCommentId: z.string().optional(),
-  state: SessionState,
-  plan: z.array(z.string()).optional(),
-  externalUrls: z.array(z.string()).optional(),
-  branch: z.string().optional(),
-  headSha: z.string().optional(),
-  result: z.string().optional(), // JSON-encoded WorkerResult; loose until the engine decides
-  usage: z.string().optional(),
-});
-export type AgentSession = z.infer<typeof AgentSession>;
-
-/**
- * 05 §2. Shape of an activity (`agent_activity`). Activities are immutable.
- * Whether `body` holds a WorkerResult for `response` is not expressed here;
- * the board decides when it validates it.
- */
-export const Activity = z.strictObject({
-  id: z.string(),
+/** Fields every activity carries (05 §2 `agent_activity`). */
+const ActivityBase = z.strictObject({
+  id: ActivityId,
   sessionId: SessionId,
-  type: ActivityKind,
-  body: z.string(),
-  action: z.string().optional(),
-  parameter: z.string().optional(),
-  result: z.string().optional(),
-  ephemeral: z.boolean().optional(),
   authorId: ActorId,
 });
+
+/**
+ * 05 §2. Shape of an activity (`agent_activity`), keyed by `type` so that the
+ * body is checked against the kind. Activities are immutable.
+ */
+export const Activity = z.discriminatedUnion("type", [
+  // A thought or progress note; may be sent as an ephemeral, interim update.
+  ActivityBase.extend({
+    type: z.literal("thought"),
+    body: Text,
+    ephemeral: z.boolean().optional(),
+  }),
+  // A tool run: `action` (what), `parameter` (target) and, when done, `result`.
+  ActivityBase.extend({
+    type: z.literal("action"),
+    action: Text,
+    parameter: z.string().optional(),
+    result: z.string().optional(),
+    ephemeral: z.boolean().optional(),
+  }),
+  // A question or permission request.
+  ActivityBase.extend({
+    type: z.literal("elicitation"),
+    body: Text,
+  }),
+  // The Worker's final result.
+  ActivityBase.extend({
+    type: z.literal("response"),
+    body: WorkerResult,
+  }),
+  // A failure, from the Worker or the engine.
+  ActivityBase.extend({
+    type: z.literal("error"),
+    body: Text,
+  }),
+  // A word added to the session by a person or the Orchestrator.
+  ActivityBase.extend({
+    type: z.literal("prompt"),
+    body: Text,
+  }),
+]);
 export type Activity = z.infer<typeof Activity>;

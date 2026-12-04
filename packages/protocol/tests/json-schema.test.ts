@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as ids from "../src/ids.js";
 import * as protocol from "../src/index.js";
-import { toJsonSchema } from "../src/index.js";
+import { toJsonSchema, toolDefinitions } from "../src/index.js";
 import * as tools from "../src/tools.js";
 
 function isZodSchema(value: unknown): boolean {
@@ -56,6 +56,28 @@ describe("tool schema generation", () => {
     expect(toolSchemas.length).toBeGreaterThan(20);
     for (const schema of toolSchemas) {
       expect(() => toJsonSchema(schema)).not.toThrow();
+    }
+  });
+
+  it("emits draft 2020-12 JSON Schema", () => {
+    const json = toJsonSchema(protocol.WorkerResult);
+    expect(json.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+  });
+
+  it("keeps toolDefinitions names and order in both layers", () => {
+    expect(toolDefinitions("coordinator").map((definition) => definition.name)).toEqual([
+      ...protocol.CoordinatorToolName.options,
+    ]);
+    expect(toolDefinitions("orchestrator").map((definition) => definition.name)).toEqual([
+      ...protocol.OrchestratorToolName.options,
+    ]);
+  });
+
+  it("gives every tool definition its parameters", () => {
+    for (const layer of ["coordinator", "orchestrator"] as const) {
+      for (const definition of toolDefinitions(layer)) {
+        expect(definition.parameters.type, definition.name).toBe("object");
+      }
     }
   });
 });

@@ -47,5 +47,18 @@ export const WorkerResult = WorkerResultShape.superRefine((value, ctx) => {
       message: "questions must have at least one item when status is needs_input",
     });
   }
+
+  if (
+    value.filesChanged !== undefined &&
+    value.filesChanged.length > 0 &&
+    value.branch === undefined &&
+    value.patch === undefined
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["filesChanged"],
+      message: "filesChanged requires a branch or a patch",
+    });
+  }
 });
 export type WorkerResult = z.infer<typeof WorkerResultShape>;

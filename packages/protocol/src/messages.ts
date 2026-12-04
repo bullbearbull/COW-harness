@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ActorRef, OutputRef, Text, Timestamp, Trust } from "./common.js";
 import { DecisionAnswer, DecisionClose, DecisionRequest } from "./decisions.js";
-import { AnyId, EventId, IssueId, SessionId } from "./ids.js";
+import { EventId, IssueId, ProjectId, SessionId, ThreadId } from "./ids.js";
 import { Activity } from "./session.js";
 
 /** 03 §2. A person's original text, attached by the engine on the sender's behalf. */
@@ -99,37 +99,72 @@ export type BodyOf<K extends MessageKind> = MessageBodies[K];
 
 /**
  * 03 §2. The envelope fields shared by every message. The kind and body are
- * added by `MessageEnvelope` so that they are checked as a pair.
+ * added by each `MessageEnvelope` branch so that they are checked as a pair.
  */
 export const MessageEnvelopeShape = z.strictObject({
   id: EventId, // evt_…
   ts: Timestamp, // ISO-8601, UTC
-  projectId: AnyId,
-  threadId: AnyId.optional(),
+  projectId: ProjectId,
+  threadId: ThreadId.optional(),
   from: ActorRef,
   to: ActorRef,
   trust: Trust, // attached by the engine
   cites: z.array(Cite).optional(), // attached person originals
-  replyTo: AnyId.optional(),
-  causedBy: AnyId.optional(), // the event that produced this message
+  replyTo: EventId.optional(),
+  causedBy: EventId.optional(), // the event that produced this message
 });
 
 /**
- * 03 §2-3. Envelope plus kind and body, with the body validated against the
- * kind. Both are inferred from this schema.
+ * 03 §2-3. Envelope plus kind and body. Each branch narrows `body` by `kind`, so
+ * JSON Schema exposes a body per kind and TS narrows on `kind`. Every kind
+ * treats `cites` as optional (attached person originals) except `thread.open`,
+ * which requires them.
  */
-export const MessageEnvelope = MessageEnvelopeShape.extend({
-  kind: MessageKind,
-  body: z.unknown(),
-}).superRefine((value, ctx) => {
-  const result = MessageBodies.shape[value.kind].safeParse(value.body);
-  if (!result.success) {
-    for (const issue of result.error.issues) {
-      ctx.addIssue({ code: "custom", path: ["body", ...issue.path], message: issue.message });
-    }
-  }
-});
-export type MessageEnvelope = z.infer<typeof MessageEnvelopeShape> & {
-  kind: MessageKind;
-  body: MessageBodies[MessageKind];
-};
+export const MessageEnvelope = z.discriminatedUnion("kind", [
+  MessageEnvelopeShape.extend({
+    kind: z.literal("chat.message"),
+    body: TextWithOutputsBody,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("thread.open"),
+    body: ThreadOpen,
+    cites: z.array(Cite).min(1),
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("thread.note"),
+    body: TextBody,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("thread.report"),
+    body: ThreadReport,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("thread.request"),
+    body: TextBody,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("thread.message"),
+    body: TextWithOutputsBody,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("checklist.update"),
+    body: ChecklistUpdate,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("decision.request"),
+    body: DecisionRequest,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("decision.answer"),
+    body: DecisionAnswer,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("decision.close"),
+    body: DecisionClose,
+  }),
+  MessageEnvelopeShape.extend({
+    kind: z.literal("session.event"),
+    body: SessionEventBody,
+  }),
+]);
+export type MessageEnvelope = z.infer<typeof MessageEnvelope>;

@@ -47,7 +47,3 @@ export type EventId = z.infer<typeof EventId>;
 /** An id of any kind, e.g. where the docs only say `Id`. */
 export const AnyId = z.string().regex(new RegExp(`^(?:${ID_PREFIXES.join("|")})_${ULID_SOURCE}$`));
 export type AnyId = z.infer<typeof AnyId>;
-
-// Compile-time check that the type is a plain string, as the issue requires.
-const anyIdIsString: string = null as unknown as AnyId;
-void anyIdIsString;
