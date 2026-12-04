@@ -1663,6 +1663,7 @@ it("closes a pending Worker reservation if the resume lookup does not return", a
 });
 
 describe("engine-owned Git", () => {
+  // This integration test scans and seeds a real Git bundle using multiple child processes.
   it("scans a real temporary Git bundle and retains only the chosen checked ref", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "cow-finish-test-"));
     scratch.push(directory);
@@ -1806,7 +1807,7 @@ describe("engine-owned Git", () => {
     expect((await git.seed(projectId, ref, checked)).byteLength).toBeGreaterThan(0);
     await git.drop(projectId, ref);
     expect(await git.retained(projectId, ref)).toBeNull();
-  });
+  }, 15_000);
 
   it("uses only the project's configured HTTPS or SSH repository address", async () => {
     const f = await fixture();
