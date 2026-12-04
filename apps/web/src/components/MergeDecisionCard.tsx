@@ -1,7 +1,7 @@
 import { GitSha } from "@cow-harness/protocol";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
-import { type ApiClient, ApiError } from "../api/client";
+import type { ApiClient } from "../api/client";
 import type { MergeAnswerState, MergeReview } from "../api/merge-review";
 import type { DecisionView } from "../api/types";
 import { DecisionCard } from "./DecisionCard";
@@ -9,6 +9,7 @@ import { DecisionCard } from "./DecisionCard";
 interface Props {
   api: ApiClient;
   decision: DecisionView;
+  threadId: string;
   onAccepted: () => void;
   stale: boolean;
   revision: number;
@@ -56,7 +57,7 @@ function MergeDecisionCard(props: Props) {
 
 function needsConfirmation(decision: DecisionView, state?: MergeAnswerState): boolean {
   return (
-    (state === "unconfirmed" && decision.status === "open") ||
+    (state?.status === "unconfirmed" && decision.status === "open") ||
     decision.execution?.outcome === "result_unknown" ||
     decision.execution?.detail.reason === "merge_outcome_unknown"
   );
@@ -80,6 +81,7 @@ type Work = "merge" | "wait";
 function MergeReviewPanel({
   api,
   decision,
+  threadId,
   stale,
   revision,
   onAccepted,
@@ -92,15 +94,13 @@ function MergeReviewPanel({
   const reviewRead = useBoardRead(load, revision);
   const review = reviewRead.data;
   const pending = useRef(false);
+  const readController = useRef<AbortController | null>(null);
+  useEffect(() => () => readController.current?.abort(), []);
   const [busy, setBusy] = useState(false);
-  const [state, setState] = useState(() => api.mergeAnswerState(decision.id));
+  const state = api.mergeAnswerState(decision.id);
   const [needsRead, setNeedsRead] = useState(false);
+  const [preflightUnknown, setPreflightUnknown] = useState(false);
   const [error, setError] = useState("");
-
-  function answerState(next?: MergeAnswerState) {
-    api.setMergeAnswerState(decision.id, next);
-    setState(next);
-  }
 
   const options = decision.request.options.map((option, index) => ({ ...option, index }));
   const mergeOptions = options.filter(({ executes }) => executes === true);
@@ -109,8 +109,17 @@ function MergeReviewPanel({
   const wait =
     waitOptions.find(({ label }) => /^(?:wait|기다리기)$/iu.test(label.trim())) ??
     (waitOptions.length === 1 ? waitOptions[0] : undefined);
-  const unconfirmed = needsConfirmation(decision, state) || review?.reconciliationRequired === true;
-  const locked = busy || stale || unconfirmed || state !== undefined || decision.status !== "open";
+  const unconfirmed =
+    needsConfirmation(decision, state) ||
+    preflightUnknown ||
+    review?.reconciliationRequired === true;
+  const locked =
+    busy ||
+    stale ||
+    unconfirmed ||
+    state?.status === "submitted" ||
+    api.mergeAnswerInFlight(decision.id) ||
+    decision.status !== "open";
   const revisionChanged =
     decision.execution?.detail.reason === "head_changed" ||
     (review !== undefined && !pinnedMatch(review, decision));
@@ -125,9 +134,10 @@ function MergeReviewPanel({
 
   async function choose(work: Work) {
     const option = work === "merge" ? merge : wait;
+    const saved = api.mergeAnswerState(decision.id);
     if (
       pending.current ||
-      api.mergeAnswerState(decision.id) !== undefined ||
+      (saved !== undefined && saved.status !== "retryable") ||
       option === undefined ||
       locked ||
       (work === "merge" && mergeDisabled)
@@ -137,14 +147,16 @@ function MergeReviewPanel({
     pending.current = true;
     setBusy(true);
     setError("");
-    answerState("pending");
-    let dispatched = false;
+    const controller = new AbortController();
+    readController.current = controller;
+    let sending = false;
     try {
       if (work === "merge") {
         // Check immediately before approval, not just when the panel was opened.
-        const fresh = await api.getMergeReview(decision.id);
+        const fresh = await api.getMergeReview(decision.id, controller.signal);
+        if (controller.signal.aborted) return;
         if (fresh.reconciliationRequired === true) {
-          answerState("unconfirmed");
+          setPreflightUnknown(true);
           onAccepted();
           return;
         }
@@ -154,35 +166,65 @@ function MergeReviewPanel({
           fresh.baseSha !== review?.baseSha
         ) {
           setNeedsRead(true);
-          answerState(undefined);
           return;
         }
       }
-      dispatched = true;
-      // This endpoint only accepts the choice. The decision already holds the approved SHA;
-      // the engine's execution gate and the Git host enforce it, not a client-supplied SHA.
-      await api.answerDecision(decision.id, option.index);
-      answerState("submitted");
-      onAccepted();
-    } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) {
-        setNeedsRead(true);
-        answerState(undefined);
-        onAccepted();
-      } else if (
-        dispatched &&
-        (!(failure instanceof ApiError) || failure.status === 408 || failure.status >= 500)
-      ) {
-        answerState("unconfirmed");
-        onAccepted();
+      // The card and the engine pin the approved SHA. The answer sends only
+      // the choice, and this client records it only as the POST is sent.
+      sending = true;
+      await api.sendMergeAnswer(decision.id, option.index);
+    } catch {
+      if (controller.signal.aborted) return;
+      if (sending) {
+        setError("The answer could not be confirmed. Refresh the review to check the card.");
       } else {
-        answerState(undefined);
-        setError("The request was not completed. Refresh the review before merging.");
-        if (work === "merge") setNeedsRead(true);
+        setNeedsRead(true);
+        setError("The review could not be checked. No answer was sent.");
       }
     } finally {
       pending.current = false;
-      setBusy(false);
+      readController.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        if (sending) onAccepted();
+      }
+    }
+  }
+
+  async function refreshReview() {
+    if (pending.current || api.mergeAnswerInFlight(decision.id)) return;
+    setError("");
+    setNeedsRead(false);
+    if (api.mergeAnswerState(decision.id)?.status !== "unconfirmed" && !preflightUnknown) {
+      reviewRead.reload();
+      onAccepted();
+      return;
+    }
+
+    pending.current = true;
+    setBusy(true);
+    const controller = new AbortController();
+    readController.current = controller;
+    try {
+      const freshReview = await api.getMergeReview(decision.id, controller.signal);
+      if (controller.signal.aborted || freshReview.decisionId !== decision.id) return;
+      if (freshReview.reconciliationRequired === true) {
+        setPreflightUnknown(true);
+        return;
+      }
+      await api.recoverMergeAnswer(threadId, decision.id, controller.signal);
+      if (!controller.signal.aborted) setPreflightUnknown(false);
+    } catch {
+      if (!controller.signal.aborted)
+        setError("Could not verify the current card. The answer remains locked.");
+    } finally {
+      pending.current = false;
+      readController.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        reviewRead.reload();
+        onAccepted();
+      }
     }
   }
 
@@ -196,11 +238,11 @@ function MergeReviewPanel({
       <h4>Merge review</h4>
       <p>Card status: {decision.status}</p>
       {decision.request.reason && <p>{api.reviewText(decision.request.reason)}</p>}
-      {busy && <p role="status">Checking and submitting the decision…</p>}
+      {busy && <p role="status">Checking the decision…</p>}
       {unconfirmed && (
-        <p role="status">Confirmation needed. Do not submit again until the outcome is known.</p>
+        <p role="status">Confirmation needed. Refresh the review to check the current card.</p>
       )}
-      {!unconfirmed && (state === "submitted" || decision.status === "answered") && (
+      {!unconfirmed && (state?.status === "submitted" || decision.status === "answered") && (
         <p role="status">
           {execution?.ok
             ? "Decision completed."
@@ -235,12 +277,7 @@ function MergeReviewPanel({
         <button
           type="button"
           disabled={busy || reviewRead.loading}
-          onClick={() => {
-            setNeedsRead(false);
-            setError("");
-            reviewRead.reload();
-            onAccepted();
-          }}
+          onClick={() => void refreshReview()}
         >
           Refresh review
         </button>
