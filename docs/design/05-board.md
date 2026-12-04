@@ -149,6 +149,63 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
 - MCP 서버: 게시판 읽기, 댓글 쓰기, 활동 보내기를 MCP 도구로도 연다. 다음 버전의 원격·수동 에이전트가 이슈를 읽고 결과를 남길 때 쓴다.
 - 인증: 사람은 로그인 세션, 에이전트는 행위자별 토큰. 토큰마다 쓸 수 있는 프로젝트와 동작이 정해져 있다.
 
+### 응답 모양
+
+모든 경로는 사람의 Bearer 토큰과 해당 프로젝트의 멤버 권한이 필요하다. 오류 응답은 `{ error: { code, message, retryable } }`이다. 잘못된 입력은 400, 멤버가 아니면 403, 해당 범위에 대상이 없으면 404다. 204 응답에는 본문이 없다.
+
+목록의 `limit`은 기본 50, 최대 200이다. 다음 페이지가 있으면 `nextCursor`를 다음 요청의 `cursor`로 넘긴다. 마지막 페이지에서는 `nextCursor`가 `null`이다. 이슈의 커서는 번호(내림차순, 마지막 번호 제외), 그 밖의 목록의 커서는 문자열(항목 식별자)이다.
+
+| 경로 | 상태 코드 | 응답 필드 |
+| --- | --- | --- |
+| `GET /api/projects/:projectId/teams` | 200 | `teams`, `nextCursor` |
+| `POST /api/projects/:projectId/teams` | 201 | `team` |
+| `GET /api/teams/:teamId/labels` | 200 | `labels`, `nextCursor` |
+| `POST /api/teams/:teamId/labels` | 201 | `label` |
+| `GET /api/projects/:projectId/issues` | 200 | `issues`, `nextCursor` |
+| `POST /api/projects/:projectId/issues` | 201 | `issue` |
+| `GET /api/issues/:issueId` | 200 | `issue` |
+| `PATCH /api/issues/:issueId` | 200 | `issue` |
+| `PATCH /api/issues/:issueId/status` | 200 | `issue` |
+| `GET /api/issues/:issueId/labels` | 200 | `labels`, `nextCursor` |
+| `PUT /api/issues/:issueId/labels` | 200 | `labels` |
+| `GET /api/issues/:issueId/relations` | 200 | `relations`, `nextCursor` |
+| `POST /api/issues/:issueId/relations` | 201 | `relation` |
+| `DELETE /api/issues/:issueId/relations/:relatedId/:type` | 204 | 없음 |
+| `GET /api/issues/:issueId/comments` | 200 | `comments`, `nextCursor` |
+| `POST /api/issues/:issueId/comments` | 201 | `comment` |
+| `PATCH /api/comments/:commentId` | 200 | `comment` |
+| `GET /api/issues/:issueId/sessions` | 200 | `sessions`, `nextCursor` |
+| `GET /api/sessions/:sessionId` | 200 | `session` |
+| `GET /api/sessions/:sessionId/activities` | 200 | `activities`, `nextCursor` |
+| `GET /api/issues/:issueId/links` | 200 | `links`, `nextCursor` |
+| `POST /api/issues/:issueId/links` | 201 새 링크, 200 같은 URL 갱신 | `link` |
+| `PATCH /api/links/:linkId` | 200 | `link` |
+| `DELETE /api/links/:linkId` | 204 | 없음 |
+| `GET /api/projects/:projectId/documents` | 200 | `documents`, `nextCursor` |
+| `POST /api/projects/:projectId/documents` | 201 | `document` |
+| `GET /api/documents/:documentId` | 200 | `document` |
+| `PATCH /api/documents/:documentId` | 200 | `document` |
+| `GET /api/issues/:issueId/mentions` | 200 | `mentions`, `nextCursor` |
+| `GET /api/projects/:projectId/inbox` | 200 | `mentions`, `nextCursor` |
+
+| 객체 | 필드 |
+| --- | --- |
+| `team` | `id`, `projectId`, `key`, `name`, `createdAt`, `statuses` |
+| `status` | `id`, `projectId`, `teamId`, `name`, `type`, `position` |
+| `label` | `id`, `teamId`, `name`, `color`, `createdAt` |
+| `issue` | `id`, `projectId`, `teamId`, `number`, `key`, `title`, `description`, `statusId`, `priority`, `assigneeId`, `delegateId`, `parentId`, `threadId`, `spec`, `branch`, `createdBy`, `createdAt`, `updatedAt` |
+| `relation` | `issueId`, `relatedId`, `type`, `createdAt` |
+| `comment` | `id`, `issueId`, `parentId`, `authorId`, `body`, `createdAt`, `editedAt` |
+| `session` | `id`, `issueId`, `workerId`, `roleId`, `model`, `effort`, `trigger`, `directiveCommentId`, `state`, `writes`, `branch`, `headSha`, `finalizedAt`, `result`, `createdAt`, `updatedAt` |
+| `activity` | `id`, `sessionId`, `authorId`, `type`; 종류에 따라 `body` 또는 `action`, 선택 필드 `parameter`, `result`, `ephemeral` |
+| `link` | `id`, `issueId`, `kind`, `url`, `relation`, `externalState`, `createdAt`, `updatedAt` |
+| `document` | `id`, `projectId`, `title`, `body`, `createdBy`, `createdAt`, `updatedAt` |
+| `mention` | `id`, `issueId`, `commentId`, `actorId`, `sessionId`, `createdAt` |
+
+이슈 목록은 `teamId`, `statusIds`, `labelIds`, `assigneeId`, `delegateId`, `text`를 받는다. 상태와 태그는 반복 매개변수나 쉼표로 구분한다. 상태 변경 본문은 `{ statusId }`, 태그 교체 본문은 `{ labelIds }`다. 관계 조회는 양쪽 방향을 반환하며, 삭제 경로에는 반환된 행의 `issueId`, `relatedId`, `type`을 순서대로 넣는다. 링크 수정 본문은 `{ externalState }`다.
+
+받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 댓글 쓰기는 멘션을 자동 생성하거나 Worker를 호출하지 않는다.
+
 ## 7. 화면
 
 - 이슈 목록과 칸반(상태별 열). 팀과 태그로 거른다.

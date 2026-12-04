@@ -8,6 +8,8 @@ import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
+import { registerBoardApi } from "./board.js";
+import { parse, readJson } from "./input.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -36,7 +38,7 @@ const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
 const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
 const PAGE = 500;
 
-type Env = { Variables: { personId: string } };
+export type ApiEnv = { Variables: { personId: string } };
 
 /**
  * 05 §6. The HTTP API for people: project chat, threads and their cards,
@@ -44,10 +46,10 @@ type Env = { Variables: { personId: string } };
  * `Last-Event-ID`). Every request needs a person's bearer token; what the
  * request does is then `principal` (02 §4).
  */
-export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
+export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
   const keepAliveMs = options.keepAliveMs ?? 15_000;
-  const app = new Hono<Env>();
+  const app = new Hono<ApiEnv>();
 
   app.onError((error, c) => {
     if (error instanceof ToolFailure)
@@ -194,31 +196,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
     });
   });
 
+  registerBoardApi(app, engine);
   return app;
 }
 
 function digest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
-}
-
-async function readJson(request: Request): Promise<unknown> {
-  try {
-    return await request.json();
-  } catch {
-    throw new ToolFailure("invalid_input", "The request body is not JSON.");
-  }
-}
-
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  const parsed = schema.safeParse(value);
-  if (!parsed.success) {
-    const detail = parsed.error.issues
-      .slice(0, 5)
-      .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
-      .join("; ");
-    throw new ToolFailure("invalid_input", `The request does not match: ${detail}.`);
-  }
-  return parsed.data;
 }
 
 function threadView(thread: ThreadRow) {

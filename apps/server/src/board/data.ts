@@ -438,6 +438,17 @@ export abstract class BoardData {
       .all();
   }
 
+  listInboxMentions(projectId: string, actorId: string): MentionRow[] {
+    return this.dataDb
+      .select({ mention: t.mention })
+      .from(t.mention)
+      .innerJoin(t.issue, eq(t.issue.id, t.mention.issueId))
+      .where(and(eq(t.issue.projectId, projectId), eq(t.mention.actorId, actorId)))
+      .orderBy(desc(t.mention.createdAt), desc(t.mention.id))
+      .all()
+      .map(({ mention }) => mention);
+  }
+
   addActivity(input: NewActivity, meta?: ChangeMeta): Activity {
     return this.dataLog.transaction(() => {
       const activity = checkedActivity({ ...input, id: this.dataIds.next("acv") });
@@ -552,6 +563,10 @@ export abstract class BoardData {
       );
       return row;
     });
+  }
+
+  getLink(id: string): LinkRow | undefined {
+    return this.dataDb.select().from(t.link).where(eq(t.link.id, id)).get();
   }
 
   updateLinkState(

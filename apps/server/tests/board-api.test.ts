@@ -1,0 +1,618 @@
+import { randomUUID } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import type { ChangeMeta, NewIssue } from "../src/board.js";
+import { setup } from "./helpers.js";
+
+const engines: ReturnType<typeof setup>["engine"][] = [];
+
+afterEach(() => {
+  for (const engine of engines.splice(0)) engine.close();
+});
+
+function fixture() {
+  const s = setup();
+  const { engine, ownerId, projectId, workerId } = s;
+  engines.push(engine);
+  const board = engine.board;
+  const outsider = engine.addPerson({ handle: "reviewer", displayName: "Reviewer" });
+  const secondProject = engine.createProject({
+    key: "OTHER",
+    name: "Another Project",
+    ownerId: outsider.id,
+  });
+  const team = board.listTeams(projectId)[0];
+  const otherTeam = board.listTeams(secondProject.id)[0];
+  if (!team || !otherTeam) throw new Error("missing seeded teams");
+
+  const ownerToken = randomUUID();
+  const visitorToken = randomUUID();
+  const app = createApi(engine, {
+    tokens: [
+      { token: ownerToken, personId: ownerId },
+      { token: visitorToken, personId: outsider.id },
+    ],
+  });
+  const request = (path: string, method = "GET", data?: unknown, token = ownerToken) =>
+    app.request(`/api${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+    });
+
+  const meta: ChangeMeta = {
+    actor: { id: ownerId, kind: "human" },
+    trust: "principal",
+    threadId: null,
+  };
+  const issue = (input: Partial<NewIssue> = {}, change = meta) =>
+    board.createIssue({ projectId, title: "Review display", threadId: null, ...input }, change);
+  const doc = () => board.createDocument({ projectId, title: "Guide", body: "Page." }, meta);
+  const link = (issueId: string) =>
+    board.upsertLink(
+      issueId,
+      { kind: "url", url: "https://example.test/guide", relation: "links" },
+      meta,
+    );
+  const newSession = (issueId: string, directiveCommentId: string) =>
+    board.createSession(
+      {
+        issueId,
+        directiveCommentId,
+        workerId,
+        roleId: "worker",
+        model: "worker",
+        effort: null,
+        trigger: "worker_call",
+        branch: null,
+        state: "pending",
+        writes: true,
+      },
+      meta,
+    );
+  return {
+    ...s,
+    board,
+    request,
+    visitorToken,
+    outsider,
+    secondProject,
+    team,
+    otherTeam,
+    meta,
+    issue,
+    doc,
+    link,
+    newSession,
+  };
+}
+
+type Fixture = ReturnType<typeof fixture>;
+type Request = Fixture["request"];
+
+async function checked(
+  request: Request,
+  path: string,
+  method = "GET",
+  status = 200,
+  input?: unknown,
+) {
+  const response = await request(path, method, input);
+  expect(response.status, `${method} ${path}`).toBe(status);
+  return response;
+}
+
+async function written(
+  fixture: Fixture,
+  path: string,
+  method: string,
+  status: number,
+  event: string,
+  input?: unknown,
+) {
+  const { engine, request, meta, projectId } = fixture;
+  const before = engine.log.list().length;
+  const response = await checked(request, path, method, status, input);
+  const events = engine.log
+    .list()
+    .slice(before)
+    .map(({ line }) => line);
+  expect(events, `event written by ${method} ${path}`).toMatchObject([
+    { type: event, actor: meta.actor, project: projectId, trust: "principal" },
+  ]);
+  return response;
+}
+
+async function error(response: Response, status: number, code: string, path: string) {
+  expect(response.status, path).toBe(status);
+  expect(await response.json(), path).toEqual({
+    error: { code, message: expect.any(String), retryable: false },
+  });
+}
+
+describe("board HTTP API", () => {
+  it("lists and creates teams and their labels with exactly one principal event for each write", async () => {
+    const s = fixture();
+    const project = `/projects/${s.projectId}`;
+    s.clock.advance(1_000);
+    const response = await written(s, `${project}/teams`, "POST", 201, "issue.team_created", {
+      key: "DOC",
+      name: "Documentation",
+    });
+    const { team } = (await response.json()) as { team: { id: string; statuses: unknown[] } };
+    expect(team).toMatchObject({ projectId: s.projectId, key: "DOC", name: "Documentation" });
+    expect(team.statuses).toHaveLength(7);
+    expect(team.statuses[1]).toMatchObject({ teamId: team.id, name: "Todo", type: "unstarted" });
+    const listed = await checked(s.request, `${project}/teams`);
+    expect(await listed.json()).toMatchObject({
+      teams: [{ id: s.team.id, statuses: expect.any(Array) }, team],
+      nextCursor: null,
+    });
+
+    const path = `/teams/${team.id}/labels`;
+    const label = await written(s, path, "POST", 201, "issue.label_created", {
+      name: "Docs",
+      color: "#a07822",
+    });
+    const { label: created } = (await label.json()) as { label: { id: string; teamId: string } };
+    expect(created.teamId).toBe(team.id);
+    expect(await (await checked(s.request, path)).json()).toEqual({
+      labels: [created],
+      nextCursor: null,
+    });
+  });
+
+  it("creates, reads, patches, moves, and labels issues using member identity", async () => {
+    const s = fixture();
+    const label = s.board.createLabel({ teamId: s.team.id, name: "UI", color: "#1255aa" }, s.meta);
+    const seed = s.issue();
+    const response = await written(
+      s,
+      `/projects/${s.projectId}/issues`,
+      "POST",
+      201,
+      "issue.created",
+      {
+        title: "Add filters",
+        description: "Search issues",
+        assigneeId: s.ownerId,
+        delegateId: s.workerId,
+        parentId: seed.id,
+      },
+    );
+    const { issue } = (await response.json()) as {
+      issue: { id: string; key: string; statusId: string };
+    };
+    expect(issue).toMatchObject({
+      key: "APP-2",
+      createdBy: s.ownerId,
+      parentId: seed.id,
+      teamId: s.team.id,
+      statusId: "backlog",
+    });
+    expect(issue).not.toHaveProperty("branchWorkerId");
+    const path = `/issues/${issue.id}`;
+    expect(await (await checked(s.request, path)).json()).toEqual({ issue });
+    const patch = await written(s, path, "PATCH", 200, "issue.updated", {
+      priority: 2,
+      parentId: null,
+    });
+    expect(await patch.json()).toMatchObject({
+      issue: { id: issue.id, priority: 2, parentId: null },
+    });
+    const status = await written(s, `${path}/status`, "PATCH", 200, "issue.updated", {
+      statusId: "todo",
+    });
+    expect(await status.json()).toMatchObject({ issue: { id: issue.id, statusId: "todo" } });
+    const tags = await written(s, `${path}/labels`, "PUT", 200, "issue.labels_set", {
+      labelIds: [label.id],
+    });
+    expect(await tags.json()).toEqual({ labels: [label] });
+    expect(await (await checked(s.request, `${path}/labels`)).json()).toEqual({
+      labels: [label],
+      nextCursor: null,
+    });
+    const other = s.board.createTeam(
+      { projectId: s.projectId, key: "UI", name: "Interface" },
+      s.meta,
+    );
+    const moved = await written(s, path, "PATCH", 200, "issue.updated", { teamId: other.id });
+    const target = s.board.statusOfType(s.projectId, "unstarted", other.id);
+    expect(await moved.json()).toMatchObject({
+      issue: { teamId: other.id, statusId: target?.id, key: issue.key },
+    });
+  });
+
+  it("writes and edits comments and creates and removes relations", async () => {
+    const s = fixture();
+    const first = s.issue();
+    const second = s.issue();
+    const commentsPath = `/issues/${first.id}/comments`;
+    const seed = s.board.addComment({ issueId: first.id, body: "Original" }, s.meta);
+    const response = await written(s, commentsPath, "POST", 201, "comment.created", {
+      body: "  Preserve Markdown spacing.  ",
+      parentId: seed.id,
+    });
+    const { comment } = (await response.json()) as { comment: { id: string } };
+    expect(comment).toMatchObject({
+      body: "  Preserve Markdown spacing.  ",
+      authorId: s.ownerId,
+      parentId: seed.id,
+    });
+    s.clock.advance(1_000);
+    const edited = await written(s, `/comments/${comment.id}`, "PATCH", 200, "comment.edited", {
+      body: "Updated",
+    });
+    expect(await edited.json()).toMatchObject({
+      comment: { id: comment.id, body: "Updated", editedAt: s.clock.iso() },
+    });
+    expect(await (await checked(s.request, commentsPath)).json()).toMatchObject({
+      comments: [seed, { id: comment.id, body: "Updated" }],
+      nextCursor: null,
+    });
+    const relationsPath = `/issues/${first.id}/relations`;
+    const relation = await written(s, relationsPath, "POST", 201, "issue.relation_added", {
+      relatedId: second.id,
+      type: "blocks",
+    });
+    const created = { issueId: first.id, relatedId: second.id, type: "blocks" };
+    expect(await relation.json()).toMatchObject({ relation: created });
+    expect(await (await checked(s.request, `/issues/${second.id}/relations`)).json()).toMatchObject(
+      {
+        relations: [created],
+        nextCursor: null,
+      },
+    );
+    const removed = await written(
+      s,
+      `${relationsPath}/${second.id}/blocks`,
+      "DELETE",
+      204,
+      "issue.relation_removed",
+    );
+    expect(await removed.text()).toBe("");
+  });
+
+  it("reads sessions, filters activities, and reads only the recipient's inbox", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const directive = s.board.addComment({ issueId: issue.id, body: "Investigate" }, s.meta);
+    const session = s.newSession(issue.id, directive.id);
+    const normal = s.board.addActivity({
+      sessionId: session.id,
+      authorId: s.workerId,
+      type: "thought",
+      body: "Started",
+    });
+    const ephemeral = s.board.addActivity({
+      sessionId: session.id,
+      authorId: s.workerId,
+      type: "thought",
+      body: "Progress",
+      ephemeral: true,
+    });
+    const mentions = s.board.recordMentions(
+      issue.id,
+      directive.id,
+      [s.ownerId, s.workerId],
+      s.meta,
+    );
+    const outsiderIssue = s.issue(
+      { projectId: s.secondProject.id },
+      {
+        ...s.meta,
+        actor: { kind: "human", id: s.outsider.id },
+      },
+    );
+    s.board.recordMentions(outsiderIssue.id, null, [s.ownerId]);
+
+    const path = `/sessions/${session.id}`;
+    expect(await (await checked(s.request, `/issues/${issue.id}/sessions`)).json()).toEqual({
+      sessions: [session],
+      nextCursor: null,
+    });
+    expect(await (await checked(s.request, path)).json()).toEqual({ session });
+    expect(await (await checked(s.request, `${path}/activities`)).json()).toEqual({
+      activities: [normal],
+      nextCursor: null,
+    });
+    expect(
+      await (await checked(s.request, `${path}/activities?includeEphemeral=true`)).json(),
+    ).toEqual({ activities: [normal, ephemeral], nextCursor: null });
+    expect(await (await checked(s.request, `/issues/${issue.id}/mentions`)).json()).toEqual({
+      mentions,
+      nextCursor: null,
+    });
+    expect(await (await checked(s.request, `/projects/${s.projectId}/inbox`)).json()).toEqual({
+      mentions: mentions.filter(({ actorId }) => actorId === s.ownerId),
+      nextCursor: null,
+    });
+    expect((await s.request(`${path}/activities`, "POST", {})).status).toBe(404);
+  });
+
+  it("lists, upserts, updates, and removes links without moving the issue", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/issues/${issue.id}/links`;
+    const input = {
+      kind: "pull_request",
+      url: "https://example.test/changes/1",
+      relation: "closes",
+    };
+    const response = await written(s, path, "POST", 201, "link.upserted", input);
+    const { link } = (await response.json()) as { link: { id: string } };
+    const replaced = await written(s, path, "POST", 200, "link.upserted", {
+      ...input,
+      relation: "contributes",
+    });
+    expect(await replaced.json()).toMatchObject({ link: { id: link.id, relation: "contributes" } });
+    const state = { state: "open", head: "branch-tip" };
+    const single = `/links/${link.id}`;
+    const updated = await written(s, single, "PATCH", 200, "link.state_updated", {
+      externalState: state,
+    });
+    expect(await updated.json()).toMatchObject({ link: { id: link.id, externalState: state } });
+    expect(await (await checked(s.request, path)).json()).toMatchObject({
+      links: [{ id: link.id, externalState: state }],
+      nextCursor: null,
+    });
+    expect(await (await written(s, single, "DELETE", 204, "link.removed")).text()).toBe("");
+    expect(s.board.getIssue(issue.id)?.statusId).toBe(issue.statusId);
+  });
+
+  it("lists, creates, reads, and edits documents", async () => {
+    const s = fixture();
+    const path = `/projects/${s.projectId}/documents`;
+    const response = await written(s, path, "POST", 201, "issue.document_created", {
+      title: "Guide",
+      body: "First.",
+    });
+    const { document } = (await response.json()) as { document: { id: string } };
+    expect(document).toMatchObject({ projectId: s.projectId, createdBy: s.ownerId });
+    const single = `/documents/${document.id}`;
+    expect(await (await checked(s.request, single)).json()).toEqual({ document });
+    const saved = await written(s, single, "PATCH", 200, "issue.document_updated", {
+      body: "Second.",
+    });
+    expect(await saved.json()).toMatchObject({ document: { id: document.id, body: "Second." } });
+    expect(await (await checked(s.request, path)).json()).toMatchObject({
+      documents: [{ id: document.id, body: "Second." }],
+      nextCursor: null,
+    });
+  });
+
+  it("paginates issues and resource lists and passes through all issue filters", async () => {
+    const s = fixture();
+    const label = s.board.createLabel(
+      { teamId: s.team.id, name: "Feature", color: "#334455" },
+      s.meta,
+    );
+    const first = s.issue({
+      title: "Alpha 100% complete",
+      assigneeId: s.ownerId,
+      delegateId: s.workerId,
+      statusId: "todo",
+    });
+    const second = s.issue({ title: "Other 100 complete" });
+    const third = s.issue({ title: "Another issue" });
+    s.board.setIssueLabels(first.id, [label.id], s.meta);
+    const path = `/projects/${s.projectId}/issues`;
+    const filter = new URLSearchParams({
+      teamId: s.team.id,
+      labelIds: label.id,
+      assigneeId: s.ownerId,
+      delegateId: s.workerId,
+      text: "%",
+    });
+    filter.append("statusIds", "todo");
+    filter.append("statusIds", "done");
+    expect(await (await checked(s.request, `${path}?${filter}`)).json()).toMatchObject({
+      issues: [{ id: first.id }],
+      nextCursor: null,
+    });
+    const pageOne = await checked(s.request, `${path}?limit=2`);
+    expect(await pageOne.json()).toMatchObject({
+      issues: [{ id: third.id }, { id: second.id }],
+      nextCursor: second.number,
+    });
+    const pageTwo = await checked(s.request, `${path}?limit=2&cursor=${second.number}`);
+    expect(await pageTwo.json()).toMatchObject({ issues: [{ id: first.id }], nextCursor: null });
+
+    const firstComment = s.board.addComment({ issueId: first.id, body: "First" }, s.meta);
+    const secondComment = s.board.addComment({ issueId: first.id, body: "Second" }, s.meta);
+    const comments = `/issues/${first.id}/comments?limit=1`;
+    expect(await (await checked(s.request, comments)).json()).toEqual({
+      comments: [firstComment],
+      nextCursor: firstComment.id,
+    });
+    expect(
+      await (await checked(s.request, `${comments}&cursor=${firstComment.id}`)).json(),
+    ).toEqual({ comments: [secondComment], nextCursor: null });
+    await error(await s.request(`${comments}&cursor=missing`), 400, "invalid_input", comments);
+    await error(await s.request(`${path}?cursor=bad`), 400, "invalid_input", path);
+    await error(await s.request(`${path}?limit=0`), 400, "invalid_input", path);
+  });
+
+  it("uses 50 items by default and clamps requested page sizes to 200", async () => {
+    const s = fixture();
+    for (let n = 0; n < 201; n++) s.issue({ title: `Task ${n}` });
+    const path = `/projects/${s.projectId}/issues`;
+    const defaultPage = (await (await checked(s.request, path)).json()) as {
+      issues: unknown[];
+      nextCursor: number;
+    };
+    expect(defaultPage.issues).toHaveLength(50);
+    expect(defaultPage.nextCursor).toBe(152);
+    const large = (await (await checked(s.request, `${path}?limit=300`)).json()) as {
+      issues: unknown[];
+      nextCursor: number;
+    };
+    expect(large.issues).toHaveLength(200);
+    expect(large.nextCursor).toBe(2);
+  });
+
+  it("requires membership for each route and returns not found for missing resources", async () => {
+    const s = fixture();
+    const first = s.issue();
+    const second = s.issue();
+    const comment = s.board.addComment({ issueId: first.id, body: "Comment" }, s.meta);
+    const session = s.newSession(first.id, comment.id);
+    const link = s.link(first.id);
+    const doc = s.doc();
+    const project = `/projects/${s.projectId}`;
+    const path = `/issues/${first.id}`;
+    const team = `/teams/${s.team.id}`;
+    const routes = [
+      ["GET", `${project}/teams`],
+      ["POST", `${project}/teams`],
+      ["GET", `${team}/labels`],
+      ["POST", `${team}/labels`],
+      ["GET", `${project}/issues`],
+      ["POST", `${project}/issues`],
+      ["GET", path],
+      ["PATCH", path],
+      ["PATCH", `${path}/status`],
+      ["GET", `${path}/labels`],
+      ["PUT", `${path}/labels`],
+      ["GET", `${path}/relations`],
+      ["POST", `${path}/relations`],
+      ["DELETE", `${path}/relations/${second.id}/related`],
+      ["GET", `${path}/comments`],
+      ["POST", `${path}/comments`],
+      ["PATCH", `/comments/${comment.id}`],
+      ["GET", `${path}/sessions`],
+      ["GET", `/sessions/${session.id}`],
+      ["GET", `/sessions/${session.id}/activities`],
+      ["GET", `${path}/links`],
+      ["POST", `${path}/links`],
+      ["PATCH", `/links/${link.id}`],
+      ["DELETE", `/links/${link.id}`],
+      ["GET", `${project}/documents`],
+      ["POST", `${project}/documents`],
+      ["GET", `/documents/${doc.id}`],
+      ["PATCH", `/documents/${doc.id}`],
+      ["GET", `${path}/mentions`],
+      ["GET", `${project}/inbox`],
+    ] as const;
+    const before = s.engine.log.list().length;
+    for (const [method, target] of routes) {
+      await error(
+        await s.request(target, method, undefined, s.visitorToken),
+        403,
+        "forbidden",
+        target,
+      );
+      const missing = target.replace(/^\/([^/]+)\/[^/]+/, "/$1/missing");
+      await error(await s.request(missing, method), 404, "not_found", missing);
+    }
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
+  it("rejects unsupported fields on every write and non-author edits without recording changes", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const comment = s.board.addComment(
+      { issueId: issue.id, body: "Worker note" },
+      {
+        ...s.meta,
+        actor: { id: s.workerId, kind: "worker" },
+      },
+    );
+    const link = s.link(issue.id);
+    const doc = s.doc();
+    const project = `/projects/${s.projectId}`;
+    const path = `/issues/${issue.id}`;
+    const before = s.engine.log.list().length;
+    for (const [method, target, payload] of [
+      ["POST", `${project}/teams`, { key: "DOC", name: "Docs" }],
+      ["POST", `/teams/${s.team.id}/labels`, { name: "Docs", color: "#123456" }],
+      ["POST", `${project}/issues`, { title: "Create" }],
+      ["PATCH", path, { title: "Patch" }],
+      ["PATCH", `${path}/status`, { statusId: "todo" }],
+      ["PUT", `${path}/labels`, { labelIds: [] }],
+      ["POST", `${path}/relations`, { relatedId: issue.id, type: "related" }],
+      ["POST", `${path}/comments`, { body: "Typed" }],
+      ["PATCH", `/comments/${comment.id}`, { body: "Typed" }],
+      ["POST", `${path}/links`, { kind: "url", url: "https://example.test/", relation: "links" }],
+      ["PATCH", `/links/${link.id}`, { externalState: null }],
+      ["POST", `${project}/documents`, { title: "Title", body: "Body" }],
+      ["PATCH", `/documents/${doc.id}`, { body: "Body" }],
+    ] as const) {
+      await error(
+        await s.request(target, method, { ...payload, unexpected: true }),
+        400,
+        "invalid_input",
+        target,
+      );
+    }
+    await error(
+      await s.request(`/comments/${comment.id}`, "PATCH", { body: "Not the author" }),
+      403,
+      "forbidden",
+      path,
+    );
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
+  it("requires related resources to be inside the selected project or issue", async () => {
+    const s = fixture();
+    const first = s.issue();
+    const second = s.issue({ parentId: first.id });
+    const nearby = s.board.addComment({ issueId: second.id, body: "Another issue" }, s.meta);
+    const elsewhere = s.issue(
+      { projectId: s.secondProject.id },
+      {
+        ...s.meta,
+        actor: { kind: "human", id: s.outsider.id },
+      },
+    );
+    const outsideLabel = s.board.createLabel({
+      teamId: s.otherTeam.id,
+      name: "Other",
+      color: "#abcd12",
+    });
+    const path = `/issues/${first.id}`;
+    const before = s.engine.log.list().length;
+    await error(
+      await s.request(`/projects/${s.projectId}/issues`, "POST", {
+        title: "Scoped",
+        teamId: s.otherTeam.id,
+      }),
+      404,
+      "not_found",
+      path,
+    );
+    await error(await s.request(path, "PATCH", { parentId: elsewhere.id }), 404, "not_found", path);
+    await error(
+      await s.request(path, "PATCH", { assigneeId: s.outsider.id }),
+      404,
+      "not_found",
+      path,
+    );
+    await error(
+      await s.request(path, "PATCH", { parentId: second.id }),
+      400,
+      "invalid_input",
+      path,
+    );
+    await error(
+      await s.request(`${path}/relations`, "POST", { relatedId: elsewhere.id, type: "related" }),
+      404,
+      "not_found",
+      path,
+    );
+    await error(
+      await s.request(`${path}/comments`, "POST", { body: "Reply", parentId: nearby.id }),
+      404,
+      "not_found",
+      path,
+    );
+    await error(
+      await s.request(`${path}/labels`, "PUT", { labelIds: [outsideLabel.id] }),
+      400,
+      "invalid_input",
+      path,
+    );
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+});

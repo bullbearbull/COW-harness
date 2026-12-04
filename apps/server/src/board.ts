@@ -192,6 +192,15 @@ export class Board extends BoardData {
       .get();
   }
 
+  listStatuses(projectId: string, teamId: string): StatusRow[] {
+    return this.#db
+      .select()
+      .from(t.status)
+      .where(and(eq(t.status.projectId, projectId), eq(t.status.teamId, teamId)))
+      .orderBy(asc(t.status.position), asc(t.status.id))
+      .all();
+  }
+
   /** The first status of a type, by position (05 §5 moves issues by type). */
   statusOfType(
     projectId: string,
