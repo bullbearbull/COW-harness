@@ -22,6 +22,11 @@ const OWN_SCOPE = "@cow-harness/";
 
 const FAILING_MARKERS = new Set(["WITH", "INVALID", "UNKNOWN", "UNLICENSED"]);
 
+// Matches an SPDX license identifier: an identifier[+] such as MIT, GPL-2.0+,
+// or a LicenseRef-, optionally prefixed by a DocumentRef-. Anything else, e.g.
+// the "???" placeholder or the "UNLICENSED" marker, is not a valid id.
+const SPDX_ID = /^(?:(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+|[A-Za-z0-9.-]+\+?)$/;
+
 // Returns every package entry reported by pnpm. The recursive (-r) run reports
 // all workspace packages; running at the root without -r would miss their
 // dependencies. The output is one JSON object keyed by license expression.
@@ -49,9 +54,10 @@ function tokenize(expression) {
   return expression.match(/\(|\)|[^\s()]+/g) ?? [];
 }
 
-// Evaluates an SPDX expression. OR passes if any operand is allowed,
-// AND passes only if every operand is allowed. Unparseable expressions,
-// including WITH, count as a failure.
+// Evaluates an SPDX expression. Every operand must first look like a valid
+// SPDX id; then OR passes if any operand is allowed, AND passes only if every
+// operand is allowed. Unparseable expressions, including WITH, count as a
+// failure.
 function isAllowed(expression, allowed) {
   const tokens = tokenize(expression);
   if (tokens.length === 0) return false;
@@ -76,6 +82,7 @@ function isAllowed(expression, allowed) {
     if (token === ")" || token === "AND" || token === "OR" || FAILING_MARKERS.has(token)) {
       fail();
     }
+    if (!SPDX_ID.test(token)) fail();
     return allowed.has(token);
   };
 
@@ -146,7 +153,13 @@ function reportOffenders(title, offenders) {
 
 let failed = false;
 
-const runtimeOffenders = collectOffenders(listPackages(["--prod"]), RUNTIME_ALLOWED);
+// pnpm's --prod filter does not include optionalDependencies, so the runtime
+// check unions the --prod and --optional listings to cover them.
+const runtimePackages = [...listPackages(["--prod"]), ...listPackages(["--optional"])];
+const uniqueRuntimePackages = [
+  ...new Map(runtimePackages.map((item) => [item.name, item])).values(),
+];
+const runtimeOffenders = collectOffenders(uniqueRuntimePackages, RUNTIME_ALLOWED);
 failed = reportOffenders("Disallowed licenses in runtime dependencies", runtimeOffenders) || failed;
 
 const allPackages = listPackages([]);
