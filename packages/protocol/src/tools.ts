@@ -1,13 +1,21 @@
 import { z } from "zod";
 import { OutputRef, Text, ThreadState } from "./common.js";
 import { checkDecisionRequest, DecisionRequestShape } from "./decisions.js";
-import { ActorId, CommentId, DecisionId, EventId, IssueId, SessionId, ThreadId } from "./ids.js";
+import {
+  ActorId,
+  CommentId,
+  DecisionId,
+  EventId,
+  IssueId,
+  SessionId,
+  ThreadId,
+  ULID_PATTERN,
+} from "./ids.js";
 import { Effort, RoleId, RoleLimits } from "./roles.js";
 
 /**
  * 03 §6. Every input whose shape this package can pin down. Fields the docs do
- * not shape (comment and memory bodies, board filters, check profiles) stay
- * loose and are listed for the engine and board issues to decide.
+ * not shape (comment bodies and check profiles) stay loose.
  */
 
 /** 03 §6. A key that makes a retried create return the first result. */
@@ -67,19 +75,61 @@ export const ChatReplyInput = z.strictObject({
 });
 export type ChatReplyInput = z.infer<typeof ChatReplyInput>;
 
+const MemorySubject = Text.max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+const MEMORY_MAX_BYTES = 16 * 1024;
+const MemoryContent = Text.max(MEMORY_MAX_BYTES).refine(
+  (content) =>
+    content.length <= MEMORY_MAX_BYTES &&
+    new TextEncoder().encode(content).byteLength <= MEMORY_MAX_BYTES,
+  "Memory content must be at most 16 KiB in UTF-8.",
+);
+
 export const MemoryReadInput = z.strictObject({
-  subject: Text.optional(),
+  subject: MemorySubject.optional(),
 });
 export type MemoryReadInput = z.infer<typeof MemoryReadInput>;
 
 export const MemoryWriteInput = z.strictObject({
-  subject: Text,
-  content: Text,
+  subject: MemorySubject,
+  content: MemoryContent,
 });
 export type MemoryWriteInput = z.infer<typeof MemoryWriteInput>;
 
+const BoardStatusType = z.enum([
+  "backlog",
+  "unstarted",
+  "started",
+  "review",
+  "completed",
+  "canceled",
+]);
+const ULID_SOURCE = ULID_PATTERN.source.slice(1, -1);
+const TeamReference = z.union([
+  Text.regex(/^[A-Z][A-Z0-9]{0,9}$/),
+  Text.regex(new RegExp(`^tem_(?:prj_)?${ULID_SOURCE}$`)),
+]);
+const LabelReference = Text.regex(new RegExp(`^lbl_${ULID_SOURCE}$`));
+const IssueKey = Text.regex(/^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,15}$/).refine((key) =>
+  Number.isSafeInteger(Number(key.slice(key.indexOf("-") + 1))),
+);
+
 export const BoardQueryInput = z.strictObject({
-  filter: z.record(z.string(), z.unknown()), // filter shape is not defined by the docs
+  filter: z.discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("issues"),
+      team: TeamReference.optional(),
+      statusTypes: z.array(BoardStatusType).min(1).optional(),
+      labels: z.array(LabelReference).min(1).optional(),
+      assignee: ActorId.optional(),
+      delegate: ActorId.optional(),
+      text: Text.optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+      cursor: z.number().int().positive().optional(),
+    }),
+    z.strictObject({ kind: z.literal("issue"), issue: z.union([IssueId, IssueKey]) }),
+    z.strictObject({ kind: z.literal("teams") }),
+    z.strictObject({ kind: z.literal("labels"), team: TeamReference }),
+  ]),
 });
 export type BoardQueryInput = z.infer<typeof BoardQueryInput>;
 

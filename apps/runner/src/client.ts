@@ -114,7 +114,12 @@ export class RunnerClient {
     this.fetch = fetch;
   }
 
-  private async request<T>(route: string, access: Access, input?: object): Promise<T> {
+  private async request<T>(
+    route: string,
+    access: Access,
+    input?: object,
+    validResult?: (body: unknown) => boolean,
+  ): Promise<T> {
     const signal = AbortSignal.timeout(this.timeoutMs);
     const options: RequestInit = { signal, redirect: "error" };
     if (input !== undefined) {
@@ -177,6 +182,7 @@ export class RunnerClient {
       if (failure?.error.code === "timeout") throw timeout();
       throw failure ?? invalidResponse();
     }
+    if (validResult !== undefined && !validResult(body)) throw invalidResponse();
     return body as T;
   }
 
@@ -232,6 +238,12 @@ export class RunnerClient {
       `/v1/tools/${encodeURIComponent(tool)}`,
       readOnlyTools.has(tool) ? "read" : "write",
       input,
+      (body) =>
+        typeof body === "object" &&
+        body !== null &&
+        !Array.isArray(body) &&
+        Object.hasOwn(body, "result") &&
+        Object.keys(body).length === 1,
     );
   }
 }

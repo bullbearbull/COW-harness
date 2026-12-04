@@ -71,6 +71,13 @@ function sseReader(response: Response) {
 }
 
 describe("HTTP API", () => {
+  it("reports health without requiring an authorization header", async () => {
+    const app = api(setup());
+    const response = await app.request("/api/health");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
   it("needs a person's token", async () => {
     const s = setup();
     const app = api(s);
@@ -128,8 +135,22 @@ describe("HTTP API", () => {
     expect(catalog.status).toBe(200);
     expect(await catalog.json()).toEqual({
       models: [
-        { name: "coordinator", provider: "test", modelId: "scripted", effort: false },
-        { name: "orchestrator", provider: "test", modelId: "scripted", effort: false },
+        {
+          name: "coordinator",
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          effort: false,
+        },
+        {
+          name: "orchestrator",
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          effort: false,
+        },
       ],
     });
     const initial = await get(path);

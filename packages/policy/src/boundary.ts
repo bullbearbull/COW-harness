@@ -41,6 +41,11 @@ export type NameDetector = (text: string) => { start: number; end: number }[];
 
 type NameCheck = "off" | "listed" | "detector";
 
+interface NameCheckResult {
+  nameCheck: NameCheck;
+  nameCoverage: "list" | "list_and_detector";
+}
+
 export interface BoundaryFinding {
   category: BoundaryCategory;
   start: number;
@@ -253,9 +258,8 @@ export function checkBoundary(
   kind: OutboundKind,
   config: BoundaryConfig,
   detector?: NameDetector,
-):
-  | { ok: true; nameCheck: NameCheck }
-  | { ok: false; nameCheck: NameCheck; findings: BoundaryFinding[]; denial: PolicyDenial } {
+): NameCheckResult &
+  ({ ok: true } | { ok: false; findings: BoundaryFinding[]; denial: PolicyDenial }) {
   const normalized = text.normalize("NFC");
   let transformed = normalized;
   for (const snippet of config.allowedSnippets) {
@@ -266,6 +270,8 @@ export function checkBoundary(
 
   const enabled = config.enabled;
   const nameCheck = enabled.person_name ? (detector === undefined ? "listed" : "detector") : "off";
+  // Coverage records whether the detector ran; nameCheck still distinguishes a disabled check.
+  const nameCoverage = nameCheck === "detector" ? "list_and_detector" : "list";
   const findings: BoundaryFinding[] = [];
 
   // Name ranges are always located, whatever the category settings: a disabled
@@ -317,7 +323,7 @@ export function checkBoundary(
   for (const finding of findings) finding.line = lineAt(starts, finding.start);
   findings.sort((a, b) => a.start - b.start || a.end - b.end);
 
-  if (findings.length === 0) return { ok: true, nameCheck };
+  if (findings.length === 0) return { ok: true, nameCheck, nameCoverage };
 
   const line = findings[0]?.line ?? 1;
   const category = findings[0]?.category ?? "unknown_name";
@@ -329,6 +335,7 @@ export function checkBoundary(
   return {
     ok: false,
     nameCheck,
+    nameCoverage,
     findings,
     denial: {
       ok: false,

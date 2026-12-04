@@ -559,6 +559,37 @@ describe("runner HTTP service", () => {
     expect(remove).toHaveBeenCalledOnce();
   });
 
+  it("preserves a workspace with a live deleted cwd whose process identity is unreadable", async () => {
+    const live: LinuxProcess = {
+      pid: 2_100_001,
+      ppid: 0,
+      pgrp: 2_100_001,
+      start: "17",
+      state: "S",
+    };
+    const readIdentity = vi.fn(async () => {
+      throw Object.assign(new Error("Fixture identity unavailable"), { code: "EACCES" });
+    });
+    let deletedCwd = "";
+    const tracker = new ProcessTracker({
+      table: async () => new Map([[live.pid, live]]),
+      readEnvironment: async () => "",
+      readCwd: async () => ({ directory: deletedCwd, identity: { dev: 1n, ino: 1n } }),
+      readIdentity,
+    });
+    const fixture = await setup({ tracker });
+    const { start, path: work } = await prepare(fixture);
+    deletedCwd = path.join(work, "gone (deleted)");
+    const remove = vi.spyOn(fixture.workspaces, "remove");
+
+    await expect(fixture.client.remove(issueId)).rejects.toMatchObject({
+      error: { code: "upstream", message: expect.stringMatching(/verif/) },
+    });
+    if (process.platform === "linux") expect(readIdentity).toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    await expect(fixture.client.status(issueId)).resolves.toMatchObject({ head: start });
+  });
+
   it("keeps command admission closed until filesystem removal finishes", async () => {
     const fixture = await setup({ commandPath: path.dirname(process.execPath) });
     const { client, tracker, workspaces } = fixture;
@@ -671,6 +702,13 @@ describe("runner HTTP service", () => {
     await entered.promise;
     const gitOperation = vi.spyOn(workspaces, "runWorktreeGit");
     const workspaceRead = vi.spyOn(workspaces, "requireWorktree");
+    const dispatched = latch();
+    const worktreePath = workspaces.worktreePath.bind(workspaces);
+    let arrivals = 0;
+    vi.spyOn(workspaces, "worktreePath").mockImplementation((id) => {
+      if (id === issueId && ++arrivals === 2) dispatched.resolve();
+      return worktreePath(id);
+    });
     const second = client.call({ issueId, sessionId, tool: "git_log", input: {} });
     const read = client.call({
       issueId,
@@ -679,6 +717,7 @@ describe("runner HTTP service", () => {
       input: { path: "tracked.txt" },
     });
     try {
+      await dispatched.promise;
       const other = await client.ensureRepo("iss_independent", "sha1");
       expect(other.path).toBe(workspaces.repoPath("iss_independent"));
       expect(gitOperation).not.toHaveBeenCalled();
@@ -823,6 +862,50 @@ describe("runner HTTP client", () => {
       }
     },
   );
+
+  it.each([
+    ["wrong object", () => Response.json({ ok: true })],
+    ["mixed result and error", () => Response.json({ result: null, error: {} })],
+    ["array", () => Response.json([])],
+    ["broken JSON", () => new Response('{"result":')],
+  ] as const)(
+    "requires the tool result envelope for both reads and writes (%s)",
+    async (_label, body) => {
+      const client = new RunnerClient({
+        baseUrl: "http://127.0.0.1",
+        token: randomToken(),
+        fetch: async () => body(),
+      });
+      const initial = { issueId, sessionId, input: {} };
+      await expect(client.call({ ...initial, tool: "read_file" })).rejects.toMatchObject({
+        error: {
+          code: "upstream",
+          message: "The runner returned an invalid response.",
+          retryable: true,
+        },
+      });
+      await expect(client.call({ ...initial, tool: "delete_file" })).rejects.toMatchObject({
+        error: {
+          code: "upstream",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: false,
+        },
+      });
+    },
+  );
+
+  it("accepts null as a valid tool result", async () => {
+    const client = new RunnerClient({
+      baseUrl: "http://127.0.0.1",
+      token: randomToken(),
+      fetch: async () => Response.json({ result: null }),
+    });
+    await expect(
+      client.call({ issueId, sessionId, tool: "delete_file", input: {} }),
+    ).resolves.toEqual({
+      result: null,
+    });
+  });
 
   it.each([false, true])(
     "cancels the timed-out gateway response body (cancel failure: %s)",

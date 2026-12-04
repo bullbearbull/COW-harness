@@ -146,21 +146,25 @@ export async function matchesWorkspaceDirectory(
 ): Promise<boolean> {
   if (!path.isAbsolute(observed)) return false;
   const suffix = " (deleted)";
-  const candidates = observed.endsWith(suffix)
-    ? [observed, observed.slice(0, -suffix.length)]
-    : [observed];
+  const stripped = observed.endsWith(suffix) ? observed.slice(0, -suffix.length) : undefined;
+  const inside = isInside(worktree, observed);
+  if (!inside && (stripped === undefined || !isInside(worktree, stripped))) return false;
+  const candidates = stripped !== undefined && !verifyLookup ? [observed, stripped] : [observed];
   for (const candidate of candidates) {
-    if (!isInside(worktree, candidate)) continue;
+    const candidateInside = isInside(worktree, candidate);
+    // A real sibling ending in the same text is not a deleted cwd in this workspace.
+    if (!candidateInside && !verifyLookup) continue;
     try {
-      if (sameDirectory(await lookup(candidate), identity)) return true;
+      if (sameDirectory(await lookup(candidate), identity)) return candidateInside;
     } catch (error) {
-      // A vanished directory name does not establish identity from the suffix.
       if (verifyLookup && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") {
         throw error;
       }
     }
   }
-  return false;
+  // For removal, a deleted cwd inside the worktree is still evidence of occupancy
+  // even when the stripped name cannot be statted or has been reused.
+  return verifyLookup && stripped !== undefined && isInside(worktree, stripped);
 }
 
 async function observedCwdInside(
@@ -456,7 +460,16 @@ export class ProcessTracker {
           continue;
       }
       // Do not select a different process that reused this PID during the scan.
-      if (currentStat(item.pid)?.start !== item.start) continue;
+      // During workspace cleanup, an unreadable identity is not proof of exit.
+      const current = workspaceWide
+        ? await this.inspectLive(item, async () => {
+            const identity = await this.inspection.readIdentity(item.pid);
+            if (identity === undefined)
+              throw new RunnerError("upstream", "Workspace processes could not be verified.");
+            return identity;
+          })
+        : currentStat(item.pid);
+      if (current?.start !== item.start || !stillRunning(current)) continue;
       pids.push(item.pid);
       starts.set(item.pid, item.start);
     }

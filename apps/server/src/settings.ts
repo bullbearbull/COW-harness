@@ -8,6 +8,18 @@ import { MergeMethod, RoleSpec } from "@cow-harness/protocol";
 import { z } from "zod";
 import type { ActorRow, ProjectRow } from "./board.js";
 
+// Service settings that supply internal credentials, never model-provider keys.
+const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
+  "COW_OWNER_TOKEN",
+  "COW_RUNNER_TOKEN",
+  // Register repository-host credential names here when its environment binding is added.
+]);
+
+export function isReservedServerSecretEnv(name: string): boolean {
+  // Environment names on Windows are case-insensitive.
+  return RESERVED_SERVER_SECRET_ENVS.has(name.toUpperCase());
+}
+
 const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
 
 /** 05 §1 `project.settings`: the parts the engine core reads. Other keys are kept as they are. */
@@ -15,6 +27,12 @@ export const ProjectSettings = z.looseObject({
   /** The repository and base branch Workers start from (04 §2 `RunContext.baseRef`). */
   repo: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** Programs and optional argument prefixes allowed for Worker commands. */
+  workerCommands: z
+    .array(
+      z.strictObject({ program: z.string().min(1), argsPrefix: z.array(z.string()).optional() }),
+    )
+    .default([]),
   /** 04 §5. The branch name template; `<slug>` is replaced by the issue's slug. */
   branchTemplate: z.string().includes("<slug>").optional(),
   /** 02 R7, 03 §4. The merge methods a decision card may use. */
