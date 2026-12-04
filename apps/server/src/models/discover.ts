@@ -16,6 +16,7 @@ import {
 } from "./credentials.js";
 import { validatePaygoConfig } from "./paygo.js";
 import { checkPaygoResponse, PaygoFailure } from "./paygo-errors.js";
+import { isPlanCredentialEnv, planModels } from "./plans.js";
 
 const ModelList = z.object({
   data: z.array(z.object({ id: z.string().min(1) })),
@@ -63,6 +64,11 @@ function discoveryKey(
   }
   const keyEnv = apiKeyEnv ?? adapter.apiKeyEnv;
   if (keyEnv !== undefined) {
+    if (isPlanCredentialEnv(keyEnv))
+      throw new ToolFailure(
+        "invalid_input",
+        "A subscription key variable is reserved for its fixed plan preset.",
+      );
     const error = credentialEnvError(keyEnv);
     if (error !== undefined) throw new ToolFailure("invalid_input", error);
   }
@@ -90,6 +96,20 @@ export async function discoverModels(
   const unavailable = () =>
     new ToolFailure("upstream", `Could not list models at ${base?.host ?? "the configured host"}.`);
   if (adapter === undefined || base === undefined) throw unavailable();
+  if (adapter.plan !== undefined) {
+    const { apiKey, apiKeyEnv } = options;
+    try {
+      validatePaygoConfig(adapter, baseURL, apiKeyEnv);
+      if (apiKey !== undefined) throw new Error();
+    } catch {
+      throw new ToolFailure(
+        "invalid_input",
+        `The ${adapter.id} preset requires its fixed API address and credential variable.`,
+      );
+    }
+    // This is the public static chat list, not a claim of account entitlement.
+    return [...planModels(adapter.plan.id)];
+  }
   if (adapter.modelsPath === null)
     throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
 

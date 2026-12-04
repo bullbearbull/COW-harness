@@ -67,6 +67,10 @@ const DIALECTS = {
   },
 } as const;
 
+export function standardCredentialEnv(provider: PaygoProvider): string {
+  return DIALECTS[provider].key;
+}
+
 function paygo(provider: PaygoProvider, protocol: AdapterProtocol): ProviderAdapter {
   const metadata = DIALECTS[provider];
   const isMessages = protocol === "anthropic";
@@ -189,7 +193,7 @@ export function validatePaygoConfig(
   baseURL: string | undefined,
   keyEnv: string | undefined,
 ): void {
-  if (adapter.paygo === undefined) return;
+  if (adapter.paygo === undefined && adapter.plan === undefined) return;
   if (
     (baseURL !== undefined && baseURL.replace(/\/$/, "") !== adapter.defaultBaseURL) ||
     (keyEnv !== undefined && keyEnv !== adapter.apiKeyEnv)

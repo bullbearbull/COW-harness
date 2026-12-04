@@ -1,16 +1,23 @@
 import type { ModelAssignmentChange } from "@cow-harness/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
-import type { AssignmentRow, CatalogModel, ModelGroup, ProviderAccount } from "../../api/models";
+import type {
+  AssignmentSettings,
+  CatalogModel,
+  CatalogSettings,
+  ModelGroup,
+  ProviderAccount,
+} from "../../api/models";
 import type { ModelUsage } from "../../api/usage";
 import { errorMessage } from "../MessageForm";
 import { Accounts } from "./Accounts";
 import { Assignments, BulkAssignments } from "./Assignments";
+import { CoordinatorMode, ProviderAdapters } from "./CoordinatorMode";
 import { Groups } from "./Groups";
+import { PlanNotice } from "./PlanNotice";
 import { Usage } from "./Usage";
 
-interface ModelData {
-  models: CatalogModel[];
+interface ModelData extends CatalogSettings {
   groups: ModelGroup[];
   accounts: ProviderAccount[];
 }
@@ -26,17 +33,17 @@ export function ModelsPanel({
 }) {
   const [data, setData] = useState<ModelData | null>(null);
   const [error, setError] = useState("");
-  const [assignments, setAssignments] = useState<AssignmentRow[] | null>(null);
+  const [assignmentSettings, setAssignmentSettings] = useState<AssignmentSettings | null>(null);
   const [assignmentsError, setAssignmentsError] = useState("");
   const latest = useRef(0);
   const initialRevision = useRef(revision);
 
   useEffect(() => {
     let current = true;
-    Promise.all([api.listModels(), api.listGroups(), api.listAccounts()]).then(
-      ([models, groups, accounts]) => {
+    Promise.all([api.modelCatalog(), api.listGroups(), api.listAccounts()]).then(
+      ([catalog, groups, accounts]) => {
         if (current) {
-          setData({ models, groups, accounts });
+          setData({ ...catalog, groups, accounts });
           setError("");
         }
       },
@@ -52,9 +59,9 @@ export function ModelsPanel({
   const reload = useCallback(async (): Promise<boolean> => {
     const version = ++latest.current;
     try {
-      const next = await api.listAssignments();
+      const next = await api.modelAssignments();
       if (version !== latest.current) return false;
-      setAssignments(next);
+      setAssignmentSettings(next);
       setAssignmentsError("");
       return true;
     } catch (failure) {
@@ -130,13 +137,31 @@ export function ModelsPanel({
       ) : (
         <>
           <UnavailableModels models={data.models} />
-          {assignments === null ? (
+          {assignmentSettings === null ? (
             !assignmentsError && <p>Loading assignments…</p>
           ) : (
             <>
-              <Assignments assignments={assignments} models={data.models} save={save} />
+              {assignmentSettings.mode === "pure_harness" ||
+              assignmentSettings.mode === "small_coordinator" ? (
+                <CoordinatorMode
+                  mode={assignmentSettings.mode}
+                  coordinatorModel={
+                    assignmentSettings.assignments.find(({ target }) => target === "coordinator")
+                      ?.model
+                  }
+                  models={data.models}
+                  saveCoordinator={(model) => save({ scope: "one", target: "coordinator", model })}
+                />
+              ) : (
+                <p>Harness mode settings are not available on this server.</p>
+              )}
+              <Assignments
+                assignments={assignmentSettings.assignments}
+                models={data.models}
+                save={save}
+              />
               <BulkAssignments
-                assignments={assignments}
+                assignments={assignmentSettings.assignments}
                 models={data.models}
                 groups={data.groups}
                 api={api}
@@ -145,6 +170,21 @@ export function ModelsPanel({
               />
             </>
           )}
+          {data.models.some(({ plan }) => plan !== undefined) && (
+            <section aria-labelledby="model-plans-title">
+              <h2 id="model-plans-title">Subscription presets</h2>
+              <p>Use pay-as-you-go for unattended workloads.</p>
+              <ul>
+                {data.models
+                  .filter(({ plan }) => plan !== undefined)
+                  .map((model) => (
+                    <li key={model.name}>
+                      {model.name} <PlanNotice model={model} />
+                    </li>
+                  ))}
+              </ul>
+            </section>
+          )}
           <Groups
             groups={data.groups}
             api={api}
@@ -152,6 +192,9 @@ export function ModelsPanel({
             onSave={replaceGroup}
             onDelete={deleteGroup}
           />
+          {data.providerAdapters !== undefined && (
+            <ProviderAdapters adapters={data.providerAdapters} />
+          )}
           <Accounts accounts={data.accounts} api={api} onSave={replaceAccount} />
         </>
       )}
