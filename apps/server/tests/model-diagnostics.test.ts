@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
   formatLiveRows,
   liveExitCode,
   runBenchmark,
+  runBenchmarkToFile,
   runLiveDiagnostics,
   saveBenchmark,
 } from "../src/models/diagnostics.js";
@@ -64,6 +65,89 @@ describe("live adapter diagnostics", () => {
 });
 
 describe("loopback adapter benchmark", () => {
+  it("fails a normally ended stream after an upstream error without logging its contents", async () => {
+    const sentinel = randomUUID();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { stream?: boolean; tools?: unknown[] };
+      if (!body.stream) return Response.json(body.tools?.length ? legacy.toolCall : legacy.text);
+      const [first, ...rest] = streaming.openai.stream;
+      const chunks = [first, { error: { message: sentinel, type: "upstream_error" } }, ...rest];
+      const events = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("");
+      return new Response(`${events}data: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await runBenchmark({
+        baseURL: "http://127.0.0.1:1/v1",
+        modelId: "fixture",
+        runs: 1,
+        fetch,
+      });
+      expect(result.samples.at(-1)).toMatchObject({
+        scenario: "stream",
+        passed: false,
+        firstTokenMs: null,
+        tokensPerSecond: null,
+      });
+      expect(result.scenarios.at(-1)).toMatchObject({ passed: 0, runs: 1 });
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(JSON.stringify(result)).not.toContain(sentinel);
+      expect(errorLog).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("refuses existing or unusable output paths before the first request", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const options = { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", fetch };
+    try {
+      await writeFile(join(directory, "bench.json"), "keep");
+      await expect(runBenchmarkToFile(options, "bench.json", directory)).rejects.toMatchObject({
+        code: "EEXIST",
+      });
+      await expect(
+        runBenchmarkToFile(options, "bench.json/nested.json", directory),
+      ).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await readFile(join(directory, "bench.json"), "utf8")).toBe("keep");
+      expect(await readdir(directory)).toEqual(["bench.json"]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes no partial report and does not overwrite a concurrent output", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const final = join(directory, "bench.json");
+    let calls = 0;
+    const fakeFetch = vi.fn<typeof globalThis.fetch>(async () => {
+      if (++calls === 1) {
+        // The only file visible during collection is private staging.
+        expect(await readdir(directory)).toEqual([expect.stringMatching(/^\.cow-bench-.*\.tmp$/)]);
+        await writeFile(final, "other run");
+      }
+      return Response.json(legacy.text);
+    });
+    try {
+      await expect(
+        runBenchmarkToFile(
+          { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch: fakeFetch },
+          "bench.json",
+          directory,
+        ),
+      ).rejects.toMatchObject({ code: "EEXIST" });
+      expect(calls).toBe(3);
+      expect(await readFile(final, "utf8")).toBe("other run");
+      expect(await readdir(directory)).toEqual(["bench.json"]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("runs the same three scenarios repeatedly and writes only safe aggregate and sample metrics", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
     const requests: {

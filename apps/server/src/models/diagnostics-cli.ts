@@ -5,9 +5,8 @@ import {
   formatBenchmark,
   formatLiveRows,
   liveExitCode,
-  runBenchmark,
+  runBenchmarkToFile,
   runLiveDiagnostics,
-  saveBenchmark,
 } from "./diagnostics.js";
 
 async function main(): Promise<void> {
@@ -36,9 +35,8 @@ async function main(): Promise<void> {
       throw new DiagnosticsInputError("Provide --base-url and --model.");
     }
     const runs = values.runs === undefined ? undefined : Number(values.runs);
-    const result = await runBenchmark({ baseURL: values["base-url"], modelId: values.model, runs });
-    await saveBenchmark(
-      result,
+    const result = await runBenchmarkToFile(
+      { baseURL: values["base-url"], modelId: values.model, runs },
       values.out ?? `adapters-bench-${Date.now()}.json`,
       process.env.INIT_CWD ?? process.cwd(),
     );

@@ -1,5 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { link, lstat, mkdir, open, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText, jsonSchema, streamText, tool } from "ai";
 import { getAdapter, providerBaseURL } from "./adapters.js";
@@ -100,15 +101,28 @@ async function sample(
   let passed = false;
   try {
     if (scenario === "stream") {
+      let failed = false;
       const result = streamText({
         ...options,
         prompt: "Reply with a short greeting in plain text. Do not explain.",
+        // The SDK's default error handler logs raw provider errors.
+        onError: () => {
+          failed = true;
+        },
       });
-      for await (const chunk of result.textStream) {
-        if (first === null && chunk.trim().length > 0) first = now();
+      for await (const part of result.fullStream) {
+        if (part.type === "error") failed = true;
+        if (part.type === "text-delta" && first === null && part.text.trim().length > 0)
+          first = now();
       }
-      tokens = (await result.usage).outputTokens;
-      passed = first !== null;
+      passed = first !== null && !failed;
+      if (passed) {
+        // Metrics are optional and never establish whether a stream succeeded.
+        tokens = await result.usage.then(
+          (usage) => usage.outputTokens,
+          () => undefined,
+        );
+      }
     } else if (scenario === "tool") {
       const result = await generateText({
         ...options,
@@ -247,6 +261,7 @@ export interface BenchOptions {
   modelId: string;
   runs?: number;
   now?: () => number;
+  fetch?: typeof globalThis.fetch;
 }
 
 interface ScenarioSummary {
@@ -284,6 +299,7 @@ export async function runBenchmark({
   modelId,
   runs = 3,
   now,
+  fetch = globalThis.fetch,
 }: BenchOptions): Promise<BenchResult> {
   const url = providerBaseURL(baseURL);
   if (!url)
@@ -341,8 +357,50 @@ export function formatBenchmark(result: BenchResult): string {
 }
 
 export async function saveBenchmark(result: BenchResult, out: string, cwd: string): Promise<void> {
+  await writeReport(out, cwd, async () => result);
+}
+
+export function runBenchmarkToFile(
+  options: BenchOptions,
+  out: string,
+  cwd: string,
+): Promise<BenchResult> {
+  return writeReport(out, cwd, () => runBenchmark(options));
+}
+
+async function writeReport(
+  out: string,
+  cwd: string,
+  collect: () => Promise<BenchResult>,
+): Promise<BenchResult> {
   const path = resolve(cwd, out);
-  await mkdir(dirname(path), { recursive: true });
-  // A specified path must be new; don't overwrite an earlier benchmark or any other file.
-  await writeFile(path, `${JSON.stringify(result, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+  const parent = dirname(path);
+  try {
+    await lstat(path);
+    throw Object.assign(new DiagnosticsInputError("Benchmark output path already exists."), {
+      code: "EEXIST",
+    });
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
+      throw error;
+  }
+  await mkdir(parent, { recursive: true });
+  const temporary = join(parent, `.cow-bench-${randomUUID()}.tmp`);
+  // Creating the private staging file also checks directory writability before any requests.
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    const result = await collect();
+    await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
+    await handle.close();
+    // Atomically publish without clobbering a path created by a competing run.
+    // Node's rename would replace an existing target; link + unlink does not.
+    await link(temporary, path);
+    return result;
+  } finally {
+    try {
+      await handle.close();
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
 }
