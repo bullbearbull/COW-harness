@@ -29,7 +29,7 @@ export function isOpenSession(state: SessionState): boolean {
   return OPEN_SESSION_STATES.includes(state);
 }
 
-/** A finished session whose branch is still held until the engine records its finalization. */
+/** A session that is no longer open: complete, error or canceled (05 §2). */
 function isFinished(state: SessionState): boolean {
   return !isOpenSession(state);
 }
