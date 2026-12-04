@@ -14,6 +14,8 @@ import {
   DecisionRequestShape,
   type GuardedAction,
   MessageKind,
+  RoleId,
+  type RoleListResult,
   type SessionState,
   type ThreadState,
   type Trust,
@@ -492,6 +494,37 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         changeMeta,
       );
       return { decisionId: card.id, executed: true, type: action.type, ...detail };
+    },
+
+    role_list: (_input, call): RoleListResult => {
+      const roles: RoleListResult["roles"] = [];
+      for (const role of RoleId.options) {
+        const worker = board.getWorkerByRole(role);
+        if (worker === undefined) continue;
+        const spec = roleSpec(worker);
+        if (spec === undefined) continue;
+        const assignment = deps.assignments.current(call.projectId, role);
+        if (assignment === undefined) continue;
+
+        const limit = spec.limits.maxConcurrent;
+        const detail = worker.disabled
+          ? "The role is disabled."
+          : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
+            ? `All ${limit} session slots are in use; a new call waits for one to end.`
+            : undefined;
+        roles.push({
+          role,
+          displayName: spec.displayName,
+          model: assignment.model,
+          ...(assignment.effort === null ? {} : { effort: assignment.effort }),
+          allowedModels: [...new Set([assignment.model, ...spec.fallbackModels])],
+          allowedEfforts: spec.effort.allowed,
+          limits: spec.limits,
+          available: detail === undefined,
+          ...(detail === undefined ? {} : { detail }),
+        });
+      }
+      return { roles };
     },
 
     worker_call: async (input, call) => {
