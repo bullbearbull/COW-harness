@@ -158,6 +158,47 @@ describe("local git repo host", () => {
     expect(rows.get(`${directoryToFile}/option.txt`)?.patch).toContain("-Previous nested setting.");
   });
 
+  it.each(["other", "extra"])(
+    "keeps each identical-content patch on the complete diff's rename pair for %s",
+    async (other) => {
+      const f = await fixture();
+      await f.checkout("main");
+      await f.write("nest", "identical content\n");
+      await f.write(other, "identical content\n");
+      await f.commit("Create two matching files");
+      await f.push("main");
+      await f.checkout("cow/change");
+      await f.workGit("merge", "--no-edit", "main");
+      await f.move("nest", "rename-stash");
+      await f.makeDir("nest");
+      await f.move("rename-stash", "nest/renamed");
+      await f.move(other, "nest/extra");
+      await f.commit("Move both files under the new directory");
+      await f.push("cow/change");
+      const { number } = await f.open();
+
+      const { files } = await f.adapter.pullRequestDiff(REPO, number);
+      const renamed = files.filter(({ status }) => status === "renamed");
+      expect(renamed.map(({ path }) => path).sort()).toEqual(["nest/extra", "nest/renamed"]);
+      expect(renamed.map(({ previousPath }) => previousPath).sort()).toEqual(
+        [other, "nest"].sort(),
+      );
+      // With identical blobs, Git determines the pairs; the preview must match
+      // the unfiltered diff's previousPath and not rediscover a different pair.
+      for (const { path, previousPath, patch, additions, deletions, patchTruncated } of renamed) {
+        expect({ additions, deletions, patchTruncated }).toEqual({
+          additions: 0,
+          deletions: 0,
+          patchTruncated: false,
+        });
+        const competingPath = path === "nest/extra" ? "nest/renamed" : "nest/extra";
+        expect(patch).toContain(`diff --git a/${previousPath} b/${path}\n`);
+        expect(patch).toContain(`rename from ${previousPath}\nrename to ${path}\n`);
+        expect(patch).not.toContain(competingPath);
+      }
+    },
+  );
+
   it("reads exact branch heads and returns null for missing branches", async () => {
     const f = await fixture();
     await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);

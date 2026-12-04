@@ -7,7 +7,8 @@ import {
 import type { ExternalMessenger } from "../src/ports.js";
 import { effectClaim, effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import type { ToolCall } from "../src/tools/runner.js";
+import { createHandlers } from "../src/tools/handlers.js";
+import { type ToolCall, ToolRunner } from "../src/tools/runner.js";
 import {
   coordinatorCall,
   fails,
@@ -668,6 +669,99 @@ describe("decision cards", () => {
     expect(merge).not.toHaveBeenCalled();
     expect(movedHead).not.toHaveBeenCalled();
   });
+
+  it.each(["ambiguous", "no_effect"] as const)(
+    "preserves reconciled success and the claim after a late %s merge response",
+    async (outcome) => {
+      const s = setup();
+      const { call } = await openThread(s);
+      const decisionId = await mergeCard(s, call);
+      s.engine.answerDecision(decisionId, s.ownerId, 0);
+      await s.engine.idle();
+
+      let refuseOriginal: (error: Error) => void = () => {};
+      const response = new Promise<{ sha: string }>((_resolve, reject) => {
+        refuseOriginal = reject;
+      });
+      let markStarted = () => {};
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+        markStarted();
+        return response;
+      });
+      const queriedHead = vi.spyOn(s.repo, "pullRequestHead");
+      const mergeSha = "d".repeat(40);
+      const mergedHeadSha = "a".repeat(40);
+      const result = { mergeSha, reconciled: true, mergedHeadSha };
+      vi.spyOn(s.repo, "pullRequestMergeResult").mockResolvedValueOnce({ mergeSha, mergedHeadSha });
+
+      // Independent runners do not share their in-memory per-agent queue,
+      // but reconcile and write the same durable decision and outside effect.
+      const concurrent = new ToolRunner(
+        s.engine.log,
+        s.engine.board,
+        createHandlers({
+          log: s.engine.log,
+          board: s.engine.board,
+          messages: s.engine.messages,
+          assignments: s.engine.assignments,
+          ids: s.engine.ids,
+          systemActorId: s.engine.system.id,
+          workers: s.workers,
+          repo: s.repo,
+        }),
+      );
+      const original = s.engine.tools.run(
+        call,
+        "decision_execute",
+        { decisionId },
+        "tool_original",
+      );
+      const key = effectKey("decision", decisionId);
+      const late =
+        outcome === "no_effect"
+          ? new MergeNoEffectError("conflict", "The branch changed.", false, "head_changed")
+          : new ToolFailure("timeout", "The merge response was lost.");
+      try {
+        await started;
+        expect(s.engine.board.getExternal(key)?.result).toBeNull();
+        const reconciled = await concurrent.run(
+          call,
+          "decision_execute",
+          { decisionId },
+          "tool_reconcile",
+        );
+        expect(reconciled).toMatchObject({ ok: true, data: result });
+        const decision = s.engine.board.getDecision(decisionId);
+        const claim = s.engine.board.getExternal(key);
+        expect(decision).toMatchObject({
+          executedAt: expect.any(String),
+          execution: { ok: true, detail: result },
+        });
+        expect(claim?.result).toEqual(result);
+
+        refuseOriginal(late);
+        const settled = await original;
+        expect(s.engine.board.getDecision(decisionId)).toEqual(decision);
+        expect(s.engine.board.getExternal(key)).toEqual(claim);
+        expect(settled).toEqual(reconciled);
+        expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+        expect(
+          s.engine.log.list({
+            types: ["decision.no_effect", "decision.result_unknown", "message.decision.close"],
+          }),
+        ).toHaveLength(0);
+        expect(merge).toHaveBeenCalledOnce();
+        expect(queriedHead).toHaveBeenCalledOnce();
+      } finally {
+        refuseOriginal(late);
+        await original;
+        s.engine.close();
+      }
+    },
+  );
 
   it("retries the same approved card only when the host certifies no change occurred", async () => {
     const s = setup();

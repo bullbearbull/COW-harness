@@ -688,19 +688,36 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         detail = await perform(deps, action, card.id);
       } catch (error) {
         const failure = safeHostError(error).error;
+        const recordFailure = (
+          execution: Parameters<typeof board.recordExecution>[1],
+          releaseClaim = false,
+        ) =>
+          log.transaction(() => {
+            // A concurrent reconciliation can confirm success while the
+            // original transport call is still waiting for its response.
+            const current = ownDecision(card.id, call);
+            if (current.executedAt !== null) {
+              return {
+                ...board.getExternal(key)?.result,
+                decisionId: card.id,
+                executed: true,
+                type: action.type,
+              };
+            }
+            board.recordExecution(card.id, execution, changeMeta);
+            if (releaseClaim) board.releaseExternal(key);
+            return undefined;
+          });
         if (
           (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
           (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
         ) {
           // Only a typed no-effect result can release the once-approved claim.
-          log.transaction(() => {
-            board.recordExecution(
-              card.id,
-              { ok: false, outcome: "no_effect", detail: { ...failure } },
-              changeMeta,
-            );
-            board.releaseExternal(key);
-          });
+          const preserved = recordFailure(
+            { ok: false, outcome: "no_effect", detail: { ...failure } },
+            true,
+          );
+          if (preserved !== undefined) return preserved;
           if (
             action.type === "pr.merge" &&
             error instanceof MergeNoEffectError &&
@@ -725,20 +742,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         }
         const merge = action.type === "pr.merge";
         const message = merge ? RECONCILIATION_REQUIRED : UNKNOWN_EFFECT;
-        board.recordExecution(
-          card.id,
-          {
-            ok: false,
-            outcome: "result_unknown",
-            detail: {
-              code: failure.code,
-              message,
-              adapterMessage: failure.message,
-              ...(merge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
-            },
+        const preserved = recordFailure({
+          ok: false,
+          outcome: "result_unknown",
+          detail: {
+            code: failure.code,
+            message,
+            adapterMessage: failure.message,
+            ...(merge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
           },
-          changeMeta,
-        );
+        });
+        if (preserved !== undefined) return preserved;
         throw new ToolFailure(failure.code, message);
       }
       log.transaction(() => {

@@ -42,6 +42,7 @@ const invoke = promisify(execFile);
 // This ref points to a JSON blob, not a branch or a tracked file.
 const PULLS_REF = "refs/cow/pull-requests";
 const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
+const MAX_PATCH_PATHSPEC_BYTES = 64 * 1024;
 const REREADS = 8;
 const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
@@ -115,13 +116,28 @@ function parseFiles(output: string): BranchComparison["files"] {
   return files;
 }
 
-function exactPatchPaths(paths: string[]): string[] {
-  return [
+function exactPatchPaths(paths: string[], changed: ReadonlySet<string>): string[] | null {
+  const overlaps = paths.filter((path) => paths.some((other) => other.startsWith(`${path}/`)));
+  const spec = [
     ...paths.map((path) => `:(top,literal)${path}`),
     ...paths
-      .filter((path) => !paths.some((other) => other.startsWith(`${path}/`)))
+      .filter((path) => !overlaps.includes(path))
       .map((path) => `:(top,exclude,glob)${path.replace(/[\\*?[\]]/g, "\\$&")}/**`),
   ];
+  if (overlaps.length === 0) return spec;
+
+  // A flat file that becomes a directory (or the reverse) includes its
+  // descendants even with a literal pathspec. Keep the selected descendant
+  // but remove any competing changed files before Git looks for renames.
+  let bytes = spec.reduce((sum, arg) => sum + Buffer.byteLength(arg) + 1, 0);
+  for (const path of changed) {
+    if (paths.includes(path) || !overlaps.some((parent) => path.startsWith(`${parent}/`))) continue;
+    const exclude = `:(top,exclude,literal)${path}`;
+    bytes += Buffer.byteLength(exclude) + 1;
+    if (bytes > MAX_PATCH_PATHSPEC_BYTES) return null;
+    spec.push(exclude);
+  }
+  return spec;
 }
 
 function diffKey(path: string, previousPath?: string): string {
@@ -636,6 +652,11 @@ export class LocalGitRepoHost implements RepoHost {
     const counts = parseCounts(
       await this.requireOutput(path, [...diff, "--numstat", "-z", ...range]),
     );
+    const changed = new Set(
+      names.flatMap(({ path, previousPath }) =>
+        previousPath === undefined ? [path] : [path, previousPath],
+      ),
+    );
     const preview = new DiffPreview();
     preview.truncated = names.length > MAX_DIFF_FILES;
     for (const row of names.slice(0, MAX_DIFF_FILES)) {
@@ -655,17 +676,22 @@ export class LocalGitRepoHost implements RepoHost {
         continue;
       }
       const paths = row.previousPath === undefined ? [row.path] : [row.previousPath, row.path];
+      const spec = exactPatchPaths(paths, changed);
+      if (spec === null) {
+        preview.add({ ...common, patch: null }, true);
+        continue;
+      }
       const patch = await this.command(
         path,
         [
           ...diff,
           "--patch",
           "--unified=3",
-          // A nested rename must keep both literal paths, but not other statuses below them.
+          // A rename preview contains only the selected pair.
           ...(row.status === "renamed" ? ["--diff-filter=R"] : []),
           ...range,
           "--",
-          ...exactPatchPaths(paths),
+          ...spec,
         ],
         undefined,
         MAX_PATCH_BYTES,
