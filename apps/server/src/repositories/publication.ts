@@ -3,8 +3,8 @@ import { GitSha, type PrOpenInput } from "@cow-harness/protocol";
 import { z } from "zod";
 import { PullOpenNoEffectError } from "../../../../packages/repo-host/src/errors.js";
 import type {
+  PullRequestIdentity,
   PullRequestOpened,
-  PullRequestStatus,
   RepoHost,
 } from "../../../../packages/repo-host/src/types.js";
 import type { Board } from "../board.js";
@@ -58,25 +58,46 @@ export async function openPublicationPull({
       causedBy: call.callEventId,
       payload: { issueId, ...(number === undefined ? {} : { number }) },
     });
-  const claim = (closed?: number) =>
+  const receiptFor = () =>
+    idempotencyKey === undefined
+      ? undefined
+      : board.findIdempotent(receiptScope, "pr_open", idempotencyKey);
+  const remember = () => {
+    const receipt = receiptFor();
+    if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
+    if (idempotencyKey !== undefined && receipt === undefined)
+      board.saveIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, {});
+  };
+  const claim = (expectedHead: string, closed?: number) =>
     log.transaction(() => {
-      if (idempotencyKey !== undefined) {
-        const receipt = board.findIdempotent(receiptScope, "pr_open", idempotencyKey);
-        if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
-        if (receipt === undefined)
-          board.saveIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, {});
-      }
+      const receipt = receiptFor();
+      remember();
+      const before = board.getExternal(key);
       if (closed !== undefined) {
+        if (
+          before?.inputHash !== inputHash &&
+          (receipt !== undefined || idempotencyKey === undefined)
+        )
+          throw changed();
         if (!board.replaceClosedPullClaim(key, closed)) throw uncertain();
         audit("issue.pull_closed", closed);
+      } else if (before !== undefined && before.inputHash !== inputHash) {
+        throw changed();
       }
       return board.claimExternal(key, inputHash, {
         projectId,
         repo,
         baseBranch: base,
         attempt: call.callEventId,
+        expectedHead,
       });
     });
+  const captureHead = async () => {
+    const sha = GitSha.safeParse(await hostCall(() => host.branchHead(repo, head)));
+    if (!sha.success)
+      throw new ToolFailure("not_found", "The publication head could not be confirmed.");
+    return sha.data;
+  };
   const settle = (attempt: string | null, result: unknown, reconciled: boolean) =>
     log.transaction(() => {
       const verified = Opened.safeParse(result);
@@ -84,22 +105,26 @@ export async function openPublicationPull({
       const current = board.getExternal(key);
       if (current?.inputHash !== inputHash || current.attempt !== attempt) throw uncertain();
       if (current.result !== null) return Opened.parse(current.result);
+      if (current.expectedHead === null || current.expectedHead !== verified.data.headSha)
+        throw uncertain();
       board.finishExternal(key, verified.data);
       if (reconciled) audit("issue.pull_open_reconciled", verified.data.number);
       return verified.data;
     });
-  const matches = (number: number, status: PullRequestStatus) =>
+  const matches = (number: number, status: PullRequestIdentity) =>
     status.number === number &&
     status.headRef === head &&
     status.baseRef === base &&
     status.headRepo !== null &&
     (host.sameRepositoryName?.(repo, status.headRepo) ?? repo === status.headRepo);
 
-  const reconcile = async (attempt: string | null) => {
+  const reconcile = async (attempt: string | null, expectedHead: string | null) => {
+    // A legacy attempt without an immutable head proof remains unresolved.
+    if (expectedHead === null) return null;
     try {
       const found = await host.findOpenPullRequest?.(payload);
-      if (found == null) return null;
-      const status = await host.pullRequestStatus(repo, found.number);
+      if (found == null || found.headSha !== expectedHead) return null;
+      const status = await host.pullRequestIdentity(repo, found.number);
       if (
         !matches(found.number, status) ||
         status.state !== "open" ||
@@ -112,22 +137,39 @@ export async function openPublicationPull({
     }
   };
 
-  let record = claim();
+  const existing = board.getExternal(key);
+  let record =
+    existing === undefined ? claim(await captureHead()) : { ...existing, fresh: false as const };
   if (!record.fresh) {
-    if (record.inputHash !== inputHash) throw changed();
+    const receipt = receiptFor();
+    if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
     if (record.result === null) {
-      const found = await reconcile(record.attempt);
+      if (record.inputHash !== inputHash) throw changed();
+      remember();
+      const found = await reconcile(record.attempt, record.expectedHead);
       if (found === null) throw uncertain();
       return found;
     }
+    // A changed request with an existing key cannot replace any generation;
+    // a new key can change metadata only after the host proves closure.
+    if (record.inputHash !== inputHash && (receipt !== undefined || idempotencyKey === undefined))
+      throw changed();
     const prior = Opened.parse(record.result);
-    const status = await hostCall(() => host.pullRequestStatus(repo, prior.number));
+    const status = await hostCall(() => host.pullRequestIdentity(repo, prior.number));
     if (!matches(prior.number, status)) throw uncertain();
-    if (status.state !== "closed") return prior;
-    record = claim(prior.number);
+    if (status.state !== "closed") {
+      if (record.inputHash !== inputHash) throw changed();
+      return log.transaction(() => {
+        const current = board.getExternal(key);
+        if (current?.attempt !== record.attempt || current?.result?.number !== prior.number)
+          throw uncertain();
+        remember();
+        return prior;
+      });
+    }
+    record = claim(await captureHead(), prior.number);
     if (!record.fresh) throw uncertain();
   }
-
   try {
     return settle(record.attempt, await host.openPullRequest(payload), false);
   } catch (error) {
@@ -138,7 +180,7 @@ export async function openPublicationPull({
       });
       throw safeHostError(error);
     }
-    const found = await reconcile(record.attempt);
+    const found = await reconcile(record.attempt, record.expectedHead);
     if (found !== null) return found;
     audit("issue.pull_open_unknown");
     throw safeHostError(error);

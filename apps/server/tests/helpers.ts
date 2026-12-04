@@ -109,7 +109,7 @@ export class FakeRepo implements RepoHost {
   ): Promise<PullRequestOpened> {
     this.opened.push(input);
     const number = this.opened.length;
-    const headSha = "a".repeat(40);
+    const headSha = (await this.branchHead(input.repo, input.head)) ?? "a".repeat(40);
     this.heads.set(`${input.repo}#${number}`, headSha);
     return { number, url: `https://example.test/${input.repo}/pull/${number}`, headSha };
   }
@@ -163,6 +163,19 @@ export class FakeRepo implements RepoHost {
       commits: [],
       filesTruncated: false,
       commitsTruncated: false,
+    };
+  }
+
+  async pullRequestIdentity(repo: string, pr: number): ReturnType<RepoHost["pullRequestIdentity"]> {
+    const input = this.opened[pr - 1];
+    return {
+      number: pr,
+      url: `https://example.test/${repo}/pull/${pr}`,
+      state: "open",
+      headRepo: repo,
+      baseRef: input?.base ?? "main",
+      headRef: input?.head ?? "fixture",
+      headSha: await this.pullRequestHead(repo, pr),
     };
   }
 

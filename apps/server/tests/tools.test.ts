@@ -167,6 +167,7 @@ describe("issues", () => {
 
 describe("decision cards", () => {
   async function mergeCard(s: Setup, call: Call) {
+    s.repo.branches.set(`${REPO}:coder/fix-export`, "a".repeat(40));
     const pr = await ok(s, call, "pr_open", {
       repo: REPO,
       head: "coder/fix-export",
@@ -1416,6 +1417,7 @@ describe("pr_open", () => {
 
       const denied = await fails(s, call, "pr_open", { ...base, body: blockedBody });
       expect(denied.code).toBe("forbidden");
+      s.repo.branches.set(`${REPO}:${base.head}`, "a".repeat(40));
       await ok(s, call, "pr_open", { ...base, body: allowedBody });
 
       const checks = s.engine.log
@@ -1462,6 +1464,7 @@ describe("pr_open", () => {
     expect(mention.message).toMatch(/^P5:/);
     expect(s.repo.opened).toEqual([]);
 
+    s.repo.branches.set(`${REPO}:${base.head}`, "a".repeat(40));
     const opened = await ok(s, call, "pr_open", {
       ...base,
       body: "The button now saves the file.",

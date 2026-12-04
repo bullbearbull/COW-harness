@@ -729,6 +729,19 @@ export class LocalGitRepoHost implements RepoHost {
     return { headSha, baseSha, files: preview.files, truncated: preview.truncated };
   }
 
+  async pullRequestIdentity(repo: string, pr: number): ReturnType<RepoHost["pullRequestIdentity"]> {
+    const { pull, head } = await this.currentPull(this.path(repo), pr);
+    return {
+      number: pr,
+      url: pullUrl(repo, pr),
+      state: pull.state,
+      headRef: pull.head,
+      headRepo: repo,
+      baseRef: pull.base,
+      headSha: head ?? pull.headSha,
+    };
+  }
+
   async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
     const path = this.path(repo);
     const { pull, head } = await this.currentPull(path, pr);

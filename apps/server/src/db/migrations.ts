@@ -364,6 +364,7 @@ ALTER TABLE agent_session ADD COLUMN publication_anchor TEXT;
 ALTER TABLE external_effect ADD COLUMN attempt TEXT;
 ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
 `,
+  `ALTER TABLE external_effect ADD COLUMN expected_head TEXT;`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

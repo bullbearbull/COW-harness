@@ -906,7 +906,13 @@ export class Board extends BoardData {
   claimExternal(
     key: string,
     inputHash: string,
-    repository?: { projectId: string; repo: string; baseBranch?: string; attempt?: string },
+    repository?: {
+      projectId: string;
+      repo: string;
+      baseBranch?: string;
+      attempt?: string;
+      expectedHead?: string;
+    },
   ) {
     return this.#log.transaction(() => {
       if (repository !== undefined) {
@@ -932,10 +938,17 @@ export class Board extends BoardData {
           createdAt: this.#clock.iso(),
           projectId: repository?.projectId ?? null,
           attempt: repository?.attempt ?? null,
+          expectedHead: repository?.expectedHead ?? null,
           result: null,
         })
         .run();
-      return { fresh: true as const, attempt: repository?.attempt ?? null };
+      return {
+        fresh: true as const,
+        attempt: repository?.attempt ?? null,
+        expectedHead: repository?.expectedHead ?? null,
+        inputHash,
+        result: null,
+      };
     });
   }
 

@@ -80,6 +80,7 @@ export const unconnectedRepo: RepoHost = {
   pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
   pullRequestMergeResult: () => Promise.reject(notConnected("The repository host is")),
   pullRequestDiff: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestIdentity: () => Promise.reject(notConnected("The repository host is")),
   pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
   branchHead: () => Promise.reject(notConnected("The repository host is")),

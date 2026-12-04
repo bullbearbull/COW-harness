@@ -594,21 +594,12 @@ export class GitHubRepoHost implements RepoHost {
     };
   }
 
-  async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
-    const prefix = repoPath(repo);
-    validatePullRequestNumber(pr);
-    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+  private parsePullIdentity(
+    data: Record<string, unknown>,
+  ): Awaited<ReturnType<RepoHost["pullRequestIdentity"]>> {
     const head = obj(data.head);
-    const headSha = str(head.sha);
     const headRepo = head.repo == null ? null : str(obj(head.repo).full_name);
     if (headRepo !== null) validateRepo(headRepo);
-    const commit = `${prefix}/commits/${encodeURIComponent(headSha)}`;
-    const [runs, combined, reviews, comments] = await Promise.all([
-      this.rest(`${commit}/check-runs?per_page=100`),
-      this.rest(`${commit}/status`),
-      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
-      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
-    ]);
     const state = data.merged === true ? "merged" : data.state;
     if (state !== "open" && state !== "closed" && state !== "merged") {
       throw new RepoHostError("upstream", "GitHub returned an unexpected pull request state.");
@@ -620,7 +611,30 @@ export class GitHubRepoHost implements RepoHost {
       headRef: str(head.ref),
       headRepo,
       baseRef: str(obj(data.base).ref),
-      headSha,
+      headSha: str(head.sha),
+    };
+  }
+
+  async pullRequestIdentity(repo: string, pr: number): ReturnType<RepoHost["pullRequestIdentity"]> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    return this.parsePullIdentity(obj(await this.rest(`${prefix}/pulls/${pr}`)));
+  }
+
+  async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+    const identity = this.parsePullIdentity(data);
+    const commit = `${prefix}/commits/${encodeURIComponent(identity.headSha)}`;
+    const [runs, combined, reviews, comments] = await Promise.all([
+      this.rest(`${commit}/check-runs?per_page=100`),
+      this.rest(`${commit}/status`),
+      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
+      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
+    ]);
+    return {
+      ...identity,
       mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
       checks: [
         ...list(obj(runs).check_runs).map((item) => {

@@ -414,7 +414,7 @@ export class WorkerFinalizer {
             throw new ToolFailure("conflict", publicationRefusalMessage("checkpoint_missing"));
           }
           plan = {
-            headSha: start.retainOnly ? null : remote,
+            headSha: start.retainOnly || start.publicationRefusal !== null ? null : remote,
             filesChanged: [],
             resetHead: reset,
             unpushedSha: unpushed,
@@ -562,7 +562,7 @@ export class WorkerFinalizer {
     await git.retainCheckpoint(projectId, target.candidate, target.unpushed, prior.candidate);
     this.#deferred(target, "push_not_confirmed");
     return {
-      headSha: current === prior.expected ? prior.expected : null,
+      headSha: null,
       ...(current === prior.expected
         ? { publicationRefused: "push_outcome_unknown" as const }
         : { remoteConflict: true }),

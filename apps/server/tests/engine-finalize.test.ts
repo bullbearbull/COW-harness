@@ -1291,6 +1291,36 @@ describe("Worker finalization", () => {
     expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
   });
 
+  it("reports no published head when the checked proposal remains unconfirmed", async () => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, {
+      proposal: { base: BASE, expected: BASE, candidate: CLEAN, checkedFiles: ["src/file.ts"] },
+    });
+    f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+    f.git.refs.set(`refs/cow/candidate/${f.session}`, CLEAN);
+    f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.headSha).toBeNull();
+    expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("push_outcome_unknown");
+  });
+
+  it("does not copy the old remote head onto a refused retained-work recovery", async () => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, {
+      proposal: { base: BASE, expected: BASE, candidate: CLEAN },
+      publicationRefusal: "push_outcome_unknown",
+    });
+    f.git.refs.set(`refs/cow/unpushed/${f.session}`, CLEAN);
+    f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.headSha).toBeNull();
+    expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("push_outcome_unknown");
+  });
+
   it("records a missing trusted candidate and keeps the lease without any push after restart", async () => {
     const f = await fixture();
     f.engine.board.beginFinish(f.session, "done");
@@ -1321,8 +1351,13 @@ describe("Worker finalization", () => {
 });
 
 describe("repository tools", () => {
-  it("refuses other repos and never retries an uncertain PR creation by changing the retry key", async () => {
+  async function publicationFixture() {
     const f = await fixture();
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    return f;
+  }
+  it("refuses other repos and never retries an uncertain PR creation by changing the retry key", async () => {
+    const f = await publicationFixture();
     const input = {
       repo: REPO,
       head: BRANCH,
@@ -1345,7 +1380,7 @@ describe("repository tools", () => {
   });
 
   it("replays the stored pull across retry keys, rolls only closed pulls, and keeps merged pulls", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const input = {
       repo: REPO,
       head: BRANCH,
@@ -1359,9 +1394,9 @@ describe("repository tools", () => {
     expect(await fails(f, f.call, "pr_open", { ...input, body: "Different." })).toMatchObject({
       code: "conflict",
     });
-    const status = await f.repo.pullRequestStatus(REPO, Number(first.number));
+    const status = await f.repo.pullRequestIdentity(REPO, Number(first.number));
     const stub = vi
-      .spyOn(f.repo, "pullRequestStatus")
+      .spyOn(f.repo, "pullRequestIdentity")
       .mockResolvedValueOnce({ ...status, state: "closed" });
     const next = await ok(f, f.call, "pr_open", input);
     expect(next).toMatchObject({ number: 2 });
@@ -1374,8 +1409,57 @@ describe("repository tools", () => {
     expect(f.repo.opened).toHaveLength(2);
   });
 
+  it("allows a new key to replace closed metadata but preserves open and old-key fences", async () => {
+    const f = await publicationFixture();
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "First",
+      body: "Initial.",
+      idempotencyKey: "first",
+    };
+    const first = await ok(f, f.call, "pr_open", input);
+    const revision = { ...input, title: "Second", body: "Updated.", idempotencyKey: "second" };
+    const identity = await f.repo.pullRequestIdentity(REPO, Number(first.number));
+    const fullStatus = vi
+      .spyOn(f.repo, "pullRequestStatus")
+      .mockRejectedValue(new Error("Checks unavailable"));
+    const lookup = vi.spyOn(f.repo, "pullRequestIdentity");
+    expect(await fails(f, f.call, "pr_open", revision)).toMatchObject({ code: "conflict" });
+    expect(
+      await fails(f, f.call, "pr_open", { ...revision, idempotencyKey: "first" }),
+    ).toMatchObject({ code: "conflict" });
+    lookup.mockResolvedValueOnce({ ...identity, state: "closed" });
+    const second = await ok(f, f.call, "pr_open", revision);
+    expect(second).toMatchObject({ number: 2 });
+    expect(await ok(f, f.call, "pr_open", revision)).toEqual(second);
+    expect(await fails(f, f.call, "pr_open", { ...revision, body: "Different." })).toMatchObject({
+      code: "conflict",
+    });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(fullStatus).not.toHaveBeenCalled();
+    expect(f.repo.opened).toHaveLength(2);
+  });
+
+  it("does not adopt the same PR metadata at a different SHA after a lost response", async () => {
+    const f = await publicationFixture();
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const open = f.repo.openPullRequest.bind(f.repo);
+    const create = vi.spyOn(f.repo, "openPullRequest").mockImplementationOnce(async (payload) => {
+      f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
+      const other = await open(payload);
+      Object.assign(f.repo, { findOpenPullRequest: vi.fn(async () => other) });
+      throw new Error("Fixture response lost.");
+    });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "upstream" });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(create).toHaveBeenCalledOnce();
+    expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
+  });
+
   it("adopts precisely a matching open pull after its create response is lost", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const input = {
       repo: REPO,
       head: BRANCH,
@@ -1407,7 +1491,7 @@ describe("repository tools", () => {
   });
 
   it("does not adopt a lookup whose scoped status disagrees or resend the mutation", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
     const create = vi.spyOn(f.repo, "openPullRequest").mockRejectedValue(new Error("lost"));
     Object.assign(f.repo, {
@@ -1417,7 +1501,7 @@ describe("repository tools", () => {
         headSha: CLEAN,
       })),
     });
-    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({
+    vi.spyOn(f.repo, "pullRequestIdentity").mockResolvedValue({
       ...fakePullStatus("other/project", 9, {}),
       headRef: BRANCH,
       headSha: CLEAN,
@@ -1429,7 +1513,7 @@ describe("repository tools", () => {
   });
 
   it("checks both sides of a rename and uses board scope rather than only model-requested scope", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     vi.spyOn(f.repo, "compareBranches").mockResolvedValue({
       baseSha: BASE,
       headSha: CLEAN,
@@ -1455,7 +1539,7 @@ describe("repository tools", () => {
   });
 
   it("links a PR inside the board and handles a later merge", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const result = await ok(f, f.call, "pr_open", {
       repo: REPO,
       head: BRANCH,
@@ -1488,7 +1572,7 @@ describe("repository tools", () => {
   });
 
   it("accepts a corrected PR request after a typed refusal with no open effect", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const open = vi
       .spyOn(f.repo, "openPullRequest")
       .mockRejectedValueOnce(
@@ -1513,7 +1597,7 @@ describe("repository tools", () => {
   });
 
   it("moves PR-linked issues through their own team's Review and Done statuses", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const team = f.engine.board.createTeam({
       projectId: f.projectId,
       key: "QA",
@@ -1540,7 +1624,7 @@ describe("repository tools", () => {
   });
 
   it("treats GitHub repository name case independently of exact branch pairing", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const host = new GitHubRepoHost({ token: "fixture" });
     Object.assign(f.repo, {
       sameRepositoryName: (a: string, b: string) => host.sameRepositoryName(a, b),
@@ -1564,7 +1648,7 @@ describe("repository tools", () => {
   });
 
   it("only permits a fork with the same branch label to contribute", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const result = await ok(f, f.call, "pr_open", {
       repo: REPO,
       head: BRANCH,
@@ -1593,7 +1677,7 @@ describe("repository tools", () => {
   });
 
   it("reads current issue status after an asynchronous pull request status lookup", async () => {
-    const f = await fixture();
+    const f = await publicationFixture();
     const recorded = await f.repo.openPullRequest({
       repo: REPO,
       head: BRANCH,

@@ -571,6 +571,26 @@ describe("GitHub repo host", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("reads scoped pull identity without requesting checks, reviews or comments", async () => {
+    const { adapter, fetch } = host(
+      json({
+        number: 5,
+        html_url: "https://host.invalid/pr",
+        merged: true,
+        state: "closed",
+        head: { ref: "cow/change", sha: HEAD, repo: { full_name: REPO } },
+        base: { ref: "main" },
+      }),
+    );
+    await expect(adapter.pullRequestIdentity(REPO, 5)).resolves.toMatchObject({
+      number: 5,
+      state: "merged",
+      headRepo: REPO,
+      headSha: HEAD,
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([`${ROOT}/pulls/5`]);
+  });
+
   it("collects pull request state, two check sources, reviews, and review comments", async () => {
     const body = "x".repeat(2100);
     const { adapter, fetch } = host(

@@ -88,3 +88,5 @@ deployment override rather than changing the default internal link.
 The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
+
+Before rolling back the server, finish or cancel all active Worker sessions.
