@@ -1,0 +1,404 @@
+import { RepoHostError } from "./errors.js";
+import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
+import type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";
+
+export interface GitHubOptions {
+  token: string;
+  apiUrl?: string;
+  graphqlUrl?: string;
+  apiVersion?: string;
+  timeoutMs?: number;
+  fetch?: typeof fetch;
+}
+
+type Json = Record<string, unknown>;
+type Method = "GET" | "POST" | "PUT";
+
+const UPDATE_REFS =
+  "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+
+const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
+const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
+
+function obj(value: unknown): Json {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected response.");
+  }
+  return value as Json;
+}
+
+function list(value: unknown): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected response.");
+  }
+  return value;
+}
+
+function str(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected response.");
+  }
+  return value;
+}
+
+function num(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected response.");
+  }
+  return value;
+}
+
+function actor(value: unknown): { author: string; authorIsBot: boolean } {
+  const user = value == null ? {} : obj(value);
+  return {
+    author: typeof user.login === "string" ? user.login : "unknown",
+    authorIsBot: user.type === "Bot",
+  };
+}
+
+function pathComponent(value: string): string {
+  return value.split("/").map(encodeURIComponent).join("/");
+}
+
+function repoPath(repo: string): string {
+  validateRepo(repo);
+  return `/repos/${pathComponent(repo)}`;
+}
+
+async function tryJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return undefined;
+  }
+}
+
+export class GitHubRepoHost implements RepoHost {
+  private readonly token: string;
+  private readonly apiUrl: string;
+  private readonly graphqlUrl: string;
+  private readonly apiVersion: string;
+  private readonly timeoutMs: number;
+  private readonly fetcher: typeof fetch;
+
+  constructor(options: GitHubOptions) {
+    this.token = options.token;
+    this.apiUrl = (options.apiUrl ?? "https://api.github.com").replace(/\/+$/, "");
+    this.graphqlUrl = options.graphqlUrl ?? "https://api.github.com/graphql";
+    this.apiVersion = options.apiVersion ?? "2022-11-28";
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.fetcher = options.fetch ?? globalThis.fetch;
+  }
+
+  private detail(value: unknown, privateFields: string[] = []): string {
+    if (typeof value !== "string") return "";
+    let clean = value;
+    for (const secret of [this.token, ...privateFields]) {
+      if (secret) clean = clean.split(secret).join("[redacted]");
+    }
+    return clean
+      .replace(/\bauthorization\s*:[^\r\n]*/gi, "[redacted]")
+      .replace(/\bbearer\s+[^\s,;]+/gi, "[redacted]")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 300);
+  }
+
+  private async request(url: string, method: Method, body?: object): Promise<Response> {
+    const headers = {
+      Authorization: `Bearer ${this.token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": this.apiVersion,
+      "User-Agent": "cow-harness",
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    };
+    try {
+      return await this.fetcher(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      if (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) {
+        throw new RepoHostError("timeout", "The GitHub request timed out.", true);
+      }
+      throw new RepoHostError("upstream", "Could not reach GitHub.", true);
+    }
+  }
+
+  private async httpError(response: Response, merge = false, privateFields?: string[]) {
+    const status = response.status;
+    if (status === 404) return new RepoHostError("not_found", "GitHub resource was not found.");
+    if (status === 401) return new RepoHostError("upstream", "GitHub rejected the token.");
+    if (
+      (status === 403 || status === 429) &&
+      (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after"))
+    ) {
+      const reset = response.headers.get("x-ratelimit-reset");
+      const date = reset === null ? null : new Date(Number(reset) * 1000);
+      const when = date && Number.isFinite(date.valueOf()) ? ` Reset: ${date.toISOString()}.` : "";
+      return new RepoHostError("limit", `GitHub rate limit reached.${when}`, true);
+    }
+    if (merge && status === 409) return new RepoHostError("conflict", HEAD_CHANGED);
+    if (status === 409) return new RepoHostError("conflict", "GitHub reported a conflict.");
+    if (status === 422 || (merge && status === 405)) {
+      const raw = await tryJson(response);
+      const detail = this.detail(
+        raw && typeof raw === "object" && "message" in raw ? raw.message : undefined,
+        privateFields,
+      );
+      if (merge && status === 405) {
+        return new RepoHostError(
+          "conflict",
+          detail
+            ? `The pull request cannot be merged: ${detail}`
+            : "The pull request cannot be merged.",
+        );
+      }
+      return new RepoHostError(
+        "upstream",
+        detail ? `GitHub rejected the request: ${detail}` : "GitHub rejected the request.",
+      );
+    }
+    return new RepoHostError("upstream", `GitHub returned HTTP ${status}.`, status >= 500);
+  }
+
+  private async rest(
+    path: string,
+    method: Method = "GET",
+    body?: object,
+    options: { notFoundIsNull?: boolean; merge?: boolean; privateFields?: string[] } = {},
+  ): Promise<unknown> {
+    const response = await this.request(`${this.apiUrl}${path}`, method, body);
+    if (options.notFoundIsNull && response.status === 404) return null;
+    if (!response.ok) throw await this.httpError(response, options.merge, options.privateFields);
+    if (response.status === 204) return undefined;
+    const value = await tryJson(response);
+    if (value === undefined) throw new RepoHostError("upstream", "GitHub returned invalid JSON.");
+    return value;
+  }
+
+  private async trackedBranch(repo: string, branch: string): Promise<string> {
+    const sha = await this.branchHead(repo, branch);
+    if (sha === null) {
+      throw new RepoHostError("not_found", `Branch ${this.detail(branch)} was not found.`);
+    }
+    return sha;
+  }
+
+  async openPullRequest(
+    input: Parameters<RepoHost["openPullRequest"]>[0],
+  ): Promise<PullRequestOpened> {
+    const prefix = repoPath(input.repo);
+    validateBranch(input.head);
+    validateBranch(input.base);
+    const { title, head, base, body } = input;
+    const data = obj(
+      await this.rest(
+        `${prefix}/pulls`,
+        "POST",
+        { title, head, base, body },
+        { privateFields: [title, body] },
+      ),
+    );
+    return { number: num(data.number), url: str(data.html_url), headSha: str(obj(data.head).sha) };
+  }
+
+  async pullRequestHead(repo: string, pr: number): Promise<string> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    return str(obj(obj(await this.rest(`${prefix}/pulls/${pr}`)).head).sha);
+  }
+
+  async mergePullRequest(
+    input: Parameters<RepoHost["mergePullRequest"]>[0],
+  ): Promise<{ sha: string }> {
+    const prefix = repoPath(input.repo);
+    validatePullRequestNumber(input.pr);
+    validateSha(input.headSha);
+    const body = { merge_method: input.method, sha: input.headSha };
+    const data = obj(
+      await this.rest(`${prefix}/pulls/${input.pr}/merge`, "PUT", body, { merge: true }),
+    );
+    return { sha: str(data.sha) };
+  }
+
+  async branchHead(repo: string, branch: string): Promise<string | null> {
+    const prefix = repoPath(repo);
+    validateBranch(branch);
+    const data = await this.rest(
+      `${prefix}/git/ref/heads/${pathComponent(branch)}`,
+      "GET",
+      undefined,
+      {
+        notFoundIsNull: true,
+      },
+    );
+    if (data === null) return null;
+    const object = obj(obj(data).object);
+    if (object.type !== "commit") {
+      throw new RepoHostError("upstream", "GitHub branch does not point to a commit.");
+    }
+    return str(object.sha);
+  }
+
+  async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
+    const prefix = repoPath(input.repo);
+    validateBranch(input.branch);
+    validateSha(input.sha);
+    const repositoryId = str(obj(await this.rest(prefix)).node_id);
+    const variables = {
+      input: {
+        repositoryId,
+        refUpdates: [
+          {
+            name: `refs/heads/${input.branch}`,
+            beforeOid: input.sha,
+            afterOid: "0".repeat(input.sha.length),
+          },
+        ],
+      },
+    };
+    let detail = "";
+    try {
+      const response = await this.request(this.graphqlUrl, "POST", {
+        query: UPDATE_REFS,
+        variables,
+      });
+      const value = obj(await tryJson(response));
+      const errors = value.errors == null ? [] : list(value.errors);
+      if (response.status === 200 && errors.length === 0) return;
+      if (errors.length > 0) detail = this.detail(obj(errors[0]).message);
+    } catch (error) {
+      if (!(error instanceof RepoHostError)) throw error;
+      detail = this.detail(error.message);
+    }
+    const current = await this.branchHead(input.repo, input.branch);
+    if (current !== input.sha) throw new RepoHostError("conflict", BRANCH_CHANGED);
+    throw new RepoHostError(
+      "upstream",
+      detail
+        ? `GitHub could not delete the branch: ${detail}`
+        : "GitHub could not delete the branch.",
+    );
+  }
+
+  async compareBranches(repo: string, base: string, head: string): Promise<BranchComparison> {
+    const prefix = repoPath(repo);
+    validateBranch(base);
+    validateBranch(head);
+    const baseSha = await this.trackedBranch(repo, base);
+    const headSha = await this.trackedBranch(repo, head);
+    const data = obj(
+      await this.rest(
+        `${prefix}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}?per_page=100`,
+      ),
+    );
+    const commits = list(data.commits).map((item) => {
+      const commit = obj(item);
+      return { sha: str(commit.sha), message: str(obj(commit.commit).message) };
+    });
+    const rawFiles = list(data.files);
+    const files: BranchComparison["files"] = [];
+    for (const item of rawFiles) {
+      const file = obj(item);
+      switch (file.status) {
+        case "unchanged":
+          continue;
+        case "added":
+        case "removed":
+        case "modified":
+        case "renamed":
+        case "copied":
+        case "changed":
+          files.push({
+            path: str(file.filename),
+            status: file.status,
+            ...(typeof file.previous_filename === "string"
+              ? { previousPath: file.previous_filename }
+              : {}),
+          });
+          break;
+        default:
+          throw new RepoHostError("upstream", "GitHub returned an unexpected file status.");
+      }
+    }
+    return {
+      baseSha,
+      headSha,
+      mergeBaseSha: str(obj(data.merge_base_commit).sha),
+      aheadBy: num(data.ahead_by),
+      behindBy: num(data.behind_by),
+      commits,
+      commitsTruncated: num(data.total_commits) > commits.length,
+      files,
+      filesTruncated: rawFiles.length >= 300,
+    };
+  }
+
+  async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+    const head = obj(data.head);
+    const headSha = str(head.sha);
+    const commit = `${prefix}/commits/${encodeURIComponent(headSha)}`;
+    const [runs, combined, reviews, comments] = await Promise.all([
+      this.rest(`${commit}/check-runs?per_page=100`),
+      this.rest(`${commit}/status`),
+      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
+      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
+    ]);
+    const state = data.merged === true ? "merged" : data.state;
+    if (state !== "open" && state !== "closed" && state !== "merged") {
+      throw new RepoHostError("upstream", "GitHub returned an unexpected pull request state.");
+    }
+    return {
+      number: num(data.number),
+      url: str(data.html_url),
+      state,
+      headRef: str(head.ref),
+      baseRef: str(obj(data.base).ref),
+      headSha,
+      mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
+      checks: [
+        ...list(obj(runs).check_runs).map((item) => {
+          const check = obj(item);
+          return {
+            name: str(check.name),
+            status: str(check.status),
+            conclusion: check.conclusion == null ? null : str(check.conclusion),
+          };
+        }),
+        ...list(obj(combined).statuses).map((item) => {
+          const check = obj(item);
+          return {
+            name: str(check.context),
+            status: check.state === "pending" ? "pending" : "completed",
+            conclusion: check.state === "pending" ? null : str(check.state),
+          };
+        }),
+      ],
+      reviews: list(reviews).map((item) => {
+        const review = obj(item);
+        return {
+          ...actor(review.user),
+          state: str(review.state),
+          submittedAt: typeof review.submitted_at === "string" ? review.submitted_at : null,
+          body: typeof review.body === "string" ? review.body.slice(0, 2000) : "",
+        };
+      }),
+      reviewComments: list(comments).map((item) => {
+        const comment = obj(item);
+        return {
+          ...actor(comment.user),
+          path: str(comment.path),
+          line: typeof comment.line === "number" ? comment.line : null,
+          body: typeof comment.body === "string" ? comment.body.slice(0, 2000) : "",
+        };
+      }),
+    };
+  }
+}

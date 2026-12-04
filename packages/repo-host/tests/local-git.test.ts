@@ -1,0 +1,251 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import { LocalGitRepoHost } from "../src/index.js";
+
+const invoke = promisify(execFile);
+const REPO = "owner/repository";
+const directories: string[] = [];
+
+const env = {
+  PATH: process.env.PATH,
+  LANG: "C",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_AUTHOR_NAME: "Local Test",
+  GIT_AUTHOR_EMAIL: "local-test@example.invalid",
+  GIT_COMMITTER_NAME: "Local Test",
+  GIT_COMMITTER_EMAIL: "local-test@example.invalid",
+};
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  return (await invoke("git", args, { cwd, env })).stdout.trim();
+}
+
+async function fixture(format: "sha1" | "sha256" = "sha1") {
+  const directory = await mkdtemp(join(tmpdir(), "repo-host-"));
+  directories.push(directory);
+  const bare = join(directory, "bare");
+  const work = join(directory, "work");
+  await git(
+    directory,
+    "init",
+    "--bare",
+    "--initial-branch=main",
+    `--object-format=${format}`,
+    bare,
+  );
+  await git(directory, "init", "--initial-branch=main", `--object-format=${format}`, work);
+  const write = (file: string, data: string) => writeFile(join(work, file), data);
+  const move = (from: string, to: string) => rename(join(work, from), join(work, to));
+  async function commit(message: string) {
+    await git(work, "add", "-A");
+    await git(work, "commit", "-m", message);
+    return git(work, "rev-parse", "HEAD");
+  }
+  const push = (branch: string) => git(work, "push", bare, `HEAD:refs/heads/${branch}`);
+  const checkout = (branch: string) => git(work, "switch", branch);
+  const bareGit = (...args: string[]) => git(directory, "--git-dir", bare, ...args);
+  await write("initial.txt", "root\n");
+  await write("rename-old.txt", "renameable\n");
+  const base = await commit("Initial");
+  await push("main");
+  await git(work, "switch", "-c", "cow/change");
+  await write("second.txt", "feature\n");
+  const head = await commit("Develop");
+  await push("cow/change");
+  const adapter = new LocalGitRepoHost({ repos: { [REPO]: bare } });
+  const open = (title = "Feature") =>
+    adapter.openPullRequest({
+      repo: REPO,
+      base: "main",
+      head: "cow/change",
+      title,
+      body: "Details",
+    });
+  return { adapter, open, base, head, checkout, write, move, commit, push, bareGit };
+}
+
+afterEach(async () => {
+  await Promise.all(
+    directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
+  );
+});
+
+describe("local git repo host", () => {
+  it("reads exact branch heads and returns null for missing branches", async () => {
+    const f = await fixture();
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
+    await expect(f.adapter.branchHead(REPO, "cow/missing")).resolves.toBeNull();
+    await expect(f.adapter.branchHead("other/repository", "main")).rejects.toMatchObject({
+      error: { code: "not_found" },
+    });
+  });
+
+  it("deletes the approved head only", async () => {
+    const f = await fixture();
+    await expect(
+      f.adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: f.base }),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBe(f.head);
+    await f.adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: f.head });
+    await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBeNull();
+  });
+
+  it("tracks per-repository PR numbers and follows new branch heads", async () => {
+    const f = await fixture();
+    await expect(f.open()).resolves.toEqual({
+      number: 1,
+      url: `local://${REPO}/pull/1`,
+      headSha: f.head,
+    });
+    await expect(f.open()).resolves.toMatchObject({ number: 2 });
+    await f.write("new.txt", "updated\n");
+    const moved = await f.commit("Update");
+    await f.push("cow/change");
+    await expect(f.adapter.pullRequestHead(REPO, 1)).resolves.toBe(moved);
+    await f.adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: moved });
+    await expect(f.adapter.pullRequestHead(REPO, 1)).rejects.toMatchObject({
+      error: { code: "not_found" },
+    });
+    await expect(f.adapter.pullRequestStatus(REPO, 1)).resolves.toMatchObject({
+      headSha: moved,
+      mergeable: null,
+    });
+  });
+
+  it("creates a squash commit with the desired tree and one parent", async () => {
+    const f = await fixture();
+    const opened = await f.open();
+    await expect(f.adapter.pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
+      state: "open",
+      mergeable: true,
+      checks: [],
+      reviews: [],
+      reviewComments: [],
+    });
+    const merge = { repo: REPO, pr: opened.number, headSha: f.head, method: "squash" } as const;
+    const { sha } = await f.adapter.mergePullRequest(merge);
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(sha);
+    expect(await f.bareGit("rev-parse", `${sha}^{tree}`)).toBe(
+      await f.bareGit("rev-parse", `${f.head}^{tree}`),
+    );
+    expect(await f.bareGit("show", "-s", "--format=%P", sha)).toBe(f.base);
+    expect(await f.bareGit("show", "-s", "--format=%s", sha)).toBe("Feature (#1)");
+    await expect(f.adapter.pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
+      state: "merged",
+      headRef: "cow/change",
+      baseRef: "main",
+      headSha: f.head,
+      mergeable: null,
+    });
+    await expect(f.adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+  });
+
+  it("rejects stale approved heads without moving the base", async () => {
+    const f = await fixture();
+    const opened = await f.open();
+    await f.write("new.txt", "updated\n");
+    await f.commit("Move head");
+    await f.push("cow/change");
+    await expect(
+      f.adapter.mergePullRequest({
+        repo: REPO,
+        pr: opened.number,
+        headSha: f.head,
+        method: "squash",
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "The pull request head changed; nothing was merged." },
+    });
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
+  });
+
+  it("reports conflicting changes without moving the base", async () => {
+    const f = await fixture();
+    await f.write("initial.txt", "head\n");
+    const head = await f.commit("Edit on head");
+    await f.push("cow/change");
+    await f.checkout("main");
+    await f.write("initial.txt", "base\n");
+    const base = await f.commit("Edit on base");
+    await f.push("main");
+    const opened = await f.open();
+    await expect(f.adapter.pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
+      mergeable: false,
+    });
+    await expect(
+      f.adapter.mergePullRequest({
+        repo: REPO,
+        pr: opened.number,
+        headSha: head,
+        method: "squash",
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "The pull request has merge conflicts." },
+    });
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(base);
+  });
+
+  it("supports a merge with two parents, but not rebase", async () => {
+    const f = await fixture();
+    const opened = await f.open();
+    const request = { repo: REPO, pr: opened.number, headSha: f.head };
+    await expect(
+      f.adapter.mergePullRequest({ ...request, method: "rebase" }),
+    ).rejects.toMatchObject({
+      error: { code: "upstream", message: "The local host does not support rebase merges." },
+    });
+    const { sha } = await f.adapter.mergePullRequest({ ...request, method: "merge" });
+    expect(await f.bareGit("show", "-s", "--format=%P", sha)).toBe(`${f.base} ${f.head}`);
+  });
+
+  it("compares diverged branches and returns oldest-first commits and renamed paths", async () => {
+    const f = await fixture();
+    await f.move("rename-old.txt", "rename-new.txt");
+    const head = await f.commit("Rename\n\nA body line.");
+    await f.push("cow/change");
+    await f.checkout("main");
+    await f.write("main-only.txt", "main only\n");
+    const base = await f.commit("Advance base");
+    await f.push("main");
+    await expect(f.adapter.compareBranches(REPO, "main", "cow/change")).resolves.toEqual({
+      baseSha: base,
+      headSha: head,
+      mergeBaseSha: f.base,
+      aheadBy: 2,
+      behindBy: 1,
+      commits: [
+        { sha: f.head, message: "Develop\n" },
+        { sha: head, message: "Rename\n\nA body line.\n" },
+      ],
+      commitsTruncated: false,
+      files: [
+        { path: "rename-new.txt", previousPath: "rename-old.txt", status: "renamed" },
+        { path: "second.txt", status: "added" },
+      ],
+      filesTruncated: false,
+    });
+  });
+
+  it("reads, merges, and deletes refs in repositories using SHA-256", async () => {
+    const f = await fixture("sha256");
+    await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBe(f.head);
+    expect(f.head).toHaveLength(64);
+    const opened = await f.open();
+    const { sha } = await f.adapter.mergePullRequest({
+      repo: REPO,
+      pr: opened.number,
+      method: "squash",
+      headSha: f.head,
+    });
+    expect(sha).toHaveLength(64);
+    await f.adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: f.head });
+    await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBeNull();
+  });
+});
