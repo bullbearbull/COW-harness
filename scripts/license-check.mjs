@@ -17,16 +17,38 @@ const RUNTIME_ALLOWED = new Set([
 
 const ALL_ALLOWED = new Set([...RUNTIME_ALLOWED, "MPL-2.0"]);
 
-const OWN_PACKAGE = "cow-harness";
-const OWN_SCOPE = "@cow-harness/";
-
 const FAILING_MARKERS = new Set(["WITH", "INVALID", "UNKNOWN", "UNLICENSED"]);
 
 // Matches an SPDX license identifier: an identifier[+] such as MIT, GPL-2.0+,
 // or a LicenseRef-, optionally prefixed by a DocumentRef-. Anything else, e.g.
-// the "???" placeholder, is not a valid id. Note that "UNLICENSED" does match
-// this pattern; FAILING_MARKERS is what rejects it.
-const SPDX_ID = /^(?:(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+|[A-Za-z0-9.-]+\+?)$/;
+// the "???" placeholder, is not a valid id. LicenseRef- must be followed by at
+// least one character, and + only attaches to general identifiers, never to a
+// LicenseRef-. Note that "UNLICENSED" does match this pattern; FAILING_MARKERS
+// is what rejects it.
+const SPDX_ID =
+  /^(?:(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+|(?!LicenseRef-|DocumentRef-)[A-Za-z0-9.-]+\+?)$/;
+
+// Returns the names of every workspace package. pnpm reads pnpm-workspace.yaml,
+// so the folders are not hardcoded. With pnpm 12.14.0, `licenses list` does not
+// emit workspace packages even when workspace:* dependencies exist, so this
+// skip is only a defense in case pnpm behavior changes.
+function listWorkspaceNames() {
+  const output = execFileSync("pnpm", ["-r", "ls", "--depth", "-1", "--json"], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const parsed = JSON.parse(output);
+  const projects = Array.isArray(parsed) ? parsed : [parsed];
+  const names = new Set();
+
+  for (const project of projects) {
+    if (typeof project?.name === "string") names.add(project.name);
+  }
+
+  return names;
+}
+
+const WORKSPACE_NAMES = listWorkspaceNames();
 
 // Returns every package entry reported by pnpm. The recursive (-r) run reports
 // all workspace packages; running at the root without -r would miss their
@@ -119,7 +141,7 @@ function isAllowed(expression, allowed) {
 }
 
 function isOwnPackage(name) {
-  return name === OWN_PACKAGE || name.startsWith(OWN_SCOPE);
+  return WORKSPACE_NAMES.has(name);
 }
 
 function collectOffenders(entries, allowed) {
