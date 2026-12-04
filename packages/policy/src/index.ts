@@ -15,6 +15,8 @@ export {
 export {
   checkDecisionAnswer,
   checkDecisionExecute,
+  checkMergeMethod,
+  DEFAULT_MERGE_METHODS,
   type DecisionRecord,
   type LiveState,
 } from "./decision-gate.js";
@@ -36,8 +38,10 @@ export {
   type IssueLockState,
   isOpenSession,
   OPEN_SESSION_STATES,
+  type RoleChoices,
+  type RoleLoad,
   type SessionState,
+  type WaitReason,
   type WorkerCallPlan,
   type WorkerCallRequest,
-  type WorkerLoad,
 } from "./session-lock.js";

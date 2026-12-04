@@ -244,13 +244,13 @@ describe("tool inputs and results (03 §5-6)", () => {
   it("takes an optional idempotencyKey on creating tools", () => {
     const input = {
       issueId: ISSUE,
-      workerId: ACT,
+      role: "worker",
       directive: "do it",
       reason: "best fit",
     };
     expect(WorkerCallInput.safeParse(input).success).toBe(true);
     expect(WorkerCallInput.safeParse({ ...input, reason: "" }).success).toBe(false);
-    expect(WorkerCallInput.safeParse({ ...input, workerId: "claude-code" }).success).toBe(false);
+    expect(WorkerCallInput.safeParse({ ...input, role: "claude-code" }).success).toBe(false);
     expect(ToolInputs.shape.worker_call.safeParse({ ...input, idempotencyKey: "k1" }).success).toBe(
       true,
     );

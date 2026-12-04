@@ -1,7 +1,19 @@
 import { z } from "zod";
 import { Text } from "./common.js";
 import { ActivityId, ActorId, SessionId } from "./ids.js";
+import { Effort, RoleId } from "./roles.js";
 import { WorkerResult } from "./worker-result.js";
+
+/**
+ * 05 §1 `agent_session`. The role, the model and the effort the session
+ * actually used (05 §1 `role_id`, `model`, `effort`).
+ */
+export const SessionRun = z.strictObject({
+  roleId: RoleId,
+  model: Text,
+  effort: Effort.optional(),
+});
+export type SessionRun = z.infer<typeof SessionRun>;
 
 /** 05 §2. The engine sets state from the last activity and time; Workers never set it. */
 export const SessionState = z.enum([

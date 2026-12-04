@@ -1,3 +1,4 @@
+import type { RoleId, RoleSpec } from "@cow-harness/protocol";
 import { MockLanguageModelV4 } from "ai/test";
 import { ManualClock } from "../src/clock.js";
 import { Engine, type EngineOptions } from "../src/engine.js";
@@ -127,6 +128,22 @@ export class FakeRepo implements RepoHost {
   }
 }
 
+/** A role's settings for tests (04 §1). Only the worker role writes to a branch. */
+export function testRole(id: RoleId, overrides: Partial<RoleSpec> = {}): RoleSpec {
+  return {
+    id,
+    displayName: `Test ${id}`,
+    defaultModel: "test-model",
+    fallbackModels: ["test-model-small"],
+    effort: { default: "medium", allowed: ["low", "medium", "high"] },
+    tools: [],
+    writesBranch: id === "worker",
+    limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 2 },
+    rules: "Change only what the issue asks for.",
+    ...overrides,
+  };
+}
+
 /** A fixed random source so that ids are repeatable. */
 export function counterRandom() {
   let n = 0;
@@ -165,11 +182,7 @@ export function setup(options: Partial<EngineOptions> = {}): Setup {
   });
   const owner = engine.addPerson({ handle: "jane", displayName: "Jane Roe" });
   const project = engine.createProject({ key: "APP", name: "Example App", ownerId: owner.id });
-  const worker = engine.addWorker({
-    handle: "coder",
-    displayName: "Coder",
-    spec: { capabilities: ["code"], branchPrefix: "coder/", maxConcurrent: 2 },
-  });
+  const worker = engine.addWorker(testRole("worker"));
   return {
     engine,
     clock,

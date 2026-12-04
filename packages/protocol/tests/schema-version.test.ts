@@ -7,4 +7,8 @@ describe("PROTOCOL_SCHEMA_VERSION", () => {
     expect(Number.isInteger(PROTOCOL_SCHEMA_VERSION)).toBe(true);
     expect(PROTOCOL_SCHEMA_VERSION).toBeGreaterThanOrEqual(1);
   });
+
+  it("is 2 after the role and tool definition changes", () => {
+    expect(PROTOCOL_SCHEMA_VERSION).toBe(2);
+  });
 });

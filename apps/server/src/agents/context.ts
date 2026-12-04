@@ -1,7 +1,7 @@
 import { type AliasTable, type EventLogLine, MessageKind } from "@cow-harness/protocol";
 import type { ActorRow, Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
-import { workerSpec } from "../settings.js";
+import { roleSpec } from "../settings.js";
 import { coordinatorSystem, orchestratorSystem, PROMPT_VERSIONS } from "./prompts.js";
 
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
@@ -130,7 +130,7 @@ export function orchestratorInput(
             .join(" "),
         )),
     "",
-    "Workers you can call:",
+    "Roles you can call with worker_call:",
     ...(workers.length === 0 ? ["(none)"] : workers.map((worker) => workerLine(worker, aliases))),
     "",
     "Decision cards:",
@@ -159,10 +159,20 @@ export function orchestratorInput(
   };
 }
 
+/** 04 §1. A role, its assigned model and effort, and what a call may choose instead. */
 function workerLine(worker: ActorRow, aliases: AliasTable): string {
-  const spec = workerSpec(worker);
-  const capabilities = spec === undefined ? "unknown" : spec.capabilities.join(", ") || "none";
-  return `${aliases.alias(worker.id)} @${worker.handle} "${worker.displayName}" capabilities: ${capabilities}`;
+  const head = `${aliases.alias(worker.id)} @${worker.handle} "${worker.displayName}"`;
+  const spec = roleSpec(worker);
+  if (spec === undefined) return `${head} settings: unknown`;
+  return [
+    head,
+    `model=${spec.defaultModel}`,
+    spec.fallbackModels.length === 0 ? null : `other models: ${spec.fallbackModels.join(", ")}`,
+    `effort=${spec.effort.default} (allowed: ${spec.effort.allowed.join(", ")})`,
+    spec.writesBranch ? "writes the issue branch" : "does not write",
+  ]
+    .filter((part) => part !== null)
+    .join(" ");
 }
 
 /**

@@ -1,7 +1,14 @@
+import type { GuardedAction } from "@cow-harness/protocol";
 import { describe, expect, it } from "vitest";
 
 import type { DecisionRecord, LiveState } from "../src/index.js";
-import { checkDecisionAnswer, checkDecisionExecute, toToolError } from "../src/index.js";
+import {
+  checkDecisionAnswer,
+  checkDecisionExecute,
+  checkMergeMethod,
+  DEFAULT_MERGE_METHODS,
+  toToolError,
+} from "../src/index.js";
 
 const OLD_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 const NEW_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -69,6 +76,46 @@ describe("checkDecisionAnswer", () => {
   });
 });
 
+describe("checkMergeMethod", () => {
+  const merges: GuardedAction[] = (["squash", "merge", "rebase"] as const).map((method) => ({
+    type: "pr.merge",
+    repo: "org/repo",
+    pr: 7,
+    headSha: OLD_SHA,
+    method,
+  }));
+
+  it("passes a method the project allows", () => {
+    expect(checkMergeMethod(merges[0] as GuardedAction, DEFAULT_MERGE_METHODS)).toEqual({
+      ok: true,
+    });
+    expect(checkMergeMethod(merges[1] as GuardedAction, ["squash", "merge", "rebase"])).toEqual({
+      ok: true,
+    });
+  });
+
+  it("denies a method outside the project's list with invalid_input", () => {
+    expect(checkMergeMethod(merges[1] as GuardedAction, DEFAULT_MERGE_METHODS)).toMatchObject({
+      ok: false,
+      rule: "P1",
+      code: "invalid_input",
+    });
+    expect(checkMergeMethod(merges[2] as GuardedAction, DEFAULT_MERGE_METHODS)).toMatchObject({
+      ok: false,
+      code: "invalid_input",
+    });
+  });
+
+  it("passes other actions", () => {
+    expect(
+      checkMergeMethod(
+        { type: "branch.delete", repo: "org/repo", branch: "feature", sha: OLD_SHA },
+        DEFAULT_MERGE_METHODS,
+      ),
+    ).toEqual({ ok: true });
+  });
+});
+
 describe("checkDecisionExecute", () => {
   const live: LiveState = { type: "pr.merge", headSha: OLD_SHA };
   const mergeCard = (): DecisionRecord =>
@@ -78,7 +125,7 @@ describe("checkDecisionExecute", () => {
     });
 
   it("passes each action type when the card and live state agree", () => {
-    expect(checkDecisionExecute(mergeCard(), live)).toEqual({
+    expect(checkDecisionExecute(mergeCard(), live, DEFAULT_MERGE_METHODS)).toEqual({
       ok: true,
       value: { type: "pr.merge", repo: "org/repo", pr: 7, headSha: OLD_SHA, method: "squash" },
     });
@@ -87,7 +134,13 @@ describe("checkDecisionExecute", () => {
       answer: answered,
       action: { type: "branch.delete", repo: "org/repo", branch: "feature", sha: OLD_SHA },
     });
-    expect(checkDecisionExecute(deleting, { type: "branch.delete", sha: OLD_SHA })).toMatchObject({
+    expect(
+      checkDecisionExecute(
+        deleting,
+        { type: "branch.delete", sha: OLD_SHA },
+        DEFAULT_MERGE_METHODS,
+      ),
+    ).toMatchObject({
       ok: true,
       value: { type: "branch.delete" },
     });
@@ -101,46 +154,82 @@ describe("checkDecisionExecute", () => {
         body: "hello",
       },
     });
-    expect(checkDecisionExecute(external, { type: "message.external" })).toMatchObject({
+    expect(
+      checkDecisionExecute(external, { type: "message.external" }, DEFAULT_MERGE_METHODS),
+    ).toMatchObject({
       ok: true,
       value: { type: "message.external" },
     });
   });
 
+  it("denies a merge method no longer allowed at execution time", () => {
+    const rebasing = card({
+      answer: answered,
+      action: { type: "pr.merge", repo: "org/repo", pr: 7, headSha: OLD_SHA, method: "rebase" },
+    });
+    expect(checkDecisionExecute(rebasing, live, DEFAULT_MERGE_METHODS)).toMatchObject({
+      ok: false,
+      rule: "P1",
+      code: "forbidden",
+    });
+    expect(checkDecisionExecute(rebasing, live, ["squash", "rebase"])).toMatchObject({
+      ok: true,
+    });
+  });
+
   it("1. denies a card with no action", () => {
-    expect(checkDecisionExecute(card({ answer: answered, action: undefined }), live)).toMatchObject(
-      {
-        ok: false,
-        code: "forbidden",
-      },
-    );
+    expect(
+      checkDecisionExecute(
+        card({ answer: answered, action: undefined }),
+        live,
+        DEFAULT_MERGE_METHODS,
+      ),
+    ).toMatchObject({
+      ok: false,
+      code: "forbidden",
+    });
   });
 
   it("2. denies a closed card", () => {
-    expect(checkDecisionExecute(card({ answer: answered, closed: true }), live)).toMatchObject({
+    expect(
+      checkDecisionExecute(card({ answer: answered, closed: true }), live, DEFAULT_MERGE_METHODS),
+    ).toMatchObject({
       ok: false,
       code: "forbidden",
     });
   });
 
   it("3. denies a card with no answer", () => {
-    expect(checkDecisionExecute(card(), live)).toMatchObject({ ok: false, code: "forbidden" });
+    expect(checkDecisionExecute(card(), live, DEFAULT_MERGE_METHODS)).toMatchObject({
+      ok: false,
+      code: "forbidden",
+    });
   });
 
   it("4. denies a non-principal answer", () => {
     expect(
-      checkDecisionExecute(card({ answer: { chosen: 0, trust: "cited" } }), live),
+      checkDecisionExecute(
+        card({ answer: { chosen: 0, trust: "cited" } }),
+        live,
+        DEFAULT_MERGE_METHODS,
+      ),
     ).toMatchObject({ ok: false, code: "forbidden" });
   });
 
   it("5. denies an option that does not execute", () => {
     expect(
-      checkDecisionExecute(card({ answer: { chosen: 1, trust: "principal" } }), live),
+      checkDecisionExecute(
+        card({ answer: { chosen: 1, trust: "principal" } }),
+        live,
+        DEFAULT_MERGE_METHODS,
+      ),
     ).toMatchObject({ ok: false, code: "forbidden" });
   });
 
   it("6. denies a card that already ran", () => {
-    expect(checkDecisionExecute(card({ answer: answered, executed: true }), live)).toMatchObject({
+    expect(
+      checkDecisionExecute(card({ answer: answered, executed: true }), live, DEFAULT_MERGE_METHODS),
+    ).toMatchObject({
       ok: false,
       code: "conflict",
     });
@@ -148,15 +237,20 @@ describe("checkDecisionExecute", () => {
 
   it("7. denies a live state of another type", () => {
     expect(
-      checkDecisionExecute(card({ answer: answered }), { type: "message.external" }),
+      checkDecisionExecute(
+        card({ answer: answered }),
+        { type: "message.external" },
+        DEFAULT_MERGE_METHODS,
+      ),
     ).toMatchObject({ ok: false, code: "invalid_input" });
   });
 
   it("8. denies a moved pull request head and names both short shas", () => {
-    const result = checkDecisionExecute(card({ answer: answered }), {
-      type: "pr.merge",
-      headSha: NEW_SHA,
-    });
+    const result = checkDecisionExecute(
+      card({ answer: answered }),
+      { type: "pr.merge", headSha: NEW_SHA },
+      DEFAULT_MERGE_METHODS,
+    );
     expect(result).toMatchObject({ ok: false, code: "conflict" });
     if (result.ok) throw new Error("expected a denial");
     expect(result.message).toContain(OLD_SHA.slice(0, 12));
@@ -168,7 +262,9 @@ describe("checkDecisionExecute", () => {
       answer: answered,
       action: { type: "branch.delete", repo: "org/repo", branch: "feature", sha: OLD_SHA },
     });
-    expect(checkDecisionExecute(deleting, { type: "branch.delete", sha: null })).toMatchObject({
+    expect(
+      checkDecisionExecute(deleting, { type: "branch.delete", sha: null }, DEFAULT_MERGE_METHODS),
+    ).toMatchObject({
       ok: false,
       code: "conflict",
     });
@@ -179,7 +275,13 @@ describe("checkDecisionExecute", () => {
       answer: answered,
       action: { type: "branch.delete", repo: "org/repo", branch: "feature", sha: OLD_SHA },
     });
-    expect(checkDecisionExecute(deleting, { type: "branch.delete", sha: NEW_SHA })).toMatchObject({
+    expect(
+      checkDecisionExecute(
+        deleting,
+        { type: "branch.delete", sha: NEW_SHA },
+        DEFAULT_MERGE_METHODS,
+      ),
+    ).toMatchObject({
       ok: false,
       code: "conflict",
     });
@@ -187,10 +289,16 @@ describe("checkDecisionExecute", () => {
 
   it("keeps the rule-before-state order", () => {
     // A missing action wins over a closed card, and a closed card wins over a missing answer.
-    expect(checkDecisionExecute(card({ action: undefined, closed: true }), live)).toMatchObject({
+    expect(
+      checkDecisionExecute(card({ action: undefined, closed: true }), live, DEFAULT_MERGE_METHODS),
+    ).toMatchObject({
       code: "forbidden",
     });
-    expect(checkDecisionExecute(card({ closed: true }), live)).toMatchObject({ code: "forbidden" });
+    expect(checkDecisionExecute(card({ closed: true }), live, DEFAULT_MERGE_METHODS)).toMatchObject(
+      {
+        code: "forbidden",
+      },
+    );
   });
 });
 

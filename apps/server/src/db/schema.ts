@@ -1,3 +1,4 @@
+import type { Effort, RoleId } from "@cow-harness/protocol";
 import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 /**
@@ -85,12 +86,18 @@ export const agentSession = sqliteTable("agent_session", {
   id: text("id").primaryKey(),
   issueId: text("issue_id").notNull(),
   workerId: text("worker_id").notNull(),
+  roleId: text("role_id").$type<RoleId>().notNull(),
+  /** Null only on sessions recorded before roles had models (migration 2). */
+  model: text("model"),
+  effort: text("effort").$type<Effort>(),
   trigger: text("trigger").notNull(),
   directiveCommentId: text("directive_comment_id"),
   state: text("state").notNull(),
   writes: integer("writes", { mode: "boolean" }).notNull(),
   branch: text("branch"),
   headSha: text("head_sha"),
+  /** 04 §4 step 5: when the finalization record that releases the branch was written. */
+  finalizedAt: text("finalized_at"),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),

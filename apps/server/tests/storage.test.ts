@@ -1,4 +1,5 @@
 import { AnyId, ULID_PATTERN } from "@cow-harness/protocol";
+import Database from "better-sqlite3";
 import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
@@ -60,6 +61,66 @@ describe("database", () => {
     const { sqlite } = openDatabase(":memory:");
     expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     expect(() => migrate(sqlite)).not.toThrow();
+  });
+
+  /** A database at schema version 1, before roles. */
+  function versionOne() {
+    const sqlite = new Database(":memory:");
+    // Only the rows a migration reads; the rest of the graph is not needed here.
+    sqlite.pragma("foreign_keys = OFF");
+    sqlite.exec(MIGRATIONS[0] ?? "");
+    sqlite.pragma("user_version = 1");
+    const actor = sqlite.prepare(
+      "INSERT INTO actor (id, kind, handle, display_name, worker_spec, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    return { sqlite, actor };
+  }
+
+  it("brings sessions and Workers recorded before roles up to date", () => {
+    const { sqlite, actor } = versionOne();
+    const created = "2026-12-04T06:00:00Z";
+    const ended = "2026-12-04T07:00:00Z";
+    actor.run("act_coder", "worker", "worker", "Coder", "{}", created);
+    actor.run("act_other", "worker", "kilo", "Kilo", "{}", created);
+    actor.run("act_person", "human", "jane", "Jane Roe", null, created);
+    const session = sqlite.prepare(
+      `INSERT INTO agent_session (id, issue_id, worker_id, trigger, state, writes, created_at, updated_at)
+       VALUES (?, 'iss_1', 'act_coder', 'worker_call', ?, ?, ?, ?)`,
+    );
+    session.run("ses_done", "complete", 1, created, ended);
+    session.run("ses_open", "active", 1, created, ended);
+    session.run("ses_read", "complete", 0, created, ended);
+
+    migrate(sqlite);
+
+    expect(sqlite.prepare("SELECT id, handle, disabled FROM actor ORDER BY id").all()).toEqual([
+      { id: "act_coder", handle: "legacy-act_coder", disabled: 1 },
+      { id: "act_other", handle: "kilo", disabled: 1 },
+      { id: "act_person", handle: "jane", disabled: 0 },
+    ]);
+    expect(
+      sqlite.prepare("SELECT id, role_id, finalized_at FROM agent_session ORDER BY id").all(),
+    ).toEqual([
+      { id: "ses_done", role_id: "worker", finalized_at: ended },
+      { id: "ses_open", role_id: "worker", finalized_at: null },
+      { id: "ses_read", role_id: "explore", finalized_at: null },
+    ]);
+  });
+
+  it("renames a legacy Worker around a handle another actor already has", () => {
+    const { sqlite, actor } = versionOne();
+    const created = "2026-12-04T06:00:00Z";
+    actor.run("act_coder", "worker", "worker", "Coder", "{}", created);
+    actor.run("act_person", "human", "legacy-act_coder", "Jane Roe", null, created);
+
+    migrate(sqlite);
+
+    const rows = sqlite.prepare("SELECT id, handle FROM actor ORDER BY id").all() as {
+      id: string;
+      handle: string;
+    }[];
+    expect(rows[0]?.handle).toMatch(/^legacy-act_coder-[0-9a-f]{16}$/);
+    expect(rows[1]).toEqual({ id: "act_person", handle: "legacy-act_coder" });
   });
 
   it("refuses to change or delete events", () => {

@@ -2,6 +2,13 @@ import { z } from "zod";
 import { GitSha, Text } from "./common.js";
 import { DecisionId } from "./ids.js";
 
+/**
+ * 03 §4. A merge method. A project allows only some of them; the default is
+ * squash alone (02 R7).
+ */
+export const MergeMethod = z.enum(["squash", "merge", "rebase"]);
+export type MergeMethod = z.infer<typeof MergeMethod>;
+
 /** 03 §4. Irreversible work only happens through a GuardedAction. */
 export const GuardedAction = z.discriminatedUnion("type", [
   z.strictObject({
@@ -9,7 +16,7 @@ export const GuardedAction = z.discriminatedUnion("type", [
     repo: Text,
     pr: z.number().int().positive(),
     headSha: GitSha,
-    method: z.literal("squash"),
+    method: MergeMethod,
   }),
   z.strictObject({
     type: z.literal("branch.delete"),

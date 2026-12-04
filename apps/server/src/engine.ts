@@ -1,8 +1,8 @@
 import { checkDecisionAnswer } from "@cow-harness/policy";
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { type MessageEnvelope, RoleSpec } from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
-import { type ActorRow, Board, type ProjectRow, type ThreadRow, type WorkerSpec } from "./board.js";
+import { type ActorRow, Board, type ProjectRow, type ThreadRow } from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
@@ -10,7 +10,6 @@ import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
 import { Messages } from "./messages.js";
 import { ModelConnector, type ModelEntries } from "./models/connector.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "./ports.js";
-import { WorkerSpecSchema } from "./settings.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
@@ -97,12 +96,13 @@ export class Engine {
     return this.board.createActor({ kind: "human", ...input });
   }
 
-  addWorker(input: { handle: string; displayName: string; spec: WorkerSpec }): ActorRow {
-    const spec = WorkerSpecSchema.parse(input.spec);
+  /** 04 §1, 05 §1. A Worker is one role; its handle is the role id. */
+  addWorker(input: RoleSpec): ActorRow {
+    const spec = RoleSpec.parse(input);
     return this.board.createActor({
       kind: "worker",
-      handle: input.handle,
-      displayName: input.displayName,
+      handle: spec.id,
+      displayName: spec.displayName,
       workerSpec: spec,
     });
   }

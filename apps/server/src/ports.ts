@@ -1,3 +1,4 @@
+import type { Effort, MergeMethod, RoleId } from "@cow-harness/protocol";
 import { ToolFailure } from "./tools/errors.js";
 
 /**
@@ -11,6 +12,10 @@ export interface WorkerStart {
   sessionId: string;
   issueId: string;
   workerId: string;
+  /** 04 §2 `RunContext`: the role, model and effort the session runs with. */
+  role: RoleId;
+  model: string;
+  effort: Effort;
   directive: string;
   /** null for a session that does not write to a branch (02 P2). */
   branch: string | null;
@@ -20,8 +25,6 @@ export interface WorkerStart {
    * head the runner checks out detached (04 §5). Absent when the issue has none.
    */
   readBranch?: string;
-  /** Set when the issue moves to another Worker (02 P2 handoff). */
-  handoffFrom?: { workerId: string; branch: string };
 }
 
 export interface WorkerGateway {
@@ -49,7 +52,7 @@ export interface RepoHost {
     repo: string;
     pr: number;
     headSha: string;
-    method: "squash";
+    method: MergeMethod;
   }): Promise<{ sha: string }>;
   /** The branch's head right now, or null when the branch does not exist. */
   branchHead(repo: string, branch: string): Promise<string | null>;

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { OutputRef, Text, ThreadState } from "./common.js";
 import { checkDecisionRequest, DecisionRequestShape } from "./decisions.js";
 import { ActorId, CommentId, DecisionId, EventId, IssueId, SessionId, ThreadId } from "./ids.js";
+import { Effort, RoleId, RoleLimits } from "./roles.js";
 
 /**
  * 03 §6. Every input whose shape this package can pin down. Fields the docs do
@@ -165,17 +166,52 @@ export const CommentSaveInput = z.strictObject({
 });
 export type CommentSaveInput = z.infer<typeof CommentSaveInput>;
 
-export const WorkerListInput = z.strictObject({});
-export type WorkerListInput = z.infer<typeof WorkerListInput>;
+export const RoleListInput = z.strictObject({});
+export type RoleListInput = z.infer<typeof RoleListInput>;
 
-export const WorkerCallInput = z.strictObject({
-  issueId: IssueId,
-  workerId: ActorId,
-  directive: Text,
-  branchSlug: Text.optional(), // lowercase letters and `-`; the policy issue enforces it
-  reason: Text, // why this Worker was chosen; recorded in the event log
-  idempotencyKey: IdempotencyKey.optional(),
+/** 03 §5 `role_list`. Each role with its assignment, choices, limits and availability. */
+export const RoleListResult = z.strictObject({
+  roles: z.array(
+    z.strictObject({
+      role: RoleId,
+      displayName: Text,
+      model: Text, // the assigned model
+      effort: Effort.optional(), // the assigned effort, when the role has one
+      allowedModels: z.array(Text).min(1), // defaultModel and fallbackModels
+      allowedEfforts: z.array(Effort).min(1),
+      limits: RoleLimits,
+      available: z.boolean(),
+      detail: Text.optional(),
+    }),
+  ),
 });
+export type RoleListResult = z.infer<typeof RoleListResult>;
+
+/**
+ * 03 §5 `worker_call`. A role that does not write to a branch takes no
+ * `branchSlug` (02 P2). `branchSlug` is checked for boundary and pairing by the
+ * engine; the policy issue enforces it.
+ */
+export const WorkerCallInput = z
+  .strictObject({
+    issueId: IssueId,
+    role: RoleId,
+    model: Text.optional(), // must be one of the role's allowed models (04 §1)
+    effort: Effort.optional(), // must be in the role's allowed effort (04 §1)
+    directive: Text,
+    branchSlug: Text.optional(),
+    reason: Text, // why this role and model; recorded in the event log
+    idempotencyKey: IdempotencyKey.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.role !== "worker" && value.branchSlug !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["branchSlug"],
+        message: `role ${value.role} does not write to a branch and takes no branchSlug`,
+      });
+    }
+  });
 export type WorkerCallInput = z.infer<typeof WorkerCallInput>;
 
 export const WorkerPromptInput = z.strictObject({
@@ -257,7 +293,7 @@ export const OrchestratorToolName = z.enum([
   "issue_save",
   "comment_save",
   "board_query",
-  "worker_list",
+  "role_list",
   "worker_call",
   "worker_prompt",
   "worker_cancel",
@@ -298,7 +334,7 @@ export const ToolInputs = z.strictObject({
   request_thread: RequestThreadInput,
   issue_save: IssueSaveInput,
   comment_save: CommentSaveInput,
-  worker_list: WorkerListInput,
+  role_list: RoleListInput,
   worker_call: WorkerCallInput,
   worker_prompt: WorkerPromptInput,
   worker_cancel: WorkerCancelInput,

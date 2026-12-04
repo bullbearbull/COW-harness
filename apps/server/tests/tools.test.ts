@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExternalMessenger } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import type { ToolCall } from "../src/tools/runner.js";
-import { coordinatorCall, fails, ok, openThread, type Setup, setup } from "./helpers.js";
+import { coordinatorCall, fails, ok, openThread, type Setup, setup, testRole } from "./helpers.js";
 
 const REPO = "acme/app";
 type Call = Omit<ToolCall, "callEventId">;
@@ -196,6 +196,22 @@ describe("decision cards", () => {
     expect(s.repo.merged).toHaveLength(1);
   });
 
+  it("refuses a card whose merge method the project does not allow", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const error = await fails(s, call, "decision_request", {
+      question: "Rebase the export fix?",
+      options: [
+        { label: "Rebase", consequence: "Rebases the pull request.", executes: true },
+        { label: "Wait", consequence: "Leaves it open." },
+      ],
+      recommended: 0,
+      action: { type: "pr.merge", repo: REPO, pr: 1, headSha: "a".repeat(40), method: "rebase" },
+    });
+    expect(error.code).toBe("invalid_input");
+    expect(s.engine.board.listDecisions(call.threadId as string)).toEqual([]);
+  });
+
   it("does not execute when the person picked another option", async () => {
     const s = setup();
     const { call } = await openThread(s);
@@ -312,46 +328,112 @@ describe("worker_call", () => {
     const issueId = await newIssue(s, call);
     const result = await ok(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       branchSlug: "fix-export",
       reason: "It writes code.",
     });
-    expect(result).toMatchObject({ kind: "open", branch: "coder/fix-export", queued: false });
+    expect(result).toMatchObject({
+      kind: "open",
+      branch: "cow/fix-export",
+      model: "test-model",
+      effort: "medium",
+      handoff: false,
+      queued: false,
+    });
     expect(s.workers.started).toEqual([
       expect.objectContaining({
         sessionId: result.sessionId,
         issueId,
         workerId: s.workerId,
+        role: "worker",
+        model: "test-model",
+        effort: "medium",
         directive,
-        branch: "coder/fix-export",
+        branch: "cow/fix-export",
         baseRef: "main",
       }),
     ]);
     expect(s.engine.board.getIssue(issueId)).toMatchObject({
-      branch: "coder/fix-export",
-      branchWorkerId: s.workerId,
+      branch: "cow/fix-export",
       delegateId: s.workerId,
       statusId: "in_progress",
+    });
+    expect(s.engine.board.getSession(result.sessionId as string)).toMatchObject({
+      roleId: "worker",
+      model: "test-model",
+      effort: "medium",
+      writes: true,
     });
     expect(s.engine.board.listComments(issueId).map((comment) => comment.body)).toEqual([
       directive,
     ]);
   });
 
-  it("sends a second call to the same Worker into its open session", async () => {
+  it("uses the project's branch template and a model the call picks", async () => {
+    const base = setup();
+    const project = base.engine.createProject({
+      key: "WEB",
+      name: "Web",
+      ownerId: base.ownerId,
+      settings: { branchTemplate: "fix/<slug>" },
+    });
+    const s = { ...base, projectId: project.id };
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const result = await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      model: "test-model-small",
+      effort: "high",
+      directive,
+      branchSlug: "fix-export",
+      reason: "A small change.",
+    });
+    expect(result).toMatchObject({ branch: "fix/fix-export", model: "test-model-small" });
+    expect(s.workers.started[0]).toMatchObject({ model: "test-model-small", effort: "high" });
+  });
+
+  it("refuses a model or effort outside the role's range", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const base = { issueId, role: "worker", directive, reason: "It writes code." };
+    expect((await fails(s, call, "worker_call", { ...base, model: "other-model" })).code).toBe(
+      "forbidden",
+    );
+    expect((await fails(s, call, "worker_call", { ...base, effort: "max" })).code).toBe(
+      "forbidden",
+    );
+    expect(s.engine.board.listSessions(issueId)).toEqual([]);
+  });
+
+  it("refuses a role that has no Worker", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const error = await fails(s, call, "worker_call", {
+      issueId,
+      role: "search",
+      directive: "Look up the export API.",
+      reason: "It searches.",
+    });
+    expect(error.code).toBe("not_found");
+  });
+
+  it("sends a second call to the same role into its open session", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const issueId = await newIssue(s, call);
     const first = await ok(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       reason: "It writes code.",
     });
     const second = await ok(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive: "Also add a test.",
       reason: "Same Worker.",
     });
@@ -360,44 +442,123 @@ describe("worker_call", () => {
     expect(s.workers.prompted).toEqual([{ sessionId: first.sessionId, text: "Also add a test." }]);
   });
 
-  it("keeps one writing session per issue and lets a reviewer read alongside", async () => {
+  it("does not prompt an open session held by a Worker that no longer has the role", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const meta = { actor: call.agent, trust: "relay" as const, threadId: call.threadId };
+    const replaced = s.engine.board.createActor({
+      kind: "worker",
+      handle: "legacy-coder",
+      displayName: "Old Coder",
+    });
+    const comment = s.engine.board.addComment({ issueId, body: directive }, meta);
+    s.engine.board.createSession(
+      {
+        issueId,
+        workerId: replaced.id,
+        roleId: "worker",
+        model: "test-model",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: comment.id,
+        writes: true,
+        branch: null,
+        state: "active",
+      },
+      meta,
+    );
+    const error = await fails(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "Also add a test.",
+      reason: "Same role.",
+    });
+    expect(error.code).toBe("conflict");
+    expect(s.workers.prompted).toEqual([]);
+    expect(s.engine.board.listComments(issueId)).toHaveLength(1);
+  });
+
+  it("keeps one writing session per issue and lets other roles read alongside", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const issueId = await newIssue(s, call);
     await ok(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       branchSlug: "fix-export",
       reason: "It writes code.",
     });
-    const fixer = s.engine.addWorker({
-      handle: "fixer",
-      displayName: "Fixer",
-      spec: { capabilities: ["code"], branchPrefix: "fixer/", maxConcurrent: 2 },
-    });
-    const second = await fails(s, call, "worker_call", {
+    const otherModel = await fails(s, call, "worker_call", {
       issueId,
-      workerId: fixer.id,
+      role: "worker",
+      model: "test-model-small",
       directive,
-      reason: "A second coder.",
+      reason: "A smaller model.",
     });
-    expect(second).toMatchObject({ code: "conflict", retryable: true });
+    expect(otherModel.code).toBe("conflict");
 
-    const reviewer = s.engine.addWorker({
-      handle: "reviewer",
-      displayName: "Reviewer",
-      spec: { capabilities: ["review"], branchPrefix: "reviewer/", maxConcurrent: 2 },
-    });
-    const review = await ok(s, call, "worker_call", {
+    s.engine.addWorker(testRole("search"));
+    const search = await ok(s, call, "worker_call", {
       issueId,
-      workerId: reviewer.id,
-      directive: "Review the change.",
-      reason: "It reviews.",
+      role: "search",
+      directive: "Find how other apps export.",
+      reason: "It searches.",
     });
-    expect(review).toMatchObject({ kind: "open", branch: null });
-    expect(s.workers.started[1]).toMatchObject({ branch: null, readBranch: "coder/fix-export" });
-    expect(s.engine.board.getIssue(issueId)?.branchWorkerId).toBe(s.workerId);
+    expect(search).toMatchObject({ kind: "open", branch: null, queued: false });
+    expect(s.workers.started[1]).toMatchObject({
+      role: "search",
+      branch: null,
+      readBranch: "cow/fix-export",
+    });
+
+    // 02 R9: explore needs the branch's commits, which are not pushed yet.
+    s.engine.addWorker(testRole("explore"));
+    const explore = await ok(s, call, "worker_call", {
+      issueId,
+      role: "explore",
+      directive: "Review the change.",
+      reason: "It reads code.",
+    });
+    expect(explore).toMatchObject({ kind: "open", queued: true, wait: "first-push" });
+    expect(s.workers.started).toHaveLength(2);
+    expect(s.engine.board.getSession(explore.sessionId as string)?.state).toBe("pending");
+  });
+
+  it("holds the branch after a writing session ends until it is finalized", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const first = await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      branchSlug: "fix-export",
+      reason: "It writes code.",
+    });
+    s.engine.board.setSessionState(first.sessionId as string, "complete", {
+      actor: call.agent,
+      trust: "relay",
+      threadId: call.threadId,
+      projectId: s.projectId,
+    });
+    const next = await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      model: "test-model-small",
+      directive: "Finish the change.",
+      reason: "A smaller model is enough.",
+    });
+    expect(next).toMatchObject({
+      kind: "open",
+      branch: "cow/fix-export",
+      handoff: true,
+      queued: true,
+      wait: "finalization",
+    });
+    expect(s.workers.started).toHaveLength(1);
+    expect(s.engine.board.getIssue(issueId)?.branch).toBe("cow/fix-export");
   });
 
   it("refuses a branch slug that is not lowercase words", async () => {
@@ -406,7 +567,7 @@ describe("worker_call", () => {
     const issueId = await newIssue(s, call);
     const error = await fails(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       branchSlug: "Fix_Export",
       reason: "It writes code.",
@@ -416,22 +577,22 @@ describe("worker_call", () => {
     expect(s.engine.board.listSessions(issueId)).toEqual([]);
   });
 
-  it("queues a call over the Worker's limit", async () => {
+  it("queues a call over the role's limit", async () => {
     const s = setup();
     const { call } = await openThread(s);
-    const solo = s.engine.addWorker({
-      handle: "solo",
-      displayName: "Solo",
-      spec: { capabilities: ["code"], branchPrefix: "solo/", maxConcurrent: 1 },
-    });
+    s.engine.addWorker(
+      testRole("explore", {
+        limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 },
+      }),
+    );
     const one = await newIssue(s, call, "One");
     const two = await newIssue(s, call, "Two");
-    const base = { workerId: solo.id, directive, reason: "Only Worker." };
+    const base = { role: "explore", directive: "Read the code.", reason: "Only reader." };
     expect(await ok(s, call, "worker_call", { ...base, issueId: one })).toMatchObject({
       queued: false,
     });
     const queued = await ok(s, call, "worker_call", { ...base, issueId: two });
-    expect(queued).toMatchObject({ kind: "open", queued: true });
+    expect(queued).toMatchObject({ kind: "open", queued: true, wait: "limit" });
     expect(s.workers.started).toHaveLength(1);
     expect(s.engine.board.getSession(queued.sessionId as string)?.state).toBe("pending");
   });
@@ -443,13 +604,38 @@ describe("worker_call", () => {
     s.workers.failNext = true;
     const error = await fails(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       reason: "It writes code.",
     });
     expect(error.code).toBe("upstream");
     const [session] = s.engine.board.listSessions(issueId);
     expect(session?.state).toBe("error");
+  });
+
+  it("frees the branch for the next call when the Worker cannot start", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    s.workers.failNext = true;
+    await fails(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      branchSlug: "fix-export",
+      reason: "It writes code.",
+    });
+    const [failed] = s.engine.board.listSessions(issueId);
+    expect(failed?.finalizedAt).not.toBeNull();
+    const retry = await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      reason: "Try again.",
+    });
+    expect(retry).toMatchObject({ kind: "open", branch: "cow/fix-export", queued: false });
+    expect(retry).not.toHaveProperty("wait");
+    expect(s.workers.started).toHaveLength(1);
   });
 
   it("keeps the issue unchanged when a keyed call cannot create its session", async () => {
@@ -463,7 +649,7 @@ describe("worker_call", () => {
     });
     const error = await fails(s, call, "worker_call", {
       issueId,
-      workerId: s.workerId,
+      role: "worker",
       directive,
       reason: "It writes code.",
       idempotencyKey: "call-coder",

@@ -5,7 +5,7 @@
  * for any tool definition change, even a compatible addition; training samples
  * use it to pick the tool definitions (06 §2).
  */
-export const PROTOCOL_SCHEMA_VERSION = 1;
+export const PROTOCOL_SCHEMA_VERSION = 2;
 
 export { ALIAS_LETTERS, ALIAS_PATTERN, AliasTable, aliasIdPatterns } from "./aliases.js";
 export {
@@ -27,6 +27,7 @@ export {
   type DecisionRequestIssue,
   DecisionRequestShape,
   GuardedAction,
+  MergeMethod,
 } from "./decisions.js";
 export { EventLogLine } from "./events.js";
 export {
@@ -61,7 +62,20 @@ export {
   ThreadOpen,
   ThreadReport,
 } from "./messages.js";
-export { Activity, ActivityKind, SessionState } from "./session.js";
+export {
+  AssignmentTarget,
+  Effort,
+  ModelAssignment,
+  ModelAssignmentChange,
+  ModelGroup,
+  RoleBudget,
+  RoleEffort,
+  RoleId,
+  RoleLimits,
+  RoleSpec,
+  roleWritesBranch,
+} from "./roles.js";
+export { Activity, ActivityKind, SessionRun, SessionState } from "./session.js";
 export {
   AnyToolResult,
   ErrorCode,
@@ -91,6 +105,8 @@ export {
   RepoBranchVerifyInput,
   ReportInput,
   RequestThreadInput,
+  RoleListInput,
+  RoleListResult,
   ThreadListInput,
   ThreadNoteInput,
   ThreadOpenInput,
@@ -102,7 +118,6 @@ export {
   ToolName,
   WorkerCallInput,
   WorkerCancelInput,
-  WorkerListInput,
   WorkerPromptInput,
 } from "./tools.js";
 export { WorkerCheck, WorkerPatch, WorkerResult, WorkerResultShape } from "./worker-result.js";
