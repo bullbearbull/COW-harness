@@ -45,12 +45,19 @@ secrets/
 # 로컬 데이터: 이벤트 기록 DB와 로그에는 대화 내용이 들어간다
 # ---------------------------------------------------------------
 /data/
+# SQLite는 DB 옆에 -journal, -wal, -shm 파일을 만들고, 여기에도 DB 내용이 들어간다
 *.db
 *.db-journal
+*.db-shm
+*.db-wal
 *.sqlite
-*.sqlite3
+*.sqlite-journal
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
 logs/
 *.log
 
