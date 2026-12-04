@@ -26,6 +26,7 @@ import {
   runLiveDiagnostics,
   saveBenchmark,
 } from "../src/models/diagnostics.js";
+import { PLAN_ADAPTERS } from "../src/models/plans.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -103,15 +104,83 @@ describe("live adapter diagnostics", () => {
   it("marks every unconfigured provider as missing its key without making a request", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     const rows = await runLiveDiagnostics({ env: {}, fetch });
-    expect(rows).toHaveLength(18);
+    expect(rows).toHaveLength(42);
     expect(new Set(rows.map(({ provider }) => provider))).toEqual(
-      new Set(["anthropic", "zai", "minimax", "stepfun", "qwencloud", "openai-compatible"]),
+      new Set([
+        "anthropic",
+        "zai",
+        "minimax",
+        "stepfun",
+        "qwencloud",
+        "openai-compatible",
+        ...Object.keys(PLAN_ADAPTERS),
+      ]),
     );
-    expect(rows.every((row) => row.status === "건너뜀(키 없음)" && row.latencyMs === null)).toBe(
-      true,
-    );
+    expect(
+      rows.every(
+        (row) =>
+          row.status ===
+            (Object.hasOwn(PLAN_ADAPTERS, row.provider) ? "비활성" : "건너뜀(키 없음)") &&
+          row.latencyMs === null,
+      ),
+    ).toBe(true);
     expect(fetch).not.toHaveBeenCalled();
     expect(liveExitCode(rows)).toBe(0);
+  });
+
+  it.each(Object.values(PLAN_ADAPTERS))(
+    "keeps $id off even with a key and only probes the selected enabled preset",
+    async ({ id, plan, apiKeyEnv, defaultBaseURL, protocol }) => {
+      if (!plan || !apiKeyEnv) throw new Error("Missing plan fixture");
+      const key = plan.id === "qwen-token-plan" ? `sk-sp-${randomUUID()}` : randomUUID();
+      const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+        Response.json({ error: { message: "Synthetic rejection." } }, { status: 403 }),
+      );
+      const disabled = await runLiveDiagnostics({ adapter: id, env: { [apiKeyEnv]: key }, fetch });
+      expect(disabled).toHaveLength(3);
+      expect(disabled.every((row) => row.status === "비활성" && row.latencyMs === null)).toBe(true);
+      expect(formatLiveRows(disabled)).toContain("비활성");
+      expect(liveExitCode(disabled)).toBe(0);
+      expect(fetch).not.toHaveBeenCalled();
+      const keyless = await runLiveDiagnostics({
+        adapter: id,
+        env: { COW_PLAN_PRESETS_ENABLED: plan.id },
+        fetch,
+      });
+      expect(keyless.every((row) => row.status === "건너뜀(키 없음)")).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+      const enabled = await runLiveDiagnostics({
+        adapter: id,
+        env: { COW_PLAN_PRESETS_ENABLED: plan.id, [apiKeyEnv]: key },
+        fetch,
+      });
+      expect(enabled).toHaveLength(3);
+      expect(enabled.every((row) => row.provider === id && row.status === "fail")).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      const expectedURL = `${defaultBaseURL}${protocol === "anthropic" ? "/messages" : "/chat/completions"}`;
+      expect(fetch.mock.calls.map(([input]) => String(input))).toEqual(
+        Array.from({ length: 3 }, () => expectedURL),
+      );
+      expect(formatLiveRows(enabled)).not.toContain(key);
+    },
+  );
+
+  it("masks a disabled plan key in a PAYGO diagnostic label without fetching", async () => {
+    const key = randomUUID();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const rows = await runLiveDiagnostics({
+      adapter: "zai",
+      env: { MINIMAX_M_PLAN_API_KEY: key, COW_ADAPTER_LIVE_ZAI_MODEL: `model-${key}` },
+      fetch,
+    });
+    expect(rows).toMatchObject(
+      Array.from({ length: 3 }, () => ({
+        model: "–",
+        status: "건너뜀(키 없음)",
+      })),
+    );
+    expect(formatLiveRows(rows)).not.toContain(key);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it.each(["equal to", "containing"] as const)(

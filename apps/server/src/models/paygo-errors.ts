@@ -4,6 +4,7 @@ import type { PaygoProvider } from "./paygo.js";
 
 const REASONS = {
   auth: { kind: "auth", message: "The provider rejected the API key or its permissions." },
+  entitlement: { kind: "request", message: "The subscription does not authorize this request." },
   balance: { kind: "request", message: "The provider reports insufficient balance or credits." },
   quota: { kind: "request", message: "The provider reports that the usage quota is exhausted." },
   context: { kind: "request", message: "The model input exceeds the provider's context length." },
@@ -67,6 +68,79 @@ export class PaygoFailure extends APICallError {
   }
 }
 
+/** A non-retryable subscription usage limit, distinct from provider rate limiting. */
+export class PlanQuotaFailure extends APICallError {
+  readonly kind = "plan_quota" as const;
+  readonly resetAt?: string;
+
+  constructor(statusCode: number, resetAt?: string) {
+    super({
+      message: "The subscription plan usage quota is exhausted.",
+      statusCode,
+      url: "",
+      requestBodyValues: {},
+      isRetryable: false,
+    });
+    if (resetAt !== undefined) this.resetAt = resetAt;
+  }
+}
+
+function planCode(payload: unknown): string {
+  const body = object(payload);
+  const error = object(body.error);
+  const raw = error.code ?? body.code ?? object(body.base_resp).status_code ?? error.type;
+  return typeof raw === "string" || typeof raw === "number" ? String(raw) : "";
+}
+
+function planNonQuotaReason(provider: PaygoProvider, payload: unknown): Reason | undefined {
+  const code = planCode(payload);
+  if (provider === "zai" && ["1309", "1311", "1313", "1314", "1315"].includes(code))
+    return "entitlement";
+  if (provider === "minimax") {
+    if (code === "2062") return "rate"; // This applies to generation, not account/usage requests.
+    if (code === "2057") return "auth";
+    if (["2061", "2068", "2069"].includes(code)) return "entitlement";
+  }
+  return undefined;
+}
+
+function planQuota(
+  provider: PaygoProvider,
+  status: number,
+  payload: unknown,
+): PlanQuotaFailure | undefined {
+  const body = object(payload);
+  const error = object(body.error);
+  const code = planCode(payload);
+  if (
+    provider === "zai" &&
+    status === 429 &&
+    ["1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321"].includes(code)
+  ) {
+    // The error table documents reset time in the message but not a timezone
+    // contract. Accept only an unambiguous, explicitly offset timestamp.
+    const message = error.message ?? body.message;
+    const stamp =
+      typeof message === "string"
+        ? /reset(?:s)? at[: ]+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2}))(?![A-Za-z0-9:])/i.exec(
+            message,
+          )?.[1]
+        : undefined;
+    const time = stamp === undefined ? NaN : Date.parse(stamp);
+    return new PlanQuotaFailure(
+      status,
+      Number.isNaN(time) ? undefined : new Date(time).toISOString(),
+    );
+  }
+  if (provider === "qwencloud" && status === 429 && code === "insufficient_quota")
+    return new PlanQuotaFailure(status);
+  if (provider === "minimax" && (code === "2056" || code === "2067"))
+    return new PlanQuotaFailure(status);
+  // StepFun's public HTTP 402 means balance/insufficient funds, not a
+  // documented subscription-quota response. It must not be relabeled.
+  return undefined;
+}
+
 const MAX_INSPECTION_BYTES = 64 * 1024;
 const SKIP_INSPECTION = Symbol("skip inspection");
 
@@ -107,6 +181,7 @@ async function inspectBody(response: Response): Promise<unknown> {
 export async function checkPaygoResponse(
   provider: PaygoProvider,
   response: Response,
+  subscription = false,
 ): Promise<Response> {
   const inspect =
     !response.ok ||
@@ -115,7 +190,10 @@ export async function checkPaygoResponse(
   const payload = await inspectBody(response);
   if (payload === SKIP_INSPECTION) return response;
   const status = response.status;
+  const quota = subscription ? planQuota(provider, status, payload) : undefined;
+  if (quota !== undefined) throw quota;
   const reason =
+    (subscription ? planNonQuotaReason(provider, payload) : undefined) ??
     vendorReason(provider, payload) ??
     (status === 401 || status === 403
       ? "auth"

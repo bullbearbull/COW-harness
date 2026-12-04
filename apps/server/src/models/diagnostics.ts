@@ -6,6 +6,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText, jsonSchema, streamText, tool } from "ai";
 import { getAdapter, providerBaseURL } from "./adapters.js";
 import type { ModelEntry } from "./connector.js";
+import { enabledPlanPresets, PLAN_ADAPTERS, type PlanPreset, planModels } from "./plans.js";
 import { ModelConfig, modelCatalog } from "./providers.js";
 
 type Model = ModelEntry["model"];
@@ -13,7 +14,7 @@ type Env = Readonly<Record<string, string | undefined>>;
 
 export const DIAGNOSTIC_SCENARIOS = ["text", "tool", "stream"] as const;
 type Scenario = (typeof DIAGNOSTIC_SCENARIOS)[number];
-type Status = "pass" | "fail" | "건너뜀(키 없음)";
+type Status = "pass" | "fail" | "건너뜀(키 없음)" | "비활성";
 
 const MAX_RUNS = 100;
 const TIMEOUT_MS = 30_000;
@@ -56,6 +57,24 @@ const LIVE_DEFAULTS = [
     modelEnv: "COW_ADAPTER_LIVE_OPENAI_MODEL",
   },
 ] as const;
+
+type LivePreset = {
+  adapter: string;
+  model: string;
+  keyEnv: string;
+  modelEnv?: string;
+  plan?: PlanPreset;
+};
+
+const LIVE_PRESETS: readonly LivePreset[] = [
+  ...LIVE_DEFAULTS,
+  ...Object.values(PLAN_ADAPTERS).flatMap(({ id, plan, apiKeyEnv }) => {
+    const model = plan === undefined ? undefined : planModels(plan.id)[0];
+    return plan !== undefined && apiKeyEnv !== undefined && model !== undefined
+      ? [{ adapter: id, model, keyEnv: apiKeyEnv, plan }]
+      : [];
+  }),
+];
 
 export class DiagnosticsInputError extends Error {}
 
@@ -195,15 +214,24 @@ export async function runLiveDiagnostics({
   adapter,
   now,
 }: LiveOptions): Promise<LiveRow[]> {
-  const selected = LIVE_DEFAULTS.filter(
+  const selected = LIVE_PRESETS.filter(
     (entry) =>
       adapter === undefined ||
       entry.adapter === adapter ||
-      `${entry.adapter}-anthropic` === adapter,
+      (entry.plan === undefined && `${entry.adapter}-anthropic` === adapter),
   );
   if (selected.length === 0 || (adapter !== undefined && !getAdapter(adapter)))
     throw new DiagnosticsInputError("Choose a documented remote adapter preset.");
-  const liveKeys = LIVE_DEFAULTS.flatMap(({ keyEnv }) => {
+  let enabled: ReturnType<typeof enabledPlanPresets>;
+  try {
+    enabled = enabledPlanPresets(env);
+  } catch (error) {
+    // The shared parser uses fixed public IDs, never the raw setting.
+    throw new DiagnosticsInputError(
+      error instanceof Error ? error.message : "Invalid plan setting.",
+    );
+  }
+  const liveKeys = LIVE_PRESETS.flatMap(({ keyEnv }) => {
     const key = env[keyEnv]?.trim();
     return key ? [key] : [];
   });
@@ -211,17 +239,18 @@ export async function runLiveDiagnostics({
   for (const entry of selected) {
     const id = adapter ?? entry.adapter;
     const key = env[entry.keyEnv]?.trim();
-    const modelId = env[entry.modelEnv] ?? entry.model;
+    const modelId = (entry.modelEnv === undefined ? undefined : env[entry.modelEnv]) ?? entry.model;
     const configured =
       validModel(modelId) && !liveKeys.some((liveKey) => modelId.includes(liveKey));
     const display = configured ? modelId : "–";
-    if (!key) {
+    const disabled = entry.plan !== undefined && !enabled.has(entry.plan.id);
+    if (disabled || !key) {
       for (const scenario of DIAGNOSTIC_SCENARIOS)
         rows.push({
           provider: id,
           model: display,
           scenario,
-          status: "건너뜀(키 없음)",
+          status: disabled ? "비활성" : "건너뜀(키 없음)",
           latencyMs: null,
         });
       continue;
@@ -237,7 +266,7 @@ export async function runLiveDiagnostics({
             ? { baseURL: env.COW_ADAPTER_LIVE_OPENAI_BASE_URL, apiKeyEnv: entry.keyEnv }
             : {}),
         });
-        model = modelCatalog({ live: config }, { env: { [entry.keyEnv]: key }, fetch }).live?.model;
+        model = modelCatalog({ live: config }, { env, fetch }).live?.model;
       } catch {
         // Never print parse errors or transport diagnostics containing configuration.
       }

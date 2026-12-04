@@ -15,8 +15,16 @@ import {
   missingProviderKeyError,
   readModelKey,
 } from "./credentials.js";
-import { effortMap, validatePaygoConfig } from "./paygo.js";
+import { effortMap, standardCredentialEnv, validatePaygoConfig } from "./paygo.js";
 import { paygoModel } from "./paygo-model.js";
+import {
+  acceptsPlanKey,
+  enabledPlanPresets,
+  isPlanCredentialEnv,
+  type PlanId,
+  PlanPresetDisabled,
+  validatePlanModel,
+} from "./plans.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -64,6 +72,7 @@ export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConf
 export interface ProviderCredentialStatus {
   envName: string;
   present: boolean;
+  plan?: { id: PlanId; termsURL: string; enabled: boolean };
 }
 
 /** The same variable selection as the catalog, projected to names and booleans only. */
@@ -71,16 +80,27 @@ export function providerCredentialStatus(
   configs: Readonly<Record<string, ModelConfig>>,
   env: CredentialEnvironment = process.env,
 ): ProviderCredentialStatus[] {
-  const names = new Set<string>();
+  const names = new Map<string, ProviderCredentialStatus["plan"]>();
+  const enabled = enabledPlanPresets(env);
   for (const config of Object.values(configs)) {
     const adapter = getAdapter("adapter" in config ? config.adapter : config.provider);
     const envName = config.apiKeyEnv ?? adapter?.apiKeyEnv;
-    if (envName !== undefined && credentialEnvError(envName) === undefined) names.add(envName);
+    if (envName === undefined || credentialEnvError(envName) !== undefined) continue;
+    const plan = adapter?.plan;
+    names.set(
+      envName,
+      plan === undefined
+        ? names.get(envName)
+        : { id: plan.id, termsURL: plan.termsURL, enabled: enabled.has(plan.id) },
+    );
   }
-  return [...names].sort().map((envName) => ({
-    envName,
-    present: readModelKey(envName, env) !== undefined,
-  }));
+  return [...names]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([envName, plan]) => ({
+      envName,
+      present: readModelKey(envName, env) !== undefined,
+      ...(plan === undefined ? {} : { plan }),
+    }));
 }
 
 /** Legacy generic endpoints remain local only when they have no named key. */
@@ -98,8 +118,12 @@ export function modelCatalog(
   configs: Record<string, ModelConfig>,
   options: CatalogOptions = {},
 ): ModelCatalog {
+  const enabled = enabledPlanPresets(options.env ?? process.env);
   return Object.fromEntries(
-    Object.entries(configs).map(([name, config]) => [name, modelEntry(name, config, options)]),
+    Object.entries(configs).map(([name, config]) => [
+      name,
+      modelEntry(name, config, options, enabled),
+    ]),
   );
 }
 
@@ -107,18 +131,37 @@ function modelEntry(
   name: string,
   config: ModelConfig,
   { env = process.env, fetch: customFetch }: CatalogOptions,
+  enabled: ReadonlySet<PlanId>,
 ): ModelEntry {
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
   if (adapter === undefined) throw new Error(`Model "${name}" has an unknown adapter.`);
   validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
+  const plan = adapter.plan;
+  if (plan !== undefined) validatePlanModel(plan, modelId);
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = isLocalModelConfig(config);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
   if (keyEnv !== undefined) {
     const error = credentialEnvError(keyEnv);
     if (error !== undefined) throw new Error(error);
+  }
+  if (plan === undefined && keyEnv !== undefined && isPlanCredentialEnv(keyEnv)) {
+    throw new Error(
+      "A subscription key variable is reserved for its fixed plan preset. " +
+        "For custom COW_MODELS adapters, move the credential to a different server environment variable, update apiKeyEnv, and recreate the server.",
+    );
+  }
+  if (plan !== undefined && !enabled.has(plan.id)) {
+    return {
+      adapter: adapter.id,
+      local: false,
+      plan,
+      effort: false,
+      model: unavailableModel(`${adapter.id}.chat`, modelId, () => new PlanPresetDisabled(plan)),
+      unavailableReason: "plan_preset_disabled",
+    };
   }
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
 
@@ -129,6 +172,15 @@ function modelEntry(
   if (keyEnv !== undefined && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
 
   const apiKey = readModelKey(keyEnv, env);
+  if (plan !== undefined && apiKey !== undefined && !acceptsPlanKey(plan, apiKey))
+    throw new Error("The configured credential does not match this plan’s documented key prefix.");
+  if (
+    plan !== undefined &&
+    apiKey !== undefined &&
+    apiKey === readModelKey(standardCredentialEnv(plan.provider), env)
+  )
+    throw new Error("A subscription plan and pay-as-you-go must use different credentials.");
+  const dialect = adapter.paygo ?? plan?.provider;
   const showOrigin =
     local && (apiKey === undefined || !base.origin.toLowerCase().includes(apiKey.toLowerCase()));
   const metadata = {
@@ -136,17 +188,21 @@ function modelEntry(
     local,
     ...(showOrigin ? { localOrigin: base.origin } : {}),
     ...(keyEnv === undefined ? {} : { credentialEnvName: keyEnv }),
+    ...(plan === undefined ? {} : { plan }),
     effort:
-      adapter.paygo === undefined
+      dialect === undefined
         ? (config.effort ?? adapter.capabilities.reasoningEffort)
-        : config.effort !== false &&
-          effortMap(adapter.paygo, adapter.protocol, modelId) !== undefined,
+        : config.effort !== false && effortMap(dialect, adapter.protocol, modelId) !== undefined,
     ...(config.price === undefined ? {} : { price: config.price }),
   };
   if (keyEnv !== undefined && apiKey === undefined) {
     return {
       ...metadata,
-      model: missingKeyModel(legacyCompatible ? config.name : adapter.id, modelId),
+      model: unavailableModel(
+        legacyCompatible ? config.name : adapter.id,
+        modelId,
+        missingProviderKeyError,
+      ),
       unavailableReason: "missing_api_key",
     };
   }
@@ -161,12 +217,12 @@ function modelEntry(
     }
     return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
   };
-  if (adapter.paygo !== undefined && apiKey !== undefined) {
+  if (dialect !== undefined && apiKey !== undefined) {
     return {
       ...metadata,
       ...paygoModel({
         adapter,
-        provider: adapter.paygo,
+        provider: dialect,
         modelId,
         baseURL,
         apiKey,
@@ -193,11 +249,14 @@ function modelEntry(
   };
 }
 
-// Missing credentials never construct a live SDK provider. Direct SDK callers
-// as well as the engine's connector fail locally for generation and streaming.
-function missingKeyModel(provider: string, modelId: string): ModelEntry["model"] {
+// No SDK provider or URL is needed when this model cannot authenticate.
+function unavailableModel(
+  provider: string,
+  modelId: string,
+  unavailable: () => Error,
+): ModelEntry["model"] {
   const refuse = async (): Promise<never> => {
-    throw missingProviderKeyError();
+    throw unavailable();
   };
   return {
     specificationVersion: "v4",
