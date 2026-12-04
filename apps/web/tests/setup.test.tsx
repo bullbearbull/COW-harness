@@ -14,6 +14,7 @@ const MODELS: CatalogModel[] = [
 ];
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
   sessionStorage.clear();
   sessionStorage.setItem(
     "cow.connection",
@@ -29,10 +30,16 @@ function fake(setup: SetupStatus) {
     : ["coordinator", "orchestrator"];
   let assignments: AssignmentRow[] = targets.map((target) => ({
     target,
-    model: target === "worker" && !setup.steps.assignments ? "Missing" : "Example",
+    model:
+      (target === "coordinator" && !setup.steps.assignments) ||
+      (target === "worker" && !setup.workerAssignmentReady)
+        ? "Missing"
+        : "Example",
     effort: null,
     effortSupported: false,
-    registered: target !== "worker" || setup.steps.assignments,
+    registered:
+      (target !== "coordinator" || setup.steps.assignments) &&
+      (target !== "worker" || setup.workerAssignmentReady),
     changedBy: null,
     changedAt: null,
   }));
@@ -76,11 +83,26 @@ function fake(setup: SetupStatus) {
         assignments = assignments.map((row) =>
           row.target === change.target ? { ...row, registered: true, model: change.model } : row,
         );
-        update({ assignments: assignments.every(({ registered }) => registered) });
+        update(
+          {
+            assignments: assignments
+              .filter(({ target }) => target !== "worker")
+              .every(({ registered }) => registered),
+          },
+          {
+            workerAssignmentReady: assignments.some(
+              ({ target, registered }) => target === "worker" && registered,
+            ),
+          },
+        );
       }
       return Response.json({ assignments });
     }
     if (path === `${PROJECT_API}/threads`) return Response.json({ threads: [] });
+    if (path === `${PROJECT_API}/issues`) return Response.json({ issues: [], nextCursor: null });
+    if (path === `${PROJECT_API}/teams`) return Response.json({ teams: [], nextCursor: null });
+    if (path === `${PROJECT_API}/model-groups`) return Response.json({ groups: [] });
+    if (path === `${PROJECT_API}/provider-accounts`) return Response.json({ accounts: [] });
     if (path === `${PROJECT_API}/events`) return new Response(new ReadableStream());
     return new Response(null, { status: 404 });
   });
@@ -160,31 +182,50 @@ it("shows only credential status, rechecks it, and reuses the Role assignment ed
   server.makeProviderPresent();
   await user.click(screen.getByRole("button", { name: "Check again" }));
   expect(await screen.findByRole("heading", { name: "Role assignments" })).toBeTruthy();
-  await user.selectOptions(await screen.findByLabelText("Model for worker"), "Second");
-  await user.click(screen.getByRole("button", { name: "Save worker" }));
+  await user.selectOptions(await screen.findByLabelText("Model for coordinator"), "Second");
+  await user.click(screen.getByRole("button", { name: "Save coordinator" }));
   expect(server.fetchImpl).toHaveBeenCalledWith(
     `${PROJECT_API}/model-assignments`,
     expect.objectContaining({
       method: "POST",
-      body: '{"change":{"scope":"one","target":"worker","model":"Second"}}',
+      body: '{"change":{"scope":"one","target":"coordinator","model":"Second"}}',
     }),
   );
   expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
 });
 
-it("keeps setup incomplete and shows server-registration guidance when there is no Worker role", async () => {
+it("allows Board without a Worker role and links the advisory to Models settings", async () => {
   const server = fake({
     ...COMPLETE_SETUP,
     workerRoleConfigured: false,
+    workerAssignmentReady: false,
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "First-run setup" })).toBeNull();
+  expect(screen.getByText(/사용 가능한 Worker 모델이 배정되지 않았습니다/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Board" }));
+  expect(await screen.findByText("No issues match the selected filters.")).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "Models 설정으로 이동" }));
+  expect(await screen.findByRole("heading", { name: "Assignments" })).toBeTruthy();
+  expect(screen.queryByLabelText("Model for worker")).toBeNull();
+  expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "POST")).toBe(false);
+});
+
+it("still gates the workspace when a Coordinator model is unavailable", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    workerRoleConfigured: false,
+    workerAssignmentReady: false,
     steps: { ...COMPLETE_SETUP.steps, assignments: false },
     nextStep: "assignments",
   });
   render(<App fetchImpl={server.fetchImpl} />);
   expect(await screen.findByText(/Worker role configuration required/)).toBeTruthy();
   expect(screen.getByText("Engine.addWorker")).toBeTruthy();
-  expect(screen.queryByLabelText("Model for worker")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
-  expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "POST")).toBe(false);
 });
 
 it("opens the existing workspace without the wizard when setup is complete", async () => {

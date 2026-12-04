@@ -348,6 +348,13 @@ export class Engine {
 
   postChat(projectId: string, personId: string, text: string): MessageEnvelope {
     const project = this.requireMember(projectId, personId);
+    const { model } = this.assignments.forTurn(project.id, "coordinator");
+    if (!this.connector.isAvailable(model)) {
+      throw new ToolFailure(
+        "conflict",
+        "Coordinator 모델 사용 불가(키 설정 필요). 서버 환경 변수에 키를 설정하고 재시작하거나 Models에서 사용 가능한 모델을 선택하세요.",
+      );
+    }
     return this.messages.post({
       projectId: project.id,
       from: { kind: "human", id: personId },

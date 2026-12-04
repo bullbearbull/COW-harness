@@ -17,6 +17,7 @@ import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
+const MODEL_SETTINGS_FRAGMENT = "#model-settings";
 
 interface ConnectionState {
   connection: Connection | null;
@@ -94,8 +95,13 @@ function ConnectedWorkspace(props: WorkspaceProps) {
   const api = useMemo(() => new BoardClient(connection, fetchImpl), [connection, fetchImpl]);
   return (
     <SetupGate api={api} onDisconnect={onDisconnect}>
-      {(repositoryDeferred) => (
-        <Workspace {...props} api={api} repositoryDeferred={repositoryDeferred} />
+      {({ repositoryDeferred, workerAssignmentReady }) => (
+        <Workspace
+          {...props}
+          api={api}
+          repositoryDeferred={repositoryDeferred}
+          initialWorkerReady={workerAssignmentReady}
+        />
       )}
     </SetupGate>
   );
@@ -107,15 +113,23 @@ function Workspace({
   onDisconnect,
   api,
   repositoryDeferred,
-}: WorkspaceProps & { api: BoardClient; repositoryDeferred: boolean }) {
+  initialWorkerReady,
+}: WorkspaceProps & {
+  api: BoardClient;
+  repositoryDeferred: boolean;
+  initialWorkerReady: boolean;
+}) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [showModels, setShowModels] = useState(false);
+  const [showModels, setShowModels] = useState(
+    () => window.location.hash === MODEL_SETTINGS_FRAGMENT,
+  );
   const [assignmentRevision, setAssignmentRevision] = useState(0);
+  const [workerReady, setWorkerReady] = useState(initialWorkerReady);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
   const [boardRevision, setBoardRevision] = useState(0);
@@ -192,6 +206,35 @@ function Workspace({
     };
   }, [api, connection, fetchImpl]);
 
+  useEffect(() => {
+    const handleFragment = () => setShowModels(window.location.hash === MODEL_SETTINGS_FRAGMENT);
+    window.addEventListener("hashchange", handleFragment);
+    return () => window.removeEventListener("hashchange", handleFragment);
+  }, []);
+
+  function selectWorkspaceView(view: string | null) {
+    setShowModels(false);
+    setSelected(view);
+    if (window.location.hash === MODEL_SETTINGS_FRAGMENT) {
+      const { pathname, search } = window.location;
+      window.history.replaceState(window.history.state, "", pathname + search);
+    }
+  }
+
+  useEffect(() => {
+    if (assignmentRevision === 0) return;
+    const controller = new AbortController();
+    void api
+      .setupStatus(controller.signal)
+      .then(({ workerAssignmentReady }) => {
+        if (!controller.signal.aborted) setWorkerReady(workerAssignmentReady);
+      })
+      .catch(() => {
+        // A refresh failure does not close the workspace or erase the last known status.
+      });
+    return () => controller.abort();
+  }, [api, assignmentRevision]);
+
   return (
     <>
       <header>
@@ -205,25 +248,25 @@ function Workspace({
         </button>
       </header>
       {repositoryDeferred && <RepositoryDeferredNotice />}
+      {!workerReady && (
+        <p role="note" lang="ko">
+          사용 가능한 Worker 모델이 배정되지 않았습니다.{" "}
+          <a href={MODEL_SETTINGS_FRAGMENT}>Models 설정으로 이동</a>
+        </p>
+      )}
       <div className="workspace">
         <nav aria-label="Threads">
           <button
             type="button"
             aria-pressed={!showModels && selected === null}
-            onClick={() => {
-              setShowModels(false);
-              setSelected(null);
-            }}
+            onClick={() => selectWorkspaceView(null)}
           >
             Project chat
           </button>
           <button
             type="button"
             aria-pressed={!showModels && selected === "board"}
-            onClick={() => {
-              setShowModels(false);
-              setSelected("board");
-            }}
+            onClick={() => selectWorkspaceView("board")}
           >
             Board
           </button>
@@ -238,10 +281,7 @@ function Workspace({
                 <button
                   type="button"
                   aria-pressed={!showModels && selected === thread.id}
-                  onClick={() => {
-                    setShowModels(false);
-                    setSelected(thread.id);
-                  }}
+                  onClick={() => selectWorkspaceView(thread.id)}
                 >
                   {thread.title} ({thread.status})
                 </button>
@@ -249,7 +289,7 @@ function Workspace({
             ))}
           </ul>
         </nav>
-        <main>
+        <main id="model-settings">
           {showModels ? (
             <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
           ) : selected === null ? (

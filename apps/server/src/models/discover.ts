@@ -37,6 +37,7 @@ interface DiscoverOptions {
 function discoveryKey(
   adapter: ProviderAdapter,
   baseURL: string | undefined,
+  base: URL,
   { apiKey, apiKeyEnv, env = process.env }: DiscoverOptions,
 ): string | undefined {
   if (adapter.paygo !== undefined) {
@@ -49,6 +50,16 @@ function discoveryKey(
         `The ${adapter.id} preset requires its fixed API address and ${adapter.apiKeyEnv}.`,
       );
     }
+  }
+  // A server-wide default credential belongs to the preset's official origin.
+  // A caller that deliberately chooses another origin must supply its own key.
+  if (
+    apiKey === undefined &&
+    apiKeyEnv === undefined &&
+    adapter.apiKeyEnv !== undefined &&
+    base.origin !== providerBaseURL(adapter.defaultBaseURL)?.origin
+  ) {
+    throw new ToolFailure("forbidden", "An explicit provider key is required for this API origin.");
   }
   const keyEnv = apiKeyEnv ?? adapter.apiKeyEnv;
   if (keyEnv !== undefined) {
@@ -82,7 +93,7 @@ export async function discoverModels(
   if (adapter.modelsPath === null)
     throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
 
-  const key = discoveryKey(adapter, baseURL, options);
+  const key = discoveryKey(adapter, baseURL, base, options);
   const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
   if (endpoint === null) throw unavailable();
   if (key !== undefined && !permitsProviderKey(endpoint))

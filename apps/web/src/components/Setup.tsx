@@ -30,7 +30,7 @@ export function SetupGate({
 }: {
   api: ApiClient;
   onDisconnect: () => void;
-  children: (repositoryDeferred: boolean) => ReactNode;
+  children: (setup: SetupStatus) => ReactNode;
 }) {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [error, setError] = useState("");
@@ -57,7 +57,7 @@ export function SetupGate({
     return () => request.current?.abort();
   }, [reload]);
 
-  if (status?.nextStep === null) return children(status.repositoryDeferred);
+  if (status?.nextStep === null) return children(status);
   return (
     <>
       <header>

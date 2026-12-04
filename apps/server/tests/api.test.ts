@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
-import { ok, openThread, type Setup, setup } from "./helpers.js";
+import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
 
 const TOKEN = "owner-token-0123456789abcdef";
 const OTHER_TOKEN = "other-token-0123456789abcdef";
@@ -114,6 +115,71 @@ describe("HTTP API", () => {
     });
     expect(extra.status).toBe(400);
   });
+
+  it.each(["default", "saved"] as const)(
+    "rejects project chat before persistence when the %s Coordinator credential is missing",
+    async (source) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const { model, prompts } = scriptedModel([]);
+      const s = setup({
+        models: {
+          ready: { model },
+          ...modelCatalog(
+            { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+            { env: {}, fetch },
+          ),
+        },
+        defaults: {
+          coordinator: source === "default" ? "missing" : "ready",
+          orchestrator: "ready",
+        },
+      });
+      try {
+        if (source === "saved") {
+          s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+            scope: "one",
+            target: "coordinator",
+            model: "missing",
+          });
+        }
+        const query = { projectId: s.projectId };
+        const prior = s.engine.log.list(query);
+        const app = api(s);
+        const path = `/api/projects/${s.projectId}/chat`;
+        const post = () =>
+          app.request(path, {
+            method: "POST",
+            headers: headers(),
+            body: JSON.stringify({ text: "Please review." }),
+          });
+        const refused = await post();
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({
+          error: {
+            code: "conflict",
+            message: expect.stringContaining("Coordinator 모델 사용 불가(키 설정 필요)"),
+          },
+        });
+        await s.engine.idle();
+        expect(s.engine.log.list(query)).toEqual(prior);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(prompts).toHaveLength(0);
+        s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+          scope: "one",
+          target: "coordinator",
+          model: "ready",
+        });
+        const accepted = await post();
+        expect(accepted.status).toBe(201);
+        expect(await accepted.json()).toMatchObject({ messageId: expect.any(String) });
+        await s.engine.idle();
+        expect(s.engine.log.list({ ...query, types: ["message.chat.message"] })).toHaveLength(1);
+        expect(prompts).toHaveLength(1);
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
 
   it("reads the catalog and applies model assignments at every scope", async () => {
     const s = setup();

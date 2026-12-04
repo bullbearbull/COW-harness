@@ -13,5 +13,6 @@ export interface SetupStatus {
   repository: RepositorySettings | null;
   repositoryDeferred: boolean;
   workerRoleConfigured: boolean;
+  workerAssignmentReady: boolean;
   providers: { envName: string; present: boolean }[];
 }
