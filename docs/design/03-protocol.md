@@ -1,0 +1,211 @@
+# 메시지와 도구
+
+이 문서의 타입은 TypeScript로 적는다. 구현에서는 `packages/protocol`의 zod 스키마가 원본이 되고, 이 문서의 타입과 JSON Schema가 거기서 나온다.
+
+## 1. 식별자와 공통 타입
+
+식별자는 종류 접두어와 ULID를 붙인 문자열이다. ULID라서 만든 순서대로 정렬된다.
+
+| 접두어 | 대상 |
+| --- | --- |
+| `prj_` | 프로젝트 |
+| `act_` | 행위자(사람, Coordinator, Orchestrator, Worker) |
+| `thr_` | 스레드 |
+| `iss_` | 이슈. 화면에는 `<프로젝트 키>-<번호>`로 보인다 |
+| `cmt_` | 댓글 |
+| `ses_` | 에이전트 세션 |
+| `acv_` | 활동 |
+| `dec_` | 결정 카드 |
+| `evt_` | 이벤트(메시지 포함) |
+
+```ts
+type Id = string;
+
+type ActorKind = "human" | "coordinator" | "orchestrator" | "worker" | "system";
+interface ActorRef { kind: ActorKind; id: Id }
+
+// 02-architecture.md 4절. 엔진이 붙이고, 보낸 쪽이 적은 값은 무시한다.
+type Trust = "principal" | "cited" | "relay" | "external";
+
+interface OutputRef {
+  kind: "pr" | "issue" | "file" | "doc" | "link";
+  ref: string;   // URL, 이슈 id, 파일 경로
+  title?: string;
+}
+```
+
+## 2. 메시지 봉투
+
+계층 사이의 모든 메시지는 같은 봉투에 담겨 이벤트 기록에 들어간다.
+
+```ts
+interface Envelope<K extends MessageKind = MessageKind> {
+  id: Id;               // evt_…
+  ts: string;           // ISO-8601, UTC
+  projectId: Id;
+  threadId?: Id;
+  from: ActorRef;
+  to: ActorRef;
+  kind: K;
+  body: BodyOf<K>;
+  trust: Trust;         // 엔진이 붙인다
+  cites?: Cite[];       // 첨부한 사람 원문
+  replyTo?: Id;
+  causedBy?: Id;        // 이 메시지를 낳은 이벤트
+}
+
+// 에이전트는 메시지 id만 넘기고, 엔진이 원문을 복사해 넣는다.
+// 사람이 쓴 메시지가 아니면 첨부가 거부된다.
+interface Cite { messageId: Id; author: ActorRef; ts: string; text: string }
+```
+
+## 3. 메시지 종류
+
+| `kind` | 방향 | 본문 |
+| --- | --- | --- |
+| `chat.message` | 사람 ↔ Coordinator | `{ text, outputs? }` |
+| `thread.open` | Coordinator → 엔진 (새 스레드와 Orchestrator를 만든다) | `{ title, goal, constraints? }` + `cites` |
+| `thread.note` | Coordinator → Orchestrator, Orchestrator ↔ Orchestrator | `{ text }` + `cites?` |
+| `thread.report` | Orchestrator → Coordinator | `{ outcome, summary, outputs }` |
+| `thread.request` | Orchestrator → Coordinator | `{ text }` + `cites?` (새 스레드 요청 등) |
+| `thread.message` | Orchestrator ↔ 사람 (스레드 안) | `{ text, outputs? }` |
+| `checklist.update` | Orchestrator → 사람 | `{ title, steps }` |
+| `decision.request` | Orchestrator → 사람 | `DecisionRequest` |
+| `decision.answer` | 사람 → Orchestrator | `{ decisionId, chosen }` |
+| `decision.close` | Orchestrator → 사람 | `{ decisionId, reason }` (질문이 필요 없어져 거둠) |
+| `session.event` | 게시판 → Orchestrator | `{ sessionId, issueId, activity }` |
+
+Orchestrator와 Worker는 직접 메시지를 주고받지 않는다. 둘 사이는 게시판의 이슈, 댓글, 에이전트 세션을 거친다(05). 그래서 Worker와 오간 내용이 모두 게시판에 남고, 사람이 화면에서 볼 수 있다.
+
+```ts
+interface ThreadOpen { title: string; goal: string; constraints?: string[] }
+
+interface ThreadReport {
+  outcome: "result" | "blocked" | "question";
+  summary: string;        // Coordinator가 그대로 전할 수 있는 짧은 글
+  outputs: OutputRef[];
+}
+
+interface ChecklistUpdate {
+  title: string;
+  steps: { text: string; state: "done" | "doing" | "todo" }[];
+}
+
+interface DecisionRequest {
+  question: string;                 // 동사로 시작하는 짧은 질문
+  options: DecisionOption[];        // 2~4개
+  recommended: number;              // options의 번호, 0부터
+  reason?: string;                  // 추천 이유
+  action?: GuardedAction;           // 있으면 executes가 true인 선택지를 골랐을 때만 엔진이 실행
+}
+interface DecisionOption { label: string; consequence: string; executes?: boolean }
+
+interface DecisionAnswer { decisionId: Id; chosen: number }
+```
+
+## 4. 결정 카드와 되돌릴 수 없는 일
+
+되돌릴 수 없는 일은 `GuardedAction`으로만 실행된다. Orchestrator가 병합 도구를 직접 부르는 대신, 카드에 실행할 일을 담아 올리고 사람의 선택을 기다린다.
+
+```ts
+type GuardedAction =
+  | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: "squash" }
+  | { type: "branch.delete"; repo: string; branch: string; sha: string }
+  | { type: "message.external"; channel: string; to: string[]; body: string };
+```
+
+- 카드 하나에 답은 한 번이다. `principal`만 답할 수 있다.
+- 사람이 `executes: true`인 선택지를 고르면 Orchestrator가 `decision_execute`를 부른다. 엔진은 실행 직전에 상태를 다시 본다. `pr.merge`는 PR의 지금 head가 `headSha`와 다르면 실행하지 않고, 카드에 그 사실을 남긴다. Orchestrator는 새 head로 카드를 다시 올린다.
+- 사람이 카드 대신 말로 답해도 `GuardedAction`은 실행되지 않는다. 말이 허락인지는 엔진이 확인할 수 없으므로, 되돌릴 수 없는 일은 카드 선택으로만 한다. Orchestrator는 사람에게 열린 카드에서 고르도록 안내한다.
+- Orchestrator는 답을 기다리는 동안 되돌릴 수 있는 일(브랜치, 초안 PR, 파일 수정)은 추천안대로 계속한다.
+
+## 5. 계층별 도구
+
+도구는 계층마다 정해져 있다. 표에 없는 도구는 그 계층에서 쓸 수 없다.
+
+### Coordinator
+
+| 도구 | 하는 일 |
+| --- | --- |
+| `thread_open(title, goal, citeMessageIds, constraints?)` | 새 스레드와 Orchestrator를 만든다 |
+| `thread_note(threadId, text, citeMessageIds?)` | 스레드에 메모를 보낸다 |
+| `thread_list(state?)`, `thread_read(threadId, cursor?)` | 스레드 목록과 내용을 읽는다 |
+| `chat_reply(text, outputs?)` | 사람에게 답한다 |
+| `memory_read(subject?)`, `memory_write(subject, content)` | 기억을 읽고 쓴다 |
+| `board_query(filter)` | 게시판을 읽는다(쓰기는 없다) |
+
+### Orchestrator
+
+| 도구 | 하는 일 | 되돌릴 수 있나 |
+| --- | --- | --- |
+| `thread_reply(text, outputs?)` | 스레드에서 사람에게 답한다 | 예 |
+| `checklist_update(title, steps)` | 체크리스트를 통째로 바꾼다 | 예 |
+| `decision_request(DecisionRequest)` | 결정 카드를 올린다 | 예 |
+| `decision_close(decisionId, reason)` | 필요 없어진 카드를 거둔다 | 예 |
+| `report(outcome, summary, outputs)` | Coordinator에 보고한다 | 예 |
+| `request_thread(text, citeMessageIds?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
+| `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |
+| `board_query(filter)` | 게시판을 읽는다 | 예 |
+| `worker_list()` | Worker 목록, 능력, 한도, 지금 쓸 수 있는지 | 예 |
+| `worker_call(issueId, workerId, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. 열린 세션이 있으면 그 세션에 `prompt`로 들어간다 | 예 |
+| `worker_prompt(sessionId, text)`, `worker_cancel(sessionId, reason)` | 세션에 말을 더하거나 멈춘다 | 예 |
+| `repo_branch_verify(repo, branch, base, allowedPaths)` | 원격 head, 커밋, 바뀐 파일, 범위 밖 파일, 경계 검사 결과 | 예 |
+| `checks_run(repo, ref, profile)` | 확인 명령을 돌린다. 명령마다 종료 코드와 출력 끝부분 | 예 |
+| `pr_open(repo, head, base, title, body)` | PR을 연다. 제목과 본문은 경계 검사를 거친다 | 예(닫을 수 있다) |
+| `pr_link_issue(repo, pr, issueId, relation)` | 게시판 쪽에서 PR과 이슈를 잇는다(`closes`, `contributes`) | 예 |
+| `pr_status(repo, pr)` | head, 병합 가능 여부, 검사, 리뷰, 봇 지적 | 예 |
+| `decision_execute(decisionId)` | 사람이 고른 카드의 `GuardedAction`을 실행한다 | 아니오, P1 |
+| `memory_read(subject?)`, `memory_write(subject, content)` | 기억을 읽고 쓴다 | 예 |
+
+`worker_call`의 `reason`은 이 Worker를 고른 이유다. 이벤트 기록에 남아서, 나중에 배분을 돌아볼 때 쓴다.
+
+### Worker
+
+Worker는 하네스 도구를 직접 부르지 않는다. 프로세스 Worker는 자기 도구(파일, 터미널)를 쓰고, 엔진은 ACP 권한 요청으로 그것을 허락하거나 막는다. 원격·수동 Worker는 게시판 API로 활동과 결과를 남긴다. 자세한 내용은 04에 있다.
+
+## 6. 도구 결과와 오류
+
+```ts
+type ToolResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: { code: ErrorCode; message: string; retryable: boolean } };
+
+type ErrorCode =
+  | "invalid_input"   // 스키마에 맞지 않음
+  | "not_found"
+  | "forbidden"       // 정책이 막음(P1~P10). message에 규칙 번호를 적는다
+  | "conflict"        // head가 바뀜, 세션이 잠김 등
+  | "limit"           // 한도, 요청 수 제한
+  | "upstream"        // 저장소 호스트나 Worker 쪽 오류
+  | "timeout";
+```
+
+무언가를 만드는 도구(`thread_open`, 새 `issue_save`, `worker_call`, `pr_open`, `decision_request`)는 `idempotencyKey`를 받는다. 같은 키로 다시 부르면 처음 결과를 돌려준다. 네트워크가 끊겨 다시 시도할 때 같은 PR이나 세션이 두 번 생기지 않게 하려는 것이다.
+
+## 7. 예: 스레드를 여는 메시지
+
+```json
+{
+  "id": "evt_01JF3Q8Z7K2W9M4N5P6R7S8T9V",
+  "ts": "2026-12-04T06:29:33Z",
+  "projectId": "prj_01JF3Q2A4B5C6D7E8F9G0H1J2K",
+  "from": { "kind": "coordinator", "id": "act_01JF3Q2C0RD1NAT0R00000000A" },
+  "to": { "kind": "system", "id": "act_01JF3Q2ENG1NE0000000000000" },
+  "kind": "thread.open",
+  "body": {
+    "title": "Fix the export button on Safari",
+    "goal": "Export works on Safari 18 and the fix has a test."
+  },
+  "trust": "relay",
+  "cites": [
+    {
+      "messageId": "evt_01JF3Q7Y6X5W4V3T2S1R0Q9P8N",
+      "author": { "kind": "human", "id": "act_01JF3Q2PERS0N000000000000A" },
+      "ts": "2026-12-04T06:28:10Z",
+      "text": "The export button does nothing on Safari. Can you look?"
+    }
+  ]
+}
+```
+
+이 메시지의 `trust`는 `relay`지만, `cites` 안의 사람 원문은 `cited`로 읽는다. 새 Orchestrator는 그 원문을 사람의 요청으로, Coordinator가 덧붙인 `goal`을 동료의 정리로 읽는다.
