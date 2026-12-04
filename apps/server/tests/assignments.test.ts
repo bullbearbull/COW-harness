@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { ok, openThread, scriptedModel, setup, testRole } from "./helpers.js";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { Engine } from "../src/engine.js";
+import { fails, ok, openThread, scriptedModel, setup, testRole } from "./helpers.js";
 
 function assigned() {
   const a = scriptedModel([], "provider-first");
@@ -24,6 +30,7 @@ describe("model assignments", () => {
         model: "a",
         effort: null,
         registered: true,
+        stale: false,
         effortSupported: false,
         changedBy: null,
         changedAt: null,
@@ -33,6 +40,7 @@ describe("model assignments", () => {
         model: "a",
         effort: null,
         registered: true,
+        stale: false,
         effortSupported: false,
         changedBy: null,
         changedAt: null,
@@ -42,6 +50,7 @@ describe("model assignments", () => {
         model: "test-model",
         effort: "medium",
         registered: true,
+        stale: false,
         effortSupported: false,
         changedBy: null,
         changedAt: null,
@@ -202,6 +211,111 @@ describe("assignment timing", () => {
     engine.close();
   });
 
+  it("uses validated defaults for saved models removed between server starts", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "model-assignments-"));
+    const databasePath = join(directory, "board.sqlite");
+    const coordinator = scriptedModel([], "coordinator-provider");
+    const orchestrator = scriptedModel([], "orchestrator-provider");
+    const defaults = {
+      coordinator: "coordinator-default",
+      orchestrator: "orchestrator-default",
+      orchestratorEffort: "high",
+    } as const;
+    const catalog = {
+      "coordinator-default": { model: coordinator.model },
+      "orchestrator-default": { model: orchestrator.model, effort: true },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let engine: Engine | undefined;
+    try {
+      const initial = setup({
+        databasePath,
+        models: { ...catalog, "retired-model": { model: orchestrator.model } },
+        defaults,
+      });
+      engine = initial.engine;
+      const { projectId, ownerId, clock, workers, repo } = initial;
+      const another = engine.createProject({ ownerId, key: "OTHER", name: "Other project" });
+      engine.changeModelAssignments(projectId, ownerId, {
+        scope: "one",
+        target: "coordinator",
+        model: "retired-model",
+      });
+      engine.changeModelAssignments(projectId, ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model: "retired-model",
+        effort: "low",
+      });
+      engine.changeModelAssignments(another.id, ownerId, {
+        scope: "one",
+        target: "coordinator",
+        model: "retired-model",
+      });
+      expect(warn).not.toHaveBeenCalled();
+      engine.close();
+      engine = undefined;
+      clock.advance(1);
+      engine = new Engine({ databasePath, models: catalog, defaults, clock, workers, repo });
+
+      const warnings = warn.mock.calls.map((args) => args.join(" "));
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toMatch(/coordinator.*retired-model/);
+      expect(warnings[1]).toMatch(/orchestrator.*retired-model/);
+
+      const token = randomUUID();
+      const api = createApi(engine, { tokens: [{ token, personId: ownerId }] });
+      const result = await api.request(`/api/projects/${projectId}/model-assignments`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        assignments: [
+          { target: "coordinator", model: "retired-model", registered: false, stale: true },
+          {
+            target: "orchestrator",
+            model: "retired-model",
+            effort: "low",
+            registered: false,
+            stale: true,
+          },
+          { target: "worker", model: "test-model", registered: false, stale: false },
+        ],
+      });
+
+      const { thread } = await openThread({ ...initial, engine });
+      engine.postChat(projectId, ownerId, "A second project turn.");
+      engine.postThreadMessage(thread.id, ownerId, "A second thread turn.");
+      await engine.idle();
+      expect(coordinator.model.doGenerateCalls).toHaveLength(2);
+      expect(orchestrator.model.doGenerateCalls).toHaveLength(2);
+      expect(orchestrator.model.doGenerateCalls.map(({ reasoning }) => reasoning)).toEqual([
+        "high",
+        "high",
+      ]);
+      const turns = engine.log.list({ projectId, types: ["model.turn"] });
+      expect(turns).toHaveLength(4);
+      expect(
+        turns.every(({ line }) => {
+          const { role, modelName } = line.payload;
+          return role === "coordinator"
+            ? modelName === defaults.coordinator
+            : modelName === defaults.orchestrator;
+        }),
+      ).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(engine.log.list({ projectId, types: ["model.assignment"] })).toHaveLength(2);
+      expect(engine.assignments.current(projectId, "orchestrator")).toEqual({
+        model: "retired-model",
+        effort: "low",
+      });
+    } finally {
+      engine?.close();
+      warn.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("passes the Orchestrator's new effort to the new model at the next turn", async () => {
     const s = assigned();
     const { thread } = await openThread(s);
@@ -216,6 +330,47 @@ describe("assignment timing", () => {
     await engine.idle();
     expect(b.model.doGenerateCalls[0]?.reasoning).toBe("high");
     engine.close();
+  });
+
+  it("prompts a Worker explicitly using its open session model after reassignment", async () => {
+    const s = assigned();
+    const { engine, projectId, ownerId, workers } = s;
+    try {
+      const { call } = await openThread(s);
+      const first = await ok(s, call, "issue_save", { title: "First issue" });
+      const next = await ok(s, call, "issue_save", { title: "Second issue" });
+      const input = {
+        issueId: first.id,
+        role: "worker",
+        directive: "Implement the change.",
+        reason: "Code change.",
+      };
+      const opened = await ok(s, call, "worker_call", { ...input, model: "test-model" });
+      engine.changeModelAssignments(projectId, ownerId, {
+        scope: "one",
+        target: "worker",
+        model: "b",
+      });
+
+      const followUp = { ...input, directive: "Add coverage." };
+      await expect(
+        ok(s, call, "worker_call", { ...followUp, model: "test-model" }),
+      ).resolves.toEqual({
+        kind: "prompt",
+        sessionId: opened.sessionId,
+      });
+      expect((await fails(s, call, "worker_call", { ...followUp, model: "b" })).code).toBe(
+        "conflict",
+      );
+      expect(
+        (await fails(s, call, "worker_call", { ...input, issueId: next.id, model: "test-model" }))
+          .code,
+      ).toBe("forbidden");
+      expect(workers.started).toHaveLength(1);
+      expect(workers.prompted).toEqual([{ sessionId: opened.sessionId, text: "Add coverage." }]);
+    } finally {
+      engine.close();
+    }
   });
 
   it("keeps the model and effort of an open Worker session and applies assignment to a new session", async () => {

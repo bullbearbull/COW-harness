@@ -189,6 +189,19 @@ describe("decideWorkerCall", () => {
       ).toEqual({ ok: true, value: { kind: "prompt", sessionId: SESSION } });
     });
 
+    it("only checks the current model range when opening a session", () => {
+      const open = issue({ sessions: [session("active", { model: "previous-model" })] });
+      const decide = (state: IssueLockState, model: string) =>
+        decideWorkerCall(state, request({ model }), WORKER_CHOICES, NO_OWNERS, LIGHT_LOAD);
+
+      expect(decide(open, "previous-model")).toEqual({
+        ok: true,
+        value: { kind: "prompt", sessionId: SESSION },
+      });
+      expect(decide(open, "unrelated-model")).toMatchObject({ ok: false, code: "conflict" });
+      expect(decide(issue(), "previous-model")).toMatchObject({ ok: false, code: "forbidden" });
+    });
+
     it("conflicts when a prompt passes a branch other than the issue's", () => {
       expect(
         decideWorkerCall(
