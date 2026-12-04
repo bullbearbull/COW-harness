@@ -7,13 +7,33 @@ import { TARGETS } from "./Inputs";
 
 interface UnconfirmedCreate {
   name: string;
+  targets: readonly AssignmentTarget[];
   existing: ReadonlySet<string>;
 }
 
-function foundCreatedGroup(groups: readonly ModelGroup[], pending: UnconfirmedCreate): boolean {
-  return groups.some(
+const TARGETS_CONFLICT = "A group with the same name already exists with different targets.";
+
+function sameTargets(a: readonly AssignmentTarget[], b: readonly AssignmentTarget[]): boolean {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every((target) => right.has(target));
+}
+
+function groupReconciliation(
+  groups: readonly ModelGroup[],
+  pending: UnconfirmedCreate,
+  input: GroupInput,
+): "absent" | "match" | "conflict" {
+  if (input.name !== pending.name) return "absent";
+  const candidates = groups.filter(
     ({ builtIn, id, name }) => !builtIn && name === pending.name && !pending.existing.has(id),
   );
+  if (candidates.length === 0) return "absent";
+  return candidates.some(
+    ({ targets }) => sameTargets(targets, pending.targets) && sameTargets(targets, input.targets),
+  )
+    ? "match"
+    : "conflict";
 }
 
 export function Groups({
@@ -45,13 +65,20 @@ export function Groups({
         // A previous response and its follow-up read failed. Do not retry the
         // write until a fresh read tells us whether it already took effect.
         currentGroups = await reloadGroups();
-        setUnconfirmed(null);
-        if (input.name === unconfirmed.name && foundCreatedGroup(currentGroups, unconfirmed)) {
-          return true;
+        const outcome = groupReconciliation(currentGroups, unconfirmed, input);
+        if (outcome === "conflict") {
+          setError(TARGETS_CONFLICT);
+          return false;
         }
+        setUnconfirmed(null);
+        if (outcome === "match") return true;
       }
       if (edited === null) {
-        sent = { name: input.name, existing: new Set(currentGroups.map(({ id }) => id)) };
+        sent = {
+          name: input.name,
+          targets: [...input.targets],
+          existing: new Set(currentGroups.map(({ id }) => id)),
+        };
         onSave(await api.createGroup(input));
       } else {
         onSave(await api.updateGroup(edited.id, input));
@@ -61,7 +88,13 @@ export function Groups({
     } catch (failure) {
       if (sent !== null) {
         try {
-          if (foundCreatedGroup(await reloadGroups(), sent)) return true;
+          const outcome = groupReconciliation(await reloadGroups(), sent, input);
+          if (outcome === "match") return true;
+          if (outcome === "conflict") {
+            setUnconfirmed(sent);
+            setError(TARGETS_CONFLICT);
+            return false;
+          }
         } catch {
           setUnconfirmed(sent);
           setError("Group creation could not be verified. Retry will check before sending again.");

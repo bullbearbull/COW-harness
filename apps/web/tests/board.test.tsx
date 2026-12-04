@@ -12,8 +12,9 @@ import type {
   BoardTeam,
 } from "../src/api/board";
 import type { MergeReview } from "../src/api/merge-review";
+import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
-import { CARD, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
+import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
 const issue: BoardIssue = {
   id: "fixture-first-issue",
@@ -118,7 +119,8 @@ function withPage<T, C = null>(name: string, rows: T[], nextCursor: C | null = n
   return Response.json({ [name]: rows, nextCursor });
 }
 
-function fakeBoardServer() {
+function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
+  let setup = initialSetup;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let currentIssue = { ...issue };
   let currentLink = { ...link };
@@ -165,6 +167,7 @@ function fakeBoardServer() {
     const url = new URL(String(input), "http://localhost");
     const { pathname: path, searchParams: query } = url;
     const more = query.has("cursor");
+    if (path === "/api/setup/status") return Response.json(setup);
     if (path === `/api/projects/${PROJECT}/events`) {
       return new Response(
         new ReadableStream<Uint8Array>({
@@ -314,6 +317,9 @@ function fakeBoardServer() {
   return {
     fetchImpl,
     requests: () => fetchImpl.mock.calls.map(([path]) => String(path)),
+    completeSetup() {
+      setup = COMPLETE_SETUP;
+    },
     commentCursor,
     appendComment() {
       appendComment = true;
@@ -409,11 +415,36 @@ afterEach(() => cleanup());
 async function openBoard(server: ReturnType<typeof fakeBoardServer>) {
   const user = userEvent.setup();
   render(<App fetchImpl={server.fetchImpl} />);
-  await user.click(screen.getByRole("button", { name: "Board" }));
+  await user.click(await screen.findByRole("button", { name: "Board" }));
   return user;
 }
 
 describe("web project board", () => {
+  it("unlocks Board and Models together once first-run setup is complete", async () => {
+    const server = fakeBoardServer({
+      ...COMPLETE_SETUP,
+      steps: { ...COMPLETE_SETUP.steps, providers: false },
+      nextStep: "providers",
+      providers: [{ envName: "FIXTURE_KEY", present: false }],
+    });
+    const user = userEvent.setup();
+    render(<App fetchImpl={server.fetchImpl} />);
+    expect(await screen.findByRole("heading", { name: "First-run setup" })).toBeTruthy();
+    expect(screen.getByText("FIXTURE_KEY")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Models" })).toBeNull();
+    expect(server.requests()).toEqual([`/api/setup/status?projectId=${PROJECT}`]);
+
+    server.completeSetup();
+    await user.click(screen.getByRole("button", { name: "Check again" }));
+    await user.click(await screen.findByRole("button", { name: "Board" }));
+    expect(await screen.findByRole("button", { name: /Write the first draft/ })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    expect(await screen.findByRole("heading", { name: "Assignments" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Project chat" }));
+    expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+  });
+
   it("lists statuses in Kanban order, loads cursor pages, and can use a list view", async () => {
     const server = fakeBoardServer();
     const user = await openBoard(server);

@@ -7,7 +7,7 @@ import { describeError, ModelConnector, type ModelRecord } from "../src/models/c
 import { discoverModels } from "../src/models/discover.js";
 import type { PaygoProvider } from "../src/models/paygo.js";
 import { checkPaygoResponse, PaygoFailure } from "../src/models/paygo-errors.js";
-import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { ModelConfig, modelCatalog, providerCredentialStatus } from "../src/models/providers.js";
 
 const credential = randomUUID();
 const schema = jsonSchema<{ answer: number }>({
@@ -347,16 +347,78 @@ describe("JSON object fallback", () => {
 });
 
 describe("PAYGO controls and model discovery", () => {
-  it.each(CASES)(
-    "fails before transport when $provider messages=$messages lacks its key",
-    ({ provider, messages }) => {
-      const fetch = vi.fn();
+  it.each(
+    CASES.flatMap((testCase) => [
+      { ...testCase, explicitKey: false },
+      { ...testCase, explicitKey: true },
+    ]),
+  )(
+    "keeps $provider messages=$messages unavailable without its default or explicit key (explicit=$explicitKey)",
+    async ({ provider, messages, explicitKey }) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
       const adapter = messages ? `${provider}-anthropic` : provider;
-      const config = ModelConfig.parse({ adapter, modelId: META[provider].modelId });
-      expect(() => modelCatalog({ fixture: config }, { env: {}, fetch })).toThrow(
-        META[provider].key,
+      const keyName = META[provider].key;
+      const config = ModelConfig.parse({
+        adapter,
+        modelId: META[provider].modelId,
+        ...(explicitKey ? { apiKeyEnv: keyName } : {}),
+      });
+      const env = { [keyName]: explicitKey ? "  " : undefined, UNRELATED_KEY: credential };
+      const models = modelCatalog({ fixture: config }, { env, fetch });
+      expect(providerCredentialStatus({ fixture: config }, env)).toEqual([
+        { envName: keyName, present: false },
+      ]);
+      const connector = new ModelConnector(models, new ManualClock(0));
+      const records: ModelRecord[] = [];
+      expect(connector.list()).toMatchObject([
+        { name: "fixture", adapter, available: false, unavailableReason: "missing_api_key" },
+      ]);
+      expect(connector.isAvailable("fixture")).toBe(false);
+      const model = models.fixture?.model;
+      if (model === undefined) throw new Error("Missing model fixture.");
+      const missing = "The model provider key is not configured.";
+      await expect(
+        connector.run({
+          role: "orchestrator",
+          model: "fixture",
+          effort: "medium",
+          system: "Test.",
+          prompt: SANDBOX,
+          tools: {},
+          maxSteps: 1,
+          record: (record) => records.push(record),
+        }),
+      ).rejects.toThrow(missing);
+      expect(records).toMatchObject([
+        { errorKind: "auth", error: expect.stringContaining(missing) },
+      ]);
+      await expect(generateText({ model, prompt: SANDBOX, maxRetries: 0 })).rejects.toThrow(
+        missing,
+      );
+      const onError = vi.fn();
+      await expect(
+        streamText({ model, prompt: SANDBOX, maxRetries: 0, onError }).text,
+      ).rejects.toThrow("No output generated");
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          error: expect.objectContaining({ message: expect.stringContaining(missing) }),
+        }),
+      );
+      await expect(
+        discoverModels(adapter, undefined, {
+          env,
+          fetch,
+          ...(explicitKey ? { apiKeyEnv: keyName } : {}),
+        }),
+      ).rejects.toThrow(
+        ["minimax", "minimax-anthropic", "stepfun"].includes(adapter)
+          ? missing
+          : "no documented model list",
       );
       expect(fetch).not.toHaveBeenCalled();
+      const publicRecords = JSON.stringify({ catalog: connector.list(), records });
+      expect(publicRecords).not.toContain(credential);
+      expect(publicRecords).not.toContain(credential.slice(0, 8));
     },
   );
 
@@ -372,6 +434,13 @@ describe("PAYGO controls and model discovery", () => {
     await expect(discoverModels("minimax", "https://example.test", { fetch })).rejects.toThrow(
       "fixed API address",
     );
+    await expect(
+      discoverModels("minimax", undefined, {
+        apiKeyEnv: "COW_OWNER_TOKEN",
+        fetch,
+        env: { COW_OWNER_TOKEN: credential },
+      }),
+    ).rejects.toThrow("fixed API address");
     expect(fetch).not.toHaveBeenCalled();
   });
 
