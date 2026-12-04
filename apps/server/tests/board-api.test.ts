@@ -186,8 +186,7 @@ describe("board HTTP API", () => {
         "issue.updated",
         "session.created",
         "activity.created",
-        "session.dispatch_reserved",
-        "session.dispatching",
+        "issue.updated",
       ],
       {
         title: "Add filters",
@@ -338,11 +337,12 @@ describe("board HTTP API", () => {
     s.board.recordMentions(outsiderIssue.id, null, [s.ownerId]);
 
     const path = `/sessions/${session.id}`;
+    const current = { ...session, lastActivityAt: s.clock.iso() };
     expect(await (await checked(s.request, `/issues/${issue.id}/sessions`)).json()).toEqual({
-      sessions: [session],
+      sessions: [current],
       nextCursor: null,
     });
-    expect(await (await checked(s.request, path)).json()).toEqual({ session });
+    expect(await (await checked(s.request, path)).json()).toEqual({ session: current });
     expect(await (await checked(s.request, `${path}/activities`)).json()).toEqual({
       activities: [normal],
       nextCursor: null,
@@ -392,6 +392,7 @@ describe("board HTTP API", () => {
     expect(await noChange.json()).not.toHaveProperty("dispatch");
     await checked(s.request, path, "PATCH", 200, { delegateId: null });
     expect(s.workers.prompted).toEqual([]);
+    const prompt = vi.spyOn(s.workers, "prompt");
     const prompted = await checked(s.request, path, "PATCH", 200, {
       delegateId: s.workerId,
       description: "Use the updated issue body.",
@@ -406,6 +407,9 @@ describe("board HTTP API", () => {
     expect(s.workers.prompted).toEqual([
       { sessionId: session?.id, text: "Use the updated issue body." },
     ]);
+    expect(prompt).toHaveBeenCalledWith(session.id, "Use the updated issue body.", {
+      requireRuntime: true,
+    });
     expect(s.board.listSessions(issue.id)).toHaveLength(1);
 
     const another = s.issue({ description: "Start on this issue." });
@@ -519,8 +523,8 @@ describe("board HTTP API", () => {
     const repeated = await checked(s.request, path, "PATCH", 200, input);
     expect(await repeated.json()).not.toHaveProperty("dispatch");
     expect(prompt.mock.calls).toEqual([
-      [session.id, input.description],
-      [session.id, input.description],
+      [session.id, input.description, { requireRuntime: true }],
+      [session.id, input.description, { requireRuntime: true }],
     ]);
     expect(s.workers.started).toHaveLength(1);
     expect(s.board.listSessions(before.id)).toHaveLength(1);

@@ -27,6 +27,17 @@ function pendingProof(log: EventLog, sessionId: string, projectId: string) {
   };
 }
 
+function hasClaimedStart(board: Board, sessionId: string): boolean {
+  return board
+    .boardDispatchesToRecover()
+    .some(
+      (dispatch) =>
+        dispatch.sessionId === sessionId &&
+        dispatch.recipe.kind === "start" &&
+        dispatch.phase === "sending",
+    );
+}
+
 /** Only release a pending session for which this engine has no start or ambiguous dispatch evidence. */
 export function releaseUnstartedWorker(
   board: Board,
@@ -38,7 +49,13 @@ export function releaseUnstartedWorker(
 ): boolean {
   return log.transaction(() => {
     const current = board.getSession(row.id);
-    if (current?.state !== "pending" || current.headSha !== null) return false;
+    if (
+      current?.state !== "pending" ||
+      current.headSha !== null ||
+      current.startObserved ||
+      hasClaimedStart(board, row.id)
+    )
+      return false;
     const { legacy, unsafe } = pendingProof(log, row.id, meta.projectId);
     if (unsafe || (legacy && current.writes && !legacyWorkspaceVerifiedAbsent)) return false;
     board.setSessionState(row.id, terminal, meta);
@@ -66,7 +83,14 @@ export async function cancelUnstartedWorker(
   requireReadDispatchEvidence = false,
 ): Promise<boolean> {
   const proof = pendingProof(log, row.id, meta.projectId);
-  if (proof.unsafe || row.state !== "pending" || row.headSha !== null) return false;
+  if (
+    proof.unsafe ||
+    row.state !== "pending" ||
+    row.headSha !== null ||
+    row.startObserved ||
+    hasClaimedStart(board, row.id)
+  )
+    return false;
   if (proof.legacy && !row.writes && requireReadDispatchEvidence) {
     recordReadBlock(board, log, row.id, row.issueId, meta, "legacy_no_cancel_handler");
     return false;
@@ -258,6 +282,7 @@ export function recoverLostReadRuntimes(
 } {
   const pending = stageLostReadRuntimes(board, log, systemActorId);
   const failures = new Map<string, number>();
+  const confirmed = new Set<string>();
   const lifetime = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = STOP_BASE_DELAY_MS;
@@ -276,7 +301,7 @@ export function recoverLostReadRuntimes(
         failedForegroundCleanup,
       } = item;
       const availableStop = stop;
-      if (!workspaceNeverEntered && availableStop === undefined) {
+      if (!workspaceNeverEntered && !confirmed.has(sessionId) && availableStop === undefined) {
         try {
           recordReadBlock(board, log, sessionId, issueId, meta, "no_stop_handler");
         } catch {
@@ -288,9 +313,9 @@ export function recoverLostReadRuntimes(
       const attempt = new AbortController();
       const abort = () => attempt.abort();
       lifetime.signal.addEventListener("abort", abort, { once: true });
-      let awaitingStop = !workspaceNeverEntered;
+      let awaitingStop = !workspaceNeverEntered && !confirmed.has(sessionId);
       try {
-        if (!workspaceNeverEntered && availableStop !== undefined) {
+        if (awaitingStop && availableStop !== undefined) {
           const timed = new Promise<never>((_, reject) => {
             attempt.signal.addEventListener(
               "abort",
@@ -311,6 +336,7 @@ export function recoverLostReadRuntimes(
         if (lifetime.signal.aborted) return;
         if (attempt.signal.aborted) throw new Error("Read stop timed out.");
         awaitingStop = false;
+        if (!workspaceNeverEntered) confirmed.add(sessionId);
         log.transaction(() => {
           const row = board.getSession(sessionId);
           if (!row || row.writes || row.branch !== null) return;
@@ -346,6 +372,7 @@ export function recoverLostReadRuntimes(
         });
         pending.splice(pending.indexOf(item), 1);
         failures.delete(sessionId);
+        confirmed.delete(sessionId);
       } catch {
         // Retain the durable marker; never log arbitrary transport errors.
         if (!lifetime.signal.aborted && awaitingStop) {

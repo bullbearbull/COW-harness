@@ -359,9 +359,58 @@ UPDATE worker_finish SET checkpoints_pending = 1
 ALTER TABLE external_effect ADD COLUMN project_id TEXT REFERENCES project(id);
 CREATE INDEX external_effect_pending_project ON external_effect(project_id) WHERE result IS NULL;
 `,
+  `
+ALTER TABLE agent_session ADD COLUMN last_activity_at TEXT;
+
+WITH activity_times AS (
+  SELECT session_id, created_at AS at FROM agent_activity
+  UNION ALL
+  SELECT coalesce(json_extract(payload, '$.activity.sessionId'), json_extract(payload, '$.sessionId')), ts
+    FROM event WHERE type IN ('activity.created', 'session.action_completed')
+), latest AS (
+  SELECT session_id, max(strftime('%Y-%m-%dT%H:%M:%fZ', at)) AS at
+    FROM activity_times GROUP BY session_id
+)
+UPDATE agent_session SET last_activity_at = (SELECT at FROM latest WHERE session_id = agent_session.id);
+`,
+  `
+ALTER TABLE agent_session ADD COLUMN start_observed INTEGER NOT NULL DEFAULT 0;
+UPDATE agent_session SET start_observed = 1 WHERE state <> 'pending';
+
+CREATE TABLE board_dispatch (
+  id TEXT PRIMARY KEY,
+  post_id TEXT NOT NULL,
+  post_event_id TEXT NOT NULL REFERENCES event(id),
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  role_id TEXT NOT NULL,
+  mention_id TEXT REFERENCES mention(id),
+  source TEXT NOT NULL CHECK (source IN ('delegate', 'mention')),
+  recipe TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('reserved', 'sending', 'settled')),
+  outcome TEXT,
+  UNIQUE (post_id, role_id)
+);
+CREATE INDEX board_dispatch_recovery ON board_dispatch(phase, id);
+
+ALTER TABLE issue_pull ADD COLUMN status_basis TEXT;
+`,
+  `
+ALTER TABLE board_dispatch ADD COLUMN sending_boot_id TEXT;
+`,
+  `
+CREATE INDEX idempotency_board_post ON idempotency(json_extract(result, '$.boardPostId'));
+`,
   // Answers from before the durable first-call fence are ambiguous. Append
   // audit entries inside the migration; never infer dispatch from old model turns.
   `
+WITH answers AS MATERIALIZED (
+  SELECT thread_id, json_extract(payload, '$.body.decisionId') AS decision_id, MAX(seq) AS seq
+  FROM event WHERE type = 'message.decision.answer'
+  GROUP BY thread_id, decision_id
+), processed AS MATERIALIZED (
+  SELECT thread_id, caused_by, json_extract(payload, '$.decisionId') AS decision_id
+  FROM event WHERE type = 'decision.answer_processed'
+)
 INSERT INTO event
   (id, project_id, thread_id, ts, type, schema_version, actor_kind, actor_id, trust, payload, caused_by)
 SELECT 'evt_0' || substr(upper(hex(randomblob(13))), 1, 25),
@@ -374,16 +423,14 @@ FROM decision d
 JOIN thread t ON t.id = d.thread_id
 JOIN project p ON p.id = t.project_id
 LEFT JOIN actor system ON system.kind = 'system' AND system.handle = 'engine'
-LEFT JOIN event a ON a.seq = (
-  SELECT MAX(candidate.seq) FROM event candidate
-  WHERE candidate.thread_id = d.thread_id AND candidate.type = 'message.decision.answer'
-    AND json_extract(candidate.payload, '$.body.decisionId') = d.id
-)
-WHERE (d.status = 'answered' OR d.answered_at IS NOT NULL) AND NOT EXISTS (
-  SELECT 1 FROM event audit
-  WHERE audit.thread_id = d.thread_id AND audit.type = 'decision.answer_processed'
-    AND (audit.caused_by = a.id OR json_extract(audit.payload, '$.decisionId') = d.id)
-);
+LEFT JOIN answers latest ON latest.thread_id = d.thread_id AND latest.decision_id = d.id
+LEFT JOIN event a ON a.seq = latest.seq
+LEFT JOIN (SELECT DISTINCT thread_id, caused_by FROM processed) via_answer
+  ON via_answer.thread_id = d.thread_id AND via_answer.caused_by = a.id
+LEFT JOIN (SELECT DISTINCT thread_id, decision_id FROM processed) via_decision
+  ON via_decision.thread_id = d.thread_id AND via_decision.decision_id = d.id
+WHERE (d.status = 'answered' OR d.answered_at IS NOT NULL)
+  AND via_answer.caused_by IS NULL AND via_decision.decision_id IS NULL;
 `,
   `
 CREATE INDEX IF NOT EXISTS event_decision_answer_marker
@@ -391,6 +438,82 @@ CREATE INDEX IF NOT EXISTS event_decision_answer_marker
   WHERE type IN ('decision.answer_started', 'decision.answer_processed');
 `,
 ];
+
+// The unmerged mentions branch briefly used versions 7 and 8 before main
+// shipped its own v7. The published sequence remains main v7 then the old
+// branch entries as v8/v9. Recognize only the complete old schema signatures.
+const MAIN_EFFECT_VERSION = 7;
+const MENTIONS_TIME_VERSION = 8;
+const MENTIONS_DISPATCH_VERSION = 9;
+
+function recoverPreMergeMentions(sqlite: Database.Database, version: number): number {
+  if (version !== MAIN_EFFECT_VERSION && version !== MENTIONS_TIME_VERSION) return version;
+  const columns = (table: string) =>
+    new Set((sqlite.pragma(`table_info(${table})`) as { name: string }[]).map(({ name }) => name));
+  if (columns("external_effect").has("project_id")) return version;
+  const session = columns("agent_session");
+  if (!session.has("last_activity_at")) return version;
+  const dispatch = columns("board_dispatch");
+  const observed = session.has("start_observed");
+  const statusBasis = columns("issue_pull").has("status_basis");
+  const oldV7 = version === MAIN_EFFECT_VERSION && !observed && dispatch.size === 0 && !statusBasis;
+  const oldV8 =
+    version === MENTIONS_TIME_VERSION &&
+    observed &&
+    statusBasis &&
+    [
+      "id",
+      "post_id",
+      "post_event_id",
+      "session_id",
+      "role_id",
+      "mention_id",
+      "source",
+      "recipe",
+      "phase",
+      "outcome",
+    ].every((name) => dispatch.has(name)) &&
+    (sqlite.pragma("index_list(board_dispatch)") as { name: string }[]).some(
+      ({ name }) => name === "board_dispatch_recovery",
+    );
+  if (!oldV7 && !oldV8) return version;
+  return sqlite.transaction(() => {
+    const main = MIGRATIONS[MAIN_EFFECT_VERSION - 1];
+    const dispatchSql = MIGRATIONS[MENTIONS_DISPATCH_VERSION - 1];
+    if (main === undefined || dispatchSql === undefined)
+      throw new Error("Migration sequence changed.");
+    sqlite.exec(main);
+    if (oldV7) sqlite.exec(dispatchSql);
+    sqlite.pragma(`user_version = ${MENTIONS_DISPATCH_VERSION}`);
+    return MENTIONS_DISPATCH_VERSION;
+  })();
+}
+
+/**
+ * Branch-only v8/v9 already ran the old outbox data migration. Preserve its
+ * dispositions while installing main's v8–v11 schema before the relocated index.
+ */
+function recoverPreMergeLifecycle(sqlite: Database.Database, version: number): number {
+  if (version !== 8 && version !== 9) return version;
+  const hasColumn = (table: string, column: string) =>
+    (sqlite.pragma(`table_info(${table})`) as { name: string }[]).some(
+      ({ name }) => name === column,
+    );
+  if (!hasColumn("external_effect", "project_id") || hasColumn("agent_session", "last_activity_at"))
+    return version;
+  const oldIndex = (sqlite.pragma("index_list(event)") as { name: string }[]).some(
+    ({ name }) => name === "event_decision_answer_marker",
+  );
+  if ((version === 9) !== oldIndex) return version;
+  return sqlite.transaction(() => {
+    for (const sql of MIGRATIONS.slice(7, 11)) sqlite.exec(sql);
+    const answerIndex = MIGRATIONS[12];
+    if (!answerIndex) throw new Error("Missing relocated decision answer index.");
+    sqlite.exec(answerIndex);
+    sqlite.pragma("user_version = 13");
+    return 13;
+  })();
+}
 
 /** Runs the migrations that have not run yet, each in its own transaction. */
 export function migrate(sqlite: Database.Database): void {
@@ -400,7 +523,11 @@ export function migrate(sqlite: Database.Database): void {
       `database schema version ${current} is newer than this engine (${MIGRATIONS.length})`,
     );
   }
-  for (let version = current; version < MIGRATIONS.length; version++) {
+  for (
+    let version = recoverPreMergeLifecycle(sqlite, recoverPreMergeMentions(sqlite, current));
+    version < MIGRATIONS.length;
+    version++
+  ) {
     const sql = MIGRATIONS[version] ?? "";
     sqlite.transaction(() => {
       sqlite.exec(sql);

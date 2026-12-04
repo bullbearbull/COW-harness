@@ -87,6 +87,19 @@ export class EventLog {
     return result;
   }
 
+  /** Isolate one reservation without rolling back its surrounding board post. */
+  savepoint<T>(fn: () => T): T {
+    const pending = this.#pending;
+    if (pending === null) return this.transaction(fn);
+    const start = pending.length;
+    try {
+      return this.#database.sqlite.transaction(fn)();
+    } catch (error) {
+      pending.length = start;
+      throw error;
+    }
+  }
+
   append(input: AppendInput): EventLogLine {
     const line = EventLogLine.parse({
       id: input.id ?? this.#ids.next("evt"),
@@ -125,6 +138,28 @@ export class EventLog {
 
   get(id: string): StoredEvent | undefined {
     const row = this.#database.db.select().from(event).where(eq(event.id, id)).get();
+    return row === undefined ? undefined : toStored(row);
+  }
+
+  /** The immutable authoring snapshot used only for recovering its own dispatch. */
+  authoredPost(
+    projectId: string,
+    postId: string,
+    kind: "issue" | "comment",
+  ): StoredEvent | undefined {
+    const path = kind === "issue" ? "$.issue.id" : "$.commentId";
+    const row = this.#database.db
+      .select()
+      .from(event)
+      .where(
+        and(
+          eq(event.projectId, projectId),
+          eq(event.type, `${kind}.created`),
+          sql`json_extract(${event.payload}, ${path}) = ${postId}`,
+        ),
+      )
+      .orderBy(desc(event.seq))
+      .get();
     return row === undefined ? undefined : toStored(row);
   }
 

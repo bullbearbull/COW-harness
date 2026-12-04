@@ -426,7 +426,7 @@ export class WorkerFinalizer {
               board.updateFinish(id, { plan: { ...plan }, retainOnly: true, rejected: true });
               this.#event(target, "session.verification_rejected", { code: "limit" });
               this.#activity(target, "verification_rejected", [
-                "Git verification limits were exceeded; unverified work was not published.",
+                "Git verification limits were exceeded; unverified work was intentionally discarded, without publication or a retained ref.",
               ]);
             });
           }

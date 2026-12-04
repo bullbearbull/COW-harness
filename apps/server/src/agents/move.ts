@@ -46,7 +46,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   const threadId = thread?.id ?? null;
   const actor = { kind: layer, id: agent.id } as const;
   if (trigger.line.type === "message.decision.answer" && thread && threadClosed(thread)) {
-    decisionAnswerFence(deps.log, trigger, actor, thread);
+    decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
     return;
   }
 
@@ -97,7 +97,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   ) {
     throw new DecisionAnswerModelUnavailable();
   }
-  const answer = decisionAnswerFence(deps.log, trigger, actor, thread);
+  const answer = decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
   if (answer === false) return;
   await deps.models.run({
     role: layer,

@@ -938,6 +938,35 @@ describe("BuiltinWorkers", () => {
     await expect(refusal).rejects.toMatchObject({ error: { code: "conflict" } });
   });
 
+  it("rejects a durable board prompt without a live runtime instead of buffering it", async () => {
+    const { model, prompts } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model);
+    const refusal = f.workers.prompt(f.row.id, "Do not claim acceptance yet.", {
+      requireRuntime: true,
+    });
+    await expect(refusal).rejects.toBeInstanceOf(WorkerPromptRejected);
+    expect(f.activities()).toEqual([]);
+    await f.start();
+    await f.until("complete");
+    expect(prompts[0]).not.toContain("Do not claim acceptance yet.");
+  });
+
+  it("uses but does not double-store the initial prompt snapshotted by dispatch", async () => {
+    const { model, prompts } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model);
+    f.engine.board.addActivity({
+      sessionId: f.row.id,
+      authorId: f.orchestrator.id,
+      type: "prompt",
+      body: f.request.directive,
+    });
+    await f.workers.start({ ...f.request, initialPromptRecorded: true });
+    await f.until("complete");
+    const stored = f.engine.board.listActivities(f.row.id).filter(({ type }) => type === "prompt");
+    expect(stored).toMatchObject([{ type: "prompt", body: f.request.directive }]);
+    expect(prompts[0]?.match(/Inspect this implementation\./g)).toHaveLength(1);
+  });
+
   it("has waiting prompts queued before listeners start the worker", async () => {
     const { model, prompts } = scriptedModel([{ text: DONE }]);
     const f = fixture(model);

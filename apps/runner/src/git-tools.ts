@@ -9,8 +9,12 @@ async function normalizedPaths(ws: Workspaces, issueId: string, paths?: string[]
   );
 }
 
-export function gitStatus(ws: Workspaces, issueId: string): Promise<WorktreeStatus> {
-  return ws.status(issueId);
+export function gitStatus(
+  ws: Workspaces,
+  issueId: string,
+  guarded = false,
+): Promise<WorktreeStatus> {
+  return ws.status(issueId, guarded);
 }
 
 export interface GitDiffInput {
@@ -22,6 +26,7 @@ export async function gitDiff(
   ws: Workspaces,
   issueId: string,
   input: GitDiffInput = {},
+  guarded = false,
 ): Promise<{ diff: string; truncated: boolean }> {
   const paths = await normalizedPaths(ws, issueId, input.paths);
   const { stdout, truncated } = await ws.runWorktreeGit(
@@ -35,7 +40,7 @@ export async function gitDiff(
       "--",
       ...paths,
     ],
-    { maxBuffer: 256 * 1024, allowTruncated: true },
+    { maxBuffer: 256 * 1024, allowTruncated: true, guarded },
   );
   return { diff: new TextDecoder().decode(stdout, { stream: truncated }), truncated };
 }
@@ -122,16 +127,16 @@ export async function gitLog(
   ws: Workspaces,
   issueId: string,
   input: { max?: number } = {},
+  guarded = false,
 ): Promise<{ sha: string; subject: string }[]> {
   const max = input.max ?? 20;
   if (!Number.isSafeInteger(max) || max < 1 || max > 100) {
     throw new RunnerError("invalid_input", "The Git log limit is invalid.");
   }
-  const { stdout } = await ws.runWorktreeGit(issueId, [
-    "log",
-    `-${max}`,
-    "--format=%H%x00%s",
-    "HEAD",
-  ]);
+  const { stdout } = await ws.runWorktreeGit(
+    issueId,
+    ["log", `-${max}`, "--format=%H%x00%s", "HEAD"],
+    { guarded },
+  );
   return parseLog(stdout);
 }

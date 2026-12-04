@@ -160,6 +160,7 @@ describe("worker lifecycle recovery", () => {
       const blocked = new Engine(f.options);
       open.push(blocked);
       await blocked.idle();
+      expect(blocked.board.countSessions(read.id, ["active", "pending"])).toBe(1);
       expect(
         blocked.log.list({
           sessionId: row.id,
@@ -169,12 +170,27 @@ describe("worker lifecycle recovery", () => {
       close(blocked);
       f.clock.advance(1_000);
       const stopRecoveredRead = vi.fn(async () => undefined);
+      vi.useFakeTimers();
       const recovered = new Engine({ ...f.options, stopRecoveredRead });
       open.push(recovered);
+      const append = recovered.log.append.bind(recovered.log);
+      let failed = false;
+      vi.spyOn(recovered.log, "append").mockImplementation((input) => {
+        if (input.type === "session.read_runtime_lost" && !failed) {
+          failed = true;
+          throw new Error("fixture settlement write failed");
+        }
+        return append(input);
+      });
+      await recovered.idle();
+      expect(failed).toBe(true);
+      expect(recovered.board.countSessions(read.id, ["active", "pending"])).toBe(1);
+      await vi.advanceTimersByTimeAsync(250);
       await recovered.idle();
       expect(stopRecoveredRead).toHaveBeenCalledTimes(1);
       expect(stopRecoveredRead).toHaveBeenCalledWith(row.id, issue.id, expect.any(AbortSignal));
       expect(recovered.board.getSession(row.id)?.state).toBe(state);
+      expect(recovered.board.countSessions(read.id, ["active", "pending"])).toBe(0);
       expect(
         recovered.log.list({ sessionId: row.id, types: ["session.read_runtime_lost"] }),
       ).toHaveLength(1);
@@ -772,15 +788,28 @@ describe("decision answer outbox", () => {
         target: "orchestrator",
         model,
       });
+    const append = f.engine.log.append.bind(f.engine.log);
+    let writeFailed = false;
+    const marker = vi.spyOn(f.engine.log, "append").mockImplementation((input) => {
+      if (input.type === "decision.answer_waiting_on_model" && !writeFailed) {
+        writeFailed = true;
+        throw new Error("fixture marker write failed");
+      }
+      return append(input);
+    });
     assign("missing");
     await f.engine.idle();
+    expect(writeFailed).toBe(true);
+    expect(f.engine.log.list({ types: ["decision.answer_waiting_on_model"] })).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(quiet.doGenerateCalls).toHaveLength(count);
     expect(
       f.engine.log.list({ types: ["decision.answer_waiting_on_model"] })[0]?.line.causedBy,
     ).toBe(answer.id);
     expect(f.engine.log.list({ types: ["decision.answer_started"] })).toHaveLength(0);
+    marker.mockRestore();
     assign("orchestrator");
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(2_000);
     await f.engine.idle();
     expect(quiet.doGenerateCalls).toHaveLength(count + 1);
     expect(

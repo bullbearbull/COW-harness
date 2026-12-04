@@ -17,6 +17,7 @@ export function decisionAnswerFence(
   trigger: StoredEvent,
   actor: ActorRef,
   thread: ThreadRow | undefined,
+  board: Board,
 ): string | false | undefined {
   const { line } = trigger;
   if (line.type !== "message.decision.answer") return undefined;
@@ -39,6 +40,27 @@ export function decisionAnswerFence(
     )
       return false;
     if (threadClosed(thread)) {
+      const card = board.getDecision(decisionId);
+      if (card?.threadId === thread.id && card.status === "answered" && card.executedAt === null) {
+        const record = decisionRecord(card);
+        if (
+          record.action !== undefined &&
+          record.answer !== undefined &&
+          record.options[record.answer.chosen]?.executes === true &&
+          board.getExternal(effectKey("decision", decisionId)) === undefined
+        ) {
+          board.withdrawDecision(decisionId);
+          log.append({
+            projectId: line.project,
+            threadId: thread.id,
+            actor,
+            trust: "relay",
+            type: "decision.retired",
+            payload: { decisionId, reason: "thread_closed" },
+            causedBy: line.id,
+          });
+        }
+      }
       log.append({
         projectId: line.project,
         threadId: thread.id,
@@ -224,6 +246,7 @@ export function recoverDecisionOutbox(options: {
 }) {
   const { board, log, messages, systemActorId, hasExternal, modelReady, route } = options;
   const waiting = new Set<string>();
+  const unrecorded = new Set<string>();
   const inFlight = new Set<string>();
   const marked = new Set(
     log.list({ types: [WAITING], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => line.causedBy),
@@ -239,22 +262,33 @@ export function recoverDecisionOutbox(options: {
     }
     const parsed = MessageEnvelope.safeParse(line.payload);
     if (!parsed.success || parsed.data.kind !== "decision.answer") return;
-    log.append({
-      projectId: line.project,
-      threadId: line.thread,
-      actor: { kind: "system", id: systemActorId },
-      trust: "relay",
-      type: WAITING,
-      payload: { decisionId: parsed.data.body.decisionId, reason: "model_unavailable" },
-      causedBy: line.id,
-    });
-    marked.add(line.id);
     waiting.add(line.id);
+    try {
+      log.append({
+        projectId: line.project,
+        threadId: line.thread,
+        actor: { kind: "system", id: systemActorId },
+        trust: "relay",
+        type: WAITING,
+        payload: { decisionId: parsed.data.body.decisionId, reason: "model_unavailable" },
+        causedBy: line.id,
+      });
+      marked.add(line.id);
+      unrecorded.delete(line.id);
+    } catch {
+      unrecorded.add(line.id);
+      console.error("The decision answer waiting marker could not be saved; recovery will retry.");
+    }
   };
 
   const enqueue = (stored: StoredEvent) => {
     const id = stored.line.id;
     if (inFlight.has(id)) return;
+    if (unrecorded.has(id) && modelReady(stored.line.project)) {
+      hold(stored);
+      if (unrecorded.has(id)) return;
+      waiting.delete(id);
+    }
     if (!modelReady(stored.line.project)) {
       hold(stored);
       return;
@@ -308,6 +342,7 @@ export function recoverDecisionOutbox(options: {
       closed = true;
       clearTimeout(timer);
       waiting.clear();
+      unrecorded.clear();
       inFlight.clear();
     },
   };

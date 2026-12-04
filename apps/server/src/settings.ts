@@ -12,7 +12,8 @@ import type { ActorRow, ProjectRow } from "./board.js";
 const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
   "COW_OWNER_TOKEN",
   "COW_RUNNER_TOKEN",
-  // Register repository-host credential names here when its environment binding is added.
+  "COW_RUNNER_READ_TOKEN",
+  "COW_GITHUB_TOKEN",
 ]);
 
 export function isReservedServerSecretEnv(name: string): boolean {
@@ -28,6 +29,11 @@ export const ProjectSettings = z.looseObject({
   repo: z.string().min(1).optional(),
   repoUrl: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** Last verified head at setup time; Worker execution still resolves live. */
+  baseHead: z
+    .string()
+    .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+    .optional(),
   /** Name of a runner-managed, preconfigured project check profile. */
   checkProfile: z.string().min(1).optional(),
   /** Programs and optional argument prefixes allowed for Worker commands. */

@@ -21,3 +21,5 @@ For a deployment that supplies a Worker gateway:
    confirmed; do not clear the pending marker by hand.
 
 The stock server entry point does not wire a Worker gateway and rejects all Worker starts.
+
+Before restoring a backup, stop and clean up runner processes and workspaces from post-backup read Workers that the restored DB may no longer record.
