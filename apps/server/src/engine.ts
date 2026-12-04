@@ -25,6 +25,8 @@ import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
 
+export { BuiltinWorkers } from "./workers/loop.js";
+
 export interface EngineOptions {
   /** SQLite file, or ":memory:". */
   databasePath: string;

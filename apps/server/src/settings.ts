@@ -15,6 +15,12 @@ export const ProjectSettings = z.looseObject({
   /** The repository and base branch Workers start from (04 §4.1 `baseRef`). */
   repo: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** Programs and optional argument prefixes allowed for Worker commands. */
+  workerCommands: z
+    .array(
+      z.strictObject({ program: z.string().min(1), argsPrefix: z.array(z.string()).optional() }),
+    )
+    .default([]),
   /** 04 §5. The branch name template; `<slug>` is replaced by the issue's slug. */
   branchTemplate: z.string().includes("<slug>").optional(),
   /** 02 R7, 03 §4. The merge methods a decision card may use. */

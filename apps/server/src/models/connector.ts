@@ -79,6 +79,7 @@ export interface ModelRun {
   tools: ToolSet;
   /** Model calls in this run. */
   maxSteps: number;
+  workerGenerate?: typeof generateText<ToolSet>;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord) => void;
 }
@@ -137,7 +138,7 @@ export class ModelConnector {
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     try {
-      await generateText({
+      await (request.workerGenerate ?? generateText)({
         model: entry.model,
         ...(effort === null ? {} : { reasoning: effort }),
         system: request.system,

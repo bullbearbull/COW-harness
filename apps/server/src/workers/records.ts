@@ -1,0 +1,64 @@
+import { redactSecrets } from "@cow-harness/policy";
+import { z } from "zod";
+
+const runnerFailure = z.object({
+  error: z.object({
+    code: z.string().min(1),
+    message: z.string().min(1),
+    retryable: z.boolean(),
+  }),
+});
+
+export type WorkerToolFailure = z.infer<typeof runnerFailure>;
+
+export function toolFailure(value: unknown): WorkerToolFailure {
+  const parsed = runnerFailure.safeParse(value);
+  if (parsed.success) {
+    const { code, message, retryable } = parsed.data.error;
+    return { error: { code, message: mask(message, 500), retryable } };
+  }
+  return { error: { code: "upstream", message: "The Worker tool failed.", retryable: false } };
+}
+
+export function mask(text: string, limit: number): string {
+  return redactSecrets(text).text.slice(0, limit);
+}
+
+/** Redact strings before JSON serialization (including values that span lines). */
+export function redactValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === "string") return redactSecrets(value).text;
+  if (typeof value === "bigint") return value.toString();
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[Repeated object]";
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((entry) => redactValue(entry, seen));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      redactSecrets(key).text,
+      redactValue(entry, seen),
+    ]),
+  );
+}
+
+export function brief(value: unknown, limit: number): string {
+  if (typeof value === "string") return mask(value, limit);
+  try {
+    return mask(JSON.stringify(redactValue(value)) ?? "(no result)", limit);
+  } catch {
+    return "(unavailable)";
+  }
+}
+
+export function inputSummary(name: string, input: unknown): string {
+  // We do not need to store full command arguments or source text to explain a tool call.
+  if (input !== null && typeof input === "object") {
+    const raw = input as Record<string, unknown>;
+    if (name === "run_command" && Array.isArray(raw.argv)) {
+      return brief({ program: raw.argv[0], arguments: raw.argv.length - 1, cwd: raw.cwd }, 200);
+    }
+    if (name === "write_file" || name === "edit_file") {
+      return brief({ path: raw.path }, 200);
+    }
+  }
+  return brief(input, 200);
+}
