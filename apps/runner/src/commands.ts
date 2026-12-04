@@ -127,6 +127,7 @@ export async function startCommand(
   ctx: CommandContext,
   options: CommandOptions,
   input: CommandInput,
+  onChildClose?: (closed: Promise<void>) => void,
 ): Promise<{ completion: Promise<CommandResult> }> {
   checkSessionId(ctx.sessionId);
   const [program, ...args] = input.argv;
@@ -176,6 +177,7 @@ export async function startCommand(
         cwd.root,
         timeout,
         maxOutputBytes,
+        onChildClose,
       );
       // The directory handle closes asynchronously; keep an early launch
       // rejection handled until the caller receives the completion promise.
@@ -205,6 +207,7 @@ function launch(
   root: string,
   timeout: number,
   maxOutputBytes: number,
+  onChildClose?: (closed: Promise<void>) => void,
 ): Promise<CommandResult> {
   const out = new Tail(maxOutputBytes);
   const err = new Tail(maxOutputBytes);
@@ -227,6 +230,9 @@ function launch(
         COW_WORKSPACE: workspaceKey(ctx.worktree),
       },
     });
+    // The response may time out or reject before the process has closed.
+    // Register its separate lifetime synchronously with spawn and admission.
+    onChildClose?.(new Promise<void>((closed) => child.once("close", closed)));
     let timedOut = false;
     let settled = false;
     let soft: ReturnType<typeof setTimeout> | undefined;

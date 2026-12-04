@@ -326,6 +326,7 @@ export function prepareWorkerCall(
 
   const startupDeferred = deps.dispatchCanSend?.() === false;
   const writes = spec.writesBranch;
+  deps.workers.requireStart?.(writes);
   // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
   const branch = writes
     ? (plan.branch ?? branchName(settings, `task-${ids.ulid().slice(-6).toLowerCase()}`))
@@ -355,6 +356,9 @@ export function prepareWorkerCall(
         writes,
         branch,
         state: "pending",
+        ...(!writes && deps.workers.ephemeralReadRuntime
+          ? { runtime: "ephemeral_read" as const }
+          : {}),
       },
       changeMeta,
     );

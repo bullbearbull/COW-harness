@@ -100,7 +100,9 @@ describe("first-run API", () => {
     const pullKey = effectKey("pull-open", s.projectId, configured.repo, "head", "main");
     board.claimExternal(decisionKey, "fixture", scope);
     board.claimExternal(pullKey, "fixture", scope);
+    const before = board.getProject(s.projectId)?.settings;
     const rejected = await s.app.request(s.repo, request(OWNER_TOKEN, target));
+    expect(board.getProject(s.projectId)?.settings).toEqual(before);
     expect(rejected.status).toBe(409);
     expect(await rejected.json()).toMatchObject({
       error: { code: "conflict" },
@@ -112,7 +114,10 @@ describe("first-run API", () => {
     );
     expect(baseRejected.status).toBe(409);
     expect((await s.app.request(s.repo, request(OWNER_TOKEN, configured))).status).toBe(200);
-    expect(board.getProject(s.projectId)?.settings.repo).toBe(configured.repo);
+    expect(board.getProject(s.projectId)?.settings).toMatchObject({
+      ...configured,
+      baseHead: "a".repeat(40),
+    });
     board.releaseExternal(decisionKey);
     board.finishExternal(pullKey, { number: 1 });
     const approvalOnly = await s.app.request(s.repo, request(OWNER_TOKEN, target));
@@ -310,6 +315,7 @@ describe("first-run API", () => {
     expect(s.engine.board.getProject(project.id)?.settings).toEqual({
       repo: "org/demo",
       baseBranch: "release/next",
+      baseHead: "a".repeat(40),
       branchTemplate: "work/<slug>",
     });
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
@@ -622,6 +628,7 @@ describe("first-run API", () => {
     expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({
       repo: "org/demo",
       baseBranch: "main",
+      baseHead: "a".repeat(40),
     });
   });
 

@@ -1,10 +1,11 @@
 # Run the server and runner with Compose
 
 1. Copy `deploy/.env.example` to `deploy/.env`. Set the named model catalog
-   (`COW_MODELS`, `COW_COORDINATOR_MODEL`) and two different tokens:
-   `COW_OWNER_TOKEN` for the UI/API and `COW_RUNNER_TOKEN` for the runner. Generate
-   each independently with `openssl rand -hex 32`. Keep values and provider
-   credentials out of version control.
+   (`COW_MODELS`, `COW_COORDINATOR_MODEL`) and three distinct tokens:
+   `COW_OWNER_TOKEN` for the UI/API, `COW_RUNNER_TOKEN` for full runner access,
+   and `COW_RUNNER_READ_TOKEN` for guarded reads. Generate each independently
+   with `openssl rand -hex 32`. Keep values and provider credentials out of
+   version control.
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -14,9 +15,13 @@
 4. Check both services with
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps`.
    The server's `/api/health` and the runner's `/v1/health` are independent
-   liveness checks. The runner health endpoint is used inside its container;
-   there is no runner port on the host. The server starts after the runner is
-   healthy, but an engine-to-runner call is not wired or tested by these checks.
+   liveness checks. The server also probes the runner with a two-second
+   limit at startup. Under `runner` in `/api/health`, `ready` reports the
+   startup probe and whether the runner advertises guarded detached reads.
+   `unavailable` reports a bounded failure reason without blocking server
+   startup. This public probe does not test the runner token. The `web`
+   field reports `api_only` if the built UI is missing or cannot be read.
+   There is no runner port on the host.
 
 ## Subscription plan cautions
 
@@ -64,27 +69,68 @@ The server keeps its default network for provider access and publishes only
 runs as a non-root user. The server and runner have separate volumes. The
 runner's `COW_RUNNER_ROOT=/runner-data/workspaces` is a writable subdirectory
 of its named volume. The runner receives no provider credentials or repository
-tokens; its token is the only secret passed to it.
+tokens; the full and read-only runner tokens are its only secrets.
 
-The internal endpoint `COW_RUNNER_URL=http://runner:8788` is plain HTTP. Both
-services receive the same `COW_RUNNER_TOKEN`. The server does not yet use these
-settings; connector wiring and the owner's decision on internal TLS are
-pending. Keep both ports off public interfaces unless a corresponding access
-design has been approved. For the UI/API, use a TLS-terminating proxy before
-exposing the loopback service beyond its host.
+The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read
+token in plaintext over the isolated Compose network. Never let it cross an
+untrusted network. With explicit opt-in, plaintext is limited to loopback,
+single-label hosts, and private IP literals; use HTTPS for any other host.
+Only the runner gets the full credential in the default Compose deployment.
+Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
+permits only guarded reads, and health does not require a credential.
+Compose opts both sides into non-loopback HTTP with
+`COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose, configure the runner
+URL and read token together to enable guarded reads. The server never reads or
+uses the full token, regardless of the write setting. A URL without a read
+token leaves runner reads disabled with `missing_read_credential` in health.
+Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
+Keep both ports off public interfaces unless a corresponding access design
+has been approved. For the UI/API, use a TLS-terminating proxy before exposing
+the loopback service beyond its host.
 
-The runner currently initializes a local bare repository and prepares a
-worktree only after the requested start commit exists locally. Its HTTP API
-does not clone, fetch, push, or accept an inbound bundle. The preparer must
-seed the bare repository inside the runner volume, for example from a
-trusted local bundle; a runner distribution/transport endpoint is not part of
-this package. The intended production flow leaves upstream fetches, credentials
-and pushes on the server/engine side. No runner internet route is needed to
-initialize or check an already seeded workspace. External downloads during a
-project's setup are separate; prefer prebuilt or offline inputs. If outbound
-access is approved, use a separate, restricted egress network or proxy in a
-deployment override rather than changing the default internal link.
+To select a repository host, set `COW_REPO_HOST=github` or `local-git` and
+`COW_REPO_OWNER` and `COW_REPO_NAME` for a single repository. GitHub needs
+`COW_GITHUB_TOKEN` in the server environment only. It accepts an optional
+HTTPS `COW_GITHUB_API_URL` without embedded credentials. For branch deletion on a custom GitHub host, set HTTPS `COW_GITHUB_GRAPHQL_URL` if the API URL does not use the standard `/api/v3` suffix. Local Git needs an
+absolute `COW_LOCAL_GIT_DIR` pointing to a mounted Git directory inside the
+server; use a read-only mount. This mode cannot publish branches, delete
+branches, or open or merge pull requests. Omitting `COW_REPO_HOST` leaves the
+repository host disconnected. A new project receives the configured repository
+name; startup does not change an existing project's repository. For an existing
+project with no repository, connect it in First-run setup or call the
+owner-only `PUT /api/projects/:projectId/setup/repository` with `repo` and
+`baseBranch`. The configured host verifies the branch and the server records
+its current head before guarded reads can work. This setup record is not a
+permanent pin; the Worker still resolves the branch at run time. If outstanding
+repository operations block the change, resolve those before reconnecting.
+
+A read-only Worker can use a clean detached checkout that a trusted operator
+has already provisioned at `$COW_RUNNER_ROOT/issues/<issueId>/work`, with the
+runner home at `$COW_RUNNER_ROOT/issues/<issueId>/home`. It must match
+the branch head returned by the repository host, and must have no changes,
+untracked files, or ignored files. Prepare it before dispatch. A guarded
+read is rejected while a runner command or its tracked process group is
+alive or the group cannot be verified. Guarded Git subprocesses are timed out
+so a stalled Git operation releases the issue queue. Keep the runner exclusive to the engine and trusted provisioner,
+and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
+removes that checkout. It admits no command, commit, or file-write tools.
+The runner HTTP API does not clone, fetch, push, or exchange bundles.
+On server restart, the engine closes only sessions recorded as belonging to its
+ephemeral read runtime. Older or unverified reservations are left untouched.
+`COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
+The server refuses write sessions regardless of that flag until it supports
+cancelable preparation, exact session ownership, independent process
+verification, and archive-based finalization. The flag does not change credential selection.
+
+Prefer prebuilt or offline inputs. If outbound access is approved, use a
+separate, restricted egress network or proxy in a deployment override rather
+than changing the default internal link.
 
 The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
+
+Before rolling back the engine, reconcile all unresolved claims for decision
+effects with their external outcomes. An older engine cannot open the new
+schema; to roll back, restore a compatible database backup from before the
+upgrade. Do not point the older engine at the upgraded volume.

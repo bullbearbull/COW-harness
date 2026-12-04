@@ -225,7 +225,10 @@ export class Board extends BoardData {
     return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
   }
 
-  setProjectRepository(id: string, repository: { repo: string; baseBranch: string }): void {
+  setProjectRepository(
+    id: string,
+    repository: { repo: string; baseBranch: string; baseHead?: string },
+  ): void {
     this.#log.transaction(() => {
       const project = this.getProject(id);
       if (project === undefined) throw new ToolFailure("not_found", "The project was not found.");
@@ -244,7 +247,7 @@ export class Board extends BoardData {
       }
       this.#db
         .update(t.project)
-        .set({ settings: { ...project.settings, ...repository } })
+        .set({ settings: { ...project.settings, ...repository, baseHead: repository.baseHead } })
         .where(eq(t.project.id, id))
         .run();
     });
@@ -758,6 +761,7 @@ export class Board extends BoardData {
       writes: boolean;
       branch: string | null;
       state: SessionState;
+      runtime?: "ephemeral_read";
     },
     meta: ChangeMeta,
   ): SessionRow {
@@ -798,6 +802,7 @@ export class Board extends BoardData {
         state: row.state,
         writes: row.writes,
         branch: row.branch,
+        ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
       });
       return row;
     });

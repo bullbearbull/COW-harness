@@ -52,6 +52,10 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Only the in-process borrowed read runtime may record this restart proof. */
+  ephemeralReadRuntime?: true;
+  /** Synchronous deployment capability check before reserving a new session. */
+  requireStart?(writes: boolean): void;
   /** Omitted by adapters that are ready for their whole lifetime. */
   isReady?(): boolean;
   onReady?(listener: () => void): () => void;

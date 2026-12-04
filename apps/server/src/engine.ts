@@ -36,6 +36,7 @@ import {
   type RepoHost,
   unconnectedWorkers,
   type WorkerGateway,
+  WorkerStartRejected,
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
@@ -57,6 +58,8 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
+import type { WorkerWorkspace } from "./workers/workspace.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -69,6 +72,13 @@ export interface EngineOptions {
   enabledPlans?: ReadonlySet<PlanId>;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Single engine deployment: retire borrowed read sessions from its previous process. */
+  recoverEphemeralReadRuntime?: boolean;
+  /** Only for deployment adapters that cannot safely prepare writable workspaces. */
+  readOnlyWorkers?: {
+    workspace(board: Board): WorkerWorkspace;
+    requireStart(writes: boolean): void;
+  };
   finalization?: {
     workspace: FinalizationWorkspace;
     git: FinalizationGit | EngineGitOptions;
@@ -176,19 +186,39 @@ export class Engine {
         finish?.recover().catch(() => {
           console.error("Worker finalization recovery remains pending.");
         }) ?? Promise.resolve();
-      const workers: WorkerGateway =
-        options.workers ??
-        (finish === undefined || finalization === undefined
-          ? unconnectedWorkers
+      // The exclusive file lease is already held, so only this Engine can
+      // retire its predecessor's locally borrowed read runtimes.
+      if (options.recoverEphemeralReadRuntime)
+        recoverEphemeralReads(this.board, this.log, this.system.id);
+      const readOnly = options.readOnlyWorkers;
+      const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
+      const builtin =
+        workspace === undefined
+          ? undefined
           : new BuiltinWorkers({
               board: this.board,
               log: this.log,
               ids: this.ids,
               clock: this.clock,
               connector: this.connector,
-              workspace: finalization.workspace,
-              finalizer: finish,
-            }));
+              workspace,
+              ...(finish === undefined ? {} : { finalizer: finish }),
+            });
+      const workers: WorkerGateway =
+        options.workers ??
+        (readOnly !== undefined && builtin !== undefined && finalization === undefined
+          ? {
+              ephemeralReadRuntime: true,
+              requireStart: (writes) => readOnly.requireStart(writes),
+              start: async (request) => {
+                const session = this.board.getSession(request.sessionId);
+                if (request.branch !== null || session?.writes !== false)
+                  throw new WorkerStartRejected();
+                return builtin.start(request);
+              },
+              prompt: (sessionId, text, options) => builtin.prompt(sessionId, text, options),
+            }
+          : (builtin ?? unconnectedWorkers));
       this.#workers = workers;
       // A fresh database has nothing for a startup scan to reconcile. Any
       // existing reservations must be classified before event-driven draining.

@@ -9,8 +9,16 @@ import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
 import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
-import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
-import { withWebUi } from "./web-static.js";
+import { configuredRepoHost } from "./repositories/configured-host.js";
+import { type WebUiHealth, withWebUi } from "./web-static.js";
+import {
+  configureRunner,
+  missingRunnerCredentialGateway,
+  observeRunnerHealth,
+  RunnerReadOnlyWorkspace,
+  requireReadOnlyWorker,
+  resolveReadHead,
+} from "./workers/runner-workspace.js";
 
 /**
  * Server entry. Settings come from the environment (07 §2). The model catalog
@@ -63,6 +71,8 @@ function parseModels(json: string) {
 }
 
 const env = Env.parse(process.env);
+const { repo, repository } = configuredRepoHost(process.env);
+const { client, probe, writes } = configureRunner(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
 const enabledPlans = enabledPlanPresets(process.env);
 warnEnabledPlans(enabledPlans, (notice) => console.warn(notice));
@@ -79,8 +89,23 @@ const engine = new Engine({
       ? {}
       : { orchestratorEffort: env.COW_ORCHESTRATOR_EFFORT }),
   },
-  workers: unconnectedWorkers,
-  repo: unconnectedRepo,
+  repo,
+  recoverEphemeralReadRuntime: true,
+  ...(client === undefined || probe === undefined
+    ? probe === undefined
+      ? {}
+      : { workers: missingRunnerCredentialGateway(writes) }
+    : {
+        readOnlyWorkers: {
+          workspace: (board) =>
+            new RunnerReadOnlyWorkspace({
+              client,
+              probe,
+              readHead: (input) => resolveReadHead(board, repo, input),
+            }),
+          requireStart: (requestedWrites) => requireReadOnlyWorker(requestedWrites, writes),
+        },
+      }),
 });
 
 const known = engine.board
@@ -97,14 +122,31 @@ const owner =
   known ?? engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
 const project =
   existing ??
-  engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
+  engine.createProject({
+    key: env.COW_PROJECT_KEY,
+    name: env.COW_PROJECT_NAME,
+    ownerId: owner.id,
+    ...(repository === undefined ? {} : { settings: { repo: repository } }),
+  });
 
-await engine.recoverBoardDispatches();
+const runnerHealth = observeRunnerHealth(probe);
+let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
-  setup: { credentialStatus: () => providerCredentialStatus(configs) },
+  setup: {
+    credentialStatus: () => providerCredentialStatus(configs),
+    ...(repository === undefined ? {} : { branchHead: repo.branchHead }),
+  },
+  serviceHealth: () => ({ runner: runnerHealth.current(), web: webHealth }),
 });
-const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)));
+const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {
+  onStatus(health) {
+    webHealth = health;
+    if (health.status === "api_only") {
+      console.warn(`The web UI is unavailable (${health.reason}); serving the API only.`);
+    }
+  },
+});
 serve(
   {
     fetch: (request, { incoming }) => web(request, incoming.url),
@@ -115,5 +157,17 @@ serve(
     console.log(
       `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
     );
+    // Recovery owns the dispatch admission fence and retry/backoff; neither
+    // recovery nor the health probe should block the API from listening.
+    void engine.recoverBoardDispatches().catch(() => {
+      console.error("The engine could not resume Worker dispatch recovery.");
+    });
+    void runnerHealth.check().then((runner) => {
+      if (runner.status === "unavailable") {
+        console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);
+      } else if (runner.status === "ready" && !runner.readOnlyWorkspaces) {
+        console.warn("The runner does not advertise verified detached read-only checkouts.");
+      }
+    });
   },
 );
