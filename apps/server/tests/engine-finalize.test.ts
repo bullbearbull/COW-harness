@@ -1,0 +1,1696 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { devNull, tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
+import {
+  BuiltinWorkers,
+  type Engine,
+  EngineGit,
+  type FinalizationGit,
+  type FinalizationWorkspace,
+  WorkerFinalizer,
+} from "../src/engine.js";
+import { ToolFailure } from "../src/tools/errors.js";
+import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-dispatch.js";
+import { trustedRemote } from "../src/workers/engine-git.js";
+import {
+  type CommitScan,
+  RepairCleanupFailure,
+  RepositoryIdentityMismatch,
+} from "../src/workers/finalization-ports.js";
+import type { WorkspacePrepare } from "../src/workers/workspace.js";
+import { type FakeRepo, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
+
+const REPO = "acme/app";
+const BRANCH = "cow/ship";
+const BASE = "b".repeat(40);
+const CLEAN = "c".repeat(40);
+const OTHER = "d".repeat(40);
+const LEAK = ["ghp", "_", "a1B2".repeat(9)].join("");
+
+const TEST_REPOSITORY = { host: "git.example.test", name: REPO };
+
+function shellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+function testGit(cwd: string, ...args: string[]): string {
+  return testGitBytes(cwd, args).toString("utf8").trim();
+}
+
+function testGitBytes(cwd: string, args: string[], input?: Buffer): Buffer {
+  return execFileSync(
+    "git",
+    [
+      "-c",
+      `core.hooksPath=${devNull}`,
+      "-c",
+      "commit.gpgSign=false",
+      "-c",
+      "tag.gpgSign=false",
+      ...args,
+    ],
+    {
+      cwd,
+      ...(input === undefined ? {} : { input }),
+      env: {
+        PATH: process.env.PATH ?? "",
+        LANG: "C",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: devNull,
+        GIT_CONFIG_SYSTEM: devNull,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    },
+  );
+}
+
+class TestWorkspace implements FinalizationWorkspace {
+  branch: string | null = BRANCH;
+  head = CLEAN;
+  active = 0;
+  dirty: string[] = [];
+  missing = false;
+  interruptRestore = false;
+  readonly operations: string[] = [];
+  readonly restores: Parameters<FinalizationWorkspace["restore"]>[0][] = [];
+  readonly prepared: WorkspacePrepare[] = [];
+
+  async prepare(request: WorkspacePrepare) {
+    this.prepared.push(request);
+    return { head: this.head };
+  }
+
+  async discardPreparation() {
+    this.operations.push("discard-preparation");
+  }
+  async call() {
+    return { ok: true };
+  }
+  async stopAll() {
+    this.operations.push("stop");
+    return { stopped: 0 };
+  }
+  async running() {
+    this.operations.push("running");
+    return this.active;
+  }
+  async inspect() {
+    this.operations.push("inspect");
+    return this.missing
+      ? null
+      : { branch: this.branch, head: this.head, dirtyPaths: [...this.dirty] };
+  }
+  async discard() {
+    this.operations.push("discard");
+    return this.dirty.splice(0);
+  }
+  async bundle() {
+    this.operations.push("bundle");
+    return new Uint8Array([1]);
+  }
+  async restore(input: Parameters<FinalizationWorkspace["restore"]>[0]) {
+    this.operations.push("restore");
+    this.restores.push(input);
+    if (this.interruptRestore) {
+      this.missing = true;
+      throw new ToolFailure("upstream", "Fixture restore was interrupted.");
+    }
+    this.missing = false;
+    this.head = input.head;
+  }
+}
+
+function safeCommit(value: string, contents = "ordinary fixture"): CommitScan {
+  return {
+    sha: value,
+    message: "Implement requested change.",
+    raw: "Implement requested change.",
+    descendsFromBase: true,
+    files: [{ path: "src/file.ts", contents: [contents] }],
+  };
+}
+
+class TestGit implements FinalizationGit {
+  readonly refs = new Map<string, string>();
+  readonly scans: string[] = [];
+  readonly pushes: string[] = [];
+  readonly pushLeases: (string | null)[] = [];
+  readonly provenAncestry = new Set<string>();
+  inspectError?: Error;
+  validateError?: Error;
+  commits = [safeCommit(CLEAN)];
+  failPush = false;
+
+  constructor(
+    readonly repo: FakeRepo,
+    readonly ops: string[],
+  ) {}
+
+  async inspect(input: Parameters<FinalizationGit["inspect"]>[0]) {
+    this.ops.push("git-inspect");
+    const commits = this.commits.filter(
+      ({ sha }) => sha !== input.from && (sha !== OTHER || input.head === OTHER),
+    );
+    return {
+      commits: async () => commits.map(({ sha }) => sha),
+      scan: async (sha: string) => {
+        this.scans.push(sha);
+        if (this.inspectError !== undefined) throw this.inspectError;
+        const result = commits.find((commit) => commit.sha === sha);
+        if (!result) throw new Error("test commit missing");
+        return result;
+      },
+      files: async () => ["src/file.ts"],
+      validatePush: () => {
+        if (this.validateError !== undefined) throw this.validateError;
+      },
+      push: async (_project: unknown, branch: string, sha: string, expected: string | null) => {
+        this.pushes.push(sha);
+        this.pushLeases.push(expected);
+        this.ops.push("push");
+        if (this.failPush) throw new Error("Fixture push failed.");
+        this.repo.branches.set(`${REPO}:${branch}`, sha);
+      },
+      keep: async (ref: string, sha: string) => {
+        this.refs.set(ref, sha);
+      },
+      close: async () => {
+        this.ops.push("close-quarantine");
+      },
+    };
+  }
+
+  async retained(_project: string, ref: string) {
+    return this.refs.get(ref) ?? null;
+  }
+  async seed(_project: string, ref: string, sha: string) {
+    if (this.refs.get(ref) !== sha) throw new Error("test reference missing");
+    return new Uint8Array([1]);
+  }
+  async isAncestor(_project: string, ancestor: string, descendant: string) {
+    return ancestor === descendant || this.provenAncestry.has(`${ancestor}:${descendant}`);
+  }
+  async retainCheckpoint(_project: string, source: string, target: string, sha: string) {
+    if (this.refs.get(source) !== sha) throw new Error("test checkpoint missing");
+    this.refs.set(target, sha);
+  }
+  async drop(_project: string, ref: string) {
+    this.refs.delete(ref);
+  }
+  async purge() {
+    this.ops.push("purge");
+  }
+}
+
+const databases: Engine[] = [];
+const scratch: string[] = [];
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const db of databases.splice(0)) db.close();
+  for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+async function fixture(recoveryMs?: number, workerText?: string | readonly string[]) {
+  const quiet = scriptedModel([]).model;
+  const workerSteps = typeof workerText === "string" ? [workerText] : (workerText ?? []);
+  const s = setup(
+    workerText === undefined
+      ? {}
+      : {
+          models: {
+            coordinator: { model: quiet },
+            orchestrator: { model: quiet },
+            "test-model": { model: scriptedModel(workerSteps.map((text) => ({ text }))).model },
+          },
+        },
+  );
+  databases.push(s.engine);
+  const { call } = await openThread(s);
+  const issue = await ok(s, call, "issue_save", {
+    title: "Make requested change",
+    spec: { allowedPaths: ["src/**"] },
+  });
+  const started = await ok(s, call, "worker_call", {
+    issueId: issue.id,
+    role: "worker",
+    branchSlug: "ship",
+    directive: "Implement the issue.",
+    reason: "A focused change.",
+  });
+  const session = String(started.sessionId);
+  const issueId = String(issue.id);
+  const workspace = new TestWorkspace();
+  const git = new TestGit(s.repo, workspace.operations);
+  s.repo.branches.set(`${REPO}:main`, BASE);
+  const finalizer = new WorkerFinalizer({
+    board: s.engine.board,
+    log: s.engine.log,
+    ids: s.engine.ids,
+    systemActorId: s.engine.system.id,
+    repo: s.repo,
+    workspace,
+    git,
+    attempts: 2,
+    retryDelayMs: 0,
+    ...(recoveryMs === undefined ? {} : { recoveryMs }),
+  });
+  return { ...s, call, session, issueId, workspace, git, finalizer };
+}
+
+function deferred<T>() {
+  let complete: (value: T) => void = () => {
+    throw new Error("The test promise was not initialized.");
+  };
+  const promise = new Promise<T>((resolve) => {
+    complete = resolve;
+  });
+  return { promise, resolve: complete };
+}
+
+function boardMeta(f: Awaited<ReturnType<typeof fixture>>) {
+  return {
+    actor: { kind: "human" as const, id: f.ownerId },
+    trust: "principal" as const,
+    threadId: f.call.threadId,
+  };
+}
+
+describe("Worker finalization", () => {
+  it("holds the branch lease until process quiescence is verified", async () => {
+    const f = await fixture();
+    f.workspace.active = 1;
+    await expect(f.finalizer.finalize(f.session, "error")).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(f.workspace.operations).toEqual(["stop", "running"]);
+    const row = f.engine.board.getSession(f.session);
+    expect(row?.finalizedAt).toBeNull();
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("keeps a coordinated concrete finalizer's lease until the terminal transaction releases it", async () => {
+    const f = await fixture();
+    const result = await f.finalizer.finalize(f.session, "done", { deferRelease: true });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(0);
+    expect(
+      f.engine.board.unfinished().find(({ session }) => session.id === f.session)?.finish,
+    ).toMatchObject({
+      plan: expect.objectContaining({ headSha: result.headSha }),
+    });
+    f.engine.board.finalizeSession(
+      f.session,
+      {
+        actor: { kind: "system", id: f.engine.system.id },
+        trust: "relay",
+        threadId: f.call.threadId,
+        projectId: f.projectId,
+      },
+      { headSha: result.headSha, filesChanged: result.filesChanged },
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(1);
+    await f.finalizer.cleanupReleasedSession(f.session);
+  });
+
+  it("does not publish or release after a timed-out finalizer's suspended inspection returns", async () => {
+    const f = await fixture();
+    const controller = new AbortController();
+    const started = deferred<void>();
+    const settled = deferred<Awaited<ReturnType<TestWorkspace["inspect"]>>>();
+    f.workspace.inspect = async () => {
+      started.resolve();
+      return settled.promise;
+    };
+    const first = f.finalizer.finalize(f.session, "done", {
+      deferRelease: true,
+      signal: controller.signal,
+    });
+    await started.promise;
+    const timeout = new Error("Finalizer deadline expired.");
+    controller.abort(timeout);
+    expect(f.finalizer.finalize(f.session, "error")).toBe(first);
+    const rejection = expect(first).rejects.toBe(timeout);
+    settled.resolve({ branch: "cow/ship", head: BASE, dirtyPaths: [] });
+    await rejection;
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(0);
+  });
+
+  it("releases a discarded preparation without inspecting a worktree", async () => {
+    const f = await fixture();
+    f.workspace.missing = true;
+    const completed = await f.finalizer.finalize(f.session, "canceled", {
+      preparationDiscarded: true,
+    });
+    expect(completed.headSha).toBeNull();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("omits model Git fields from a real completion whose first push could not be confirmed", async () => {
+    const f = await fixture(
+      undefined,
+      JSON.stringify({
+        status: "done",
+        summary: "Fixture change is ready.",
+        branch: "claimed/by-model",
+        headSha: OTHER,
+        filesChanged: ["claimed.txt"],
+      }),
+    );
+    f.git.failPush = true;
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await vi.waitFor(() => expect(f.engine.board.getSession(f.session)?.state).toBe("complete"));
+    const response = f.engine.log
+      .list({ types: ["activity.created"] })
+      .find(({ line }) => line.payload.sessionId === f.session && line.payload.type === "response")
+      ?.line.payload.body;
+    expect(response).toMatchObject({ status: "done", summary: "Fixture change is ready." });
+    for (const field of ["branch", "headSha", "filesChanged"])
+      expect(response).not.toHaveProperty(field);
+    expect(f.git.pushes.length).toBeGreaterThan(0);
+    expect(f.engine.board.getSession(f.session)?.headSha).toBeNull();
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+  });
+
+  it("omits model Git fields and reports the held lease if finalization cannot be verified", async () => {
+    const f = await fixture(
+      undefined,
+      JSON.stringify({
+        status: "done",
+        summary: "Fixture response.",
+        branch: "model/guess",
+        headSha: OTHER,
+        filesChanged: ["guessed.txt"],
+      }),
+    );
+    const request = f.workers.started[0];
+    if (!request) throw new Error("Fixture start missing.");
+    vi.spyOn(f.finalizer, "finalize").mockRejectedValueOnce(
+      new Error("Fixture verification failed."),
+    );
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await vi.waitFor(() => expect(f.engine.board.getSession(f.session)?.state).toBe("complete"));
+    const response = f.engine.log
+      .list({ types: ["activity.created"] })
+      .find(({ line }) => line.payload.sessionId === f.session && line.payload.type === "response")
+      ?.line.payload.body;
+    expect(response).toMatchObject({
+      summary: "Fixture response.",
+      risks: ["Branch finalization is unverified; the branch remains locked."],
+    });
+    for (const field of ["branch", "headSha", "filesChanged"])
+      expect(response).not.toHaveProperty(field);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+  });
+
+  it("retains the checked work if a correction model reports failure", async () => {
+    const f = await fixture(undefined, [
+      JSON.stringify({ status: "done", summary: "Initial fixture." }),
+      JSON.stringify({ status: "failed", summary: "Correction did not finish." }),
+    ]);
+    const request = f.workers.started[0];
+    if (!request) throw new Error("Fixture start missing.");
+    f.workspace.dirty = ["src/uncommitted"];
+    const run = f.engine.connector.run.bind(f.engine.connector);
+    let turns = 0;
+    vi.spyOn(f.engine.connector, "run").mockImplementation((input) => {
+      if (++turns === 2) f.workspace.dirty = [];
+      return run(input);
+    });
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await vi.waitFor(() =>
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull(),
+    );
+    expect(turns).toBe(2);
+    expect(f.git.scans).toEqual([CLEAN]);
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getFinish(f.session)?.retainOnly).toBe(true);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    expect(f.engine.log.list({ types: ["session.correction_failed"] })).toHaveLength(1);
+  });
+
+  it("releases a verified never-started workspace after a first-turn validation error", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (!request) throw new Error("Fixture start missing.");
+    const stop = vi.spyOn(f.workspace, "stopAll").mockRejectedValue(new Error("No workspace."));
+    const prepare = vi.spyOn(f.workspace, "prepare");
+    const finalize = vi.spyOn(f.finalizer, "finalize");
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start({ ...request, model: "unmatched-model" });
+    await vi.waitFor(() => expect(f.engine.board.getSession(f.session)?.state).toBe("error"));
+    expect(prepare).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(finalize).toHaveBeenCalledWith(
+      f.session,
+      "error",
+      expect.objectContaining({ preparationNotStarted: true }),
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    expect(f.engine.board.countSessions(f.workerId, ["pending", "active"])).toBe(0);
+  });
+
+  it("releases a first-turn cancellation before workspace preparation in the same engine", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const prepare = vi.spyOn(f.workspace, "prepare");
+    const stop = vi
+      .spyOn(f.workspace, "stopAll")
+      .mockRejectedValue(
+        new ToolFailure("upstream", "Fixture stop would fail for a missing workspace."),
+      );
+    const finalize = vi.spyOn(f.finalizer, "finalize");
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    const started = worker.start(request);
+    await Promise.all([started, worker.cancel(f.session, "Cancel before prepare.")]);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(finalize).toHaveBeenCalledWith(
+      f.session,
+      "canceled",
+      expect.objectContaining({
+        preparationNotStarted: true,
+      }),
+    );
+    expect(f.engine.log.list({ types: ["session.preparing"] })).toHaveLength(0);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
+  });
+
+  it("releases the lease through the merged Worker loop only after real cancellation confirms discard", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("fixture start missing");
+    let ready = () => {};
+    const preparation = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    vi.spyOn(f.workspace as FinalizationWorkspace, "prepare").mockImplementation(
+      async (_input, signal) => {
+        ready();
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    );
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await preparation;
+    await worker.cancel(f.session, "Stop the fixture.");
+    expect(f.workspace.operations).toEqual(["discard-preparation"]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
+    expect(f.engine.log.list({ types: ["session.prepare_discarded"] })).toHaveLength(1);
+  });
+
+  it("preserves the lease for unconfirmed preparation after restart", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("fixture session missing");
+    f.engine.board.beginFinish(f.session, "canceled");
+    f.engine.log.append({
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      payload: { sessionId: row.id },
+    });
+    await f.finalizer.recover();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+  });
+
+  it("recovers the branch lease only after a persisted late preparation discard", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("Fixture session missing.");
+    const emit = (type: string, payload: Record<string, unknown>) =>
+      f.engine.log.append({
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        type,
+        actor: { kind: "worker", id: row.workerId },
+        trust: "relay",
+        payload: { sessionId: row.id, ...payload },
+      });
+    emit("session.started", {});
+    emit("session.preparing", {});
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    emit("session.prepare_discarded", { outcome: "canceled", late: true });
+    await f.finalizer.recover();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+    });
+  });
+
+  it("rejects a synthetic match in commit metadata and never emits the raw commit", async () => {
+    const f = await fixture();
+    f.git.commits = [
+      {
+        ...safeCommit(CLEAN),
+        raw: `author ${LEAK} <fixture@example.test>
+`,
+      },
+    ];
+    await f.finalizer.finalize(f.session, "error");
+    expect(f.git.pushes).toEqual([]);
+    const events = f.engine.log.list({ types: ["session.commit_rejected"] });
+    expect(events[0]?.line.payload).toMatchObject({ rule: "secret", paths: [] });
+    expect(JSON.stringify(f.engine.log.list())).not.toContain(LEAK);
+  });
+
+  it("keeps checked work from a failed model without pushing or giving a repair turn", async () => {
+    const f = await fixture();
+    f.workspace.dirty = ["src/pending.ts"];
+    const repair = vi.fn(async () => {});
+    const result = await f.finalizer.finalize(f.session, "error", { retainOnly: true, repair });
+    const ref = `refs/cow/unpushed/${f.session}`;
+    expect(result).toMatchObject({ headSha: null, unpushedRef: ref });
+    expect(f.git.pushes).toEqual([]);
+    expect(repair).not.toHaveBeenCalled();
+    expect(f.git.refs.get(ref)).toBe(CLEAN);
+    expect(f.engine.board.getFinish(f.session)?.retainOnly).toBe(true);
+    expect(f.engine.log.list({ types: ["session.push_deferred"] })[0]?.line.payload).toMatchObject({
+      reason: "model_failed",
+    });
+  });
+
+  it("records a blob-limit refusal as a rejected commit but leaves transient scans retryable", async () => {
+    const f = await fixture();
+    const transient = new ToolFailure("upstream", "Fixture scan unavailable.", true);
+    f.git.inspectError = transient;
+    await expect(f.finalizer.finalize(f.session, "error")).rejects.toBe(transient);
+    expect(f.engine.log.list({ types: ["session.commit_rejected"] })).toHaveLength(0);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+
+    f.git.inspectError = undefined;
+    f.git.commits = [{ ...safeCommit(CLEAN), oversizedPath: "src/large.bin" }];
+    await f.finalizer.finalize(f.session, "error");
+    expect(
+      f.engine.log.list({ types: ["session.commit_rejected"] })[0]?.line.payload,
+    ).toMatchObject({
+      rule: "blob_limit",
+      paths: ["src/large.bin"],
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("releases only an explicitly known before-prepare session without a workspace", async () => {
+    for (const explicit of [true, false]) {
+      const f = await fixture();
+      const row = f.engine.board.getSession(f.session);
+      if (row === undefined) throw new Error("Fixture session missing.");
+      f.workspace.missing = true;
+      f.engine.log.append({
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        type: "session.started",
+        actor: { kind: "worker", id: row.workerId },
+        trust: "relay",
+        payload: { sessionId: row.id, ...(explicit ? { phase: "before_prepare" } : {}) },
+      });
+      await f.finalizer.recover();
+      if (explicit) {
+        expect(f.workspace.operations).toEqual([]);
+        expect(f.engine.board.getSession(f.session)).toMatchObject({
+          state: "error",
+          finalizedAt: expect.any(String),
+        });
+      } else {
+        expect(f.workspace.operations).toContain("inspect");
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      }
+    }
+  });
+
+  it("waits only for the selected issue and bounds recovery if its host never replies", async () => {
+    vi.useFakeTimers();
+    const f = await fixture(50);
+    f.engine.board.beginFinish(f.session, "done");
+    const independentIssue = await ok(f, f.call, "issue_save", { title: "Independent recovery" });
+    const independent = await ok(f, f.call, "worker_call", {
+      issueId: independentIssue.id,
+      role: "worker",
+      branchSlug: "independent",
+      directive: "Complete the independent task.",
+      reason: "Separate issue.",
+    });
+    const independentRow = f.engine.board.getSession(String(independent.sessionId));
+    if (!independentRow) throw new Error("Independent fixture session missing.");
+    f.engine.log.append({
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      type: "session.started",
+      actor: { kind: "worker", id: independentRow.workerId },
+      trust: "relay",
+      payload: { sessionId: independentRow.id, phase: "before_prepare" },
+    });
+    const blocked = deferred<string | null>();
+    const read = vi
+      .spyOn(f.repo, "branchHead")
+      .mockImplementation(async (_repo, branch) => (branch === BRANCH ? blocked.promise : BASE));
+    const recover = f.finalizer.recover();
+    const waitBlocked = vi.fn();
+    const own = f.finalizer.issueReady(f.issueId).then(waitBlocked);
+    await f.finalizer.issueReady(String(independentIssue.id));
+    expect(f.engine.board.getSession(independentRow.id)?.finalizedAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledWith(REPO, BRANCH);
+    expect(waitBlocked).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.all([recover, own]);
+    expect(waitBlocked).toHaveBeenCalledOnce();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(
+      f.engine.log.list({ types: ["issue.recovery_cleanup_failed"] })[0]?.line.payload,
+    ).toMatchObject({
+      issueId: f.issueId,
+      code: "timeout",
+    });
+    blocked.resolve(BASE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("keeps a checked candidate and never records the stale expected head after divergence", async () => {
+    const f = await fixture();
+    f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+    const read = f.repo.branchHead.bind(f.repo);
+    let observed = 0;
+    vi.spyOn(f.repo, "branchHead").mockImplementation(async (repo, branch) => {
+      if (branch === BRANCH && ++observed > 1) return OTHER;
+      return read(repo, branch);
+    });
+    const result = await f.finalizer.finalize(f.session, "done");
+    expect(result).toMatchObject({
+      headSha: null,
+      remoteConflict: true,
+      unpushedRef: `refs/cow/unpushed/${f.session}`,
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+  });
+
+  it.each([true, false])(
+    "records the old tip only when the host confirms it again (%s)",
+    async (confirmed) => {
+      const f = await fixture();
+      f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+      f.git.failPush = true;
+      const read = f.repo.branchHead.bind(f.repo);
+      let observations = 0;
+      vi.spyOn(f.repo, "branchHead").mockImplementation(async (repo, branch) => {
+        if (branch === BRANCH && ++observations > 1 && !confirmed) {
+          throw new ToolFailure("timeout", "Fixture branch receipt unavailable.");
+        }
+        return read(repo, branch);
+      });
+      const result = await f.finalizer.finalize(f.session, "done");
+      expect(result.headSha).toBe(confirmed ? BASE : null);
+      expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    },
+  );
+
+  it("records a destination refusal, retains checked work, and releases the clean branch", async () => {
+    const f = await fixture();
+    f.git.validateError = new RepositoryIdentityMismatch();
+    const result = await f.finalizer.finalize(f.session, "done");
+    expect(result).toMatchObject({
+      publicationRefused: "repository_mismatch",
+      headSha: null,
+      unpushedRef: `refs/cow/unpushed/${f.session}`,
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    expect(f.engine.log.list({ types: ["session.finalized"] })[0]?.line.payload).toMatchObject({
+      publicationRefused: "repository_mismatch",
+    });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it.each(["http://git.example.test/api", "not a URL"])(
+    "retains audited work when GitHub rejects API identity %s",
+    async (apiUrl) => {
+      const f = await fixture();
+      const host = new GitHubRepoHost({ token: "fixture", apiUrl });
+      Object.assign(f.repo, {
+        repositoryIdentity: (repo: string) => host.repositoryIdentity(repo),
+      });
+      const result = await f.finalizer.finalize(f.session, "done");
+      expect(result).toMatchObject({ publicationRefused: "repository_mismatch", headSha: null });
+      expect(f.git.scans).toEqual([CLEAN]);
+      expect(f.git.pushes).toEqual([]);
+      expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    },
+  );
+
+  it("uses the ordinary checked-prefix refusal when a path encoding is invalid", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [
+      safeCommit(CLEAN),
+      { ...safeCommit(OTHER), invalidPathEncoding: true, files: [] },
+    ];
+    const result = await f.finalizer.finalize(f.session, "error");
+    expect(result).toMatchObject({ headSha: CLEAN, rejected: true });
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(
+      f.engine.log.list({ types: ["session.commit_rejected"] })[0]?.line.payload,
+    ).toMatchObject({
+      rule: "path_encoding",
+      paths: [],
+    });
+  });
+
+  it("publishes checked commits and records a final remote SHA after a second process check", async () => {
+    const f = await fixture();
+    const result = await f.finalizer.finalize(f.session, "done");
+    expect(result).toEqual({ branch: BRANCH, headSha: CLEAN, filesChanged: ["src/file.ts"] });
+    expect(f.workspace.operations).toEqual([
+      "stop",
+      "running",
+      "inspect",
+      "bundle",
+      "git-inspect",
+      "push",
+      "close-quarantine",
+      "stop",
+      "running",
+      "purge",
+    ]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      headSha: CLEAN,
+      finalizedAt: expect.any(String),
+    });
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(1);
+    expect(await f.finalizer.finalize(f.session, "done")).toEqual(result);
+    expect(f.git.pushes).toEqual([CLEAN]);
+  });
+
+  it("repairs a crash between the durable finalization record and the terminal session state", async () => {
+    const f = await fixture();
+    await f.finalizer.finalize(f.session, "done");
+    expect(f.engine.board.getSession(f.session)?.state).toBe("pending");
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.state).toBe("complete");
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(1);
+  });
+
+  it("requests corrections on a live turn and discards dirty paths after a bounded number of requests", async () => {
+    const f = await fixture();
+    f.workspace.dirty = ["src/pending.ts"];
+    const repair = vi.fn(async () => {
+      f.workspace.operations.push("ask");
+    });
+    await f.finalizer.finalize(f.session, "done", { repair });
+    expect(repair).toHaveBeenCalledTimes(2);
+    expect(f.workspace.operations.slice(0, 12)).toEqual([
+      "stop",
+      "running",
+      "inspect",
+      "ask",
+      "stop",
+      "running",
+      "inspect",
+      "ask",
+      "stop",
+      "running",
+      "inspect",
+      "discard",
+    ]);
+    expect(
+      f.engine.log
+        .list({ types: ["activity.created"] })
+        .some(
+          ({ line }) =>
+            line.payload.action === "discard_uncommitted" &&
+            line.payload.result === "src/pending.ts",
+        ),
+    ).toBe(true);
+  });
+
+  it("holds the branch without reinspecting when correction cleanup cannot be verified", async () => {
+    const f = await fixture();
+    f.workspace.dirty = ["src/pending.ts"];
+    const repair = vi.fn(async () => {
+      throw new RepairCleanupFailure();
+    });
+    await expect(f.finalizer.finalize(f.session, "done", { repair })).rejects.toBeInstanceOf(
+      RepairCleanupFailure,
+    );
+    expect(repair).toHaveBeenCalledTimes(1);
+    expect(f.workspace.operations).toEqual(["stop", "running", "inspect"]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("does not request corrections for a canceled session and rejects a different checkout branch", async () => {
+    const f = await fixture();
+    f.workspace.branch = "cow/other";
+    const repair = vi.fn(async () => {});
+    await expect(f.finalizer.finalize(f.session, "canceled", { repair })).rejects.toMatchObject({
+      error: { code: "forbidden" },
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(repair).not.toHaveBeenCalled();
+  });
+
+  it("records a redacted rejection, pushes only the checked prefix, and rebuilds", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [safeCommit(CLEAN), safeCommit(OTHER, LEAK)];
+    await f.finalizer.finalize(f.session, "error");
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(f.workspace.restores[0]).toMatchObject({ branch: BRANCH, head: CLEAN, recreate: true });
+    const events = f.engine.log.list({
+      types: ["session.commit_rejected", "activity.created", "session.finalized"],
+    });
+    expect(JSON.stringify(events)).not.toContain(LEAK);
+    expect(
+      events.find(({ line }) => line.type === "session.commit_rejected")?.line.payload,
+    ).toMatchObject({
+      sha: OTHER,
+      paths: ["src/file.ts"],
+      rule: "secret",
+    });
+  });
+
+  it("reimports the rewritten history, keeps the raw value out of correction messages, and rebuilds anyway", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [safeCommit(CLEAN), safeCommit(OTHER, LEAK)];
+    const repair = vi.fn(async () => {
+      f.workspace.head = CLEAN;
+      f.git.commits = [safeCommit(CLEAN)];
+    });
+    await f.finalizer.finalize(f.session, "done", { repair });
+    expect(repair.mock.calls).toHaveLength(1);
+    expect(JSON.stringify(repair.mock.calls)).not.toContain(LEAK);
+    expect(f.git.scans).toEqual([CLEAN, OTHER, CLEAN]);
+    expect(f.workspace.restores[0]).toMatchObject({ head: CLEAN, recreate: true });
+  });
+
+  it("holds recoverable checked work by a stable ref when pushes fail", async () => {
+    const f = await fixture();
+    f.git.failPush = true;
+    const result = await f.finalizer.finalize(f.session, "done");
+    const ref = `refs/cow/unpushed/${f.session}`;
+    expect(f.git.pushes).toEqual([CLEAN, CLEAN]);
+    expect(result.headSha).toBeNull();
+    expect(f.git.refs.get(ref)).toBe(CLEAN);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ ref, sha: CLEAN }]);
+    expect(f.workspace.restores[0]).toMatchObject({ head: BASE, recreate: false });
+  });
+
+  it("automatically removes only the retained refs consumed by a confirmed push", async () => {
+    const f = await fixture();
+    const consumed = `refs/cow/unpushed/ses_${"C".repeat(26)}`;
+    const remaining = `refs/cow/unpushed/ses_${"D".repeat(26)}`;
+    for (const ref of [consumed, remaining]) {
+      f.engine.board.recordUnpushed(f.issueId, ref, OTHER);
+      f.git.refs.set(ref, OTHER);
+    }
+    f.git.provenAncestry.add(`${OTHER}:${CLEAN}`);
+    await f.finalizer.finalize(f.session, "done", { unpushedRefs: [consumed] });
+    expect(f.git.refs.has(consumed)).toBe(false);
+    expect(f.git.refs.has(remaining)).toBe(true);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ ref: remaining }]);
+    f.engine.board.updateIssue(
+      f.issueId,
+      { statusId: "done" },
+      {
+        actor: { kind: "human", id: f.ownerId },
+        trust: "principal",
+        threadId: f.call.threadId,
+      },
+    );
+    await f.finalizer.cleanupClosed(f.issueId);
+    expect(f.engine.board.listUnpushed(f.issueId)).toHaveLength(0);
+    expect(f.git.refs.has(remaining)).toBe(false);
+  });
+
+  it("preserves previously assigned refs that are not ancestors of the confirmed head", async () => {
+    const f = await fixture();
+    const ref = `refs/cow/unpushed/ses_${"E".repeat(26)}`;
+    f.engine.board.recordUnpushed(f.issueId, ref, OTHER);
+    f.git.refs.set(ref, OTHER);
+    const result = await f.finalizer.finalize(f.session, "done", { unpushedRefs: [ref] });
+    expect(result.headSha).toBe(CLEAN);
+    expect(f.git.refs.get(ref)).toBe(OTHER);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ ref, sha: OTHER }]);
+  });
+
+  it("serializes closed-issue ref deletion with reopen and preparation", async () => {
+    const f = await fixture();
+    const another = await ok(f, f.call, "issue_save", { title: "Keep the issue state consistent" });
+    const id = String(another.id);
+    const ref = `refs/cow/unpushed/ses_${"E".repeat(26)}`;
+    f.engine.board.recordUnpushed(id, ref, CLEAN);
+    f.git.refs.set(ref, CLEAN);
+    f.engine.board.updateIssue(id, { statusId: "done" }, boardMeta(f));
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const drop = f.git.drop.bind(f.git);
+    vi.spyOn(f.git, "drop").mockImplementation(async (project, target) => {
+      started.resolve();
+      await release.promise;
+      await drop(project, target);
+    });
+
+    const cleaning = f.finalizer.cleanupClosed(id);
+    await started.promise;
+    expect(() => f.engine.board.updateIssue(id, { statusId: "todo" }, boardMeta(f))).toThrow(
+      /cleanup is running/,
+    );
+    const prepare = vi.fn(async () => true);
+    await expect(f.engine.board.withWorkspacePreparation(id, prepare)).rejects.toMatchObject({
+      error: { code: "conflict", retryable: true },
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    release.resolve();
+    await cleaning;
+    f.engine.board.updateIssue(id, { statusId: "todo" }, boardMeta(f));
+    const newRef = `refs/cow/unpushed/ses_${"F".repeat(26)}`;
+    f.engine.board.recordUnpushed(id, newRef, OTHER);
+    f.git.refs.set(newRef, OTHER);
+    await f.finalizer.cleanupClosed(id);
+    expect(f.git.refs.get(newRef)).toBe(OTHER);
+    expect(f.engine.board.listUnpushed(id)).toMatchObject([{ ref: newRef, sha: OTHER }]);
+  });
+
+  it("clears the Board row for a confirmed deletion even after the recovery deadline", async () => {
+    vi.useFakeTimers();
+    const f = await fixture(40);
+    const issue = await ok(f, f.call, "issue_save", { title: "Closed cleanup fixture" });
+    const id = String(issue.id);
+    const ref = `refs/cow/unpushed/ses_${"K".repeat(26)}`;
+    f.engine.board.recordUnpushed(id, ref, CLEAN);
+    f.engine.board.updateIssue(id, { statusId: "done" }, boardMeta(f));
+    f.git.refs.set(ref, CLEAN);
+    const deleting = deferred<void>();
+    const done = deferred<void>();
+    const original = f.git.drop.bind(f.git);
+    vi.spyOn(f.git, "drop").mockImplementation(async (project, requested) => {
+      deleting.resolve();
+      await done.promise;
+      await original(project, requested);
+    });
+    const recovering = f.finalizer.recover();
+    await deleting.promise;
+    await vi.advanceTimersByTimeAsync(40);
+    await recovering;
+    expect(f.engine.board.listUnpushed(id)).toMatchObject([{ ref }]);
+    done.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.git.refs.has(ref)).toBe(false);
+    expect(f.engine.board.listUnpushed(id)).toEqual([]);
+  });
+
+  it("records a startup cleanup failure and continues to the other closed issues", async () => {
+    const f = await fixture();
+    const refs = [
+      `refs/cow/unpushed/ses_${"C".repeat(26)}`,
+      `refs/cow/unpushed/ses_${"D".repeat(26)}`,
+    ];
+    const ids: string[] = [];
+    for (const ref of refs) {
+      const issue = await ok(f, f.call, "issue_save", { title: "Close with a recovery ref" });
+      const id = String(issue.id);
+      ids.push(id);
+      f.engine.board.recordUnpushed(id, ref, CLEAN);
+      f.git.refs.set(ref, CLEAN);
+      f.engine.board.updateIssue(id, { statusId: "done" }, boardMeta(f));
+    }
+    const drop = f.git.drop.bind(f.git);
+    vi.spyOn(f.git, "drop").mockImplementation(async (project, target) => {
+      if (target === refs[0]) throw new Error("Fixture vault temporarily unavailable.");
+      await drop(project, target);
+    });
+    await f.finalizer.recover();
+    expect(
+      f.engine.log.list({ types: ["issue.recovery_cleanup_failed"] })[0]?.line.payload,
+    ).toEqual({
+      issueId: ids[0],
+    });
+    expect(f.git.refs.has(refs[0] ?? "")).toBe(true);
+    expect(f.git.refs.has(refs[1] ?? "")).toBe(false);
+  });
+
+  it("retries reset checkpoint collection separately, only after terminal commit", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [safeCommit(CLEAN), safeCommit(OTHER, LEAK)];
+    const final = await f.finalizer.finalize(f.session, "error", { deferRelease: true });
+    const reset = `refs/cow/reset/${f.session}`;
+    const candidate = `refs/cow/candidate/${f.session}`;
+    await f.finalizer.cleanupReleasedSession(f.session);
+    expect(f.git.refs.get(reset)).toBe(BASE);
+    expect(f.git.refs.get(candidate)).toBe(CLEAN);
+
+    f.engine.board.finalizeSession(f.session, { ...boardMeta(f), projectId: f.projectId }, final);
+    const drop = f.git.drop.bind(f.git);
+    vi.spyOn(f.git, "drop").mockRejectedValueOnce(new Error("Fixture checkpoint cleanup delayed."));
+    await f.finalizer.cleanupReleasedSession(f.session);
+    expect(f.engine.board.pendingCheckpointCleanups()).toContain(f.session);
+    expect(f.git.refs.has(reset)).toBe(true);
+    expect(f.engine.log.list({ types: ["session.cleanup_pending"] })).toHaveLength(1);
+
+    vi.mocked(f.git.drop).mockImplementation(drop);
+    await f.finalizer.recover();
+    expect(f.engine.board.pendingCheckpointCleanups()).not.toContain(f.session);
+    expect(f.git.refs.has(reset)).toBe(false);
+    expect(f.git.refs.has(candidate)).toBe(false);
+  });
+
+  it.each([true, false])(
+    "uses durable candidate evidence across a missing workspace (confirmed=%s)",
+    async (confirmed) => {
+      const f = await fixture();
+      const update = f.engine.board.updateFinish.bind(f.engine.board);
+      const interrupted = new Error("Fixture stopped after the remote response.");
+      let fail = true;
+      vi.spyOn(f.engine.board, "updateFinish").mockImplementation((id, patch) => {
+        if (fail && patch.plan !== undefined) throw interrupted;
+        update(id, patch);
+      });
+      await expect(f.finalizer.finalize(f.session, "done")).rejects.toBe(interrupted);
+      expect(f.git.pushes).toEqual([CLEAN]);
+      expect(f.git.refs.get(`refs/cow/candidate/${f.session}`)).toBe(CLEAN);
+      expect(f.git.refs.get(`refs/cow/reset/${f.session}`)).toBe(BASE);
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+
+      fail = false;
+      f.workspace.missing = true;
+      f.workspace.operations.length = 0;
+      if (!confirmed) f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
+      await f.finalizer.recover();
+      expect(f.git.pushes).toEqual([CLEAN]);
+      expect(f.workspace.operations).not.toContain("inspect");
+      expect(f.workspace.operations).not.toContain("bundle");
+      expect(f.engine.board.getSession(f.session)).toMatchObject({
+        finalizedAt: expect.any(String),
+        headSha: confirmed ? CLEAN : null,
+      });
+      if (!confirmed)
+        expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    },
+  );
+
+  it("records a remote conflict once and finalizes with the verified head, not the new remote one", async () => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, {
+      plan: {
+        headSha: CLEAN,
+        filesChanged: ["src/file.ts"],
+        resetHead: null,
+        unpushedSha: null,
+        consume: true,
+      },
+    });
+    f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
+    await f.finalizer.recover();
+    await f.finalizer.recover();
+    expect(
+      f.engine.log.list({ types: ["session.remote_conflict"] }).map(({ line }) => line.payload),
+    ).toEqual([expect.objectContaining({ verifiedHead: CLEAN })]);
+    expect(
+      f.engine.log.list({ types: ["session.finalized"] }).map(({ line }) => line.payload),
+    ).toEqual([expect.objectContaining({ headSha: CLEAN, remoteConflict: true })]);
+    expect(f.engine.board.getSession(f.session)?.headSha).toBe(CLEAN);
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("recovers a missing workspace from a checked checkpoint without pushing the same head again", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [safeCommit(CLEAN), safeCommit(OTHER, LEAK)];
+    f.workspace.interruptRestore = true;
+    await expect(f.finalizer.finalize(f.session, "error")).rejects.toThrow(
+      "Fixture restore was interrupted.",
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.workspace.missing).toBe(true);
+    f.workspace.interruptRestore = false;
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(f.workspace.missing).toBe(false);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      headSha: CLEAN,
+      finalizedAt: expect.any(String),
+    });
+  });
+
+  it("reconciles a known remote update across the push-to-record gap", async () => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, {
+      proposal: { base: BASE, expected: null, candidate: CLEAN },
+    });
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.log.list({ types: ["session.finalized"] })[0]?.line.payload).toMatchObject({
+      headSha: CLEAN,
+      filesChanged: ["src/file.ts"],
+    });
+  });
+});
+
+describe("repository tools", () => {
+  it("refuses other repos and never retries an uncertain PR creation by changing the retry key", async () => {
+    const f = await fixture();
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Ship the fix",
+      body: "Ready.",
+      idempotencyKey: "first",
+    };
+    const create = vi
+      .spyOn(f.repo, "openPullRequest")
+      .mockRejectedValue(new Error("lost response"));
+    expect(
+      await fails(f, f.call, "pr_open", { ...input, repo: "elsewhere/project" }),
+    ).toMatchObject({ code: "forbidden" });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "upstream" });
+    expect(await fails(f, f.call, "pr_open", { ...input, idempotencyKey: "other" })).toMatchObject({
+      code: "conflict",
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks both sides of a rename and uses board scope rather than only model-requested scope", async () => {
+    const f = await fixture();
+    vi.spyOn(f.repo, "compareBranches").mockResolvedValue({
+      baseSha: BASE,
+      headSha: CLEAN,
+      mergeBaseSha: BASE,
+      aheadBy: 1,
+      behindBy: 0,
+      files: [{ status: "renamed", path: "src/file.ts", previousPath: "private/file.ts" }],
+      commits: [{ sha: CLEAN, message: "Implement requested change." }],
+      commitsTruncated: false,
+      filesTruncated: false,
+    });
+    const result = await ok(f, f.call, "repo_branch_verify", {
+      repo: REPO,
+      branch: BRANCH,
+      base: "main",
+      allowedPaths: ["**"],
+    });
+    expect(result).toMatchObject({
+      verified: false,
+      outsidePaths: ["private/file.ts"],
+      headSha: CLEAN,
+    });
+  });
+
+  it("links a PR inside the board and handles a later merge", async () => {
+    const f = await fixture();
+    const result = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Ready to review",
+      body: "Checked.",
+    });
+    const link = await ok(f, f.call, "pr_link_issue", {
+      repo: REPO,
+      pr: result.number,
+      relation: "closes",
+      issueId: f.issueId,
+    });
+    expect(link).toMatchObject({ state: "open", issueId: f.issueId });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("in_review");
+    const original = await f.repo.pullRequestStatus(REPO, Number(result.number));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({ ...original, state: "merged" });
+    expect(f.engine.board.listLinks(f.issueId)).toEqual([
+      expect.objectContaining({
+        kind: "pull_request",
+        relation: "closes",
+        externalState: expect.objectContaining({ repo: REPO, pr: result.number }),
+      }),
+    ]);
+    expect(await ok(f, f.call, "pr_status", { repo: REPO, pr: result.number })).toMatchObject({
+      state: "merged",
+      botFindings: [],
+    });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("done");
+  });
+
+  it("accepts a corrected PR request after a typed refusal with no open effect", async () => {
+    const f = await fixture();
+    const open = vi
+      .spyOn(f.repo, "openPullRequest")
+      .mockRejectedValueOnce(
+        new PullOpenNoEffectError("not_found", "Fixture head branch is absent.", true),
+      );
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "First attempt.",
+    };
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "not_found",
+      retryable: true,
+    });
+    expect(
+      await ok(f, f.call, "pr_open", { ...input, body: "Now the fixture branch exists." }),
+    ).toMatchObject({ number: 1 });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(f.repo.opened).toHaveLength(1);
+  });
+
+  it("moves PR-linked issues through their own team's Review and Done statuses", async () => {
+    const f = await fixture();
+    const team = f.engine.board.createTeam({
+      projectId: f.projectId,
+      key: "QA",
+      name: "Fixture QA",
+    });
+    f.engine.board.updateIssue(f.issueId, { teamId: team.id }, boardMeta(f));
+    const review = f.engine.board.statusOfType(f.projectId, "review", team.id);
+    const completed = f.engine.board.statusOfType(f.projectId, "completed", team.id);
+    expect(review?.id).not.toBe(f.engine.board.statusOfType(f.projectId, "review")?.id);
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const input = { repo: REPO, pr: opened.number, issueId: f.issueId, relation: "closes" };
+    await ok(f, f.call, "pr_link_issue", input);
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe(review?.id);
+    const original = await f.repo.pullRequestStatus(REPO, Number(opened.number));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValueOnce({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr: opened.number });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe(completed?.id);
+  });
+
+  it("treats GitHub repository name case independently of exact branch pairing", async () => {
+    const f = await fixture();
+    const host = new GitHubRepoHost({ token: "fixture" });
+    Object.assign(f.repo, {
+      sameRepositoryName: (a: string, b: string) => host.sameRepositoryName(a, b),
+    });
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const original = await f.repo.pullRequestStatus(REPO, Number(opened.number));
+    const status = vi.spyOn(f.repo, "pullRequestStatus");
+    const input = { repo: REPO, pr: opened.number, issueId: f.issueId, relation: "closes" };
+    status.mockResolvedValueOnce({ ...original, headRepo: "ACME/App", headRef: "COW/ship" });
+    expect(await fails(f, f.call, "pr_link_issue", input)).toMatchObject({ code: "forbidden" });
+    status.mockResolvedValueOnce({ ...original, headRepo: "fork/App" });
+    expect(await fails(f, f.call, "pr_link_issue", input)).toMatchObject({ code: "forbidden" });
+    status.mockResolvedValueOnce({ ...original, headRepo: "ACME/App" });
+    expect(await ok(f, f.call, "pr_link_issue", input)).toMatchObject({ relation: "closes" });
+  });
+
+  it("only permits a fork with the same branch label to contribute", async () => {
+    const f = await fixture();
+    const result = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const provider = await f.repo.pullRequestStatus(REPO, Number(result.number));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({
+      ...provider,
+      headRepo: "fork/app",
+      state: "merged",
+    });
+    const input = { repo: REPO, pr: result.number, issueId: f.issueId };
+    expect(await fails(f, f.call, "pr_link_issue", { ...input, relation: "closes" })).toMatchObject(
+      {
+        code: "forbidden",
+      },
+    );
+    expect(
+      await ok(f, f.call, "pr_link_issue", { ...input, relation: "contributes" }),
+    ).toMatchObject({
+      relation: "contributes",
+    });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).not.toBe("done");
+  });
+
+  it("reads current issue status after an asynchronous pull request status lookup", async () => {
+    const f = await fixture();
+    const recorded = await f.repo.openPullRequest({
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const original = await f.repo.pullRequestStatus(REPO, recorded.number);
+    vi.spyOn(f.repo, "pullRequestStatus").mockImplementation(async () => {
+      f.engine.board.updateIssue(f.issueId, { statusId: "done" }, boardMeta(f));
+      return original;
+    });
+    expect(
+      await ok(f, f.call, "pr_link_issue", {
+        repo: REPO,
+        pr: recorded.number,
+        relation: "closes",
+        issueId: f.issueId,
+      }),
+    ).toMatchObject({ issueId: f.issueId, state: "open" });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("done");
+  });
+
+  it("dispatches an approved message once even after an ambiguous adapter response", async () => {
+    const sent = vi.fn(async () => {
+      throw new Error("lost message receipt");
+    });
+    const f = setup({ external: { send: sent } });
+    databases.push(f.engine);
+    const { call } = await openThread(f);
+    const card = await ok(f, call, "decision_request", {
+      question: "Send the note?",
+      recommended: 0,
+      options: [
+        { label: "Send", consequence: "Sends the note.", executes: true },
+        { label: "Wait", consequence: "Keeps the draft." },
+      ],
+      action: {
+        type: "message.external",
+        channel: "mail",
+        to: ["team@example.test"],
+        body: "The check is complete.",
+      },
+    });
+    const decisionId = String(card.decisionId);
+    f.engine.answerDecision(decisionId, f.ownerId, 0);
+    await f.engine.idle();
+    expect(await fails(f, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "upstream",
+    });
+    expect(await fails(f, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+    });
+    expect(sent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ actionId: decisionId }));
+  });
+});
+
+it("closes a pending Worker reservation if the resume lookup does not return", async () => {
+  vi.useFakeTimers();
+  const s = setup();
+  databases.push(s.engine);
+  const thread = await openThread(s);
+  const result = await ok(s, thread.call, "issue_save", { title: "Resume fixture" });
+  const project = s.engine.board.getProject(s.projectId);
+  const issue = s.engine.board.getIssue(String(result.id));
+  if (!issue || !project) throw new Error("Fixture issue missing.");
+  const lookup = deferred<{ resumeFrom: string }>();
+  const dispatch = prepareWorkerCall(
+    {
+      board: s.engine.board,
+      log: s.engine.log,
+      assignments: s.engine.assignments,
+      ids: s.engine.ids,
+      workers: s.workers,
+      resumeWorker: () => lookup.promise,
+    },
+    project,
+    issue,
+    { role: "worker", directive: "Review fixture." },
+    { actor: { kind: "human", id: s.ownerId }, threadId: thread.call.threadId, trust: "principal" },
+    "delegate",
+    s.workerId,
+  );
+  const pending = s.engine.board.listSessions(issue.id)[0];
+  expect(pending?.state).toBe("pending");
+  const outcome = dispatchIssueDelegate(dispatch);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(await outcome).toMatchObject({ status: "failed", error: { code: "timeout" } });
+  expect(s.engine.board.getSession(pending?.id ?? "")).toMatchObject({
+    state: "error",
+    finalizedAt: expect.any(String),
+  });
+  expect(s.engine.log.list({ types: ["session.start_rejected"] })).toHaveLength(1);
+  lookup.resolve({ resumeFrom: BASE });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(s.workers.started).toHaveLength(0);
+});
+
+describe("engine-owned Git", () => {
+  it("scans a real temporary Git bundle and retains only the chosen checked ref", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "cow-finish-test-"));
+    scratch.push(directory);
+    const repo = path.join(directory, "working");
+    const ambient = path.join(directory, "ambient-git-config");
+    await writeFile(ambient, "[fixture]\n  outside = ambient\n[commit]\n  gpgSign = true\n");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", ambient);
+    vi.stubEnv("GIT_CONFIG_SYSTEM", ambient);
+    const run = (...args: string[]) => testGit(directory, ...args);
+    expect(run("config", "--list")).not.toContain("fixture.outside");
+    const inRepo = (...args: string[]) =>
+      run("-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args);
+    run("init", "--quiet", "--template=", "--initial-branch=main", repo);
+    await writeFile(path.join(repo, "item"), "base\n");
+    inRepo("add", "item");
+    inRepo("commit", "-m", "Initial fixture");
+    const from = inRepo("rev-parse", "HEAD");
+    inRepo("switch", "-c", BRANCH);
+    await writeFile(path.join(repo, "item"), "checked fixture\n");
+    inRepo("commit", "-am", "Change fixture");
+    const checked = inRepo("rev-parse", "HEAD");
+    await writeFile(path.join(repo, "large.bin"), Buffer.alloc(4 * 1024 * 1024 + 1, 90));
+    inRepo("add", "large.bin");
+    inRepo("commit", "-m", "Add large verification fixture");
+    const oversized = inRepo("rev-parse", "HEAD");
+    const blob = testGitBytes(repo, ["hash-object", "-w", "--stdin"], Buffer.from("fixture"))
+      .toString("utf8")
+      .trim();
+    const currentTree = testGitBytes(repo, ["ls-tree", "-z", "HEAD"]);
+    const malformedTreeEntry = Buffer.concat([
+      Buffer.from(`100644 blob ${blob}\tname-`),
+      Buffer.from([255, 0]),
+    ]);
+    const tree = testGitBytes(
+      repo,
+      ["mktree", "-z"],
+      Buffer.concat([currentTree, malformedTreeEntry]),
+    )
+      .toString("utf8")
+      .trim();
+    const head = inRepo(
+      "commit-tree",
+      tree,
+      "-p",
+      oversized,
+      "-m",
+      "Add filename encoding fixture",
+    );
+    inRepo("update-ref", `refs/heads/${BRANCH}`, head, oversized);
+    const bundle = path.join(directory, "snapshot.bundle");
+    inRepo("bundle", "create", bundle, BRANCH);
+    const argvFile = path.join(directory, "push-arguments");
+    const launcher = path.join(directory, "fixture-git");
+    const nodeLauncher = path.join(directory, "fixture node");
+    const fixtureScript = path.join(directory, "fixture script.cjs");
+    await symlink(process.execPath, nodeLauncher);
+    await writeFile(
+      fixtureScript,
+      [
+        'const { spawnSync } = require("node:child_process");',
+        'const { appendFileSync } = require("node:fs");',
+        "const args = process.argv.slice(2);",
+        `if (args[3] === "push") { appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify(args) + String.fromCharCode(10)); }`,
+        'else { const result = spawnSync("git", args, { stdio: "inherit" }); process.exit(result.status ?? 1); }',
+        "",
+      ].join(String.fromCharCode(10)),
+    );
+    await writeFile(
+      launcher,
+      [
+        "#!/bin/sh",
+        `exec ${shellArgument(nodeLauncher)} ${shellArgument(fixtureScript)} "$@"`,
+        "",
+      ].join(String.fromCharCode(10)),
+      { mode: 0o700 },
+    );
+    const git = new EngineGit({ dataRoot: path.join(directory, "engine"), git: launcher });
+    const projectId = `prj_${"A".repeat(26)}`;
+    const sessionId = `ses_${"B".repeat(26)}`;
+    const ref = `refs/cow/unpushed/${sessionId}`;
+    const inspected = await git.inspect({
+      projectId,
+      sessionId,
+      branch: BRANCH,
+      from,
+      head,
+      bundle: await readFile(bundle),
+    });
+    try {
+      expect(await inspected.commits()).toEqual([checked, oversized, head]);
+      expect(await inspected.scan(checked)).toMatchObject({
+        raw: expect.stringContaining("author Fixture <fixture@example.test>"),
+        files: [{ path: "item", contents: ["checked fixture\n"] }],
+      });
+      expect(await inspected.scan(oversized)).toMatchObject({ oversizedPath: "large.bin" });
+      expect(await inspected.scan(head)).toMatchObject({
+        invalidPathEncoding: true,
+        files: [],
+      });
+      expect(await git.retained(projectId, ref)).toBeNull();
+      await inspected.keep(ref, checked);
+      expect(await git.retained(projectId, ref)).toBe(checked);
+      expect(await git.isAncestor(projectId, from, checked)).toBe(true);
+      const f = await fixture();
+      const row = f.engine.board.getProject(f.projectId);
+      if (row === undefined) throw new Error("Fixture project missing.");
+      const project = {
+        ...row,
+        id: projectId,
+        settings: { repo: REPO, repoUrl: "https://git.example.test/acme/app.git" },
+      };
+      await expect(
+        inspected.push(project, BRANCH, checked, from, {
+          ...TEST_REPOSITORY,
+          host: "another.example.test",
+        }),
+      ).rejects.toMatchObject({ error: { code: "forbidden" } });
+      await expect(
+        inspected.push(project, BRANCH, from, checked, TEST_REPOSITORY),
+      ).rejects.toMatchObject({ error: { code: "conflict" } });
+      await expect(readFile(argvFile)).rejects.toMatchObject({ code: "ENOENT" });
+      await inspected.push(project, BRANCH, checked, from, TEST_REPOSITORY);
+      await inspected.push(project, BRANCH, checked, null, TEST_REPOSITORY);
+      const calls = (await readFile(argvFile, "utf8"))
+        .trim()
+        .split(String.fromCharCode(10))
+        .map((line) => JSON.parse(line));
+      expect(calls).toEqual([
+        expect.arrayContaining([
+          `--force-with-lease=refs/heads/${BRANCH}:${from}`,
+          `${checked}:refs/heads/${BRANCH}`,
+        ]),
+        expect.arrayContaining([
+          `--force-with-lease=refs/heads/${BRANCH}:`,
+          `${checked}:refs/heads/${BRANCH}`,
+        ]),
+      ]);
+    } finally {
+      await inspected.close();
+    }
+    expect((await git.seed(projectId, ref, checked)).byteLength).toBeGreaterThan(0);
+    await git.drop(projectId, ref);
+    expect(await git.retained(projectId, ref)).toBeNull();
+  });
+
+  it("uses only the project's configured HTTPS or SSH repository address", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getProject(f.projectId);
+    if (!row) throw new Error("fixture project missing");
+    for (const repoUrl of [
+      "http://git.example.test/acme/app",
+      "https://user@git.example.test/acme/app",
+      "https://git.example.test/acme/other",
+    ]) {
+      expect(() =>
+        trustedRemote({ ...row, settings: { repo: REPO, repoUrl } }, TEST_REPOSITORY),
+      ).toThrow();
+    }
+    expect(
+      trustedRemote(
+        {
+          ...row,
+          settings: { repo: REPO, repoUrl: "ssh://git@git.example.test/acme/app.git" },
+        },
+        TEST_REPOSITORY,
+      ).hostname,
+    ).toBe("git.example.test");
+  });
+});

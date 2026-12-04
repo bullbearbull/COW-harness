@@ -93,7 +93,15 @@ export function workerPrompt(
 
 export function readWorkerResult(text: string, writes: boolean): WorkerResult | undefined {
   const stripped = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i, "$1");
-  const candidates = new Set([stripped]);
+  // A valid JSON document is authoritative, even when its shape is invalid.
+  let complete: { value: unknown } | undefined;
+  try {
+    complete = { value: JSON.parse(stripped) };
+  } catch {
+    // Only prose or otherwise malformed JSON may use the standalone-object fallback.
+  }
+  if (complete !== undefined) return workerResult(complete.value, writes);
+  const candidates = new Set<string>();
   // Allow short prose around a JSON object. Skip nested objects and braces
   // in string values, rather than accepting fragments of an invalid result.
   let first = -1;
@@ -123,18 +131,25 @@ export function readWorkerResult(text: string, writes: boolean): WorkerResult | 
     } catch {
       continue;
     }
-    const parsed = WorkerResult.safeParse(data);
-    if (!parsed.success) continue;
-    const { branch, headSha, filesChanged, patch, ...body } = parsed.data;
-    // Patches are external-runner artifacts and are not accepted here.
-    if (
-      patch !== undefined ||
-      (!writes && [branch, headSha, filesChanged].some((v) => v !== undefined))
-    ) {
-      return undefined;
-    }
-    if (result !== undefined) return undefined;
-    result = WorkerResult.parse(redactValue(body));
+    const shape = WorkerResult.safeParse(data);
+    if (!shape.success) continue;
+    const parsed = workerResult(shape.data, writes);
+    if (parsed === undefined || result !== undefined) return undefined;
+    result = parsed;
   }
   return result;
+}
+
+function workerResult(data: unknown, writes: boolean): WorkerResult | undefined {
+  const parsed = WorkerResult.safeParse(data);
+  if (!parsed.success) return undefined;
+  const { branch, headSha, filesChanged, patch, ...body } = parsed.data;
+  // Patches are external-runner artifacts and are not accepted here.
+  if (
+    patch !== undefined ||
+    (!writes && [branch, headSha, filesChanged].some((v) => v !== undefined))
+  ) {
+    return undefined;
+  }
+  return WorkerResult.parse(redactValue(body));
 }

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LocalGitRepoHost, RepoHostError } from "../src/index.js";
+import { LocalGitRepoHost, PullOpenNoEffectError, RepoHostError } from "../src/index.js";
 
 const invoke = promisify(execFile);
 const REPO = "owner/repository";
@@ -125,6 +125,20 @@ describe("local git repo host", () => {
     await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBe(f.head);
     await f.adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: f.head });
     await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBeNull();
+  });
+
+  it("certifies a missing head branch before writing any pull request record", async () => {
+    const f = await fixture();
+    await expect(
+      f.adapter.openPullRequest({
+        repo: REPO,
+        base: "main",
+        head: "cow/missing",
+        title: "Fixture",
+        body: "No head yet",
+      }),
+    ).rejects.toBeInstanceOf(PullOpenNoEffectError);
+    await expect(f.open()).resolves.toMatchObject({ number: 1 });
   });
 
   it("tracks per-repository PR numbers and follows new branch heads", async () => {
@@ -361,6 +375,7 @@ describe("local git repo host", () => {
     await expect(f.adapter.pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
       state: "merged",
       headRef: "cow/change",
+      headRepo: REPO,
       baseRef: "main",
       headSha: f.head,
       mergeable: null,

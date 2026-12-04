@@ -4,13 +4,48 @@ import type { Board, ChangeMeta, IssuePatch, IssueRow, ProjectRow } from "../boa
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelAssignments } from "../models/assignments.js";
-import { type WorkerGateway, WorkerPromptRejected, WorkerStartRejected } from "../ports.js";
+import {
+  type WorkerGateway,
+  WorkerPromptRejected,
+  type WorkerStart,
+  WorkerStartRejected,
+} from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { mask } from "../workers/records.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
+const RESUME_LOOKUP_MS = 10_000;
 const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
+
+export type WorkerResume = (
+  project: ProjectRow,
+  issue: IssueRow,
+  branch: string,
+) => Promise<Pick<WorkerStart, "resumeFrom" | "unpushedRefs">>;
+
+async function boundedResume(
+  lookup: WorkerResume,
+  project: ProjectRow,
+  issue: IssueRow,
+  branch: string,
+): ReturnType<WorkerResume> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new ToolFailure("timeout", "The Worker resume lookup timed out.", true)),
+        RESUME_LOOKUP_MS,
+      );
+    });
+    return await Promise.race([
+      Promise.resolve().then(() => lookup(project, issue, branch)),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface WorkerCallDeps {
   board: Board;
@@ -18,6 +53,7 @@ export interface WorkerCallDeps {
   assignments: ModelAssignments;
   ids: IdGenerator;
   workers: WorkerGateway;
+  resumeWorker?: WorkerResume | undefined;
 }
 
 class DelegateDispatchFailure extends Error {
@@ -266,7 +302,13 @@ export function prepareWorkerCall(
     run: async () => {
       // 04 §6, 02 P2: a session that has to wait stays pending.
       if (plan.wait === null) {
+        let dispatched = false;
         try {
+          const resume =
+            writes && branch !== null && deps.resumeWorker !== undefined
+              ? await boundedResume(deps.resumeWorker, row, issue, branch)
+              : undefined;
+          dispatched = true;
           await deps.workers.start({
             sessionId: session.id,
             issueId: issue.id,
@@ -277,11 +319,12 @@ export function prepareWorkerCall(
             directive: input.directive,
             branch,
             baseRef: settings.baseBranch ?? "main",
+            ...resume,
             ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
           });
         } catch (error) {
           const sessionMeta = { ...changeMeta, projectId: row.id };
-          const rejected = error instanceof WorkerStartRejected;
+          const rejected = !dispatched || error instanceof WorkerStartRejected;
           const payload = { issueId: issue.id, sessionId: session.id };
           try {
             if (rejected) {
