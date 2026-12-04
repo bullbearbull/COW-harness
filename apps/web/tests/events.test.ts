@@ -59,7 +59,7 @@ it("reconnects after the delay with the last event ID and aborts its pending str
   expect(canceled).toHaveBeenCalledOnce();
 });
 
-it.each([401, 403, 404])("closes on %i without retrying", async (status) => {
+it.each([400, 401, 403, 404, 422])("closes on %i without retrying", async (status) => {
   vi.useFakeTimers();
   const onStatus = vi.fn();
   const controller = new AbortController();
@@ -96,5 +96,63 @@ it("skips an invalid event, resumes past it, and decodes split UTF-8 bytes", asy
   expect(warn).toHaveBeenCalledExactlyOnceWith(eventId(1));
   expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(1));
   expect(onEvent).toHaveBeenCalledExactlyOnceWith(chatEvent(2, "안녕하세요"));
+  controller.abort();
+});
+
+it("backs off across empty responses and resets only after an accepted event", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response())
+    .mockResolvedValueOnce(response())
+    .mockResolvedValueOnce(response(new TextEncoder().encode(streamEntry(chatEvent(1, "Ready")))))
+    .mockResolvedValueOnce(new Response(new ReadableStream()));
+
+  openEventStream({
+    connection,
+    onEvent,
+    signal: controller.signal,
+    fetchImpl,
+    retryDelaysMs: [100, 200, 400],
+  });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(199);
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
+  expect(onEvent).toHaveBeenCalledExactlyOnceWith(chatEvent(1, "Ready"));
+  await vi.advanceTimersByTimeAsync(99);
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fetchImpl).toHaveBeenCalledTimes(4);
+  controller.abort();
+});
+
+it("retries response timeouts, rate limits, server errors and network failures", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onStatus = vi.fn();
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 408 }))
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockRejectedValueOnce(new TypeError("Network unavailable"))
+    .mockResolvedValueOnce(new Response(new ReadableStream()));
+  openEventStream({
+    connection,
+    onEvent: vi.fn(),
+    onStatus,
+    signal: controller.signal,
+    fetchImpl,
+    retryDelaysMs: [100],
+  });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(fetchImpl).toHaveBeenCalledTimes(5);
+  expect(onStatus.mock.calls.filter(([status]) => status === "retrying")).toHaveLength(4);
+  expect(onStatus).toHaveBeenLastCalledWith("open");
   controller.abort();
 });

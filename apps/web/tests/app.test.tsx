@@ -63,6 +63,7 @@ function fakeServer(status: DecisionView["status"] = "open") {
     status,
     chosen: status === "answered" ? 0 : null,
   };
+  const overrides = new Map<string, (() => Promise<Response>)[]>();
   let resolveAnswer: (() => void) | undefined;
   const answer = new Promise<void>((resolve) => {
     resolveAnswer = resolve;
@@ -70,6 +71,8 @@ function fakeServer(status: DecisionView["status"] = "open") {
 
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
+    const override = overrides.get(path)?.shift();
+    if (override) return override();
     if (path.endsWith("/events")) {
       return new Response(
         new ReadableStream<Uint8Array>({
@@ -101,6 +104,12 @@ function fakeServer(status: DecisionView["status"] = "open") {
 
   return {
     fetchImpl,
+    reply(path: string, handler: () => Promise<Response>) {
+      const pending = overrides.get(path) ?? [];
+      pending.push(handler);
+      overrides.set(path, pending);
+    },
+    closeStream: () => stream?.close(),
     finishAnswer: () => resolveAnswer?.(),
     chat: (text: string) => {
       const chunk = new TextEncoder().encode(streamEntry(chatEvent(5, text)));
@@ -127,7 +136,10 @@ function fakeServer(status: DecisionView["status"] = "open") {
 }
 
 beforeEach(() => sessionStorage.clear());
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 async function selectThread() {
   const user = userEvent.setup();
@@ -251,4 +263,200 @@ describe("minimal web client", () => {
       expect(within(section).queryByRole("button", { name: /Choose/ })).toBeNull();
     },
   );
+});
+
+const THREAD_PATH = `/api/threads/${THREAD}`;
+const THREAD_LIST_PATH = `/api/projects/${PROJECT}/threads`;
+const CHAT_PATH = `/api/projects/${PROJECT}/chat`;
+const ANSWER_PATH = `/api/decisions/${CARD}/answer`;
+
+function count(server: ReturnType<typeof fakeServer>, path: string) {
+  return server.fetchImpl.mock.calls.filter(([target]) => target === path).length;
+}
+
+function deferredResponse() {
+  let release: (response: Response) => void = () => {};
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { pending, release };
+}
+
+function detail(title = thread.title) {
+  return { thread: { ...thread, title }, messages, decisions: [card] } satisfies ThreadDetail;
+}
+
+it("does not open a remote HTTP connection entered in the form", async () => {
+  const user = userEvent.setup();
+  const { fetchImpl } = fakeServer();
+  render(<App fetchImpl={fetchImpl} />);
+  await user.type(screen.getByLabelText("API address (optional)"), "http://api.example.test");
+  await user.type(screen.getByLabelText("API token"), connection.token);
+  await user.type(screen.getByLabelText("Project ID"), PROJECT);
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Use HTTPS for a remote API address.",
+  );
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem("cow.connection")).toBeNull();
+});
+
+it("does not restore a saved remote HTTP address", () => {
+  sessionStorage.setItem(
+    "cow.connection",
+    JSON.stringify({ ...connection, baseUrl: "http://api.example.test" }),
+  );
+  const { fetchImpl } = fakeServer();
+  render(<App fetchImpl={fetchImpl} />);
+  expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
+  expect(fetchImpl).not.toHaveBeenCalled();
+});
+
+it("serializes list and detail reads, displays the finished read, and runs one trailing refresh", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const firstList = deferredResponse();
+  const lastList = deferredResponse();
+  const firstDetail = deferredResponse();
+  const lastDetail = deferredResponse();
+  server.reply(THREAD_LIST_PATH, () => firstList.pending);
+  server.reply(THREAD_LIST_PATH, () => lastList.pending);
+  server.reply(THREAD_PATH, () => firstDetail.pending);
+  server.reply(THREAD_PATH, () => lastDetail.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  await act(async () => {
+    server.note(3, "List event one");
+    server.note(4, "List event two");
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 310));
+  });
+  expect(count(server, THREAD_LIST_PATH)).toBe(1);
+  await act(async () => firstList.release(Response.json({ threads: [thread] })));
+  expect(count(server, THREAD_LIST_PATH)).toBe(2);
+  await user.click(await screen.findByRole("button", { name: /Review notes/ }));
+  expect(count(server, THREAD_PATH)).toBe(1);
+  await act(async () => {
+    server.note(5, "Detail event one");
+    server.note(6, "Detail event two");
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 310));
+  });
+  expect(count(server, THREAD_PATH)).toBe(1);
+  expect(count(server, THREAD_LIST_PATH)).toBe(2);
+  await act(async () => firstDetail.release(Response.json(detail("First read"))));
+  expect(count(server, THREAD_PATH)).toBe(2);
+  expect(screen.getByRole("heading", { name: "First read" })).toBeTruthy();
+  await act(async () => lastDetail.release(Response.json(detail("Trailing read"))));
+  expect(screen.getByRole("heading", { name: "Trailing read" })).toBeTruthy();
+  expect(count(server, THREAD_PATH)).toBe(2);
+  await act(async () => lastList.release(Response.json({ threads: [] })));
+});
+
+it("ignores a thread response after leaving that view", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const old = deferredResponse();
+  server.reply(THREAD_PATH, () => old.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: /Review notes/ }));
+  await user.click(screen.getByRole("button", { name: "Project chat" }));
+  await user.click(screen.getByRole("button", { name: /Review notes/ }));
+  expect(await screen.findByRole("heading", { name: thread.title })).toBeTruthy();
+  await act(async () => old.release(Response.json(detail("Outdated read"))));
+  expect(screen.queryByRole("heading", { name: "Outdated read" })).toBeNull();
+  const read = server.fetchImpl.mock.calls.find(([path]) => path === THREAD_PATH);
+  expect(read?.[1]?.signal?.aborted).toBe(true);
+});
+
+it("keeps an accepted decision answered when its thread refresh fails", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  server.reply(THREAD_PATH, async () => new Response(null, { status: 503 }));
+  await user.click(screen.getByRole("button", { name: "Choose Detailed draft" }));
+  await act(async () => server.finishAnswer());
+  expect((await screen.findByRole("alert")).textContent).toContain("Request failed (503)");
+  const section = within(screen.getByRole("region", { name: card.request.question }));
+  expect(section.getByText("Answered")).toBeTruthy();
+  expect(section.queryByRole("button", { name: /Choose/ })).toBeNull();
+  expect(count(server, ANSWER_PATH)).toBe(1);
+});
+
+it("allows choosing again after a rejected decision submission", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  server.reply(ANSWER_PATH, async () => new Response(null, { status: 400 }));
+  await user.click(screen.getByRole("button", { name: "Choose Detailed draft" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("Request failed (400)");
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Choose Short draft" }).disabled,
+  ).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Choose Short draft" }));
+  await act(async () => server.finishAnswer());
+  expect(await screen.findByText("Answered")).toBeTruthy();
+});
+
+it("marks thread detail stale after a failed refresh and reconciles on stream reconnect", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  render(<App fetchImpl={server.fetchImpl} />);
+  await selectThread();
+  server.reply(THREAD_PATH, async () => new Response(null, { status: 503 }));
+  await act(async () => server.note(5, "Updated context"));
+  expect(await screen.findByText(/Thread data may be out of date/)).toBeTruthy();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Choose Short draft" }).disabled,
+  ).toBe(true);
+  expect(screen.getByRole("button", { name: "Refresh thread" })).toBeTruthy();
+  vi.useFakeTimers();
+  await act(async () => server.closeStream());
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByText("Updated context")).toBeTruthy();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Choose Short draft" }).disabled,
+  ).toBe(false);
+  expect(screen.queryByText(/Thread data may be out of date/)).toBeNull();
+});
+
+it("retains an unconfirmed draft without sending again automatically", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  server.reply(CHAT_PATH, async () => {
+    throw new TypeError("Network unavailable");
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  const message = screen.getByLabelText<HTMLTextAreaElement>("Project message");
+  await user.type(message, "Please review the draft");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Delivery could not be confirmed.",
+  );
+  expect(message.value).toBe("Please review the draft");
+  expect(count(server, CHAT_PATH)).toBe(1);
+  await user.click(screen.getByRole("button", { name: "Send again" }));
+  expect(count(server, CHAT_PATH)).toBe(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("uses a rejection error instead of an unknown outcome for a refused message", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  server.reply(CHAT_PATH, async () =>
+    Response.json({ error: { message: "Message was rejected." } }, { status: 400 }),
+  );
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  await user.type(screen.getByLabelText("Project message"), "Please review the draft");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText("Message was rejected.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
 });

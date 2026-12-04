@@ -1,35 +1,26 @@
 import { type FormEvent, useState } from "react";
+import { normalizeApiAddress } from "../api/address";
 import type { Connection } from "../api/client";
 
 interface Props {
   onConnect: (connection: Connection) => void;
+  initialError?: string;
 }
 
-export function ConnectForm({ onConnect }: Props) {
+export function ConnectForm({ onConnect, initialError }: Props) {
   const [baseUrl, setBaseUrl] = useState("");
   const [token, setToken] = useState("");
   const [projectId, setProjectId] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(initialError ?? "");
 
   function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const address = baseUrl.trim();
-    if (address !== "") {
-      try {
-        const parsed = new URL(address);
-        if (
-          !["http:", "https:"].includes(parsed.protocol) ||
-          parsed.username ||
-          parsed.password ||
-          parsed.search ||
-          parsed.hash
-        ) {
-          throw new Error();
-        }
-      } catch {
-        setError("Enter an HTTP or HTTPS API address without credentials, query, or fragment.");
-        return;
-      }
+    let address: string;
+    try {
+      address = normalizeApiAddress(baseUrl);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Invalid API address.");
+      return;
     }
     const credential = token.trim();
     const project = projectId.trim();

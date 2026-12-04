@@ -47,9 +47,38 @@ describe("defaults", () => {
       "next week",
       "-- \nbody",
     ]) {
-      expect(checkBoundary(text, "pr_body", config())).toEqual({ ok: true });
+      expect(checkBoundary(text, "pr_body", config())).toEqual({ ok: true, nameCheck: "listed" });
     }
   });
+});
+
+describe("name check coverage", () => {
+  it.each(["off", "listed", "detector"] as const)(
+    "reports %s for both passing and denied text",
+    (nameCheck) => {
+      let calls = 0;
+      const detector: NameDetector = () => {
+        calls += 1;
+        return [];
+      };
+      const cfg = config({
+        enabled: { ...DEFAULT_BOUNDARY_ENABLED, person_name: nameCheck !== "off" },
+        internalNames: ["internal-only"],
+      });
+      const selectedDetector = nameCheck === "listed" ? undefined : detector;
+
+      expect(checkBoundary("plain text", "pr_body", cfg, selectedDetector)).toEqual({
+        ok: true,
+        nameCheck,
+      });
+      expect(checkBoundary("internal-only", "pr_body", cfg, selectedDetector)).toMatchObject({
+        ok: false,
+        nameCheck,
+        findings: [{ category: "internal_name" }],
+      });
+      expect(calls).toBe(nameCheck === "detector" ? 2 : 0);
+    },
+  );
 });
 
 describe("person_name", () => {
@@ -63,6 +92,7 @@ describe("person_name", () => {
   it("passes text without names", () => {
     expect(checkBoundary("The Worker opened a pull request", "pr_body", config())).toEqual({
       ok: true,
+      nameCheck: "listed",
     });
   });
 
@@ -125,11 +155,17 @@ describe("mention", () => {
   });
 
   it("passes an email address", () => {
-    expect(checkBoundary("mail user@example.com", "pr_body", config())).toEqual({ ok: true });
+    expect(checkBoundary("mail user@example.com", "pr_body", config())).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
   });
 
   it("passes a plus-address email whose domain looks like a mention", () => {
-    expect(checkBoundary("mail dev+@example.com", "pr_body", config())).toEqual({ ok: true });
+    expect(checkBoundary("mail dev+@example.com", "pr_body", config())).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
   });
 
   it("still denies a standalone @example", () => {
@@ -137,14 +173,20 @@ describe("mention", () => {
   });
 
   it("passes inline code", () => {
-    expect(checkBoundary("install `@types/node` first", "pr_body", config())).toEqual({ ok: true });
+    expect(checkBoundary("install `@types/node` first", "pr_body", config())).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
   });
 
   it("passes a mention inside a code fence", () => {
-    expect(checkBoundary("```\n@x\n```", "pr_body", config())).toEqual({ ok: true });
+    expect(checkBoundary("```\n@x\n```", "pr_body", config())).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
     expect(
       checkBoundary("intro\n```ts\nexport const a = '@x';\n```\nafter", "commit_message", config()),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, nameCheck: "listed" });
   });
 
   it("denies a mention after a closed fence", () => {
@@ -178,7 +220,10 @@ describe("board_ref", () => {
   });
 
   it("passes text without board references", () => {
-    expect(checkBoundary("fixes the parser", "pr_body", allEnabled())).toEqual({ ok: true });
+    expect(checkBoundary("fixes the parser", "pr_body", allEnabled())).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
   });
 });
 
@@ -212,6 +257,7 @@ describe("schedule", () => {
   it("passes ordinary text", () => {
     expect(checkBoundary("fix the parser and add tests", "pr_body", allEnabled())).toEqual({
       ok: true,
+      nameCheck: "listed",
     });
   });
 });
@@ -239,12 +285,16 @@ describe("signature", () => {
   it("passes text with dashes inside a line", () => {
     expect(checkBoundary("use a --flag or a -x flag", "pr_body", allEnabled())).toEqual({
       ok: true,
+      nameCheck: "listed",
     });
   });
 
   it("does not treat a markdown horizontal rule as a signature", () => {
     for (const text of ["---", "----", "before\n---\nafter", "before\n-----   "]) {
-      expect(checkBoundary(text, "pr_body", allEnabled())).toEqual({ ok: true });
+      expect(checkBoundary(text, "pr_body", allEnabled())).toEqual({
+        ok: true,
+        nameCheck: "listed",
+      });
     }
   });
 
@@ -352,7 +402,10 @@ describe("kind, snippets and message", () => {
 
   it("lets allowed snippets through", () => {
     const cfg = allEnabled({ allowedSnippets: ["APP-12"] });
-    expect(checkBoundary("fixes APP-12", "pr_body", cfg)).toEqual({ ok: true });
+    expect(checkBoundary("fixes APP-12", "pr_body", cfg)).toEqual({
+      ok: true,
+      nameCheck: "listed",
+    });
   });
 
   it("normalizes to NFC and keeps snippet offsets on the transformed text", () => {

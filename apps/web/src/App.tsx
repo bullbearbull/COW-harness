@@ -1,7 +1,9 @@
 import { MessageEnvelope } from "@cow-harness/protocol";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { normalizeApiAddress } from "./api/address";
 import { ApiClient, type Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
+import { createRefreshQueue } from "./api/refresh";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage } from "./api/usage";
 import { ConnectForm } from "./components/ConnectForm";
@@ -12,10 +14,15 @@ import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
 
-function storedConnection(): Connection | null {
+interface ConnectionState {
+  connection: Connection | null;
+  error?: string;
+}
+
+function storedConnection(): ConnectionState {
   try {
     const raw = sessionStorage.getItem(CONNECTION_KEY);
-    if (raw === null) return null;
+    if (raw === null) return { connection: null };
     const value = JSON.parse(raw) as Partial<Connection> | null;
     if (
       value &&
@@ -23,16 +30,29 @@ function storedConnection(): Connection | null {
       typeof value.token === "string" &&
       typeof value.projectId === "string"
     ) {
-      return { baseUrl: value.baseUrl, token: value.token, projectId: value.projectId };
+      try {
+        return {
+          connection: {
+            baseUrl: normalizeApiAddress(value.baseUrl),
+            token: value.token,
+            projectId: value.projectId,
+          },
+        };
+      } catch (failure) {
+        return {
+          connection: null,
+          error: failure instanceof Error ? failure.message : "Invalid API address.",
+        };
+      }
     }
   } catch {
     // Storage can be unavailable; the connection form still works.
   }
-  return null;
+  return { connection: null };
 }
 
 export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
-  const [connection, setConnection] = useState(storedConnection);
+  const [{ connection, error }, setConnection] = useState(storedConnection);
 
   function connect(value: Connection) {
     try {
@@ -40,7 +60,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
     } catch {
       // Use the connection in memory when storage is unavailable.
     }
-    setConnection(value);
+    setConnection({ connection: value });
   }
 
   function disconnect() {
@@ -49,13 +69,13 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
     } catch {
       // The in-memory connection is cleared even if storage is unavailable.
     }
-    setConnection(null);
+    setConnection({ connection: null });
   }
 
   return connection ? (
     <Workspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
-    <ConnectForm onConnect={connect} />
+    <ConnectForm onConnect={connect} initialError={error} />
   );
 }
 
@@ -76,6 +96,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   const [showModels, setShowModels] = useState(false);
   const [assignmentRevision, setAssignmentRevision] = useState(0);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
+  const [streamRevision, setStreamRevision] = useState(0);
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
 
@@ -83,16 +104,17 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
     const controller = new AbortController();
     const seen = new Set<string>();
     const seenTurns = new Set<string>();
-    let assignmentTimer: ReturnType<typeof setTimeout> | undefined;
-    let listTimer: ReturnType<typeof setTimeout> | undefined;
+    const assignments = createRefreshQueue(async () => {
+      if (!controller.signal.aborted) setAssignmentRevision((revision) => revision + 1);
+    });
+    let opened = false;
     let listVersion = 0;
-
-    const loadThreads = async () => {
+    const list = createRefreshQueue(async () => {
       const version = ++listVersion;
       try {
-        const list = await api.listThreads();
+        const next = await api.listThreads(undefined, controller.signal);
         if (!controller.signal.aborted && version === listVersion) {
-          setThreads(list);
+          setThreads(next);
           setThreadsError("");
         }
       } catch (error) {
@@ -100,34 +122,30 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
           setThreadsError(errorMessage(error));
         }
       }
-    };
+    });
 
-    const scheduleThreads = () => {
-      if (listTimer !== undefined) return;
-      listTimer = setTimeout(() => {
-        listTimer = undefined;
-        void loadThreads();
-      }, 300);
-    };
-
-    void loadThreads();
+    list.refresh();
     openEventStream({
       connection,
       signal: controller.signal,
       fetchImpl,
-      onStatus: (state, detail) => setStatus({ state, detail }),
-      onEvent: (line) => {
-        if (line.type === "model.assignment" && assignmentTimer === undefined) {
-          assignmentTimer = setTimeout(() => {
-            assignmentTimer = undefined;
-            setAssignmentRevision((revision) => revision + 1);
-          }, 300);
+      onStatus: (state, detail) => {
+        setStatus({ state, detail });
+        if (state !== "open") return;
+        if (opened) {
+          list.refresh();
+          assignments.refresh();
+          setStreamRevision((revision) => revision + 1);
         }
+        opened = true;
+      },
+      onEvent: (line) => {
+        if (line.type === "model.assignment") assignments.schedule();
         if (line.type === "model.turn" && !seenTurns.has(line.id)) {
           seenTurns.add(line.id);
           setUsage((previous) => addTurn(previous, line.payload));
         }
-        if (line.thread !== null || line.type === "message.thread.open") scheduleThreads();
+        if (line.thread !== null || line.type === "message.thread.open") list.schedule();
         const thread = line.thread;
         if (thread !== null) {
           setThreadRevisions((previous) => ({
@@ -147,8 +165,8 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
     });
     return () => {
       controller.abort();
-      if (assignmentTimer !== undefined) clearTimeout(assignmentTimer);
-      if (listTimer !== undefined) clearTimeout(listTimer);
+      list.dispose();
+      assignments.dispose();
     };
   }, [api, connection, fetchImpl]);
 
@@ -209,6 +227,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
               api={api}
               id={selected}
               revision={threadRevisions[selected] ?? 0}
+              streamRevision={streamRevision}
             />
           )}
         </main>
@@ -217,47 +236,81 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   );
 }
 
-function ThreadPanel({ api, id, revision }: { api: ApiClient; id: string; revision: number }) {
+function ThreadPanel({
+  api,
+  id,
+  revision,
+  streamRevision,
+}: {
+  api: ApiClient;
+  id: string;
+  revision: number;
+  streamRevision: number;
+}) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [error, setError] = useState("");
   const latest = useRef(0);
-  const initialRevision = useRef(revision);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const queue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
+  const previousRevision = useRef(revision);
+  const previousStreamRevision = useRef(streamRevision);
 
-  const reload = useCallback(async () => {
-    const version = ++latest.current;
-    try {
-      const next = await api.getThread(id);
-      if (version === latest.current) {
-        setDetail(next);
-        setError("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const current = createRefreshQueue(async () => {
+      const version = ++latest.current;
+      try {
+        const next = await api.getThread(id, controller.signal);
+        if (!controller.signal.aborted && version === latest.current) {
+          setDetail(next);
+          setError("");
+        }
+      } catch (failure) {
+        if (!controller.signal.aborted && version === latest.current)
+          setError(errorMessage(failure));
       }
-    } catch (failure) {
-      if (version === latest.current) setError(errorMessage(failure));
-    }
+    });
+    queue.current = current;
+    current.refresh();
+    return () => {
+      controller.abort();
+      latest.current += 1;
+      current.dispose();
+      queue.current = null;
+    };
   }, [api, id]);
 
   useEffect(() => {
-    void reload();
-    return () => {
-      latest.current += 1;
-      if (timer.current !== undefined) clearTimeout(timer.current);
-    };
-  }, [reload]);
+    if (previousRevision.current === revision) return;
+    previousRevision.current = revision;
+    queue.current?.schedule();
+  }, [revision]);
 
   useEffect(() => {
-    if (initialRevision.current === revision || timer.current !== undefined) return;
-    timer.current = setTimeout(() => {
-      timer.current = undefined;
-      void reload();
-    }, 300);
-  }, [reload, revision]);
+    if (previousStreamRevision.current === streamRevision) return;
+    previousStreamRevision.current = streamRevision;
+    queue.current?.refresh();
+  }, [streamRevision]);
 
   return (
     <>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <>
+          <p role="alert">{error}</p>
+          {detail !== null && (
+            <p>Thread data may be out of date. Refresh before answering a decision.</p>
+          )}
+          <button type="button" onClick={() => queue.current?.refresh()}>
+            Refresh thread
+          </button>
+        </>
+      )}
       {detail ? (
-        <ThreadView api={api} detail={detail} reload={reload} />
+        <ThreadView
+          api={api}
+          detail={detail}
+          stale={error !== ""}
+          reload={() => queue.current?.refresh()}
+        />
       ) : (
         !error && <p>Loading thread…</p>
       )}

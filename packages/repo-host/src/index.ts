@@ -1,2 +1,12 @@
-// Repository host integration, starting with GitHub.
-export {};
+// GitHub and local git implementations of the repository host.
+
+export { RepoHostError } from "./errors.js";
+export { type GitHubOptions, GitHubRepoHost } from "./github.js";
+export { type LocalGitOptions, LocalGitRepoHost } from "./local-git.js";
+export {
+  validateBranch,
+  validatePullRequestNumber,
+  validateRepo,
+  validateSha,
+} from "./names.js";
+export type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";

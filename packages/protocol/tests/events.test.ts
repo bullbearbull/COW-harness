@@ -121,6 +121,7 @@ describe("06 §1 event log line", () => {
       "tool.call",
       "tool.result",
       "model.turn",
+      "model.assignment",
       "activity.created",
       "session.created",
       "session.prompted",
@@ -143,7 +144,14 @@ describe("06 §1 event log line", () => {
       expect(result.success, `${type}: ${JSON.stringify(result.error?.issues)}`).toBe(true);
     }
 
-    for (const type of ["tool.unknown", "session", "decision", "message", "Message.thread"]) {
+    for (const type of [
+      "tool.unknown",
+      "model.other",
+      "session",
+      "decision",
+      "message",
+      "Message.thread",
+    ]) {
       expect(EventLogLine.safeParse({ ...eventLine(), type }).success, type).toBe(false);
     }
   });

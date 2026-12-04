@@ -184,6 +184,39 @@ UPDATE actor SET handle = 'legacy-' || id || CASE
   END
   WHERE kind = 'worker' AND handle IN ('worker', 'explore', 'search', 'demo-tester');
 `,
+  // 05 §1, 02 R17: model assignments, groups and provider balance sources.
+  `
+CREATE TABLE model_assignment (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  target TEXT NOT NULL CHECK (
+    target IN ('coordinator', 'orchestrator', 'worker', 'explore', 'search', 'demo-tester')
+  ),
+  model TEXT NOT NULL,
+  effort TEXT CHECK (effort IN ('low', 'medium', 'high', 'max')),
+  changed_by TEXT NOT NULL REFERENCES actor(id),
+  changed_at TEXT NOT NULL,
+  UNIQUE (project_id, target),
+  CHECK (target <> 'coordinator' OR effort IS NULL)
+);
+
+CREATE TABLE model_group (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  name TEXT NOT NULL,
+  targets TEXT NOT NULL
+);
+
+CREATE TABLE provider_account (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  provider TEXT NOT NULL,
+  balance_source TEXT NOT NULL CHECK (balance_source IN ('provider_api', 'counted')),
+  last_balance REAL,
+  checked_at TEXT,
+  UNIQUE (project_id, provider)
+);
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

@@ -1,4 +1,5 @@
 import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
+import { normalizeApiAddress } from "./address";
 import type {
   AssignmentChangeResult,
   AssignmentRow,
@@ -29,7 +30,7 @@ export class ApiError extends Error {
 }
 
 export function apiUrl(connection: Connection, path: string): string {
-  return `${connection.baseUrl.replace(/\/+$/, "")}${path}`;
+  return `${normalizeApiAddress(connection.baseUrl)}${path}`;
 }
 
 export function projectPath(connection: Connection): string {
@@ -49,16 +50,18 @@ export class ApiClient {
     return this.request(`${projectPath(this.connection)}/chat`, { text });
   }
 
-  async listThreads(status?: string): Promise<ThreadView[]> {
+  async listThreads(status?: string, signal?: AbortSignal): Promise<ThreadView[]> {
     const query = status === undefined ? "" : `?status=${encodeURIComponent(status)}`;
     const result = await this.request<{ threads: ThreadView[] }>(
       `${projectPath(this.connection)}/threads${query}`,
+      undefined,
+      signal,
     );
     return result.threads;
   }
 
-  getThread(threadId: string): Promise<ThreadDetail> {
-    return this.request(`/api/threads/${encodeURIComponent(threadId)}`);
+  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, undefined, signal);
   }
 
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
@@ -104,6 +107,7 @@ export class ApiClient {
     const result = await this.request<{ group: ModelGroup }>(
       this.projectEndpoint(`/model-groups/${encodeURIComponent(id)}`),
       input,
+      undefined,
       "PUT",
     );
     return result.group;
@@ -112,6 +116,7 @@ export class ApiClient {
   async deleteGroup(id: string): Promise<void> {
     await this.request<void>(
       this.projectEndpoint(`/model-groups/${encodeURIComponent(id)}`),
+      undefined,
       undefined,
       "DELETE",
     );
@@ -128,6 +133,7 @@ export class ApiClient {
     const result = await this.request<{ account: ProviderAccount }>(
       this.projectEndpoint(`/provider-accounts/${encodeURIComponent(provider)}`),
       { balanceSource },
+      undefined,
       "PUT",
     );
     return result.account;
@@ -140,14 +146,17 @@ export class ApiClient {
   private async request<T>(
     path: string,
     body?: object,
+    signal?: AbortSignal,
     method = body === undefined ? "GET" : "POST",
   ): Promise<T> {
+    const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
     if (body !== undefined) headers.set("Content-Type", "application/json");
     const fetchImpl = this.fetchImpl;
-    const response = await fetchImpl(apiUrl(this.connection, path), {
+    const response = await fetchImpl(url, {
       method,
       headers,
+      signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.ok) {

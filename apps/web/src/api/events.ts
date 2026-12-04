@@ -24,6 +24,13 @@ export function openEventStream(options: EventStreamOptions): void {
 
   async function connect() {
     if (signal.aborted) return;
+    let url: string;
+    try {
+      url = apiUrl(connection, `${projectPath(connection)}/events`);
+    } catch {
+      onStatus?.("closed", "Invalid API address.");
+      return;
+    }
     onStatus?.("connecting");
     while (!signal.aborted) {
       try {
@@ -32,18 +39,18 @@ export function openEventStream(options: EventStreamOptions): void {
           Accept: "text/event-stream",
         });
         if (lastId !== undefined) headers.set("Last-Event-ID", lastId);
-        const response = await fetchImpl(apiUrl(connection, `${projectPath(connection)}/events`), {
+        const response = await fetchImpl(url, {
           headers,
           signal,
         });
         if (signal.aborted) return;
-        if (response.status === 401 || response.status === 403 || response.status === 404) {
-          onStatus?.("closed", `Event stream unavailable (${response.status}).`);
+        const status = response.status;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          onStatus?.("closed", `Event stream unavailable (${status}).`);
           return;
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
 
-        attempt = 0;
         onStatus?.("open");
         const decoder = new TextDecoder();
         const parser = createSseParser(({ id, data }) => {
@@ -55,10 +62,11 @@ export function openEventStream(options: EventStreamOptions): void {
           } catch {
             value = undefined;
           }
-          const line = parseEventLine(value);
-          if (line !== undefined) {
-            if (id === undefined) lastId = line.id;
-            onEvent(line);
+          const parsed = EventLogLine.safeParse(value);
+          if (parsed.success) {
+            attempt = 0;
+            if (id === undefined) lastId = parsed.data.id;
+            onEvent(parsed.data);
           } else {
             console.warn(EventId.safeParse(id).success ? id : undefined);
           }
@@ -90,24 +98,6 @@ export function openEventStream(options: EventStreamOptions): void {
   }
 
   void connect();
-}
-
-function parseEventLine(value: unknown): EventLogLine | undefined {
-  const parsed = EventLogLine.safeParse(value);
-  if (parsed.success) return parsed.data;
-
-  // The server can send assignment notifications before the web build's protocol includes them.
-  // Validate the same opaque event envelope, keeping the original type for the subscriber.
-  if (
-    typeof value === "object" &&
-    value !== null &&
-    "type" in value &&
-    value.type === "model.assignment"
-  ) {
-    const compatible = EventLogLine.safeParse({ ...value, type: "model.turn" });
-    if (compatible.success) return { ...compatible.data, type: "model.assignment" };
-  }
-  return undefined;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
