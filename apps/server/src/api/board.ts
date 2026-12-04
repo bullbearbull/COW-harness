@@ -3,12 +3,14 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ChangeMeta, IssueRow } from "../board.js";
 import type { Engine } from "../engine.js";
+import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { dispatchIssueDelegate } from "../tools/worker-dispatch.js";
+import { dispatchIssueDelegate, unconfirmedDispatch } from "../tools/worker-dispatch.js";
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
 import { pageIssues, pageLimit, pageRows } from "./pagination.js";
 
+const PostKey = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const ID = z.string().min(1).max(250);
 const IdList = z.array(ID).max(200);
 const Title = z.string().trim().min(1).max(250);
@@ -96,6 +98,11 @@ function meta(c: Context<ApiEnv>, threadId: string | null = null): ChangeMeta {
 
 async function body<T>(c: Context<ApiEnv>, schema: z.ZodType<T>): Promise<T> {
   return parse(schema, await readJson(c.req.raw));
+}
+
+function postKey(c: Context<ApiEnv>) {
+  const key = c.req.header("Idempotency-Key");
+  return key === undefined ? undefined : parse(PostKey, key);
 }
 
 function issueView(issue: IssueRow, projectKey: string) {
@@ -220,40 +227,59 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.post("/api/projects/:projectId/issues", async (c) => {
     const project = member(engine, c, c.req.param("projectId"));
-    const { assigneeId, delegateId, parentId, threadId, ...input } = await body(c, NewIssueInput);
-    checkIssueRefs(engine, project.id, project.ownerId, {
-      ...input,
-      assigneeId,
-      delegateId,
-      parentId,
-      threadId,
-    });
+    const payload = await body(c, NewIssueInput);
+    const { assigneeId, delegateId, parentId, threadId, ...input } = payload;
     const changeMeta = meta(c, threadId);
-    const { issue, dispatch } = engine.log.transaction(() => {
-      const created = board.createIssue(
-        {
-          ...input,
-          projectId: project.id,
-          assigneeId: assigneeId ?? undefined,
-          delegateId: delegateId ?? undefined,
-          parentId: parentId ?? undefined,
-          threadId: threadId ?? null,
-        },
-        changeMeta,
-      );
-      const dispatch = delegateId
-        ? engine.prepareIssueDelegate(created, delegateId, changeMeta)
-        : undefined;
-      return { issue: board.getIssue(created.id) ?? created, dispatch };
-    });
-    const outcome = await dispatchIssueDelegate(dispatch);
-    return c.json(
+    const result = await runBoardPost(
+      engine.boardCalls,
       {
-        issue: issueView(issue, project.key),
-        ...(outcome === undefined ? {} : { dispatch: outcome }),
+        actorId: changeMeta.actor.id,
+        scope: `api.issue.create:${project.id}`,
+        key: postKey(c),
+        input: payload,
       },
-      201,
+      () => {
+        checkIssueRefs(engine, project.id, project.ownerId, payload);
+        const created = board.createIssue(
+          {
+            ...input,
+            projectId: project.id,
+            assigneeId: assigneeId ?? undefined,
+            delegateId: delegateId ?? undefined,
+            parentId: parentId ?? undefined,
+            threadId: threadId ?? null,
+          },
+          changeMeta,
+        );
+        const delegate = delegateId
+          ? {
+              workerId: delegateId,
+              call: engine.prepareIssueDelegate(created, delegateId, changeMeta),
+            }
+          : undefined;
+        const mentions = engine.preparePostMentions(
+          project,
+          created,
+          created.description,
+          null,
+          changeMeta,
+          delegate,
+        );
+        return {
+          postId: mentions.postId,
+          provisional: {
+            issue: issueView(board.getIssue(created.id) ?? created, project.key),
+            ...(delegate === undefined
+              ? {}
+              : { dispatch: unconfirmedDispatch(delegate.call.sessionId) }),
+            ...(mentions.provisional.length === 0
+              ? {}
+              : { mentionDispatches: mentions.provisional }),
+          },
+        };
+      },
     );
+    return c.json(result, 201);
   });
 
   app.get("/api/issues/:issueId", (c) => {
@@ -273,13 +299,13 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       const dispatch =
         delegate &&
         (delegate !== before.delegateId || board.canRetryIssueDelegate(before, delegate))
-          ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
+          ? engine.prepareIssueDelegate(changed, delegate, changeMeta, true)
           : undefined;
       return { changed: board.getIssue(changed.id) ?? changed, dispatch };
     });
     const outcome = await dispatchIssueDelegate(dispatch);
     return c.json({
-      issue: issueView(changed, project.key),
+      issue: issueView(board.getIssue(changed.id) ?? changed, project.key),
       ...(outcome === undefined ? {} : { dispatch: outcome }),
     });
   });
@@ -342,15 +368,43 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   });
 
   app.post("/api/issues/:issueId/comments", async (c) => {
-    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const input = await body(c, NewCommentInput);
-    if (input.parentId && board.getComment(input.parentId)?.issueId !== issue.id)
-      throw notFound("The parent comment");
-    const comment = board.addComment(
-      { issueId: issue.id, body: input.body, parentId: input.parentId ?? undefined },
-      meta(c, issue.threadId),
+    const changeMeta = meta(c, issue.threadId);
+    const result = await runBoardPost(
+      engine.boardCalls,
+      {
+        actorId: changeMeta.actor.id,
+        scope: `api.comment.create:${issue.id}`,
+        key: postKey(c),
+        input,
+      },
+      () => {
+        if (input.parentId && board.getComment(input.parentId)?.issueId !== issue.id)
+          throw notFound("The parent comment");
+        const comment = board.addComment(
+          { issueId: issue.id, body: input.body, parentId: input.parentId ?? undefined },
+          changeMeta,
+        );
+        const mentions = engine.preparePostMentions(
+          project,
+          issue,
+          comment.body,
+          comment.id,
+          changeMeta,
+        );
+        return {
+          postId: mentions.postId,
+          provisional: {
+            comment,
+            ...(mentions.provisional.length === 0
+              ? {}
+              : { mentionDispatches: mentions.provisional }),
+          },
+        };
+      },
     );
-    return c.json({ comment }, 201);
+    return c.json(result, 201);
   });
 
   app.patch("/api/comments/:commentId", async (c) => {
@@ -364,12 +418,12 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   app.get("/api/issues/:issueId/sessions", (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
     const { rows: sessions, nextCursor } = keyed(c, board.listSessions(issue.id));
-    return c.json({ sessions, nextCursor });
+    return c.json({ sessions: sessions.map((session) => board.sessionView(session)), nextCursor });
   });
 
   app.get("/api/sessions/:sessionId", (c) => {
     const session = sessionFor(engine, c, c.req.param("sessionId"));
-    return c.json({ session });
+    return c.json({ session: board.sessionView(session) });
   });
 
   app.get("/api/sessions/:sessionId/activities", (c) => {

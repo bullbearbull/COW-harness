@@ -266,3 +266,5 @@ interface ManualConfig {
 - 세션을 열면 엔진이 지시를 이슈 댓글로 남기고, 사람에게 붙여 넣을 한 문장을 보여 준다. 예: "게시판 이슈 APP-12의 최신 지시대로 진행해 주세요."
 - 결과는 그 에이전트가 게시판 API(MCP 도구 포함)로 남기거나(`board-api`), 사람이 붙여 넣는다(`paste`).
 - 사람이 중간에 있으므로 첫 응답 감시 시간을 길게 잡는다(설정으로 정한다).
+
+Verification-limit rejection deliberately discards unverified artifacts after recording the rejection; it does not publish or retain a ref that could not be safely verified.

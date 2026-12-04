@@ -6,12 +6,17 @@ import { getMimeType } from "hono/utils/mime";
 type Fetch = (request: Request) => Response | Promise<Response>;
 type WebFetch = (request: Request, rawTarget?: string) => Response | Promise<Response>;
 
-function missing(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    (error.code === "ENOENT" || error.code === "ENOTDIR")
-  );
+type Files = { open: typeof open; realpath: typeof realpath; stat: typeof stat };
+const nativeFiles: Files = { open, realpath, stat };
+type StaticFailure = "missing_build" | "access_denied" | "io_error" | "unreadable_build";
+export type WebUiHealth = { status: "ready" } | { status: "api_only"; reason: StaticFailure };
+
+function failureReason(error: unknown): StaticFailure {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  if (code === "ENOENT" || code === "ENOTDIR") return "missing_build";
+  if (code === "EACCES" || code === "EPERM") return "access_denied";
+  if (code === "EIO") return "io_error";
+  return "unreadable_build";
 }
 
 function requestedPath(target: string): string | undefined {
@@ -44,13 +49,18 @@ function inside(root: string, destination: string): boolean {
 
 type Served = Response | "missing";
 
-async function fileResponse(root: string, name: string, head: boolean): Promise<Served> {
+async function fileResponse(
+  files: Files,
+  root: string,
+  name: string,
+  head: boolean,
+): Promise<Served> {
   try {
-    const candidate = await realpath(resolve(root, name));
+    const candidate = await files.realpath(resolve(root, name));
     if (!inside(root, candidate)) return new Response(null, { status: 404 });
     // Build assets are read-only to the service user. Open the canonical file
     // without following a replacement link and never read a device or FIFO.
-    const handle = await open(
+    const handle = await files.open(
       candidate,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
@@ -70,24 +80,48 @@ async function fileResponse(root: string, name: string, head: boolean): Promise<
       await handle.close();
     }
   } catch (error) {
-    if (missing(error)) return "missing";
-    return new Response(null, { status: 404 });
+    if (failureReason(error) === "missing_build") return "missing";
+    // The canonical path can have been replaced after a symlink check.
+    if (error instanceof Error && "code" in error && error.code === "ELOOP") {
+      return new Response(null, { status: 404 });
+    }
+    throw error;
   }
 }
 
 /** Serve the built web UI alongside Hono without installing static routes in the API. */
-export async function withWebUi(api: Fetch, buildDirectory: string): Promise<WebFetch> {
+export async function withWebUi(
+  api: Fetch,
+  buildDirectory: string,
+  options: { onStatus?(health: WebUiHealth): void; files?: Files } = {},
+): Promise<WebFetch> {
+  const files = options.files ?? nativeFiles;
+  let degraded = false;
+  const apiOnly = (reason: StaticFailure) => {
+    if (degraded) return;
+    degraded = true;
+    options.onStatus?.({ status: "api_only", reason });
+  };
   let root: string;
   try {
-    root = await realpath(buildDirectory);
-    if (!(await stat(root)).isDirectory()) return api;
+    root = await files.realpath(buildDirectory);
+    if (!(await files.stat(root)).isDirectory()) {
+      apiOnly("missing_build");
+      return api;
+    }
+    const index = await fileResponse(files, root, "index.html", true);
+    if (index === "missing" || !index.ok) {
+      apiOnly(index === "missing" ? "missing_build" : "unreadable_build");
+      return api;
+    }
   } catch (error) {
-    if (missing(error)) return api;
-    throw new Error("The web build directory could not be read.");
+    apiOnly(failureReason(error));
+    return api;
   }
+  options.onStatus?.({ status: "ready" });
 
   return async (request, rawTarget) => {
-    if (request.method !== "GET" && request.method !== "HEAD") return api(request);
+    if (degraded || (request.method !== "GET" && request.method !== "HEAD")) return api(request);
     const path = requestedPath(rawTarget ?? request.url);
     if (path === undefined) return new Response(null, { status: 400 });
     const parts = path.split("/").filter(Boolean);
@@ -95,11 +129,16 @@ export async function withWebUi(api: Fetch, buildDirectory: string): Promise<Web
     if (parts.some((part) => part.startsWith("."))) return new Response(null, { status: 404 });
     const name = parts.join("/") || "index.html";
     const head = request.method === "HEAD";
-    const file = await fileResponse(root, name, head);
-    if (file !== "missing") return file;
-    if (name !== "index.html") {
-      const index = await fileResponse(root, "index.html", head);
-      if (index !== "missing") return index;
+    try {
+      const file = await fileResponse(files, root, name, head);
+      if (file !== "missing") return file;
+      if (name !== "index.html") {
+        const index = await fileResponse(files, root, "index.html", head);
+        if (index !== "missing") return index;
+      }
+      apiOnly("missing_build");
+    } catch (error) {
+      apiOnly(failureReason(error));
     }
     return api(request);
   };

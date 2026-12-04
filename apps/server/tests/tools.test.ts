@@ -41,7 +41,7 @@ describe("ToolRunner", () => {
     expect(error.code).toBe("forbidden");
   });
 
-  it("names a protocol tool that this engine does not have yet", async () => {
+  it("clearly refuses on-demand checks without runner support", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const error = await fails(s, call, "checks_run", {
@@ -49,7 +49,10 @@ describe("ToolRunner", () => {
       ref: "main",
       profile: "default",
     });
-    expect(error.code).toBe("not_found");
+    expect(error).toMatchObject({
+      code: "upstream",
+      message: "The Worker runner does not support on-demand checks.",
+    });
   });
 
   it("checks the input and logs the call with its result", async () => {
@@ -740,6 +743,7 @@ describe("decision cards", () => {
           board: s.engine.board,
           messages: s.engine.messages,
           assignments: s.engine.assignments,
+          modelAvailable: (name) => s.engine.connector.isAvailable(name),
           ids: s.engine.ids,
           systemActorId: s.engine.system.id,
           workers: s.workers,
@@ -1075,6 +1079,28 @@ describe("worker_call", () => {
     expect(
       s.engine.log.list({ types: ["policy.boundary_checked"] }).map(({ line }) => line.payload),
     ).toEqual([{ kind: "branch_name", ok: true, nameCoverage: "list" }]);
+  });
+
+  it("requires a live runtime when worker_call acknowledges a follow-up", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call, "Follow-up test");
+    await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "First directive",
+      reason: "Start the original task.",
+    });
+    const prompt = vi.spyOn(s.workers, "prompt");
+    await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "Second directive",
+      reason: "Refine the original task.",
+    });
+    expect(prompt).toHaveBeenCalledWith(expect.any(String), "Second directive", {
+      requireRuntime: true,
+    });
   });
 
   it("uses the project's branch template and a model the call picks", async () => {

@@ -92,6 +92,8 @@ export interface FinishResult {
   headSha: string | null;
   filesChanged: string[];
   rejected?: boolean;
+  verificationRejected?: true;
+  correctionFailed?: true;
   remoteConflict?: boolean;
   publicationRefused?: PublicationRefusal;
   unpushedRef?: string;

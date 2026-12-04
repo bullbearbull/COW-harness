@@ -8,7 +8,7 @@ describe("PROTOCOL_SCHEMA_VERSION", () => {
     expect(PROTOCOL_SCHEMA_VERSION).toBeGreaterThanOrEqual(1);
   });
 
-  it("is 2 after the role and tool definition changes", () => {
-    expect(PROTOCOL_SCHEMA_VERSION).toBe(2);
+  it("is 3 after keyed board-comment creation", () => {
+    expect(PROTOCOL_SCHEMA_VERSION).toBe(3);
   });
 });

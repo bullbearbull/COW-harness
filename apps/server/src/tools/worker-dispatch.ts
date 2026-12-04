@@ -1,5 +1,6 @@
 import { decideWorkerCall, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { SessionState, WorkerCallInput } from "@cow-harness/protocol";
+import type { DispatchOutcome, DispatchRecipe } from "../board/dispatch-record.js";
 import type { Board, ChangeMeta, IssuePatch, IssueRow, ProjectRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
@@ -12,6 +13,7 @@ import {
 } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { mask } from "../workers/records.js";
+import { isReadStopPending } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
@@ -47,20 +49,25 @@ async function boundedResume(
   }
 }
 
-interface WorkerCallDeps {
+export interface WorkerCallDeps {
   board: Board;
   log: EventLog;
   assignments: ModelAssignments;
+  modelAvailable: (model: string) => boolean;
   ids: IdGenerator;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
+  dispatchRetryDelay?: (ms: number) => Promise<void>;
+  dispatchBootId?: string;
+  dispatchRecoverySignal?: AbortSignal;
+  dispatchCanSend?: () => boolean;
 }
 
 class DelegateDispatchFailure extends Error {
   readonly outcome: {
     status: "failed" | "unknown";
     sessionId: string;
-    error: { code: "upstream" | "timeout" | "not_found"; message: string };
+    error: { code: "upstream" | "timeout" | "not_found" | "conflict"; message: string };
   };
 
   constructor(
@@ -80,23 +87,63 @@ class DelegateDispatchFailure extends Error {
     this.outcome = {
       status: kind === "start-unknown" || kind === "prompt-unknown" ? "unknown" : "failed",
       sessionId,
-      error: { code: code === "timeout" || code === "not_found" ? code : "upstream", message },
+      error: {
+        code:
+          code === "timeout" ||
+          code === "not_found" ||
+          (error instanceof WorkerPromptRejected && code === "conflict")
+            ? code
+            : "upstream",
+        message,
+      },
     };
   }
 }
 
-type PreparedDispatch = ReturnType<typeof prepareWorkerCall>;
+export type PreparedDispatch = ReturnType<typeof prepareWorkerCall>;
+
+export function unconfirmedDispatch(sessionId: string) {
+  return {
+    status: "unknown" as const,
+    sessionId,
+    error: {
+      code: "upstream" as const,
+      message: "The engine has not confirmed the Worker dispatch.",
+    },
+  };
+}
+
+export type { DispatchOutcome } from "../board/dispatch-record.js";
 
 /** Bridge actual gateway outcomes to the issue API after the issue has committed. */
-export async function dispatchIssueDelegate(dispatch: PreparedDispatch | undefined) {
+export async function dispatchIssueDelegate(
+  dispatch: PreparedDispatch | undefined,
+): Promise<DispatchOutcome | undefined> {
   if (dispatch === undefined) return undefined;
   try {
-    const result = await dispatch();
-    const status = result.kind === "prompt" ? "prompted" : result.queued ? "pending" : "started";
+    const result = await dispatch.run();
+    const status =
+      "queued" in result && result.queued
+        ? "pending"
+        : result.kind === "prompt"
+          ? "prompted"
+          : "started";
     return { status, sessionId: result.sessionId };
   } catch (error) {
     if (error instanceof DelegateDispatchFailure) return error.outcome;
     throw error;
+  }
+}
+
+export function assertStoredWorkerModel(
+  stored: { model: string | null },
+  modelAvailable: (model: string) => boolean,
+): void {
+  if (stored.model === null || !modelAvailable(stored.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The stored Worker model is unavailable. Check its configuration and credentials.",
+    );
   }
 }
 
@@ -107,10 +154,39 @@ export function prepareWorkerCall(
   issue: IssueRow,
   input: Pick<WorkerCallInput, "role" | "directive" | "model" | "effort" | "branchSlug">,
   changeMeta: ChangeMeta,
-  source: "worker_call" | "delegate",
+  source: "worker_call" | "delegate" | "mention",
   expectedWorkerId?: string,
+  directiveCommentId: string | null = null,
+  persistQueuedDelegate = false,
 ) {
   const { log, board, ids } = deps;
+  const persistQueued = (
+    sessionId: string,
+    roleId: WorkerStart["role"],
+    recipe: DispatchRecipe,
+    commentId?: string,
+  ) => {
+    if (source !== "worker_call" && !persistQueuedDelegate) return;
+    const post =
+      commentId === undefined
+        ? log.append({
+            ...changeMeta,
+            projectId: row.id,
+            type: "session.directive_queued",
+            payload: { issueId: issue.id, sessionId, directive: input.directive },
+          })
+        : log.authoredPost(row.id, commentId, "comment")?.line;
+    if (!post) throw new ToolFailure("upstream", "The Worker directive could not be reserved.");
+    board.reserveBoardDispatch({
+      postId: commentId ?? post.id,
+      postEventId: post.id,
+      sessionId,
+      roleId,
+      source: "delegate",
+      mentionId: null,
+      recipe,
+    });
+  };
   const worker = board.getWorkerByRole(input.role);
   if (worker === undefined) throw notFound(`Role ${input.role}`);
   if (expectedWorkerId !== undefined && worker.id !== expectedWorkerId)
@@ -118,6 +194,13 @@ export function prepareWorkerCall(
   if (worker.disabled) throw new ToolFailure("forbidden", "The role is disabled.");
   const spec = roleSpec(worker);
   if (spec === undefined) throw new ToolFailure("forbidden", "The role has no usable settings.");
+  if (
+    source === "mention" &&
+    spec.limits.maxDirectiveChars !== undefined &&
+    input.directive.length > spec.limits.maxDirectiveChars
+  ) {
+    throw new ToolFailure("limit", "The directive exceeds the role's configured length limit.");
+  }
   const settings = projectSettings(row);
 
   let requested: string | undefined;
@@ -174,61 +257,105 @@ export function prepareWorkerCall(
   const plan = decided.value;
 
   if (plan.kind === "prompt") {
+    if (isReadStopPending(log, row.id, plan.sessionId)) {
+      throw new ToolFailure(
+        "conflict",
+        "The interrupted read Worker is waiting for runner cleanup.",
+      );
+    }
     // 05 §1: the open session must belong to the actor that now holds the
     // role, so the directive never reaches a Worker that was replaced.
-    if (board.getSession(plan.sessionId)?.workerId !== worker.id) {
+    const stored = board.getSession(plan.sessionId);
+    if (stored?.workerId !== worker.id) {
       throw new ToolFailure(
         "conflict",
         "The open session of this role belongs to a Worker that no longer holds the role.",
       );
     }
+    assertStoredWorkerModel(stored, deps.modelAvailable);
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
+    }
+    if (board.isWorkerStartUnconfirmed(plan.sessionId)) {
+      throw new ToolFailure("conflict", "The Worker start could not be confirmed.");
     }
     const promptMeta = { projectId: row.id, ...changeMeta };
     const payload = { issueId: issue.id, sessionId: plan.sessionId };
     const attempt = log.transaction(() => {
-      if (source === "worker_call") {
-        board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
-      }
+      const comment =
+        source === "worker_call"
+          ? board.addComment({ issueId: issue.id, body: input.directive }, changeMeta)
+          : undefined;
       // This reservation commits before dispatch so concurrent identical
       // PATCHes cannot both spend the same rejected attempt.
-      return log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
-    });
-    return async () => {
-      try {
-        await deps.workers.prompt(plan.sessionId, input.directive);
-      } catch (error) {
-        const rejected = error instanceof WorkerPromptRejected;
-        const failure = new DelegateDispatchFailure(
+      const event = log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
+      const waiting =
+        deps.dispatchCanSend?.() === false ||
+        board.hasPendingQueuedWorkerPrompt(plan.sessionId) ||
+        (board.getSession(plan.sessionId)?.startObserved === false &&
+          board.hasUnconfirmedWorkerStart(plan.sessionId));
+      if (waiting)
+        persistQueued(
           plan.sessionId,
-          rejected ? "prompt" : "prompt-unknown",
-          error,
+          spec.id,
+          { kind: "prompt", attemptId: event.id, queued: true },
+          comment?.id,
         );
-        if (source !== "delegate") {
-          if (rejected) throw error;
-          throw new ToolFailure(failure.outcome.error.code, failure.message);
-        }
-        if (rejected) {
-          try {
-            log.append({
-              ...promptMeta,
-              type: "session.prompt_rejected",
-              payload,
-              causedBy: attempt.id,
-            });
-          } catch {
-            // No retry unless the rejection was durably recorded.
-            console.error("The engine could not record the Worker prompt refusal.");
+      return { ...event, waiting };
+    });
+    return {
+      sessionId: plan.sessionId,
+      recipe: {
+        kind: "prompt",
+        attemptId: attempt.id,
+        queued: attempt.waiting,
+      } as const satisfies DispatchRecipe,
+      run: async () => {
+        if (attempt.waiting && (source === "worker_call" || persistQueuedDelegate))
+          return { sessionId: plan.sessionId, kind: "prompt" as const, queued: true };
+        try {
+          await deps.workers.prompt(plan.sessionId, input.directive, { requireRuntime: true });
+        } catch (error) {
+          const rejected = error instanceof WorkerPromptRejected;
+          const failure = new DelegateDispatchFailure(
+            plan.sessionId,
+            rejected ? "prompt" : "prompt-unknown",
+            error,
+          );
+          if (source === "worker_call") {
+            if (rejected) throw error;
+            throw new ToolFailure(failure.outcome.error.code, failure.message);
           }
+          if (rejected && source === "delegate") {
+            try {
+              log.append({
+                ...promptMeta,
+                type: "session.prompt_rejected",
+                payload,
+                causedBy: attempt.id,
+              });
+            } catch {
+              // No retry unless the rejection was durably recorded.
+              console.error("The engine could not record the Worker prompt refusal.");
+            }
+          }
+          throw failure;
         }
-        throw failure;
-      }
-      return { sessionId: plan.sessionId, kind: "prompt" as const };
+        return { sessionId: plan.sessionId, kind: "prompt" as const };
+      },
     };
   }
 
+  if (!deps.modelAvailable(plan.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The selected Worker model is unavailable. Check its configuration and credentials.",
+    );
+  }
+
+  const startupDeferred = deps.dispatchCanSend?.() === false;
   const writes = spec.writesBranch;
+  deps.workers.requireStart?.(writes);
   // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
   const branch = writes
     ? (plan.branch ?? branchName(settings, `task-${ids.ulid().slice(-6).toLowerCase()}`))
@@ -238,20 +365,14 @@ export function prepareWorkerCall(
     checkOutbound(board, log, row, branch, "branch_name", changeMeta);
   }
 
-  const session = log.transaction(() => {
+  const { session, request } = log.transaction(() => {
     const comment =
       source === "worker_call"
         ? board.addComment({ issueId: issue.id, body: input.directive }, changeMeta)
         : undefined;
-    const patch: IssuePatch = { delegateId: worker.id };
+    const patch: IssuePatch = source === "mention" ? {} : { delegateId: worker.id };
     if (branch !== null) patch.branch = branch;
-    // 05 §5: starting a session moves a waiting issue to In Progress.
-    const status = board.getStatus(row.id, issue.statusId);
-    if (status?.type === "backlog" || status?.type === "unstarted") {
-      const started = board.statusOfType(row.id, "started", issue.teamId ?? undefined);
-      if (started !== undefined) patch.statusId = started.id;
-    }
-    board.updateIssue(issue.id, patch, changeMeta);
+    if (Object.keys(patch).length > 0) board.updateIssue(issue.id, patch, changeMeta);
     const opened = board.createSession(
       {
         issueId: issue.id,
@@ -260,10 +381,13 @@ export function prepareWorkerCall(
         model: plan.model,
         effort: plan.effort,
         trigger: source,
-        directiveCommentId: comment?.id ?? null,
+        directiveCommentId: comment?.id ?? directiveCommentId,
         writes,
         branch,
         state: "pending",
+        ...(!writes && deps.workers.ephemeralReadRuntime
+          ? { runtime: "ephemeral_read" as const }
+          : {}),
       },
       changeMeta,
     );
@@ -276,74 +400,177 @@ export function prepareWorkerCall(
       },
       changeMeta,
     );
-    return opened;
-  });
-
-  return async () => {
-    // 04 §6, 02 P2: a session that has to wait stays pending.
-    if (plan.wait === null) {
-      let dispatched = false;
-      try {
-        const resume =
-          writes && branch !== null && deps.resumeWorker !== undefined
-            ? await boundedResume(deps.resumeWorker, row, issue, branch)
-            : undefined;
-        dispatched = true;
-        await deps.workers.start({
-          sessionId: session.id,
-          issueId: issue.id,
-          workerId: worker.id,
-          role: spec.id,
-          model: plan.model,
-          effort: plan.effort,
-          directive: input.directive,
-          branch,
-          baseRef: settings.baseBranch ?? "main",
-          ...resume,
-          ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
-        });
-      } catch (error) {
-        const sessionMeta = { ...changeMeta, projectId: row.id };
-        const rejected = !dispatched || error instanceof WorkerStartRejected;
-        const payload = { issueId: issue.id, sessionId: session.id };
-        try {
-          if (rejected) {
-            log.transaction(() => {
-              board.setSessionState(session.id, "error", sessionMeta);
-              if (writes) board.finalizeSession(session.id, sessionMeta);
-            });
-            // A failed retry marker must not reopen the session or its lease.
-            if (source === "delegate") {
-              log.append({ ...sessionMeta, type: "session.start_rejected", payload });
-            }
-          } else {
-            // Nothing confirms that the Worker did not start. Retain its
-            // current state and lease until the usual terminal path closes it.
-            log.append({ ...sessionMeta, type: "session.start_unknown", payload });
-          }
-        } catch (recordingError) {
-          if (source !== "delegate" && rejected) throw recordingError;
-          console.error("The engine could not record the Worker start outcome.");
-        }
-        const failure = new DelegateDispatchFailure(
-          session.id,
-          rejected ? "start" : "start-unknown",
-          error,
-        );
-        if (source === "delegate") throw failure;
-        if (!rejected) throw new ToolFailure(failure.outcome.error.code, failure.message);
-        throw error;
-      }
-    }
-    return {
-      sessionId: session.id,
-      kind: plan.kind,
-      branch,
+    const request: Omit<WorkerStart, "directive"> = {
+      sessionId: opened.id,
+      issueId: issue.id,
+      workerId: worker.id,
+      role: spec.id,
       model: plan.model,
       effort: plan.effort,
-      handoff: plan.handoff,
-      queued: plan.wait !== null,
-      ...(plan.wait === null ? {} : { wait: plan.wait }),
+      branch,
+      initialPromptRecorded: true,
+      baseRef: settings.baseBranch ?? "main",
+      ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
     };
+    if (source === "worker_call" && plan.wait === null && !startupDeferred)
+      log.append({
+        ...changeMeta,
+        projectId: row.id,
+        type: "session.dispatch_reserved",
+        payload: { issueId: issue.id, sessionId: opened.id },
+      });
+    if (plan.wait !== null || startupDeferred)
+      persistQueued(
+        opened.id,
+        spec.id,
+        { kind: "start", request, waits: plan.wait !== null },
+        comment?.id,
+      );
+    return { session: opened, request };
+  });
+
+  return {
+    sessionId: session.id,
+    recipe: { kind: "start", request, waits: plan.wait !== null } as const satisfies DispatchRecipe,
+    run: async () => {
+      if (plan.wait === null && !startupDeferred)
+        await sendWorkerStart(
+          deps,
+          { ...request, directive: input.directive },
+          { ...changeMeta, projectId: row.id },
+          source,
+          { project: row, issue },
+        );
+      return {
+        sessionId: session.id,
+        kind: plan.kind,
+        branch,
+        model: plan.model,
+        effort: plan.effort,
+        handoff: plan.handoff,
+        queued: plan.wait !== null || startupDeferred,
+        ...(plan.wait === null ? {} : { wait: plan.wait }),
+      };
+    },
   };
+}
+
+/** Both direct and durable board starts use the same refusal and branch-lease rules. */
+async function sendWorkerStart(
+  deps: WorkerCallDeps,
+  request: WorkerStart,
+  meta: ChangeMeta & { projectId: string },
+  source: "worker_call" | "delegate" | "mention",
+  lookup?: { project: ProjectRow; issue: IssueRow },
+): Promise<void> {
+  const { board, log, workers } = deps;
+  const { sessionId, issueId } = request;
+  let dispatched = false;
+  try {
+    const pendingResume =
+      lookup === undefined
+        ? undefined
+        : resolveStartResume(deps, request, lookup.project, lookup.issue);
+    const resume = pendingResume === undefined ? undefined : await pendingResume;
+    if (source === "worker_call") {
+      if (board.getSession(sessionId)?.state !== "pending")
+        throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
+      log.append({
+        ...meta,
+        type: "session.dispatching",
+        payload: { sessionId, issueId, external: workers.durableStartEvents !== true },
+      });
+    }
+    dispatched = true;
+    await workers.start({ ...request, ...resume });
+  } catch (error) {
+    const rejected = !dispatched || error instanceof WorkerStartRejected;
+    const payload = { issueId, sessionId };
+    try {
+      if (rejected) {
+        log.transaction(() => {
+          board.setSessionState(sessionId, "error", meta);
+          if (request.branch !== null) board.finalizeSession(sessionId, meta);
+        });
+        if (source === "delegate") log.append({ ...meta, type: "session.start_rejected", payload });
+      } else if (lookup !== undefined) {
+        // Durable board starts reconcile this outcome with late evidence
+        // in the same transaction that writes the dispatch receipt.
+        log.append({ ...meta, type: "session.start_unknown", payload });
+      }
+    } catch (recordingError) {
+      if (source === "worker_call" && rejected) throw recordingError;
+      console.error("The engine could not record the Worker start outcome.");
+    }
+    const failure = new DelegateDispatchFailure(
+      sessionId,
+      rejected ? "start" : "start-unknown",
+      error,
+    );
+    if (source !== "worker_call") throw failure;
+    if (!rejected) throw new ToolFailure(failure.outcome.error.code, failure.message);
+    throw error;
+  }
+  try {
+    board.advanceIssueForSession(sessionId, meta);
+  } catch {
+    // The gateway accepted the run. Never report it as a failed start.
+    console.error("The engine could not advance an issue after Worker start.");
+  }
+}
+
+/** Resolve any bounded remote resume read before a durable send is claimed. */
+export function resolveStartResume(
+  deps: WorkerCallDeps,
+  request: Pick<WorkerStart, "branch">,
+  project: ProjectRow,
+  issue: IssueRow,
+): ReturnType<WorkerResume> | undefined {
+  return request.branch !== null && deps.resumeWorker !== undefined
+    ? boundedResume(deps.resumeWorker, project, issue, request.branch)
+    : undefined;
+}
+
+export function workerStartNotSent(sessionId: string, error: unknown): DispatchOutcome {
+  return new DelegateDispatchFailure(sessionId, "start", error).outcome;
+}
+
+export async function sendBoardWorkerCall(
+  deps: WorkerCallDeps,
+  sessionId: string,
+  issueId: string,
+  recipe: DispatchRecipe,
+  directive: string,
+  meta: ChangeMeta & { projectId: string },
+  source: "delegate" | "mention",
+  resume?: Awaited<ReturnType<WorkerResume>>,
+): Promise<DispatchOutcome> {
+  try {
+    if (recipe.kind === "start") {
+      await sendWorkerStart(deps, { ...recipe.request, ...resume, directive }, meta, source);
+      return { status: "started", sessionId };
+    }
+    try {
+      await deps.workers.prompt(sessionId, directive, { requireRuntime: true });
+    } catch (error) {
+      const rejected = error instanceof WorkerPromptRejected;
+      if (rejected && source === "delegate") {
+        try {
+          deps.log.append({
+            ...meta,
+            type: "session.prompt_rejected",
+            payload: { issueId, sessionId },
+            causedBy: recipe.attemptId,
+          });
+        } catch {
+          console.error("The engine could not record the Worker prompt refusal.");
+        }
+      }
+      throw new DelegateDispatchFailure(sessionId, rejected ? "prompt" : "prompt-unknown", error);
+    }
+    return { status: "prompted", sessionId };
+  } catch (error) {
+    if (error instanceof DelegateDispatchFailure) return error.outcome;
+    return unconfirmedDispatch(sessionId);
+  }
 }

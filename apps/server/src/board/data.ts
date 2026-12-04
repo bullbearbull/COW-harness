@@ -427,11 +427,24 @@ export abstract class BoardData {
       const ids = [...new Set(actorIds)];
       if (ids.length === 0) return [];
       if (ids.some((id) => !this.getActor(id))) throw notFound("A mentioned actor");
+      const existing = this.dataDb
+        .select()
+        .from(t.mention)
+        .where(
+          and(
+            eq(t.mention.issueId, issueId),
+            commentId === null ? isNull(t.mention.commentId) : eq(t.mention.commentId, commentId),
+          ),
+        )
+        .all();
+      const byActor = new Map(existing.map((row) => [row.actorId, row]));
+      const missing = ids.filter((id) => !byActor.has(id));
+      if (missing.length === 0) return ids.flatMap((id) => byActor.get(id) ?? []);
       const createdAt = this.dataClock.iso();
       const mentions = this.dataDb
         .insert(t.mention)
         .values(
-          ids.map((actorId) => ({
+          missing.map((actorId) => ({
             id: this.dataIds.next("men"),
             issueId,
             commentId,
@@ -445,10 +458,11 @@ export abstract class BoardData {
       this.notify(
         issue.projectId,
         "issue.mentions_recorded",
-        { issueId, commentId, mentionIds: mentions.map(({ id }) => id), actorIds: ids },
+        { issueId, commentId, mentionIds: mentions.map(({ id }) => id), actorIds: missing },
         this.byIssue(issue, meta),
       );
-      return mentions;
+      for (const row of mentions) byActor.set(row.actorId, row);
+      return ids.flatMap((id) => byActor.get(id) ?? []);
     });
   }
 
@@ -502,7 +516,11 @@ export abstract class BoardData {
       .map(({ mention }) => mention);
   }
 
-  addActivity(input: NewActivity, meta?: ChangeMeta): Activity {
+  addActivity(
+    input: NewActivity,
+    meta?: ChangeMeta,
+    eventShape: "nested" | "flat" = "nested",
+  ): Activity {
     return this.dataLog.transaction(() => {
       const activity = checkedActivity({ ...input, id: this.dataIds.next("acv") });
       const session = this.getSession(activity.sessionId);
@@ -510,6 +528,7 @@ export abstract class BoardData {
       const author = this.getActor(activity.authorId);
       if (!author) throw notFound("The author");
       const issue = this.requireIssue(session.issueId);
+      const createdAt = this.dataClock.iso();
       this.dataDb
         .insert(t.agentActivity)
         .values({
@@ -522,13 +541,14 @@ export abstract class BoardData {
           result: activity.type === "action" ? (activity.result ?? null) : null,
           ephemeral: "ephemeral" in activity && activity.ephemeral === true,
           authorId: activity.authorId,
-          createdAt: this.dataClock.iso(),
+          createdAt,
         })
         .run();
+      this.touchSessionActivity(activity.sessionId, createdAt);
       this.notify(
         issue.projectId,
         "activity.created",
-        { issueId: issue.id, activity },
+        eventShape === "flat" ? { ...activity } : { issueId: issue.id, activity },
         meta ?? {
           ...this.byIssue(issue),
           actor: { id: author.id, kind: ActorKind.parse(author.kind) },
@@ -536,6 +556,14 @@ export abstract class BoardData {
       );
       return activity;
     });
+  }
+
+  private touchSessionActivity(sessionId: string, lastActivityAt: string): void {
+    this.dataDb
+      .update(t.agentSession)
+      .set({ lastActivityAt })
+      .where(eq(t.agentSession.id, sessionId))
+      .run();
   }
 
   completeAction(activityId: string, result: string, meta?: ChangeMeta): Activity {
@@ -559,6 +587,7 @@ export abstract class BoardData {
         .set({ result })
         .where(and(eq(t.agentActivity.id, activityId), isNull(t.agentActivity.result)))
         .run();
+      this.touchSessionActivity(activity.sessionId, this.dataClock.iso());
       this.notify(
         issue.projectId,
         "session.action_completed",
