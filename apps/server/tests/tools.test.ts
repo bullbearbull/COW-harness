@@ -758,6 +758,47 @@ describe("pr_open", () => {
     title: "Fix the export button",
   };
 
+  it("records outbound coverage and outcome without copying inspected text", async () => {
+    const s = setup();
+    try {
+      const { call } = await openThread(s);
+      const listedName = s.engine.board.getActor(s.ownerId)?.displayName;
+      if (!listedName) throw new Error("missing listed name");
+      const blockedBody = `Reviewed by ${listedName}.`;
+      const allowedBody = "The button now saves the file.";
+
+      const denied = await fails(s, call, "pr_open", { ...base, body: blockedBody });
+      expect(denied.code).toBe("forbidden");
+      await ok(s, call, "pr_open", { ...base, body: allowedBody });
+
+      const checks = s.engine.log
+        .list({ types: ["policy.boundary_checked"] })
+        .map(({ line }) => line);
+      expect(checks.map(({ payload }) => payload)).toEqual([
+        { kind: "pr_title", ok: true, nameCoverage: "list" },
+        { kind: "pr_body", ok: false, nameCoverage: "list" },
+        { kind: "pr_title", ok: true, nameCoverage: "list" },
+        { kind: "pr_body", ok: true, nameCoverage: "list" },
+      ]);
+      const calls = s.engine.log
+        .list({ types: ["tool.call"] })
+        .map(({ line }) => line)
+        .filter(({ payload }) => payload.tool === "pr_open");
+      expect(checks.map(({ causedBy }) => causedBy)).toEqual([
+        calls[0]?.id,
+        calls[0]?.id,
+        calls[1]?.id,
+        calls[1]?.id,
+      ]);
+      const checkedMetadata = JSON.stringify(checks);
+      expect(checkedMetadata).not.toContain(listedName);
+      expect(checkedMetadata).not.toContain(allowedBody);
+      expect(checkedMetadata).not.toContain(base.title);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("stops secrets and inside text before the repository host sees them", async () => {
     const s = setup();
     const { call } = await openThread(s);
