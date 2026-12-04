@@ -132,6 +132,25 @@ describe("scanSecrets high entropy exclusions", () => {
     );
   });
 
+  it("lets a commit URL with an uppercase org and repo path through", () => {
+    const url = `https://github.com/MyOrg/Repo/commit/${HEX_40}`;
+    expect(scanSecrets(url)).toEqual([]);
+  });
+
+  it("lets a pull request files URL followed by a sha through", () => {
+    const url = `https://github.com/MyOrg/Repo/pull/8/files/${HEX_40}`;
+    expect(scanSecrets(url)).toEqual([]);
+  });
+
+  it("reports only the high-entropy path piece, not the whole chunk", () => {
+    const url = `https://github.com/MyOrg/Repo/blob/main/${HIGH_ENTROPY}`;
+    const findings = scanSecrets(url);
+    expect(findings).toHaveLength(1);
+    const finding = findings[0];
+    expect(finding?.kind).toBe("high_entropy");
+    expect(url.slice(finding?.start, finding?.end)).toBe(HIGH_ENTROPY);
+  });
+
   it("finds a hex value that is not a sha and is random enough", () => {
     const hex = "a3f5c91e7b2d4860f1e9a4c7b3d82f60";
     expect(scanSecrets(hex)[0]?.kind).toBe("high_entropy");

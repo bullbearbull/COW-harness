@@ -26,7 +26,7 @@ export interface BoundaryConfig {
   allowedSnippets: string[];
 }
 
-/** 02 §4 R2: only names and mentions are on by default. */
+/** 02 §7 R2. Only names and mentions are on by default. */
 export const DEFAULT_BOUNDARY_ENABLED: Record<ToggleCategory, boolean> = {
   person_name: true,
   mention: true,
@@ -61,8 +61,11 @@ const CODE_FENCE_LINE = /^\s*```/;
 const INLINE_CODE = /`[^`]*`/g;
 const ASCII_NAME = /^[A-Za-z0-9 .-]+$/;
 const LATIN_ALNUM = /^[A-Za-z0-9]$/;
+// A line of dashes only (a markdown horizontal rule) is not a signature: the
+// dash prefix must be followed by non-dash text. A bare `--` or `-- ` still is.
 const SIGNATURE_LINE_PATTERNS: readonly RegExp[] = [
-  /^(?:—|–|--)\s*\S/,
+  /^(?:—|–)\s*\S/,
+  /^--(?!-)\s*\S/,
   /^Signed-off-by:/i,
   /^Co-authored-by:/i,
   /^(?:Regards,|Best regards,|Thanks,|Cheers,)$/i,
@@ -215,8 +218,16 @@ function findSignatures(text: string): Range[] {
   return ranges;
 }
 
+/** A listed name found by personNames or internalNames, whatever the category setting. */
+function findListedNames(text: string, config: BoundaryConfig): BoundaryFinding[] {
+  return [
+    ...findNames(text, config.internalNames, "internal_name"),
+    ...findNames(text, config.personNames, "person_name"),
+  ];
+}
+
 /**
- * 02 §4 P5. Checks one piece of outbound text. Offsets and lines refer to the
+ * 02 §7 P5. Checks one piece of outbound text. Offsets and lines refer to the
  * NFC-normalized text with allowed snippets blanked out.
  */
 export function checkBoundary(
@@ -236,11 +247,15 @@ export function checkBoundary(
   const enabled = config.enabled;
   const findings: BoundaryFinding[] = [];
 
+  // Name ranges are always located, whatever the category settings: a disabled
+  // category still suppresses the same name as `unknown_name` (02 §3).
+  const listedNames = findListedNames(transformed, config);
+
   if (enabled.internal_name) {
-    findings.push(...findNames(transformed, config.internalNames, "internal_name"));
+    findings.push(...listedNames.filter((finding) => finding.category === "internal_name"));
   }
   if (enabled.person_name) {
-    findings.push(...findNames(transformed, config.personNames, "person_name"));
+    findings.push(...listedNames.filter((finding) => finding.category === "person_name"));
   }
   if (enabled.board_ref) {
     for (const range of findBoardRefs(transformed, config)) {
@@ -264,15 +279,12 @@ export function checkBoundary(
   }
 
   if (enabled.person_name && detector !== undefined) {
-    const known = findings.filter(
-      (finding) => finding.category === "person_name" || finding.category === "internal_name",
-    );
     for (const candidate of detector(transformed)) {
       const start = Math.max(0, Math.min(candidate.start, transformed.length));
       const end = Math.max(start, Math.min(candidate.end, transformed.length));
       if (end <= start) continue;
       const range = { start, end };
-      if (known.some((finding) => overlaps(range, finding))) continue;
+      if (listedNames.some((finding) => overlaps(range, finding))) continue;
       findings.push({ category: "unknown_name", ...range, line: 1 });
     }
   }

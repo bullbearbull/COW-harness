@@ -223,6 +223,16 @@ describe("signature", () => {
       ok: true,
     });
   });
+
+  it("does not treat a markdown horizontal rule as a signature", () => {
+    for (const text of ["---", "----", "before\n---\nafter", "before\n-----   "]) {
+      expect(checkBoundary(text, "pr_body", allEnabled())).toEqual({ ok: true });
+    }
+  });
+
+  it("denies a dash prefix followed by text", () => {
+    expect(categories("text\n-- Jane Roe", allEnabled())).toContain("signature");
+  });
 });
 
 describe("detector", () => {
@@ -239,6 +249,14 @@ describe("detector", () => {
   it("does not report overlaps with an internal name", () => {
     const detector: NameDetector = () => [{ start: 0, end: 13 }];
     expect(categories("Acme Internal repo", config(), detector)).toEqual(["internal_name"]);
+  });
+
+  it("does not report unknown_name over a listed name of a disabled category", () => {
+    const detector: NameDetector = () => [{ start: 0, end: 13 }];
+    const off = config({
+      enabled: { ...DEFAULT_BOUNDARY_ENABLED, person_name: false, internal_name: false },
+    });
+    expect(categories("Acme Internal repo", off, detector)).toEqual([]);
   });
 
   it("is not called when person_name is disabled", () => {

@@ -1,5 +1,5 @@
-// P2: session lock. One issue has one open session, whatever the Worker; a
-// branch belongs to one issue, and a session that writes a branch is alone on it.
+// P2: session lock. One issue has one open branch-writing session; a branch
+// belongs to one issue, and a session that writes a branch is alone on it.
 
 import type { ActorId, ActorKind, IssueId, SessionId, SessionState } from "@cow-harness/protocol";
 
@@ -55,7 +55,7 @@ function shouldQueue(load: WorkerLoad): boolean {
   return load.openSessions >= load.maxConcurrent;
 }
 
-/** 02 §4 P2, 05 §3. Decides how a `worker_call` is served. */
+/** 02 §7 P2, 05 §3. Decides how a `worker_call` is served. */
 export function decideWorkerCall(
   issue: IssueLockState,
   req: WorkerCallRequest,

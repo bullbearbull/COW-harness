@@ -131,75 +131,80 @@ function collectKnown(text: string): SecretFinding[] {
 }
 
 /**
- * URL paths are split on `/` so that path segments are judged on their own;
- * the part after `?` is kept whole.
+ * URL path pieces. Each URL is split on `/` from after `scheme://` up to the
+ * first `?` or whitespace, so that every piece is judged on its own; the query
+ * portion is not covered here and stays part of the chunk that starts in it.
  */
-function urlSpans(text: string): Range[] {
-  const starts = [...text.matchAll(URL_START)].map((match) => match.index ?? 0);
-  const spans: Range[] = [];
-  for (const [index, start] of starts.entries()) {
-    const scheme = text.slice(start).match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? "";
-    const schemeEnd = start + scheme.length;
-    const query = text.indexOf("?", schemeEnd);
-    const nextUrl = starts[index + 1] ?? text.length;
-    const beforeQuery = query === -1 ? Math.min(text.length, nextUrl) : query;
-    let segmentStart = start;
-    let cursor = start;
-    while (cursor < beforeQuery) {
+function urlPieces(text: string): Range[] {
+  const pieces: Range[] = [];
+  for (const match of text.matchAll(URL_START)) {
+    const start = match.index ?? 0;
+    const schemeEnd = start + match[0].length;
+    let end = schemeEnd;
+    while (end < text.length && text[end] !== "?" && !/\s/.test(text[end] ?? "")) end += 1;
+    let pieceStart = schemeEnd;
+    let cursor = schemeEnd;
+    while (cursor < end) {
       if (text[cursor] === "/") {
-        spans.push({ start: segmentStart, end: cursor });
-        segmentStart = cursor + 1;
+        pieces.push({ start: pieceStart, end: cursor });
+        pieceStart = cursor + 1;
       }
       cursor += 1;
     }
-    spans.push({ start: segmentStart, end: beforeQuery });
+    pieces.push({ start: pieceStart, end });
   }
-  return spans;
+  return pieces;
+}
+
+/** One value to judge: the chunk itself, or one piece of a URL path. */
+function entropyCandidates(text: string, start: number, end: number): Range[] {
+  const pieces = urlPieces(text).filter(
+    (piece) => piece.end > piece.start && piece.start >= start && piece.end <= end,
+  );
+  if (pieces.length === 0) return [{ start, end }];
+  const candidates = pieces.map((piece) => ({ start: piece.start, end: piece.end }));
+  if (pieces[0]?.start !== start) candidates.unshift({ start, end: pieces[0]?.start ?? start });
+  const lastEnd = pieces[pieces.length - 1]?.end ?? end;
+  if (lastEnd !== end) candidates.push({ start: lastEnd, end });
+  return candidates;
+}
+
+function isHighEntropy(value: string): boolean {
+  if (INTEGRITY.test(value)) return false;
+  if (UUID.test(value)) return false;
+  if (AnyId.safeParse(value).success) return false;
+  if (HEX_ONLY.test(value)) {
+    if (value.length === 40 || value.length === 64) return false;
+    return value.length >= ENTROPY_HEX_MIN_LENGTH && shannonEntropy(value) > ENTROPY_HEX_THRESHOLD;
+  }
+  const mixed = /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
+  return (
+    mixed &&
+    value.length >= ENTROPY_BASE64_MIN_LENGTH &&
+    shannonEntropy(value) > ENTROPY_BASE64_THRESHOLD
+  );
 }
 
 function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[] {
-  const segments = urlSpans(text);
   const findings: SecretFinding[] = [];
 
   for (const match of text.matchAll(ENTROPY_CHUNK)) {
-    const value = match[0];
     const start = match.index ?? 0;
-    const end = start + value.length;
+    const end = start + match[0].length;
 
-    let chunkStart = start;
-    for (const segment of segments) {
-      if (start >= segment.start && start < segment.end) {
-        chunkStart = segment.start;
-        break;
-      }
+    for (const candidate of entropyCandidates(text, start, end)) {
+      if (claimed.some((finding) => overlaps(candidate, finding))) continue;
+      if (findings.some((finding) => overlaps(candidate, finding))) continue;
+      const value = text.slice(candidate.start, candidate.end);
+      if (!isHighEntropy(value)) continue;
+      findings.push({ kind: "high_entropy", ...candidate, line: 1 });
     }
-
-    const candidate: Range = { start: chunkStart, end };
-    if (claimed.some((finding) => overlaps(candidate, finding))) continue;
-    if (findings.some((finding) => overlaps(candidate, finding))) continue;
-    if (INTEGRITY.test(value)) continue;
-    if (UUID.test(value)) continue;
-    if (AnyId.safeParse(value).success) continue;
-
-    let hit = false;
-    if (HEX_ONLY.test(value)) {
-      if (value.length === 40 || value.length === 64) continue;
-      hit = value.length >= ENTROPY_HEX_MIN_LENGTH && shannonEntropy(value) > ENTROPY_HEX_THRESHOLD;
-    } else {
-      const mixed = /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
-      hit =
-        mixed &&
-        value.length >= ENTROPY_BASE64_MIN_LENGTH &&
-        shannonEntropy(value) > ENTROPY_BASE64_THRESHOLD;
-    }
-
-    if (hit) findings.push({ kind: "high_entropy", start, end, line: 1 });
   }
   return findings;
 }
 
 /**
- * 02 §4 P6. Finds known token formats, assignments and high-entropy values.
+ * 02 §7 P6. Finds known token formats, assignments and high-entropy values.
  * Random values shorter than 32 chars are poorly caught by entropy, so rely on
  * known formats and assignment for those.
  */
@@ -233,7 +238,7 @@ export function redactSecrets(text: string): { text: string; findings: SecretFin
   return { text: output, findings };
 }
 
-/** 02 §4 P6. Blocks text that carries a secret. */
+/** 02 §7 P6. Blocks text that carries a secret. */
 export function checkSecrets(
   text: string,
 ): { ok: true } | { ok: false; findings: SecretFinding[]; denial: PolicyDenial } {
