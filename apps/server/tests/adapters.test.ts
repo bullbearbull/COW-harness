@@ -73,7 +73,16 @@ describe.each(PROVIDERS)("$id adapter", ({ id, hasEffort, local, port }) => {
         headerNames,
         model,
         reply: "text",
-        tools: ["thread_open", "thread_note", "thread_list", "thread_read", "chat_reply"],
+        tools: [
+          "thread_open",
+          "thread_note",
+          "thread_list",
+          "thread_read",
+          "chat_reply",
+          "memory_read",
+          "memory_write",
+          "board_query",
+        ],
       },
     ]);
     const defaults = { coordinator: "fixture", orchestrator: "fixture" };
