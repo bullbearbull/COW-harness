@@ -1,0 +1,70 @@
+import { createHash } from "node:crypto";
+import { redactSecrets } from "@cow-harness/policy";
+import { canonicalJson } from "../tools/runner.js";
+
+const OMITTED_METADATA =
+  /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
+const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
+const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
+const INLINE_AUTH =
+  /\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:[^\r\n]*|\b(?:bearer|basic)\s+[^\s<>"'`]+|\b(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|password|passwd|credentials?)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi;
+
+function stripUrlMetadata(input: string): string {
+  try {
+    const url = new URL(input);
+    // Query, fragments and userinfo may contain credentials of any shape.
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.href;
+  } catch {
+    // Do not retain a URL-like token when its credential boundary is unclear.
+    return "<URL>";
+  }
+}
+
+/** Capture only JSON-safe content and remove credentials before sorting or hashing. */
+function redact(value: unknown, mask: (text: string) => string, stack: Set<object>): unknown {
+  const redactText = (text: string) => {
+    const transportSafe = text
+      .replace(URL_TEXT, stripUrlMetadata)
+      .replace(DATA_URL, "<DATA>")
+      .replace(INLINE_AUTH, "<SECRET>");
+    return redactSecrets(mask(transportSafe)).text;
+  };
+  if (typeof value === "string") return redactText(value);
+  if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+  if (value === undefined) return undefined;
+  if (value instanceof URL) return redactText(value.href);
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return "<BINARY>";
+  if (typeof value !== "object") return "<OMITTED>";
+  if (stack.has(value)) return "<CIRCULAR>";
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => redact(item, mask, stack));
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return "<OMITTED>";
+    const result = new Map<string, unknown>();
+    for (const key of Object.keys(value).sort()) {
+      if (OMITTED_METADATA.test(key)) continue;
+      const sanitized = redactText(key);
+      let unique = sanitized;
+      for (let ordinal = 2; result.has(unique); ordinal++) unique = `${sanitized}~${ordinal}`;
+      result.set(unique, redact((value as Record<string, unknown>)[key], mask, stack));
+    }
+    return Object.fromEntries(result);
+  } finally {
+    stack.delete(value);
+  }
+}
+
+export type StoredTurnInput = { sha: string; json: string };
+
+export function turnInputSnapshot(
+  adapterInput: Record<string, unknown>,
+  maskCredential: (text: string) => string,
+): StoredTurnInput {
+  const json = canonicalJson(redact(adapterInput, maskCredential, new Set()));
+  return { sha: createHash("sha256").update(json).digest("hex"), json };
+}

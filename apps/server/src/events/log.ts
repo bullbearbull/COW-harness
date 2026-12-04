@@ -9,8 +9,9 @@ import {
 import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import { event } from "../db/schema.js";
+import { event, modelTurnInput } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
+import type { StoredTurnInput } from "../models/turn-input.js";
 
 export interface AppendInput {
   projectId: ProjectId;
@@ -117,6 +118,20 @@ export class EventLog {
     if (this.#pending !== null) this.#pending.push(stored);
     else this.#announce(stored);
     return line;
+  }
+
+  /** Server-internal store; no API or event contains the snapshot JSON. */
+  storeModelTurnInput(input: StoredTurnInput): void {
+    this.#database.db.insert(modelTurnInput).values(input).onConflictDoNothing().run();
+  }
+
+  getModelTurnInput(sha: string): Record<string, unknown> | undefined {
+    const row = this.#database.db
+      .select({ json: modelTurnInput.json })
+      .from(modelTurnInput)
+      .where(eq(modelTurnInput.sha, sha))
+      .get();
+    return row === undefined ? undefined : JSON.parse(row.json);
   }
 
   get(id: string): StoredEvent | undefined {

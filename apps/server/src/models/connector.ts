@@ -8,12 +8,14 @@ import {
   type LanguageModelUsage,
   RetryError,
   type ToolSet,
+  wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
+import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -51,6 +53,7 @@ export interface ModelStepRecord {
   model: string;
   modelName: string;
   effort: Effort | null;
+  inputSha?: string;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens: number | null;
@@ -83,6 +86,7 @@ export interface ModelErrorRecord {
   model: string;
   modelName: string;
   effort: Effort | null;
+  inputSha?: string;
   error: string;
   errorKind: ModelErrorKind;
   statusCode?: number;
@@ -101,6 +105,8 @@ export interface ModelRun {
   /** Model calls in this run. */
   maxSteps: number;
   workerGenerate?: typeof generateText<ToolSet>;
+  /** Persists only the canonical, already-redacted snapshot before dispatch. */
+  storeInput?: (input: StoredTurnInput) => void;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord) => void;
 }
@@ -225,18 +231,57 @@ export class ModelConnector {
     const mask = entry.maskCredential ?? ((text: string) => text);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
+    let inputSha: string | undefined;
     try {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
         throw new PlanPresetDisabled(entry.plan);
+      const storeInput = request.storeInput;
+      const model =
+        storeInput === undefined
+          ? entry.model
+          : wrapLanguageModel({
+              model: entry.model,
+              middleware: {
+                transformParams: async ({ params }) => {
+                  // At this boundary SDK preparation (including any Worker override)
+                  // has run; the adapter has not yet added transport credentials.
+                  const snapshot = turnInputSnapshot(
+                    {
+                      provider: entry.model.provider,
+                      model: entry.model.modelId,
+                      modelName: request.model,
+                      effort: params.reasoning ?? null,
+                      messages: params.prompt,
+                      tools: params.tools ?? [],
+                      toolChoice: params.toolChoice,
+                      responseFormat: params.responseFormat,
+                      maxOutputTokens: params.maxOutputTokens,
+                      temperature: params.temperature,
+                      stopSequences: params.stopSequences,
+                      topP: params.topP,
+                      topK: params.topK,
+                      presencePenalty: params.presencePenalty,
+                      frequencyPenalty: params.frequencyPenalty,
+                      seed: params.seed,
+                    },
+                    mask,
+                  );
+                  storeInput(snapshot);
+                  inputSha = snapshot.sha;
+                  return params;
+                },
+              },
+            });
       await (request.workerGenerate ?? generateText)({
-        model: entry.model,
+        model,
         ...(effort === null ? {} : { reasoning: effort }),
         system: request.system,
         prompt: request.prompt,
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
         onStepStart: () => {
+          inputSha = undefined;
           started = this.#clock.now();
         },
         onStepFinish: (step) => {
@@ -246,6 +291,7 @@ export class ModelConnector {
             model: step.model.modelId,
             modelName: request.model,
             effort,
+            ...(inputSha === undefined ? {} : { inputSha }),
             ...tokens(step.usage),
             costUsd: costUsd(step.usage, entry.price),
             durationMs: this.#clock.now() - started,
@@ -262,6 +308,7 @@ export class ModelConnector {
         model: entry.model.modelId,
         modelName: request.model,
         effort,
+        ...(inputSha === undefined ? {} : { inputSha }),
         ...failure,
       });
       const cause = RetryError.isInstance(error) ? error.lastError : error;

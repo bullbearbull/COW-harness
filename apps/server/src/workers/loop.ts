@@ -561,6 +561,7 @@ export class BuiltinWorkers implements WorkerGateway {
         prompt,
         tools,
         maxSteps: remaining,
+        storeInput: (snapshot) => this.#deps.log.storeModelTurnInput(snapshot),
         record: (entry) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
           const payload =

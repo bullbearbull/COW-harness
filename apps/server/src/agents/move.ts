@@ -23,7 +23,7 @@ export interface MoveDeps {
  * for one triggering event and calls tools until it stops (02 §2, 06 §2).
  * Ids are shown and taken as aliases from a table that lives for this move
  * only. The model connector makes the calls; each call it records is logged
- * as a `model.turn` with references instead of the prompt text.
+ * as a `model.turn` with references and the hash of its redacted input.
  */
 export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: string) {
   const agent = deps.board.getActor(agentId);
@@ -89,6 +89,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
     prompt: input.prompt,
     tools,
     maxSteps: deps.maxSteps,
+    storeInput: (snapshot) => deps.log.storeModelTurnInput(snapshot),
     record: (entry) => {
       turn({ ...entry });
     },

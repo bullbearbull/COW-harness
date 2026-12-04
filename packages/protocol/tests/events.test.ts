@@ -218,6 +218,18 @@ describe("06 §1 event log line", () => {
     ).toBe(false);
   });
 
+  it("accepts an optional SHA-256 input reference on old and new model turns", () => {
+    const old = { ...eventLine(), type: "model.turn", payload: { step: 0 } };
+    expect(EventLogLine.parse(old)).toEqual(old);
+    const payload = { ...old.payload, inputSha: "a".repeat(64) };
+    expect(EventLogLine.parse({ ...old, payload }).payload).toEqual(payload);
+    for (const inputSha of [null, "a".repeat(63), "Z".repeat(64), 42]) {
+      expect(EventLogLine.safeParse({ ...old, payload: { ...payload, inputSha } }).success).toBe(
+        false,
+      );
+    }
+  });
+
   it("keeps other payloads loose because per-type payloads are not defined", () => {
     expect(
       EventLogLine.safeParse({

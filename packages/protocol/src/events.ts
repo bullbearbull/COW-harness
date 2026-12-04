@@ -114,6 +114,20 @@ export const EventLogLine = z
           });
         }
       }
+    } else if (value.type === "model.turn") {
+      if (
+        value.payload.inputSha !== undefined &&
+        !z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .safeParse(value.payload.inputSha).success
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["payload", "inputSha"],
+          message: "inputSha must be a lowercase SHA-256 hexadecimal digest",
+        });
+      }
     } else if (value.type === "policy.boundary_checked") {
       const result = BoundaryCheckPayload.safeParse(value.payload);
       if (!result.success) {

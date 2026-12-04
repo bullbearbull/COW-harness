@@ -140,6 +140,11 @@ export const idempotency = sqliteTable(
   (table) => [primaryKey({ columns: [table.actorId, table.tool, table.key] })],
 );
 
+export const modelTurnInput = sqliteTable("model_turn_input", {
+  sha: text("sha").primaryKey().notNull(),
+  json: text("json").notNull(),
+});
+
 export const event = sqliteTable("event", {
   seq: integer("seq").primaryKey({ autoIncrement: true }),
   id: text("id").notNull(),
