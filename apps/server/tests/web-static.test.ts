@@ -114,7 +114,8 @@ describe("same-origin web build", () => {
     expect(status.status).toBe(200);
     expect(status.headers.get("content-type")).toMatch(/^application\/json/);
     expect(await status.json()).toMatchObject({
-      steps: { owner: true, providers: false },
+      steps: { owner: true, repository: true, providers: true },
+      repositoryDeferred: true,
       providers: [{ envName: "MISSING_FIXTURE_KEY", present: false }],
     });
 

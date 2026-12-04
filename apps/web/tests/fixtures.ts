@@ -45,6 +45,7 @@ export const COMPLETE_SETUP: SetupStatus = {
   nextStep: null,
   owner: { displayName: "Workspace owner" },
   repository: { repo: "org/demo", baseBranch: "main" },
+  repositoryDeferred: false,
   workerRoleConfigured: true,
   providers: [{ envName: "DEMO_KEY", present: true }],
 };

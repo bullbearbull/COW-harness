@@ -194,6 +194,47 @@ it("opens the existing workspace without the wizard when setup is complete", asy
   expect(screen.queryByRole("heading", { name: "First-run setup" })).toBeNull();
 });
 
+const deferredRepositoryNotice = "저장소 호스트가 아직 연결되지 않아 저장소 확인을 건너뜀";
+
+it("keeps the repository deferral visible in the workspace without a save request", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    repository: null,
+    repositoryDeferred: true,
+    providers: [],
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+  expect(screen.getByText(deferredRepositoryNotice)).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "First-run setup" })).toBeNull();
+  expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "PUT")).toBe(false);
+});
+
+it("keeps a deferred repository read-only even when revisiting it during setup", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    repository: null,
+    repositoryDeferred: true,
+    providers: [],
+    steps: { ...COMPLETE_SETUP.steps, assignments: false },
+    nextStep: "assignments",
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Role assignments" })).toBeTruthy();
+  expect(screen.getByText(deferredRepositoryNotice)).toBeTruthy();
+  expect(screen.getByText("Repository: Deferred")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.getByText("A model is available without a provider key.")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.getByRole("heading", { name: "Repository" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Verify and save repository" })).toBeNull();
+  expect(screen.queryByLabelText("Repository (owner/name)")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(await screen.findByRole("heading", { name: "Role assignments" })).toBeTruthy();
+  expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "PUT")).toBe(false);
+});
+
 it("fails closed on a setup-status error and does not start workspace traffic", async () => {
   const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 503 }));
   render(<App fetchImpl={fetchImpl} />);

@@ -13,7 +13,7 @@ import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
-import { SetupGate } from "./components/Setup";
+import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
@@ -94,7 +94,9 @@ function ConnectedWorkspace(props: WorkspaceProps) {
   const api = useMemo(() => new BoardClient(connection, fetchImpl), [connection, fetchImpl]);
   return (
     <SetupGate api={api} onDisconnect={onDisconnect}>
-      <Workspace {...props} api={api} />
+      {(repositoryDeferred) => (
+        <Workspace {...props} api={api} repositoryDeferred={repositoryDeferred} />
+      )}
     </SetupGate>
   );
 }
@@ -104,7 +106,8 @@ function Workspace({
   fetchImpl,
   onDisconnect,
   api,
-}: WorkspaceProps & { api: BoardClient }) {
+  repositoryDeferred,
+}: WorkspaceProps & { api: BoardClient; repositoryDeferred: boolean }) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });
@@ -201,6 +204,7 @@ function Workspace({
           Disconnect
         </button>
       </header>
+      {repositoryDeferred && <RepositoryDeferredNotice />}
       <div className="workspace">
         <nav aria-label="Threads">
           <button

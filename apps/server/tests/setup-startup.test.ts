@@ -68,7 +68,9 @@ it("starts the real server with missing generic and PAYGO keys, without creating
       expect(status.status).toBe(200);
       const data = await status.json();
       expect(data).toMatchObject({
-        steps: { owner: true, repository: false, providers: false, assignments: false },
+        steps: { owner: true, repository: true, providers: false, assignments: false },
+        repositoryDeferred: true,
+        nextStep: "providers",
         workerRoleConfigured: false,
       });
       expect(data.providers).toEqual(
