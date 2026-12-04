@@ -59,7 +59,11 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
-import { isReadStopPending, releaseUnstartedWorker } from "../workers/unstarted.js";
+import {
+  cancelUnstartedWorker,
+  isReadStopPending,
+  type LegacyWriteWorkspaceAbsent,
+} from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
@@ -93,6 +97,7 @@ export interface HandlerDeps {
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
   workerReady?: ((issueId: string) => Promise<void>) | undefined;
+  legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent | undefined;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;
 }
@@ -863,7 +868,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (deps.workers.cancel !== undefined) {
         await deps.workers.cancel(session.id, input.reason);
       } else if (
-        !releaseUnstartedWorker(
+        !(await cancelUnstartedWorker(
           board,
           log,
           session,
@@ -871,10 +876,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             ...meta(call),
             projectId: call.projectId,
           },
-          "canceled",
-        )
+          deps.legacyWriteWorkspaceAbsent,
+        ))
       ) {
-        throw new ToolFailure("upstream", "The Worker runner cannot cancel this session.");
+        throw new ToolFailure(
+          "upstream",
+          "The Worker runner could not verify this session can be canceled.",
+        );
       }
       return { sessionId: session.id, state: board.getSession(session.id)?.state ?? session.state };
     },

@@ -106,7 +106,7 @@ export function recoverDecisionOutbox(
           to: { kind: "human", id: project.ownerId },
           kind: "thread.note",
           body: {
-            text: "답변 처리가 중단돼 다시 실행하지 않았어요. 필요하면 다시 답해 주세요.",
+            text: "답변 처리가 중단돼 다시 실행하지 않았어요. 이전 결과를 확인하고 새 결정을 요청하세요.",
           },
           trust: "relay",
           causedBy: line.id,

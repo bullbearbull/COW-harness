@@ -589,9 +589,11 @@ describe("HTTP API", () => {
     expect((await answer(0, "answer-attempt")).status).toBe(409);
     expect((await answer(1, "different-key")).status).toBe(409);
     await s.engine.idle();
-    expect(
-      s.engine.log.list({ types: ["message.decision.answer", "decision.answer_processed"] }),
-    ).toHaveLength(2);
+    const answers = s.engine.log.list({ types: ["message.decision.answer"] });
+    const processed = s.engine.log.list({ types: ["decision.answer_processed"] });
+    expect(answers).toHaveLength(1);
+    expect(processed).toHaveLength(1);
+    expect(processed[0]?.line.causedBy).toBe(answers[0]?.line.id);
 
     const separate = await ask();
     expect(

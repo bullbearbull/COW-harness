@@ -184,10 +184,17 @@ export function prepareWorkerCall(
     }
     // 05 §1: the open session must belong to the actor that now holds the
     // role, so the directive never reaches a Worker that was replaced.
-    if (board.getSession(plan.sessionId)?.workerId !== worker.id) {
+    const stored = board.getSession(plan.sessionId);
+    if (stored?.workerId !== worker.id) {
       throw new ToolFailure(
         "conflict",
         "The open session of this role belongs to a Worker that no longer holds the role.",
+      );
+    }
+    if (stored.model === null || !deps.modelAvailable(stored.model)) {
+      throw new ToolFailure(
+        "upstream",
+        "The stored Worker model is unavailable. Check its configuration and credentials.",
       );
     }
     if (input.directive.trim() === "") {
@@ -291,14 +298,12 @@ export function prepareWorkerCall(
       },
       changeMeta,
     );
-    if (plan.wait === null) {
-      log.append({
-        ...changeMeta,
-        projectId: row.id,
-        type: "session.dispatch_reserved",
-        payload: { issueId: issue.id, sessionId: opened.id },
-      });
-    }
+    log.append({
+      ...changeMeta,
+      projectId: row.id,
+      type: plan.wait === null ? "session.dispatch_reserved" : "session.dispatch_queued",
+      payload: { issueId: issue.id, sessionId: opened.id },
+    });
     return opened;
   });
 

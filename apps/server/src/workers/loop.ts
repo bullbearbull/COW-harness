@@ -37,7 +37,7 @@ import {
   type WorkerToolName,
   workerToolNames,
 } from "./tools.js";
-import { releaseUnstartedWorker } from "./unstarted.js";
+import { cancelUnstartedWorker } from "./unstarted.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
@@ -55,6 +55,7 @@ interface WorkerDeps {
   clock: Clock;
   connector: Pick<ModelConnector, "run">;
   workspace: WorkerWorkspace;
+  legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
   limits?: {
     firstActivityMs?: number;
@@ -178,7 +179,7 @@ export class BuiltinWorkers implements WorkerGateway {
     if (!row.writes) {
       // This evidence belongs to the in-process Worker, even if a gateway
       // wrapper (for example the read-only runner binding) delegates to it.
-      this.#event(session, "session.read_runtime_owned", {});
+      this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
     }
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
@@ -254,7 +255,7 @@ export class BuiltinWorkers implements WorkerGateway {
       const issue = board.getIssue(row.issueId);
       if (
         issue !== undefined &&
-        releaseUnstartedWorker(
+        (await cancelUnstartedWorker(
           board,
           log,
           row,
@@ -264,8 +265,8 @@ export class BuiltinWorkers implements WorkerGateway {
             actor: { kind: "worker", id: row.workerId },
             trust: "relay",
           },
-          "canceled",
-        )
+          this.#deps.legacyWriteWorkspaceAbsent,
+        ))
       ) {
         this.#waitingPrompts.delete(row.id);
         return;

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runMove } from "../src/agents/move.js";
 import { ManualClock } from "../src/clock.js";
 import { BuiltinWorkers, Engine, type EngineOptions } from "../src/engine.js";
 import { effectKey } from "../src/repositories/tools.js";
@@ -215,8 +216,6 @@ describe("worker lifecycle recovery", () => {
         })
       ).code,
     ).toBe("conflict");
-    close(disconnected);
-    f.clock.advance(1_000);
     let confirm!: () => void;
     const confirmation = new Promise<void>((resolve) => {
       confirm = resolve;
@@ -228,13 +227,16 @@ describe("worker lifecycle recovery", () => {
         await confirmation;
       }
     });
-    const next = new Engine({ ...f.options, stopRecoveredRead });
-    open.push(next);
-    await next.idle();
+    const next = disconnected;
+    next.registerRecoveredReadStop(stopRecoveredRead);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(stopRecoveredRead).not.toHaveBeenCalled();
     expect(next.board.getSession(pending.id)?.state).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stopRecoveredRead).toHaveBeenCalledTimes(2);
     expect(next.board.getSession(active.id)?.state).toBe("error");
     expect(next.log.list({ types: ["session.read_stop_pending"] })).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(249);
+    await vi.advanceTimersByTimeAsync(499);
     expect(stopRecoveredRead).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(stopRecoveredRead).toHaveBeenCalledTimes(3);
@@ -271,6 +273,46 @@ describe("worker lifecycle recovery", () => {
     }
     expect(f.worker.started).toHaveLength(2);
     expect(f.worker.prompted).toHaveLength(0);
+  });
+
+  it("releases a read reservation known to have crashed before workspace entry without a runner", async () => {
+    const f = await durable();
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Read fixture" });
+    const change = { ...call, actor: call.agent, trust: "relay" as const };
+    const row = f.engine.board.createSession(
+      {
+        issueId: String(issue.id),
+        workerId: f.workerId,
+        roleId: "explore",
+        model: "test-model",
+        effort: "medium",
+        trigger: "worker_call",
+        directiveCommentId: null,
+        branch: null,
+        writes: false,
+        state: "pending",
+      },
+      change,
+    );
+    f.engine.log.append({
+      projectId: f.projectId,
+      threadId: call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      type: "session.read_runtime_owned",
+      payload: { issueId: row.issueId, sessionId: row.id, workspaceEntryFenced: true },
+    });
+    close(f.engine);
+    f.clock.advance(1_000);
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    expect(next.board.getSession(row.id)?.state).toBe("error");
+    expect(next.log.list({ types: ["session.read_runtime_lost"] })[0]?.line.payload).toMatchObject({
+      sessionId: row.id,
+      confirmedBy: "workspace_not_entered",
+    });
   });
 
   it("keeps an ambiguous dispatch lease after crash and refuses an unverified cancellation", async () => {
@@ -357,6 +399,12 @@ describe("worker lifecycle recovery", () => {
       },
       change,
     );
+    f.engine.log.append({
+      ...change,
+      projectId: f.projectId,
+      type: "session.dispatch_queued",
+      payload: { issueId, sessionId: queued.id },
+    });
     expect(
       (
         await fails(f, other.call, "worker_prompt", {
@@ -375,6 +423,82 @@ describe("worker lifecycle recovery", () => {
       finalizedAt: expect.any(String),
     });
     expect(f.engine.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
+  });
+
+  it("checks the previously stored model before reserving a Worker follow-up", async () => {
+    const f = setup();
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Unavailable model" });
+    const session = f.engine.board.createSession(
+      {
+        issueId: String(issue.id),
+        workerId: f.workerId,
+        roleId: "worker",
+        model: "removed-model",
+        effort: "medium",
+        trigger: "worker_call",
+        directiveCommentId: null,
+        branch: "work/unavailable",
+        writes: true,
+        state: "pending",
+      },
+      { actor: call.agent, trust: "relay", threadId: call.threadId },
+    );
+    const error = await fails(f, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      directive: "Follow up.",
+      reason: "Tests.",
+    });
+    expect(error).toMatchObject({
+      code: "upstream",
+      message: expect.stringContaining("stored Worker model"),
+    });
+    expect(f.workers.prompted).toHaveLength(0);
+    expect(
+      f.engine.log.list({ types: ["comment.created", "session.prompt_attempted"] }),
+    ).toHaveLength(0);
+    expect(f.engine.board.getSession(session.id)?.state).toBe("pending");
+  });
+
+  it("cancels legacy pending writes only after verifying no workspace or running command", async () => {
+    const legacyWriteWorkspaceAbsent = vi.fn(async () => false);
+    const f = setup({ legacyWriteWorkspaceAbsent });
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Legacy lease" });
+    const row = f.engine.board.createSession(
+      {
+        issueId: String(issue.id),
+        workerId: f.workerId,
+        roleId: "worker",
+        model: "test-model",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: null,
+        branch: "work/legacy",
+        writes: true,
+        state: "pending",
+      },
+      { actor: call.agent, trust: "relay", threadId: call.threadId },
+    );
+    const input = { sessionId: row.id, reason: "No longer needed." };
+    expect((await fails(f, call, "worker_cancel", input)).code).toBe("upstream");
+    expect(f.engine.board.getSession(row.id)).toMatchObject({
+      state: "pending",
+      finalizedAt: null,
+    });
+    expect(f.engine.log.list({ types: ["session.unstarted_released"] })).toHaveLength(0);
+    legacyWriteWorkspaceAbsent.mockResolvedValueOnce(true);
+    expect(await ok(f, call, "worker_cancel", input)).toMatchObject({ state: "canceled" });
+    expect(f.engine.board.getSession(row.id)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+    });
+    expect(
+      f.engine.log.list({ types: ["session.unstarted_released"] })[0]?.line.payload,
+    ).toMatchObject({ sessionId: row.id, reason: "legacy_workspace_verified_absent" });
   });
 
   it("runs only configured checks against the project and a ref owned by the thread", async () => {
@@ -452,6 +576,56 @@ describe("decision answer outbox", () => {
     await next.idle();
     return { ...f, id, answer, next, before };
   }
+
+  it("does not mark an answer started if its queued model becomes unavailable", async () => {
+    const quiet = scriptedModel([]).model;
+    const f = setup({
+      models: {
+        coordinator: { model: quiet },
+        orchestrator: { model: quiet },
+        missing: { model: quiet, unavailableReason: "missing_api_key" },
+      },
+    });
+    open.push(f.engine);
+    const { call, thread } = await openThread(f);
+    const card = await ok(f, call, "decision_request", {
+      question: "Proceed?",
+      recommended: 0,
+      options: [
+        { label: "Proceed", consequence: "Continue." },
+        { label: "Wait", consequence: "Stop." },
+      ],
+    });
+    const hold = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
+    const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 0);
+    hold.mockRestore();
+    f.engine.changeModelAssignments(f.projectId, f.ownerId, {
+      scope: "one",
+      target: "orchestrator",
+      model: "missing",
+    });
+    const before = quiet.doGenerateCalls.length;
+    await expect(
+      runMove(
+        {
+          log: f.engine.log,
+          board: f.engine.board,
+          tools: f.engine.tools,
+          models: f.engine.connector,
+          assignments: f.engine.assignments,
+          maxSteps: 8,
+        },
+        thread.orchestratorId,
+        answer.id,
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", retryable: true },
+    });
+    expect(quiet.doGenerateCalls).toHaveLength(before);
+    expect(
+      f.engine.log.list({ types: ["decision.answer_started", "decision.answer_processed"] }),
+    ).toHaveLength(0);
+  });
 
   it("migrates pre-fence answers to processed without waking a model", async () => {
     const f = await unansweredMove("legacy");
@@ -573,7 +747,9 @@ describe("decision answer outbox", () => {
     expect(next.log.list({ types: ["message.thread.note"] })[0]?.line).toMatchObject({
       causedBy: answer.id,
       actor: { kind: "system" },
-      payload: { body: { text: expect.stringContaining("다시 실행하지 않았어요") } },
+      payload: {
+        body: { text: expect.stringContaining("이전 결과를 확인하고 새 결정을 요청하세요") },
+      },
     });
   });
 

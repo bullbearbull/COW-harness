@@ -49,6 +49,7 @@ import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalizat
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import {
+  type LegacyWriteWorkspaceAbsent,
   type RecoveredReadStop,
   recoverInterruptedDispatches,
   recoverLostReadRuntimes,
@@ -67,6 +68,8 @@ export interface EngineOptions {
   workers?: WorkerGateway;
   /** Authenticated runner stop for an owned read session after engine restart. */
   stopRecoveredRead?: RecoveredReadStop;
+  /** True only if authenticated inspection confirms neither workspace nor process exists. */
+  legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent;
   finalization?: {
     workspace: FinalizationWorkspace;
     git: FinalizationGit | EngineGitOptions;
@@ -104,6 +107,7 @@ export class Engine {
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
+  readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
 
@@ -161,11 +165,19 @@ export class Engine {
       this.system.id,
       options.stopRecoveredRead,
     );
+    this.registerRecoveredReadStop = readRecovery.registerStop;
     recoverInterruptedDispatches(this.board, this.log, this.system.id);
     const finalizationRecovery = finish?.recover().catch(() => {
       console.error("Worker finalization recovery remains pending.");
     });
     this.#recovery = Promise.all([readRecovery.firstPass, finalizationRecovery]).then(() => {});
+    const legacyWriteWorkspaceAbsent =
+      options.legacyWriteWorkspaceAbsent ??
+      (finalization === undefined
+        ? undefined
+        : async (sessionId: string) =>
+            (await finalization.workspace.inspect(sessionId)) === null &&
+            (await finalization.workspace.running(sessionId)) === 0);
     const workers =
       options.workers ??
       (finish === undefined || finalization === undefined
@@ -177,6 +189,7 @@ export class Engine {
             clock: this.clock,
             connector: this.connector,
             workspace: finalization.workspace,
+            ...(legacyWriteWorkspaceAbsent === undefined ? {} : { legacyWriteWorkspaceAbsent }),
             finalizer: finish,
           }));
     this.#workers = workers;
@@ -207,6 +220,7 @@ export class Engine {
         workers,
         resumeWorker: this.#resumeWorker,
         workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
+        legacyWriteWorkspaceAbsent,
         repo: options.repo,
         external: options.external,
       }),
