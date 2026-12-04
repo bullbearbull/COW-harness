@@ -2,6 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { checkSecrets, redactSecrets } from "@cow-harness/policy";
 import { Activity } from "@cow-harness/protocol";
 import { z } from "zod";
+import { RepoHostError } from "../../../../packages/repo-host/src/errors.js";
+import type { RepositoryIdentity } from "../../../../packages/repo-host/src/types.js";
 import type { Board, FinishRow, IssueRow, ProjectRow, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
@@ -567,6 +569,15 @@ export class WorkerFinalizer {
     ]);
   }
 
+  #publicationRepository(repo: string): RepositoryIdentity | undefined {
+    try {
+      return this.#deps.repo.repositoryIdentity?.(repo);
+    } catch (error) {
+      if (error instanceof RepoHostError) throw new RepositoryIdentityMismatch();
+      throw error;
+    }
+  }
+
   async #plan(
     target: Target,
     progress: FinishRow,
@@ -681,7 +692,7 @@ export class WorkerFinalizer {
           if (accepted !== base) {
             if (!progress.retainOnly) {
               try {
-                const repository = this.#deps.repo.repositoryIdentity?.(target.repo);
+                const repository = this.#publicationRepository(target.repo);
                 quarantine.validatePush(target.project, repository);
                 await quarantine.keep(target.candidate, accepted);
                 control.signal?.throwIfAborted();
@@ -701,6 +712,7 @@ export class WorkerFinalizer {
                   quarantine,
                   remote,
                   accepted,
+                  repository,
                   control.signal,
                 );
               } catch (error) {
@@ -793,9 +805,10 @@ export class WorkerFinalizer {
     quarantine: Quarantine,
     expected: string | null,
     sha: string,
+    repository: RepositoryIdentity | undefined,
     signal?: AbortSignal,
   ): Promise<{ pushed: boolean; headSha: string | null; remoteConflict?: true }> {
-    const { repo, attempts = 3, retryDelayMs = 500 } = this.#deps;
+    const { attempts = 3, retryDelayMs = 500 } = this.#deps;
     const classify = (observed: string | null) =>
       observed === sha
         ? { pushed: true, headSha: sha }
@@ -809,13 +822,7 @@ export class WorkerFinalizer {
         const before = classify(actual);
         if (before !== undefined) return before;
         await untilAborted(
-          quarantine.push(
-            target.project,
-            target.branch,
-            sha,
-            expected,
-            repo.repositoryIdentity?.(target.repo),
-          ),
+          quarantine.push(target.project, target.branch, sha, expected, repository),
           signal,
         );
         const after = classify(await this.#branchHead(target, target.branch, signal));

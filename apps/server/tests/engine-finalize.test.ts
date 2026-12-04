@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
 import {
   BuiltinWorkers,
   type Engine,
@@ -19,7 +20,7 @@ import {
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
 import type { WorkspacePrepare } from "../src/workers/workspace.js";
-import { type FakeRepo, fails, ok, openThread, setup } from "./helpers.js";
+import { type FakeRepo, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const REPO = "acme/app";
 const BRANCH = "cow/ship";
@@ -29,6 +30,10 @@ const OTHER = "d".repeat(40);
 const LEAK = ["ghp", "_", "a1B2".repeat(9)].join("");
 
 const TEST_REPOSITORY = { host: "git.example.test", name: REPO };
+
+function shellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
 
 function testGit(cwd: string, ...args: string[]): string {
   return execFileSync(
@@ -205,8 +210,19 @@ afterEach(async () => {
   for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function fixture(recoveryMs?: number) {
-  const s = setup();
+async function fixture(recoveryMs?: number, workerText?: string) {
+  const quiet = scriptedModel([]).model;
+  const s = setup(
+    workerText === undefined
+      ? {}
+      : {
+          models: {
+            coordinator: { model: quiet },
+            orchestrator: { model: quiet },
+            "test-model": { model: scriptedModel([{ text: workerText }]).model },
+          },
+        },
+  );
   databases.push(s.engine);
   const { call } = await openThread(s);
   const issue = await ok(s, call, "issue_save", {
@@ -330,6 +346,82 @@ describe("Worker finalization", () => {
     expect(completed.headSha).toBeNull();
     expect(f.workspace.operations).toEqual([]);
     expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("omits model Git fields from a real completion whose first push could not be confirmed", async () => {
+    const f = await fixture(
+      undefined,
+      JSON.stringify({
+        status: "done",
+        summary: "Fixture change is ready.",
+        branch: "claimed/by-model",
+        headSha: OTHER,
+        filesChanged: ["claimed.txt"],
+      }),
+    );
+    f.git.failPush = true;
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await vi.waitFor(() => expect(f.engine.board.getSession(f.session)?.state).toBe("complete"));
+    const response = f.engine.log
+      .list({ types: ["activity.created"] })
+      .find(({ line }) => line.payload.sessionId === f.session && line.payload.type === "response")
+      ?.line.payload.body;
+    expect(response).toMatchObject({ status: "done", summary: "Fixture change is ready." });
+    for (const field of ["branch", "headSha", "filesChanged"])
+      expect(response).not.toHaveProperty(field);
+    expect(f.git.pushes.length).toBeGreaterThan(0);
+    expect(f.engine.board.getSession(f.session)?.headSha).toBeNull();
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+  });
+
+  it("releases a first-turn cancellation before workspace preparation in the same engine", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const prepare = vi.spyOn(f.workspace, "prepare");
+    const stop = vi
+      .spyOn(f.workspace, "stopAll")
+      .mockRejectedValue(
+        new ToolFailure("upstream", "Fixture stop would fail for a missing workspace."),
+      );
+    const finalize = vi.spyOn(f.finalizer, "finalize");
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    const started = worker.start(request);
+    await Promise.all([started, worker.cancel(f.session, "Cancel before prepare.")]);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(finalize).toHaveBeenCalledWith(
+      f.session,
+      "canceled",
+      expect.objectContaining({
+        preparationNotStarted: true,
+      }),
+    );
+    expect(f.engine.log.list({ types: ["session.preparing"] })).toHaveLength(0);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
   });
 
   it("releases the lease through the merged Worker loop only after real cancellation confirms discard", async () => {
@@ -602,6 +694,23 @@ describe("Worker finalization", () => {
     });
     expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
   });
+
+  it.each(["http://git.example.test/api", "not a URL"])(
+    "retains audited work when GitHub rejects API identity %s",
+    async (apiUrl) => {
+      const f = await fixture();
+      const host = new GitHubRepoHost({ token: "fixture", apiUrl });
+      Object.assign(f.repo, {
+        repositoryIdentity: (repo: string) => host.repositoryIdentity(repo),
+      });
+      const result = await f.finalizer.finalize(f.session, "done");
+      expect(result).toMatchObject({ publicationRefused: "repository_mismatch", headSha: null });
+      expect(f.git.scans).toEqual([CLEAN]);
+      expect(f.git.pushes).toEqual([]);
+      expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    },
+  );
 
   it("uses the ordinary checked-prefix refusal when a path encoding is invalid", async () => {
     const f = await fixture();
@@ -1072,6 +1181,55 @@ describe("repository tools", () => {
     expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("done");
   });
 
+  it("accepts a corrected PR request after a typed refusal with no open effect", async () => {
+    const f = await fixture();
+    const open = vi
+      .spyOn(f.repo, "openPullRequest")
+      .mockRejectedValueOnce(
+        new PullOpenNoEffectError("not_found", "Fixture head branch is absent.", true),
+      );
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "First attempt.",
+    };
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "not_found",
+      retryable: true,
+    });
+    expect(
+      await ok(f, f.call, "pr_open", { ...input, body: "Now the fixture branch exists." }),
+    ).toMatchObject({ number: 1 });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(f.repo.opened).toHaveLength(1);
+  });
+
+  it("treats GitHub repository name case independently of exact branch pairing", async () => {
+    const f = await fixture();
+    const host = new GitHubRepoHost({ token: "fixture" });
+    Object.assign(f.repo, {
+      sameRepositoryName: (a: string, b: string) => host.sameRepositoryName(a, b),
+    });
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const original = await f.repo.pullRequestStatus(REPO, Number(opened.number));
+    const status = vi.spyOn(f.repo, "pullRequestStatus");
+    const input = { repo: REPO, pr: opened.number, issueId: f.issueId, relation: "closes" };
+    status.mockResolvedValueOnce({ ...original, headRepo: "ACME/App", headRef: "COW/ship" });
+    expect(await fails(f, f.call, "pr_link_issue", input)).toMatchObject({ code: "forbidden" });
+    status.mockResolvedValueOnce({ ...original, headRepo: "fork/App" });
+    expect(await fails(f, f.call, "pr_link_issue", input)).toMatchObject({ code: "forbidden" });
+    status.mockResolvedValueOnce({ ...original, headRepo: "ACME/App" });
+    expect(await ok(f, f.call, "pr_link_issue", input)).toMatchObject({ relation: "closes" });
+  });
+
   it("only permits a fork with the same branch label to contribute", async () => {
     const f = await fixture();
     const result = await ok(f, f.call, "pr_open", {
@@ -1195,15 +1353,25 @@ describe("engine-owned Git", () => {
     inRepo("bundle", "create", bundle, BRANCH);
     const argvFile = path.join(directory, "push-arguments");
     const launcher = path.join(directory, "fixture-git");
+    const nodeLauncher = path.join(directory, "fixture node");
+    const fixtureScript = path.join(directory, "fixture script.cjs");
+    await symlink(process.execPath, nodeLauncher);
     await writeFile(
-      launcher,
+      fixtureScript,
       [
-        `#!${process.execPath}`,
         'const { spawnSync } = require("node:child_process");',
         'const { appendFileSync } = require("node:fs");',
         "const args = process.argv.slice(2);",
         `if (args[3] === "push") { appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify(args) + String.fromCharCode(10)); }`,
         'else { const result = spawnSync("git", args, { stdio: "inherit" }); process.exit(result.status ?? 1); }',
+        "",
+      ].join(String.fromCharCode(10)),
+    );
+    await writeFile(
+      launcher,
+      [
+        "#!/bin/sh",
+        `exec ${shellArgument(nodeLauncher)} ${shellArgument(fixtureScript)} "$@"`,
         "",
       ].join(String.fromCharCode(10)),
       { mode: 0o700 },

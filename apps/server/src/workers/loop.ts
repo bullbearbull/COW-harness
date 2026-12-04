@@ -119,6 +119,7 @@ interface Runtime {
   running?: Promise<void>;
   finishing?: Promise<void>;
   abandonedPreparation?: Preparation;
+  preparationStarted: boolean;
   controller?: AbortController;
   firstTimer?: ReturnType<typeof setTimeout>;
   canceled: string | undefined;
@@ -166,6 +167,7 @@ export class BuiltinWorkers implements WorkerGateway {
       actions: new Map(),
       toolTail: Promise.resolve(),
       inWorkspaceCall: false,
+      preparationStarted: false,
       canceled: undefined,
       closing: false,
       acceptingPrompts: true,
@@ -345,6 +347,7 @@ export class BuiltinWorkers implements WorkerGateway {
       checkTime();
       if (first) {
         this.#event(session, "session.preparing", {});
+        session.preparationStarted = true;
         await this.#prepareWorkspace(
           session,
           {
@@ -807,6 +810,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
     const abandoned = session.abandonedPreparation;
+    const preparationNotStarted = outcome.kind === "canceled" && !session.preparationStarted;
     let stopped = false;
     let cleanupError: ToolFailure | undefined;
     let finalizerFailure: string | undefined;
@@ -816,7 +820,7 @@ export class BuiltinWorkers implements WorkerGateway {
       if (abandoned !== undefined) {
         await this.#discardPreparation(session, abandoned, outcome.kind);
         this.#event(session, "session.prepare_discarded", { outcome: outcome.kind });
-      } else {
+      } else if (!preparationNotStarted) {
         await this.#stopWorkspace(session);
       }
       stopped = true;
@@ -852,6 +856,7 @@ export class BuiltinWorkers implements WorkerGateway {
                     ? { retainOnly: true }
                     : {}),
                   ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
+                  ...(preparationNotStarted ? { preparationNotStarted: true } : {}),
                   ...(outcome.kind === "done"
                     ? { repair: (instruction) => this.#repair(session, instruction, signal) }
                     : {}),
@@ -998,15 +1003,20 @@ export class BuiltinWorkers implements WorkerGateway {
             : (finalizerFailure ?? "Worker cleanup failed.");
         this.#emit(session, { type: "error", body: body || "The Worker run failed." }, "error");
       } else {
-        const result =
-          verified === undefined || verified.headSha === null
-            ? outcome.result
-            : {
-                ...outcome.result,
-                branch: verified.branch,
-                headSha: verified.headSha,
-                filesChanged: verified.filesChanged,
-              };
+        let result = outcome.result;
+        if (verified !== undefined) {
+          // The completion envelope has one source of truth for Git fields.
+          const { branch: _branch, headSha: _headSha, filesChanged: _files, ...narrative } = result;
+          result =
+            verified.headSha === null
+              ? narrative
+              : {
+                  ...narrative,
+                  branch: verified.branch,
+                  headSha: verified.headSha,
+                  filesChanged: verified.filesChanged,
+                };
+        }
         const risks = [
           ...(result.risks ?? []),
           ...(verified?.rejected ? ["At least one commit was rejected during checks."] : []),

@@ -22,3 +22,11 @@ export class MergeNoEffectError extends RepoHostError {
     this.name = "MergeNoEffectError";
   }
 }
+
+/** The adapter knows that the attempted pull request creation made no change. */
+export class PullOpenNoEffectError extends RepoHostError {
+  constructor(code: ErrorCode, message: string, retryable = false) {
+    super(code, message, retryable);
+    this.name = "PullOpenNoEffectError";
+  }
+}

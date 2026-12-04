@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
-import { MergeNoEffectError, RepoHostError } from "./errors.js";
+import { MergeNoEffectError, PullOpenNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -458,8 +458,11 @@ export class LocalGitRepoHost implements RepoHost {
     validateBranch(input.base);
     validateBranch(input.head);
     const path = this.path(input.repo);
-    await this.requireBranch(path, input.base);
-    const headSha = await this.requireBranch(path, input.head);
+    const baseSha = await this.branchSha(path, input.base);
+    const headSha = await this.branchSha(path, input.head);
+    if (baseSha === null || headSha === null) {
+      throw new PullOpenNoEffectError("not_found", "A pull request branch was not found.", true);
+    }
     for (let attempt = 0; attempt < REREADS; attempt++) {
       const snapshot = await this.readPulls(path);
       const number = snapshot.pulls.push({

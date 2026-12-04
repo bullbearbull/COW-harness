@@ -126,7 +126,15 @@ export class GitHubRepoHost implements RepoHost {
 
   repositoryIdentity(repo: string): RepositoryIdentity {
     validateRepo(repo);
-    const api = new URL(this.apiUrl);
+    let api: URL;
+    try {
+      api = new URL(this.apiUrl);
+    } catch {
+      throw new RepoHostError(
+        "forbidden",
+        "The GitHub API address is invalid for Git publication.",
+      );
+    }
     if (api.protocol !== "https:" || api.username || api.password) {
       throw new RepoHostError(
         "forbidden",
@@ -137,6 +145,12 @@ export class GitHubRepoHost implements RepoHost {
       host: api.host === "api.github.com" ? "github.com" : api.host,
       name: repo,
     };
+  }
+
+  sameRepositoryName(expected: string, observed: string): boolean {
+    validateRepo(expected);
+    validateRepo(observed);
+    return expected.toLowerCase() === observed.toLowerCase();
   }
 
   private detail(value: unknown, privateFields: string[] = []): string {

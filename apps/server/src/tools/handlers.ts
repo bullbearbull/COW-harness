@@ -17,7 +17,10 @@ import {
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
-import { MergeNoEffectError } from "../../../../packages/repo-host/src/errors.js";
+import {
+  MergeNoEffectError,
+  PullOpenNoEffectError,
+} from "../../../../packages/repo-host/src/errors.js";
 import {
   type Board,
   type ChangeMeta,
@@ -57,11 +60,16 @@ import { prepareWorkerCall, type WorkerResume } from "./worker-dispatch.js";
 const UNKNOWN_EFFECT = "The first attempt's result is unknown. Reconcile it before retrying.";
 
 function pairedPullHead(
+  host: RepoHost,
   repo: string,
   issue: IssueRow,
   status: { headRepo: string | null; headRef: string },
 ): boolean {
-  return status.headRepo === repo && status.headRef === issue.branch;
+  return (
+    status.headRepo !== null &&
+    status.headRef === issue.branch &&
+    (host.sameRepositoryName?.(repo, status.headRepo) ?? status.headRepo === repo)
+  );
 }
 
 export interface HandlerDeps {
@@ -761,15 +769,20 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const key = effectKey("pull-open", row.id, repo, input.head, input.base);
       const prior = effectClaim(board, key, { title: input.title, body: input.body });
       if (prior !== null) return prior;
-      const opened = await hostCall(() =>
-        deps.repo.openPullRequest({
-          repo,
-          head: input.head,
-          base: input.base,
-          title: input.title,
-          body: input.body,
-        }),
-      );
+      const opened = await hostCall(async () => {
+        try {
+          return await deps.repo.openPullRequest({
+            repo,
+            head: input.head,
+            base: input.base,
+            title: input.title,
+            body: input.body,
+          });
+        } catch (error) {
+          if (error instanceof PullOpenNoEffectError) board.releaseExternal(key);
+          throw error;
+        }
+      });
       const result = { number: opened.number, url: opened.url, headSha: opened.headSha };
       board.finishExternal(key, result);
       return result;
@@ -785,7 +798,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const change = { ...meta(call), projectId: row.id };
       return log.transaction(() => {
         const issue = ownIssue(input.issueId, call);
-        if (input.relation === "closes" && !pairedPullHead(repo, issue, status)) {
+        if (input.relation === "closes" && !pairedPullHead(deps.repo, repo, issue, status)) {
           throw new ToolFailure(
             "forbidden",
             "Only the pull request for the issue's paired branch may close it.",
@@ -823,7 +836,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           if (link.headSha !== status.headSha || link.state !== status.state) {
             board.linkPull({ ...link, state: status.state, headSha: status.headSha }, change);
           }
-          if (link.relation !== "closes" || pairedPullHead(repo, issue, status)) {
+          if (link.relation !== "closes" || pairedPullHead(deps.repo, repo, issue, status)) {
             updateLinkedIssue(board, issue, status, link.relation, change);
           }
         }

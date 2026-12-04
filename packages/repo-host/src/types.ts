@@ -76,6 +76,8 @@ export interface RepositoryIdentity {
 export interface RepoHost {
   /** The hosting service behind branch queries, not an address selected by an agent. */
   repositoryIdentity?(repo: string): RepositoryIdentity | undefined;
+  /** Omit for a host whose repository names use exact comparison. */
+  sameRepositoryName?(expected: string, observed: string): boolean;
   openPullRequest(input: {
     repo: string;
     head: string;
