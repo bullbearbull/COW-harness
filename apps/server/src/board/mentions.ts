@@ -11,6 +11,7 @@ export function handlesIn(body: string): Set<string> {
   let fence: { marker: string; quoteDepth: number; listIndent: number } | undefined;
   let prose: string[] = [];
   let lastQuote = 0;
+  let lastOuterQuote = 0;
   const listIndents: number[] = [];
   const listIndent = () => listIndents.at(-1) ?? 0;
   const flush = () => {
@@ -18,54 +19,79 @@ export function handlesIn(body: string): Set<string> {
     prose = [];
   };
   for (const line of body.split(/\r?\n/)) {
-    const quote = /^(?: {0,3}>[ \t]?)+/.exec(line)?.[0] ?? "";
-    const quoteDepth = [...quote].filter((character) => character === ">").length;
-    let text = expandTabs(line.slice(quote.length));
+    const expanded = expandTabs(line);
+    // A quote aligned within a list is inner content, not a new outer quote.
+    const retained = listIndent() > 0 ? stripQuotes(expanded, lastOuterQuote) : undefined;
+    const outer =
+      retained?.depth === lastOuterQuote &&
+      (/^ */.exec(retained.rest)?.[0].length ?? 0) >= listIndent()
+        ? retained
+        : stripQuotes(expanded);
+    let text = outer.rest;
+    const blank = text.trim() === "";
     const indentation = /^ */.exec(text)?.[0].length ?? 0;
-    const newItem = /^ *(?:[-+*]|\d{1,9}[.)])[ \t]+(?=\S)/.exec(text);
-    if (lastQuote !== quoteDepth) {
-      listIndents.length = 0;
-      flush();
-    }
-    lastQuote = quoteDepth;
-    if (
-      fence !== undefined &&
-      (quoteDepth < fence.quoteDepth ||
-        (fence.listIndent > 0 && text.trim() !== "" && indentation < fence.listIndent))
-    )
-      fence = undefined;
+    const newItem = /^( *(?:[-+*]|\d{1,9}[.)]))( +)(?=\S)/.exec(text);
+    const blockLead = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/;
+
     if (fence !== undefined) {
-      const inside = text.slice(fence.listIndent);
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(inside)?.[1];
-      if (
-        quoteDepth === fence.quoteDepth &&
-        close !== undefined &&
-        close[0] === fence.marker[0] &&
-        close.length >= fence.marker.length
-      ) {
+      const inside = stripQuotes(text.slice(fence.listIndent));
+      const depth = outer.depth + inside.depth;
+      if (!blank && (depth < fence.quoteDepth || indentation < fence.listIndent)) {
         fence = undefined;
+      } else {
+        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(inside.rest)?.[1];
+        if (
+          depth === fence.quoteDepth &&
+          close !== undefined &&
+          close[0] === fence.marker[0] &&
+          close.length >= fence.marker.length
+        )
+          fence = undefined;
+        continue;
       }
-      continue;
     }
+
+    // A plain continuation of a quoted paragraph may omit the quote prefix.
+    // A blank, another container, or an actual block opener still separates it.
+    const lazyOuter =
+      outer.depth < lastOuterQuote &&
+      prose.length > 0 &&
+      !blank &&
+      newItem === null &&
+      !blockLead.test(text);
+    if (outer.depth !== lastOuterQuote && !lazyOuter) listIndents.length = 0;
+    if (!lazyOuter) lastOuterQuote = outer.depth;
+
     if (newItem !== null && indentation <= listIndent() + 3) {
       while (listIndent() > indentation) listIndents.pop();
       if (indentation <= listIndent() + 3) {
         flush();
-        listIndents.push(newItem[0].length);
+        const padding = newItem[2]?.length ?? 0;
+        // More than four spaces after a marker means indented code.
+        listIndents.push((newItem[1]?.length ?? 0) + (padding > 4 ? 1 : padding));
         text = text.slice(listIndent());
       }
     } else if (listIndent() > 0 && indentation >= listIndent()) {
       text = text.slice(listIndent());
-    } else if (
-      listIndent() > 0 &&
-      text.trim() !== "" &&
-      (prose.length === 0 || /^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/.test(text))
-    ) {
-      // A nonempty paragraph may continue lazily without list indentation.
-      // A new block cannot; return to its surviving container first.
+    } else if (listIndent() > 0 && !blank && (prose.length === 0 || blockLead.test(text))) {
       flush();
       while (listIndent() > indentation) listIndents.pop();
       text = text.slice(listIndent());
+    }
+
+    // List items can contain a quote, and a quote can contain the fence.
+    const nested = listIndent() > 0 ? stripQuotes(text) : { depth: 0, rest: text };
+    text = nested.rest;
+    const quoteDepth = outer.depth + nested.depth;
+    const lazy =
+      quoteDepth < lastQuote &&
+      !blank &&
+      prose.length > 0 &&
+      newItem === null &&
+      !blockLead.test(text);
+    if (quoteDepth !== lastQuote && !lazy) {
+      flush();
+      lastQuote = quoteDepth;
     }
     const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text);
     const marker = delimiter?.[1];
@@ -78,13 +104,26 @@ export function handlesIn(body: string): Set<string> {
     } else if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:- *- *-+|_ *_ *_+|\* *\* *\*+) *$)/.test(text)) {
       flush();
       scanProse(text, result);
-    } else if (prose.length > 0 || !/^(?: {4}| {0,3}\t)/.test(text)) {
-      // Indentation cannot open a code block inside an existing paragraph.
+    } else if (prose.length > 0 || !/^ {4}/.test(text)) {
       prose.push(text);
     }
   }
   flush();
   return result;
+}
+
+function stripQuotes(
+  line: string,
+  limit = Number.POSITIVE_INFINITY,
+): { depth: number; rest: string } {
+  const prefix = / {0,3}>[ \t]?/y;
+  let depth = 0;
+  let offset = 0;
+  while (depth < limit && prefix.exec(line) !== null) {
+    depth++;
+    offset = prefix.lastIndex;
+  }
+  return { depth, rest: line.slice(offset) };
 }
 
 function expandTabs(line: string): string {
@@ -149,8 +188,11 @@ function scanProse(text: string, result: Set<string>): void {
   const next = new Map<number, number>();
   for (const run of runs.reverse()) {
     const length = run[0].length;
-    const end = next.get(length);
-    if (end !== undefined && !escaped(text, run.index)) ends.set(run.index, end + length);
+    // Outside code a backslash consumes exactly the first tick. Inside
+    // an open span the closing delimiter is still the entire raw run.
+    const openWidth = length - (escaped(text, run.index) ? 1 : 0);
+    const end = next.get(openWidth);
+    if (end !== undefined) ends.set(run.index, end + openWidth);
     next.set(length, run.index);
   }
   const ranges = emailRanges(text);

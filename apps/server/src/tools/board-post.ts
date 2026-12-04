@@ -86,7 +86,7 @@ export async function runBoardPost<T extends Record<string, unknown>>(
       const saved = board.findIdempotent(actorId, scope, key)?.result;
       if (saved !== undefined && !Object.hasOwn(saved, "boardPostId")) return saved as T;
     }
-    const final = finalizedPostResult(deps, rows, provisional);
+    const final = finalizedPostResult(deps, rows, provisional, key !== undefined);
     if (rows.every((row) => row.phase === "settled")) {
       board.finalizeBoardPostReceipt(postId, () => final);
     }

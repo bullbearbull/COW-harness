@@ -9,7 +9,7 @@ import { createApi } from "../src/api/app.js";
 import { handlesIn } from "../src/board/mentions.js";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
 import { Engine } from "../src/engine.js";
-import { WorkerPromptRejected } from "../src/ports.js";
+import { unconnectedWorkers, type WorkerGateway, WorkerPromptRejected } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
@@ -95,6 +95,56 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function twoSearchIssues(s: ReturnType<typeof fixture>) {
+  s.engine.addWorker(
+    testRole("search", {
+      limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 },
+    }),
+  );
+  const first = await json(
+    s.request(s.issues, "POST", { title: "First", description: "@search first" }),
+    201,
+  );
+  const pending = await json(
+    s.request(s.issues, "POST", { title: "Waiting", description: "@search queued" }),
+    201,
+  );
+  expect(pending.mentionDispatches).toMatchObject([{ status: "pending" }]);
+  return { first, pending };
+}
+
+function releaseSearch(
+  s: ReturnType<typeof fixture>,
+  first: { mentionDispatches: { sessionId: string }[] },
+) {
+  const sessionId = first.mentionDispatches[0]?.sessionId;
+  if (sessionId === undefined) throw new Error("Fixture missing the first Worker.");
+  s.board.setSessionState(sessionId, "complete", { ...s.meta, projectId: s.projectId });
+}
+
+function closeFixture(engine: Engine) {
+  engine.close();
+  const index = engines.indexOf(engine);
+  if (index >= 0) engines.splice(index, 1);
+}
+
+function reopen(s: ReturnType<typeof fixture>, databasePath: string, workers: WorkerGateway) {
+  closeFixture(s.engine);
+  s.clock.advance(1000);
+  const quiet = scriptedModel([]).model;
+  const engine = new Engine({
+    databasePath,
+    workers,
+    repo: s.repo,
+    clock: s.clock,
+    random: counterRandom(),
+    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+  });
+  engines.push(engine);
+  return engine;
+}
+
 function diagnostics(s: ReturnType<typeof fixture>) {
   return s.engine.log.list({ types: ["issue.mention_dispatched"] }).map(({ line }) => line.payload);
 }
@@ -134,6 +184,12 @@ describe("board posts and Worker mentions", () => {
     ["- parent\n  - child\n    - ~~~\n      @worker\n    - @search", ["search"]],
     ["- paragraph `inline\nlazy @worker` then @search", ["search"]],
     ["~~~\n> ~~~\n@worker", []],
+    ["- > ~~~\n  > @worker\n  > ~~~\n- @search", ["search"]],
+    ["- > ~~~\n  > @worker\n- @search", ["search"]],
+    ["> - > ~~~\n>   > @worker\n>   > ~~~\n> - @search", ["search"]],
+    ["> quoted `prefix\nlazy @worker` then @search", ["search"]],
+    ["-     @worker\n- @search", ["search"]],
+    ["\\``@worker` and @search", ["search"]],
     ["Example: `code\n    continuation\n@worker` then @search", ["search"]],
     ["Example: `a!@example @worker` then @search", ["search"]],
     ['Ask "@worker" and *@search* or @explore', ["worker", "search", "explore"]],
@@ -275,7 +331,7 @@ describe("board posts and Worker mentions", () => {
     }
     const result = await json(sending, 201);
     expect(result).toMatchObject({
-      issue: { statusId: "in_progress" },
+      issue: { statusId: "backlog" },
       mentionDispatches: [{ status: "started" }],
     });
     expect(await json(s.request(s.issues, "POST", payload, "retry"), 201)).toEqual(result);
@@ -313,11 +369,12 @@ describe("board posts and Worker mentions", () => {
         const input = { body: "@worker and @search check the original." };
         const claim = one.board.claimBoardDispatch.bind(one.board);
         const settle = one.board.settleBoardDispatch.bind(one.board);
-        vi.spyOn(one.board, "claimBoardDispatch")
-          .mockImplementationOnce(claim)
-          .mockImplementationOnce(() => {
+        let claimAttempts = 0;
+        vi.spyOn(one.board, "claimBoardDispatch").mockImplementation((id) => {
+          if (++claimAttempts > 1 && claimAttempts <= 4)
             throw new Error("Interrupted before the second send barrier.");
-          });
+          return claim(id);
+        });
         vi.spyOn(one.board, "settleBoardDispatch").mockImplementationOnce(() => {
           throw new Error("Interrupted after the first may have reached the gateway.");
         });
@@ -460,11 +517,12 @@ describe("board posts and Worker mentions", () => {
     const path = `/issues/${issue.id}/comments`;
     const input = { body: "Ask @worker and @search to review." };
     const claim = s.board.claimBoardDispatch.bind(s.board);
-    vi.spyOn(s.board, "claimBoardDispatch")
-      .mockImplementationOnce(claim)
-      .mockImplementationOnce(() => {
+    let claimAttempts = 0;
+    vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((id) => {
+      if (++claimAttempts > 1 && claimAttempts <= 4)
         throw new Error("Fixture stops before starting the second reservation.");
-      });
+      return claim(id);
+    });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const before = await json(s.request(path, "POST", input, "same-post"), 201);
     expect(before.mentionDispatches).toMatchObject([{ status: "started" }, { status: "unknown" }]);
@@ -505,6 +563,11 @@ describe("board posts and Worker mentions", () => {
     );
     expect(patch.dispatch).toMatchObject({ status: "pending" });
     expect(s.workers.prompted).toHaveLength(0);
+    const otherTeam = s.board.createTeam({ projectId: s.projectId, key: "ALT", name: "Other" });
+    const otherTodo = s.board.statusOfType(s.projectId, "unstarted", otherTeam.id);
+    const otherStarted = s.board.statusOfType(s.projectId, "started", otherTeam.id);
+    if (!otherTodo || !otherStarted) throw new Error("Missing fixture team statuses.");
+    s.board.updateIssue(before.issue.id, { teamId: otherTeam.id, statusId: otherTodo.id }, s.meta);
     await s.engine.recoverBoardDispatches();
     expect(await json(s.request(path, "POST", body, "queued"), 201)).toEqual(before);
     const [first] = s.workers.started;
@@ -514,8 +577,9 @@ describe("board posts and Worker mentions", () => {
     await s.engine.idle();
     const after = await json(s.request(path, "POST", body, "queued"), 201);
     expect(after.mentionDispatches).toMatchObject([{ status: "started" }]);
-    expect(after.issue.statusId).toBe("in_progress");
-    s.board.updateIssue(after.issue.id, { statusId: "todo", title: "Edited later" }, s.meta);
+    expect(after.issue).toEqual(before.issue);
+    expect(s.board.getIssue(after.issue.id)?.statusId).toBe(otherStarted.id);
+    s.board.updateIssue(after.issue.id, { title: "Edited later" }, s.meta);
     expect(await json(s.request(path, "POST", body, "queued"), 201)).toEqual(after);
     expect(s.workers.started.map(({ directive }) => directive)).toEqual([
       "@search first",
@@ -528,6 +592,224 @@ describe("board posts and Worker mentions", () => {
         text: "Follow-up through PATCH",
       },
     ]);
+  });
+
+  it("settles waiting prompts durably when a queued start is unknown, without replay", async () => {
+    const s = fixture();
+    const { first, pending } = await twoSearchIssues(s);
+    const path = `/issues/${pending.issue.id}/comments`;
+    const input = { body: "@search wait for confirmation." };
+    const follow = await json(s.request(path, "POST", input, "unknown-follow"), 201);
+    expect(follow.mentionDispatches).toMatchObject([{ status: "pending" }]);
+    const start = vi
+      .spyOn(s.workers, "start")
+      .mockRejectedValueOnce(new Error("Lost fixture response."));
+    releaseSearch(s, first);
+    await s.engine.idle();
+    const replay = await json(s.request(path, "POST", input, "unknown-follow"), 201);
+    expect(replay.mentionDispatches).toMatchObject([
+      {
+        status: "failed",
+        error: {
+          code: "conflict",
+          message: expect.stringContaining("not delivered"),
+        },
+      },
+    ]);
+    expect(s.board.listBoardDispatches(follow.comment.id)).toMatchObject([{ phase: "settled" }]);
+    expect(s.engine.log.list({ types: ["session.prompt_undelivered"] })).toMatchObject([
+      {
+        line: {
+          payload: { sessionId: pending.mentionDispatches[0].sessionId, reason: "start_unknown" },
+        },
+      },
+    ]);
+    await s.engine.recoverBoardDispatches();
+    expect(await json(s.request(path, "POST", input, "unknown-follow"), 201)).toEqual(replay);
+    expect(start).toHaveBeenCalledOnce();
+    expect(s.workers.prompted).toEqual([]);
+  });
+
+  it("holds reservations across unconnected startups and drains on gateway readiness", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-board-ready-"));
+    const db = join(dir, "board.sqlite");
+    const one = fixture(setup({ databasePath: db }));
+    try {
+      const { first, pending } = await twoSearchIssues(one);
+      const id = pending.issue.id;
+      const off = reopen(one, db, unconnectedWorkers);
+      await off.recoverBoardDispatches();
+      off.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+        ...one.meta,
+        projectId: one.projectId,
+      });
+      await off.idle();
+      expect(off.board.listBoardDispatches(id)).toMatchObject([
+        { phase: "reserved", outcome: null },
+      ]);
+
+      let ready = false;
+      let signalReady = () => {};
+      const gateway = Object.assign(new FakeWorkers(), {
+        isReady: () => ready,
+        onReady: (listener: () => void) => {
+          signalReady = listener;
+          return () => {
+            signalReady = () => {};
+          };
+        },
+      });
+      const connected = reopen({ ...one, engine: off }, db, gateway);
+      await connected.recoverBoardDispatches();
+      expect(gateway.started).toEqual([]);
+      ready = true;
+      signalReady();
+      await vi.waitFor(() =>
+        expect(connected.board.listBoardDispatches(id)).toMatchObject([
+          { phase: "settled", outcome: { status: "started" } },
+        ]),
+      );
+      expect(gateway.started).toHaveLength(1);
+      closeFixture(connected);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fences event-driven draining until startup recovery has completed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-board-startup-"));
+    const db = join(dir, "board.sqlite");
+    const one = fixture(setup({ databasePath: db }));
+    try {
+      const { first, pending } = await twoSearchIssues(one);
+      const accepted = deferred();
+      const held = deferred();
+      const gateway = new FakeWorkers();
+      const start = vi.spyOn(gateway, "start").mockImplementation(async () => {
+        accepted.resolve();
+        await held.promise;
+      });
+      const engine = reopen(one, db, gateway);
+      engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+        ...one.meta,
+        projectId: one.projectId,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(start).not.toHaveBeenCalled();
+      const startup = engine.recoverBoardDispatches();
+      await accepted.promise;
+      const again = engine.recoverBoardDispatches();
+      await Promise.resolve();
+      expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+        { phase: "sending", outcome: null },
+      ]);
+      held.resolve();
+      await Promise.all([startup, again]);
+      expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+        { phase: "settled", outcome: { status: "started" } },
+      ]);
+      expect(engine.log.list({ types: ["session.start_unknown"] })).toHaveLength(0);
+      expect(start).toHaveBeenCalledOnce();
+      closeFixture(engine);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not allow a retried third queued directive to pass its first or second", async () => {
+    const s = fixture();
+    const { first, pending } = await twoSearchIssues(s);
+    const path = `/issues/${pending.issue.id}/comments`;
+    const firstPrompt = deferred();
+    const tail = deferred();
+    const original = s.workers.prompt.bind(s.workers);
+    vi.spyOn(s.workers, "prompt").mockImplementationOnce(async (id, text) => {
+      await original(id, text);
+      firstPrompt.resolve();
+      await tail.promise;
+    });
+    for (const word of ["one", "two", "three"]) {
+      const value = await json(s.request(path, "POST", { body: `@search ${word}` }, word), 201);
+      expect(value.mentionDispatches).toMatchObject([{ status: "pending" }]);
+    }
+    releaseSearch(s, first);
+    await firstPrompt.promise;
+    const retry = await json(s.request(path, "POST", { body: "@search three" }, "three"), 201);
+    expect(retry.mentionDispatches).toMatchObject([{ status: "pending" }]);
+    expect(s.workers.prompted.map(({ text }) => text)).toEqual(["@search one"]);
+    tail.resolve();
+    await s.engine.idle();
+    expect(s.workers.prompted.map(({ text }) => text)).toEqual([
+      "@search one",
+      "@search two",
+      "@search three",
+    ]);
+  });
+
+  it("retries a transient rolled-back send claim with bounded fake-clock backoff", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/issues/${issue.id}/comments`;
+    const elapsed = s.clock.now();
+    const wait = vi.fn(async (ms: number) => {
+      s.clock.advance(ms);
+    });
+    vi.spyOn(s.engine, "boardCalls", "get").mockReturnValue({
+      ...s.engine.boardCalls,
+      dispatchRetryDelay: wait,
+    });
+    const realClaim = s.board.claimBoardDispatch.bind(s.board);
+    vi.spyOn(s.board, "claimBoardDispatch")
+      .mockImplementationOnce((id) => {
+        realClaim(id);
+        throw new Error("Transient rollback of the first claim.");
+      })
+      .mockImplementationOnce(() => {
+        throw new Error("Transient second claim.");
+      });
+    const posted = await json(
+      s.request(path, "POST", { body: "@worker retry safely" }, "claim"),
+      201,
+    );
+    expect(posted.mentionDispatches).toMatchObject([{ status: "started" }]);
+    expect(wait.mock.calls.flat()).toEqual([20, 40]);
+    expect(s.clock.now() - elapsed).toBe(60);
+    expect(s.workers.started).toHaveLength(1);
+  });
+
+  it("does not retry or call the port when a claim error followed a committed send barrier", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/issues/${issue.id}/comments`;
+    const content = { body: "@worker do not resend." };
+    const realClaim = s.board.claimBoardDispatch.bind(s.board);
+    const realTx = s.engine.log.transaction.bind(s.engine.log);
+    let interrupted = false;
+    const delay = vi.fn(async () => {});
+    vi.spyOn(s.engine, "boardCalls", "get").mockReturnValue({
+      ...s.engine.boardCalls,
+      dispatchRetryDelay: delay,
+    });
+    const claim = vi.spyOn(s.board, "claimBoardDispatch").mockImplementationOnce((id) => {
+      interrupted = realClaim(id);
+      return interrupted;
+    });
+    vi.spyOn(s.engine.log, "transaction").mockImplementation((fn) => {
+      const result = realTx(fn);
+      if (interrupted) {
+        interrupted = false;
+        throw new Error("The send barrier committed, but its acknowledgement was lost.");
+      }
+      return result;
+    });
+    const result = await json(s.request(path, "POST", content, "uncertain-claim"), 201);
+    expect(result.mentionDispatches).toMatchObject([{ status: "unknown" }]);
+    expect(s.board.listBoardDispatches(result.comment.id)).toMatchObject([{ phase: "sending" }]);
+    expect(await json(s.request(path, "POST", content, "uncertain-claim"), 201)).toEqual(result);
+    expect(claim).toHaveBeenCalledOnce();
+    expect(delay).not.toHaveBeenCalled();
+    expect(s.workers.started).toEqual([]);
   });
 
   it("uses the same FIFO after restart for mentions and worker_call and releases their queued prompts once", async () => {

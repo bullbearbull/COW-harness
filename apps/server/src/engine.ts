@@ -42,7 +42,11 @@ import { preparePostMentions } from "./tools/board-post.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
-import { prepareWorkerCall, type WorkerResume } from "./tools/worker-dispatch.js";
+import {
+  prepareWorkerCall,
+  type WorkerCallDeps,
+  type WorkerResume,
+} from "./tools/worker-dispatch.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
@@ -97,6 +101,8 @@ export class Engine {
   readonly #workers: WorkerGateway;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  #dispatchRecovery: Promise<void> | undefined;
+  #dispatchRecovered = false;
   #drain: Promise<void> | undefined;
   #drainRequested = false;
   #dispatchClosed = false;
@@ -153,7 +159,7 @@ export class Engine {
       finish?.recover().catch(() => {
         console.error("Worker finalization recovery remains pending.");
       }) ?? Promise.resolve();
-    const workers =
+    const workers: WorkerGateway =
       options.workers ??
       (finish === undefined || finalization === undefined
         ? unconnectedWorkers
@@ -167,6 +173,9 @@ export class Engine {
             finalizer: finish,
           }));
     this.#workers = workers;
+    // A fresh database has nothing for a startup scan to reconcile. Any
+    // existing reservations must be classified before event-driven draining.
+    this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
     this.#resumeWorker =
       finish === undefined
         ? undefined
@@ -237,8 +246,14 @@ export class Engine {
       )
         this.#requestDrain();
     });
+    const detachWorkerReady = workers.onReady?.(() => {
+      void this.recoverBoardDispatches().catch(() => {
+        console.error("The engine could not resume Worker dispatch recovery.");
+      });
+    });
     this.#detach = () => {
       this.#dispatchClosed = true;
+      detachWorkerReady?.();
       detachDispatch();
       detachRouter();
       detachRecovery?.();
@@ -301,7 +316,7 @@ export class Engine {
     return project;
   }
 
-  get boardCalls() {
+  get boardCalls(): WorkerCallDeps {
     return {
       board: this.board,
       log: this.log,
@@ -313,8 +328,20 @@ export class Engine {
   }
 
   async recoverBoardDispatches(): Promise<void> {
-    await this.#recovery;
-    await recoverBoardDispatches(this.boardCalls);
+    if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+    if (!this.#dispatchRecovered) {
+      this.#dispatchRecovery ??= (async () => {
+        await this.#recovery;
+        if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+        await recoverBoardDispatches(this.boardCalls);
+        // If readiness dropped during the scan, keep startup fencing until
+        // the next proven-ready signal can finish reconciliation.
+        if (this.#workers.isReady?.() !== false) this.#dispatchRecovered = true;
+      })().finally(() => {
+        this.#dispatchRecovery = undefined;
+      });
+      await this.#dispatchRecovery;
+    }
     this.#requestDrain();
     await this.#drain;
   }
@@ -322,10 +349,14 @@ export class Engine {
   #requestDrain(): void {
     if (this.#dispatchClosed) return;
     this.#drainRequested = true;
-    if (this.#drain) return;
+    if (!this.#dispatchRecovered || this.#workers.isReady?.() === false || this.#drain) return;
     this.#drain = Promise.resolve()
       .then(async () => {
-        while (this.#drainRequested && !this.#dispatchClosed) {
+        while (
+          this.#drainRequested &&
+          !this.#dispatchClosed &&
+          this.#workers.isReady?.() !== false
+        ) {
           this.#drainRequested = false;
           await drainBoardDispatches(this.boardCalls);
         }

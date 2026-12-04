@@ -15,7 +15,21 @@ import {
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  like,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { mentionedActors } from "./board/mentions.js";
@@ -1362,6 +1376,10 @@ export class Board extends BoardData {
       .all();
   }
 
+  getBoardDispatch(id: string): BoardDispatchRow | undefined {
+    return this.#db.select().from(t.boardDispatch).where(eq(t.boardDispatch.id, id)).get();
+  }
+
   queuedWorkerPrompts(sessionId: string): BoardDispatchRow[] {
     return this.#db
       .select()
@@ -1371,6 +1389,7 @@ export class Board extends BoardData {
           eq(t.boardDispatch.sessionId, sessionId),
           eq(t.boardDispatch.phase, "reserved"),
           sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+          sql`json_extract(${t.boardDispatch.recipe}, '$.queued') IS NOT 0`,
         ),
       )
       .orderBy(asc(t.boardDispatch.id))
@@ -1387,14 +1406,66 @@ export class Board extends BoardData {
             eq(t.boardDispatch.sessionId, sessionId),
             sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
             sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
-            or(
-              inArray(t.boardDispatch.phase, ["reserved", "sending"]),
-              sql`json_extract(${t.boardDispatch.outcome}, '$.status') = 'unknown'`,
-            ),
+            inArray(t.boardDispatch.phase, ["reserved", "sending"]),
           ),
         )
         .get() !== undefined
     );
+  }
+
+  hasUnknownQueuedWorkerStart(sessionId: string): boolean {
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, sessionId),
+            eq(t.boardDispatch.phase, "settled"),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
+            sql`json_extract(${t.boardDispatch.outcome}, '$.status') = 'unknown'`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  isQueuedWorkerPrompt(row: BoardDispatchRow): boolean {
+    if (row.recipe.kind !== "prompt") return false;
+    if (row.recipe.queued !== undefined) return row.recipe.queued;
+    // Rows written before queued provenance was stored can still be restored.
+    // Only apply this inference to prompts paired with an older queued start.
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, row.sessionId),
+            lt(t.boardDispatch.id, row.id),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  hasEarlierQueuedWorkerPrompt(row: BoardDispatchRow): boolean {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, row.sessionId),
+          lt(t.boardDispatch.id, row.id),
+          inArray(t.boardDispatch.phase, ["reserved", "sending"]),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+        ),
+      )
+      .all()
+      .some((earlier) => this.isQueuedWorkerPrompt(earlier));
   }
 
   countQueuedWorkerStarts(workerId: string): number {

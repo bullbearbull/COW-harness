@@ -52,6 +52,9 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Omitted by adapters that are ready for their whole lifetime. */
+  isReady?(): boolean;
+  onReady?(listener: () => void): () => void;
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string, options?: { requireRuntime?: boolean }): Promise<void>;
 }
@@ -73,6 +76,7 @@ export interface ExternalMessenger {
 
 /** Stand-ins until the Worker runner and the repository host are connected. */
 export const unconnectedWorkers: WorkerGateway = {
+  isReady: () => false,
   start: () => Promise.reject(new WorkerStartRejected()),
   prompt: () => Promise.reject(new WorkerPromptRejected()),
 };

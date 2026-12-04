@@ -55,6 +55,7 @@ export interface WorkerCallDeps {
   ids: IdGenerator;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
+  dispatchRetryDelay?: (ms: number) => Promise<void>;
 }
 
 class DelegateDispatchFailure extends Error {
@@ -250,6 +251,9 @@ export function prepareWorkerCall(
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
+    if (board.hasUnknownQueuedWorkerStart(plan.sessionId)) {
+      throw new ToolFailure("conflict", "The Worker start could not be confirmed.");
+    }
     const promptMeta = { projectId: row.id, ...changeMeta };
     const payload = { issueId: issue.id, sessionId: plan.sessionId };
     const attempt = log.transaction(() => {
@@ -267,14 +271,18 @@ export function prepareWorkerCall(
         persistQueued(
           plan.sessionId,
           spec.id,
-          { kind: "prompt", attemptId: event.id },
+          { kind: "prompt", attemptId: event.id, queued: true },
           comment?.id,
         );
       return { ...event, waiting };
     });
     return {
       sessionId: plan.sessionId,
-      recipe: { kind: "prompt", attemptId: attempt.id } as const satisfies DispatchRecipe,
+      recipe: {
+        kind: "prompt",
+        attemptId: attempt.id,
+        queued: attempt.waiting,
+      } as const satisfies DispatchRecipe,
       run: async () => {
         if (attempt.waiting && (source === "worker_call" || persistQueuedDelegate))
           return { sessionId: plan.sessionId, kind: "prompt" as const, queued: true };
