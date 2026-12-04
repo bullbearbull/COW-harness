@@ -435,7 +435,7 @@ export class WorkerFinalizer {
       const persistent = board.beginFinish(id, outcome);
       const reset = plan.resetSource === "candidate" ? target.candidate : target.reset;
       if ((await git.retained(target.project.id, reset)) !== plan.resetHead) {
-        board.updateFinish(id, { plan: { ...plan, publicationRefused: "checkpoint_missing" } });
+        // This is a failed restore attempt, not a change to the verified plan.
         this.#observeRefusal(target, "checkpoint_missing", [reset]);
         throw new ToolFailure("conflict", publicationRefusalMessage("checkpoint_missing"));
       }
@@ -449,6 +449,13 @@ export class WorkerFinalizer {
         recreate: persistent.rejected,
         seed,
       });
+      control.signal?.throwIfAborted();
+      if (
+        board.getFinish(id)?.publicationRefusal === "checkpoint_missing" &&
+        plan.publicationRefused !== "checkpoint_missing"
+      ) {
+        board.updateFinish(id, { publicationRefusal: plan.publicationRefused ?? null });
+      }
     }
     control.signal?.throwIfAborted();
     await this.#quiet(target);
@@ -779,21 +786,22 @@ export class WorkerFinalizer {
                 control.signal?.throwIfAborted();
                 await quarantine.keep(target.reset, base);
                 control.signal?.throwIfAborted();
-                board.updateFinish(target.row.id, {
-                  proposal: {
-                    base,
-                    expected: remote,
-                    candidate: accepted,
-                    checkedFiles: changed,
-                    rebuild: rejectedPreviously,
-                  },
-                });
                 publication = await this.#push(
                   target,
                   quarantine,
                   remote,
                   accepted,
                   repository,
+                  () =>
+                    board.updateFinish(target.row.id, {
+                      proposal: {
+                        base,
+                        expected: remote,
+                        candidate: accepted,
+                        checkedFiles: changed,
+                        rebuild: rejectedPreviously,
+                      },
+                    }),
                   control.signal,
                 );
               } catch (error) {
@@ -893,6 +901,7 @@ export class WorkerFinalizer {
     expected: string | null,
     sha: string,
     repository: RepositoryIdentity | undefined,
+    persistProposal: () => void,
     signal?: AbortSignal,
   ): Promise<{
     pushed: boolean;
@@ -906,6 +915,10 @@ export class WorkerFinalizer {
       this.#event(target, "session.remote_conflict", { verifiedHead: expected });
       return { pushed: false, headSha: null, remoteConflict: true };
     }
+    // A failed preflight has no external effect. Fence only once the read
+    // succeeds and the dispatch is imminent, never after issuing the push.
+    signal?.throwIfAborted();
+    persistProposal();
     try {
       await untilAborted(
         quarantine.push(target.project, target.branch, sha, expected, repository),

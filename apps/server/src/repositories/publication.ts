@@ -48,7 +48,7 @@ export async function openPublicationPull({
   const inputHash = hash({ title, body });
   const retryHash = hash({ ...payload, issueId });
   const receiptScope = effectKey("pull-open-key", projectId, call.threadId ?? "");
-  const audit = (type: string, number?: number) =>
+  const audit = (type: string, number?: number, details: Record<string, unknown> = {}) =>
     log.append({
       projectId,
       threadId: call.threadId,
@@ -56,7 +56,7 @@ export async function openPublicationPull({
       actor: call.agent,
       trust: "relay",
       causedBy: call.callEventId,
-      payload: { issueId, ...(number === undefined ? {} : { number }) },
+      payload: { issueId, ...(number === undefined ? {} : { number }), ...details },
     });
   const receiptFor = () =>
     idempotencyKey === undefined
@@ -84,6 +84,8 @@ export async function openPublicationPull({
       } else if (before !== undefined && before.inputHash !== inputHash) {
         throw changed();
       }
+      // The remote read happened outside this transaction. claimExternal
+      // rechecks the current project repository and base before reserving.
       return board.claimExternal(key, inputHash, {
         projectId,
         repo,
@@ -105,10 +107,21 @@ export async function openPublicationPull({
       const current = board.getExternal(key);
       if (current?.inputHash !== inputHash || current.attempt !== attempt) throw uncertain();
       if (current.result !== null) return Opened.parse(current.result);
-      if (current.expectedHead === null || current.expectedHead !== verified.data.headSha)
-        throw uncertain();
+      if (current.expectedHead === null) throw uncertain();
+      const headChanged = current.expectedHead !== verified.data.headSha;
+      // Only the direct create response proves which PR was created when
+      // the branch moved. Never adopt a different head through readback.
+      if (headChanged && reconciled) throw uncertain();
       board.finishExternal(key, verified.data);
-      if (reconciled) audit("issue.pull_open_reconciled", verified.data.number);
+      if (headChanged) {
+        audit("issue.pull_open_head_changed", verified.data.number, {
+          expectedHead: current.expectedHead,
+          actualHead: verified.data.headSha,
+          message: "The pull request branch head changed after verification.",
+        });
+      } else if (reconciled) {
+        audit("issue.pull_open_reconciled", verified.data.number);
+      }
       return verified.data;
     });
   const matches = (number: number, status: PullRequestIdentity) =>

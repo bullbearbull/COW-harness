@@ -1233,6 +1233,79 @@ describe("Worker finalization", () => {
     },
   );
 
+  it("retries publication after a failed first remote read without dispatching twice", async () => {
+    const f = await fixture();
+    const readHead = f.repo.branchHead.bind(f.repo);
+    let fail = true;
+    vi.spyOn(f.repo, "branchHead").mockImplementation(async (repo, branch) => {
+      if (branch === BRANCH && fail) {
+        fail = false;
+        throw new Error("Fixture first preflight failed.");
+      }
+      return readHead(repo, branch);
+    });
+    await expect(f.finalizer.finalize(f.session, "done")).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+    expect(f.engine.board.getFinish(f.session)?.proposal).toBeNull();
+    expect(f.git.pushes).toEqual([]);
+
+    await f.finalizer.recover();
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "complete",
+      headSha: CLEAN,
+      finalizedAt: expect.any(String),
+    });
+  });
+
+  it.each([true, false])(
+    "keeps a successful plan separate from a failed restore (returns=%s)",
+    async (returns) => {
+      const f = await fixture();
+      const plan = {
+        headSha: CLEAN,
+        filesChanged: ["src/file.ts"],
+        resetHead: CLEAN,
+        resetSource: "candidate",
+        unpushedSha: null,
+        consume: true,
+      };
+      f.engine.board.beginFinish(f.session, "done");
+      f.engine.board.updateFinish(f.session, { plan });
+      f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+      const candidate = `refs/cow/candidate/${f.session}`;
+      await f.finalizer.recover();
+      expect(f.engine.board.getFinish(f.session)).toMatchObject({
+        plan,
+        publicationRefusal: "checkpoint_missing",
+      });
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+
+      f.git.refs.set(candidate, returns ? CLEAN : OTHER);
+      await f.finalizer.recover();
+      expect(f.git.pushes).toEqual([]);
+      if (returns) {
+        expect(f.engine.board.getFinish(f.session)).toMatchObject({
+          plan,
+          publicationRefusal: null,
+        });
+        expect(f.engine.board.getSession(f.session)).toMatchObject({
+          headSha: CLEAN,
+          state: "complete",
+          finalizedAt: expect.any(String),
+        });
+      } else {
+        expect(f.engine.board.getFinish(f.session)).toMatchObject({
+          plan,
+          publicationRefusal: "checkpoint_missing",
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      }
+    },
+  );
+
   it("records a remote conflict once and finalizes with the verified head, not the new remote one", async () => {
     const f = await fixture();
     f.engine.board.beginFinish(f.session, "done");
@@ -1315,10 +1388,14 @@ describe("Worker finalization", () => {
     });
     f.git.refs.set(`refs/cow/unpushed/${f.session}`, CLEAN);
     f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+    expect(f.engine.board.listUnpushed(f.issueId)).toEqual([]);
     await f.finalizer.recover();
     expect(f.git.pushes).toEqual([]);
     expect(f.engine.board.getSession(f.session)?.headSha).toBeNull();
     expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("push_outcome_unknown");
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([
+      { ref: `refs/cow/unpushed/${f.session}`, sha: CLEAN },
+    ]);
   });
 
   it("records a missing trusted candidate and keeps the lease without any push after restart", async () => {
@@ -1440,6 +1517,82 @@ describe("repository tools", () => {
     expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
     expect(fullStatus).not.toHaveBeenCalled();
     expect(f.repo.opened).toHaveLength(2);
+  });
+
+  it.each([
+    { repo: "acme/replacement", baseBranch: "main" },
+    { repo: REPO, baseBranch: "replacement" },
+  ])("rejects a PR reservation if the project changes during the head read", async (next) => {
+    const f = setup();
+    databases.push(f.engine);
+    const { call } = await openThread(f);
+    const started = deferred<void>();
+    const complete = deferred<string>();
+    const read = vi.spyOn(f.repo, "branchHead").mockImplementationOnce(() => {
+      started.resolve();
+      return complete.promise;
+    });
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Publish",
+      body: "Fixture.",
+      idempotencyKey: "retry",
+    };
+    const request = fails(f, call, "pr_open", input);
+    await started.promise;
+    f.engine.board.setProjectRepository(f.projectId, next);
+    complete.resolve(CLEAN);
+    expect(await request).toMatchObject({ code: "forbidden" });
+    expect(f.repo.opened).toEqual([]);
+
+    f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "main" });
+    read.mockResolvedValue(CLEAN);
+    expect(await ok(f, call, "pr_open", { ...input, body: "Corrected." })).toMatchObject({
+      number: 1,
+    });
+  });
+
+  it("settles a directly created PR at a moved head without preventing later replacements", async () => {
+    const f = setup();
+    databases.push(f.engine);
+    const { call } = await openThread(f);
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Publish",
+      body: "Fixture.",
+      idempotencyKey: "first",
+    };
+    const open = f.repo.openPullRequest.bind(f.repo);
+    vi.spyOn(f.repo, "openPullRequest").mockImplementationOnce(async (payload) => {
+      f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
+      return open(payload);
+    });
+    const first = await ok(f, call, "pr_open", input);
+    expect(first).toMatchObject({ number: 1, headSha: OTHER });
+    expect(await ok(f, call, "pr_open", input)).toEqual(first);
+    expect(f.engine.log.list({ types: ["issue.pull_open_unknown"] })).toEqual([]);
+    expect(
+      f.engine.log
+        .list({ types: ["issue.pull_open_head_changed"] })
+        .map(({ line }) => line.payload),
+    ).toEqual([expect.objectContaining({ number: 1, expectedHead: CLEAN, actualHead: OTHER })]);
+    // Safely settled external effects must not fence future connection edits.
+    f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "alternate" });
+    f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "main" });
+
+    const status = await f.repo.pullRequestIdentity(REPO, 1);
+    vi.spyOn(f.repo, "pullRequestIdentity").mockResolvedValueOnce({ ...status, state: "closed" });
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    expect(
+      await ok(f, call, "pr_open", { ...input, body: "Updated.", idempotencyKey: "second" }),
+    ).toMatchObject({ number: 2, headSha: CLEAN });
+    expect(f.repo.opened).toHaveLength(2);
+    expect(f.repo.merged).toEqual([]);
   });
 
   it("does not adopt the same PR metadata at a different SHA after a lost response", async () => {

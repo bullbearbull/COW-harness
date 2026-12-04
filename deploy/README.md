@@ -89,4 +89,18 @@ The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
 
-Before rolling back the server, finish or cancel all active Worker sessions.
+## Roll back an upgrade
+
+Before upgrading, stop the server and take a consistent backup of its SQLite
+volume. Keep the backup and record the corresponding server image version.
+Finishing or canceling Worker sessions alone does not make a migrated database
+readable by an older server.
+
+1. Stop the upgraded server and pause Worker dispatch.
+2. Check the repository host for PRs and branch pushes made since the backup.
+   Reconcile those external changes with the project owner before resuming:
+   restoring SQLite does not undo pushes or close PRs. Review the actual refs and
+   close stale PRs or otherwise reconcile them on the host as appropriate.
+3. Restore the pre-upgrade database backup and matching server image. Do not
+   point the previous version at the migrated database. Verify the restored
+   state and repository links before resuming Workers.
