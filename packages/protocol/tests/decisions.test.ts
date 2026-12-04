@@ -38,9 +38,12 @@ describe("GuardedAction", () => {
     }
   });
 
-  it("rejects unknown types, non-squash methods and bad values", () => {
+  it("accepts every merge method and rejects unknown types and bad values", () => {
+    for (const method of ["squash", "merge", "rebase"]) {
+      expect(GuardedAction.safeParse({ ...merge, method }).success).toBe(true);
+    }
     expect(GuardedAction.safeParse({ ...merge, type: "pr.close" }).success).toBe(false);
-    expect(GuardedAction.safeParse({ ...merge, method: "merge" }).success).toBe(false);
+    expect(GuardedAction.safeParse({ ...merge, method: "fast-forward" }).success).toBe(false);
     expect(GuardedAction.safeParse({ ...merge, pr: 0 }).success).toBe(false);
     expect(GuardedAction.safeParse({ ...merge, pr: 1.5 }).success).toBe(false);
     expect(GuardedAction.safeParse({ ...merge, headSha: SHA.toUpperCase() }).success).toBe(false);

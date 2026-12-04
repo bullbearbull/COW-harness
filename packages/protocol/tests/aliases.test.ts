@@ -97,7 +97,7 @@ describe("idempotency keys live in the named input schemas", () => {
     expect(
       WorkerCallInput.safeParse({
         issueId: "iss_01JF3Q2A4B5C6D7E8F9G0H1J2K",
-        workerId: "act_01JF3Q2A4B5C6D7E8F9G0H1J2K",
+        role: "worker",
         directive: "d",
         reason: "r",
         idempotencyKey: "k",

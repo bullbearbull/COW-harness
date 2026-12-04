@@ -6,10 +6,14 @@ import type {
   DecisionOption,
   GitSha,
   GuardedAction,
+  MergeMethod,
   Trust,
 } from "@cow-harness/protocol";
 
 import type { PolicyDenial, PolicyPass } from "./result.js";
+
+/** 03 §4, 02 R7. The merge methods a project allows; the default is squash alone. */
+export const DEFAULT_MERGE_METHODS: readonly MergeMethod[] = ["squash"];
 
 /** 03 §3. A stored decision card and what has happened to it. */
 export interface DecisionRecord {
@@ -55,6 +59,20 @@ export function checkDecisionAnswer(
   return { ok: true };
 }
 
+/**
+ * 03 §4. Checks a card's merge method when the card is created. A project
+ * allows only some methods (02 R7). Other actions pass.
+ */
+export function checkMergeMethod(
+  action: GuardedAction,
+  allowed: readonly MergeMethod[],
+): PolicyPass | PolicyDenial {
+  if (action.type === "pr.merge" && !allowed.includes(action.method)) {
+    return denial("invalid_input", "The project does not allow this merge method.");
+  }
+  return { ok: true };
+}
+
 function shortSha(sha: GitSha): string {
   return sha.slice(0, 12);
 }
@@ -63,6 +81,7 @@ function shortSha(sha: GitSha): string {
 export function checkDecisionExecute(
   card: DecisionRecord,
   live: LiveState,
+  allowedMergeMethods: readonly MergeMethod[],
 ): PolicyPass<GuardedAction> | PolicyDenial {
   const action = card.action;
   if (action === undefined) {
@@ -90,6 +109,9 @@ export function checkDecisionExecute(
   if (action.type === "pr.merge") {
     if (live.type !== "pr.merge") {
       return denial("invalid_input", "The live state does not match the card's action.");
+    }
+    if (!allowedMergeMethods.includes(action.method)) {
+      return denial("forbidden", "The project does not allow this merge method.");
     }
     if (live.headSha !== action.headSha) {
       return denial(
