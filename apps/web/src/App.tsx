@@ -2,7 +2,7 @@ import { MessageEnvelope } from "@cow-harness/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { normalizeApiAddress } from "./api/address";
 import { BoardClient } from "./api/board";
-import { isBoardEvent } from "./api/board-read";
+import { type BoardScope, boardScopes } from "./api/board-events";
 import type { ApiClient, Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
@@ -100,7 +100,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   const [assignmentRevision, setAssignmentRevision] = useState(0);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
-  const [boardRevision, setBoardRevision] = useState(0);
+  const [boardRevisions, setBoardRevisions] = useState<Partial<Record<BoardScope, number>>>({});
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
 
@@ -144,12 +144,25 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
         opened = true;
       },
       onEvent: (line) => {
-        if (isBoardEvent(line.type)) setBoardRevision((revision) => revision + 1);
+        const scopes = line.project === connection.projectId ? boardScopes(line) : [];
+        if (scopes.length > 0) {
+          setBoardRevisions((previous) => {
+            const revised = { ...previous };
+            for (const scope of scopes) revised[scope] = (revised[scope] ?? 0) + 1;
+            return revised;
+          });
+        }
         if (line.type === "model.assignment") assignments.schedule();
         if (line.type === "model.turn" && acceptTurn(line.id)) {
           setUsage((previous) => addTurn(previous, line.payload));
         }
-        if (line.thread !== null || line.type === "message.thread.open") list.schedule();
+        if (
+          line.type.startsWith("message.thread.") ||
+          line.type.startsWith("message.decision.") ||
+          line.type === "message.checklist.update" ||
+          line.type.startsWith("thread.")
+        )
+          list.schedule();
         const thread = line.thread;
         if (thread !== null) {
           setThreadRevisions((previous) => ({
@@ -236,7 +249,10 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
           ) : selected === null ? (
             <ProjectChat api={api} messages={chat} />
           ) : selected === "board" ? (
-            <BoardView api={api} revision={boardRevision + streamRevision} />
+            <BoardView
+              api={api}
+              revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
+            />
           ) : (
             <ThreadPanel
               key={selected}
@@ -325,6 +341,7 @@ function ThreadPanel({
           api={api}
           detail={detail}
           stale={error !== ""}
+          revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
         />
       ) : (

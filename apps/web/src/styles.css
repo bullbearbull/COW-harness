@@ -179,3 +179,12 @@ fieldset label {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
+.merge-review pre {
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.merge-review dd {
+  overflow-wrap: anywhere;
+}

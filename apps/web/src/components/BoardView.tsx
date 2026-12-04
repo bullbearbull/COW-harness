@@ -1,12 +1,13 @@
 import { useCallback, useState } from "react";
 import type { BoardClient, BoardIssue, BoardStatus, BoardTeam, Cursor } from "../api/board";
+import type { BoardRevision } from "../api/board-events";
 import { useBoardPages } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { IssueDetail } from "./IssueDetail";
 
 interface BoardProps {
   api: BoardClient;
-  revision: number;
+  revisionFor: BoardRevision;
 }
 
 type Surface =
@@ -86,7 +87,7 @@ interface IssuesProps extends BoardProps {
 
 function IssueBoard({
   api,
-  revision,
+  revisionFor,
   filters,
   setFilters,
   layout,
@@ -97,7 +98,7 @@ function IssueBoard({
     (cursor: string | undefined, signal: AbortSignal) => api.listTeams(cursor, signal),
     [api],
   );
-  const teams = useBoardPages(loadTeams, revision, { all: true });
+  const teams = useBoardPages(loadTeams, revisionFor("teams"), { all: true });
 
   return (
     <section aria-label="Issues">
@@ -123,7 +124,7 @@ function IssueBoard({
           <LabelFilter
             key={filters.team}
             api={api}
-            revision={revision}
+            revisionFor={revisionFor}
             teamId={filters.team}
             value={filters.label}
             onChange={(label) => setFilters({ ...filters, label })}
@@ -147,7 +148,7 @@ function IssueBoard({
       <IssueResults
         key={JSON.stringify(filters)}
         api={api}
-        revision={revision}
+        revisionFor={revisionFor}
         filters={filters}
         teams={teams.data?.rows ?? []}
         layout={layout}
@@ -159,7 +160,7 @@ function IssueBoard({
 
 function LabelFilter({
   api,
-  revision,
+  revisionFor,
   teamId,
   value,
   onChange,
@@ -168,7 +169,7 @@ function LabelFilter({
     (cursor: string | undefined, signal: AbortSignal) => api.listLabels(teamId, cursor, signal),
     [api, teamId],
   );
-  const labels = useBoardPages(load, revision, { all: true });
+  const labels = useBoardPages(load, revisionFor(`labels:${teamId}`), { all: true });
   return (
     <>
       <label>
@@ -189,7 +190,7 @@ function LabelFilter({
 
 function IssueResults({
   api,
-  revision,
+  revisionFor,
   filters,
   teams,
   layout,
@@ -208,7 +209,10 @@ function IssueResults({
       ),
     [api, team, label],
   );
-  const issues = useBoardPages(load, revision);
+  const issues = useBoardPages(
+    load,
+    revisionFor("issues") + revisionFor(`issues:${team || "all"}`),
+  );
   const visibleTeams = team === "" ? teams : teams.filter((entry) => entry.id === team);
   const statusIds = new Set(visibleTeams.flatMap((entry) => entry.statuses.map(({ id }) => id)));
   const entries = issues.data?.rows ?? [];
@@ -271,14 +275,14 @@ function IssueList({ issues, onIssue }: { issues: BoardIssue[]; onIssue: (id: st
 
 function Inbox({
   api,
-  revision,
+  revisionFor,
   onMention,
 }: BoardProps & { onMention: (issueId: string, commentId: string | null) => void }) {
   const load = useCallback(
     (cursor: string | undefined, signal: AbortSignal) => api.listInbox(cursor, signal),
     [api],
   );
-  const inbox = useBoardPages(load, revision);
+  const inbox = useBoardPages(load, revisionFor("inbox"));
 
   return (
     <section aria-label="Inbox">
