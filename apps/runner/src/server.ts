@@ -266,7 +266,10 @@ export function createRunnerHandler({
       case "/v1/workspaces/prepare": {
         const branch = requiredString(data.branch);
         const start = requiredString(data.start);
-        return queue(issueId, () => workspaces.prepareBranch({ issueId, branch, start }));
+        return queue(issueId, () => {
+          tracker.requireWorkspaceAdmission(work);
+          return workspaces.prepareBranch({ issueId, branch, start });
+        });
       }
       case "/v1/workspaces/status":
         return queue(issueId, () => workspaces.status(issueId));
@@ -285,16 +288,18 @@ export function createRunnerHandler({
           commits: await workspaces.commitsSince(issueId, base),
         }));
       }
-      case "/v1/workspaces/remove":
+      case "/v1/workspaces/remove": {
+        const generation = optionalString(data.generation);
         requireNotRemoving(issueId);
         removing.add(issueId);
         return queue(issueId, async () => {
-          await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId));
-          await workspaces.remove(issueId);
+          await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId, generation));
+          await workspaces.remove(issueId, generation);
           return {};
         }).finally(() => {
           removing.delete(issueId);
         });
+      }
       case "/v1/sessions/stop": {
         const session = sessionId(data.sessionId);
         return queue(issueId, () => tracker.stopAll(session, work));

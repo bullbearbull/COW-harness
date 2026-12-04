@@ -39,4 +39,9 @@ export { startRunner } from "./main.js";
 export { resolveInside } from "./paths.js";
 export { ProcessTracker } from "./processes.js";
 export { createRunnerHandler, type RunnerHandlerOptions, type RunnerTool } from "./server.js";
-export { Workspaces, type WorkspacesOptions, type WorktreeStatus } from "./workspaces.js";
+export {
+  type PreparedWorktree,
+  Workspaces,
+  type WorkspacesOptions,
+  type WorktreeStatus,
+} from "./workspaces.js";

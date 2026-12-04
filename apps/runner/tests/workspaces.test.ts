@@ -1,7 +1,7 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { gitCommit, gitDiff, gitLog, gitStatus } from "../src/index.js";
+import { gitCommit, gitDiff, gitLog, gitStatus, Workspaces } from "../src/index.js";
 import { git, makeFixture } from "./fixture.js";
 
 it("creates an isolated bare repository and prevents format or identifier mismatches", async () => {
@@ -19,7 +19,12 @@ it("creates an isolated bare repository and prevents format or identifier mismat
 it("checks out a branch, reuses it and moves clean worktrees to planned commits", async () => {
   const { ws, issueId, branch, first, second } = await makeFixture();
   const start = await ws.prepareBranch({ issueId, branch, start: first });
-  expect(start).toEqual({ path: ws.worktreePath(issueId), head: first, created: true });
+  expect(start).toEqual({
+    path: ws.worktreePath(issueId),
+    head: first,
+    created: true,
+    generation: expect.any(String),
+  });
   expect(await ws.prepareBranch({ issueId, branch, start: first })).toMatchObject({
     head: first,
     created: false,
@@ -41,6 +46,38 @@ it("checks out a branch, reuses it and moves clean worktrees to planned commits"
   await expect(ws.prepareBranch({ issueId, branch, start: "f".repeat(40) })).rejects.toMatchObject({
     error: { code: "not_found", message: "The start commit is not in the workspace repository." },
   });
+});
+
+it("stores a new generation on every successful prepare outside its worktree", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const prepared = await ws.prepareBranch({ issueId, branch, start: first });
+  const marker = path.join(path.dirname(repo), ".workspace-generation");
+  expect(await readFile(marker, "utf8")).toBe(`${prepared.generation}\n`);
+  expect(git(prepared.path, "status", "--porcelain")).toBe("");
+  const restarted = new Workspaces({ root: path.resolve(path.dirname(repo), "../..") });
+  await expect(restarted.workspaceForRemoval(issueId, prepared.generation)).resolves.toBe(
+    prepared.path,
+  );
+  const reused = await restarted.prepareBranch({ issueId, branch, start: first });
+  expect(reused.created).toBe(false);
+  expect(reused.generation).not.toBe(prepared.generation);
+  await expect(ws.remove(issueId, prepared.generation)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(ws.status(issueId)).resolves.toMatchObject({ head: first });
+  await expect(ws.remove(issueId, reused.generation)).resolves.toBeUndefined();
+});
+
+it("does not move a worktree until it can record the replacement generation", async () => {
+  const { ws, issueId, branch, repo, first, second } = await makeFixture();
+  await ws.prepareBranch({ issueId, branch, start: first });
+  const marker = path.join(path.dirname(repo), ".workspace-generation");
+  await rm(marker);
+  await mkdir(marker);
+  await expect(ws.prepareBranch({ issueId, branch, start: second })).rejects.toMatchObject({
+    error: { code: "upstream", message: "The workspace generation could not be saved." },
+  });
+  await expect(ws.status(issueId)).resolves.toMatchObject({ head: first });
 });
 
 it("supports existing branch references even when no worktree exists yet", async () => {

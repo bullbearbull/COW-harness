@@ -1,13 +1,23 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
+import { isGeneration, validateGeneration } from "./generation.js";
 
 export interface WorkspacesOptions {
   root: string;
   git?: string;
   identity?: { name: string; email: string };
+}
+
+export interface PreparedWorktree {
+  path: string;
+  head: string;
+  created: boolean;
+  generation: string;
 }
 
 export interface WorktreeStatus {
@@ -275,11 +285,70 @@ export class Workspaces {
     throw new RunnerError("not_found", message);
   }
 
-  async prepareBranch(input: { issueId: string; branch: string; start: string }): Promise<{
-    path: string;
-    head: string;
-    created: boolean;
-  }> {
+  private generationMarker(issueId: string): string {
+    return path.join(this.issuePath(issueId), ".workspace-generation");
+  }
+
+  private async readGeneration(issueId: string): Promise<string | undefined> {
+    try {
+      const marker = await open(
+        this.generationMarker(issueId),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const info = await marker.stat();
+        if (!info.isFile() || info.size !== 37)
+          throw new RunnerError("conflict", "The workspace generation could not be verified.");
+        const data = Buffer.alloc(38);
+        const { bytesRead } = await marker.read(data, 0, data.length, 0);
+        const raw = data.subarray(0, bytesRead).toString("utf8");
+        if (bytesRead !== 37 || !raw.endsWith("\n") || !isGeneration(raw.slice(0, -1)))
+          throw new RunnerError("conflict", "The workspace generation could not be verified.");
+        return raw.slice(0, -1);
+      } finally {
+        await marker.close();
+      }
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return undefined;
+      throw new RunnerError("conflict", "The workspace generation could not be verified.");
+    }
+  }
+
+  private async saveGeneration(issueId: string): Promise<string> {
+    const generation = randomUUID();
+    const target = this.generationMarker(issueId);
+    const pending = `${target}.${generation}.tmp`;
+    let created = false;
+    try {
+      const file = await open(pending, "wx", 0o600);
+      created = true;
+      try {
+        await file.writeFile(`${generation}\n`);
+      } finally {
+        await file.close();
+      }
+      await rename(pending, target);
+    } catch {
+      throw new RunnerError("upstream", "The workspace generation could not be saved.");
+    } finally {
+      if (created) await rm(pending, { force: true }).catch(() => {});
+    }
+    return generation;
+  }
+
+  private async verifyGeneration(issueId: string, expected: string): Promise<void> {
+    if ((await this.readGeneration(issueId)) !== expected)
+      throw new RunnerError(
+        "conflict",
+        "The workspace generation has changed; nothing was removed.",
+      );
+  }
+
+  async prepareBranch(input: {
+    issueId: string;
+    branch: string;
+    start: string;
+  }): Promise<PreparedWorktree> {
     const { issueId, branch, start } = input;
     validateBranch(branch);
     await this.requireCommit(
@@ -300,10 +369,13 @@ export class Workspaces {
       if (!current.clean) {
         throw new RunnerError("conflict", "The worktree has uncommitted changes.");
       }
+      // Invalidate stale removals before any Git mutation, even if that
+      // mutation later fails or its response is lost.
+      const generation = await this.saveGeneration(issueId);
       if (current.head !== start) {
         await this.runWorktreeGit(issueId, ["reset", "--hard", start]);
       }
-      return { path: work, head: start, created: false };
+      return { path: work, head: start, created: false, generation };
     }
 
     const ref = `refs/heads/${branch}`;
@@ -312,13 +384,14 @@ export class Workspaces {
       "--format=%(refname)",
       ref,
     ]);
+    const generation = await this.saveGeneration(issueId);
     if (refs.toString().split("\n").includes(ref)) {
       await this.git(issueId, repo, ["branch", "-f", branch, start]);
       await this.git(issueId, repo, ["worktree", "add", work, branch]);
     } else {
       await this.git(issueId, repo, ["worktree", "add", "-b", branch, work, start]);
     }
-    return { path: work, head: start, created: true };
+    return { path: work, head: start, created: true, generation };
   }
 
   async status(issueId: string): Promise<WorktreeStatus> {
@@ -356,16 +429,22 @@ export class Workspaces {
     return parseLog(stdout);
   }
 
-  async workspaceForRemoval(issueId: string): Promise<string> {
+  async workspaceForRemoval(issueId: string, generation?: string): Promise<string> {
     const worktree = this.worktreePath(issueId);
+    if (generation !== undefined) validateGeneration(generation);
     // Refuse linked issue paths before any process discovery follows a cwd.
-    if (await this.checkedIssue(issueId)) await exists(worktree);
+    if (await this.checkedIssue(issueId)) {
+      if (generation !== undefined) await this.verifyGeneration(issueId, generation);
+      await exists(worktree);
+    }
     return worktree;
   }
 
-  async remove(issueId: string): Promise<void> {
+  async remove(issueId: string, generation?: string): Promise<void> {
     const target = this.issuePath(issueId);
+    if (generation !== undefined) validateGeneration(generation);
     if (!(await this.checkedIssue(issueId))) return;
+    if (generation !== undefined) await this.verifyGeneration(issueId, generation);
     const repo = this.repoPath(issueId);
     if (await exists(repo)) {
       try {
