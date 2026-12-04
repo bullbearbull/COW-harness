@@ -624,7 +624,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         // 05 §5: starting a session moves a waiting issue to In Progress.
         const status = board.getStatus(row.id, issue.statusId);
         if (status?.type === "backlog" || status?.type === "unstarted") {
-          const started = board.statusOfType(row.id, "started");
+          const started = board.statusOfType(row.id, "started", issue.teamId ?? undefined);
           if (started !== undefined) patch.statusId = started.id;
         }
         board.updateIssue(issue.id, patch, changeMeta);

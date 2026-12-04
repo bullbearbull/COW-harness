@@ -71,6 +71,13 @@ function sseReader(response: Response) {
 }
 
 describe("HTTP API", () => {
+  it("reports health without requiring an authorization header", async () => {
+    const app = api(setup());
+    const response = await app.request("/api/health");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
   it("needs a person's token", async () => {
     const s = setup();
     const app = api(s);
