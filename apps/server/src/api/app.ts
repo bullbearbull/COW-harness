@@ -41,8 +41,8 @@ type Env = { Variables: { personId: string } };
 /**
  * 05 §6. The HTTP API for people: project chat, threads and their cards,
  * answering a card, and the event stream (Server-Sent Events, resumable with
- * `Last-Event-ID`). Every request needs a person's bearer token; what the
- * request does is then `principal` (02 §4).
+ * `Last-Event-ID`). The health probe is public; all other API routes need a
+ * person's bearer token and run as `principal` (02 §4).
  */
 export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
   const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
@@ -59,6 +59,8 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
       500,
     );
   });
+
+  app.get("/api/health", (c) => c.json({ ok: true }, 200));
 
   app.use("/api/*", async (c, next) => {
     const header = c.req.header("Authorization") ?? "";
