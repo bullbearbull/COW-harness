@@ -1,0 +1,304 @@
+// P5: boundary check. Text that leaves for the repository host must not carry
+// board references, internal names, person names, schedules or signatures.
+
+import type { PolicyDenial } from "./result.js";
+
+export type BoundaryCategory =
+  | "board_ref"
+  | "internal_name"
+  | "person_name"
+  | "unknown_name"
+  | "mention"
+  | "schedule"
+  | "signature";
+
+/** Categories a project turns on or off; `unknown_name` follows `person_name`. */
+export type ToggleCategory = Exclude<BoundaryCategory, "unknown_name">;
+
+export type OutboundKind = "pr_title" | "pr_body" | "pr_comment" | "commit_message" | "branch_name";
+
+export interface BoundaryConfig {
+  enabled: Record<ToggleCategory, boolean>;
+  issueKeyPrefixes: string[];
+  boardUrls: string[];
+  internalNames: string[];
+  personNames: string[];
+  allowedSnippets: string[];
+}
+
+/** 02 §4 R2: only names and mentions are on by default. */
+export const DEFAULT_BOUNDARY_ENABLED: Record<ToggleCategory, boolean> = {
+  person_name: true,
+  mention: true,
+  internal_name: true,
+  board_ref: false,
+  schedule: false,
+  signature: false,
+};
+
+/** 06 §4. A name detector returns the ranges of name candidates it found. */
+export type NameDetector = (text: string) => { start: number; end: number }[];
+
+export interface BoundaryFinding {
+  category: BoundaryCategory;
+  start: number;
+  end: number;
+  line: number;
+}
+
+/** Calendar and deadline words that should stay on the board. */
+export const SCHEDULE_PATTERNS: readonly RegExp[] = [
+  /\d{4}-\d{2}-\d{2}/g,
+  /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?!\d)/gi,
+  /\bQ[1-4] ?\d{4}\b/gi,
+  /\d{1,2}월 \d{1,2}일/g,
+  /\b(?:deadline|ETA|tomorrow|next week|next month)\b/gi,
+  /(?:마감|내일|다음 주|다음 달)/g,
+];
+
+const MENTION = /@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g;
+const CODE_FENCE_LINE = /^\s*```/;
+const INLINE_CODE = /`[^`]*`/g;
+const ASCII_NAME = /^[A-Za-z0-9 .-]+$/;
+const LATIN_ALNUM = /^[A-Za-z0-9]$/;
+const SIGNATURE_LINE_PATTERNS: readonly RegExp[] = [
+  /^(?:—|–|--)\s*\S/,
+  /^Signed-off-by:/i,
+  /^Co-authored-by:/i,
+  /^(?:Regards,|Best regards,|Thanks,|Cheers,)$/i,
+];
+
+type Range = { start: number; end: number };
+
+function overlaps(a: Range, b: Range): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+/** Line numbers of the lines that sit between ``` fences. */
+function codeFenceLines(text: string): number[] {
+  const lines = text.split("\n");
+  const inside: number[] = [];
+  let open = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (CODE_FENCE_LINE.test(line)) {
+      open = !open;
+      inside.push(index + 1);
+      continue;
+    }
+    if (open) inside.push(index + 1);
+  }
+  return inside;
+}
+
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === "\n") starts.push(index + 1);
+  }
+  return starts;
+}
+
+function lineAt(starts: number[], position: number): number {
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if ((starts[middle] ?? 0) <= position) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
+}
+
+function findNames(
+  text: string,
+  names: string[],
+  category: "internal_name" | "person_name",
+): BoundaryFinding[] {
+  const findings: BoundaryFinding[] = [];
+  const lower = text.toLowerCase();
+  for (const raw of names) {
+    const name = raw.normalize("NFC").toLowerCase();
+    if (name.length === 0) continue;
+    const asciiOnly = ASCII_NAME.test(name);
+    let from = 0;
+    for (;;) {
+      const start = lower.indexOf(name, from);
+      if (start === -1) break;
+      from = start + 1;
+      const end = start + name.length;
+      if (asciiOnly) {
+        const before = start === 0 ? "" : (text[start - 1] ?? "");
+        const after = end >= text.length ? "" : (text[end] ?? "");
+        if (LATIN_ALNUM.test(before) || LATIN_ALNUM.test(after)) continue;
+      }
+      findings.push({ category, start, end, line: 1 });
+    }
+  }
+  return findings;
+}
+
+function findMentions(text: string): Range[] {
+  const fenced = new Set(codeFenceLines(text));
+  const starts = lineStarts(text);
+  const inCode = new Set<number>();
+
+  for (let index = 0; index < text.length; index += 1) {
+    if (fenced.has(lineAt(starts, index))) inCode.add(index);
+  }
+  for (const match of text.matchAll(INLINE_CODE)) {
+    const from = match.index ?? 0;
+    for (let index = from; index < from + match[0].length; index += 1) inCode.add(index);
+  }
+
+  const ranges: Range[] = [];
+  for (const match of text.matchAll(MENTION)) {
+    const at = match.index ?? 0;
+    const before = at === 0 ? "" : (text[at - 1] ?? "");
+    if (before !== "" && /[A-Za-z0-9_.@/-]/.test(before)) continue;
+    if (inCode.has(at)) continue;
+    ranges.push({ start: at, end: at + match[0].length });
+  }
+  return ranges;
+}
+
+function findBoardRefs(text: string, config: BoundaryConfig): Range[] {
+  const ranges: Range[] = [];
+  for (const prefix of config.issueKeyPrefixes) {
+    const key = prefix.trim();
+    if (key.length === 0) continue;
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(?<![A-Za-z0-9])${escaped}-\\d+(?![0-9])`, "gi");
+    for (const match of text.matchAll(pattern)) {
+      const at = match.index ?? 0;
+      ranges.push({ start: at, end: at + match[0].length });
+    }
+  }
+  for (const url of config.boardUrls) {
+    const entry = url.trim().toLowerCase();
+    if (entry.length === 0) continue;
+    const lower = text.toLowerCase();
+    let from = 0;
+    for (;;) {
+      const at = lower.indexOf(entry, from);
+      if (at === -1) break;
+      from = at + 1;
+      ranges.push({ start: at, end: at + entry.length });
+    }
+  }
+  return ranges;
+}
+
+function findSchedules(text: string): Range[] {
+  const ranges: Range[] = [];
+  for (const pattern of SCHEDULE_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      const at = match.index ?? 0;
+      ranges.push({ start: at, end: at + match[0].length });
+    }
+  }
+  return ranges;
+}
+
+function findSignatures(text: string): Range[] {
+  const ranges: Range[] = [];
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed !== "" && SIGNATURE_LINE_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      ranges.push({ start: offset, end: offset + line.length });
+    } else if (/^-- ?$/.test(line)) {
+      ranges.push({ start: offset, end: offset + line.length });
+    }
+    offset += line.length + 1;
+  }
+  return ranges;
+}
+
+/**
+ * 02 §4 P5. Checks one piece of outbound text. Offsets and lines refer to the
+ * NFC-normalized text with allowed snippets blanked out.
+ */
+export function checkBoundary(
+  text: string,
+  kind: OutboundKind,
+  config: BoundaryConfig,
+  detector?: NameDetector,
+): { ok: true } | { ok: false; findings: BoundaryFinding[]; denial: PolicyDenial } {
+  const normalized = text.normalize("NFC");
+  let transformed = normalized;
+  for (const snippet of config.allowedSnippets) {
+    const target = snippet.normalize("NFC");
+    if (target.length === 0) continue;
+    transformed = transformed.split(target).join(" ".repeat(target.length));
+  }
+
+  const enabled = config.enabled;
+  const findings: BoundaryFinding[] = [];
+
+  if (enabled.internal_name) {
+    findings.push(...findNames(transformed, config.internalNames, "internal_name"));
+  }
+  if (enabled.person_name) {
+    findings.push(...findNames(transformed, config.personNames, "person_name"));
+  }
+  if (enabled.board_ref) {
+    for (const range of findBoardRefs(transformed, config)) {
+      findings.push({ category: "board_ref", ...range, line: 1 });
+    }
+  }
+  if (enabled.mention) {
+    for (const range of findMentions(transformed)) {
+      findings.push({ category: "mention", ...range, line: 1 });
+    }
+  }
+  if (enabled.schedule) {
+    for (const range of findSchedules(transformed)) {
+      findings.push({ category: "schedule", ...range, line: 1 });
+    }
+  }
+  if (enabled.signature) {
+    for (const range of findSignatures(transformed)) {
+      findings.push({ category: "signature", ...range, line: 1 });
+    }
+  }
+
+  if (enabled.person_name && detector !== undefined) {
+    const known = findings.filter(
+      (finding) => finding.category === "person_name" || finding.category === "internal_name",
+    );
+    for (const candidate of detector(transformed)) {
+      const start = Math.max(0, Math.min(candidate.start, transformed.length));
+      const end = Math.max(start, Math.min(candidate.end, transformed.length));
+      if (end <= start) continue;
+      const range = { start, end };
+      if (known.some((finding) => overlaps(range, finding))) continue;
+      findings.push({ category: "unknown_name", ...range, line: 1 });
+    }
+  }
+
+  const starts = lineStarts(transformed);
+  for (const finding of findings) finding.line = lineAt(starts, finding.start);
+  findings.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (findings.length === 0) return { ok: true };
+
+  const line = findings[0]?.line ?? 1;
+  const category = findings[0]?.category ?? "unknown_name";
+  const message =
+    kind === "branch_name"
+      ? `The branch name contains a forbidden ${category} on line ${line}.`
+      : `The text contains a forbidden ${category} on line ${line}.`;
+
+  return {
+    ok: false,
+    findings,
+    denial: {
+      ok: false,
+      rule: "P5",
+      code: kind === "branch_name" ? "invalid_input" : "forbidden",
+      message,
+      retryable: false,
+    },
+  };
+}

@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  checkSecrets,
+  ENTROPY_BASE64_MIN_LENGTH,
+  ENTROPY_BASE64_THRESHOLD,
+  ENTROPY_HEX_MIN_LENGTH,
+  ENTROPY_HEX_THRESHOLD,
+  redactSecrets,
+  scanSecrets,
+} from "../src/index.js";
+
+// Fake values are built by concatenation so that no scanner, hook or reviewer
+// mistakes them for live credentials.
+// biome-ignore-start lint/style/useTemplate: concatenation keeps each fake value out of plain text.
+const GITHUB_TOKEN = "ghp" + "_" + "a1B2".repeat(9);
+const GITHUB_PAT = "github" + "_pat_" + "Ab1".repeat(8);
+const ANTHROPIC_KEY = "sk-ant-" + "api03-abcDEF123456789012345";
+const OPENAI_KEY = "sk-proj-" + "abcDEF1234567890abcdefGHIJ";
+const AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP";
+const SLACK_TOKEN = "xo" + "xb-" + "1234567890-abcdef";
+const GOOGLE_KEY = "AIza" + "ZXhhbXBsZS1nb29nbGUtYXBpLWtleS1wbGFjZWhvbGRlcg";
+const LINEAR_KEY = "lin" + "_api_" + "Ab1".repeat(11);
+// biome-ignore-end lint/style/useTemplate: end of fake values.
+const PRIVATE_KEY = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----";
+const JWT = [
+  "eyJ" + "hbGciOiJIUzI1NiJ9",
+  "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+  "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+].join(".");
+const URL_CREDENTIAL = "https://user:" + "hunter2pass" + "@example.test/repo";
+const ASSIGNMENT = "password=" + "abc12345XYZ";
+const HIGH_ENTROPY = "Xk9mP2vQ8nR4tW7yZ1bC5dF3gH6jK0";
+const HEX_40 = "0123456789abcdef0123456789abcdef01234567";
+const HEX_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+describe("scanSecrets formats", () => {
+  const cases: [string, string][] = [
+    ["github_token", GITHUB_TOKEN],
+    ["github_token", GITHUB_PAT],
+    ["anthropic_key", ANTHROPIC_KEY],
+    ["openai_key", OPENAI_KEY],
+    ["aws_access_key", AWS_KEY],
+    ["slack_token", SLACK_TOKEN],
+    ["google_api_key", GOOGLE_KEY],
+    ["linear_api_key", LINEAR_KEY],
+    ["private_key", PRIVATE_KEY],
+    ["jwt", JWT],
+    ["url_credentials", URL_CREDENTIAL],
+    ["assignment", ASSIGNMENT],
+    ["high_entropy", HIGH_ENTROPY],
+  ];
+
+  it.each(cases)("finds %s", (kind, text) => {
+    expect(scanSecrets(text).map((finding) => finding.kind)).toContain(kind);
+  });
+
+  it("denies with rule P6 and the finding only", () => {
+    const result = checkSecrets(`token is ${GITHUB_TOKEN} here`);
+    expect(result).toMatchObject({
+      ok: false,
+      denial: { rule: "P6", code: "forbidden", retryable: false },
+    });
+    if (result.ok) throw new Error("expected a denial");
+    expect(result.denial.message).not.toContain(GITHUB_TOKEN);
+    expect(result.denial.message).toMatch(/line 1/);
+  });
+
+  it("passes text with no secret", () => {
+    expect(checkSecrets("fix the parser and add tests")).toEqual({ ok: true });
+    expect(scanSecrets("fix the parser and add tests")).toEqual([]);
+  });
+
+  it("exports the entropy constants", () => {
+    expect(ENTROPY_BASE64_MIN_LENGTH).toBe(20);
+    expect(ENTROPY_BASE64_THRESHOLD).toBe(4.5);
+    expect(ENTROPY_HEX_MIN_LENGTH).toBe(32);
+    expect(ENTROPY_HEX_THRESHOLD).toBe(3.0);
+  });
+});
+
+describe("scanSecrets assignments", () => {
+  it("ignores a variable reference", () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal placeholder is the point.
+    expect(scanSecrets("password=${DB_PASS}")).toEqual([]);
+  });
+
+  it("ignores a value that has only letters or only digits", () => {
+    expect(scanSecrets("token=abcdefghijklmnop")).toEqual([]);
+    expect(scanSecrets("token=1234567890123456")).toEqual([]);
+  });
+
+  it("ignores dotted code after a key", () => {
+    expect(scanSecrets("token: options.value")).toEqual([]);
+  });
+
+  it("finds a quoted value", () => {
+    expect(scanSecrets("  api_key: 'a1B2c3D4e5F6g7H8'")[0]?.kind).toBe("assignment");
+  });
+});
+
+describe("scanSecrets high entropy exclusions", () => {
+  it("lets git shas through", () => {
+    expect(scanSecrets(HEX_40)).toEqual([]);
+    expect(scanSecrets(HEX_64)).toEqual([]);
+  });
+
+  it("lets a protocol id through", () => {
+    expect(scanSecrets("prj_01JF3Q2A4B5C6D7E8F9G0H1J2K")).toEqual([]);
+  });
+
+  it("lets an integrity value through", () => {
+    expect(scanSecrets("sha512-" + "Ab1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX")).toEqual([]);
+  });
+
+  it("lets a UUID through", () => {
+    expect(scanSecrets("550e8400-e29b-41d4-a716-446655440000")).toEqual([]);
+  });
+
+  it("lets a lowercase-only alphabet string through", () => {
+    expect(scanSecrets("abcdefghijklmnopqrstuvwxyz")).toEqual([]);
+  });
+
+  it("lets a sha in a repository blob path through", () => {
+    const url = `https://github.com/org/repo/blob/${HEX_40}/packages/a/src/b.ts`;
+    expect(scanSecrets(url)).toEqual([]);
+  });
+
+  it("still finds a secret in the query string of a URL", () => {
+    expect(scanSecrets(`https://example.test/cb?token=${HIGH_ENTROPY}`)[0]?.kind).toBe(
+      "assignment",
+    );
+  });
+
+  it("finds a hex value that is not a sha and is random enough", () => {
+    const hex = "a3f5c91e7b2d4860f1e9a4c7b3d82f60";
+    expect(scanSecrets(hex)[0]?.kind).toBe("high_entropy");
+  });
+});
+
+describe("scanSecrets ordering and redaction", () => {
+  it("sorts by start and drops later overlaps", () => {
+    const text = `${GITHUB_TOKEN} and ${ANTHROPIC_KEY}`;
+    const findings = scanSecrets(text);
+    expect(findings).toHaveLength(2);
+    expect(findings[0]?.start).toBeLessThan(findings[1]?.start ?? 0);
+  });
+
+  it("reports the line of each finding", () => {
+    const findings = scanSecrets(`first\nsecond ${AWS_KEY}\n`);
+    expect(findings[0]?.line).toBe(2);
+  });
+
+  it("replaces values with <SECRET> and keeps no original value", () => {
+    const text = `a=${GITHUB_TOKEN}\nb=${AWS_KEY}\nc: ${HIGH_ENTROPY}`;
+    const result = redactSecrets(text);
+    expect(result.text).toBe("a=<SECRET>\nb=<SECRET>\nc: <SECRET>");
+    for (const value of [GITHUB_TOKEN, AWS_KEY, HIGH_ENTROPY]) {
+      expect(result.text).not.toContain(value);
+    }
+  });
+
+  it("keeps findings free of values", () => {
+    const text = `x ${GITHUB_TOKEN}`;
+    const result = checkSecrets(text);
+    if (result.ok) throw new Error("expected a denial");
+    const serialized = JSON.stringify(result.findings) + result.denial.message;
+    expect(serialized).not.toContain(GITHUB_TOKEN);
+  });
+});

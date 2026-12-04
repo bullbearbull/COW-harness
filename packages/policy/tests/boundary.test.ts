@@ -1,0 +1,319 @@
+import { describe, expect, it } from "vitest";
+
+import type { BoundaryConfig, NameDetector } from "../src/index.js";
+import { checkBoundary, DEFAULT_BOUNDARY_ENABLED, SCHEDULE_PATTERNS } from "../src/index.js";
+
+function config(overrides: Partial<BoundaryConfig> = {}): BoundaryConfig {
+  return {
+    enabled: DEFAULT_BOUNDARY_ENABLED,
+    issueKeyPrefixes: ["app"],
+    boardUrls: ["https://board.example.test/"],
+    internalNames: ["Acme Internal", "Widget"],
+    personNames: ["Jane Roe", "Hong Gil Dong", "Al", "홍길동"],
+    allowedSnippets: [],
+    ...overrides,
+  };
+}
+
+function allEnabled(overrides: Partial<BoundaryConfig> = {}): BoundaryConfig {
+  return config({
+    enabled: { ...DEFAULT_BOUNDARY_ENABLED, board_ref: true, schedule: true, signature: true },
+    ...overrides,
+  });
+}
+
+function categories(text: string, cfg: BoundaryConfig, detector?: NameDetector): string[] {
+  const result = checkBoundary(text, "pr_body", cfg, detector);
+  return result.ok ? [] : result.findings.map((finding) => finding.category);
+}
+
+describe("defaults", () => {
+  it("enables only names and mentions", () => {
+    expect(DEFAULT_BOUNDARY_ENABLED).toEqual({
+      person_name: true,
+      mention: true,
+      internal_name: true,
+      board_ref: false,
+      schedule: false,
+      signature: false,
+    });
+  });
+
+  it("lets board references, schedules and signatures through by default", () => {
+    for (const text of [
+      "fixes APP-12",
+      "https://board.example.test/issue/9",
+      "ship on 2026-03-09",
+      "next week",
+      "-- \nbody",
+    ]) {
+      expect(checkBoundary(text, "pr_body", config())).toEqual({ ok: true });
+    }
+  });
+});
+
+describe("person_name", () => {
+  it("denies a listed person name", () => {
+    expect(checkBoundary("Jane Roe opened it", "pr_body", config())).toMatchObject({
+      ok: false,
+      denial: { rule: "P5", code: "forbidden", retryable: false },
+    });
+  });
+
+  it("passes text without names", () => {
+    expect(checkBoundary("The Worker opened a pull request", "pr_body", config())).toEqual({
+      ok: true,
+    });
+  });
+
+  it("matches case-insensitively", () => {
+    expect(categories("jane roe wrote it", config())).toEqual(["person_name"]);
+  });
+
+  it("does not match an ASCII name inside a longer word", () => {
+    expect(categories("Also fine", config())).toEqual([]);
+    expect(categories("Petals fall", config())).toEqual([]);
+    expect(categories("Ask Al something", config())).toEqual(["person_name"]);
+  });
+
+  it("matches a Korean name with a trailing particle", () => {
+    expect(categories("홍길동님이 고쳤다", config())).toEqual(["person_name"]);
+  });
+
+  it("ignores empty list entries", () => {
+    expect(
+      categories("anything at all", config({ personNames: [""], internalNames: [""] })),
+    ).toEqual([]);
+  });
+});
+
+describe("internal_name", () => {
+  it("denies a listed internal name", () => {
+    expect(categories("Deploy Acme Internal now", config())).toEqual(["internal_name"]);
+  });
+
+  it("passes when the toggle is off", () => {
+    const off = config({ enabled: { ...DEFAULT_BOUNDARY_ENABLED, internal_name: false } });
+    expect(categories("Deploy Acme Internal now", off)).toEqual([]);
+  });
+});
+
+describe("mention", () => {
+  it("denies an @name outside code", () => {
+    expect(checkBoundary("cc @someone please", "pr_body", config())).toMatchObject({
+      ok: false,
+      denial: { code: "forbidden" },
+    });
+  });
+
+  it("denies @scope/name outside code", () => {
+    expect(categories("use @types/express here", config())).toEqual(["mention"]);
+  });
+
+  it("denies a mention at the start of a line", () => {
+    expect(categories("@someone opened it", config())).toEqual(["mention"]);
+  });
+
+  it("passes an email address", () => {
+    expect(checkBoundary("mail user@example.com", "pr_body", config())).toEqual({ ok: true });
+  });
+
+  it("passes inline code", () => {
+    expect(checkBoundary("install `@types/node` first", "pr_body", config())).toEqual({ ok: true });
+  });
+
+  it("passes a mention inside a code fence", () => {
+    expect(checkBoundary("```\n@x\n```", "pr_body", config())).toEqual({ ok: true });
+    expect(
+      checkBoundary("intro\n```ts\nexport const a = '@x';\n```\nafter", "commit_message", config()),
+    ).toEqual({ ok: true });
+  });
+
+  it("denies a mention after a closed fence", () => {
+    expect(categories("```\ncode\n```\nping @someone", config())).toEqual(["mention"]);
+  });
+
+  it("applies to branch names and commit messages", () => {
+    for (const kind of ["branch_name", "commit_message"] as const) {
+      expect(checkBoundary("feat @someone", kind, config())).toMatchObject({ ok: false });
+    }
+  });
+});
+
+describe("board_ref", () => {
+  it("denies issue keys case-insensitively", () => {
+    expect(categories("fixes APP-12", allEnabled())).toEqual(["board_ref"]);
+    expect(categories("fixes app-12", allEnabled())).toEqual(["board_ref"]);
+  });
+
+  it("denies a branch name that carries the issue key", () => {
+    expect(checkBoundary("feat-app-12", "branch_name", allEnabled())).toMatchObject({
+      ok: false,
+      denial: { code: "invalid_input" },
+    });
+  });
+
+  it("denies a board URL", () => {
+    expect(categories("see https://board.example.test/issue/12", allEnabled())).toEqual([
+      "board_ref",
+    ]);
+  });
+
+  it("passes text without board references", () => {
+    expect(checkBoundary("fixes the parser", "pr_body", allEnabled())).toEqual({ ok: true });
+  });
+});
+
+describe("schedule", () => {
+  const samples = [
+    "on 2026-03-09",
+    "on Mar 9",
+    "on September 2",
+    "in Q3 2026",
+    "3월 9일 배포",
+    "deadline soon",
+    "see ETA",
+    "tomorrow",
+    "next week",
+    "next month",
+    "마감",
+    "내일",
+    "다음 주",
+    "다음 달",
+  ];
+
+  it("denies every schedule shape", () => {
+    for (const text of samples) expect(categories(text, allEnabled())).toContain("schedule");
+  });
+
+  it("exports the patterns", () => {
+    expect(SCHEDULE_PATTERNS.length).toBeGreaterThan(0);
+    expect(SCHEDULE_PATTERNS.every((pattern) => pattern instanceof RegExp)).toBe(true);
+  });
+
+  it("passes ordinary text", () => {
+    expect(checkBoundary("fix the parser and add tests", "pr_body", allEnabled())).toEqual({
+      ok: true,
+    });
+  });
+});
+
+describe("signature", () => {
+  const samples = [
+    "-- \nbody",
+    "text\n-- ",
+    "text\n— sent from a phone",
+    "text\n– dash",
+    "text\n-- two dashes",
+    "text\nSigned-off-by: A",
+    "text\nsigned-off-by: A",
+    "text\nCo-authored-by: A",
+    "text\nRegards,",
+    "text\nBest regards,",
+    "text\nThanks,",
+    "text\nCheers,",
+  ];
+
+  it("denies every signature shape", () => {
+    for (const text of samples) expect(categories(text, allEnabled())).toContain("signature");
+  });
+
+  it("passes text with dashes inside a line", () => {
+    expect(checkBoundary("use a --flag or a -x flag", "pr_body", allEnabled())).toEqual({
+      ok: true,
+    });
+  });
+});
+
+describe("detector", () => {
+  it("reports a candidate that is not in the lists as unknown_name", () => {
+    const detector: NameDetector = () => [{ start: 0, end: 7 }];
+    expect(categories("Kimberl welcomes you", config(), detector)).toEqual(["unknown_name"]);
+  });
+
+  it("does not repeat a listed person name as unknown", () => {
+    const detector: NameDetector = () => [{ start: 0, end: 8 }];
+    expect(categories("Jane Roe opened it", config(), detector)).toEqual(["person_name"]);
+  });
+
+  it("does not report overlaps with an internal name", () => {
+    const detector: NameDetector = () => [{ start: 0, end: 13 }];
+    expect(categories("Acme Internal repo", config(), detector)).toEqual(["internal_name"]);
+  });
+
+  it("is not called when person_name is disabled", () => {
+    let calls = 0;
+    const detector: NameDetector = () => {
+      calls += 1;
+      return [{ start: 0, end: 3 }];
+    };
+    const off = config({ enabled: { ...DEFAULT_BOUNDARY_ENABLED, person_name: false } });
+    expect(categories("Kim", off, detector)).toEqual([]);
+    expect(calls).toBe(0);
+  });
+
+  it("is not called when no detector is given", () => {
+    expect(categories("Kimberl welcomes you", config())).toEqual([]);
+  });
+});
+
+describe("kind, snippets and message", () => {
+  it("uses invalid_input for branch names and forbidden otherwise", () => {
+    expect(checkBoundary("fix APP-12", "branch_name", allEnabled())).toMatchObject({
+      denial: { code: "invalid_input" },
+    });
+    for (const kind of ["pr_title", "pr_body", "pr_comment", "commit_message"] as const) {
+      expect(checkBoundary("fix APP-12", kind, allEnabled())).toMatchObject({
+        denial: { code: "forbidden" },
+      });
+    }
+  });
+
+  it("lets allowed snippets through", () => {
+    const cfg = allEnabled({ allowedSnippets: ["APP-12"] });
+    expect(checkBoundary("fixes APP-12", "pr_body", cfg)).toEqual({ ok: true });
+  });
+
+  it("normalizes to NFC and keeps snippet offsets on the transformed text", () => {
+    // A decomposed Korean name is the same name after normalization.
+    const decomposed = "홍길동".normalize("NFD");
+    expect(categories(`assign ${decomposed}`, config())).toEqual(["person_name"]);
+
+    const text = "APP-12 then Jane Roe";
+    const cfg = config({ allowedSnippets: ["APP-12"] });
+    const result = checkBoundary(text, "pr_body", cfg);
+    if (result.ok) throw new Error("expected a denial");
+    const finding = result.findings[0];
+    expect(text.slice(finding?.start, finding?.end)).toBe("Jane Roe");
+  });
+
+  it("keeps offsets and lines on the normalized text", () => {
+    const result = checkBoundary("first line\nneeds Docker @someone", "pr_body", config());
+    if (result.ok) throw new Error("expected a denial");
+    const finding = result.findings.find((item) => item.category === "mention");
+    expect(finding).toBeDefined();
+    expect(finding?.line).toBe(2);
+    expect("first line\nneeds Docker @someone".slice(finding?.start, finding?.end)).toBe(
+      "@someone",
+    );
+  });
+
+  it("reports the line of the finding", () => {
+    const result = checkBoundary("one\ntwo\nthree\nJane Roe", "pr_body", config());
+    if (result.ok) throw new Error("expected a denial");
+    expect(result.findings[0]?.line).toBe(4);
+  });
+
+  it("never puts the offending text in the message", () => {
+    const result = checkBoundary(
+      "please ask Jane Roe about 2026-03-09 @someone",
+      "pr_body",
+      allEnabled(),
+    );
+    if (result.ok) throw new Error("expected a denial");
+    expect(result.denial.message).not.toContain("Jane Roe");
+    expect(result.denial.message).not.toContain("2026-03-09");
+    expect(result.denial.message).not.toContain("@someone");
+    expect(result.denial.message).toMatch(/line \d+/);
+  });
+});

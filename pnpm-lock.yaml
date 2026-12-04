@@ -187,7 +187,11 @@ importers:
 
   packages/adapters: {}
 
-  packages/policy: {}
+  packages/policy:
+    dependencies:
+      '@cow-harness/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/protocol:
     dependencies:

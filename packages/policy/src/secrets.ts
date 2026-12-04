@@ -1,0 +1,257 @@
+// P6: secret scan. Known token formats come first, then assignments, then a
+// high-entropy sweep. Findings never carry the value itself.
+
+import { AnyId } from "@cow-harness/protocol";
+
+import type { PolicyDenial } from "./result.js";
+
+export type SecretKind =
+  | "github_token"
+  | "anthropic_key"
+  | "openai_key"
+  | "aws_access_key"
+  | "slack_token"
+  | "google_api_key"
+  | "linear_api_key"
+  | "private_key"
+  | "jwt"
+  | "url_credentials"
+  | "assignment"
+  | "high_entropy";
+
+export interface SecretFinding {
+  kind: SecretKind;
+  start: number;
+  end: number;
+  line: number;
+}
+
+export const ENTROPY_BASE64_MIN_LENGTH = 20;
+export const ENTROPY_BASE64_THRESHOLD = 4.5;
+export const ENTROPY_HEX_MIN_LENGTH = 32;
+export const ENTROPY_HEX_THRESHOLD = 3.0;
+
+/** One known format: the kind, and a global pattern whose group 1 is the value. */
+const KNOWN_FORMATS: readonly { kind: SecretKind; pattern: RegExp; valueGroup: number }[] = [
+  { kind: "github_token", pattern: /gh[pousr]_[A-Za-z0-9]{36,}/g, valueGroup: 0 },
+  { kind: "github_token", pattern: /github_pat_[A-Za-z0-9_]{22,}/g, valueGroup: 0 },
+  { kind: "anthropic_key", pattern: /sk-ant-[A-Za-z0-9_-]{20,}/g, valueGroup: 0 },
+  { kind: "openai_key", pattern: /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g, valueGroup: 0 },
+  { kind: "aws_access_key", pattern: /(?:AKIA|ASIA)[0-9A-Z]{16}/g, valueGroup: 0 },
+  { kind: "slack_token", pattern: /xox[abposr]-[A-Za-z0-9-]{10,}/g, valueGroup: 0 },
+  { kind: "google_api_key", pattern: /AIza[0-9A-Za-z_-]{35}/g, valueGroup: 0 },
+  { kind: "linear_api_key", pattern: /lin_(?:api|oauth)_[A-Za-z0-9]{32,}/g, valueGroup: 0 },
+  {
+    kind: "private_key",
+    pattern:
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*$)/g,
+    valueGroup: 0,
+  },
+  {
+    kind: "jwt",
+    pattern: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+    valueGroup: 0,
+  },
+  {
+    kind: "url_credentials",
+    pattern: /[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s/@]+)@/g,
+    valueGroup: 1,
+  },
+  {
+    kind: "assignment",
+    pattern:
+      /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)["']?\s*[:=]\s*["']?([A-Za-z0-9_\-+/=!@#%^&*~]{8,})/gi,
+    valueGroup: 1,
+  },
+];
+
+const ENTROPY_CHUNK = /[A-Za-z0-9+/=_-]{20,}/g;
+const URL_START = /[a-z][a-z0-9+.-]*:\/\//gi;
+const HEX_ONLY = /^[0-9a-f]+$/;
+const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const INTEGRITY = /^sha(?:1|256|384|512)-/;
+
+type Range = { start: number; end: number };
+
+function overlaps(a: Range, b: Range): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === "\n") starts.push(index + 1);
+  }
+  return starts;
+}
+
+function lineAt(starts: number[], position: number): number {
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if ((starts[middle] ?? 0) <= position) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
+}
+
+function shannonEntropy(value: string): number {
+  const counts = new Map<string, number>();
+  for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const probability = count / value.length;
+    entropy -= probability * Math.log2(probability);
+  }
+  return entropy;
+}
+
+function collectKnown(text: string): SecretFinding[] {
+  const findings: SecretFinding[] = [];
+  for (const format of KNOWN_FORMATS) {
+    for (const match of text.matchAll(format.pattern)) {
+      const value = match[format.valueGroup];
+      if (format.kind === "assignment") {
+        if (value === undefined) continue;
+        if (!/[A-Za-z]/.test(value) || !/[0-9]/.test(value)) continue;
+        if (value.startsWith("$") || value.startsWith("<") || value.startsWith("process")) continue;
+      }
+      if (format.kind === "openai_key") {
+        const range = { start: match.index ?? 0, end: (match.index ?? 0) + match[0].length };
+        if (findings.some((finding) => overlaps(range, finding))) continue;
+      }
+      if (value === undefined) continue;
+      const offset = match[0].indexOf(value);
+      const start = (match.index ?? 0) + Math.max(0, offset);
+      findings.push({ kind: format.kind, start, end: start + value.length, line: 1 });
+    }
+  }
+  return findings;
+}
+
+/**
+ * URL paths are split on `/` so that path segments are judged on their own;
+ * the part after `?` is kept whole.
+ */
+function urlSpans(text: string): Range[] {
+  const starts = [...text.matchAll(URL_START)].map((match) => match.index ?? 0);
+  const spans: Range[] = [];
+  for (const [index, start] of starts.entries()) {
+    const scheme = text.slice(start).match(/^[a-z][a-z0-9+.-]*:\/\//i)?.[0] ?? "";
+    const schemeEnd = start + scheme.length;
+    const query = text.indexOf("?", schemeEnd);
+    const nextUrl = starts[index + 1] ?? text.length;
+    const beforeQuery = query === -1 ? Math.min(text.length, nextUrl) : query;
+    let segmentStart = start;
+    let cursor = start;
+    while (cursor < beforeQuery) {
+      if (text[cursor] === "/") {
+        spans.push({ start: segmentStart, end: cursor });
+        segmentStart = cursor + 1;
+      }
+      cursor += 1;
+    }
+    spans.push({ start: segmentStart, end: beforeQuery });
+  }
+  return spans;
+}
+
+function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[] {
+  const segments = urlSpans(text);
+  const findings: SecretFinding[] = [];
+
+  for (const match of text.matchAll(ENTROPY_CHUNK)) {
+    const value = match[0];
+    const start = match.index ?? 0;
+    const end = start + value.length;
+
+    let chunkStart = start;
+    for (const segment of segments) {
+      if (start >= segment.start && start < segment.end) {
+        chunkStart = segment.start;
+        break;
+      }
+    }
+
+    const candidate: Range = { start: chunkStart, end };
+    if (claimed.some((finding) => overlaps(candidate, finding))) continue;
+    if (findings.some((finding) => overlaps(candidate, finding))) continue;
+    if (INTEGRITY.test(value)) continue;
+    if (UUID.test(value)) continue;
+    if (AnyId.safeParse(value).success) continue;
+
+    let hit = false;
+    if (HEX_ONLY.test(value)) {
+      if (value.length === 40 || value.length === 64) continue;
+      hit = value.length >= ENTROPY_HEX_MIN_LENGTH && shannonEntropy(value) > ENTROPY_HEX_THRESHOLD;
+    } else {
+      const mixed = /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
+      hit =
+        mixed &&
+        value.length >= ENTROPY_BASE64_MIN_LENGTH &&
+        shannonEntropy(value) > ENTROPY_BASE64_THRESHOLD;
+    }
+
+    if (hit) findings.push({ kind: "high_entropy", start, end, line: 1 });
+  }
+  return findings;
+}
+
+/**
+ * 02 §4 P6. Finds known token formats, assignments and high-entropy values.
+ * Random values shorter than 32 chars are poorly caught by entropy, so rely on
+ * known formats and assignment for those.
+ */
+export function scanSecrets(text: string): SecretFinding[] {
+  const known = collectKnown(text);
+  const findings = [...known, ...collectEntropy(text, known)];
+  findings.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const kept: SecretFinding[] = [];
+  for (const finding of findings) {
+    if (kept.some((other) => overlaps(finding, other))) continue;
+    kept.push(finding);
+  }
+
+  const starts = lineStarts(text);
+  for (const finding of kept) finding.line = lineAt(starts, finding.start);
+  return kept;
+}
+
+/** 06 §4. Replaces every finding with `<SECRET>`. */
+export function redactSecrets(text: string): { text: string; findings: SecretFinding[] } {
+  const findings = scanSecrets(text);
+  let output = "";
+  let cursor = 0;
+  for (const finding of findings) {
+    output += text.slice(cursor, finding.start);
+    output += "<SECRET>";
+    cursor = finding.end;
+  }
+  output += text.slice(cursor);
+  return { text: output, findings };
+}
+
+/** 02 §4 P6. Blocks text that carries a secret. */
+export function checkSecrets(
+  text: string,
+): { ok: true } | { ok: false; findings: SecretFinding[]; denial: PolicyDenial } {
+  const findings = scanSecrets(text);
+  if (findings.length === 0) return { ok: true };
+
+  const first = findings[0];
+  const kind = first?.kind ?? "high_entropy";
+  const line = first?.line ?? 1;
+  return {
+    ok: false,
+    findings,
+    denial: {
+      ok: false,
+      rule: "P6",
+      code: "forbidden",
+      message: `The text contains a ${kind} secret on line ${line}.`,
+      retryable: false,
+    },
+  };
+}
