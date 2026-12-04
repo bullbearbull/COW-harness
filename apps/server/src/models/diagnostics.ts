@@ -203,14 +203,17 @@ export async function runLiveDiagnostics({
   );
   if (selected.length === 0 || (adapter !== undefined && !getAdapter(adapter)))
     throw new DiagnosticsInputError("Choose a documented remote adapter preset.");
-  const liveKeys = new Set(LIVE_DEFAULTS.map(({ keyEnv }) => env[keyEnv]?.trim()));
+  const liveKeys = LIVE_DEFAULTS.flatMap(({ keyEnv }) => {
+    const key = env[keyEnv]?.trim();
+    return key ? [key] : [];
+  });
   const rows: LiveRow[] = [];
   for (const entry of selected) {
     const id = adapter ?? entry.adapter;
     const key = env[entry.keyEnv]?.trim();
     const modelId = env[entry.modelEnv] ?? entry.model;
     const configured =
-      validModel(modelId) && !liveKeys.has(modelId) && !(key && modelId.includes(key));
+      validModel(modelId) && !liveKeys.some((liveKey) => modelId.includes(liveKey));
     const display = configured ? modelId : "–";
     if (!key) {
       for (const scenario of DIAGNOSTIC_SCENARIOS)
@@ -523,7 +526,10 @@ async function writeReport(
           `Benchmark report saved, but staging cleanup failed: ${JSON.stringify(join(parent, stageName))}`,
         );
     }
-    if (!current) throw changedDirectory();
+    if (!current)
+      throw new DiagnosticsInputError(
+        `The benchmark report was published in the original directory as ${JSON.stringify(reportName)}, but the directory changed. Its former path was ${JSON.stringify(path)}.`,
+      );
     return result;
   } finally {
     await pin?.close().catch(() => {});

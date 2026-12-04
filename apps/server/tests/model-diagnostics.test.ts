@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { type BigIntStats, readFileSync } from "node:fs";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -28,7 +29,7 @@ import {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, lstat: vi.fn(fs.lstat), rm: vi.fn(fs.rm) };
+  return { ...fs, link: vi.fn(fs.link), lstat: vi.fn(fs.lstat), rm: vi.fn(fs.rm) };
 });
 
 // Exercise the real SDK fullStream. The OpenAI-compatible transport maps
@@ -113,29 +114,33 @@ describe("live adapter diagnostics", () => {
     expect(liveExitCode(rows)).toBe(0);
   });
 
-  it("masks a model label equal to any configured live key, even without its own key", async () => {
-    const elsewhere = randomUUID();
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    const rows = await runLiveDiagnostics({
-      env: {
-        ZAI_API_KEY: elsewhere,
-        COW_ADAPTER_LIVE_ZAI_MODEL: elsewhere,
-        COW_ADAPTER_LIVE_ANTHROPIC_MODEL: elsewhere,
-        QWENCLOUD_API_KEY: randomUUID(),
-        COW_ADAPTER_LIVE_QWENCLOUD_MODEL: elsewhere,
-      },
-      fetch,
-    });
-    expect(rows.filter(({ provider }) => provider === "anthropic")).toMatchObject(
-      Array.from({ length: 3 }, () => ({ model: "–", status: "건너뜀(키 없음)" })),
-    );
-    expect(rows.filter(({ provider }) => provider === "qwencloud")).toMatchObject(
-      Array.from({ length: 3 }, () => ({ model: "–", status: "fail" })),
-    );
-    expect(rows.find(({ provider }) => provider === "minimax")?.model).toBe("MiniMax-M4");
-    expect(formatLiveRows(rows)).not.toContain(elsewhere);
-    expect(fetch).not.toHaveBeenCalled();
-  });
+  it.each(["equal to", "containing"] as const)(
+    "masks a model label %s any configured live key, even without its own key",
+    async (kind) => {
+      const elsewhere = randomUUID();
+      const label = kind === "equal to" ? elsewhere : `prefix-${elsewhere}-suffix`;
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const rows = await runLiveDiagnostics({
+        env: {
+          ZAI_API_KEY: elsewhere,
+          COW_ADAPTER_LIVE_ZAI_MODEL: label,
+          COW_ADAPTER_LIVE_ANTHROPIC_MODEL: label,
+          QWENCLOUD_API_KEY: randomUUID(),
+          COW_ADAPTER_LIVE_QWENCLOUD_MODEL: label,
+        },
+        fetch,
+      });
+      expect(rows.filter(({ provider }) => provider === "anthropic")).toMatchObject(
+        Array.from({ length: 3 }, () => ({ model: "–", status: "건너뜀(키 없음)" })),
+      );
+      expect(rows.filter(({ provider }) => provider === "qwencloud")).toMatchObject(
+        Array.from({ length: 3 }, () => ({ model: "–", status: "fail" })),
+      );
+      expect(rows.find(({ provider }) => provider === "minimax")?.model).toBe("MiniMax-M4");
+      expect(formatLiveRows(rows)).not.toContain(elsewhere);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("formats only safe columns and treats invalid keyed configuration as failure without fetching", async () => {
     const sentinel = randomUUID();
@@ -559,6 +564,40 @@ describe("loopback adapter benchmark", () => {
       }
     },
   );
+
+  it("reports a post-publication directory change without removing the report", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const physical = await realpath(directory);
+    const target = join(physical, "bench.json");
+    let published = false;
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(legacy.text));
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const publication = vi.mocked(link).mockImplementationOnce(async (source, destination) => {
+      await fs.link(source, destination);
+      published = true;
+    });
+    const metadata = fakeMetadata((path, entry) => {
+      if (published && path === physical) entry.ino += 1n;
+    });
+    try {
+      await expect(
+        runBenchmarkToFile(
+          { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch },
+          "bench.json",
+          directory,
+        ),
+      ).rejects.toThrow(
+        /was published in the original directory as "bench.json", but the directory changed/,
+      );
+      expect(publication).toHaveBeenCalledOnce();
+      expect(await readFile(target, "utf8")).toContain('"fixture"');
+      if (process.platform === "linux") expect(await readdir(directory)).toEqual(["bench.json"]);
+    } finally {
+      publication.mockClear();
+      metadata.mockReset();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it("does not remove a staging entry whose identity cannot be verified", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
