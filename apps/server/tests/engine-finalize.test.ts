@@ -13,7 +13,7 @@ import {
 } from "../src/engine.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
-import type { CommitScan } from "../src/workers/finalization-ports.js";
+import { type CommitScan, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { WorkspacePrepare } from "../src/workers/workspace.js";
 import { type FakeRepo, fails, ok, openThread, setup } from "./helpers.js";
 
@@ -332,6 +332,21 @@ describe("Worker finalization", () => {
             line.payload.result === "src/pending.ts",
         ),
     ).toBe(true);
+  });
+
+  it("holds the branch without reinspecting when correction cleanup cannot be verified", async () => {
+    const f = await fixture();
+    f.workspace.dirty = ["src/pending.ts"];
+    const repair = vi.fn(async () => {
+      throw new RepairCleanupFailure();
+    });
+    await expect(f.finalizer.finalize(f.session, "done", { repair })).rejects.toBeInstanceOf(
+      RepairCleanupFailure,
+    );
+    expect(repair).toHaveBeenCalledTimes(1);
+    expect(f.workspace.operations).toEqual(["stop", "running", "inspect"]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.git.pushes).toEqual([]);
   });
 
   it("does not request corrections for a canceled session and rejects a different checkout branch", async () => {

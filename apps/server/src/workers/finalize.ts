@@ -16,13 +16,14 @@ import {
 } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import type {
-  FinalizationGit,
-  FinalizationWorkspace,
-  FinishControl,
-  FinishResult,
-  Quarantine,
-  TerminalOutcome,
+import {
+  type FinalizationGit,
+  type FinalizationWorkspace,
+  type FinishControl,
+  type FinishResult,
+  type Quarantine,
+  RepairCleanupFailure,
+  type TerminalOutcome,
 } from "./finalization-ports.js";
 
 export interface FinalizerOptions {
@@ -37,6 +38,7 @@ export interface FinalizerOptions {
   attempts?: number;
   repairAttempts?: number;
   retryDelayMs?: number;
+  cleanupMs?: number;
 }
 
 interface Target {
@@ -514,22 +516,36 @@ export class WorkerFinalizer {
   }
 
   async #quiet(target: Target): Promise<void> {
-    await this.#deps.workspace.stopAll(target.row.id);
-    if ((await this.#deps.workspace.running(target.row.id)) !== 0) {
-      throw new ToolFailure("conflict", "The session still has running processes.");
+    const clock = new AbortController();
+    const timeout = delay(this.#deps.cleanupMs ?? 5_000, undefined, { signal: clock.signal }).then(
+      () => {
+        throw new ToolFailure("timeout", "Could not verify that Worker tools stopped.");
+      },
+    );
+    const cleanup = async () => {
+      await this.#deps.workspace.stopAll(target.row.id);
+      clock.signal.throwIfAborted();
+      if ((await this.#deps.workspace.running(target.row.id)) !== 0) {
+        throw new ToolFailure("conflict", "The session still has running processes.");
+      }
+    };
+    try {
+      await Promise.race([cleanup(), timeout]);
+    } finally {
+      clock.abort();
     }
   }
 
   async #repair(target: Target, control: FinishControl, instruction: string): Promise<void> {
     try {
       await control.repair?.(instruction);
-    } catch {
+    } catch (error) {
+      if (error instanceof RepairCleanupFailure) throw error;
       this.#activity(target, "repair_stopped", [
         "The Worker did not finish the requested correction.",
       ]);
-    } finally {
-      await this.#quiet(target);
     }
+    await this.#quiet(target);
   }
 
   #paired(target: Target, actual: string | null): void {

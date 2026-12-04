@@ -1,4 +1,5 @@
 import type { ProjectRow } from "../board.js";
+import { ToolFailure } from "../tools/errors.js";
 import type { WorkerWorkspace } from "./workspace.js";
 
 export type TerminalOutcome = "done" | "error" | "canceled";
@@ -70,4 +71,11 @@ export interface FinishControl {
   preparationDiscarded?: boolean;
   repair?(instruction: string): Promise<void>;
   unpushedRefs?: string[];
+}
+
+/** Distinguishes unconfirmed tool cleanup from a failed correction model response. */
+export class RepairCleanupFailure extends ToolFailure {
+  constructor() {
+    super("timeout", "Could not verify that Worker correction tools stopped.");
+  }
 }
