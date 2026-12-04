@@ -557,6 +557,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         if (holder !== undefined) owners.set(requested, holder.id);
       }
       const sessions = board.listSessions(issue.id);
+      // Current model choices limit new sessions, not follow-ups to an open session (02 R17).
       const decided = decideWorkerCall(
         {
           issueId: issue.id,

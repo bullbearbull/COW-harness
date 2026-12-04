@@ -129,8 +129,11 @@ export function decideWorkerCall(
     return denial("forbidden", "Only a person or the Orchestrator may call a Worker.");
   }
 
-  // 2. A model or effort outside the role's range is forbidden (04 §1).
-  if (req.model !== undefined && !modelAllowed(req.model, choices)) {
+  const openSessions = issue.sessions.filter((session) => isOpenSession(session.state));
+  const current = latest(openSessions.filter((session) => session.roleId === req.role));
+
+  // 2. Model choices apply to new sessions only; an open session keeps its model (02 R17).
+  if (current === undefined && req.model !== undefined && !modelAllowed(req.model, choices)) {
     return denial("forbidden", "The requested model is not one this role may use.");
   }
   if (req.effort !== undefined && !effortAllowed(req.effort, choices)) {
@@ -152,12 +155,9 @@ export function decideWorkerCall(
     }
   }
 
-  const openSessions = issue.sessions.filter((session) => isOpenSession(session.state));
   const workerSessions = issue.sessions.filter(isWorkerSession);
 
   // 5. A call to a role that already has an open session is a prompt on it.
-  const openSameRole = openSessions.filter((session) => session.roleId === req.role);
-  const current = latest(openSameRole);
   if (current !== undefined) {
     if (req.model !== undefined && req.model !== current.model) {
       return denial(

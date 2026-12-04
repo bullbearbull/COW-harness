@@ -6,7 +6,7 @@ import {
   RoleId,
   type RoleSpec,
 } from "@cow-harness/protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Board } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
@@ -16,6 +16,9 @@ import type { IdGenerator } from "../ids.js";
 import { roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import type { ModelCatalog } from "./connector.js";
+
+const TURN_TARGETS = ["coordinator", "orchestrator"] as const;
+type TurnTarget = (typeof TURN_TARGETS)[number];
 
 export interface AssignmentDefaults {
   coordinator: string;
@@ -82,15 +85,20 @@ export class ModelAssignments {
       .get();
   }
 
+  #turnDefault(target: TurnTarget): Assignment {
+    const { defaults } = this.#deps;
+    return {
+      model: defaults[target],
+      effort: target === "orchestrator" ? (defaults.orchestratorEffort ?? null) : null,
+    };
+  }
+
   #current(
     target: AssignmentTarget,
     stored: typeof modelAssignment.$inferSelect | undefined,
   ): Assignment | undefined {
     if (stored !== undefined) return { model: stored.model, effort: stored.effort };
-    const { defaults } = this.#deps;
-    if (target === "coordinator") return { model: defaults.coordinator, effort: null };
-    if (target === "orchestrator")
-      return { model: defaults.orchestrator, effort: defaults.orchestratorEffort ?? null };
+    if (target === "coordinator" || target === "orchestrator") return this.#turnDefault(target);
     const role = this.#role(target);
     return role === undefined
       ? undefined
@@ -99,6 +107,25 @@ export class ModelAssignments {
 
   current(projectId: string, target: AssignmentTarget): Assignment | undefined {
     return this.#current(target, this.#row(projectId, target));
+  }
+
+  /** A turn may fall back without rewriting the saved assignment. */
+  forTurn(projectId: string, target: TurnTarget): Assignment {
+    const saved = this.current(projectId, target);
+    return saved !== undefined && this.#isRegistered(saved.model)
+      ? saved
+      : this.#turnDefault(target);
+  }
+
+  /** One startup diagnostic per role and missing model, even across projects. */
+  staleTurnAssignments() {
+    return this.#deps.db
+      .selectDistinct({ target: modelAssignment.target, model: modelAssignment.model })
+      .from(modelAssignment)
+      .where(inArray(modelAssignment.target, TURN_TARGETS))
+      .orderBy(modelAssignment.target, modelAssignment.model)
+      .all()
+      .filter(({ model }) => !this.#isRegistered(model));
   }
 
   roleChoices(projectId: string, spec: RoleSpec): RoleChoices {
@@ -126,6 +153,7 @@ export class ModelAssignments {
           ...current,
           effortSupported: registered && this.#deps.catalog[current.model]?.effort === true,
           registered,
+          stale: stored !== undefined && !registered,
           changedBy: stored?.changedBy ?? null,
           changedAt: stored?.changedAt ?? null,
         },
