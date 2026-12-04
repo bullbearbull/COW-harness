@@ -79,8 +79,20 @@ function preparedBody(body: unknown): boolean {
 const changeKinds = new Set(["modified", "added", "deleted", "renamed", "untracked", "conflicted"]);
 
 function statusBody(body: unknown): boolean {
+  if (!record(body)) return false;
+  if (body.worktreeMissing === true) {
+    return (
+      !Object.hasOwn(body, "branch") &&
+      !Object.hasOwn(body, "head") &&
+      !Object.hasOwn(body, "clean") &&
+      !Object.hasOwn(body, "changed") &&
+      isGeneration(body.generation) &&
+      isRunnerSessionId(body.sessionId) &&
+      body.prepareComplete === false
+    );
+  }
   return (
-    record(body) &&
+    !Object.hasOwn(body, "worktreeMissing") &&
     (body.branch === null || populated(body.branch)) &&
     commitId(body.head) &&
     typeof body.clean === "boolean" &&
