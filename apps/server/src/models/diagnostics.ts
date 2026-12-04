@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, open, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText, jsonSchema, streamText, tool } from "ai";
@@ -111,7 +111,7 @@ async function sample(
         },
       });
       for await (const part of result.fullStream) {
-        if (part.type === "error") failed = true;
+        if (part.type === "error" || part.type === "abort") failed = true;
         if (part.type === "text-delta" && first === null && part.text.trim().length > 0)
           first = now();
       }
@@ -384,23 +384,43 @@ async function writeReport(
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
       throw error;
   }
-  await mkdir(parent, { recursive: true });
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  const directory = await stat(parent);
+  const effectiveUser = process.geteuid?.();
+  if (
+    !directory.isDirectory() ||
+    (directory.mode & 0o022) !== 0 ||
+    (effectiveUser !== undefined && directory.uid !== effectiveUser)
+  ) {
+    throw new DiagnosticsInputError(
+      "The benchmark output directory must be writable only by the executing user.",
+    );
+  }
   const temporary = join(parent, `.cow-bench-${randomUUID()}.tmp`);
   // Creating the private staging file also checks directory writability before any requests.
   const handle = await open(temporary, "wx", 0o600);
+  let closed = false;
+  let published = false;
   try {
     const result = await collect();
     await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
     await handle.close();
+    closed = true;
     // Atomically publish without clobbering a path created by a competing run.
     // Node's rename would replace an existing target; link + unlink does not.
     await link(temporary, path);
+    published = true;
     return result;
   } finally {
+    // The primary error (if any) is more useful than a follow-up cleanup error.
+    if (!closed) await handle.close().catch(() => {});
     try {
-      await handle.close();
-    } finally {
       await rm(temporary, { force: true });
+    } catch {
+      if (published)
+        console.warn(
+          `Benchmark report saved, but staging cleanup failed: ${JSON.stringify(temporary)}`,
+        );
     }
   }
 }

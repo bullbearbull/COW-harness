@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,11 @@ import {
   runLiveDiagnostics,
   saveBenchmark,
 } from "../src/models/diagnostics.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rm: vi.fn(fs.rm) };
+});
 
 const legacy = JSON.parse(
   readFileSync(
@@ -100,6 +105,70 @@ describe("loopback adapter benchmark", () => {
     }
   });
 
+  it.each(["bench", "live"] as const)("fails a %s stream that aborts after text", async (mode) => {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    let streamingRequest = false;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { stream?: boolean; tools?: unknown[] };
+      if (!body.stream) return Response.json(body.tools?.length ? legacy.toolCall : legacy.text);
+      streamingRequest = true;
+      const firstEvent = `data: ${JSON.stringify(streaming.openai.stream[0])}\n\n`;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(firstEvent));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    });
+    let time = 0;
+    const now = () => {
+      // The next clock sample after the request has started is its first text.
+      if (streamingRequest && !controller.signal.aborted)
+        controller.abort(new DOMException("Fixture timeout", "TimeoutError"));
+      time += 10;
+      return time;
+    };
+    const baseURL = "http://127.0.0.1:1/v1";
+    try {
+      if (mode === "bench") {
+        const result = await runBenchmark({ baseURL, modelId: "fixture", runs: 1, fetch, now });
+        expect(result.samples.at(-1)).toMatchObject({
+          scenario: "stream",
+          passed: false,
+          firstTokenMs: null,
+          tokensPerSecond: null,
+        });
+        expect(result.scenarios.at(-1)).toMatchObject({ passed: 0, runs: 1 });
+        expect(result.medianFirstTokenMs).toBeNull();
+        expect(result.medianTokensPerSecond).toBeNull();
+      } else {
+        const rows = await runLiveDiagnostics({
+          env: {
+            COW_ADAPTER_LIVE_OPENAI_API_KEY: randomUUID(),
+            COW_ADAPTER_LIVE_OPENAI_BASE_URL: baseURL,
+            COW_ADAPTER_LIVE_OPENAI_MODEL: "fixture",
+          },
+          adapter: "openai-compatible",
+          fetch,
+          now,
+        });
+        expect(rows.map(({ scenario, status }) => [scenario, status])).toEqual([
+          ["text", "pass"],
+          ["tool", "pass"],
+          ["stream", "fail"],
+        ]);
+        expect(liveExitCode(rows)).toBe(1);
+      }
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(controller.signal.aborted).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("refuses existing or unusable output paths before the first request", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -116,6 +185,72 @@ describe("loopback adapter benchmark", () => {
       expect(await readFile(join(directory, "bench.json"), "utf8")).toBe("keep");
       expect(await readdir(directory)).toEqual(["bench.json"]);
     } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([0o770, 0o702, 0o1777])(
+    "refuses another user writable directory mode %i before any provider request",
+    async (mode) => {
+      const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const options = { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", fetch };
+      try {
+        await chmod(directory, mode);
+        await expect(runBenchmarkToFile(options, "bench.json", directory)).rejects.toThrow(
+          /output directory must be writable only by the executing user/i,
+        );
+        expect(fetch).not.toHaveBeenCalled();
+        expect(await readdir(directory)).toEqual([]);
+      } finally {
+        await chmod(directory, 0o700);
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("keeps the published report successful when staging cleanup fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(legacy.text));
+    const cleanup = vi.mocked(rm).mockRejectedValueOnce(new Error("Fixture cleanup failure"));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await runBenchmarkToFile(
+        { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch },
+        "bench.json",
+        directory,
+      );
+      const staged = (await readdir(directory)).find((name) => name.startsWith(".cow-bench-"));
+      expect(staged).toMatch(/^\.cow-bench-.*\.tmp$/);
+      expect(warning).toHaveBeenCalledOnce();
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(join(directory, staged ?? "")));
+      expect(await readFile(join(directory, "bench.json"), "utf8")).toBe(
+        await readFile(join(directory, staged ?? ""), "utf8"),
+      );
+      expect(JSON.parse(await readFile(join(directory, "bench.json"), "utf8"))).toEqual(result);
+    } finally {
+      cleanup.mockReset();
+      warning.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the primary failure before publication when staging cleanup also fails", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const cleanup = vi.mocked(rm).mockRejectedValueOnce(new Error("Fixture cleanup failure"));
+    try {
+      await expect(
+        runBenchmarkToFile(
+          { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 0, fetch },
+          "bench.json",
+          directory,
+        ),
+      ).rejects.toThrow("Runs must be");
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await readdir(directory)).toEqual([expect.stringMatching(/^\.cow-bench-.*\.tmp$/)]);
+    } finally {
+      cleanup.mockReset();
       await rm(directory, { recursive: true, force: true });
     }
   });
