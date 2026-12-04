@@ -2,6 +2,7 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import { ProcessTracker, runCommand } from "../src/index.js";
 import {
+  hasVerifiedGroupLeader,
   type LinuxProcess,
   matchesSessionOrCwd,
   matchesWorkspaceDirectory,
@@ -138,6 +139,56 @@ it("uses PID delivery only when no successful group send covered the identity", 
     },
   );
   expect(delivery).toEqual([-400, 401]);
+});
+
+it("delivers to a PID whose current group is not covered by the group signal", () => {
+  const first = processSample(401, "32");
+  const moved = processSample(402, "33");
+  const table = new Map([
+    [first.pid, first],
+    [moved.pid, { ...moved, pgrp: 402 }],
+  ]);
+  const delivered: number[] = [];
+  expect(
+    sendLinuxSelection(
+      [first, moved],
+      new Set([400]),
+      (pid) => table.get(pid),
+      (target) => {
+        delivered.push(target);
+        return true;
+      },
+    ),
+  ).toEqual([first.pid, moved.pid]);
+  expect(delivered).toEqual([-400, moved.pid]);
+});
+
+it("uses identity-checked PIDs only when the original group leader is unverifiable", () => {
+  const leader = processSample(400, "12");
+  const member = processSample(401, "32");
+  const reused = processSample(402, "33");
+  const table = new Map([
+    [member.pid, member],
+    [reused.pid, { ...reused, start: "44" }],
+  ]);
+  expect(hasVerifiedGroupLeader(undefined, leader)).toBe(false);
+  expect(hasVerifiedGroupLeader(undefined, undefined)).toBe(false);
+  expect(hasVerifiedGroupLeader("11", leader)).toBe(false);
+  expect(hasVerifiedGroupLeader(leader.start, leader)).toBe(true);
+  const groups = new Set(hasVerifiedGroupLeader(undefined, leader) ? [400] : []);
+  const delivered: number[] = [];
+  expect(
+    sendLinuxSelection(
+      [member, reused],
+      groups,
+      (pid) => table.get(pid),
+      (target) => {
+        delivered.push(target);
+        return true;
+      },
+    ),
+  ).toEqual([member.pid]);
+  expect(delivered).toEqual([member.pid]);
 });
 
 it("invalidates earlier command admissions when session cleanup begins", async () => {

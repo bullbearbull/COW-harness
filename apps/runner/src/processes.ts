@@ -179,9 +179,17 @@ export function sendLinuxSelection(
   for (const entry of selected) {
     const current = read(entry.pid);
     if (current?.start !== entry.start || !stillRunning(current)) continue;
-    if (sentGroups.has(entry.pgrp) || deliver(entry.pid)) stopped.push(entry.pid);
+    if (sentGroups.has(current.pgrp) || deliver(entry.pid)) stopped.push(entry.pid);
   }
   return stopped;
+}
+
+/** An unreadable original leader never authorizes group-wide delivery. */
+export function hasVerifiedGroupLeader(
+  start: string | undefined,
+  leader: LinuxProcess | undefined,
+) {
+  return start !== undefined && (leader === undefined || leader.start === start);
 }
 
 interface Admission {
@@ -233,11 +241,22 @@ export class ProcessTracker {
     const table = await processTable();
     const start = original.get(pgid);
     const leader = table.get(pgid);
-    if (leader && start !== undefined && leader.start !== start) return false;
+    if (leader && start !== undefined && !hasVerifiedGroupLeader(start, leader)) return false;
     const protectedIds = protectedPids(table);
     if ([...protectedIds].some((pid) => table.get(pid)?.pgrp === pgid)) return false;
-    const live = [...table.values()].some((item) => item.pgrp === pgid && stillRunning(item));
-    return live && signal(-pgid, value);
+    const live = [...table.values()].filter((item) => item.pgrp === pgid && stillRunning(item));
+    if (hasVerifiedGroupLeader(start, leader)) return live.length > 0 && signal(-pgid, value);
+
+    // With no original leader identity, require individual session evidence
+    // and recheck each PID before delivery instead of signaling the group.
+    const selected: LinuxProcess[] = [];
+    for (const item of live) {
+      if (!protectedIds.has(item.pid) && (await sessionMarker(item.pid)) === sessionId)
+        selected.push(item);
+    }
+    return (
+      sendLinuxSelection(selected, new Set(), currentStat, (pid) => signal(pid, value)).length > 0
+    );
   }
 
   private async find(sessionId: string, worktree: string): Promise<Selection> {
@@ -270,10 +289,7 @@ export class ProcessTracker {
     const candidateGroups = new Set<number>();
     for (const [gid, original] of tracked) {
       const leader = table.get(gid);
-      if (
-        !forbiddenGroups.has(gid) &&
-        (!leader || original === undefined || leader.start === original)
-      ) {
+      if (!forbiddenGroups.has(gid) && hasVerifiedGroupLeader(original, leader)) {
         candidateGroups.add(gid);
       }
     }
