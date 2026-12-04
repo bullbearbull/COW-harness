@@ -4,7 +4,6 @@ import type { PullRequestReviewStatus, RepoHost } from "./ports.js";
 export type MergeAction = Extract<GuardedAction, { type: "pr.merge" }>;
 
 export const MERGE_OUTCOME_UNKNOWN = "merge_outcome_unknown";
-export const STALE_HEAD_REFUSAL = "The pull request head changed; nothing was merged.";
 export const RECONCILIATION_REQUIRED =
   "The previous merge outcome is still unknown. It requires confirmation before another review.";
 
@@ -17,25 +16,24 @@ export function mergeNeedsReconciliation(execution: Record<string, unknown> | nu
 
   // Older cards retained an error but did not distinguish confirmed refusals
   // from a lost merge response. In those cases require proof before acting again.
-  if ("message" in detail && detail.message === STALE_HEAD_REFUSAL) return false;
   return (
     "code" in detail &&
     (detail.code === "conflict" || detail.code === "timeout" || detail.code === "upstream")
   );
 }
 
-/** Observing that the PR is already merged does not authorize a repository write. */
-export async function observedMerge(repo: RepoHost, action: MergeAction) {
+type ObservedMerge =
+  | { kind: "same_revision"; mergeSha: string; mergedHeadSha: string }
+  | { kind: "different_revision" | "unverified_revision" | "unobserved" };
+
+export async function observedMerge(repo: RepoHost, action: MergeAction): Promise<ObservedMerge> {
   const result = await repo.pullRequestMergeResult(action.repo, action.pr).catch(() => null);
-  if (result === null) return undefined;
-  const sha = GitSha.safeParse(result.mergeSha);
-  if (!sha.success) return undefined;
-  const head = GitSha.safeParse(result.headSha);
-  return {
-    mergeSha: sha.data,
-    reconciled: true,
-    ...(head.success ? { observedHeadSha: head.data } : {}),
-  };
+  if (result === null) return { kind: "unobserved" };
+  const merge = GitSha.safeParse(result.mergeSha);
+  const head = GitSha.safeParse(result.mergedHeadSha);
+  if (!merge.success || !head.success) return { kind: "unverified_revision" };
+  if (head.data !== action.headSha) return { kind: "different_revision" };
+  return { kind: "same_revision", mergeSha: merge.data, mergedHeadSha: head.data };
 }
 
 export function reviewChecks(checks: PullRequestReviewStatus["checks"]) {

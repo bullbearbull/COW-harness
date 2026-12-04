@@ -92,7 +92,7 @@ export interface RepoHost {
   pullRequestMergeResult(
     repo: string,
     pr: number,
-  ): Promise<{ mergeSha: string; headSha: string } | null>;
+  ): Promise<{ mergeSha: string; mergedHeadSha: string | null } | null>;
   pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
   pullRequestStatus(repo: string, pr: number): Promise<PullRequestReviewStatus>;
   mergePullRequest(input: {

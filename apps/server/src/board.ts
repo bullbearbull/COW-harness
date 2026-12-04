@@ -797,7 +797,11 @@ export class Board extends BoardData {
    */
   recordExecution(
     id: string,
-    execution: { ok: boolean; detail: Record<string, unknown> },
+    execution: {
+      ok: boolean;
+      outcome?: "no_effect" | "result_unknown";
+      detail: Record<string, unknown>;
+    },
     meta: ChangeMeta & { projectId: string },
   ): DecisionRow {
     return this.#log.transaction(() => {
@@ -813,6 +817,7 @@ export class Board extends BoardData {
       this.#event(execution.ok ? "decision.executed" : "decision.refused", meta.projectId, meta, {
         decisionId: id,
         ...execution.detail,
+        ...(execution.outcome === undefined ? {} : { outcome: execution.outcome }),
       });
       return row;
     });

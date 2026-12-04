@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
-import { RepoHostError } from "./errors.js";
+import { MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -501,7 +501,7 @@ export class LocalGitRepoHost implements RepoHost {
     const path = this.path(repo);
     const pull = this.pull((await this.readPulls(path)).pulls, pr);
     return pull.state === "merged" && pull.mergeSha !== undefined
-      ? { mergeSha: pull.mergeSha, headSha: pull.headSha }
+      ? { mergeSha: pull.mergeSha, mergedHeadSha: pull.headSha }
       : null;
   }
 
@@ -512,19 +512,21 @@ export class LocalGitRepoHost implements RepoHost {
     const path = this.path(input.repo);
     const snapshot = await this.readPulls(path);
     const pull = this.pull(snapshot.pulls, input.pr);
-    if (pull.state !== "open") throw new RepoHostError("conflict", "The pull request is not open.");
+    if (pull.state !== "open")
+      throw new MergeNoEffectError("conflict", "The pull request is not open.");
     if ((await this.requireBranch(path, pull.head)) !== input.headSha) {
-      throw new RepoHostError("conflict", HEAD_CHANGED);
+      throw new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     }
     const base = await this.requireBranch(path, pull.base);
     if (pull.head === pull.base && base !== input.headSha) {
-      throw new RepoHostError("conflict", HEAD_CHANGED);
+      throw new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     }
     if (input.method === "rebase") {
-      throw new RepoHostError("upstream", "The local host does not support rebase merges.");
+      throw new MergeNoEffectError("upstream", "The local host does not support rebase merges.");
     }
     const tree = await this.mergeTree(path, base, input.headSha);
-    if (tree === null) throw new RepoHostError("conflict", "The pull request has merge conflicts.");
+    if (tree === null)
+      throw new MergeNoEffectError("conflict", "The pull request has merge conflicts.", true);
     const args =
       input.method === "squash"
         ? ["commit-tree", tree, "-p", base, "-m", `${pull.title} (#${input.pr})`]
@@ -562,7 +564,10 @@ export class LocalGitRepoHost implements RepoHost {
       throw new RepoHostError("conflict", LANDED_RECORD_UNFINALIZED);
     }
     if ((await this.branchSha(path, pull.head)) !== input.headSha) {
-      throw new RepoHostError("conflict", HEAD_CHANGED);
+      throw new RepoHostError(
+        "conflict",
+        "The pull request head changed during the merge attempt; its outcome could not be confirmed.",
+      );
     }
     if (observedBase !== base) {
       throw new RepoHostError("conflict", "The base branch moved; try again.");

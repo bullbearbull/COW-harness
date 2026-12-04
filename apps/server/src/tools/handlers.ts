@@ -37,7 +37,6 @@ import {
   observedMerge,
   RECONCILIATION_REQUIRED,
   replacementReview,
-  STALE_HEAD_REFUSAL,
 } from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
@@ -60,6 +59,21 @@ export interface HandlerDeps {
   workers: WorkerGateway;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;
+}
+
+// A structural port discriminant keeps the server independent of adapter runtime
+// modules. Only adapters that can prove no effect attach this trusted marker.
+function confirmedMergeRefusal(error: unknown): "head_changed" | "merge_refused" | undefined {
+  if (
+    !(error instanceof Error) ||
+    !("outcome" in error) ||
+    error.outcome !== "no_effect" ||
+    !("reason" in error)
+  )
+    return undefined;
+  return error.reason === "head_changed" || error.reason === "merge_refused"
+    ? error.reason
+    : undefined;
 }
 
 const THREAD_READ_PAGE = 50;
@@ -160,6 +174,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         card.id,
         {
           ok: false,
+          outcome: "no_effect",
           detail: {
             code: "conflict",
             reason: "head_changed",
@@ -207,7 +222,20 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     changeMeta: ChangeMeta & { projectId: string },
   ) {
     const result = await observedMerge(deps.repo, action);
-    if (result === undefined) throw new ToolFailure("conflict", RECONCILIATION_REQUIRED);
+    if (result.kind !== "same_revision") {
+      const message =
+        result.kind === "different_revision"
+          ? "The pull request merged a different revision. The approved action requires human confirmation."
+          : result.kind === "unverified_revision"
+            ? "The pull request was merged, but the merged revision could not be verified. Human confirmation is required."
+            : RECONCILIATION_REQUIRED;
+      throw new ToolFailure("conflict", message);
+    }
+    const detail = {
+      mergeSha: result.mergeSha,
+      reconciled: true,
+      mergedHeadSha: result.mergedHeadSha,
+    };
     return log.transaction(() => {
       const current = ownDecision(decisionId, call);
       if (
@@ -219,10 +247,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }
       board.recordExecution(
         decisionId,
-        { ok: true, detail: { type: action.type, ...result } },
+        { ok: true, detail: { type: action.type, ...detail } },
         changeMeta,
       );
-      return { decisionId, executed: true, type: action.type, ...result };
+      return { decisionId, executed: true, type: action.type, ...detail };
     });
   }
 
@@ -577,29 +605,16 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const reported = ToolError.safeParse(
           error instanceof Error && "error" in error ? error.error : undefined,
         );
-        if (
-          action.type === "pr.merge" &&
-          reported.data?.code === "conflict" &&
-          reported.data.message === STALE_HEAD_REFUSAL
-        ) {
-          // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
-          const head = GitSha.safeParse(
-            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
-          );
-          if (head.success && head.data !== action.headSha) {
-            await pendReplacementMerge(call, thread, card, action, head.data, STALE_HEAD_REFUSAL);
-            throw new ToolFailure("conflict", STALE_HEAD_REFUSAL);
-          }
-        }
         const failure = reported.data ?? toToolError(error);
-        // Once the merge was dispatched, only a confirmed stale-head refusal proves no effect.
-        const uncertainMerge =
-          action.type === "pr.merge" &&
-          !(failure.code === "conflict" && failure.message === STALE_HEAD_REFUSAL);
+        const refusal =
+          action.type === "pr.merge" && reported.success ? confirmedMergeRefusal(error) : undefined;
+        const uncertainMerge = action.type === "pr.merge" && refusal === undefined;
         board.recordExecution(
           card.id,
           {
             ok: false,
+            ...(refusal !== undefined ? { outcome: "no_effect" } : {}),
+            ...(uncertainMerge ? { outcome: "result_unknown" } : {}),
             detail: {
               code: failure.code,
               message: failure.message,
@@ -608,8 +623,16 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           },
           changeMeta,
         );
+        if (action.type === "pr.merge" && refusal === "head_changed") {
+          const head = GitSha.safeParse(
+            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+          );
+          if (head.success && head.data !== action.headSha) {
+            await pendReplacementMerge(call, thread, card, action, head.data, failure.message);
+          }
+        }
         if (uncertainMerge) throw new ToolFailure(failure.code, RECONCILIATION_REQUIRED);
-        throw error instanceof ToolFailure ? error : new ToolFailure(failure.code, failure.message);
+        throw new ToolFailure(failure.code, failure.message, failure.retryable);
       }
       board.recordExecution(
         card.id,

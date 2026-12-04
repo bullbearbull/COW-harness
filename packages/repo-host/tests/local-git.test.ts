@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LocalGitRepoHost, RepoHostError } from "../src/index.js";
+import { LocalGitRepoHost, MergeNoEffectError, RepoHostError } from "../src/index.js";
 
 const invoke = promisify(execFile);
 const REPO = "owner/repository";
@@ -234,7 +234,7 @@ describe("local git repo host", () => {
     });
     await expect(readOnly.pullRequestMergeResult(REPO, number)).resolves.toEqual({
       mergeSha: sha,
-      headSha: f.head,
+      mergedHeadSha: f.head,
     });
     const observed = commands.mock.calls as unknown as [string, string[]][];
     expect(observed.map(([, args]) => args[0])).toEqual([
@@ -410,6 +410,38 @@ describe("local git repo host", () => {
     },
   );
 
+  it("reports a typed no-effect conflict and can merge the same head after the base resolves it", async () => {
+    const f = await fixture();
+    await f.checkout("main");
+    await f.write("initial.txt", "A base-side edit.\n");
+    const conflictingBase = await f.commit("Edit base");
+    await f.push("main");
+    await f.checkout("cow/change");
+    await f.write("initial.txt", "A separate feature-side edit.\n");
+    const head = await f.commit("Edit feature");
+    await f.push("cow/change");
+
+    const { number } = await f.open();
+    const snapshot = await f.bareGit("rev-parse", PULLS_REF);
+    const merge = { repo: REPO, pr: number, headSha: head, method: "squash" } as const;
+    const refused = await f.adapter.mergePullRequest(merge).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(MergeNoEffectError);
+    expect(refused).toMatchObject({ outcome: "no_effect", reason: "merge_refused" });
+    expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(snapshot);
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(conflictingBase);
+    await expect(f.adapter.pullRequestMergeResult(REPO, number)).resolves.toBeNull();
+
+    await f.checkout("main");
+    await f.write("initial.txt", "root\n");
+    await f.commit("Resolve base conflict");
+    await f.push("main");
+    const { sha } = await f.adapter.mergePullRequest(merge);
+    await expect(f.adapter.pullRequestMergeResult(REPO, number)).resolves.toEqual({
+      mergeSha: sha,
+      mergedHeadSha: head,
+    });
+  });
+
   it("creates a squash commit with the desired tree and one parent", async () => {
     const f = await fixture();
     const opened = await f.open();
@@ -482,7 +514,7 @@ describe("local git repo host", () => {
           code: "conflict",
           message:
             moving === "head"
-              ? "The pull request head changed; nothing was merged."
+              ? "The pull request head changed during the merge attempt; its outcome could not be confirmed."
               : "The base branch moved; try again.",
         },
       });

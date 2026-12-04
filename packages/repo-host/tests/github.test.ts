@@ -228,7 +228,7 @@ describe("GitHub repo host", () => {
 
   it("merges only the approved head and maps merge conflicts", async () => {
     const { adapter, fetch } = host(
-      json({ sha: BASE }),
+      json({ sha: BASE, merged: true }),
       json({}, { status: 409 }),
       json({ message: "A check is pending." }, { status: 405 }),
     );
@@ -241,9 +241,13 @@ describe("GitHub repo host", () => {
       }),
     ]);
     await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      outcome: "no_effect",
+      reason: "head_changed",
       error: { code: "conflict", message: "The pull request head changed; nothing was merged." },
     });
     await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      outcome: "no_effect",
+      reason: "merge_refused",
       error: {
         code: "conflict",
         message: "The pull request cannot be merged: A check is pending.",
@@ -544,21 +548,54 @@ describe("GitHub repo host", () => {
     ]);
   });
 
-  it.each([false, true])("reads merge evidence with one GET only (merged=%s)", async (merged) => {
+  it.each([false, true])("reads immutable merge evidence only (merged=%s)", async (merged) => {
     const mergeSha = "c".repeat(40);
+    const moved = "d".repeat(40);
     const { adapter, fetch } = host(
-      json({
-        merged,
-        merge_commit_sha: mergeSha,
-        head: { sha: HEAD },
-      }),
+      json({ merged, merge_commit_sha: mergeSha, head: { sha: moved } }),
+      json({ sha: mergeSha, parents: [{ sha: BASE }, { sha: HEAD }] }),
     );
     await expect(adapter.pullRequestMergeResult(REPO, 5)).resolves.toEqual(
-      merged ? { headSha: HEAD, mergeSha } : null,
+      merged ? { mergedHeadSha: HEAD, mergeSha } : null,
     );
     expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       [`${ROOT}/pulls/5`, "GET"],
+      ...(merged ? [[`${ROOT}/git/commits/${mergeSha}`, "GET"]] : []),
     ]);
+  });
+
+  it.each(["single parent", "wrong commit", "not found"] as const)(
+    "does not infer a merged head from the live PR (%s)",
+    async (outcome) => {
+      const mergeSha = "c".repeat(40);
+      const { adapter, fetch } = host(
+        json({ merged: true, merge_commit_sha: mergeSha, head: { sha: HEAD } }),
+        outcome === "not found"
+          ? json({}, { status: 404 })
+          : json({
+              sha: outcome === "wrong commit" ? BASE : mergeSha,
+              parents:
+                outcome === "single parent" ? [{ sha: HEAD }] : [{ sha: BASE }, { sha: HEAD }],
+            }),
+      );
+      await expect(adapter.pullRequestMergeResult(REPO, 5)).resolves.toEqual({
+        mergeSha,
+        mergedHeadSha: null,
+      });
+      expect(fetch.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
+    },
+  );
+
+  it("distinguishes an explicit refusal from an unconfirmed write response", async () => {
+    const { adapter, fetch } = host(json({ merged: false }), json({ sha: BASE }));
+    await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      outcome: "no_effect",
+      reason: "merge_refused",
+    });
+    const ambiguous = await adapter.mergePullRequest(merge).catch((error: unknown) => error);
+    expect(ambiguous).toMatchObject({ error: { code: "upstream" } });
+    expect(ambiguous).not.toHaveProperty("outcome");
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it.each([

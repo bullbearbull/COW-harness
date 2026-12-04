@@ -1,5 +1,5 @@
 import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
-import { RepoHostError } from "./errors.js";
+import { MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -170,7 +170,8 @@ export class GitHubRepoHost implements RepoHost {
       const when = date && Number.isFinite(date.valueOf()) ? ` Reset: ${date.toISOString()}.` : "";
       return new RepoHostError("limit", `GitHub rate limit reached.${when}`, true);
     }
-    if (merge && status === 409) return new RepoHostError("conflict", HEAD_CHANGED);
+    if (merge && status === 409)
+      return new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     if (status === 409) return new RepoHostError("conflict", "GitHub reported a conflict.");
     if (status === 422 || (merge && status === 405)) {
       const raw = await tryJson(response);
@@ -179,7 +180,7 @@ export class GitHubRepoHost implements RepoHost {
         privateFields,
       );
       if (merge && status === 405) {
-        return new RepoHostError(
+        return new MergeNoEffectError(
           "conflict",
           detail
             ? `The pull request cannot be merged: ${detail}`
@@ -250,10 +251,24 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
     // GitHub exposes a test merge SHA before the PR actually merges.
     if (data.merged !== true || typeof data.merge_commit_sha !== "string") return null;
-    validateSha(data.merge_commit_sha);
-    const headSha = str(obj(data.head).sha);
-    validateSha(headSha);
-    return { mergeSha: data.merge_commit_sha, headSha };
+    const mergeSha = data.merge_commit_sha;
+    validateSha(mergeSha);
+    // A normal merge preserves the exact PR head as its second parent. Squash
+    // and rebase rewrite it; the mutable PR head cannot fill the evidence gap.
+    let mergedHeadSha: string | null = null;
+    try {
+      const commit = obj(await this.rest(`${prefix}/git/commits/${encodeURIComponent(mergeSha)}`));
+      const parents = list(commit.parents);
+      if (commit.sha === mergeSha && parents.length === 2) {
+        validateSha(str(obj(parents[0]).sha));
+        const head = str(obj(parents[1]).sha);
+        validateSha(head);
+        mergedHeadSha = head;
+      }
+    } catch (error) {
+      if (!(error instanceof RepoHostError)) throw error;
+    }
+    return { mergeSha, mergedHeadSha };
   }
 
   async mergePullRequest(
@@ -266,7 +281,15 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(
       await this.rest(`${prefix}/pulls/${input.pr}/merge`, "PUT", body, { merge: true }),
     );
-    return { sha: str(data.sha) };
+    if (data.merged === false) {
+      throw new MergeNoEffectError("conflict", "The host did not merge the pull request.", true);
+    }
+    if (data.merged !== true) {
+      throw new RepoHostError("upstream", "GitHub did not confirm the merge result.");
+    }
+    const sha = str(data.sha);
+    validateSha(sha);
+    return { sha };
   }
 
   async branchHead(repo: string, branch: string): Promise<string | null> {
