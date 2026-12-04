@@ -98,13 +98,14 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       repository.success && Object.values(repository.data).every((value) => checkSecrets(value).ok)
         ? repository.data
         : null;
+    const repositoryDeferred = options.branchHead === undefined;
     const providers = credentialSummary(options);
     const models = engine.assignments.list(project.id);
     const workerRoleConfigured = models.some(({ target }) => target === "worker");
     const steps = {
       owner: displayName !== "",
-      repository: repo !== null,
-      providers: providers.some(({ present }) => present),
+      repository: repositoryDeferred || repo !== null,
+      providers: engine.connector.list().some(({ available }) => available),
       assignments: REQUIRED_ASSIGNMENTS.every((required) =>
         models.some(
           ({ target, model, registered }) =>
@@ -117,6 +118,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       nextStep: STEPS.find((step) => !steps[step]) ?? null,
       owner: { displayName },
       repository: repo,
+      repositoryDeferred,
       providers,
       workerRoleConfigured,
     });

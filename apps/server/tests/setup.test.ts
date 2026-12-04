@@ -61,11 +61,10 @@ describe("first-run API", () => {
   });
 
   it("reports the first incomplete step, updates status, and preserves unrelated project settings", async () => {
-    let present = false;
     const probe = vi.fn(async () => "a".repeat(40));
     const s = fixture({
       branchHead: probe,
-      credentialStatus: () => [{ envName: "DEMO_KEY", present }],
+      credentialStatus: () => [{ envName: "DEMO_KEY", present: true }],
     });
     const project = s.engine.createProject({
       key: "DEMO",
@@ -75,7 +74,8 @@ describe("first-run API", () => {
     });
     const status = `/api/setup/status?projectId=${project.id}`;
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
-      steps: { owner: true, repository: false, providers: false, assignments: false },
+      steps: { owner: true, repository: false, providers: true, assignments: false },
+      repositoryDeferred: false,
       nextStep: "repository",
     });
     const saved = await s.app.request(
@@ -91,10 +91,7 @@ describe("first-run API", () => {
     });
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
       repository: { repo: "org/demo", baseBranch: "release/next" },
-      nextStep: "providers",
-    });
-    present = true;
-    expect(await (await s.app.request(status, request())).json()).toMatchObject({
+      repositoryDeferred: false,
       nextStep: "assignments",
     });
     const modelResponse = await s.app.request(`/api/projects/${project.id}/model-assignments`, {
@@ -225,6 +222,65 @@ describe("first-run API", () => {
       error: { message: expect.stringContaining("not connected yet") },
     });
     expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+  });
+
+  it("opens setup with only a keyless model and defers but never saves an unverified repository", async () => {
+    const configs = ModelCatalogConfig.parse({
+      local: { adapter: "llamacpp", modelId: "local" },
+    });
+    const fakeFetch = vi.fn<typeof fetch>();
+    const s = fixture(
+      { credentialStatus: () => providerCredentialStatus(configs, {}) },
+      {
+        models: modelCatalog(configs, { env: {}, fetch: fakeFetch }),
+        defaults: { coordinator: "local", orchestrator: "local" },
+      },
+    );
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      nextStep: "assignments",
+      repositoryDeferred: true,
+      steps: { owner: true, repository: true, providers: true, assignments: false },
+      repository: null,
+      providers: [],
+    });
+    s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+      scope: "one",
+      target: "worker",
+      model: "local",
+    });
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      nextStep: null,
+      repositoryDeferred: true,
+      steps: { owner: true, repository: true, providers: true, assignments: true },
+    });
+    const rejected = await s.app.request(
+      s.repo,
+      request(OWNER_TOKEN, { repo: "org/demo", baseBranch: "main" }),
+    );
+    expect(rejected.status).toBe(502);
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+    expect(fakeFetch).not.toHaveBeenCalled();
+  });
+
+  it("does not treat credential metadata as an available model", async () => {
+    const configs = ModelCatalogConfig.parse({
+      missing: { adapter: "anthropic", modelId: "remote", apiKeyEnv: "REQUIRED_KEY" },
+    });
+    const fakeFetch = vi.fn<typeof fetch>();
+    const s = fixture(
+      { credentialStatus: () => [{ envName: "OTHER_KEY", present: true }] },
+      {
+        models: modelCatalog(configs, { env: {}, fetch: fakeFetch }),
+        defaults: { coordinator: "missing", orchestrator: "missing" },
+      },
+    );
+    expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      nextStep: "providers",
+      repositoryDeferred: true,
+      steps: { repository: true, providers: false },
+      providers: [{ envName: "OTHER_KEY", present: true }],
+    });
+    expect(fakeFetch).not.toHaveBeenCalled();
   });
 
   it("does not change repository settings when the branch is missing or verification throws", async () => {

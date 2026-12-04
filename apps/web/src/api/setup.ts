@@ -11,6 +11,7 @@ export interface SetupStatus {
   nextStep: SetupStep | null;
   owner: { displayName: string };
   repository: RepositorySettings | null;
+  repositoryDeferred: boolean;
   workerRoleConfigured: boolean;
   providers: { envName: string; present: boolean }[];
 }

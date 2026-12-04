@@ -15,6 +15,14 @@ const STEP_LABELS: Record<SetupStep, string> = {
 
 const SETUP_TARGETS = new Set(["coordinator", "orchestrator", "worker"]);
 
+export function RepositoryDeferredNotice() {
+  return (
+    <p role="note" lang="ko">
+      저장소 호스트가 아직 연결되지 않아 저장소 확인을 건너뜀
+    </p>
+  );
+}
+
 export function SetupGate({
   api,
   onDisconnect,
@@ -22,7 +30,7 @@ export function SetupGate({
 }: {
   api: ApiClient;
   onDisconnect: () => void;
-  children: ReactNode;
+  children: (repositoryDeferred: boolean) => ReactNode;
 }) {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [error, setError] = useState("");
@@ -49,7 +57,7 @@ export function SetupGate({
     return () => request.current?.abort();
   }, [reload]);
 
-  if (status?.nextStep === null) return children;
+  if (status?.nextStep === null) return children(status.repositoryDeferred);
   return (
     <>
       <header>
@@ -60,6 +68,7 @@ export function SetupGate({
       </header>
       <main className="setup">
         <h2>First-run setup</h2>
+        {status?.repositoryDeferred && <RepositoryDeferredNotice />}
         {error && (
           <>
             <p role="alert">{error}</p>
@@ -127,7 +136,12 @@ function SetupWizard({
       <ol className="setup-steps" aria-label="Setup steps">
         {SETUP_STEPS.map((item) => (
           <li key={item} aria-current={item === step ? "step" : undefined}>
-            {STEP_LABELS[item]}: {status.steps[item] ? "Complete" : "Not complete"}
+            {STEP_LABELS[item]}:{" "}
+            {item === "repository" && status.repositoryDeferred
+              ? "Deferred"
+              : status.steps[item]
+                ? "Complete"
+                : "Not complete"}
           </li>
         ))}
       </ol>
@@ -140,7 +154,7 @@ function SetupWizard({
             onSave={(displayName) => save(() => api.saveOwnerName(displayName))}
           />
         )}
-        {step === "repository" && (
+        {step === "repository" && !status.repositoryDeferred && (
           <RepositoryStep
             initial={status.repository}
             pending={pending}
@@ -149,20 +163,27 @@ function SetupWizard({
         )}
         {step === "providers" && (
           <>
-            <p>
-              Set one of these variables in the server's <code>.env</code>, restart the server, then
-              check again. Do not enter provider keys in this application.
-            </p>
             {status.providers.length === 0 ? (
-              <p>No model catalog credential variables are configured.</p>
+              <p>
+                {status.steps.providers
+                  ? "A model is available without a provider key."
+                  : "No model catalog credential variables are configured."}
+              </p>
             ) : (
-              <ul>
-                {status.providers.map(({ envName, present }) => (
-                  <li key={envName}>
-                    <code>{envName}</code>: {present ? "Present" : "Key missing"}
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p>
+                  To enable a model whose key is missing, set its variable in the server's{" "}
+                  <code>.env</code>, restart the server, then check again. Do not enter provider
+                  keys in this application.
+                </p>
+                <ul>
+                  {status.providers.map(({ envName, present }) => (
+                    <li key={envName}>
+                      <code>{envName}</code>: {present ? "Present" : "Key missing"}
+                    </li>
+                  ))}
+                </ul>
+              </>
             )}
             <button type="button" disabled={pending} onClick={() => void save()}>
               Check again

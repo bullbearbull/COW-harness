@@ -1,16 +1,19 @@
 import { MessageEnvelope } from "@cow-harness/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { normalizeApiAddress } from "./api/address";
-import { ApiClient, type Connection } from "./api/client";
+import { BoardClient } from "./api/board";
+import { isBoardEvent } from "./api/board-read";
+import type { ApiClient, Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
+import { BoardView } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
-import { SetupGate } from "./components/Setup";
+import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
@@ -88,10 +91,12 @@ interface WorkspaceProps {
 
 function ConnectedWorkspace(props: WorkspaceProps) {
   const { connection, fetchImpl, onDisconnect } = props;
-  const api = useMemo(() => new ApiClient(connection, fetchImpl), [connection, fetchImpl]);
+  const api = useMemo(() => new BoardClient(connection, fetchImpl), [connection, fetchImpl]);
   return (
     <SetupGate api={api} onDisconnect={onDisconnect}>
-      <Workspace {...props} api={api} />
+      {(repositoryDeferred) => (
+        <Workspace {...props} api={api} repositoryDeferred={repositoryDeferred} />
+      )}
     </SetupGate>
   );
 }
@@ -101,7 +106,8 @@ function Workspace({
   fetchImpl,
   onDisconnect,
   api,
-}: WorkspaceProps & { api: ApiClient }) {
+  repositoryDeferred,
+}: WorkspaceProps & { api: BoardClient; repositoryDeferred: boolean }) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });
@@ -112,6 +118,7 @@ function Workspace({
   const [assignmentRevision, setAssignmentRevision] = useState(0);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
+  const [boardRevision, setBoardRevision] = useState(0);
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
 
@@ -155,6 +162,7 @@ function Workspace({
         opened = true;
       },
       onEvent: (line) => {
+        if (isBoardEvent(line.type)) setBoardRevision((revision) => revision + 1);
         if (line.type === "model.assignment") assignments.schedule();
         if (line.type === "model.turn" && acceptTurn(line.id)) {
           setUsage((previous) => addTurn(previous, line.payload));
@@ -196,6 +204,7 @@ function Workspace({
           Disconnect
         </button>
       </header>
+      {repositoryDeferred && <RepositoryDeferredNotice />}
       <div className="workspace">
         <nav aria-label="Threads">
           <button
@@ -207,6 +216,16 @@ function Workspace({
             }}
           >
             Project chat
+          </button>
+          <button
+            type="button"
+            aria-pressed={!showModels && selected === "board"}
+            onClick={() => {
+              setShowModels(false);
+              setSelected("board");
+            }}
+          >
+            Board
           </button>
           <button type="button" aria-pressed={showModels} onClick={() => setShowModels(true)}>
             Models
@@ -235,6 +254,8 @@ function Workspace({
             <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
           ) : selected === null ? (
             <ProjectChat api={api} messages={chat} />
+          ) : selected === "board" ? (
+            <BoardView api={api} revision={boardRevision + streamRevision} />
           ) : (
             <ThreadPanel
               key={selected}
