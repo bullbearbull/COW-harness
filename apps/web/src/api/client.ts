@@ -10,8 +10,10 @@ import {
 import type {
   AssignmentChangeResult,
   AssignmentRow,
+  AssignmentSettings,
   BalanceSource,
   CatalogModel,
+  CatalogSettings,
   GroupInput,
   ModelGroup,
   ProviderAccount,
@@ -205,15 +207,20 @@ export class ApiClient {
     return reviewDisplayText(value, this.connection.token);
   }
 
+  modelCatalog(): Promise<CatalogSettings> {
+    return this.request(this.projectEndpoint("/models"));
+  }
+
   async listModels(): Promise<CatalogModel[]> {
-    return (await this.request<{ models: CatalogModel[] }>(this.projectEndpoint("/models"))).models;
+    return (await this.modelCatalog()).models;
+  }
+
+  modelAssignments(): Promise<AssignmentSettings> {
+    return this.request(this.projectEndpoint("/model-assignments"));
   }
 
   async listAssignments(): Promise<AssignmentRow[]> {
-    const result = await this.request<{ assignments: AssignmentRow[] }>(
-      this.projectEndpoint("/model-assignments"),
-    );
-    return result.assignments;
+    return (await this.modelAssignments()).assignments;
   }
 
   changeAssignments(
