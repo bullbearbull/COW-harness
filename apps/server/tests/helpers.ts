@@ -120,6 +120,24 @@ export class FakeRepo implements RepoHost {
     return head;
   }
 
+  async pullRequestDiff(repo: string, pr: number): ReturnType<RepoHost["pullRequestDiff"]> {
+    return {
+      headSha: await this.pullRequestHead(repo, pr),
+      baseSha: "c".repeat(40),
+      files: [],
+      truncated: false,
+    };
+  }
+
+  async pullRequestStatus(repo: string, pr: number): ReturnType<RepoHost["pullRequestStatus"]> {
+    return {
+      headSha: await this.pullRequestHead(repo, pr),
+      state: "open",
+      mergeable: true,
+      checks: [],
+    };
+  }
+
   async mergePullRequest(input: Parameters<RepoHost["mergePullRequest"]>[0]) {
     this.merged.push(input);
     return { sha: "b".repeat(40) };

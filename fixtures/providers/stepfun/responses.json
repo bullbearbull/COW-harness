@@ -1,0 +1,359 @@
+{
+  "openai": {
+    "single": {
+      "id": "chat-fixture",
+      "object": "chat.completion",
+      "created": 0,
+      "model": "step-5-preview",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call-fixture-1",
+                "type": "function",
+                "function": {
+                  "name": "echo",
+                  "arguments": "{\"value\":1}"
+                }
+              }
+            ],
+            "reasoning_content": "I should ask the tool."
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "total_tokens": 16,
+        "cached_tokens": 5
+      }
+    },
+    "multiple": {
+      "id": "chat-fixture",
+      "object": "chat.completion",
+      "created": 0,
+      "model": "step-5-preview",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call-fixture-2",
+                "type": "function",
+                "function": {
+                  "name": "echo",
+                  "arguments": "{\"value\":2}"
+                }
+              },
+              {
+                "id": "call-fixture-3",
+                "type": "function",
+                "function": {
+                  "name": "echo",
+                  "arguments": "{\"value\":3}"
+                }
+              }
+            ],
+            "reasoning_content": "I should ask the tool."
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "total_tokens": 16,
+        "cached_tokens": 5
+      }
+    },
+    "text": {
+      "id": "chat-fixture",
+      "object": "chat.completion",
+      "created": 0,
+      "model": "step-5-preview",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "Tools completed."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "total_tokens": 16,
+        "cached_tokens": 5
+      }
+    },
+    "json": {
+      "id": "chat-fixture",
+      "object": "chat.completion",
+      "created": 0,
+      "model": "step-5-preview",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "{\"answer\":42}"
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "total_tokens": 16,
+        "cached_tokens": 5
+      }
+    },
+    "stream": [
+      {
+        "id": "chat-fixture",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "step-5-preview",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": "Stream "
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chat-fixture",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "step-5-preview",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "works."
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 12,
+          "completion_tokens": 4,
+          "total_tokens": 16,
+          "cached_tokens": 5
+        }
+      }
+    ]
+  },
+  "anthropic": {
+    "single": {
+      "id": "message-fixture",
+      "type": "message",
+      "role": "assistant",
+      "model": "step-5-preview",
+      "stop_sequence": null,
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call-fixture-1",
+          "name": "echo",
+          "input": {
+            "value": 1
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      }
+    },
+    "multiple": {
+      "id": "message-fixture",
+      "type": "message",
+      "role": "assistant",
+      "model": "step-5-preview",
+      "stop_sequence": null,
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call-fixture-2",
+          "name": "echo",
+          "input": {
+            "value": 2
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call-fixture-3",
+          "name": "echo",
+          "input": {
+            "value": 3
+          }
+        }
+      ],
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      }
+    },
+    "text": {
+      "id": "message-fixture",
+      "type": "message",
+      "role": "assistant",
+      "model": "step-5-preview",
+      "stop_sequence": null,
+      "content": [
+        {
+          "type": "text",
+          "text": "Tools completed."
+        }
+      ],
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      }
+    },
+    "json": {
+      "id": "message-fixture",
+      "type": "message",
+      "role": "assistant",
+      "model": "step-5-preview",
+      "stop_sequence": null,
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"answer\":42}"
+        }
+      ],
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      }
+    },
+    "stream": [
+      {
+        "type": "message_start",
+        "message": {
+          "id": "message-fixture",
+          "type": "message",
+          "role": "assistant",
+          "model": "step-5-preview",
+          "stop_sequence": null,
+          "content": [],
+          "stop_reason": null,
+          "usage": {
+            "input_tokens": 12,
+            "output_tokens": 0
+          }
+        }
+      },
+      {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+          "type": "text",
+          "text": ""
+        }
+      },
+      {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "text_delta",
+          "text": "Stream "
+        }
+      },
+      {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "text_delta",
+          "text": "works."
+        }
+      },
+      {
+        "type": "content_block_stop",
+        "index": 0
+      },
+      {
+        "type": "message_delta",
+        "delta": {
+          "stop_reason": "end_turn",
+          "stop_sequence": null
+        },
+        "usage": {
+          "output_tokens": 4
+        }
+      },
+      {
+        "type": "message_stop"
+      }
+    ]
+  },
+  "errors": {
+    "auth": {
+      "status": 401,
+      "body": {
+        "error": {
+          "type": "authentication_error",
+          "message": "Synthetic upstream detail."
+        }
+      }
+    },
+    "rate": {
+      "status": 429,
+      "body": {
+        "error": {
+          "type": "rate_limit_error",
+          "message": "Synthetic upstream detail."
+        }
+      }
+    },
+    "balance": {
+      "status": 402,
+      "body": {
+        "error": {
+          "type": "payment_required",
+          "message": "Synthetic upstream detail."
+        }
+      }
+    },
+    "invalid": {
+      "status": 400,
+      "body": {
+        "error": {
+          "type": "invalid_request_error",
+          "message": "Synthetic upstream detail."
+        }
+      }
+    }
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "step-5-preview",
+        "object": "model",
+        "created": 0,
+        "owned_by": "fixture"
+      }
+    ]
+  }
+}

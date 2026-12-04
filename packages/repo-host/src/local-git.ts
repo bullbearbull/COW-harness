@@ -1,8 +1,16 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
 import { RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
-import type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";
+import type {
+  BranchComparison,
+  PullRequestDiff,
+  PullRequestFile,
+  PullRequestOpened,
+  PullRequestStatus,
+  RepoHost,
+} from "./types.js";
 
 export interface LocalGitOptions {
   repos: Record<string, string>;
@@ -27,7 +35,7 @@ interface PullSnapshot {
   pulls: PullRequest[];
 }
 
-type GitOutput = { stdout: string; code: number };
+type GitOutput = { stdout: string; code: number; truncated?: boolean };
 type FileStatus = BranchComparison["files"][number]["status"];
 
 const invoke = promisify(execFile);
@@ -107,6 +115,44 @@ function parseFiles(output: string): BranchComparison["files"] {
   return files;
 }
 
+function diffKey(path: string, previousPath?: string): string {
+  return JSON.stringify([previousPath ?? null, path]);
+}
+
+function parseCounts(output: string) {
+  const counts = new Map<string, { additions: number; deletions: number; binary: boolean }>();
+  const records = output.split("\0");
+  for (let i = 0; i < records.length - 1; ) {
+    const entry = records[i++] ?? "";
+    const first = entry.indexOf("\t");
+    const second = entry.indexOf("\t", first + 1);
+    if (first < 0 || second < 0) throw upstream();
+    const left = entry.slice(0, first);
+    const right = entry.slice(first + 1, second);
+    const binary = left === "-" && right === "-";
+    const additions = binary ? 0 : Number(left);
+    const deletions = binary ? 0 : Number(right);
+    if (!Number.isSafeInteger(additions) || !Number.isSafeInteger(deletions)) throw upstream();
+    const name = entry.slice(second + 1);
+    const previousPath = name === "" ? records[i++] : undefined;
+    const path = name === "" ? records[i++] : name;
+    if (!path || (name === "" && !previousPath)) throw upstream();
+    counts.set(diffKey(path, previousPath), { additions, deletions, binary });
+  }
+  return counts;
+}
+
+function reviewStatus(status: FileStatus): PullRequestFile["status"] {
+  switch (status) {
+    case "copied":
+      return "added";
+    case "changed":
+      return "modified";
+    default:
+      return status;
+  }
+}
+
 function parseCommits(output: string): BranchComparison["commits"] {
   const commits: BranchComparison["commits"] = [];
   const delimiter = "\x1e\n";
@@ -176,6 +222,7 @@ export class LocalGitRepoHost implements RepoHost {
     args: string[],
     input?: string,
     maxBuffer = GIT_OUTPUT_LIMIT,
+    allowTruncated = false,
   ): Promise<GitOutput> {
     try {
       const child = invoke(this.git, ["--git-dir", path, ...args], {
@@ -192,6 +239,16 @@ export class LocalGitRepoHost implements RepoHost {
       const { stdout } = await child;
       return { stdout, code: 0 };
     } catch (error) {
+      if (
+        allowTruncated &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" &&
+        "stdout" in error &&
+        typeof error.stdout === "string"
+      ) {
+        return { stdout: error.stdout, code: 0, truncated: true };
+      }
       if (
         error instanceof Error &&
         "code" in error &&
@@ -314,6 +371,15 @@ export class LocalGitRepoHost implements RepoHost {
     }
   }
 
+  private async containsMerge(path: string, tip: string | null, sha: string): Promise<boolean> {
+    if (tip === null) return false;
+    if (tip === sha) return true;
+    const result = await this.command(path, ["merge-base", "--is-ancestor", sha, tip]);
+    if (result.code === 0) return true;
+    if (result.code === 1) return false;
+    throw upstream();
+  }
+
   private async finalizeLandedMerge(
     path: string,
     pr: number,
@@ -328,17 +394,20 @@ export class LocalGitRepoHost implements RepoHost {
       if (pull.state === "merged" && pull.mergeSha === sha) return true;
       if (pull.state !== "open") return false;
 
+      const tip = await this.branchSha(path, pull.base);
+      if (tip === null || !(await this.containsMerge(path, tip, sha))) return false;
+
       snapshot.pulls[pr - 1] = {
         ...pull,
         state: "merged",
         mergeSha: sha,
         headSha: approvedHead,
       };
-      // The merge commit is already in place. Only reconcile its record, preserving other PR edits.
-      if (await this.storePulls(path, snapshot, [`verify ${ref(pull.base)} ${sha}`], true))
+      // The merge is reachable. Verify the exact observed tip, then update only the record.
+      if (await this.storePulls(path, snapshot, [`verify ${ref(pull.base)} ${tip}`], true))
         return true;
       if (
-        (await this.branchSha(path, pull.base)) !== sha ||
+        (await this.branchSha(path, pull.base)) === tip &&
         (await this.pullOid(path)) === snapshot.oid
       ) {
         return false;
@@ -351,25 +420,9 @@ export class LocalGitRepoHost implements RepoHost {
     path: string,
     pr: number,
   ): Promise<{ pull: PullRequest; head: string | null }> {
-    for (let attempt = 0; attempt < REREADS; attempt++) {
-      const snapshot = await this.readPulls(path);
-      const pull = this.pull(snapshot.pulls, pr);
-      const head = await this.branchSha(path, pull.head);
-      if (head === null || head === pull.headSha) return { pull, head };
-
-      const updated = { ...pull, headSha: head };
-      snapshot.pulls[pr - 1] = updated;
-      if (await this.storePulls(path, snapshot, [`verify ${ref(pull.head)} ${head}`])) {
-        return { pull: updated, head };
-      }
-      if (
-        (await this.pullOid(path)) === snapshot.oid &&
-        (await this.branchSha(path, pull.head)) === head
-      ) {
-        throw upstream();
-      }
-    }
-    throw new RepoHostError("conflict", "The local pull request changed; try again.");
+    const snapshot = await this.readPulls(path);
+    const pull = this.pull(snapshot.pulls, pr);
+    return { pull, head: await this.branchSha(path, pull.head) };
   }
 
   private async mergeTree(path: string, base: string, head: string): Promise<string | null> {
@@ -479,7 +532,7 @@ export class LocalGitRepoHost implements RepoHost {
     ];
     if (await this.storePulls(path, snapshot, commands, true)) return { sha };
     const observedBase = await this.branchSha(path, pull.base);
-    if (observedBase === sha) {
+    if (observedBase !== base && (await this.containsMerge(path, observedBase, sha))) {
       try {
         if (await this.finalizeLandedMerge(path, input.pr, pull, sha, input.headSha))
           return { sha };
@@ -534,6 +587,70 @@ export class LocalGitRepoHost implements RepoHost {
     };
   }
 
+  async pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff> {
+    const path = this.path(repo);
+    const pull = this.pull((await this.readPulls(path)).pulls, pr);
+    const baseSha = await this.requireBranch(path, pull.base);
+    const headSha = await this.requireBranch(path, pull.head);
+    const mergeBase = (await this.requireOutput(path, ["merge-base", baseSha, headSha])).trim();
+    const diff = [
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--submodule=short",
+      "-M",
+    ];
+    const range = [mergeBase, headSha];
+    const names = parseFiles(
+      await this.requireOutput(path, [...diff, "--name-status", "-z", ...range]),
+    );
+    const counts = parseCounts(
+      await this.requireOutput(path, [...diff, "--numstat", "-z", ...range]),
+    );
+    const preview = new DiffPreview();
+    preview.truncated = names.length > MAX_DIFF_FILES;
+    for (const row of names.slice(0, MAX_DIFF_FILES)) {
+      const lines = counts.get(diffKey(row.path, row.previousPath));
+      if (!lines) throw upstream();
+      const common = {
+        path: row.path,
+        status: reviewStatus(row.status),
+        ...(row.status === "renamed" && row.previousPath !== undefined
+          ? { previousPath: row.previousPath }
+          : {}),
+        additions: lines.additions,
+        deletions: lines.deletions,
+      };
+      if (lines.binary || preview.patchBudget === 0) {
+        preview.add({ ...common, patch: null }, !lines.binary);
+        continue;
+      }
+      const paths = row.previousPath === undefined ? [row.path] : [row.previousPath, row.path];
+      const patch = await this.command(
+        path,
+        [...diff, "--patch", "--unified=3", ...range, "--", ...paths],
+        undefined,
+        MAX_PATCH_BYTES,
+        true,
+      );
+      if (patch.code !== 0) throw upstream();
+      preview.add({ ...common, patch: patch.stdout }, patch.truncated);
+    }
+    if (
+      (await this.branchSha(path, pull.head)) !== headSha ||
+      (await this.branchSha(path, pull.base)) !== baseSha
+    ) {
+      throw new RepoHostError(
+        "conflict",
+        "The pull request changed while its diff was being read.",
+        true,
+      );
+    }
+    return { headSha, baseSha, files: preview.files, truncated: preview.truncated };
+  }
+
   async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
     const path = this.path(repo);
     const { pull, head } = await this.currentPull(path, pr);
@@ -548,7 +665,7 @@ export class LocalGitRepoHost implements RepoHost {
       state: pull.state,
       headRef: pull.head,
       baseRef: pull.base,
-      headSha: pull.headSha,
+      headSha: head ?? pull.headSha,
       mergeable,
       checks: [],
       reviews: [],

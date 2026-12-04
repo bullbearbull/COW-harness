@@ -213,6 +213,14 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 
 받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 댓글 쓰기는 멘션을 자동 생성하거나 Worker를 호출하지 않는다.
 
+### 병합 결정 검토
+
+`GET /api/decisions/:decisionId/merge-review`는 프로젝트 소유자만 호출할 수 있다. 응답은 `decisionId`, `pinnedHeadSha`(카드에 고정한 값), `currentHeadSha`, `baseSha`, `headChanged`, `mergeable`, `checks`, `files`, `truncated`를 돌려준다. 검사는 `{ name, state }`이며 상태는 `passed`, `failed`, `pending`이다. 로컬 호스트는 빈 검사 목록을 반환한다.
+
+파일마다 `path`, `status`, `additions`, `deletions`, `patch`, `patchTruncated`가 있다. 이름을 바꾼 파일은 `previousPath`도 있다. 패치가 없으면 `patch`는 `null`이다. 최대 파일 200개, 파일당 패치 16 KiB, 전체 패치 128 KiB이며 일부를 잘랐으면 `truncated`가 참이다.
+
+파일과 검사 결과는 응답의 `currentHeadSha`에 해당한다. 카드의 head와 다르면 `headChanged`가 참이고 `mergeable`은 거짓이다. 저장소 호스트에서 병합 가능 여부를 아직 알 수 없으면 `mergeable`은 `null`이다. 조회는 카드에 답하거나 병합하지 않는다. 조회 중 head가 바뀌어 파일과 검사를 같은 head로 맞출 수 없으면 409를 돌려준다.
+
 ## 7. 화면
 
 - 이슈 목록과 칸반(상태별 열). 팀과 태그로 거른다.
