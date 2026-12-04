@@ -683,6 +683,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (effectClaim(board, key, action) !== null) {
         throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
       }
+      // Check within the settlement transaction: reconciliation can finish
+      // while the original adapter call is still waiting for its response.
+      const completedResult = () => {
+        if (ownDecision(card.id, call).executedAt === null) return undefined;
+        return {
+          ...board.getExternal(key)?.result,
+          decisionId: card.id,
+          executed: true,
+          type: action.type,
+        };
+      };
       let detail: Record<string, unknown>;
       try {
         detail = await perform(deps, action, card.id);
@@ -693,17 +704,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           releaseClaim = false,
         ) =>
           log.transaction(() => {
-            // A concurrent reconciliation can confirm success while the
-            // original transport call is still waiting for its response.
-            const current = ownDecision(card.id, call);
-            if (current.executedAt !== null) {
-              return {
-                ...board.getExternal(key)?.result,
-                decisionId: card.id,
-                executed: true,
-                type: action.type,
-              };
-            }
+            const completed = completedResult();
+            if (completed !== undefined) return completed;
             board.recordExecution(card.id, execution, changeMeta);
             if (releaseClaim) board.releaseExternal(key);
             return undefined;
@@ -755,15 +757,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         if (preserved !== undefined) return preserved;
         throw new ToolFailure(failure.code, message);
       }
-      log.transaction(() => {
+      return log.transaction(() => {
+        const completed = completedResult();
+        if (completed !== undefined) return completed;
         board.recordExecution(
           card.id,
           { ok: true, detail: { type: action.type, ...detail } },
           changeMeta,
         );
         board.finishExternal(key, detail);
+        return { decisionId: card.id, executed: true, type: action.type, ...detail };
       });
-      return { decisionId: card.id, executed: true, type: action.type, ...detail };
     },
 
     role_list: (_input, call): RoleListResult => {

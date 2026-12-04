@@ -670,7 +670,7 @@ describe("decision cards", () => {
     expect(movedHead).not.toHaveBeenCalled();
   });
 
-  it.each(["ambiguous", "no_effect"] as const)(
+  it.each(["ambiguous", "no_effect", "success"] as const)(
     "preserves reconciled success and the claim after a late %s merge response",
     async (outcome) => {
       const s = setup();
@@ -680,7 +680,9 @@ describe("decision cards", () => {
       await s.engine.idle();
 
       let refuseOriginal: (error: Error) => void = () => {};
-      const response = new Promise<{ sha: string }>((_resolve, reject) => {
+      let resolveOriginal: (result: { sha: string }) => void = () => {};
+      const response = new Promise<{ sha: string }>((resolve, reject) => {
+        resolveOriginal = resolve;
         refuseOriginal = reject;
       });
       let markStarted = () => {};
@@ -742,7 +744,9 @@ describe("decision cards", () => {
         });
         expect(claim?.result).toEqual(result);
 
-        refuseOriginal(late);
+        s.clock.advance(1_000);
+        if (outcome === "success") resolveOriginal({ sha: mergeSha });
+        else refuseOriginal(late);
         const settled = await original;
         expect(s.engine.board.getDecision(decisionId)).toEqual(decision);
         expect(s.engine.board.getExternal(key)).toEqual(claim);
