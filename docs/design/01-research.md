@@ -24,7 +24,7 @@
 
 ### 바꿀 점
 
-- Linear에서는 같은 이슈에서 외부 에이전트를 댓글로 다시 @호출하면, 그 에이전트의 가장 최근 세션(진행 중이든 끝났든)에 후속 `prompt`로 들어간다(2026-09-24 변경). 다른 에이전트는 같은 이슈에서 따로 세션을 연다. COW-harness도 같은 Worker를 다시 부르면 열린 세션의 `prompt`로 넣는다. 다른 점은, 브랜치에 쓰는 세션이 열려 있는 동안 브랜치에 쓰는 다른 Worker를 부를 수 없게 한다는 것이다. 한 브랜치에 둘이 함께 쓰지 않게 하려는 것이다(02의 R9). 브랜치에 쓰지 않는 Worker(조사, 리뷰)는 Linear처럼 따로 세션을 연다.
+- Linear에서는 같은 이슈에서 외부 에이전트를 댓글로 다시 @호출하면, 그 에이전트의 가장 최근 세션(진행 중이든 끝났든)에 후속 `prompt`로 들어간다(2026-09-24 변경). 다른 에이전트는 같은 이슈에서 따로 세션을 연다. COW-harness도 같은 역할을 다시 부르면 열린 세션의 `prompt`로 넣는다. 다른 점은, 브랜치에 쓰는 세션이 열려 있는 동안 브랜치에 쓰는 새 세션을 열 수 없게 한다는 것이다. 한 브랜치에 둘이 함께 쓰지 않게 하려는 것이다(02의 R9). 브랜치에 쓰지 않는 역할(explore, search, demo tester)은 Linear처럼 따로 세션을 연다.
 - 취소 상태(`canceled`)를 더한다. 사람이나 Orchestrator가 멈춘 세션을 실패(`error`)와 구분하기 위해서다.
 
 ## 2. Vibe Kanban
@@ -93,15 +93,40 @@ desplega-ai의 `agent-swarm` 저장소(MIT 라이선스)를 읽었다.
 
 ### 가져올 점
 
-- 하네스가 띄우는 Worker는 ACP 클라이언트로 붙인다. 에이전트마다 출력 형식을 따로 해석하지 않아도 된다.
-- `session/update`를 게시판 활동으로 옮긴다. 대응 표는 04에 있다.
+- 처음 버전에서는 쓰지 않는다. Worker는 COW-harness 안의 Worker 루프로 돈다(04의 4절). 바깥 에이전트 연결을 열 때 이 절을 따른다.
+- 그때 하네스가 띄우는 바깥 에이전트는 ACP 클라이언트로 붙인다. 에이전트마다 출력 형식을 따로 해석하지 않아도 된다.
+- `session/update`를 게시판 활동으로 옮긴다. 대응 표는 04의 8.1절에 있다.
 
 ### 주의할 점
 
 - 권한 요청을 모두 자동으로 승인하면 Worker가 작업 공간 밖을 건드릴 수 있다. 정책으로 작업 공간 안의 파일과 허용한 명령만 승인한다.
-- v1으로 시작하고, v2는 안정판이 나온 뒤 어댑터에서 받는다.
+- v1과 v2 가운데 무엇으로 시작할지는 바깥 에이전트 연결을 열 때 정한다.
 
-## 5. 출처
+## 5. oh-my-opencode (OmO)
+
+Worker 역할을 나누고 역할마다 모델을 배정하는 방식을 정하려고 조사했다.
+
+### 요약
+
+- OpenCode 플러그인(oh-my-opencode)으로 시작했다. 2026-12 현재 이름은 OmO이고, 저장소는 `code-yeongyu/oh-my-openagent`다. 기본 실행 환경은 pi를 고친 senpi이고, OpenCode판도 따로 있다.
+- 메인 에이전트가 `task` 도구로 일을 넘긴다. 일의 종류(category: `quick`, `deep-low`, `deep-high`, `ultrabrain`, `writing` 등)가 모델, 온도, 프롬프트를 정하고, 그 범주의 Worker가 일한다. 조사와 계획 검토는 읽기 전용 에이전트 넷(`explore`, `librarian`, `plan-consultant`, `plan-reviewer`)이 맡는다. 에이전트마다 프롬프트, 모델 사슬, 도구 정책이 따로 있다.
+- 모델 사슬은 첫 모델이 기본이고, 나머지는 API 오류가 나면 차례로 옮겨 가는 대체 모델이다. 모델마다 reasoning effort 단계(`low`, `medium`, `high`, `max` 등)를 붙인다.
+- `explore`와 `librarian`은 읽기 전용 허용 목록(`read`, `find`, `grep`, `ls`, 고른 `bash`, 읽기 전용 LSP 도구)만 쓴다. 파일을 쓰거나 고치지 못하고, 일을 다시 넘기지도 못한다.
+- 비싼 메인 에이전트 옆에 싼 모델을 두고, 쉬운 일은 싼 모델로 보낸다.
+
+### 가져올 점
+
+- 역할마다 기본 모델, 대체 모델 목록, effort를 두는 배정. 04의 `RoleSpec`이 이 모양을 따른다.
+- 읽기 전용 역할을 쓰는 역할과 나누고, 도구 정책으로 쓰기를 막는 것. COW-harness는 코드를 읽는 explore와 웹을 찾는 search로 나눈다.
+- 일의 종류를 보고 모델을 고르는 것. COW-harness에서는 Orchestrator가 일의 난이도를 보고 고른다(02의 R16).
+
+### 바꾸거나 버릴 점
+
+- 특정 에이전트 실행 환경(OpenCode, senpi)에 기대는 구조는 버린다. COW-harness는 Worker 도구 루프를 AI SDK로 직접 짠다(07).
+- 모델 사슬의 기본값은 특정 공급자와 구독 계정을 전제로 한다. COW-harness는 사람이 화면에서 배정을 정하고 바꾼 기록을 남긴다(02의 R17).
+- 라이선스는 Sustainable Use License 1.0으로, 내부 업무나 비상업 용도로만 쓰게 하는 소스 공개 라이선스다. 07의 허용 목록에 없으므로 코드는 가져오지 않고 방식만 참고한다.
+
+## 6. 출처
 
 - Linear Developers, "Getting Started": <https://linear.app/developers/agents>
 - Linear Developers, "Developing the Agent Interaction": <https://linear.app/developers/agent-interaction>
@@ -114,3 +139,6 @@ desplega-ai의 `agent-swarm` 저장소(MIT 라이선스)를 읽었다.
 - Agent Swarm, "MCP Tools Reference": <https://github.com/desplega-ai/agent-swarm/blob/main/MCP.md>
 - Agent Client Protocol, v1 "Overview"와 "Prompt Turn": <https://agentclientprotocol.com/protocol/overview>, <https://agentclientprotocol.com/protocol/prompt-turn>
 - Agent Client Protocol, "Agents": <https://agentclientprotocol.com/get-started/agents>
+- OmO README: <https://github.com/code-yeongyu/oh-my-openagent>
+- OmO, "Features Reference": <https://github.com/code-yeongyu/oh-my-openagent/blob/dev/docs/reference/features.md>
+- OmO LICENSE: <https://github.com/code-yeongyu/oh-my-openagent/blob/dev/LICENSE.md>
