@@ -7,7 +7,8 @@ import {
   modelCatalog,
   providerCredentialStatus,
 } from "../src/models/providers.js";
-import { FakeRepo, FakeWorkers, scriptedModel, setup } from "./helpers.js";
+import { effectKey } from "../src/repositories/tools.js";
+import { FakeRepo, FakeWorkers, ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const OWNER_TOKEN = "example-owner-token";
 const OTHER_TOKEN = "example-other-token";
@@ -30,6 +31,7 @@ function fixture(options: SetupOptions = {}, engineOptions?: Parameters<typeof s
   });
   return {
     ...s,
+    transport: s.repo,
     app,
     outsider,
     status: `/api/setup/status?projectId=${s.projectId}`,
@@ -41,6 +43,14 @@ function fixture(options: SetupOptions = {}, engineOptions?: Parameters<typeof s
 function request(token = OWNER_TOKEN, body?: object): RequestInit {
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   return body === undefined ? { headers } : { headers, method: "PUT", body: JSON.stringify(body) };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settled) => {
+    resolve = settled;
+  });
+  return { promise, resolve };
 }
 
 describe("first-run API", () => {
@@ -59,6 +69,218 @@ describe("first-run API", () => {
         .status,
     ).toBe(403);
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("counts approved repository decisions and uncertain PR operations without double counting", async () => {
+    const s = fixture({ branchHead: async () => "a".repeat(40) });
+    const { board } = s.engine;
+    const fixtureTools = { ...s, repo: s.transport };
+    const { call } = await openThread(fixtureTools);
+    const configured = { repo: "acme/app", baseBranch: "main" };
+    const target = { repo: "acme/another", baseBranch: "main" };
+    const options = [
+      { label: "Delete", consequence: "Removes the branch.", executes: true },
+      { label: "Keep", consequence: "Keeps the branch." },
+    ];
+    const card = await ok(fixtureTools, call, "decision_request", {
+      question: "Remove the obsolete branch?",
+      options,
+      recommended: 1,
+      action: {
+        type: "branch.delete",
+        repo: configured.repo,
+        branch: "work/old",
+        sha: "a".repeat(40),
+      },
+    });
+    const id = String(card.decisionId);
+    s.engine.answerDecision(id, s.ownerId, 0);
+    const scope = { projectId: s.projectId, ...configured };
+    const decisionKey = effectKey("decision", id);
+    const pullKey = effectKey("pull-open", s.projectId, configured.repo, "head", "main");
+    board.claimExternal(decisionKey, "fixture", scope);
+    board.claimExternal(pullKey, "fixture", scope);
+    const rejected = await s.app.request(s.repo, request(OWNER_TOKEN, target));
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: "conflict" },
+      pendingRepositoryEffects: 2,
+    });
+    const baseRejected = await s.app.request(
+      s.repo,
+      request(OWNER_TOKEN, { ...configured, baseBranch: "develop" }),
+    );
+    expect(baseRejected.status).toBe(409);
+    expect((await s.app.request(s.repo, request(OWNER_TOKEN, configured))).status).toBe(200);
+    expect(board.getProject(s.projectId)?.settings.repo).toBe(configured.repo);
+    board.releaseExternal(decisionKey);
+    board.finishExternal(pullKey, { number: 1 });
+    const approvalOnly = await s.app.request(s.repo, request(OWNER_TOKEN, target));
+    expect(await approvalOnly.json()).toMatchObject({ pendingRepositoryEffects: 1 });
+  });
+
+  it("separates declined decisions from unresolved legacy PR claims", async () => {
+    const s = fixture({ branchHead: async () => "a".repeat(40) });
+    const { board } = s.engine;
+    const tools = { ...s, repo: s.transport };
+    const { call } = await openThread(tools);
+    const verdict = await ok(tools, call, "decision_request", {
+      question: "Remove the unused branch?",
+      options: [
+        { label: "Delete", consequence: "Removes the branch.", executes: true },
+        { label: "Keep", consequence: "Keeps the branch." },
+      ],
+      recommended: 1,
+      action: {
+        type: "branch.delete",
+        repo: "acme/app",
+        branch: "work/old",
+        sha: "a".repeat(40),
+      },
+    });
+    s.engine.answerDecision(String(verdict.decisionId), s.ownerId, 1);
+    const legacyKey = effectKey("pull-open", "unknown-project", "acme/old", "head", "main");
+    board.claimExternal(legacyKey, "fixture");
+    const target = { repo: "acme/new", baseBranch: "main" };
+    const refused = await s.app.request(s.repo, request(OWNER_TOKEN, target));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ pendingRepositoryEffects: 1 });
+    board.finishExternal(legacyKey, { number: 1 });
+    expect((await s.app.request(s.repo, request(OWNER_TOKEN, target))).status).toBe(200);
+  });
+
+  it("rejects a stale repository effect at claim time before storing or dispatching it", async () => {
+    const s = fixture({ branchHead: async () => "a".repeat(40) });
+    const { board } = s.engine;
+    const old = { projectId: s.projectId, repo: "acme/app", baseBranch: "main" };
+    const key = effectKey("pull-open", s.projectId, old.repo, "head", old.baseBranch);
+    expect(
+      (await s.app.request(s.repo, request(OWNER_TOKEN, { repo: "acme/new", baseBranch: "main" })))
+        .status,
+    ).toBe(200);
+    expect(() => board.claimExternal(key, "fixture", old)).toThrowError(
+      expect.objectContaining({
+        error: expect.objectContaining({ code: "forbidden" }),
+      }),
+    );
+    expect(board.getExternal(key)).toBeUndefined();
+  });
+
+  it.each(["pending", "active", "awaitingInput", "stale", "complete"] as const)(
+    "conflicts on a repository or branch change while a writing session is %s but not finalized",
+    async (state) => {
+      const s = fixture({ branchHead: async () => "a".repeat(40) });
+      const { board } = s.engine;
+      const meta = {
+        actor: { kind: "human", id: s.ownerId } as const,
+        projectId: s.projectId,
+        threadId: null,
+        trust: "principal" as const,
+      };
+      const old = { repo: "acme/app", baseBranch: "main" };
+      board.setProjectRepository(s.projectId, old);
+      const issue = board.createIssue(
+        { projectId: s.projectId, title: "Existing work", threadId: null },
+        meta,
+      );
+      const session = board.createSession(
+        {
+          issueId: issue.id,
+          workerId: s.workerId,
+          roleId: "worker",
+          model: "fixture",
+          effort: null,
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes: true,
+          branch: "work/existing",
+          state,
+        },
+        meta,
+      );
+      const save = (settings: typeof old) => s.app.request(s.repo, request(OWNER_TOKEN, settings));
+      for (const settings of [
+        { ...old, repo: "acme/new" },
+        { ...old, baseBranch: "next" },
+      ]) {
+        const conflict = await save(settings);
+        expect(conflict.status).toBe(409);
+        expect(await conflict.json()).toMatchObject({
+          error: {
+            code: "conflict",
+            message: expect.stringContaining("write sessions or unpushed refs"),
+          },
+        });
+      }
+      expect(board.getProject(s.projectId)?.settings).toMatchObject(old);
+      expect((await save(old)).status).toBe(200);
+
+      board.setSessionState(session.id, "complete", meta);
+      board.finalizeSession(session.id, meta);
+      const ref = `refs/cow/unpushed/${session.id}`;
+      board.recordUnpushed(issue.id, ref, "a".repeat(40));
+      const next = { ...old, baseBranch: "next" };
+      expect((await save(next)).status).toBe(409);
+      expect(board.getProject(s.projectId)?.settings).toMatchObject(old);
+      board.clearUnpushed(issue.id, [ref]);
+      expect((await save(next)).status).toBe(200);
+      expect(board.getProject(s.projectId)?.settings).toMatchObject(next);
+    },
+  );
+
+  it("checks for new write work after asynchronous branch verification, scoped to the target project", async () => {
+    const scope = deferred<void>();
+    const verified = deferred<string>();
+    const s = fixture({
+      branchHead: () => {
+        scope.resolve();
+        return verified.promise;
+      },
+    });
+    const { board } = s.engine;
+    const meta = {
+      actor: { kind: "human", id: s.ownerId } as const,
+      projectId: s.projectId,
+      threadId: null,
+      trust: "principal" as const,
+    };
+    const old = { repo: "acme/app", baseBranch: "main" };
+    board.setProjectRepository(s.projectId, old);
+    const otherProject = s.engine.createProject({
+      key: "OTHER",
+      name: "Other project",
+      ownerId: s.ownerId,
+    });
+    function session(projectId: string, writes: boolean) {
+      const issue = board.createIssue({ projectId, title: "An issue", threadId: null }, meta);
+      return board.createSession(
+        {
+          issueId: issue.id,
+          workerId: s.workerId,
+          roleId: "worker",
+          model: "fixture",
+          effort: null,
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes,
+          branch: writes ? "work/fixture" : null,
+          state: "pending",
+        },
+        meta,
+      );
+    }
+    session(otherProject.id, true);
+    session(s.projectId, false);
+    const save = () => s.app.request(s.repo, request(OWNER_TOKEN, { ...old, baseBranch: "next" }));
+    const pending = save();
+    await scope.promise;
+    const started = session(s.projectId, true);
+    verified.resolve("a".repeat(40));
+    expect((await pending).status).toBe(409);
+    expect(board.getProject(s.projectId)?.settings).toMatchObject(old);
+    board.setSessionState(started.id, "complete", meta);
+    board.finalizeSession(started.id, meta);
+    expect((await save()).status).toBe(200);
   });
 
   it("reports the first incomplete step, updates status, and preserves unrelated project settings", async () => {
@@ -130,6 +352,7 @@ describe("first-run API", () => {
       model: "present",
     });
     expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
+      chatReady: { coordinator: false, orchestrator: true },
       nextStep: "assignments",
       steps: { assignments: false, providers: true },
       workerRoleConfigured: true,

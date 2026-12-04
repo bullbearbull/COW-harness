@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -283,4 +283,81 @@ it("fails closed on a setup-status error and does not start workspace traffic", 
   expect(fetchImpl.mock.calls.map(([path]) => path)).toEqual([STATUS_API]);
   expect(screen.getByRole("button", { name: "Retry setup status" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Project chat" })).toBeNull();
+});
+
+it.each(["model-not-ready", "status-error"])(
+  "opens the board and existing threads on request in %s without enabling unready chat",
+  async (reason) => {
+    let ready = false;
+    const thread = {
+      id: "thr_01JF3Q2A4B5C6D7E8F9G0H1J2K",
+      title: "Existing thread",
+      goal: "Historical conversation remains visible.",
+      status: "blocked",
+      checklist: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    };
+    const server = fake(COMPLETE_SETUP);
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const path = String(input);
+      if (path === STATUS_API && !ready) {
+        if (reason === "status-error") return new Response(null, { status: 503 });
+        return Response.json({
+          ...COMPLETE_SETUP,
+          steps: { ...COMPLETE_SETUP.steps, assignments: false },
+          nextStep: "assignments",
+          chatReady: { coordinator: false, orchestrator: false },
+        });
+      }
+      if (path === `${PROJECT_API}/threads`) return Response.json({ threads: [thread] });
+      if (path === `/api/threads/${thread.id}`)
+        return Response.json({ thread, decisions: [], messages: [] });
+      return server.fetchImpl(input, init);
+    });
+    const user = userEvent.setup();
+    render(<App fetchImpl={fetchImpl} />);
+    expect(await screen.findByRole("button", { name: "작업 공간으로 가기" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "작업 공간으로 가기" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Board" }));
+    expect(await screen.findByText("No issues match the selected filters.")).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: "Existing thread (blocked)" }));
+    expect(await screen.findByText(thread.goal)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Thread message").disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+    expect(fetchImpl.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+    ready = true;
+    await user.click(screen.getByRole("button", { name: "모델 상태 다시 확인" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Thread message").disabled).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Project chat" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(false);
+  },
+);
+
+it("unblocks chat when a setup retry succeeds after the workspace has opened", async () => {
+  let count = 0;
+  let complete!: (result: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    complete = resolve;
+  });
+  const server = fake(COMPLETE_SETUP);
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input) === STATUS_API) {
+      count += 1;
+      if (count === 1) return new Response(null, { status: 503 });
+      return pending;
+    }
+    return server.fetchImpl(input, init);
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("button", { name: "Retry setup status" }));
+  // Keep the incomplete setup visible while its retry is pending.
+  await user.click(screen.getByRole("button", { name: "작업 공간으로 가기" }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(true);
+  await act(async () => complete(Response.json(COMPLETE_SETUP)));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(false);
+  expect(count).toBe(2);
 });

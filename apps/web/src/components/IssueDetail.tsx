@@ -291,6 +291,7 @@ function ThreadDecisions({ api, revision, id }: IssueProps) {
           key={decision.id}
           api={api}
           decision={decision}
+          threadId={id}
           revision={revision}
           stale={thread.error !== undefined}
           onAccepted={thread.reload}

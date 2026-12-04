@@ -1,6 +1,7 @@
 import { checkSecrets } from "@cow-harness/policy";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { ProviderCredentialStatus } from "../models/providers.js";
 import type { RepoHost } from "../ports.js";
@@ -17,7 +18,6 @@ export interface SetupOptions {
 }
 
 const STEPS = ["owner", "repository", "providers", "assignments"] as const;
-const WORKSPACE_ROLES = ["coordinator", "orchestrator"] as const;
 const OwnerBody = z.strictObject({
   displayName: z
     .string()
@@ -106,13 +106,19 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       ({ target, model, registered }) =>
         target === "worker" && registered && engine.connector.isAvailable(model),
     );
+    const chatReady = {
+      coordinator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "coordinator").model,
+      ),
+      orchestrator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "orchestrator").model,
+      ),
+    };
     const steps = {
       owner: displayName !== "",
       repository: repositoryDeferred || repo !== null,
       providers: engine.connector.list().some(({ available }) => available),
-      assignments: WORKSPACE_ROLES.every((role) =>
-        engine.connector.isAvailable(engine.assignments.forTurn(project.id, role).model),
-      ),
+      assignments: chatReady.coordinator && chatReady.orchestrator,
     };
     return c.json({
       steps,
@@ -121,6 +127,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       repository: repo,
       repositoryDeferred,
       providers,
+      chatReady,
       workerRoleConfigured,
       workerAssignmentReady,
     });
@@ -157,7 +164,17 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       throw new ToolFailure("upstream", "Could not verify the repository base branch.", true);
     }
     engine.requireMember(projectId, personId);
-    engine.board.setProjectRepository(projectId, settings);
+    try {
+      engine.board.setProjectRepository(projectId, settings);
+    } catch (error) {
+      if (error instanceof RepositoryChangeConflict) {
+        return c.json(
+          { error: error.error, pendingRepositoryEffects: error.pendingRepositoryEffects },
+          409,
+        );
+      }
+      throw error;
+    }
     return c.json(settings);
   });
 }

@@ -6,6 +6,7 @@ import { type BoardScope, boardScopes } from "./api/board-events";
 import type { ApiClient, Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
+import type { SetupStatus } from "./api/setup";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { BoardView } from "./components/BoardView";
@@ -95,16 +96,14 @@ function ConnectedWorkspace(props: WorkspaceProps) {
   const api = useMemo(() => new BoardClient(connection, fetchImpl), [connection, fetchImpl]);
   return (
     <SetupGate api={api} onDisconnect={onDisconnect}>
-      {({ repositoryDeferred, workerAssignmentReady }) => (
-        <Workspace
-          {...props}
-          api={api}
-          repositoryDeferred={repositoryDeferred}
-          initialWorkerReady={workerAssignmentReady}
-        />
-      )}
+      {(setup) => <Workspace {...props} api={api} initialSetup={setup} />}
     </SetupGate>
   );
+}
+
+function readChatReady(setup: SetupStatus | null) {
+  const assignments = setup?.steps.assignments === true;
+  return setup?.chatReady ?? { coordinator: assignments, orchestrator: assignments };
 }
 
 function Workspace({
@@ -112,12 +111,10 @@ function Workspace({
   fetchImpl,
   onDisconnect,
   api,
-  repositoryDeferred,
-  initialWorkerReady,
+  initialSetup,
 }: WorkspaceProps & {
   api: BoardClient;
-  repositoryDeferred: boolean;
-  initialWorkerReady: boolean;
+  initialSetup: SetupStatus | null;
 }) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
@@ -129,7 +126,12 @@ function Workspace({
     () => window.location.hash === MODEL_SETTINGS_FRAGMENT,
   );
   const [assignmentRevision, setAssignmentRevision] = useState(0);
-  const [workerReady, setWorkerReady] = useState(initialWorkerReady);
+  const [setup, setSetup] = useState(initialSetup);
+  const [setupRevision, setSetupRevision] = useState(0);
+  useEffect(() => {
+    setSetup(initialSetup);
+  }, [initialSetup]);
+  const chatReady = readChatReady(setup);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
   const [boardRevisions, setBoardRevisions] = useState<Partial<Record<BoardScope, number>>>({});
@@ -235,18 +237,18 @@ function Workspace({
   }
 
   useEffect(() => {
-    if (assignmentRevision === 0) return;
+    if (assignmentRevision === 0 && setupRevision === 0) return;
     const controller = new AbortController();
     void api
       .setupStatus(controller.signal)
-      .then(({ workerAssignmentReady }) => {
-        if (!controller.signal.aborted) setWorkerReady(workerAssignmentReady);
+      .then((status) => {
+        if (!controller.signal.aborted) setSetup(status);
       })
       .catch(() => {
         // A refresh failure does not close the workspace or erase the last known status.
       });
     return () => controller.abort();
-  }, [api, assignmentRevision]);
+  }, [api, assignmentRevision, setupRevision]);
 
   return (
     <>
@@ -260,8 +262,17 @@ function Workspace({
           Disconnect
         </button>
       </header>
-      {repositoryDeferred && <RepositoryDeferredNotice />}
-      {!workerReady && (
+      {setup?.repositoryDeferred && <RepositoryDeferredNotice />}
+      {(!chatReady.coordinator || !chatReady.orchestrator) && (
+        <p role="note" lang="ko">
+          모델이 준비되지 않은 채팅은 사용할 수 없습니다.{" "}
+          <a href={MODEL_SETTINGS_FRAGMENT}>모델 배정 확인</a>{" "}
+          <button type="button" onClick={() => setSetupRevision((revision) => revision + 1)}>
+            모델 상태 다시 확인
+          </button>
+        </p>
+      )}
+      {setup?.workerAssignmentReady === false && (
         <p role="note" lang="ko">
           사용 가능한 Worker 모델이 배정되지 않았습니다.{" "}
           <a href={MODEL_SETTINGS_FRAGMENT}>Models 설정으로 이동</a>
@@ -306,7 +317,7 @@ function Workspace({
           {showModels ? (
             <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
           ) : selected === null ? (
-            <ProjectChat api={api} messages={chat} />
+            <ProjectChat api={api} messages={chat} chatDisabled={!chatReady.coordinator} />
           ) : selected === "board" ? (
             <BoardView
               api={api}
@@ -319,6 +330,7 @@ function Workspace({
               id={selected}
               revision={threadRevisions[selected] ?? 0}
               streamRevision={streamRevision}
+              chatDisabled={!chatReady.orchestrator}
             />
           )}
         </main>
@@ -332,11 +344,13 @@ function ThreadPanel({
   id,
   revision,
   streamRevision,
+  chatDisabled,
 }: {
   api: ApiClient;
   id: string;
   revision: number;
   streamRevision: number;
+  chatDisabled: boolean;
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [error, setError] = useState("");
@@ -400,6 +414,7 @@ function ThreadPanel({
           api={api}
           detail={detail}
           stale={error !== ""}
+          chatDisabled={chatDisabled}
           revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
         />

@@ -12,6 +12,7 @@ export interface SetupStatus {
   owner: { displayName: string };
   repository: RepositorySettings | null;
   repositoryDeferred: boolean;
+  chatReady?: { coordinator: boolean; orchestrator: boolean };
   workerRoleConfigured: boolean;
   workerAssignmentReady: boolean;
   providers: { envName: string; present: boolean }[];

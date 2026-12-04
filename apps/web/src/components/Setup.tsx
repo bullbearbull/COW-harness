@@ -30,20 +30,21 @@ export function SetupGate({
 }: {
   api: ApiClient;
   onDisconnect: () => void;
-  children: (setup: SetupStatus) => ReactNode;
+  children: (setup: SetupStatus | null) => ReactNode;
 }) {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [error, setError] = useState("");
+  const [openedWorkspace, setOpenedWorkspace] = useState(false);
   const request = useRef<AbortController | null>(null);
 
   const reload = useCallback(async () => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    setError("");
     try {
       const result = await api.setupStatus(controller.signal);
       if (controller.signal.aborted) return null;
+      setError("");
       setStatus(result);
       return result;
     } catch (failure) {
@@ -57,7 +58,7 @@ export function SetupGate({
     return () => request.current?.abort();
   }, [reload]);
 
-  if (status?.nextStep === null) return children(status);
+  if (openedWorkspace || status?.nextStep === null) return children(status);
   return (
     <>
       <header>
@@ -68,6 +69,11 @@ export function SetupGate({
       </header>
       <main className="setup">
         <h2>First-run setup</h2>
+        {(status !== null || error) && (
+          <button type="button" lang="ko" onClick={() => setOpenedWorkspace(true)}>
+            작업 공간으로 가기
+          </button>
+        )}
         {status?.repositoryDeferred && <RepositoryDeferredNotice />}
         {error && (
           <>

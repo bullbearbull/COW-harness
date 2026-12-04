@@ -78,6 +78,7 @@ describe("Coordinator mode", () => {
       effort: "low",
     });
     const path = `${s.projectPath}/model-assignments`;
+    const setupStatus = `/api/setup/status?projectId=${s.projectId}`;
     const projectSettings = s.engine.board.getProject(s.projectId)?.settings;
     const before = s.engine.assignments
       .list(s.projectId)
@@ -104,6 +105,14 @@ describe("Coordinator mode", () => {
       });
       const saved = await (await s.api.request(path, { headers })).json();
       expect(saved.mode).toBe(mode);
+      const ready = model !== "unavailable";
+      const setup = await s.api.request(setupStatus, { headers });
+      expect(setup.status).toBe(200);
+      expect(await setup.json()).toMatchObject({
+        steps: { assignments: ready },
+        nextStep: ready ? null : "assignments",
+        chatReady: { coordinator: ready, orchestrator: true },
+      });
       expect(saved.assignments).toContainEqual(
         expect.objectContaining({ target: "coordinator", model }),
       );

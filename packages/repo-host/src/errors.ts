@@ -10,8 +10,10 @@ export class RepoHostError extends Error {
   }
 }
 
-/** The merge adapter can prove that this request did not update the target ref. */
+/** The adapter can prove this attempt did not update the merge target. */
 export class MergeNoEffectError extends RepoHostError {
+  readonly outcome = "no_effect" as const;
+
   constructor(
     code: ErrorCode,
     message: string,

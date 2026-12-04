@@ -155,8 +155,10 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   };
   let appendComment = false;
   let loseComment = false;
-  let loseAnswer = false;
+  let loseAnswer: "before-record" | "after-record" | undefined;
   let holdAnswer: Promise<void> | undefined;
+  let holdReview: Promise<void> | undefined;
+  let failFreshDecision = false;
   const submissions = new Map<string, BoardComment>();
   let serial = 10;
   let issueFailure = false;
@@ -276,20 +278,32 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     if (path === `/api/sessions/${session.id}/activities`)
       return withPage("activities", [firstPrompt, activity]);
     if (path === `/api/threads/${THREAD}`) {
+      if (init?.cache === "no-store" && failFreshDecision)
+        return new Response(null, { status: 503 });
       return Response.json({ decisions: [decision], messages: [] } satisfies Omit<
         ThreadDetail,
         "thread"
       >);
     }
-    if (path === `/api/decisions/${CARD}/merge-review`) return Response.json(review);
+    if (path === `/api/decisions/${CARD}/merge-review`) {
+      const held = holdReview;
+      holdReview = undefined;
+      if (held !== undefined) await held;
+      return Response.json(review);
+    }
     if (path === `/api/decisions/${CARD}/answer` && init?.method === "POST") {
       if (holdAnswer !== undefined) await holdAnswer;
-      if (loseAnswer) {
-        loseAnswer = false;
+      if (loseAnswer === "before-record") {
+        loseAnswer = undefined;
         throw new TypeError("Response lost.");
       }
       const { chosen } = JSON.parse(String(init.body)) as { chosen: number };
-      decision = { ...decision, status: "answered", chosen };
+      if (decision.status !== "open") return new Response(null, { status: 409 });
+      decision = { ...decision, status: "answered", chosen, answeredAt: TS };
+      if (loseAnswer === "after-record") {
+        loseAnswer = undefined;
+        throw new TypeError("Response lost.");
+      }
       return Response.json({ messageId: eventId(9) }, { status: 201 });
     }
     if (path === `/api/projects/${PROJECT}/inbox`) {
@@ -313,11 +327,17 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     loseComment() {
       loseComment = true;
     },
-    loseAnswer() {
-      loseAnswer = true;
+    loseAnswer(recorded = false) {
+      loseAnswer = recorded ? "after-record" : "before-record";
     },
     holdAnswer(answer: Promise<void>) {
       holdAnswer = answer;
+    },
+    holdNextReview(reviewResult: Promise<void>) {
+      holdReview = reviewResult;
+    },
+    failRecoveryRead() {
+      failFreshDecision = true;
     },
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
@@ -748,6 +768,7 @@ describe("merge review from an issue", () => {
         expect(server.requests().filter((url) => url.endsWith("/answer"))).toHaveLength(1),
       );
       expect(merge.disabled && wait.disabled && close.disabled).toBe(true);
+      expect(button(panel, "Refresh review").disabled).toBe(true);
       await user.click(merge);
       await user.click(wait);
     } finally {
@@ -777,21 +798,148 @@ describe("merge review from an issue", () => {
     expect(merge.disabled).toBe(true);
   });
 
-  it("locks an unconfirmed choice after closing, reopening, and rereading", async () => {
+  function answerRequests(server: ReturnType<typeof fakeBoardServer>) {
+    return server.fetchImpl.mock.calls
+      .filter(([path]) => String(path).endsWith("/answer"))
+      .map(([, init]) => ({
+        body: init?.body,
+        key: new Headers(init?.headers).get("Idempotency-Key"),
+      }));
+  }
+
+  function button(panel: HTMLElement, name: string): HTMLButtonElement {
+    return within(panel).getByRole("button", { name }) as HTMLButtonElement;
+  }
+
+  it("does not persist or dispatch an approval interrupted during preflight", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    const held = deferred();
+    server.holdNextReview(held.promise);
+    const reads = server.requests().length;
+    try {
+      await user.click(button(panel, "Merge"));
+      await waitFor(() =>
+        expect(server.requests().slice(reads)).toContain(`/api/decisions/${CARD}/merge-review`),
+      );
+      expect(button(panel, "Merge").disabled && button(panel, "Wait").disabled).toBe(true);
+      expect(Object.keys(sessionStorage).some((key) => key.startsWith("cow.merge-answer:"))).toBe(
+        false,
+      );
+      cleanup();
+      await act(async () => held.resolve());
+      expect(answerRequests(server)).toHaveLength(0);
+      const reopened = (await openReview(server)).panel;
+      expect(button(reopened, "Merge").disabled || button(reopened, "Wait").disabled).toBe(false);
+      expect(within(reopened).queryByText(/Confirmation needed/)).toBeNull();
+    } finally {
+      held.resolve();
+    }
+  });
+
+  it("keeps a lost reply locked across a reload, then retries a freshly verified open card with the same key", async () => {
     const server = fakeBoardServer();
     server.loseAnswer();
     const { user, panel } = await openReview(server);
-    await user.click(within(panel).getByRole("button", { name: "Merge" }));
+    await user.click(button(panel, "Merge"));
     expect(await within(panel).findByText(/Confirmation needed/)).toBeTruthy();
-    await user.click(within(panel).getByRole("button", { name: "Close" }));
-    expect(screen.queryByRole("region", { name: "Merge review" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Review merge" }));
-    const reopened = screen.getByRole("region", { name: "Merge review" });
-    expect(await within(reopened).findByText(/Confirmation needed/)).toBeTruthy();
-    await within(reopened).findByText("Test suite: passed");
-    await user.click(within(reopened).getByRole("button", { name: "Refresh review" }));
-    await user.click(within(reopened).getByRole("button", { name: "Merge" }));
-    expect(server.requests().filter((url) => url.endsWith("/answer"))).toHaveLength(1);
+    const [first] = answerRequests(server);
+    expect(first).toEqual({ body: '{"chosen":0}', key: expect.any(String) });
+    cleanup();
+
+    // A new API instance with the same tab storage must see the unresolved attempt.
+    const reopened = await openReview(server);
+    expect(await within(reopened.panel).findByText(/Confirmation needed/)).toBeTruthy();
+    expect(
+      button(reopened.panel, "Merge").disabled && button(reopened.panel, "Wait").disabled,
+    ).toBe(true);
+    await reopened.user.click(button(reopened.panel, "Refresh review"));
+    await waitFor(() => expect(button(reopened.panel, "Merge").disabled).toBe(false));
+    expect(server.fetchImpl).toHaveBeenCalledWith(
+      `/api/threads/${THREAD}`,
+      expect.objectContaining({ method: "GET", cache: "no-store" }),
+    );
+    expect(answerRequests(server)).toHaveLength(1);
+    await reopened.user.click(button(reopened.panel, "Merge"));
+    expect(await within(reopened.panel).findByText("Card status: answered")).toBeTruthy();
+    expect(answerRequests(server)).toEqual([first, first]);
+  });
+
+  it("cannot recover a submission still in flight after navigating away and back", async () => {
+    const server = fakeBoardServer();
+    const held = deferred();
+    server.loseAnswer();
+    server.holdAnswer(held.promise);
+    const { user, panel } = await openReview(server);
+
+    try {
+      await user.click(button(panel, "Merge"));
+      await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+      await user.click(screen.getByRole("button", { name: "Project chat" }));
+      await user.click(screen.getByRole("button", { name: "Board" }));
+      await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+      await user.click(await screen.findByRole("button", { name: "Review merge" }));
+      const reopened = screen.getByRole("region", { name: "Merge review" });
+      await within(reopened).findByText("Test suite: passed");
+      await user.click(button(reopened, "Refresh review"));
+      expect(button(reopened, "Merge").disabled && button(reopened, "Wait").disabled).toBe(true);
+      expect(server.fetchImpl.mock.calls.some(([, init]) => init?.cache === "no-store")).toBe(
+        false,
+      );
+      expect(answerRequests(server)).toHaveLength(1);
+      await act(async () => held.resolve());
+      await user.click(button(reopened, "Refresh review"));
+      await waitFor(() => expect(button(reopened, "Merge").disabled).toBe(false));
+    } finally {
+      held.resolve();
+    }
+  });
+
+  it("uses a new key when an unlocked recovery sends a different choice", async () => {
+    const server = fakeBoardServer();
+    server.loseAnswer();
+    const { user, panel } = await openReview(server);
+    await user.click(button(panel, "Merge"));
+    expect(await within(panel).findByText(/Confirmation needed/)).toBeTruthy();
+    await user.click(button(panel, "Refresh review"));
+    await waitFor(() => expect(button(panel, "Wait").disabled).toBe(false));
+    await user.click(button(panel, "Wait"));
+    expect(await within(panel).findByText("Card status: answered")).toBeTruthy();
+    const [first, second] = answerRequests(server);
+    expect(second).toMatchObject({ body: '{"chosen":1}', key: expect.any(String) });
+    expect(second?.key).not.toBe(first?.key);
+  });
+
+  it("does not unlock an answer recorded before its reply was lost", async () => {
+    const server = fakeBoardServer();
+    server.loseAnswer(true);
+    const { user, panel } = await openReview(server);
+    await user.click(button(panel, "Merge"));
+    expect(await within(panel).findByText("Card status: answered")).toBeTruthy();
+    await user.click(button(panel, "Refresh review"));
+    await waitFor(() =>
+      expect(server.fetchImpl).toHaveBeenCalledWith(
+        `/api/threads/${THREAD}`,
+        expect.objectContaining({ method: "GET", cache: "no-store" }),
+      ),
+    );
+    expect(button(panel, "Merge").disabled && button(panel, "Wait").disabled).toBe(true);
+    await user.click(button(panel, "Merge"));
+    await user.click(button(panel, "Wait"));
+    expect(answerRequests(server)).toHaveLength(1);
+  });
+
+  it("does not unlock when the authoritative card read fails", async () => {
+    const server = fakeBoardServer();
+    server.loseAnswer();
+    server.failRecoveryRead();
+    const { user, panel } = await openReview(server);
+    await user.click(button(panel, "Merge"));
+    expect(await within(panel).findByText(/Confirmation needed/)).toBeTruthy();
+    await user.click(button(panel, "Refresh review"));
+    expect(await within(panel).findByText(/Could not verify the current card/)).toBeTruthy();
+    expect(button(panel, "Merge").disabled && button(panel, "Wait").disabled).toBe(true);
+    expect(answerRequests(server)).toHaveLength(1);
   });
 
   it("keeps a server reconciliation flag locked", async () => {
