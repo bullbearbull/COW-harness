@@ -59,7 +59,7 @@ export function paygoModel(options: PaygoModelOptions) {
   const output = outputMode(provider, adapter.protocol, modelId);
   const levels = options.enableEffort ? effortMap(provider, adapter.protocol, modelId) : undefined;
   const request: typeof fetch = async (input, init) =>
-    checkPaygoResponse(provider, await options.fetch(input, { ...init, redirect: "error" }));
+    checkPaygoResponse(provider, await options.fetch(input, init));
   const name = adapter.id;
   const transport = { baseURL, fetch: request };
   const model = isMessages

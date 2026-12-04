@@ -1,7 +1,12 @@
 import process from "node:process";
 import { z } from "zod";
 import { ToolFailure } from "../tools/errors.js";
-import { getAdapter, providerBaseURL } from "./adapters.js";
+import {
+  getAdapter,
+  KEY_TRANSPORT_ERROR,
+  permitsProviderKey,
+  providerBaseURL,
+} from "./adapters.js";
 import { validatePaygoConfig } from "./paygo.js";
 import { checkPaygoResponse } from "./paygo-errors.js";
 
@@ -28,11 +33,14 @@ export async function discoverModels(
 ): Promise<string[]> {
   const adapter = getAdapter(adapterId);
   const base = providerBaseURL(baseURL ?? adapter?.defaultBaseURL);
-  if (adapter?.modelsPath === null)
+  const unavailable = () =>
+    new ToolFailure("upstream", `Could not list models at ${base?.host ?? "the configured host"}.`);
+  if (adapter === undefined || base === undefined) throw unavailable();
+  if (adapter.modelsPath === null)
     throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
 
   let key = apiKey;
-  if (adapter?.paygo !== undefined) {
+  if (adapter.paygo !== undefined) {
     try {
       validatePaygoConfig(adapter, baseURL, undefined);
       if (key !== undefined) throw new Error();
@@ -50,10 +58,12 @@ export async function discoverModels(
         `The ${adapter.id} preset needs the environment variable ${keyEnv}.`,
       );
   }
+  const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
+  if (endpoint === null) throw unavailable();
+  if (key !== undefined && !permitsProviderKey(endpoint))
+    throw new ToolFailure("invalid_input", KEY_TRANSPORT_ERROR);
 
   try {
-    if (adapter === undefined || base === undefined) throw new Error("invalid model endpoint");
-    const endpoint = new URL(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
     const headers = new Headers({ Accept: "application/json" });
     const paginated = adapter.id === "minimax-anthropic";
     if (key !== undefined) {
@@ -83,9 +93,6 @@ export async function discoverModels(
     }
     throw new Error("too many model list pages");
   } catch {
-    throw new ToolFailure(
-      "upstream",
-      `Could not list models at ${base?.host ?? "the configured host"}.`,
-    );
+    throw unavailable();
   }
 }
