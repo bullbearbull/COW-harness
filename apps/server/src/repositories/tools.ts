@@ -121,6 +121,9 @@ export function updateLinkedIssue(
       : status.state === "open"
         ? "review"
         : undefined;
-  const id = next === undefined ? undefined : board.statusOfType(issue.projectId, next)?.id;
+  const id =
+    next === undefined
+      ? undefined
+      : board.statusOfType(issue.projectId, next, issue.teamId ?? undefined)?.id;
   if (id !== undefined) board.updateIssue(issue.id, { statusId: id }, meta);
 }

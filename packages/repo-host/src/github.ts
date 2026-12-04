@@ -1,5 +1,5 @@
 import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
-import { MergeNoEffectError, RepoHostError } from "./errors.js";
+import { BranchDeleteNoEffectError, MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -318,16 +318,33 @@ export class GitHubRepoHost implements RepoHost {
   }
 
   async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
-    const prefix = repoPath(input.repo);
-    validateBranch(input.branch);
-    validateSha(input.sha);
-    if (!this.graphqlUrl) {
-      throw new RepoHostError(
+    const graphql = this.graphqlUrl;
+    if (!graphql) {
+      throw new BranchDeleteNoEffectError(
         "invalid_input",
         "A custom GitHub API URL requires a GraphQL URL to delete a branch.",
       );
     }
-    const repositoryId = str(obj(await this.rest(prefix)).node_id);
+    let repositoryId: string;
+    let prefix: string;
+    try {
+      prefix = repoPath(input.repo);
+      validateBranch(input.branch);
+      validateSha(input.sha);
+      repositoryId = str(obj(await this.rest(prefix)).node_id);
+    } catch (error) {
+      if (error instanceof RepoHostError) {
+        throw new BranchDeleteNoEffectError(
+          error.error.code,
+          error.error.message,
+          error.error.retryable,
+        );
+      }
+      throw new BranchDeleteNoEffectError(
+        "upstream",
+        "GitHub branch deletion could not be prepared.",
+      );
+    }
     const variables = {
       input: {
         repositoryId,
@@ -344,7 +361,7 @@ export class GitHubRepoHost implements RepoHost {
     let outcomeUnknown = true;
     let timedOut = false;
     try {
-      const response = await this.request(this.graphqlUrl, "POST", {
+      const response = await this.request(graphql, "POST", {
         query: UPDATE_REFS,
         variables,
       });

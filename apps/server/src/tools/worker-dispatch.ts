@@ -15,6 +15,7 @@ import { mask } from "../workers/records.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
+const RESUME_LOOKUP_MS = 10_000;
 const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
 
 export type WorkerResume = (
@@ -22,6 +23,29 @@ export type WorkerResume = (
   issue: IssueRow,
   branch: string,
 ) => Promise<Pick<WorkerStart, "resumeFrom" | "unpushedRefs">>;
+
+async function boundedResume(
+  lookup: WorkerResume,
+  project: ProjectRow,
+  issue: IssueRow,
+  branch: string,
+): ReturnType<WorkerResume> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new ToolFailure("timeout", "The Worker resume lookup timed out.", true)),
+        RESUME_LOOKUP_MS,
+      );
+    });
+    return await Promise.race([
+      Promise.resolve().then(() => lookup(project, issue, branch)),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface WorkerCallDeps {
   board: Board;
@@ -261,7 +285,9 @@ export function prepareWorkerCall(
       let dispatched = false;
       try {
         const resume =
-          writes && branch !== null ? await deps.resumeWorker?.(row, issue, branch) : undefined;
+          writes && branch !== null && deps.resumeWorker !== undefined
+            ? await boundedResume(deps.resumeWorker, row, issue, branch)
+            : undefined;
         dispatched = true;
         await deps.workers.start({
           sessionId: session.id,

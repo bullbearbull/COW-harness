@@ -889,7 +889,9 @@ export class Board extends BoardData {
 
   updateFinish(
     sessionId: string,
-    patch: Partial<Pick<FinishRow, "rejected" | "plan" | "proposal" | "checkpointsPending">>,
+    patch: Partial<
+      Pick<FinishRow, "rejected" | "plan" | "proposal" | "checkpointsPending" | "retainOnly">
+    >,
   ): void {
     this.#db.update(t.workerFinish).set(patch).where(eq(t.workerFinish.sessionId, sessionId)).run();
   }

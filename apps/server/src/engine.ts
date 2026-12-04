@@ -414,17 +414,22 @@ export class Engine {
         true,
       );
     }
+    const current = this.board.getDecision(card.id);
+    if (current === undefined) throw notFound("The decision card");
+    this.threadFor(current.threadId, personId);
+    const currentRecord = decisionRecord(current);
     const headChanged = action.headSha !== diff.headSha;
     const declined =
-      record.answer !== undefined && record.options[record.answer.chosen]?.executes !== true;
+      currentRecord.answer !== undefined &&
+      currentRecord.options[currentRecord.answer.chosen]?.executes !== true;
     const reconciliationRequired =
-      card.execution?.outcome === "result_unknown" ||
+      current.execution?.outcome === "result_unknown" ||
       this.board.getExternal(effectKey("decision", card.id))?.result === null;
     const notEligible =
       reconciliationRequired ||
       headChanged ||
-      record.closed ||
-      record.executed ||
+      currentRecord.closed ||
+      currentRecord.executed ||
       declined ||
       status.state !== "open";
     return {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MergeNoEffectError } from "../src/errors.js";
+import { BranchDeleteNoEffectError, MergeNoEffectError } from "../src/errors.js";
 import { GitHubRepoHost, RepoHostError } from "../src/index.js";
 
 const REPO = "owner/repository";
@@ -421,12 +421,25 @@ describe("GitHub repo host", () => {
       error: {
         code: "invalid_input",
         message: expect.not.stringContaining(TOKEN),
-        retryable: false,
+        retryable: true,
       },
     });
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       `${apiUrl}/repos/${REPO}/git/ref/heads/cow/change`,
     ]);
+  });
+
+  it("certifies a missing GraphQL configuration refused deletion before any mutation", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const adapter = new GitHubRepoHost({
+      token: TOKEN,
+      apiUrl: "https://git.example.test/api/v3",
+      fetch,
+    });
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toBeInstanceOf(BranchDeleteNoEffectError);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("uses the provided GraphQL URL with a custom REST API URL", async () => {

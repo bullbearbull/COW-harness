@@ -92,7 +92,7 @@ export interface FinishControl {
   preparationDiscarded?: boolean;
   /** A durable stage confirms the runner was never asked to create a workspace. */
   preparationNotStarted?: boolean;
-  repair?(instruction: string): Promise<void>;
+  repair?(instruction: string): Promise<void> | Promise<"retain_only" | undefined>;
   unpushedRefs?: string[];
 }
 

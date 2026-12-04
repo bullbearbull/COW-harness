@@ -18,6 +18,7 @@ import {
   type Trust,
 } from "@cow-harness/protocol";
 import {
+  BranchDeleteNoEffectError,
   MergeNoEffectError,
   PullOpenNoEffectError,
 } from "../../../../packages/repo-host/src/errors.js";
@@ -580,7 +581,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       requireUnclaimed();
       const live = await hostCall(() => readLive(deps, action));
       requireUnclaimed();
-      const check = checkDecisionExecute(record, live, allowed);
+      const fresh = ownDecision(card.id, call);
+      if (fresh.status === "withdrawn") {
+        throw new ToolFailure(
+          "forbidden",
+          "The decision card was withdrawn during its live check.",
+        );
+      }
+      const check = checkDecisionExecute(decisionRecord(fresh), live, allowed);
       if (!check.ok) {
         if (
           action.type === "pr.merge" &&
@@ -608,7 +616,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         detail = await perform(deps, action, card.id);
       } catch (error) {
         const failure = safeHostError(error).error;
-        if (action.type === "pr.merge" && error instanceof MergeNoEffectError) {
+        if (
+          (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
+          (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
+        ) {
           // Only a typed no-effect result can release the once-approved claim.
           log.transaction(() => {
             board.recordExecution(
@@ -618,7 +629,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             );
             board.releaseExternal(key);
           });
-          if (error.reason === "head_changed") {
+          if (
+            action.type === "pr.merge" &&
+            error instanceof MergeNoEffectError &&
+            error.reason === "head_changed"
+          ) {
             const head = GitSha.safeParse(
               await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
             );

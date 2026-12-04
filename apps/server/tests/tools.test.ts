@@ -1,7 +1,11 @@
 import { RoleListResult } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
+import {
+  BranchDeleteNoEffectError,
+  MergeNoEffectError,
+} from "../../../packages/repo-host/src/errors.js";
 import type { ExternalMessenger } from "../src/ports.js";
+import { effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import type { ToolCall } from "../src/tools/runner.js";
 import {
@@ -186,6 +190,59 @@ describe("decision cards", () => {
     });
     return card.decisionId as string;
   }
+
+  it("does not claim or dispatch a decision withdrawn during a pending live read", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const mutation = vi.spyOn(s.repo, "mergePullRequest");
+    vi.spyOn(s.repo, "pullRequestHead").mockImplementationOnce(async () => {
+      s.engine.board.withdrawDecision(decisionId);
+      return "a".repeat(40);
+    });
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "forbidden",
+      message: expect.stringContaining("withdrawn"),
+    });
+    expect(mutation).not.toHaveBeenCalled();
+    expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+  });
+
+  it("releases only a pre-send branch-deletion refusal and can retry the same card", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const branch = "cow/old";
+    const sha = "a".repeat(40);
+    s.repo.branches.set(`${REPO}:${branch}`, sha);
+    const card = await ok(s, call, "decision_request", {
+      question: "Remove the old fixture branch?",
+      options: [
+        { label: "Remove", consequence: "Deletes this branch.", executes: true },
+        { label: "Keep", consequence: "Leaves it unchanged." },
+      ],
+      recommended: 1,
+      action: { type: "branch.delete", repo: REPO, branch, sha },
+    });
+    const decisionId = String(card.decisionId);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const mutation = vi
+      .spyOn(s.repo, "deleteBranch")
+      .mockRejectedValueOnce(
+        new BranchDeleteNoEffectError("invalid_input", "Fixture mutation endpoint not configured."),
+      );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "invalid_input",
+      retryable: true,
+    });
+    expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({
+      outcome: "no_effect",
+    });
+    expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+    await ok(s, call, "decision_execute", { decisionId });
+    expect(mutation).toHaveBeenCalledTimes(2);
+    expect(s.repo.deleted).toEqual([{ repo: REPO, branch, sha }]);
+  });
 
   it("executes only after the person picks the option that executes", async () => {
     const s = setup();

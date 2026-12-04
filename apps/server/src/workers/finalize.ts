@@ -311,8 +311,8 @@ export class WorkerFinalizer {
         const issue = eligible();
         if (issue === undefined) return;
         await git.drop(issue.projectId, ref);
-        signal?.throwIfAborted();
         board.clearUnpushed(issueId, [ref]);
+        signal?.throwIfAborted();
       }
     });
   }
@@ -419,7 +419,11 @@ export class WorkerFinalizer {
     control.signal?.throwIfAborted();
     // Recheck the actual PR-facing ref; never turn a moved remote ref into
     // a verified Worker result or release a branch with an unrecorded plan.
-    if (!start.retainOnly && plan.unpushedSha === null && !plan.remoteConflict) {
+    if (
+      !(board.getFinish(id)?.retainOnly ?? start.retainOnly) &&
+      plan.unpushedSha === null &&
+      !plan.remoteConflict
+    ) {
       const current = await this.#branchHead(target, target.branch, control.signal);
       control.signal?.throwIfAborted();
       if (current !== plan.headSha) {
@@ -587,8 +591,9 @@ export class WorkerFinalizer {
   ): Promise<Plan> {
     const { board, workspace, git } = this.#deps;
     const repairs = this.#deps.repairAttempts ?? 2;
-    const canRepair =
-      !progress.retainOnly && progress.outcome === "done" && control.repair !== undefined;
+    let retainOnly = progress.retainOnly;
+    const canRepair = () =>
+      !retainOnly && progress.outcome === "done" && control.repair !== undefined;
     let repairCount = 0;
     let rejectedPreviously = progress.rejected;
     while (true) {
@@ -599,9 +604,9 @@ export class WorkerFinalizer {
         throw new ToolFailure("not_found", "The worker workspace is missing before inspection.");
       this.#paired(target, state.branch);
       if (state.dirtyPaths.length > 0) {
-        if (canRepair && repairCount < repairs) {
+        if (canRepair() && repairCount < repairs) {
           repairCount++;
-          await this.#repair(
+          retainOnly = await this.#repair(
             target,
             control,
             "Finish or remove uncommitted changes in the issue workspace. Commit only work that is in the stated issue scope. Do not push.",
@@ -627,7 +632,7 @@ export class WorkerFinalizer {
       }
       if (state.head === base && !rejectedPreviously) {
         return {
-          headSha: progress.retainOnly ? null : remote,
+          headSha: retainOnly ? null : remote,
           filesChanged: [],
           resetHead: null,
           unpushedSha: null,
@@ -662,7 +667,7 @@ export class WorkerFinalizer {
               rule: problem.rule,
             });
             this.#activity(target, "commit_rejected", [sha, problem.rule, ...problem.files]);
-            if (canRepair && repairCount < repairs) {
+            if (canRepair() && repairCount < repairs) {
               instruction =
                 "Rewrite or remove the rejected commit " +
                 sha +
@@ -686,11 +691,11 @@ export class WorkerFinalizer {
             pushed: boolean;
             headSha: string | null;
             remoteConflict?: true;
-          } = { pushed: false, headSha: progress.retainOnly ? null : remote };
+          } = { pushed: false, headSha: retainOnly ? null : remote };
           let recovery: string | null = null;
           let refused = false;
           if (accepted !== base) {
-            if (!progress.retainOnly) {
+            if (!retainOnly) {
               try {
                 const repository = this.#publicationRepository(target.repo);
                 quarantine.validatePush(target.project, repository);
@@ -723,7 +728,7 @@ export class WorkerFinalizer {
             }
             control.signal?.throwIfAborted();
             if (!publication.pushed) {
-              if (progress.retainOnly || refused) await quarantine.keep(target.reset, base);
+              if (retainOnly || refused) await quarantine.keep(target.reset, base);
               control.signal?.throwIfAborted();
               await quarantine.keep(target.unpushed, accepted);
               control.signal?.throwIfAborted();
@@ -732,7 +737,7 @@ export class WorkerFinalizer {
                 target,
                 refused
                   ? "repository_mismatch"
-                  : progress.retainOnly
+                  : retainOnly
                     ? "model_failed"
                     : "push_not_confirmed",
               );
@@ -756,7 +761,7 @@ export class WorkerFinalizer {
         await quarantine.close();
       }
       repairCount++;
-      await this.#repair(target, control, instruction);
+      retainOnly = await this.#repair(target, control, instruction);
     }
   }
 
@@ -864,10 +869,11 @@ export class WorkerFinalizer {
     }
   }
 
-  async #repair(target: Target, control: FinishControl, instruction: string): Promise<void> {
+  async #repair(target: Target, control: FinishControl, instruction: string): Promise<boolean> {
     control.signal?.throwIfAborted();
+    let retainOnly = false;
     try {
-      await control.repair?.(instruction);
+      retainOnly = (await control.repair?.(instruction)) === "retain_only";
     } catch (error) {
       control.signal?.throwIfAborted();
       if (error instanceof RepairCleanupFailure) throw error;
@@ -876,7 +882,12 @@ export class WorkerFinalizer {
       ]);
     }
     control.signal?.throwIfAborted();
+    if (retainOnly) {
+      this.#deps.board.updateFinish(target.row.id, { retainOnly: true });
+      this.#event(target, "session.correction_failed", {});
+    }
     await this.#quiet(target);
+    return retainOnly;
   }
 
   #paired(target: Target, actual: string | null): void {

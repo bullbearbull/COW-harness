@@ -30,3 +30,11 @@ export class PullOpenNoEffectError extends RepoHostError {
     this.name = "PullOpenNoEffectError";
   }
 }
+
+/** The adapter refused branch deletion before it sent any mutation. */
+export class BranchDeleteNoEffectError extends RepoHostError {
+  constructor(code: ErrorCode, message: string, retryable = true) {
+    super(code, message, retryable);
+    this.name = "BranchDeleteNoEffectError";
+  }
+}

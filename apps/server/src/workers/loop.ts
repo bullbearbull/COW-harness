@@ -744,7 +744,11 @@ export class BuiltinWorkers implements WorkerGateway {
     session.firstTimer = undefined;
   }
 
-  async #repair(session: Runtime, instruction: string, finalization: AbortSignal): Promise<void> {
+  async #repair(
+    session: Runtime,
+    instruction: string,
+    finalization: AbortSignal,
+  ): Promise<"retain_only" | undefined> {
     finalization.throwIfAborted();
     const { board, clock } = this.#deps;
     const project = board.getProject(session.projectId);
@@ -767,10 +771,23 @@ export class BuiltinWorkers implements WorkerGateway {
     session.repairing = true;
     const prompt: ModelMessage = { role: "user", content: instruction };
     let failure: { cause: unknown } | undefined;
+    let retainOnly = false;
     try {
       session.prompts.push(prompt);
       this.#emit(session, { type: "prompt", body: instruction });
-      await this.#generate(session, spec, settings, workerToolNames(spec), signal.signal, check);
+      const result = await this.#generate(
+        session,
+        spec,
+        settings,
+        workerToolNames(spec),
+        signal.signal,
+        check,
+      );
+      retainOnly = result.status === "failed";
+      if (retainOnly) {
+        // Persist the model's refusal before cleanup or recovery can interrupt the turn.
+        board.updateFinish(session.row.id, { retainOnly: true });
+      }
     } catch (cause) {
       failure = { cause };
     } finally {
@@ -787,7 +804,9 @@ export class BuiltinWorkers implements WorkerGateway {
       // The finalizer cannot safely inspect or release this worktree.
       throw new RepairCleanupFailure();
     }
+    if (retainOnly) return "retain_only";
     if (failure !== undefined) throw failure.cause;
+    return undefined;
   }
 
   #finish(session: Runtime, outcome: Outcome): Promise<void> {
@@ -810,7 +829,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
     const abandoned = session.abandonedPreparation;
-    const preparationNotStarted = outcome.kind === "canceled" && !session.preparationStarted;
+    const preparationNotStarted = !session.preparationStarted;
     let stopped = false;
     let cleanupError: ToolFailure | undefined;
     let finalizerFailure: string | undefined;
@@ -1004,11 +1023,11 @@ export class BuiltinWorkers implements WorkerGateway {
         this.#emit(session, { type: "error", body: body || "The Worker run failed." }, "error");
       } else {
         let result = outcome.result;
-        if (verified !== undefined) {
+        if (session.writes || verified !== undefined) {
           // The completion envelope has one source of truth for Git fields.
           const { branch: _branch, headSha: _headSha, filesChanged: _files, ...narrative } = result;
           result =
-            verified.headSha === null
+            verified === undefined || verified.headSha === null
               ? narrative
               : {
                   ...narrative,
@@ -1019,6 +1038,9 @@ export class BuiltinWorkers implements WorkerGateway {
         }
         const risks = [
           ...(result.risks ?? []),
+          ...(session.writes && !finalized
+            ? ["Branch finalization is unverified; the branch remains locked."]
+            : []),
           ...(verified?.rejected ? ["At least one commit was rejected during checks."] : []),
           ...(verified?.remoteConflict
             ? ["The remote branch moved after its verified update."]

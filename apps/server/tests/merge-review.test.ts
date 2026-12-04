@@ -156,6 +156,30 @@ describe("merge review API", () => {
     expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
   });
 
+  it("does not show a card that completed during host reads as mergeable", async () => {
+    const s = await fixture();
+    s.engine.answerDecision(s.decisionId, s.ownerId, 0);
+    vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus(repo, 5, { headSha: approved, state: "open", mergeable: true }),
+    );
+    vi.spyOn(s.repo, "pullRequestDiff").mockImplementationOnce(async () => {
+      s.engine.board.recordExecution(
+        s.decisionId,
+        { ok: true, detail: { mergeSha: base } },
+        {
+          actor: { kind: "system", id: s.engine.system.id },
+          threadId: s.call.threadId,
+          projectId: s.projectId,
+          trust: "relay",
+        },
+      );
+      return { headSha: approved, baseSha: base, files: [], truncated: false };
+    });
+    const response = await s.get();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ headChanged: false, mergeable: false });
+  });
+
   it("reports an answered hold as ineligible even at the approved revision", async () => {
     const s = await fixture();
     s.repo.heads.set(`${repo}#5`, approved);
