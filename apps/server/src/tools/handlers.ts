@@ -34,7 +34,14 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
-import { type MergeAction, replacementReview } from "../merge-review.js";
+import {
+  MERGE_OUTCOME_UNKNOWN,
+  type MergeAction,
+  mergeNeedsReconciliation,
+  observedMerge,
+  RECONCILIATION_REQUIRED,
+  replacementReview,
+} from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
@@ -189,13 +196,23 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
     const closed = log.transaction(() => {
       const current = ownDecision(card.id, call);
-      if (current.status === "withdrawn" || current.executedAt !== null) return false;
+      if (
+        current.status === "withdrawn" ||
+        current.executedAt !== null ||
+        mergeNeedsReconciliation(
+          current.execution,
+          board.getExternal(effectKey("decision", card.id))?.result === null,
+        )
+      )
+        return false;
       board.withdrawDecision(card.id);
       board.recordExecution(
         card.id,
         {
           ok: false,
-          ...(confirmedNoEffect ? { outcome: "no_effect" } : {}),
+          ...(confirmedNoEffect || current.execution?.outcome === "no_effect"
+            ? { outcome: "no_effect" }
+            : {}),
           detail: {
             code: "conflict",
             reason: "head_changed",
@@ -233,6 +250,50 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       body: { text },
       trust: "relay",
       causedBy: call.callEventId,
+    });
+  }
+
+  async function reconcileMerge(
+    call: ToolCall,
+    decisionId: string,
+    action: MergeAction,
+    key: string,
+    changeMeta: ChangeMeta & { projectId: string },
+  ) {
+    const result = await observedMerge(deps.repo, action);
+    if (result.kind !== "same_revision") {
+      const message =
+        result.kind === "different_revision"
+          ? "The pull request merged a different revision. The approved action requires human confirmation."
+          : result.kind === "unverified_revision"
+            ? "The pull request was merged, but the merged revision could not be verified. Human confirmation is required."
+            : RECONCILIATION_REQUIRED;
+      throw new ToolFailure("conflict", message);
+    }
+    const detail = {
+      mergeSha: result.mergeSha,
+      reconciled: true,
+      mergedHeadSha: result.mergedHeadSha,
+    };
+    return log.transaction(() => {
+      const current = ownDecision(decisionId, call);
+      const prior = board.getExternal(key);
+      if (
+        current.status !== "answered" ||
+        current.executedAt !== null ||
+        (prior !== undefined && prior.result !== null) ||
+        !mergeNeedsReconciliation(current.execution, prior?.result === null)
+      ) {
+        throw new ToolFailure("conflict", "The decision changed during merge reconciliation.");
+      }
+      if (prior === undefined) effectClaim(board, key, action);
+      board.recordExecution(
+        decisionId,
+        { ok: true, detail: { type: action.type, ...detail } },
+        changeMeta,
+      );
+      board.finishExternal(key, detail);
+      return { decisionId, executed: true, type: action.type, ...detail };
     });
   }
 
@@ -568,6 +629,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }
 
       const key = effectKey("decision", card.id);
+      const reconcileIfNeeded = (current: DecisionRow) => {
+        if (action.type !== "pr.merge") return undefined;
+        const prior = board.getExternal(key);
+        return mergeNeedsReconciliation(current.execution, prior?.result === null)
+          ? reconcileMerge(call, card.id, action, key, changeMeta)
+          : undefined;
+      };
       const requireUnclaimed = () => {
         const prior = board.getExternal(key);
         if (prior?.result === null) {
@@ -588,9 +656,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
         }
       };
+      const priorReconciliation = reconcileIfNeeded(card);
+      if (priorReconciliation !== undefined) return priorReconciliation;
       requireUnclaimed();
       const live = await hostCall(() => readLive(deps, action));
-      requireUnclaimed();
       const fresh = ownDecision(card.id, call);
       if (fresh.status === "withdrawn") {
         throw new ToolFailure(
@@ -598,6 +667,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           "The decision card was withdrawn during its live check.",
         );
       }
+      const freshReconciliation = reconcileIfNeeded(fresh);
+      if (freshReconciliation !== undefined) return freshReconciliation;
+      requireUnclaimed();
       const check = checkDecisionExecute(decisionRecord(fresh), live, allowed);
       if (!check.ok) {
         if (
@@ -621,24 +693,43 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (effectClaim(board, key, action) !== null) {
         throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
       }
+      // Check within the settlement transaction: reconciliation can finish
+      // while the original adapter call is still waiting for its response.
+      const completedResult = () => {
+        if (ownDecision(card.id, call).executedAt === null) return undefined;
+        return {
+          ...board.getExternal(key)?.result,
+          decisionId: card.id,
+          executed: true,
+          type: action.type,
+        };
+      };
       let detail: Record<string, unknown>;
       try {
         detail = await perform(deps, action, card.id);
       } catch (error) {
         const failure = safeHostError(error).error;
+        const recordFailure = (
+          execution: Parameters<typeof board.recordExecution>[1],
+          releaseClaim = false,
+        ) =>
+          log.transaction(() => {
+            const completed = completedResult();
+            if (completed !== undefined) return completed;
+            board.recordExecution(card.id, execution, changeMeta);
+            if (releaseClaim) board.releaseExternal(key);
+            return undefined;
+          });
         if (
           (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
           (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
         ) {
           // Only a typed no-effect result can release the once-approved claim.
-          log.transaction(() => {
-            board.recordExecution(
-              card.id,
-              { ok: false, outcome: "no_effect", detail: { ...failure } },
-              changeMeta,
-            );
-            board.releaseExternal(key);
-          });
+          const preserved = recordFailure(
+            { ok: false, outcome: "no_effect", detail: { ...failure } },
+            true,
+          );
+          if (preserved !== undefined) return preserved;
           if (
             action.type === "pr.merge" &&
             error instanceof MergeNoEffectError &&
@@ -661,30 +752,32 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           }
           throw new ToolFailure(failure.code, failure.message, failure.retryable);
         }
-        board.recordExecution(
-          card.id,
-          {
-            ok: false,
-            outcome: "result_unknown",
-            detail: {
-              code: failure.code,
-              message: UNKNOWN_EFFECT,
-              adapterMessage: failure.message,
-            },
+        const merge = action.type === "pr.merge";
+        const message = merge ? RECONCILIATION_REQUIRED : UNKNOWN_EFFECT;
+        const preserved = recordFailure({
+          ok: false,
+          outcome: "result_unknown",
+          detail: {
+            code: failure.code,
+            message,
+            adapterMessage: failure.message,
+            ...(merge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
           },
-          changeMeta,
-        );
-        throw new ToolFailure(failure.code, UNKNOWN_EFFECT);
+        });
+        if (preserved !== undefined) return preserved;
+        throw new ToolFailure(failure.code, message);
       }
-      log.transaction(() => {
+      return log.transaction(() => {
+        const completed = completedResult();
+        if (completed !== undefined) return completed;
         board.recordExecution(
           card.id,
           { ok: true, detail: { type: action.type, ...detail } },
           changeMeta,
         );
         board.finishExternal(key, detail);
+        return { decisionId: card.id, executed: true, type: action.type, ...detail };
       });
-      return { decisionId: card.id, executed: true, type: action.type, ...detail };
     },
 
     role_list: (_input, call): RoleListResult => {

@@ -86,6 +86,7 @@ export const unconnectedWorkers: WorkerGateway = {
 export const unconnectedRepo: RepoHost = {
   openPullRequest: () => Promise.reject(notConnected("The repository host is")),
   pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestMergeResult: () => Promise.reject(notConnected("The repository host is")),
   pullRequestDiff: () => Promise.reject(notConnected("The repository host is")),
   pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),

@@ -68,6 +68,12 @@ export interface PullRequestStatus {
   }[];
 }
 
+export interface PullRequestMergeResult {
+  mergeSha: string;
+  /** Original merged head proven by immutable evidence, never the live PR head. */
+  mergedHeadSha: string | null;
+}
+
 export interface RepositoryIdentity {
   host: string;
   name: string;
@@ -86,6 +92,8 @@ export interface RepoHost {
     body: string;
   }): Promise<PullRequestOpened>;
   pullRequestHead(repo: string, pr: number): Promise<string>;
+  /** Read immutable merge evidence without merging or writing. */
+  pullRequestMergeResult(repo: string, pr: number): Promise<PullRequestMergeResult | null>;
   mergePullRequest(input: {
     repo: string;
     pr: number;

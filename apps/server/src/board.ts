@@ -1070,6 +1070,7 @@ export class Board extends BoardData {
       this.#event(type, meta.projectId, meta, {
         decisionId: id,
         ...execution.detail,
+        ...(execution.outcome === undefined ? {} : { outcome: execution.outcome }),
       });
       return row;
     });

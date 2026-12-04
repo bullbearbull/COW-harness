@@ -22,7 +22,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
-import { reviewChecks } from "./merge-review.js";
+import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
   type AssignmentDefaults,
@@ -402,8 +402,7 @@ export class Engine {
     const card = this.board.getDecision(decisionId);
     if (card === undefined) throw notFound("The decision card");
     const thread = this.threadFor(card.threadId, personId);
-    const record = decisionRecord(card);
-    const action = record.action;
+    const { action } = decisionRecord(card);
     if (action?.type !== "pr.merge") throw notFound("The merge review");
     const project = this.board.getProject(thread.projectId);
     if (project === undefined) throw notFound("The project");
@@ -426,6 +425,7 @@ export class Engine {
         true,
       );
     }
+    // The card and membership may change while repository calls are in progress.
     const current = this.board.getDecision(card.id);
     if (current === undefined) throw notFound("The decision card");
     this.threadFor(current.threadId, personId);
@@ -434,9 +434,10 @@ export class Engine {
     const declined =
       currentRecord.answer !== undefined &&
       currentRecord.options[currentRecord.answer.chosen]?.executes !== true;
-    const reconciliationRequired =
-      current.execution?.outcome === "result_unknown" ||
-      this.board.getExternal(effectKey("decision", card.id))?.result === null;
+    const reconciliationRequired = mergeNeedsReconciliation(
+      current.execution,
+      this.board.getExternal(effectKey("decision", card.id))?.result === null,
+    );
     const notEligible =
       reconciliationRequired ||
       headChanged ||

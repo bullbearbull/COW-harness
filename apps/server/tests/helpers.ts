@@ -120,6 +120,13 @@ export class FakeRepo implements RepoHost {
     return head;
   }
 
+  async pullRequestMergeResult(
+    _repo: string,
+    _pr: number,
+  ): ReturnType<RepoHost["pullRequestMergeResult"]> {
+    return null;
+  }
+
   async pullRequestDiff(repo: string, pr: number): ReturnType<RepoHost["pullRequestDiff"]> {
     return {
       headSha: await this.pullRequestHead(repo, pr),
