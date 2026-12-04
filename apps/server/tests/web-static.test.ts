@@ -17,7 +17,10 @@ const ORIGIN = "http://localhost";
 async function fixture(withDist = true) {
   const state = setup();
   const token = randomUUID();
-  const api = createApi(state.engine, { tokens: [{ token, personId: state.ownerId }] });
+  const api = createApi(state.engine, {
+    tokens: [{ token, personId: state.ownerId }],
+    setup: { credentialStatus: () => [{ envName: "MISSING_FIXTURE_KEY", present: false }] },
+  });
   const folder = await mkdtemp(join(tmpdir(), "cow-web-"));
   pending.push(folder);
   const dist = join(folder, "dist");
@@ -96,6 +99,31 @@ describe("same-origin web build", () => {
       expect(missing.status).toBe(404);
       expect(await missing.text()).not.toContain(INDEX);
     }
+  });
+
+  it("serves first-run UI and its authenticated missing-key status from one origin", async () => {
+    const { fetch, token, state } = await fixture();
+    const ui = await fetch(new Request(ORIGIN));
+    expect(ui.status).toBe(200);
+    expect(await ui.text()).toBe(INDEX);
+
+    const statusUrl = `${ORIGIN}/api/setup/status`;
+    expect((await fetch(new Request(statusUrl))).status).toBe(401);
+    const headers = { Authorization: `Bearer ${token}` };
+    const status = await fetch(new Request(statusUrl, { headers }));
+    expect(status.status).toBe(200);
+    expect(status.headers.get("content-type")).toMatch(/^application\/json/);
+    expect(await status.json()).toMatchObject({
+      steps: { owner: true, repository: true, providers: true },
+      repositoryDeferred: true,
+      providers: [{ envName: "MISSING_FIXTURE_KEY", present: false }],
+    });
+
+    const issues = await fetch(
+      new Request(`${ORIGIN}/api/projects/${state.projectId}/issues`, { headers }),
+    );
+    expect(issues.status).toBe(200);
+    expect(issues.headers.get("content-type")).toMatch(/^application\/json/);
   });
 
   it("passes through to the API unchanged when a web build is absent", async () => {

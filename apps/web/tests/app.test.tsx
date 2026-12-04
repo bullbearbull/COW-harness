@@ -5,7 +5,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { DecisionView, ThreadDetail, ThreadView } from "../src/api/types";
 import { DecisionCard } from "../src/components/DecisionCard";
-import { CARD, chatEvent, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
+import {
+  CARD,
+  COMPLETE_SETUP,
+  chatEvent,
+  eventId,
+  PROJECT,
+  streamEntry,
+  THREAD,
+  TS,
+} from "./fixtures";
 
 const connection = { baseUrl: "", token: "example", projectId: PROJECT };
 const actorId = "act_01JF3Q2A4B5C6D7E8F9G0H1J2K";
@@ -74,6 +83,7 @@ function fakeServer(status: DecisionView["status"] = "open") {
     const path = String(input);
     const override = overrides.get(path)?.shift();
     if (override) return override();
+    if (path.startsWith("/api/setup/status?")) return Response.json(COMPLETE_SETUP);
     if (path.endsWith("/events")) {
       return new Response(
         new ReadableStream<Uint8Array>({
@@ -174,7 +184,7 @@ describe("minimal web client", () => {
     const { fetchImpl, chat } = fakeServer();
     const user = userEvent.setup();
     render(<App fetchImpl={fetchImpl} />);
-    await user.type(screen.getByLabelText("Project message"), "Please review");
+    await user.type(await screen.findByLabelText("Project message"), "Please review");
     await user.click(screen.getByRole("button", { name: "Send" }));
     expect(fetchImpl).toHaveBeenCalledWith(
       `/api/projects/${PROJECT}/chat`,
@@ -326,6 +336,7 @@ it("serializes list and detail reads, displays the finished read, and runs one t
   server.reply(THREAD_PATH, () => lastDetail.pending);
   render(<App fetchImpl={server.fetchImpl} />);
   const user = userEvent.setup();
+  await screen.findByRole("heading", { name: "Project chat" });
   await act(async () => {
     server.note(3, "List event one");
     server.note(4, "List event two");
@@ -434,7 +445,7 @@ it("retains an unconfirmed draft without sending again automatically", async () 
   });
   render(<App fetchImpl={server.fetchImpl} />);
   const user = userEvent.setup();
-  const message = screen.getByLabelText<HTMLTextAreaElement>("Project message");
+  const message = await screen.findByLabelText<HTMLTextAreaElement>("Project message");
   await user.type(message, "Please review the draft");
   await user.click(screen.getByRole("button", { name: "Send" }));
   expect((await screen.findByRole("alert")).textContent).toContain(
@@ -455,7 +466,7 @@ it("uses a rejection error instead of an unknown outcome for a refused message",
   );
   render(<App fetchImpl={server.fetchImpl} />);
   const user = userEvent.setup();
-  await user.type(screen.getByLabelText("Project message"), "Please review the draft");
+  await user.type(await screen.findByLabelText("Project message"), "Please review the draft");
   await user.click(screen.getByRole("button", { name: "Send" }));
   expect(await screen.findByText("Message was rejected.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
@@ -484,4 +495,75 @@ it("shows reconciliation instead of a definitive failure when an approved effect
     screen.getByText("Result unknown: Reconcile the first attempt before retrying."),
   ).toBeTruthy();
   expect(screen.queryByText(/^Failed:/)).toBeNull();
+});
+
+it("shows Korean Coordinator setup guidance for a refused chat and keeps the unaccepted draft", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  server.reply(CHAT_PATH, async () =>
+    Response.json(
+      {
+        error: {
+          code: "conflict",
+          message:
+            "Coordinator 모델 사용 불가(키 설정 필요). 서버 환경 변수에 키를 설정하고 재시작하거나 Models에서 사용 가능한 모델을 선택하세요.",
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  const draft = await screen.findByLabelText<HTMLTextAreaElement>("Project message");
+  await user.type(draft, "Draft to keep");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Coordinator 모델 사용 불가(키 설정 필요)",
+  );
+  expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+  expect(draft.value).toBe("Draft to keep");
+  expect(count(server, CHAT_PATH)).toBe(1);
+});
+
+it("shows Korean Orchestrator setup guidance and retains a refused thread draft until accepted", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const path = `/api/threads/${THREAD}/messages`;
+  server.reply(path, async () =>
+    Response.json(
+      {
+        error: {
+          code: "conflict",
+          message:
+            "Orchestrator 모델 사용 불가(키 설정 필요). 서버 환경 변수에 키를 설정하고 재시작하거나 Models에서 사용 가능한 모델을 선택하세요.",
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const draft = await screen.findByLabelText<HTMLTextAreaElement>("Thread message");
+  await user.type(draft, "Thread draft to keep");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Orchestrator 모델 사용 불가(키 설정 필요)",
+  );
+  expect(draft.value).toBe("Thread draft to keep");
+  expect(count(server, path)).toBe(1);
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(draft.value).toBe(""));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(count(server, path)).toBe(2);
+  expect(
+    server.fetchImpl.mock.calls
+      .filter(([target]) => target === path)
+      .map(([, options]) => options?.body),
+  ).toEqual([
+    JSON.stringify({ text: "Thread draft to keep" }),
+    JSON.stringify({ text: "Thread draft to keep" }),
+  ]);
 });

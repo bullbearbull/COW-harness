@@ -6,6 +6,8 @@ export interface CatalogModel {
   provider: string;
   modelId: string;
   effort: boolean;
+  available?: boolean;
+  unavailableReason?: "missing_api_key";
   price?: {
     inputPerMTok: number;
     outputPerMTok: number;

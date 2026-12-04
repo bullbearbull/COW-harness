@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
-import { ok, openThread, type Setup, setup } from "./helpers.js";
+import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
 
 const TOKEN = "owner-token-0123456789abcdef";
 const OTHER_TOKEN = "other-token-0123456789abcdef";
@@ -115,6 +116,167 @@ describe("HTTP API", () => {
     expect(extra.status).toBe(400);
   });
 
+  it.each(["default", "saved"] as const)(
+    "rejects project chat before persistence when the %s Coordinator credential is missing",
+    async (source) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const { model, prompts } = scriptedModel([]);
+      const s = setup({
+        models: {
+          ready: { model },
+          ...modelCatalog(
+            { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+            { env: {}, fetch },
+          ),
+        },
+        defaults: {
+          coordinator: source === "default" ? "missing" : "ready",
+          orchestrator: "ready",
+        },
+      });
+      try {
+        if (source === "saved") {
+          s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+            scope: "one",
+            target: "coordinator",
+            model: "missing",
+          });
+        }
+        const query = { projectId: s.projectId };
+        const prior = s.engine.log.list(query);
+        const app = api(s);
+        const path = `/api/projects/${s.projectId}/chat`;
+        const post = () =>
+          app.request(path, {
+            method: "POST",
+            headers: headers(),
+            body: JSON.stringify({ text: "Please review." }),
+          });
+        const refused = await post();
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({
+          error: {
+            code: "conflict",
+            message: expect.stringContaining("Coordinator 모델 사용 불가(키 설정 필요)"),
+          },
+        });
+        await s.engine.idle();
+        expect(s.engine.log.list(query)).toEqual(prior);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(prompts).toHaveLength(0);
+        s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+          scope: "one",
+          target: "coordinator",
+          model: "ready",
+        });
+        const accepted = await post();
+        expect(accepted.status).toBe(201);
+        expect(await accepted.json()).toMatchObject({ messageId: expect.any(String) });
+        await s.engine.idle();
+        expect(s.engine.log.list({ ...query, types: ["message.chat.message"] })).toHaveLength(1);
+        expect(prompts).toHaveLength(1);
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
+
+  it.each([
+    ["default", "blocked"],
+    ["saved", "review_ready"],
+  ] as const)(
+    "rejects thread messages before changing a %s assignment's %s thread if the key is missing",
+    async (source, status) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const ready = scriptedModel([]);
+      const coordinator = scriptedModel([]);
+      const s = setup({
+        models: {
+          ready: { model: ready.model },
+          coordinator: { model: coordinator.model },
+          ...modelCatalog(
+            { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+            { env: {}, fetch },
+          ),
+        },
+        defaults: {
+          coordinator: "coordinator",
+          orchestrator: source === "default" ? "missing" : "ready",
+        },
+      });
+      try {
+        const { board, ids, log } = s.engine;
+        const orchestrator = board.createActor({
+          kind: "orchestrator",
+          handle: "fixture-orchestrator",
+          displayName: "Orchestrator",
+        });
+        const thread = board.createThread({
+          projectId: s.projectId,
+          title: "A waiting thread",
+          goal: "Continue only after a message is accepted.",
+          orchestratorId: orchestrator.id,
+          openEventId: ids.next("evt"),
+        });
+        board.setThreadStatus(thread.id, status);
+        if (source === "saved") {
+          s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+            scope: "one",
+            target: "orchestrator",
+            model: "missing",
+          });
+        }
+
+        const app = api(s);
+        const path = `/api/threads/${thread.id}`;
+        const query = { projectId: s.projectId, threadId: thread.id };
+        const get = async () => (await app.request(path, { headers: headers() })).json();
+        const post = () =>
+          app.request(`${path}/messages`, {
+            method: "POST",
+            headers: headers(),
+            body: JSON.stringify({ text: "Please continue." }),
+          });
+        const before = await get();
+        const prior = log.list(query);
+        const refused = await post();
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({
+          error: {
+            code: "conflict",
+            message: expect.stringMatching(
+              /Orchestrator 모델 사용 불가\(키 설정 필요\).*재시작하거나 Models/u,
+            ),
+          },
+        });
+        await s.engine.idle();
+        expect(await get()).toEqual(before);
+        expect(board.getThread(thread.id)?.status).toBe(status);
+        expect(log.list(query)).toEqual(prior);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(ready.prompts).toHaveLength(0);
+        expect(coordinator.prompts).toHaveLength(0);
+
+        s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+          scope: "one",
+          target: "orchestrator",
+          model: "ready",
+        });
+        const accepted = await post();
+        expect(accepted.status).toBe(201);
+        expect(await accepted.json()).toMatchObject({ messageId: expect.any(String) });
+        await s.engine.idle();
+        expect(board.getThread(thread.id)?.status).toBe("working");
+        expect(log.list({ ...query, types: ["message.thread.message"] })).toHaveLength(1);
+        expect(ready.prompts).toHaveLength(1);
+        expect(coordinator.prompts).toHaveLength(0);
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
+
   it("reads the catalog and applies model assignments at every scope", async () => {
     const s = setup();
     const app = api(s);
@@ -141,6 +303,7 @@ describe("HTTP API", () => {
           modelId: "scripted",
           adapter: "test",
           local: false,
+          available: true,
           effort: false,
         },
         {
@@ -149,6 +312,7 @@ describe("HTTP API", () => {
           modelId: "scripted",
           adapter: "test",
           local: false,
+          available: true,
           effort: false,
         },
       ],
@@ -382,6 +546,68 @@ describe("HTTP API", () => {
     expect(again.status).toBe(409);
     expect(s.engine.board.getDecision(card.decisionId as string)?.chosen).toBe(1);
     await s.engine.idle();
+  });
+
+  it("refuses decision answers before storing them when the Orchestrator model is unavailable", async () => {
+    const ready = scriptedModel([]);
+    const fakeFetch = vi.fn<typeof fetch>();
+    const s = setup({
+      models: {
+        ready: { model: ready.model },
+        ...modelCatalog(
+          { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+          { env: {}, fetch: fakeFetch },
+        ),
+      },
+      defaults: { coordinator: "ready", orchestrator: "ready" },
+    });
+    try {
+      const app = api(s);
+      const { call, thread } = await openThread(s);
+      const card = await ok(s, call, "decision_request", {
+        question: "Which name?",
+        options: [
+          { label: "Export", consequence: "Keeps the old name." },
+          { label: "Save as", consequence: "Renames the button." },
+        ],
+        recommended: 0,
+      });
+      const cardId = card.decisionId as string;
+      s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model: "missing",
+      });
+      const post = (path: string, data: object) =>
+        app.request(path, { method: "POST", headers: headers(), body: JSON.stringify(data) });
+      const answer = () => post(`/api/decisions/${cardId}/answer`, { chosen: 1 });
+      const query = { projectId: s.projectId, threadId: thread.id };
+      const log = s.engine.log.list(query);
+      const before = s.engine.board.getDecision(cardId);
+      expect(before?.status).toBe("open");
+      const promptCount = ready.prompts.length;
+      const refused = await answer();
+      const message = await post(`/api/threads/${thread.id}/messages`, { text: "Continue." });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual(await message.json());
+      await s.engine.idle();
+      expect(s.engine.board.getDecision(cardId)).toEqual(before);
+      expect(s.engine.board.getThread(thread.id)?.status).toBe("blocked");
+      expect(s.engine.log.list(query)).toEqual(log);
+      expect(fakeFetch).not.toHaveBeenCalled();
+      expect(ready.prompts).toHaveLength(promptCount);
+      s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model: "ready",
+      });
+      expect((await answer()).status).toBe(201);
+      await s.engine.idle();
+      expect(s.engine.board.getDecision(cardId)?.chosen).toBe(1);
+      expect(s.engine.log.list({ ...query, types: ["message.decision.answer"] })).toHaveLength(1);
+    } finally {
+      s.engine.close();
+    }
   });
 
   it("streams project events and resumes after the last one seen", async () => {

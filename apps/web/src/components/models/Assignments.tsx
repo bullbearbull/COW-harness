@@ -102,6 +102,9 @@ function Assignment({
           disabled={busy}
         />
         {!row.registered && <span>Not registered</span>}
+        {models.find(({ name }) => name === row.model)?.unavailableReason === "missing_api_key" && (
+          <span>Provider key missing</span>
+        )}
       </td>
       <td>
         <EffortSelect

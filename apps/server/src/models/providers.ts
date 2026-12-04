@@ -15,7 +15,7 @@ import {
   missingProviderKeyError,
   readModelKey,
 } from "./credentials.js";
-import { validatePaygoConfig } from "./paygo.js";
+import { effortMap, validatePaygoConfig } from "./paygo.js";
 import { paygoModel } from "./paygo-model.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
@@ -61,6 +61,28 @@ export const ModelConfig = z.union([AdapterModelConfig, LegacyModelConfig]);
 export type ModelConfig = z.infer<typeof ModelConfig>;
 export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConfig);
 
+export interface ProviderCredentialStatus {
+  envName: string;
+  present: boolean;
+}
+
+/** The same variable selection as the catalog, projected to names and booleans only. */
+export function providerCredentialStatus(
+  configs: Readonly<Record<string, ModelConfig>>,
+  env: CredentialEnvironment = process.env,
+): ProviderCredentialStatus[] {
+  const names = new Set<string>();
+  for (const config of Object.values(configs)) {
+    const adapter = getAdapter("adapter" in config ? config.adapter : config.provider);
+    const envName = config.apiKeyEnv ?? adapter?.apiKeyEnv;
+    if (envName !== undefined && credentialEnvError(envName) === undefined) names.add(envName);
+  }
+  return [...names].sort().map((envName) => ({
+    envName,
+    present: readModelKey(envName, env) !== undefined,
+  }));
+}
+
 /** Legacy generic endpoints remain local only when they have no named key. */
 export function isLocalModelConfig(config: ModelConfig): boolean {
   if ("adapter" in config) return getAdapter(config.adapter)?.local === true;
@@ -98,28 +120,29 @@ function modelEntry(
     const error = credentialEnvError(keyEnv);
     if (error !== undefined) throw new Error(error);
   }
-  const apiKey = readModelKey(keyEnv, env);
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
-  if (!local && !apiKey) {
-    throw new Error(`Model "${name}" needs the environment variable ${keyEnv}.`);
-  }
 
   const legacyBaseURL =
     "provider" in config && config.provider === "anthropic" ? env.ANTHROPIC_BASE_URL : undefined;
   const base = providerBaseURL(config.baseURL ?? legacyBaseURL ?? adapter.defaultBaseURL);
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
-  if (apiKey && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
+  if (keyEnv !== undefined && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
 
+  const apiKey = readModelKey(keyEnv, env);
   const metadata = {
     adapter: adapter.id,
     local,
-    effort: config.effort ?? adapter.capabilities.reasoningEffort,
+    effort:
+      adapter.paygo === undefined
+        ? (config.effort ?? adapter.capabilities.reasoningEffort)
+        : config.effort !== false &&
+          effortMap(adapter.paygo, adapter.protocol, modelId) !== undefined,
     ...(config.price === undefined ? {} : { price: config.price }),
   };
   if (keyEnv !== undefined && apiKey === undefined) {
     return {
       ...metadata,
-      model: missingKeyModel(`${adapter.id}.chat`, modelId),
+      model: missingKeyModel(legacyCompatible ? config.name : adapter.id, modelId),
       unavailableReason: "missing_api_key",
     };
   }
@@ -136,6 +159,7 @@ function modelEntry(
   };
   if (adapter.paygo !== undefined && apiKey !== undefined) {
     return {
+      ...metadata,
       ...paygoModel({
         adapter,
         provider: adapter.paygo,
@@ -145,9 +169,6 @@ function modelEntry(
         enableEffort: config.effort !== false,
         fetch: providerFetch,
       }),
-      adapter: adapter.id,
-      local: false,
-      ...(config.price === undefined ? {} : { price: config.price }),
       maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
     };
   }
@@ -168,7 +189,8 @@ function modelEntry(
   };
 }
 
-// No SDK provider or URL is needed when this model cannot authenticate.
+// Missing credentials never construct a live SDK provider. Direct SDK callers
+// as well as the engine's connector fail locally for generation and streaming.
 function missingKeyModel(provider: string, modelId: string): ModelEntry["model"] {
   const refuse = async (): Promise<never> => {
     throw missingProviderKeyError();

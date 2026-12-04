@@ -72,5 +72,5 @@ export function EffortSelect({
 }
 
 export function modelNames(catalog: readonly CatalogModel[]) {
-  return catalog.map(({ name }) => name);
+  return catalog.filter(({ available }) => available !== false).map(({ name }) => name);
 }

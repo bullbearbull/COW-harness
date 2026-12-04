@@ -1,0 +1,180 @@
+import { checkSecrets } from "@cow-harness/policy";
+import type { Hono } from "hono";
+import { z } from "zod";
+import { RepositoryChangeConflict } from "../board.js";
+import type { Engine } from "../engine.js";
+import type { ProviderCredentialStatus } from "../models/providers.js";
+import type { RepoHost } from "../ports.js";
+import { isReservedServerSecretEnv } from "../settings.js";
+import { notFound, ToolFailure } from "../tools/errors.js";
+
+export type SetupEnv = { Variables: { personId: string } };
+
+export interface SetupOptions {
+  /** Only safe metadata exposed by the configured providers. */
+  credentialStatus?: () => readonly ProviderCredentialStatus[];
+  /** An authenticated read on the configured repository host; no write port. */
+  branchHead?: RepoHost["branchHead"];
+}
+
+const STEPS = ["owner", "repository", "providers", "assignments"] as const;
+const OwnerBody = z.strictObject({
+  displayName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .refine((value) => !/\p{Cc}/u.test(value)),
+});
+
+const RepoName = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/)
+  .refine((value) => !/\/(?:\.|\.\.)$/.test(value));
+const BranchName = z
+  .string()
+  .trim()
+  .max(200)
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/)
+  .refine(
+    (value) =>
+      !value.includes("..") &&
+      !value.endsWith(".") &&
+      !value.startsWith("refs/") &&
+      value !== "HEAD" &&
+      value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock")),
+  );
+const RepositoryBody = z.strictObject({ repo: RepoName, baseBranch: BranchName });
+
+async function setupBody<T extends Record<string, string>>(
+  request: Request,
+  schema: z.ZodType<T>,
+): Promise<T> {
+  const input: unknown = await request.json().catch(() => undefined);
+  const parsed = schema.safeParse(input);
+  if (!parsed.success || Object.values(parsed.data).some((value) => !checkSecrets(value).ok)) {
+    throw new ToolFailure("invalid_input", "The setup fields are invalid.");
+  }
+  return parsed.data;
+}
+
+function credentialSummary(options: SetupOptions): ProviderCredentialStatus[] {
+  return [
+    ...new Map(
+      (options.credentialStatus?.() ?? [])
+        .filter(
+          ({ envName }) =>
+            /^[A-Za-z_][A-Za-z0-9_]*$/.test(envName) && !isReservedServerSecretEnv(envName),
+        )
+        .map(({ envName, present }) => [envName, { envName, present: present === true }]),
+    ).values(),
+  ].sort((a, b) => a.envName.localeCompare(b.envName));
+}
+
+export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options: SetupOptions) {
+  app.get("/api/setup/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    const personId = c.get("personId");
+    const projectId = c.req.query("projectId");
+    const project =
+      projectId === undefined
+        ? engine.board.listProjects().find((row) => row.ownerId === personId)
+        : engine.requireMember(projectId, personId);
+    if (project === undefined) throw notFound("An owned project");
+
+    const owner = engine.board.getActor(project.ownerId);
+    const displayName =
+      owner?.kind === "human" &&
+      OwnerBody.safeParse({ displayName: owner.displayName }).success &&
+      checkSecrets(owner.displayName).ok
+        ? owner.displayName
+        : "";
+    const repository = RepositoryBody.safeParse({
+      repo: project.settings.repo,
+      baseBranch: project.settings.baseBranch,
+    });
+    const repo =
+      repository.success && Object.values(repository.data).every((value) => checkSecrets(value).ok)
+        ? repository.data
+        : null;
+    const repositoryDeferred = options.branchHead === undefined;
+    const providers = credentialSummary(options);
+    const models = engine.assignments.list(project.id);
+    const workerRoleConfigured = models.some(({ target }) => target === "worker");
+    const workerAssignmentReady = models.some(
+      ({ target, model, registered }) =>
+        target === "worker" && registered && engine.connector.isAvailable(model),
+    );
+    const chatReady = {
+      coordinator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "coordinator").model,
+      ),
+      orchestrator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "orchestrator").model,
+      ),
+    };
+    const steps = {
+      owner: displayName !== "",
+      repository: repositoryDeferred || repo !== null,
+      providers: engine.connector.list().some(({ available }) => available),
+      assignments: chatReady.coordinator && chatReady.orchestrator,
+    };
+    return c.json({
+      steps,
+      nextStep: STEPS.find((step) => !steps[step]) ?? null,
+      owner: { displayName },
+      repository: repo,
+      repositoryDeferred,
+      providers,
+      chatReady,
+      workerRoleConfigured,
+      workerAssignmentReady,
+    });
+  });
+
+  app.put("/api/projects/:projectId/setup/owner", async (c) => {
+    const personId = c.get("personId");
+    engine.requireMember(c.req.param("projectId"), personId);
+    const { displayName } = await setupBody(c.req.raw, OwnerBody);
+    engine.board.setPersonDisplayName(personId, displayName);
+    return c.json({ displayName });
+  });
+
+  app.put("/api/projects/:projectId/setup/repository", async (c) => {
+    const projectId = c.req.param("projectId");
+    const personId = c.get("personId");
+    engine.requireMember(projectId, personId);
+    const settings = await setupBody(c.req.raw, RepositoryBody);
+    if (options.branchHead === undefined) {
+      throw new ToolFailure(
+        "upstream",
+        "The repository host is not connected yet, so the base branch could not be verified.",
+      );
+    }
+    let sha: string | null;
+    try {
+      sha = await options.branchHead(settings.repo, settings.baseBranch);
+    } catch {
+      // Repository transports may return messages containing credentials.
+      throw new ToolFailure("upstream", "Could not verify the repository base branch.", true);
+    }
+    if (sha === null) throw notFound("The repository base branch");
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
+      throw new ToolFailure("upstream", "Could not verify the repository base branch.", true);
+    }
+    engine.requireMember(projectId, personId);
+    try {
+      engine.board.setProjectRepository(projectId, settings);
+    } catch (error) {
+      if (error instanceof RepositoryChangeConflict) {
+        return c.json(
+          { error: error.error, pendingRepositoryEffects: error.pendingRepositoryEffects },
+          409,
+        );
+      }
+      throw error;
+    }
+    return c.json(settings);
+  });
+}
