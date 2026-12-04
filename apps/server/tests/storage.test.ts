@@ -8,7 +8,7 @@ import { openDatabase } from "../src/db/open.js";
 import * as schema from "../src/db/schema.js";
 import { EventLog } from "../src/events/log.js";
 import { IdGenerator } from "../src/ids.js";
-import { counterRandom } from "./helpers.js";
+import { counterRandom, setup } from "./helpers.js";
 
 const PROJECT = "prj_01JF3Q2A4B5C6D7E8F9G0H1J2K";
 const ACTOR = { kind: "system", id: "act_01JF3Q2A4B5C6D7E8F9G0H1J2K" } as const;
@@ -55,6 +55,22 @@ describe("database", () => {
         config.columns.map((c) => c.name).sort(),
       );
     }
+  });
+
+  it("enforces model assignment target uniqueness and excludes Coordinator effort", () => {
+    const { engine, projectId, ownerId } = setup();
+    const insert = engine.database.sqlite.prepare(
+      `INSERT INTO model_assignment (id, project_id, target, model, effort, changed_by, changed_at)
+       VALUES (?, ?, 'coordinator', 'model', ?, ?, ?)`,
+    );
+    expect(() => insert.run("mas_first", projectId, "high", ownerId, engine.clock.iso())).toThrow(
+      /CHECK/,
+    );
+    insert.run("mas_first", projectId, null, ownerId, engine.clock.iso());
+    expect(() => insert.run("mas_second", projectId, null, ownerId, engine.clock.iso())).toThrow(
+      /UNIQUE/,
+    );
+    engine.close();
   });
 
   it("runs each migration once", () => {

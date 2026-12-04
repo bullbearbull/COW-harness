@@ -2,6 +2,7 @@ import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
+import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
 import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
 import { coordinatorInput, type MoveInput, orchestratorInput } from "./context.js";
@@ -12,6 +13,7 @@ export interface MoveDeps {
   board: Board;
   tools: ToolRunner;
   models: ModelConnector;
+  assignments: ModelAssignments;
   /** Model calls in one move (06 §2: one move is one event in, one answer out). */
   maxSteps: number;
 }
@@ -32,6 +34,8 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   }
   const layer: Layer = agent.kind;
   const projectId = trigger.line.project;
+  const assignment = deps.assignments.current(projectId, layer);
+  if (assignment === undefined) throw new Error("The model assignment disappeared.");
   const thread = layer === "orchestrator" ? deps.board.threadOfOrchestrator(agent.id) : undefined;
   if (layer === "orchestrator" && thread === undefined)
     throw new Error("orchestrator has no thread");
@@ -81,6 +85,7 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   // that the agent stopped.
   await deps.models.run({
     role: layer,
+    ...assignment,
     system: input.system,
     prompt: input.prompt,
     tools,

@@ -1,11 +1,12 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
+import { Effort } from "@cow-harness/protocol";
 import { serve } from "@hono/node-server";
 import { z } from "zod";
 import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
-import { ModelConfig, modelEntry } from "./models/providers.js";
+import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
 import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
 
 /**
@@ -22,8 +23,10 @@ const Env = z.object({
    * otherwise. Open it wider only behind a proxy that terminates TLS.
    */
   COW_HOST: z.string().min(1).default("127.0.0.1"),
+  COW_MODELS: z.string().min(1),
   COW_COORDINATOR_MODEL: z.string().min(1),
   COW_ORCHESTRATOR_MODEL: z.string().min(1).optional(),
+  COW_ORCHESTRATOR_EFFORT: Effort.optional(),
   /** First run only: the owner, their token and the first project. */
   COW_OWNER_HANDLE: z.string().min(1).default("owner"),
   COW_OWNER_NAME: z.string().min(1).default("Owner"),
@@ -32,21 +35,30 @@ const Env = z.object({
   COW_PROJECT_NAME: z.string().min(1).default("Project"),
 });
 
-function modelFrom(json: string) {
-  return modelEntry(ModelConfig.parse(JSON.parse(json)));
+function parseModels(json: string) {
+  try {
+    const parsed = ModelCatalogConfig.safeParse(JSON.parse(json));
+    if (parsed.success) return modelCatalog(parsed.data);
+  } catch {
+    // A parse error can contain excerpts from the configuration, including keys.
+  }
+  throw new Error(
+    "COW_MODELS must be a valid JSON object mapping model names to model configurations.",
+  );
 }
 
 const env = Env.parse(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
-const coordinator = modelFrom(env.COW_COORDINATOR_MODEL);
+const models = parseModels(env.COW_MODELS);
 const engine = new Engine({
   databasePath: env.COW_DATABASE,
-  models: {
-    coordinator,
-    orchestrator:
-      env.COW_ORCHESTRATOR_MODEL === undefined
-        ? coordinator
-        : modelFrom(env.COW_ORCHESTRATOR_MODEL),
+  models,
+  defaults: {
+    coordinator: env.COW_COORDINATOR_MODEL,
+    orchestrator: env.COW_ORCHESTRATOR_MODEL ?? env.COW_COORDINATOR_MODEL,
+    ...(env.COW_ORCHESTRATOR_EFFORT === undefined
+      ? {}
+      : { orchestratorEffort: env.COW_ORCHESTRATOR_EFFORT }),
   },
   workers: unconnectedWorkers,
   repo: unconnectedRepo,

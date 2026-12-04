@@ -31,6 +31,7 @@ import {
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { Messages } from "../messages.js";
+import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import {
   boundaryConfig,
@@ -46,6 +47,7 @@ export interface HandlerDeps {
   log: EventLog;
   board: Board;
   messages: Messages;
+  assignments: ModelAssignments;
   ids: IdGenerator;
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
@@ -546,7 +548,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           ...(input.effort === undefined ? {} : { effort: input.effort }),
           ...(requested === undefined ? {} : { branch: requested }),
         },
-        spec,
+        deps.assignments.roleChoices(row.id, spec),
         owners,
         {
           openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),
