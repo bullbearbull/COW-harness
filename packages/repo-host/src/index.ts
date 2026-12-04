@@ -18,6 +18,7 @@ export type {
   BranchComparison,
   PullRequestDiff,
   PullRequestFile,
+  PullRequestMergeResult,
   PullRequestOpened,
   PullRequestStatus,
   RepoHost,
