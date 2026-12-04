@@ -1,0 +1,96 @@
+import { useState } from "react";
+import type { ApiClient } from "../../api/client";
+import type { BalanceSource, ProviderAccount } from "../../api/models";
+import { errorMessage } from "../MessageForm";
+
+export function Accounts({
+  accounts,
+  api,
+  onSave,
+}: {
+  accounts: ProviderAccount[];
+  api: ApiClient;
+  onSave: (account: ProviderAccount) => void;
+}) {
+  return (
+    <section aria-labelledby="accounts-title">
+      <h2 id="accounts-title">Provider accounts</h2>
+      {accounts.length === 0 ? (
+        <p>No provider accounts.</p>
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Provider</th>
+                <th scope="col">Balance source</th>
+                <th scope="col">Last balance</th>
+                <th scope="col">Checked at</th>
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((account) => (
+                <Account key={account.provider} account={account} api={api} onSave={onSave} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Account({
+  account,
+  api,
+  onSave,
+}: {
+  account: ProviderAccount;
+  api: ApiClient;
+  onSave: (account: ProviderAccount) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<BalanceSource | null>(null);
+  const [error, setError] = useState("");
+
+  async function save(source: string) {
+    if (busy || (source !== "provider_api" && source !== "counted")) return;
+    setBusy(true);
+    setPending(source);
+    setError("");
+    try {
+      onSave(await api.saveAccount(account.provider, source));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+      setPending(null);
+    }
+  }
+
+  return (
+    <tr>
+      <th scope="row">{account.provider}</th>
+      <td>
+        <select
+          aria-label={`Balance source for ${account.provider}`}
+          value={pending ?? account.balanceSource}
+          disabled={busy}
+          onChange={(event) => void save(event.target.value)}
+        >
+          <option value="provider_api">Provider API</option>
+          <option value="counted">Counted usage</option>
+        </select>
+        {error && <p role="alert">{error}</p>}
+      </td>
+      <td>{account.lastBalance ?? "—"}</td>
+      <td>
+        {account.checkedAt === null ? (
+          "—"
+        ) : (
+          <time dateTime={account.checkedAt}>{account.checkedAt}</time>
+        )}
+      </td>
+    </tr>
+  );
+}

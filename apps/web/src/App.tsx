@@ -3,8 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, type Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
+import { addTurn, type ModelUsage } from "./api/usage";
 import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
+import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
 import { ThreadView } from "./components/ThreadView";
 
@@ -71,12 +73,17 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [showModels, setShowModels] = useState(false);
+  const [assignmentRevision, setAssignmentRevision] = useState(0);
+  const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
 
   useEffect(() => {
     const controller = new AbortController();
     const seen = new Set<string>();
+    const seenTurns = new Set<string>();
+    let assignmentTimer: ReturnType<typeof setTimeout> | undefined;
     let listTimer: ReturnType<typeof setTimeout> | undefined;
     let listVersion = 0;
 
@@ -110,6 +117,16 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
       fetchImpl,
       onStatus: (state, detail) => setStatus({ state, detail }),
       onEvent: (line) => {
+        if (line.type === "model.assignment" && assignmentTimer === undefined) {
+          assignmentTimer = setTimeout(() => {
+            assignmentTimer = undefined;
+            setAssignmentRevision((revision) => revision + 1);
+          }, 300);
+        }
+        if (line.type === "model.turn" && !seenTurns.has(line.id)) {
+          seenTurns.add(line.id);
+          setUsage((previous) => addTurn(previous, line.payload));
+        }
         if (line.thread !== null || line.type === "message.thread.open") scheduleThreads();
         const thread = line.thread;
         if (thread !== null) {
@@ -130,6 +147,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
     });
     return () => {
       controller.abort();
+      if (assignmentTimer !== undefined) clearTimeout(assignmentTimer);
       if (listTimer !== undefined) clearTimeout(listTimer);
     };
   }, [api, connection, fetchImpl]);
@@ -148,8 +166,18 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
       </header>
       <div className="workspace">
         <nav aria-label="Threads">
-          <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>
+          <button
+            type="button"
+            aria-pressed={!showModels && selected === null}
+            onClick={() => {
+              setShowModels(false);
+              setSelected(null);
+            }}
+          >
             Project chat
+          </button>
+          <button type="button" aria-pressed={showModels} onClick={() => setShowModels(true)}>
+            Models
           </button>
           <h2>Threads</h2>
           {threadsError && <p role="alert">{threadsError}</p>}
@@ -158,8 +186,11 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
               <li key={thread.id}>
                 <button
                   type="button"
-                  aria-pressed={selected === thread.id}
-                  onClick={() => setSelected(thread.id)}
+                  aria-pressed={!showModels && selected === thread.id}
+                  onClick={() => {
+                    setShowModels(false);
+                    setSelected(thread.id);
+                  }}
                 >
                   {thread.title} ({thread.status})
                 </button>
@@ -168,7 +199,9 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
           </ul>
         </nav>
         <main>
-          {selected === null ? (
+          {showModels ? (
+            <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
+          ) : selected === null ? (
             <ProjectChat api={api} messages={chat} />
           ) : (
             <ThreadPanel

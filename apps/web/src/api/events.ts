@@ -55,10 +55,10 @@ export function openEventStream(options: EventStreamOptions): void {
           } catch {
             value = undefined;
           }
-          const parsed = EventLogLine.safeParse(value);
-          if (parsed.success) {
-            if (id === undefined) lastId = parsed.data.id;
-            onEvent(parsed.data);
+          const line = parseEventLine(value);
+          if (line !== undefined) {
+            if (id === undefined) lastId = line.id;
+            onEvent(line);
           } else {
             console.warn(EventId.safeParse(id).success ? id : undefined);
           }
@@ -90,6 +90,24 @@ export function openEventStream(options: EventStreamOptions): void {
   }
 
   void connect();
+}
+
+function parseEventLine(value: unknown): EventLogLine | undefined {
+  const parsed = EventLogLine.safeParse(value);
+  if (parsed.success) return parsed.data;
+
+  // The server can send assignment notifications before the web build's protocol includes them.
+  // Validate the same opaque event envelope, keeping the original type for the subscriber.
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    value.type === "model.assignment"
+  ) {
+    const compatible = EventLogLine.safeParse({ ...value, type: "model.turn" });
+    if (compatible.success) return { ...compatible.data, type: "model.assignment" };
+  }
+  return undefined;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
