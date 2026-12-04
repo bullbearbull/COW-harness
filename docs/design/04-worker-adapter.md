@@ -48,7 +48,7 @@ interface WorkerAdapter {
 
 interface RunContext {
   sessionId: Id;
-  directive: string;          // Worker가 따를 지시. 부른 댓글, delegate 지정이면 이슈 본문(05의 4절)
+  directive: string;          // Worker가 따를 지시. 부른 댓글, 이슈 본문의 @호출이나 delegate 지정이면 이슈 본문(05의 4절)
   context: string;            // 이슈 명세, 참고 댓글, Worker 규칙 (05의 문맥 형식)
   workspace?: {
     repo: string;             // 예: "owner/name"
@@ -80,11 +80,11 @@ interface WorkerResult {
   checks?: { command: string; exitCode: number; note?: string }[];
   risks?: string[];
   questions?: string[];         // needs_input이면 필수
-  patch?: { attachmentId: Id; sha256: string };  // 브랜치 대신 패치로 돌려주는 Worker
+  patch?: { attachmentId: Id; sha256: string };  // 브랜치 대신 패치나 git bundle로 돌려주는 Worker(4.2의 engine 방식 등)
 }
 ```
 
-Worker의 보고는 `external` 신뢰 수준이다. Orchestrator는 `branch`, `headSha`, `filesChanged`를 그대로 믿지 않고 `repo_branch_verify`로 원격에서 다시 확인한다. 프로세스 Worker는 엔진이 작업 공간을 갖고 있으므로, 이 세 값을 엔진이 git에서 직접 채운다.
+Worker의 보고는 `external` 신뢰 수준이다. Orchestrator는 `branch`, `headSha`, `filesChanged`를 그대로 믿지 않고 `repo_branch_verify`로 원격에서 다시 확인한다. 엔진이 대신 푸시하는 Worker(프로세스, 원격의 `engine` 방식)는 이 세 값을 엔진이 git에서 직접 채운다.
 
 ## 4. 세 가지 연결 방식
 
@@ -112,7 +112,7 @@ interface ProcessConfig {
 2. 에이전트를 띄우고 `initialize`, `session/new`(작업 디렉터리는 worktree)를 보낸다.
 3. `session/prompt`로 `context`와 `directive`를 보낸다. 끝에는 `WorkerResult` 형식으로 답하라는 요청과, 커밋은 하되 푸시는 하지 말라는 규칙이 붙는다. 10초 첫 활동 감시는 이 요청을 보낸 때부터 재고, Worker가 보낸 `session/update`만 센다. 러너나 엔진이 만든 활동은 세지 않는다.
 4. 턴이 끝나면 러너가 worktree를 본다. 커밋하지 않은 변경이 남아 있으면 Worker에게 정리를 요청한다. 브랜치가 접두어 밖이면 결과를 받지 않는다(P3).
-5. 엔진이 브랜치의 커밋을 엔진 전용 저장소로 가져온다(7절). 거기서 푸시할 커밋의 내용에 비밀값 검사(P6)를, 커밋 메시지와 브랜치 이름에 경계 검사(P5)를 한다. 걸리면 푸시하지 않고, 값을 가린 채 Orchestrator와 사람에게 알린다. 통과하면 자기 토큰으로 푸시하고, git에서 읽은 `branch`, `headSha`, `filesChanged`를 결과에 채운다.
+5. 엔진이 브랜치의 커밋을 엔진 전용 저장소로 가져온다(7절). 거기서 푸시할 커밋의 내용에 비밀값 검사(P6)를, 커밋 메시지와 브랜치 이름에 경계 검사(P5)를 한다. 걸리면 푸시하지 않고, 값을 가린 채 Orchestrator와 사람에게 알린다. 그리고 worktree의 브랜치를 마지막으로 푸시한 head(처음이면 `baseRef`)로 되돌리고, 엔진 전용 저장소에 가져온 거부된 커밋도 지운다. 거부된 커밋은 푸시한 적이 없으므로 원격 기록은 바뀌지 않고, 다시 고칠 때는 `resumeFrom`과 같은 head에서 시작한다. 통과하면 자기 토큰으로 푸시하고, git에서 읽은 `branch`, `headSha`, `filesChanged`를 결과에 채운다.
 
 ACP 알림을 게시판 활동으로 옮기는 규칙:
 
@@ -145,13 +145,15 @@ Codex(`codex-acp` 어댑터)와 Gemini CLI(`gemini --acp`)는 같은 방식으�
 interface RemoteConfig {
   webhookUrl: string;            // 세션 이벤트를 받을 주소
   signingSecretRef: string;      // 웹훅 서명 비밀값의 이름(값은 비밀 저장소에)
-  repoAccess: "self";            // 원격 에이전트는 자기 권한으로 브랜치를 푸시한다
+  repoAccess: "engine" | "self";  // engine(기본): 커밋을 올리면 엔진이 검사 뒤 푸시. self: 에이전트가 자기 권한으로 푸시
 }
 ```
 
 - 게시판은 `session.created`, `session.prompted`, `session.canceled`를 HMAC 서명과 함께 보낸다. 받는 쪽은 5초 안에 응답하고, 10초 안에 첫 활동을 보내야 한다.
 - 에이전트는 프로젝트 하나에만 쓸 수 있는 토큰으로 `POST /api/sessions/:id/activities`를 부른다. 마지막 `response`에 `WorkerResult`를 담는다.
-- 원격 에이전트는 자기 권한으로 푸시하므로, Orchestrator의 `repo_branch_verify`가 더 중요하다. 접두어, 범위, 경계 검사를 통과하지 못한 브랜치로는 PR을 열지 않는다.
+- `repoAccess`가 `engine`이면 에이전트는 커밋을 git bundle로 만들어 첨부로 올리고 `WorkerResult.patch`에 적는다. 엔진은 그 커밋을 프로세스 Worker와 같이 엔진 전용 저장소에서 검사한 뒤 푸시한다(4.1의 5번). 기본값이다.
+- `self`는 자기 권한으로만 푸시할 수 있는 에이전트를 위한 것이다. 이때 브랜치 이름, 커밋 메시지, 커밋 내용은 경계 검사(P5)와 비밀값 검사(P6)보다 먼저 저장소 호스트에 닿는다. 그래서 `self`는 프로젝트 설정에서 이 위험을 받아들인다고 적어야 켜진다. 저장소 호스트가 푸시 단계에서 막는 기능(브랜치 이름·커밋 메시지 규칙, 비밀값 푸시 차단)을 제공하면 함께 켠다.
+- `self`로 올라온 브랜치는 Orchestrator가 `repo_branch_verify`로 확인한다. 접두어, 범위, 경계 검사를 통과하지 못한 브랜치로는 PR을 열지 않고, 그 브랜치를 지울지는 결정 카드로 묻는다(P1).
 
 ### 4.3 수동 중계
 
@@ -170,9 +172,9 @@ interface ManualConfig {
 
 ## 5. 작업 공간과 브랜치
 
-- 프로세스 Worker의 브랜치마다 git worktree 하나를 둔다. git은 한 브랜치를 두 worktree에서 함께 체크아웃하지 못하므로, 같은 브랜치를 고치는 다음 세션은 새 worktree를 만들지 않고 이 worktree를 다시 쓴다. 한 이슈에서 열린 세션은 하나이므로(P2) 두 세션이 한 worktree를 함께 쓰는 일은 없다.
+- 프로세스 Worker의 브랜치마다 git worktree 하나를 둔다. git은 한 브랜치를 두 worktree에서 함께 체크아웃하지 못하므로, 같은 브랜치를 고치는 다음 세션은 새 worktree를 만들지 않고 이 worktree를 다시 쓴다. 한 이슈에서 열린 세션은 하나이고 브랜치는 이슈 하나에만 속하므로(P2), 두 세션이 한 worktree를 함께 쓰는 일은 없다.
 - worktree는 PR이 병합되거나 닫힐 때 지운다. PR 없이 이슈가 Done이나 Canceled로 가도 지운다.
-- 브랜치 이름은 `<branchPrefix><slug>`다. `slug`는 Orchestrator가 `worker_call`에 영어 소문자와 `-`로 넘기고, 없으면 엔진이 짧은 무작위 이름을 만든다. 게시판 이슈 키나 제목을 넣지 않는다(경계 검사가 막는다).
+- 브랜치 이름은 `<branchPrefix><slug>`다. `slug`는 Orchestrator가 `worker_call`에 영어 소문자와 `-`로 넘기고, 없으면 엔진이 짧은 무작위 이름을 만든다. 게시판 이슈 키나 제목을 넣지 않는다(경계 검사가 막는다). 다른 이슈가 쓰는 브랜치 이름이면 엔진이 `conflict`로 거부한다.
 - 고칠 때는 같은 Worker를 같은 브랜치로 다시 부른다. `resumeFrom`에 원격 head를 넘기고, 강제 푸시 없이 그 위에 커밋한다. 그러면 열린 PR이 그대로 갱신된다.
 
 ## 6. 감시와 한도
@@ -193,6 +195,7 @@ interface ManualConfig {
 - 저장소 호스트 토큰은 엔진에만 있다. 프로세스 Worker 환경에는 그 에이전트의 모델 인증만 넘긴다(`envAllow`).
 - 엔진은 Worker가 쓸 수 있는 worktree에서 바로 푸시하지 않는다. 커밋을 엔진만 쓰는 저장소(`data` 볼륨)로 가져와 거기서 푸시한다. 그래서 Worker가 바꾼 git 설정, 원격 주소, 훅이 엔진의 푸시에 끼어들지 못한다.
 - 푸시 주소는 프로젝트 설정의 저장소 주소에서만 온다. 토큰은 그 호스트에만 쓰는 자격 증명으로 푸시 명령 하나에만 넘긴다. 가져오기와 푸시는 훅을 끈 채 돌린다(`core.hooksPath`를 비우고 `--no-verify`).
+- 저장소 주소는 `https`나 `ssh`만 받고, 푸시할 때 리디렉션을 따라가지 않는다(`http.followRedirects=false`). 그래서 토큰이 평문 연결이나 다른 호스트로 가지 않는다.
 - Worker 컨테이너의 네트워크는 기본으로 모델 API만 연다(`model-only`). 의존성 설치처럼 더 열어야 하면 Worker 설정에서 바꾼다.
 - Worker 문맥에는 Coordinator와 사람의 대화 원본을 넣지 않는다(P10).
 - Worker 결과는 비밀값 검사를 거친 뒤에 게시판과 이벤트 기록에 들어간다(P6).

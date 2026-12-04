@@ -76,7 +76,7 @@ interface IssueSpec {
 | `stale` | `active` 세션에 30분 동안 활동이 없음. 새 활동이 오면 그 활동으로 상태를 다시 정한다 |
 | `canceled` | Orchestrator나 사람이 멈춤 |
 
-상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다. `complete`, `error`, `canceled`는 끝난 상태다. 끝난 세션은 `stale`이 되지 않고 다시 열리지도 않는다. 그 뒤의 호출은 새 세션을 연다(3절).
+상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다. `complete`, `error`, `canceled`는 끝난 상태다. 끝난 세션은 `stale`이 되지 않고 다시 열리지도 않는다. 그 뒤의 호출은 새 세션을 연다(3절). 동시 실행 한도로 기다리는 세션은 `prompt`가 더해져도 실행을 시작할 때까지 `pending`이고, `pending` 세션은 `stale`이 되지 않는다.
 
 | 활동 | 누가 | 내용 |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ interface IssueSpec {
 
 ## 4. Worker에게 주는 문맥
 
-Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 읽는다. `<directive>`는 @호출이나 `worker_call`이면 부른 댓글이고, `delegate` 지정으로 열린 세션이면 이슈 본문이다. 이슈 본문이 지시가 될 때는 `<description>`에 다시 넣지 않는다. 문맥은 아래 형식으로 만든다.
+Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 읽는다. `<directive>`는 댓글의 @호출이나 `worker_call`이면 부른 댓글이고, 이슈 본문의 @호출이나 `delegate` 지정으로 열린 세션이면 이슈 본문이다. 이슈 본문이 지시가 될 때는 `<description>`에 다시 넣지 않는다. 문맥은 아래 형식으로 만든다.
 
 ```xml
 <issue key="APP-12" status="In Progress">
@@ -108,7 +108,7 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
   <spec allowed-paths="src/export/**,tests/export/**" check-profile="default"/>
 </issue>
 <directive source="comment" comment-id="cmt_…" author="orchestrator">…부른 댓글…</directive>
-<!-- delegate 지정이면: <directive source="delegate">…이슈 본문…</directive> -->
+<!-- 이슈 본문의 @호출이나 delegate 지정이면: <directive source="issue">…이슈 본문…</directive> -->
 <reference>
   <comment author="worker:claude-code" created-at="…">…앞 세션의 응답…</comment>
 </reference>
