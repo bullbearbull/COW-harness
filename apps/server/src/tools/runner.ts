@@ -98,9 +98,7 @@ export class ToolRunner {
     const inputHash =
       projected === null || canonicalJson(safeInput) === canonicalJson(projected)
         ? undefined
-        : createHash("sha256")
-            .update(canonicalJson(input ?? null))
-            .digest("hex");
+        : this.#board.auditInputFingerprint(canonicalJson(input ?? null));
     const recorded = this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -160,7 +158,7 @@ export class ToolRunner {
     // Board creates reserve their receipt in the same transaction as the
     // post and Worker reservations, before calling any gateway.
     if (tool === "comment_save" || (tool === "issue_save" && !("id" in input))) {
-      return await handler(input, call);
+      return maskValue(await handler(input, call));
     }
 
     const key = input.idempotencyKey;
@@ -187,8 +185,23 @@ export class ToolRunner {
     // commits its board writes and the replay record in one transaction, so a
     // crash cannot keep one without the other.
     if (handler instanceof AsyncFunction) return save(await handler(input, call));
-    return this.#log.transaction(() => save(handler(input, call)));
+    const settled = this.#log.transaction(() => {
+      const data = handler(input, call);
+      if (isThenable(data)) return { pending: data } as const;
+      return { saved: save(data) } as const;
+    });
+    // Never enter the receipt transaction while an unmarked async handler
+    // is awaiting a port. Only the synchronous prefix has committed here.
+    return "pending" in settled ? save(await settled.pending) : settled.saved;
   }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 export function toToolError(error: unknown): ToolError {

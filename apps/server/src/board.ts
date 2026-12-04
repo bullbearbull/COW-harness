@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   type ActorKind,
@@ -35,6 +35,7 @@ import { BoardData, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
+import { idempotencyDigest } from "./db/audit.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
@@ -42,14 +43,6 @@ import type { IdGenerator } from "./ids.js";
 import { effectKey } from "./repositories/tools.js";
 import { ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
-
-// Historic keys were unrestricted strings up to 128 UTF-16 code units. A
-// storage-only namespace longer than that keeps every raw legacy key distinct
-// from every digest, even if a legacy key deliberately resembles a hash.
-function idempotencyDigest(key: string): string {
-  const digest = createHash("sha256").update(key, "utf16le").digest("hex");
-  return `cow-harness:tool-idempotency:storage-only:version-1:sha256-utf16le-hex:${digest}`;
-}
 
 export class RepositoryChangeConflict extends ToolFailure {
   constructor(readonly pendingRepositoryEffects: number) {
@@ -1540,7 +1533,9 @@ export class Board extends BoardData {
       if (typeof data !== "object" || data === null) continue;
       this.#db
         .update(t.idempotency)
-        .set({ result: build(data as Record<string, unknown>) })
+        .set({
+          result: maskValue(build(data as Record<string, unknown>)) as Record<string, unknown>,
+        })
         .where(
           and(
             eq(t.idempotency.actorId, row.actorId),
@@ -1574,6 +1569,17 @@ export class Board extends BoardData {
         .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, phase)))
         .run().changes === 1
     );
+  }
+
+  // The key never crosses the database boundary into a result or event.
+  auditInputFingerprint(canonical: string): string {
+    const row = this.#db
+      .select({ key: t.auditInstallation.key })
+      .from(t.auditInstallation)
+      .where(eq(t.auditInstallation.singleton, 1))
+      .get();
+    if (row === undefined) throw new Error("The audit installation key is unavailable.");
+    return createHmac("sha256", row.key).update(canonical).digest("hex");
   }
 
   // Idempotency (03 §6)
@@ -1623,7 +1629,7 @@ export class Board extends BoardData {
         tool,
         key: idempotencyDigest(key),
         inputHash,
-        result,
+        result: maskValue(result) as Record<string, unknown>,
         createdAt: this.#clock.iso(),
       })
       .run();

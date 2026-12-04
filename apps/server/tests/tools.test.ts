@@ -4,6 +4,7 @@ import {
   BranchDeleteNoEffectError,
   MergeNoEffectError,
 } from "../../../packages/repo-host/src/errors.js";
+import { migrate } from "../src/db/migrations.js";
 import type { ExternalMessenger } from "../src/ports.js";
 import { effectClaim, effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
@@ -85,6 +86,68 @@ describe("ToolRunner", () => {
     const changed = await fails(s, call, "thread_open", { ...input, title: "Another" });
     expect(changed.code).toBe("conflict");
     await s.engine.idle();
+  });
+
+  it("awaits an unmarked thenable outside a transaction and masks its replay receipt", async () => {
+    const s = setup();
+    try {
+      const chat = s.engine.postChat(s.projectId, s.ownerId, "Open the fixture.");
+      await s.engine.idle();
+      const input = {
+        title: "Fixture",
+        goal: "Test",
+        citeMessageIds: [chat.id],
+        idempotencyKey: "fixture-thenable",
+      };
+      const call = coordinatorCall(s, chat.id);
+      const handler = vi.fn(() =>
+        Promise.resolve().then(() => {
+          expect(s.engine.database.sqlite.inTransaction).toBe(false);
+          return { [FAKE_KEY]: FAKE_KEY, accepted: true };
+        }),
+      );
+      const runner = new ToolRunner(s.engine.log, s.engine.board, { thread_open: handler });
+      const expected = { ok: true, data: { "<SECRET>": "<SECRET>", accepted: true } };
+      expect(await runner.run(call, "thread_open", input, "then-first")).toEqual(expected);
+      expect(await runner.run(call, "thread_open", input, "then-replay")).toEqual(expected);
+      expect(handler).toHaveBeenCalledOnce();
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("fingerprints redacted input consistently within one installation but not across installations", async () => {
+    const installations = [setup(), setup()];
+    try {
+      const hashes = await Promise.all(
+        installations.map(async (s) => {
+          const chat = s.engine.postChat(s.projectId, s.ownerId, "Open the fixture.");
+          await s.engine.idle();
+          const input = {
+            title: FAKE_KEY,
+            goal: "Test",
+            citeMessageIds: [chat.id],
+            idempotencyKey: "fingerprint-fixture",
+          };
+          const call = coordinatorCall(s, chat.id);
+          const runner = new ToolRunner(s.engine.log, s.engine.board, {
+            thread_open: () => ({ accepted: true }),
+          });
+          await runner.run(call, "thread_open", input, "first");
+          await runner.run(call, "thread_open", input, "replayed");
+          const fingerprints = s.engine.log
+            .list({ types: ["tool.call"] })
+            .map(({ line }) => line.payload.inputHash);
+          expect(fingerprints[0]).toMatch(/^[0-9a-f]{64}$/);
+          expect(fingerprints).toEqual([fingerprints[0], fingerprints[0]]);
+          return { value: fingerprints[0], input };
+        }),
+      );
+      expect(hashes[0]?.input).toEqual(hashes[1]?.input);
+      expect(hashes[0]?.value).not.toEqual(hashes[1]?.value);
+    } finally {
+      for (const s of installations) s.engine.close();
+    }
   });
 
   it("masks persisted tool results and messages while comparing the original retry input", async () => {
@@ -213,7 +276,7 @@ describe("ToolRunner", () => {
     }
   });
 
-  it("replays pre-upgrade receipts and replaces the plain key with its namespaced digest", async () => {
+  it("hashes all legacy keys at upgrade and preserves replay results across repeated migration runs", async () => {
     const s = setup();
     try {
       const chat = s.engine.postChat(s.projectId, s.ownerId, "Open a test thread.");
@@ -241,8 +304,26 @@ describe("ToolRunner", () => {
           JSON.stringify({ data: { accepted: true, [FAKE_KEY]: "fixture" } }),
         );
       expect(keys()).toEqual([input.idempotencyKey]);
+      sqlite.exec("DROP TABLE audit_installation; PRAGMA user_version = 11;");
+      sqlite
+        .prepare(
+          "INSERT INTO idempotency SELECT actor_id, tool, ?, input_hash, result, created_at FROM idempotency",
+        )
+        .run("never-retried");
+      migrate(sqlite);
+      const upgraded = keys();
+      expect(upgraded).toHaveLength(2);
+      expect(upgraded).toContain(digest);
+      expect(
+        upgraded.every((k) => typeof k === "string" && /^cow-harness:.*:[0-9a-f]{64}$/.test(k)),
+      ).toBe(true);
+      const installKey = sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
+      migrate(sqlite);
+      expect(keys()).toEqual(upgraded);
+      expect(sqlite.prepare("SELECT key FROM audit_installation").pluck().get()).toEqual(
+        installKey,
+      );
       expect(await runner.run(call, "thread_open", input, "legacy-replay")).toEqual(result);
-      expect(keys()).toEqual([digest]);
       expect(sqlite.prepare("SELECT result FROM idempotency").pluck().get()).not.toContain(
         FAKE_KEY,
       );
