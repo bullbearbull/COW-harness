@@ -4,6 +4,8 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
 import { getAdapter, providerBaseURL } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
+import { validatePaygoConfig } from "./paygo.js";
+import { paygoModel } from "./paygo-model.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -67,6 +69,7 @@ function modelEntry(
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
   if (adapter === undefined) throw new Error(`Model "${name}" has an unknown adapter.`);
+  validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
@@ -83,6 +86,23 @@ function modelEntry(
   const base = providerBaseURL(config.baseURL ?? legacyBaseURL ?? adapter.defaultBaseURL);
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
   const baseURL = base.href.replace(/\/$/, "");
+  if (adapter.paygo !== undefined && apiKey !== undefined) {
+    return {
+      ...paygoModel({
+        adapter,
+        provider: adapter.paygo,
+        modelId,
+        baseURL,
+        apiKey,
+        enableEffort: config.effort !== false,
+        fetch: customFetch ?? fetch,
+      }),
+      adapter: adapter.id,
+      local: false,
+      ...(config.price === undefined ? {} : { price: config.price }),
+      maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
+    };
+  }
   const providerFetch: typeof fetch | undefined = apiKey
     ? (input, init) => (customFetch ?? fetch)(input, { ...init, redirect: "error" })
     : customFetch;

@@ -1,39 +1,87 @@
+import process from "node:process";
 import { z } from "zod";
 import { ToolFailure } from "../tools/errors.js";
 import { getAdapter, providerBaseURL } from "./adapters.js";
+import { validatePaygoConfig } from "./paygo.js";
+import { checkPaygoResponse } from "./paygo-errors.js";
 
-const ModelList = z.object({ data: z.array(z.object({ id: z.string().min(1) })) });
+const ModelList = z.object({
+  data: z.array(z.object({ id: z.string().min(1) })),
+  has_more: z.boolean().optional(),
+  last_id: z.string().min(1).nullable().optional(),
+});
+const MAX_PAGES = 20;
 
 interface DiscoverOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
+  /** Only for generic adapters. Named credentials come from the fixed environment variable. */
   apiKey?: string;
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
-/** List the model ids returned by one discovery request. The caller chooses the endpoint. */
+/** List model IDs from documented discovery endpoints; never infer an API URL. */
 export async function discoverModels(
   adapterId: string,
   baseURL: string | undefined,
-  { fetch: request = fetch, timeoutMs = 5000, apiKey }: DiscoverOptions = {},
+  { fetch: request = fetch, timeoutMs = 5000, apiKey, env = process.env }: DiscoverOptions = {},
 ): Promise<string[]> {
   const adapter = getAdapter(adapterId);
   const base = providerBaseURL(baseURL ?? adapter?.defaultBaseURL);
+  if (adapter?.modelsPath === null)
+    throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
+
+  let key = apiKey;
+  if (adapter?.paygo !== undefined) {
+    try {
+      validatePaygoConfig(adapter, baseURL, undefined);
+      if (key !== undefined) throw new Error();
+    } catch {
+      throw new ToolFailure(
+        "invalid_input",
+        `The ${adapter.id} preset requires its fixed API address and ${adapter.apiKeyEnv}.`,
+      );
+    }
+    const keyEnv = adapter.apiKeyEnv;
+    key = keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
+    if (!key)
+      throw new ToolFailure(
+        "invalid_input",
+        `The ${adapter.id} preset needs the environment variable ${keyEnv}.`,
+      );
+  }
+
   try {
     if (adapter === undefined || base === undefined) throw new Error("invalid model endpoint");
     const endpoint = new URL(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
     const headers = new Headers({ Accept: "application/json" });
-    if (apiKey !== undefined) headers.set("Authorization", `Bearer ${apiKey}`);
-    if (adapter.protocol === "anthropic") headers.set("anthropic-version", "2026-10-21");
+    const paginated = adapter.id === "minimax-anthropic";
+    if (key !== undefined) {
+      if (paginated) headers.set("X-Api-Key", key);
+      else headers.set("Authorization", `Bearer ${key}`);
+    }
+    if (adapter.id === "anthropic") headers.set("anthropic-version", "2026-10-21");
 
-    const response = await request(endpoint, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) throw new Error("model endpoint rejected the request");
-    const list = ModelList.parse(await response.json());
-    return list.data.map(({ id }) => id);
+    const signal = AbortSignal.timeout(timeoutMs);
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const response = await request(new URL(endpoint), {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+      });
+      if (adapter.paygo !== undefined) await checkPaygoResponse(adapter.paygo, response);
+      if (!response.ok) throw new Error("model endpoint rejected the request");
+      const list = ModelList.parse(await response.json());
+      ids.push(...list.data.map(({ id }) => id));
+      if (!paginated || list.has_more !== true) return ids;
+      if (!list.last_id || seen.has(list.last_id)) throw new Error("invalid model list cursor");
+      seen.add(list.last_id);
+      endpoint.searchParams.set("after_id", list.last_id);
+    }
+    throw new Error("too many model list pages");
   } catch {
     throw new ToolFailure(
       "upstream",
