@@ -144,13 +144,35 @@ describe("local git repo host", () => {
       error: { code: "not_found" },
     });
     await expect(f.adapter.pullRequestStatus(REPO, 1)).resolves.toMatchObject({
-      headSha: moved,
+      headSha: f.head,
       mergeable: null,
     });
     await expect(f.reopen().pullRequestStatus(REPO, 1)).resolves.toMatchObject({
-      headSha: moved,
+      headSha: f.head,
       mergeable: null,
     });
+  });
+
+  it("reads the live head and status without writing a shared pull request snapshot", async () => {
+    const f = await fixture();
+    const { number } = await f.open();
+    const snapshot = await f.bareGit("rev-parse", PULLS_REF);
+    await f.write("new.txt", "updated\n");
+    const moved = await f.commit("Advance the feature");
+    await f.push("cow/change");
+    const readOnly = f.reopen();
+    const writes = vi
+      .spyOn(readOnly as unknown as { storePulls(): Promise<boolean> }, "storePulls")
+      .mockRejectedValue(new RepoHostError("upstream", "The snapshot cannot be written."));
+
+    await expect(readOnly.pullRequestHead(REPO, number)).resolves.toBe(moved);
+    await expect(readOnly.pullRequestStatus(REPO, number)).resolves.toMatchObject({
+      state: "open",
+      headSha: moved,
+      mergeable: true,
+    });
+    expect(writes).not.toHaveBeenCalled();
+    expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(snapshot);
   });
 
   it("keeps the last readable snapshot when UTF-8 serialization exceeds the write limit", async () => {
@@ -204,6 +226,8 @@ describe("local git repo host", () => {
     "record pending",
     "record already finalized",
     "transaction result unavailable",
+    "base advanced to a descendant",
+    "base advanced to an unrelated revision",
   ] as const)(
     "reconciles an already-landed merge without a second merge commit (%s)",
     async (outcome) => {
@@ -213,6 +237,9 @@ describe("local git repo host", () => {
       const before = "d".repeat(40);
       const concurrent = "e".repeat(40);
       const written = "f".repeat(40);
+      const advanced = "2".repeat(40);
+      const descendant = outcome === "base advanced to a descendant";
+      const unrelated = outcome === "base advanced to an unrelated revision";
       const row = {
         base: "main",
         head: "cow/change",
@@ -256,6 +283,9 @@ describe("local git repo host", () => {
             case "merge-tree":
               stdout = "1".repeat(40);
               break;
+            case "merge-base":
+              expect(args).toEqual(["merge-base", "--is-ancestor", landed, advanced]);
+              return { code: descendant ? 0 : 1, stdout: "" };
             case "commit-tree":
               commitCount += 1;
               stdout = landed;
@@ -269,7 +299,7 @@ describe("local git repo host", () => {
               if (transactionCount === 1) {
                 expect(input).toContain(`update refs/heads/main ${landed} ${base}`);
                 expect(input).toContain(`verify refs/heads/cow/change ${head}`);
-                baseTip = landed;
+                baseTip = descendant || unrelated ? advanced : landed;
                 snapshotOid = concurrent;
                 stored =
                   outcome === "record already finalized" ? [...buffered, sibling] : [row, sibling];
@@ -278,7 +308,7 @@ describe("local git repo host", () => {
                 return { code: 1, stdout: "" };
               }
               expect(input).not.toContain("update refs/heads");
-              expect(input).toContain(`verify refs/heads/main ${landed}`);
+              expect(input).toContain(`verify refs/heads/main ${descendant ? advanced : landed}`);
               expect(input).toContain(`update ${PULLS_REF} ${written} ${concurrent}`);
               snapshotOid = written;
               stored = buffered;
@@ -292,14 +322,21 @@ describe("local git repo host", () => {
       );
 
       const request = { repo: REPO, pr: 1, headSha: head, method: "squash" } as const;
-      await expect(adapter.mergePullRequest(request)).resolves.toEqual({ sha: landed });
-      expect(stored).toEqual([{ ...row, state: "merged", mergeSha: landed }, sibling]);
-      await expect(adapter.mergePullRequest(request)).rejects.toMatchObject({
-        error: { code: "conflict" },
-      });
-      expect(baseTip).toBe(landed);
+      if (unrelated) {
+        await expect(adapter.mergePullRequest(request)).rejects.toMatchObject({
+          error: { code: "conflict", message: "The base branch moved; try again." },
+        });
+        expect(stored).toEqual([row, sibling]);
+      } else {
+        await expect(adapter.mergePullRequest(request)).resolves.toEqual({ sha: landed });
+        expect(stored).toEqual([{ ...row, state: "merged", mergeSha: landed }, sibling]);
+        await expect(adapter.mergePullRequest(request)).rejects.toMatchObject({
+          error: { code: "conflict" },
+        });
+      }
+      expect(baseTip).toBe(descendant || unrelated ? advanced : landed);
       expect(commitCount).toBe(1);
-      expect(transactionCount).toBe(outcome === "record already finalized" ? 1 : 2);
+      expect(transactionCount).toBe(outcome === "record already finalized" || unrelated ? 1 : 2);
     },
   );
 
@@ -496,6 +533,77 @@ describe("local git repo host", () => {
       ],
       filesTruncated: false,
     });
+  });
+
+  it("reads changes and rename counts from the merge base without moving branches", async () => {
+    const f = await fixture();
+    await f.write("initial.txt", "updated\nwith a new line\n");
+    await f.move("rename-old.txt", "rename-new.txt");
+    await f.write("media.bin", "begin\0end");
+    const head = await f.commit("Change files");
+    await f.push("cow/change");
+    await f.checkout("main");
+    await f.write("base-only.txt", "only on main\n");
+    const base = await f.commit("Advance main");
+    await f.push("main");
+    const opened = await f.open();
+    const result = await f.adapter.pullRequestDiff(REPO, opened.number);
+    expect(result).toMatchObject({ baseSha: base, headSha: head, truncated: false });
+    expect(result.files).toHaveLength(4);
+    expect(result.files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: "initial.txt",
+          status: "modified",
+          additions: 2,
+          deletions: 1,
+          patch: expect.stringContaining("+updated"),
+        }),
+        expect.objectContaining({
+          path: "rename-new.txt",
+          previousPath: "rename-old.txt",
+          status: "renamed",
+          additions: 0,
+          deletions: 0,
+          patch: expect.stringContaining("rename from rename-old.txt"),
+        }),
+        expect.objectContaining({
+          path: "media.bin",
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          patch: null,
+          patchTruncated: false,
+        }),
+        expect.objectContaining({
+          path: "second.txt",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+        }),
+      ]),
+    );
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(base);
+    await expect(f.adapter.branchHead(REPO, "cow/change")).resolves.toBe(head);
+  });
+
+  it("keeps complete local line counts even when a large patch is shortened", async () => {
+    const f = await fixture();
+    const lines = 8_000;
+    await f.write("large.txt", "More data on each line explains this change.\n".repeat(lines));
+    await f.commit("Add long notes");
+    await f.push("cow/change");
+    const opened = await f.open();
+    const result = await f.adapter.pullRequestDiff(REPO, opened.number);
+    const large = result.files.find((file) => file.path === "large.txt");
+    expect(result.truncated).toBe(true);
+    expect(large).toMatchObject({
+      additions: lines,
+      deletions: 0,
+      patch: expect.stringContaining("diff --git"),
+      patchTruncated: true,
+    });
+    expect(Buffer.byteLength(large?.patch ?? "")).toBeLessThanOrEqual(16 * 1024);
   });
 
   it("reads, merges, and deletes refs in repositories using SHA-256", async () => {

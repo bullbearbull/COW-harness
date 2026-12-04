@@ -47,7 +47,11 @@ describe("defaults", () => {
       "next week",
       "-- \nbody",
     ]) {
-      expect(checkBoundary(text, "pr_body", config())).toEqual({ ok: true, nameCheck: "listed" });
+      expect(checkBoundary(text, "pr_body", config())).toEqual({
+        ok: true,
+        nameCheck: "listed",
+        nameCoverage: "list",
+      });
     }
   });
 });
@@ -66,14 +70,17 @@ describe("name check coverage", () => {
         internalNames: ["internal-only"],
       });
       const selectedDetector = nameCheck === "listed" ? undefined : detector;
+      const nameCoverage = nameCheck === "detector" ? "list_and_detector" : "list";
 
       expect(checkBoundary("plain text", "pr_body", cfg, selectedDetector)).toEqual({
         ok: true,
         nameCheck,
+        nameCoverage,
       });
       expect(checkBoundary("internal-only", "pr_body", cfg, selectedDetector)).toMatchObject({
         ok: false,
         nameCheck,
+        nameCoverage,
         findings: [{ category: "internal_name" }],
       });
       expect(calls).toBe(nameCheck === "detector" ? 2 : 0);
@@ -93,6 +100,7 @@ describe("person_name", () => {
     expect(checkBoundary("The Worker opened a pull request", "pr_body", config())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 
@@ -158,6 +166,7 @@ describe("mention", () => {
     expect(checkBoundary("mail user@example.com", "pr_body", config())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 
@@ -165,6 +174,7 @@ describe("mention", () => {
     expect(checkBoundary("mail dev+@example.com", "pr_body", config())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 
@@ -176,6 +186,7 @@ describe("mention", () => {
     expect(checkBoundary("install `@types/node` first", "pr_body", config())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 
@@ -183,10 +194,11 @@ describe("mention", () => {
     expect(checkBoundary("```\n@x\n```", "pr_body", config())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
     expect(
       checkBoundary("intro\n```ts\nexport const a = '@x';\n```\nafter", "commit_message", config()),
-    ).toEqual({ ok: true, nameCheck: "listed" });
+    ).toEqual({ ok: true, nameCheck: "listed", nameCoverage: "list" });
   });
 
   it("denies a mention after a closed fence", () => {
@@ -223,6 +235,7 @@ describe("board_ref", () => {
     expect(checkBoundary("fixes the parser", "pr_body", allEnabled())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 });
@@ -258,6 +271,7 @@ describe("schedule", () => {
     expect(checkBoundary("fix the parser and add tests", "pr_body", allEnabled())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 });
@@ -286,6 +300,7 @@ describe("signature", () => {
     expect(checkBoundary("use a --flag or a -x flag", "pr_body", allEnabled())).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 
@@ -294,6 +309,7 @@ describe("signature", () => {
       expect(checkBoundary(text, "pr_body", allEnabled())).toEqual({
         ok: true,
         nameCheck: "listed",
+        nameCoverage: "list",
       });
     }
   });
@@ -405,6 +421,7 @@ describe("kind, snippets and message", () => {
     expect(checkBoundary("fixes APP-12", "pr_body", cfg)).toEqual({
       ok: true,
       nameCheck: "listed",
+      nameCoverage: "list",
     });
   });
 

@@ -10,6 +10,7 @@ import {
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
+import { projectToolAuditInput } from "./project.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -96,7 +97,11 @@ export class ToolRunner {
       type: "tool.call",
       actor: call.agent,
       trust: "relay",
-      payload: { tool, callId, input: input ?? null },
+      payload: {
+        tool,
+        callId,
+        input: projectToolAuditInput(this.#board, call.projectId, tool, input),
+      },
       causedBy: call.triggerEventId,
     });
     const full: ToolCall = { ...call, callEventId: recorded.id };
@@ -130,6 +135,9 @@ export class ToolRunner {
     }
     const parsed = ToolInputs.shape[tool as ToolName].safeParse(raw);
     if (!parsed.success) {
+      if (tool === "memory_read" || tool === "memory_write" || tool === "request_thread") {
+        throw new ToolFailure("invalid_input", `Input does not match ${tool}.`);
+      }
       const detail = parsed.error.issues
         .slice(0, 5)
         .map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`)

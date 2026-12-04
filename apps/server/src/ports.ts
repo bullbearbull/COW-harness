@@ -38,6 +38,28 @@ export interface PullRequestOpened {
   headSha: string;
 }
 
+export interface PullRequestDiff {
+  headSha: string;
+  baseSha: string;
+  files: {
+    path: string;
+    previousPath?: string;
+    status: "added" | "modified" | "removed" | "renamed";
+    additions: number;
+    deletions: number;
+    patch: string | null;
+    patchTruncated: boolean;
+  }[];
+  truncated: boolean;
+}
+
+export interface PullRequestReviewStatus {
+  headSha: string;
+  state: "open" | "closed" | "merged";
+  mergeable: boolean | null;
+  checks: { name: string; status: string; conclusion: string | null }[];
+}
+
 export interface RepoHost {
   openPullRequest(input: {
     repo: string;
@@ -48,6 +70,8 @@ export interface RepoHost {
   }): Promise<PullRequestOpened>;
   /** The pull request's head right now (03 §4 re-check before a merge). */
   pullRequestHead(repo: string, pr: number): Promise<string>;
+  pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
+  pullRequestStatus(repo: string, pr: number): Promise<PullRequestReviewStatus>;
   mergePullRequest(input: {
     repo: string;
     pr: number;
@@ -80,6 +104,8 @@ export const unconnectedWorkers: WorkerGateway = {
 export const unconnectedRepo: RepoHost = {
   openPullRequest: () => Promise.reject(notConnected("The repository host is")),
   pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestDiff: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
   branchHead: () => Promise.reject(notConnected("The repository host is")),
   deleteBranch: () => Promise.reject(notConnected("The repository host is")),

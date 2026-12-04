@@ -26,7 +26,118 @@ function commitRef(sha: string, type = "commit"): Response {
   return json({ object: { type, sha } });
 }
 
+function reviewRevision(changedFiles: number, head = HEAD, base = BASE): Response {
+  return json({ changed_files: changedFiles, head: { sha: head }, base: { sha: base } });
+}
+
+function reviewFile(filename: string, fields: Record<string, unknown> = {}) {
+  return {
+    filename,
+    additions: 1,
+    deletions: 2,
+    status: "modified",
+    patch: "@@ -1,2 +1 @@\n+new",
+    ...fields,
+  };
+}
+
+function nextPage(data: unknown[]): Response {
+  return json(data, { headers: { link: `<${ROOT}/pulls/5/files?page=2>; rel="next"` } });
+}
+
 const merge = { repo: REPO, pr: 5, headSha: HEAD, method: "squash" } as const;
+
+describe("GitHub pull request diff", () => {
+  it("reads all pages and returns rename, deletion, and binary file metadata", async () => {
+    const { adapter, fetch } = host(
+      reviewRevision(4),
+      nextPage([
+        reviewFile("new.txt", { status: "renamed", previous_filename: "old.txt" }),
+        reviewFile("deleted.txt", { status: "removed", additions: 0 }),
+      ]),
+      json([
+        reviewFile("added.txt", { status: "added", deletions: 0 }),
+        reviewFile("fixture.bin", {
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          patch: undefined,
+        }),
+      ]),
+      reviewRevision(4),
+    );
+    await expect(adapter.pullRequestDiff(REPO, 5)).resolves.toMatchObject({
+      baseSha: BASE,
+      headSha: HEAD,
+      truncated: false,
+      files: [
+        {
+          path: "new.txt",
+          previousPath: "old.txt",
+          status: "renamed",
+          additions: 1,
+          deletions: 2,
+          patch: expect.stringContaining("+new"),
+          patchTruncated: false,
+        },
+        { path: "deleted.txt", status: "removed", additions: 0 },
+        { path: "added.txt", status: "added", deletions: 0 },
+        { path: "fixture.bin", status: "added", patch: null, patchTruncated: false },
+      ],
+    });
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`${ROOT}/pulls/5`, "GET"],
+      [`${ROOT}/pulls/5/files?per_page=100&page=1`, "GET"],
+      [`${ROOT}/pulls/5/files?per_page=100&page=2`, "GET"],
+      [`${ROOT}/pulls/5`, "GET"],
+    ]);
+  });
+
+  it("stops paging at the file cap and bounds each patch and the aggregate in valid UTF-8", async () => {
+    const page = (offset: number) =>
+      Array.from({ length: 100 }, (_, index) =>
+        reviewFile(`file-${offset + index}.txt`, { patch: "가".repeat(6000) }),
+      );
+    const { adapter, fetch } = host(
+      reviewRevision(210),
+      nextPage(page(0)),
+      nextPage(page(100)),
+      reviewRevision(210),
+    );
+    const patchList = await adapter.pullRequestDiff(REPO, 5);
+    expect(patchList.files).toHaveLength(200);
+    expect(patchList.truncated).toBe(true);
+    let total = 0;
+    for (const { patch, patchTruncated } of patchList.files) {
+      const bytes = Buffer.byteLength(patch ?? "");
+      expect(bytes).toBeLessThanOrEqual(16 * 1024);
+      expect(patch ?? "").not.toContain("\uFFFD");
+      expect(patchTruncated).toBe(true);
+      total += bytes;
+    }
+    expect(total).toBeLessThanOrEqual(128 * 1024);
+    expect(patchList.files.at(-1)?.patch).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("reports pull request file list 404 as not found", async () => {
+    const { adapter } = host(reviewRevision(1), json({}, { status: 404 }));
+    await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
+      error: { code: "not_found" },
+    });
+  });
+
+  it("discards a file list when the PR revision changed while reading it", async () => {
+    const { adapter } = host(
+      reviewRevision(1),
+      json([reviewFile("file.txt")]),
+      reviewRevision(1, "c".repeat(40)),
+    );
+    await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
+      error: { code: "conflict", retryable: true },
+    });
+  });
+});
 
 describe("GitHub repo host", () => {
   it("opens a pull request and sends guarded request options", async () => {

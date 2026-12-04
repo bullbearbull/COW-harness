@@ -12,12 +12,14 @@ import {
 import {
   type ActorRef,
   DecisionRequestShape,
+  GitSha,
   type GuardedAction,
   MessageKind,
   RoleId,
   type RoleListResult,
   type SessionState,
   type ThreadState,
+  ToolError,
   type Trust,
 } from "@cow-harness/protocol";
 import {
@@ -32,6 +34,7 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
+import { type MergeAction, replacementReview } from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
@@ -43,6 +46,7 @@ import {
   roleSpec,
 } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { createProjectHandlers } from "./project.js";
 import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
 
 export interface HandlerDeps {
@@ -136,11 +140,77 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
   }
 
+  async function pendReplacementMerge(
+    call: ToolCall,
+    thread: ThreadRow,
+    card: DecisionRow,
+    action: MergeAction,
+    liveHead: string,
+    message: string,
+  ): Promise<void> {
+    const actor: ActorRef = { kind: "system", id: deps.systemActorId };
+    const closed = log.transaction(() => {
+      const current = ownDecision(card.id, call);
+      if (current.status === "withdrawn" || current.executedAt !== null) return false;
+      board.withdrawDecision(card.id);
+      board.recordExecution(
+        card.id,
+        {
+          ok: false,
+          detail: {
+            code: "conflict",
+            reason: "head_changed",
+            message,
+            pinnedHeadSha: action.headSha,
+            currentHeadSha: liveHead,
+          },
+        },
+        { ...meta(call), actor, projectId: call.projectId },
+      );
+      messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: actor,
+        to: owner(project(call)),
+        kind: "decision.close",
+        body: { decisionId: card.id, reason: "The pull request head changed." },
+        replyTo: card.requestEventId,
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      settleThreadStatus(thread.id);
+      return true;
+    });
+    if (!closed) return;
+
+    // No fresh card or approval is created here. The existing message router wakes the Orchestrator.
+    const text = await replacementReview(deps.repo, action, card.id, liveHead);
+    messages.post({
+      projectId: call.projectId,
+      threadId: thread.id,
+      from: actor,
+      to: { kind: "orchestrator", id: thread.orchestratorId },
+      kind: "thread.message",
+      body: { text },
+      trust: "relay",
+      causedBy: call.callEventId,
+    });
+  }
+
   /** 02 P5, P6. Text that leaves for the repository host. */
-  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind): void {
+  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind, call: ToolCall): void {
     const secrets = checkSecrets(text);
     if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
     const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
+    log.append({
+      projectId: row.id,
+      threadId: call.threadId,
+      type: "policy.boundary_checked",
+      actor: call.agent,
+      trust: "relay",
+      payload: { kind, ok: boundary.ok, nameCoverage: boundary.nameCoverage },
+      causedBy: call.callEventId,
+    });
     if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
   }
 
@@ -149,6 +219,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   return {
+    ...createProjectHandlers(board, messages),
+
     // Coordinator (03 §5)
 
     thread_open: (input, call) =>
@@ -453,7 +525,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }),
 
     decision_execute: async (input, call) => {
-      ownThread(call);
+      const thread = ownThread(call);
       const card = ownDecision(input.decisionId, call);
       const record = decisionRecord(card);
       const allowed = mergeMethods(projectSettings(project(call)));
@@ -467,7 +539,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const live = await readLive(deps, action);
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
-        // 03 §4: a moved head is kept on the card for the person to see.
+        if (
+          action.type === "pr.merge" &&
+          live.type === "pr.merge" &&
+          live.headSha !== action.headSha
+        ) {
+          await pendReplacementMerge(call, thread, card, action, live.headSha, check.message);
+          throw ToolFailure.fromDenial(check);
+        }
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: check.code, message: check.message } },
@@ -480,7 +559,25 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       try {
         detail = await perform(deps, action);
       } catch (error) {
-        const failure = toToolError(error);
+        const reported = ToolError.safeParse(
+          error instanceof Error && "error" in error ? error.error : undefined,
+        );
+        const staleHeadRefusal = "The pull request head changed; nothing was merged.";
+        if (
+          action.type === "pr.merge" &&
+          reported.data?.code === "conflict" &&
+          reported.data.message === staleHeadRefusal
+        ) {
+          // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
+          const head = GitSha.safeParse(
+            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+          );
+          if (head.success && head.data !== action.headSha) {
+            await pendReplacementMerge(call, thread, card, action, head.data, staleHeadRefusal);
+            throw new ToolFailure("conflict", staleHeadRefusal);
+          }
+        }
+        const failure = reported.data ?? toToolError(error);
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: failure.code, message: failure.message } },
@@ -548,7 +645,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           );
         }
         requested = branchName(settings, input.branchSlug);
-        checkOutbound(row, requested, "branch_name");
+        checkOutbound(row, requested, "branch_name", call);
       }
 
       const owners = new Map<string, string>();
@@ -614,7 +711,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const branch = writes ? (plan.branch ?? branchName(settings, randomSlug())) : null;
       // 04 §5: a branch name is checked before it is bound to the issue.
       if (branch !== null && branch !== issue.branch && branch !== requested) {
-        checkOutbound(row, branch, "branch_name");
+        checkOutbound(row, branch, "branch_name", call);
       }
 
       const session = log.transaction(() => {
@@ -624,7 +721,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         // 05 §5: starting a session moves a waiting issue to In Progress.
         const status = board.getStatus(row.id, issue.statusId);
         if (status?.type === "backlog" || status?.type === "unstarted") {
-          const started = board.statusOfType(row.id, "started");
+          const started = board.statusOfType(row.id, "started", issue.teamId ?? undefined);
           if (started !== undefined) patch.statusId = started.id;
         }
         board.updateIssue(issue.id, patch, changeMeta);
@@ -686,8 +783,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     pr_open: async (input, call) => {
       ownThread(call);
       const row = project(call);
-      checkOutbound(row, input.title, "pr_title");
-      checkOutbound(row, input.body, "pr_body");
+      checkOutbound(row, input.title, "pr_title", call);
+      checkOutbound(row, input.body, "pr_body", call);
       const opened = await deps.repo.openPullRequest({
         repo: input.repo,
         head: input.head,
@@ -725,7 +822,10 @@ function mirrorOf(action: GuardedAction | undefined): LiveState {
 async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveState> {
   switch (action.type) {
     case "pr.merge":
-      return { type: "pr.merge", headSha: await deps.repo.pullRequestHead(action.repo, action.pr) };
+      return {
+        type: "pr.merge",
+        headSha: GitSha.parse(await deps.repo.pullRequestHead(action.repo, action.pr)),
+      };
     case "branch.delete":
       return { type: "branch.delete", sha: await deps.repo.branchHead(action.repo, action.branch) };
     case "message.external":
