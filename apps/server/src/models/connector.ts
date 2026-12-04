@@ -1,4 +1,4 @@
-import { redactSecrets } from "@cow-harness/policy";
+import { checkSecrets, redactSecrets } from "@cow-harness/policy";
 import type { Effort, RoleId } from "@cow-harness/protocol";
 import {
   APICallError,
@@ -10,9 +10,10 @@ import {
   type ToolSet,
 } from "ai";
 import type { Clock } from "../clock.js";
-import { missingProviderKeyError } from "./credentials.js";
+import { ADAPTERS, providerBaseURL } from "./adapters.js";
+import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
-import { type PlanPreset, PlanPresetDisabled } from "./plans.js";
+import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -28,6 +29,8 @@ export interface ModelEntry {
   local?: boolean;
   unavailableReason?: "missing_api_key" | "plan_preset_disabled";
   plan?: PlanPreset;
+  localOrigin?: string;
+  credentialEnvName?: string;
   /** Masks the exact configured credential without exposing it to the connector. */
   maskCredential?: (text: string) => string;
   /** Without a price the connector records tokens but no cost. */
@@ -113,10 +116,12 @@ const ERROR_TEXT_LIMIT = 500;
 export class ModelConnector {
   readonly #entries: ModelCatalog;
   readonly #clock: Clock;
+  readonly #enabledPlans: ReadonlySet<PlanId>;
 
-  constructor(catalog: ModelCatalog, clock: Clock) {
+  constructor(catalog: ModelCatalog, clock: Clock, enabledPlans: ReadonlySet<PlanId> = new Set()) {
     this.#entries = catalog;
     this.#clock = clock;
+    this.#enabledPlans = new Set(enabledPlans);
   }
 
   has(name: string): boolean {
@@ -125,6 +130,59 @@ export class ModelConnector {
 
   isAvailable(name: string): boolean {
     return this.has(name) && this.#entries[name]?.unavailableReason === undefined;
+  }
+
+  harnessMode(coordinatorModel: string | undefined): "pure_harness" | "small_coordinator" {
+    return coordinatorModel !== undefined &&
+      this.has(coordinatorModel) &&
+      this.#entries[coordinatorModel]?.local === true
+      ? "small_coordinator"
+      : "pure_harness";
+  }
+
+  /** Owner-visible adapter metadata. This does not discover or call any endpoint. */
+  listAdapters() {
+    const configured = Object.values(this.#entries);
+    return Object.values(ADAPTERS).map((adapter) => {
+      const entries = configured.filter((entry) => entry.adapter === adapter.id);
+      const names = [adapter.apiKeyEnv, ...entries.map((entry) => entry.credentialEnvName)];
+      const credentialEnvNames = [...new Set(names)].filter(
+        (name): name is string =>
+          name !== undefined && credentialEnvError(name) === undefined && checkSecrets(name).ok,
+      );
+      const localOrigins = [
+        ...new Set(
+          entries.map((entry) =>
+            entry.local === true ? safeLocalOrigin(entry.localOrigin) : undefined,
+          ),
+        ),
+      ].filter((origin): origin is string => origin !== undefined);
+      const defaultLocalOrigin = adapter.local
+        ? safeLocalOrigin(adapter.defaultBaseURL)
+        : undefined;
+      return {
+        id: adapter.id,
+        protocol: adapter.protocol,
+        kind:
+          adapter.plan !== undefined
+            ? ("subscription_plan" as const)
+            : adapter.local
+              ? ("local" as const)
+              : ("pay_as_you_go" as const),
+        ...(adapter.plan === undefined
+          ? {}
+          : {
+              plan: {
+                id: adapter.plan.id,
+                termsURL: adapter.plan.termsURL,
+                enabled: this.#enabledPlans.has(adapter.plan.id),
+              },
+            }),
+        localOrigins: localOrigins.sort(),
+        credentialEnvNames: credentialEnvNames.sort(),
+        ...(defaultLocalOrigin === undefined ? {} : { defaultLocalOrigin }),
+      };
+    });
   }
 
   supportsEffort(name: string): boolean {
@@ -218,6 +276,12 @@ export class ModelConnector {
       throw error;
     }
   }
+}
+
+/** Never expose request paths, URL credentials, query strings or fragments. */
+function safeLocalOrigin(value: string | undefined): string | undefined {
+  const base = providerBaseURL(value);
+  return base !== undefined && checkSecrets(base.hostname).ok ? base.origin : undefined;
 }
 
 function credentialSafeError({

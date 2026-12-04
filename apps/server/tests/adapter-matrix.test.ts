@@ -245,39 +245,59 @@ describe.each(Object.entries(cases))(
 
     it("keeps keyless local models available and rejects missing credentials before transport", async () => {
       const fetch = vi.fn<typeof globalThis.fetch>();
-      const noKey = () => modelCatalog({ target: config }, { env: {}, fetch });
       if (plan !== undefined) {
-        const disabled = modelCatalog({ target: config }, { env: { [keyEnv]: key }, fetch }).target;
+        const disabled = modelCatalog({ target: config }, { env: { [keyEnv]: key }, fetch });
         const keyless = modelCatalog(
           { target: config },
           { env: { [PLAN_ENABLE_ENV]: plan.id }, fetch },
-        ).target;
-        expect(disabled?.unavailableReason).toBe("plan_preset_disabled");
-        expect(keyless?.unavailableReason).toBe("missing_api_key");
-        if (!disabled || !keyless) throw new Error("Missing tested plan catalog entry.");
-        await expect(
-          generateText({ model: disabled.model, prompt, maxRetries: 0 }),
-        ).rejects.toMatchObject({ kind: "plan_preset_disabled", statusCode: 403 });
-        await expect(
-          generateText({ model: keyless.model, prompt, maxRetries: 0 }),
-        ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
-      } else if (keyed) expect(noKey).toThrow(/environment variable/);
-      else {
-        const keyless = noKey().target;
-        expect(keyless).toMatchObject({ local: true });
-        expect(keyless?.unavailableReason).toBeUndefined();
-
-        const configured = modelCatalog(
-          { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
-          { env: {}, fetch },
-        ).target;
-        expect(configured).toMatchObject({ local: true, unavailableReason: "missing_api_key" });
+        );
+        for (const [catalog, reason, error] of [
+          [disabled, "plan_preset_disabled", { kind: "plan_preset_disabled", statusCode: 403 }],
+          [keyless, "missing_api_key", { statusCode: 401, isRetryable: false }],
+        ] as const) {
+          const connector = new ModelConnector(catalog, new ManualClock(0));
+          expect(connector.isAvailable("target")).toBe(false);
+          expect(connector.list()).toMatchObject([
+            { name: "target", local: false, available: false, unavailableReason: reason },
+          ]);
+          if (!catalog.target) throw new Error("Missing tested plan catalog entry.");
+          await expect(
+            generateText({ model: catalog.target.model, prompt, maxRetries: 0 }),
+          ).rejects.toMatchObject(error);
+          await expect(catalog.target.model.doStream({ prompt: [] })).rejects.toMatchObject(error);
+        }
         expect(fetch).not.toHaveBeenCalled();
-        if (!configured) throw new Error("Missing tested catalog entry.");
-        await expect(
-          generateText({ model: configured.model, prompt, maxRetries: 0 }),
-        ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+        return;
       }
+      const catalog = modelCatalog({ target: config }, { env: {}, fetch });
+      const connector = new ModelConnector(catalog, new ManualClock(0));
+      expect(connector.isAvailable("target")).toBe(!keyed);
+      expect(connector.list()).toMatchObject([
+        {
+          name: "target",
+          local: !keyed,
+          available: !keyed,
+          ...(keyed ? { unavailableReason: "missing_api_key" } : {}),
+        },
+      ]);
+      if (!keyed) expect(catalog.target?.unavailableReason).toBeUndefined();
+
+      const unavailable = keyed
+        ? catalog
+        : modelCatalog(
+            { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
+            { env: {}, fetch },
+          );
+      const configured = unavailable.target;
+      if (!configured) throw new Error("Missing tested catalog entry.");
+      expect(configured).toMatchObject({ local: !keyed, unavailableReason: "missing_api_key" });
+      await expect(
+        generateText({ model: configured.model, prompt, maxRetries: 0 }),
+      ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+      await expect(configured.model.doStream({ prompt: [] })).rejects.toMatchObject({
+        statusCode: 401,
+        isRetryable: false,
+      });
       expect(fetch).not.toHaveBeenCalled();
     });
 

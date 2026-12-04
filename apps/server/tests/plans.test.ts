@@ -437,3 +437,28 @@ describe("subscription quota errors", () => {
     expect(describeError(new PlanQuotaFailure(429))).not.toHaveProperty("resetAt");
   });
 });
+
+it("lists subscription adapter enablement and official terms without network discovery", () => {
+  const connector = new ModelConnector(
+    {},
+    new ManualClock(0),
+    enabledPlanPresets(approved("zai-coding-plan")),
+  );
+  const adapters = connector.listAdapters();
+  for (const id of ["zai-coding-plan", "zai-coding-plan-anthropic"]) {
+    expect(adapters.find((adapter) => adapter.id === id)).toMatchObject({
+      kind: "subscription_plan",
+      localOrigins: [],
+      credentialEnvNames: ["ZAI_CODING_PLAN_API_KEY"],
+      plan: {
+        id: "zai-coding-plan",
+        termsURL: "https://docs.z.ai/legal-agreement/subscription-terms",
+        enabled: true,
+      },
+    });
+  }
+  expect(adapters.find((adapter) => adapter.id === "minimax-m-plan")).toMatchObject({
+    kind: "subscription_plan",
+    plan: { id: "minimax-m-plan", enabled: false },
+  });
+});

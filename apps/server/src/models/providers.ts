@@ -178,9 +178,13 @@ function modelEntry(
   )
     throw new Error("A subscription plan and pay-as-you-go must use different credentials.");
   const dialect = adapter.paygo ?? plan?.provider;
+  const showOrigin =
+    local && (apiKey === undefined || !base.origin.toLowerCase().includes(apiKey.toLowerCase()));
   const metadata = {
     adapter: adapter.id,
     local,
+    ...(showOrigin ? { localOrigin: base.origin } : {}),
+    ...(keyEnv === undefined ? {} : { credentialEnvName: keyEnv }),
     ...(plan === undefined ? {} : { plan }),
     effort:
       dialect === undefined

@@ -64,12 +64,14 @@ function parseModels(json: string) {
 
 const env = Env.parse(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
-warnEnabledPlans(enabledPlanPresets(process.env), (notice) => console.warn(notice));
+const enabledPlans = enabledPlanPresets(process.env);
+warnEnabledPlans(enabledPlans, (notice) => console.warn(notice));
 const configs = parseModels(env.COW_MODELS);
 const models = modelCatalog(configs);
 const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,
+  enabledPlans,
   defaults: {
     coordinator: env.COW_COORDINATOR_MODEL,
     orchestrator: env.COW_ORCHESTRATOR_MODEL ?? env.COW_COORDINATOR_MODEL,

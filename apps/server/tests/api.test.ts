@@ -296,6 +296,7 @@ describe("HTTP API", () => {
     const catalog = await get(`${project}/models`);
     expect(catalog.status).toBe(200);
     expect(await catalog.json()).toEqual({
+      providerAdapters: expect.any(Array),
       models: [
         {
           name: "coordinator",
