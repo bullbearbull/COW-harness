@@ -1,5 +1,11 @@
-import { Activity, ActorKind, type ActorRef, type ThreadId } from "@cow-harness/protocol";
-import { and, asc, desc, eq, inArray, isNull, lt, or, type SQL, sql } from "drizzle-orm";
+import {
+  Activity,
+  ActorKind,
+  type ActorRef,
+  type ThreadId,
+  Timestamp,
+} from "@cow-harness/protocol";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, type SQL, sql } from "drizzle-orm";
 import type {
   ActorRow,
   ChangeMeta,
@@ -41,6 +47,52 @@ export interface IssueFilter {
 export type NewLink = Pick<LinkRow, "kind" | "url" | "relation"> & {
   externalState?: LinkRow["externalState"];
 };
+
+interface StoredPage {
+  limit: number;
+  cursor?: string;
+}
+
+function readPage<T extends { id: string }, K>(
+  page: StoredPage,
+  find: (id: string) => K | undefined,
+  read: (after: K | undefined, limit: number) => T[],
+): { rows: T[]; nextCursor: string | null } {
+  const after = page.cursor === undefined ? undefined : find(page.cursor);
+  if (page.cursor !== undefined && after === undefined) {
+    throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+  }
+  const values = read(after, page.limit + 1);
+  const rows = values.slice(0, page.limit);
+  return { rows, nextCursor: values.length > page.limit ? (rows.at(-1)?.id ?? null) : null };
+}
+
+function linkCursor(row: Pick<LinkRow, "issueId" | "createdAt" | "id">): string {
+  return Buffer.from(JSON.stringify([row.issueId, row.createdAt, row.id])).toString("base64url");
+}
+
+function linkPosition(cursor: string, issueId: string): { createdAt: string; id: string } {
+  try {
+    const bytes = Buffer.from(cursor, "base64url");
+    if (bytes.toString("base64url") !== cursor) throw new Error();
+    const raw: unknown = JSON.parse(bytes.toString("utf8"));
+    if (Array.isArray(raw) && raw.length === 3) {
+      const [scope, createdAt, id] = raw;
+      if (
+        scope === issueId &&
+        typeof createdAt === "string" &&
+        Timestamp.safeParse(createdAt).success &&
+        typeof id === "string" &&
+        /^lnk_[0-9A-HJKMNP-TV-Z]{26}$/u.test(id)
+      ) {
+        return { createdAt, id };
+      }
+    }
+  } catch {
+    // Do not repeat caller data in the error.
+  }
+  throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+}
 
 export const DEFAULT_STATUSES = [
   { id: "backlog", name: "Backlog", type: "backlog" },
@@ -439,6 +491,17 @@ export abstract class BoardData {
       .all();
   }
 
+  listInboxMentions(projectId: string, actorId: string): MentionRow[] {
+    return this.dataDb
+      .select({ mention: t.mention })
+      .from(t.mention)
+      .innerJoin(t.issue, eq(t.issue.id, t.mention.issueId))
+      .where(and(eq(t.issue.projectId, projectId), eq(t.mention.actorId, actorId)))
+      .orderBy(desc(t.mention.createdAt), desc(t.mention.id))
+      .all()
+      .map(({ mention }) => mention);
+  }
+
   addActivity(input: NewActivity, meta?: ChangeMeta): Activity {
     return this.dataLog.transaction(() => {
       const activity = checkedActivity({ ...input, id: this.dataIds.next("acv") });
@@ -521,6 +584,53 @@ export abstract class BoardData {
       .map(asActivity);
   }
 
+  pageActivities(
+    sessionId: string,
+    {
+      includeEphemeral,
+      limit,
+      cursor,
+    }: { includeEphemeral: boolean; limit: number; cursor?: string },
+  ): { rows: Activity[]; nextCursor: string | null } {
+    const scope = and(
+      eq(t.agentActivity.sessionId, sessionId),
+      includeEphemeral ? undefined : eq(t.agentActivity.ephemeral, false),
+    );
+    const after =
+      cursor === undefined
+        ? undefined
+        : this.dataDb
+            .select({ id: t.agentActivity.id, createdAt: t.agentActivity.createdAt })
+            .from(t.agentActivity)
+            .where(and(scope, eq(t.agentActivity.id, cursor)))
+            .get();
+    if (cursor !== undefined && after === undefined) {
+      throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+    }
+    const items = this.dataDb
+      .select()
+      .from(t.agentActivity)
+      .where(
+        and(
+          scope,
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.agentActivity.createdAt, after.createdAt),
+                and(
+                  eq(t.agentActivity.createdAt, after.createdAt),
+                  gt(t.agentActivity.id, after.id),
+                ),
+              ),
+        ),
+      )
+      .orderBy(asc(t.agentActivity.createdAt), asc(t.agentActivity.id))
+      .limit(limit + 1)
+      .all();
+    const rows = items.slice(0, limit).map(asActivity);
+    return { rows, nextCursor: items.length > limit ? (rows.at(-1)?.id ?? null) : null };
+  }
+
   upsertLink(issueId: string, input: NewLink, meta?: ChangeMeta): LinkRow {
     return this.dataLog.transaction(() => {
       const issue = this.requireIssue(issueId);
@@ -555,6 +665,20 @@ export abstract class BoardData {
     });
   }
 
+  hasLink(issueId: string, url: string): boolean {
+    return (
+      this.dataDb
+        .select({ id: t.link.id })
+        .from(t.link)
+        .where(and(eq(t.link.issueId, issueId), eq(t.link.url, url)))
+        .get() !== undefined
+    );
+  }
+
+  getLink(id: string): LinkRow | undefined {
+    return this.dataDb.select().from(t.link).where(eq(t.link.id, id)).get();
+  }
+
   updateLinkState(
     linkId: string,
     externalState: LinkRow["externalState"],
@@ -586,6 +710,33 @@ export abstract class BoardData {
       .where(eq(t.link.issueId, issueId))
       .orderBy(asc(t.link.createdAt), asc(t.link.id))
       .all();
+  }
+
+  pageLinks(issueId: string, { limit, cursor }: StoredPage) {
+    const after = cursor === undefined ? undefined : linkPosition(cursor, issueId);
+    const items = this.dataDb
+      .select()
+      .from(t.link)
+      .where(
+        and(
+          eq(t.link.issueId, issueId),
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.link.createdAt, after.createdAt),
+                and(eq(t.link.createdAt, after.createdAt), gt(t.link.id, after.id)),
+              ),
+        ),
+      )
+      .orderBy(asc(t.link.createdAt), asc(t.link.id))
+      .limit(limit + 1)
+      .all();
+    const rows = items.slice(0, limit);
+    const last = rows.at(-1);
+    return {
+      rows,
+      nextCursor: items.length > limit && last !== undefined ? linkCursor(last) : null,
+    };
   }
 
   removeLink(linkId: string, meta?: ChangeMeta): void {
@@ -655,6 +806,37 @@ export abstract class BoardData {
       .where(eq(t.document.projectId, projectId))
       .orderBy(asc(t.document.createdAt), asc(t.document.id))
       .all();
+  }
+
+  pageDocuments(projectId: string, page: StoredPage) {
+    const scope = eq(t.document.projectId, projectId);
+    return readPage(
+      page,
+      (id) =>
+        this.dataDb
+          .select()
+          .from(t.document)
+          .where(and(scope, eq(t.document.id, id)))
+          .get(),
+      (after, limit) =>
+        this.dataDb
+          .select()
+          .from(t.document)
+          .where(
+            and(
+              scope,
+              after === undefined
+                ? undefined
+                : or(
+                    gt(t.document.createdAt, after.createdAt),
+                    and(eq(t.document.createdAt, after.createdAt), gt(t.document.id, after.id)),
+                  ),
+            ),
+          )
+          .orderBy(asc(t.document.createdAt), asc(t.document.id))
+          .limit(limit)
+          .all(),
+    );
   }
 
   writeMemory(projectId: string, subject: string, content: string, meta: ChangeMeta): MemoryRow {
