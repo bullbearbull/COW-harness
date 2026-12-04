@@ -61,7 +61,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   report: "Report a result, a blocker or a question to the Coordinator.",
   request_thread: "Ask the Coordinator for a new thread.",
   issue_save:
-    "Create an issue or change one of this thread's issues. A new description can call a Worker with @role. Reuse the same idempotency key only when retrying the same create.",
+    "Create an issue or change one of this thread's issues. When creating an issue, @role in its description calls a Worker. Editing the description does not dispatch. Reuse the same idempotency key only when retrying the same create.",
   comment_save:
     "Comment on one of this thread's issues. @role calls a Worker. Reuse the same idempotency key only when retrying the same comment.",
   role_list: "List the Worker roles with their models, effort and limits.",

@@ -16,6 +16,7 @@ import {
 } from "@cow-harness/protocol";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
+import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
@@ -31,6 +32,7 @@ export type ThreadRow = typeof t.thread.$inferSelect;
 export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
+export type BoardDispatchRow = typeof t.boardDispatch.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
 export type IssuePullRow = typeof t.issuePull.$inferSelect;
 export type FinishRow = typeof t.workerFinish.$inferSelect;
@@ -675,10 +677,20 @@ export class Board extends BoardData {
   advanceIssueForSession(sessionId: string, meta: ChangeMeta): void {
     this.#log.transaction(() => {
       const session = this.getSession(sessionId);
-      if (session === undefined || session.state === "canceled" || session.state === "error")
+      if (
+        session === undefined ||
+        session.startObserved ||
+        session.state === "canceled" ||
+        session.state === "error"
+      )
         return;
       const issue = this.getIssue(session.issueId);
       if (issue === undefined) return;
+      this.#db
+        .update(t.agentSession)
+        .set({ startObserved: true })
+        .where(eq(t.agentSession.id, sessionId))
+        .run();
       const status = this.getStatus(issue.projectId, issue.statusId);
       if (status?.type !== "backlog" && status?.type !== "unstarted") return;
       const started = this.statusOfType(issue.projectId, "started", issue.teamId ?? undefined);
@@ -758,7 +770,8 @@ export class Board extends BoardData {
         .set({ state, updatedAt: this.#clock.iso() })
         .where(eq(t.agentSession.id, id))
         .run();
-      if (before.state === "pending" && state === "active") this.advanceIssueForSession(id, meta);
+      if (before.state === "pending" && (state === "active" || state === "complete"))
+        this.advanceIssueForSession(id, meta);
       this.#event("session.updated", meta.projectId, meta, {
         sessionId: id,
         issueId: before.issueId,
@@ -854,7 +867,49 @@ export class Board extends BoardData {
       .all();
   }
 
-  linkPull(input: IssuePullRow, meta: ChangeMeta & { projectId: string }): IssuePullRow {
+  pullLink(issueId: string, repo: string, pr: number): IssuePullRow | undefined {
+    return this.#db
+      .select()
+      .from(t.issuePull)
+      .where(
+        and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.repo, repo), eq(t.issuePull.pr, pr)),
+      )
+      .get();
+  }
+
+  /** A durable revision independent of the clock or the current status value. */
+  issueStatusRevision(issue: IssueRow): string {
+    return (
+      this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            eq(t.event.type, "issue.updated"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_type(${t.event.payload}, '$.changes.statusId') IS NOT NULL`,
+          ),
+        )
+        .orderBy(desc(t.event.seq))
+        .get()?.id ?? issue.id
+    );
+  }
+
+  setPullStatusBasis(issueId: string, repo: string, pr: number, statusBasis: string): void {
+    this.#db
+      .update(t.issuePull)
+      .set({ statusBasis })
+      .where(
+        and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.repo, repo), eq(t.issuePull.pr, pr)),
+      )
+      .run();
+  }
+
+  linkPull(
+    input: Omit<IssuePullRow, "statusBasis">,
+    meta: ChangeMeta & { projectId: string },
+  ): Omit<IssuePullRow, "statusBasis"> {
     return this.#log.transaction(() => {
       const linked = this.#db
         .insert(t.issuePull)
@@ -885,8 +940,9 @@ export class Board extends BoardData {
         },
         meta,
       );
-      this.#event("issue.pull_linked", meta.projectId, meta, { ...linked });
-      return linked;
+      const { statusBasis: _basis, ...view } = linked;
+      this.#event("issue.pull_linked", meta.projectId, meta, view);
+      return view;
     });
   }
 
@@ -1119,6 +1175,62 @@ export class Board extends BoardData {
     });
   }
 
+  reserveBoardDispatch(
+    input: Omit<typeof t.boardDispatch.$inferInsert, "id" | "phase" | "outcome">,
+  ): BoardDispatchRow {
+    return this.#db
+      .insert(t.boardDispatch)
+      .values({ ...input, id: this.#ids.next("evt"), phase: "reserved" })
+      .returning()
+      .get();
+  }
+
+  attachBoardDispatchMention(id: string, mentionId: string): void {
+    this.#db.update(t.boardDispatch).set({ mentionId }).where(eq(t.boardDispatch.id, id)).run();
+  }
+
+  listBoardDispatches(postId: string): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(eq(t.boardDispatch.postId, postId))
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  boardDispatchesToRecover(): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(inArray(t.boardDispatch.phase, ["reserved", "sending"]))
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  claimBoardDispatch(id: string): boolean {
+    return (
+      this.#db
+        .update(t.boardDispatch)
+        .set({ phase: "sending" })
+        .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, "reserved")))
+        .run().changes === 1
+    );
+  }
+
+  settleBoardDispatch(
+    id: string,
+    phase: "reserved" | "sending",
+    outcome: DispatchOutcome,
+  ): boolean {
+    return (
+      this.#db
+        .update(t.boardDispatch)
+        .set({ phase: "settled", outcome })
+        .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, phase)))
+        .run().changes === 1
+    );
+  }
+
   // Idempotency (03 §6)
 
   findIdempotent(
@@ -1149,25 +1261,6 @@ export class Board extends BoardData {
     this.#db
       .insert(t.idempotency)
       .values({ actorId, tool, key, inputHash, result, createdAt: this.#clock.iso() })
-      .run();
-  }
-
-  completeIdempotent(
-    actorId: string,
-    tool: string,
-    key: string,
-    result: Record<string, unknown>,
-  ): void {
-    this.#db
-      .update(t.idempotency)
-      .set({ result })
-      .where(
-        and(
-          eq(t.idempotency.actorId, actorId),
-          eq(t.idempotency.tool, tool),
-          eq(t.idempotency.key, key),
-        ),
-      )
       .run();
   }
 

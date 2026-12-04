@@ -1371,6 +1371,93 @@ describe("repository tools", () => {
     expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe(completed?.id);
   });
 
+  it("preserves a human's nonterminal status change while an open PR is being verified", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    const { board } = f.engine;
+    board.updateIssue(f.issueId, { statusId: "in_progress" }, boardMeta(f));
+    const status = vi.spyOn(f.repo, "pullRequestStatus").mockImplementationOnce(async () => {
+      board.updateIssue(f.issueId, { statusId: "todo" }, boardMeta(f));
+      return original;
+    });
+    const input = { repo: REPO, pr, issueId: f.issueId, relation: "closes" };
+    await ok(f, f.call, "pr_link_issue", input);
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+    await ok(f, f.call, "pr_link_issue", input);
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+    status.mockResolvedValueOnce({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)?.state).toBe("merged");
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+  });
+
+  it("does not confuse a restored manual Review status with the original automatic revision", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const { board } = f.engine;
+    const input = { repo: REPO, pr, issueId: f.issueId, relation: "closes" };
+    await ok(f, f.call, "pr_link_issue", input);
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+    board.updateIssue(f.issueId, { statusId: "todo" }, boardMeta(f));
+    board.updateIssue(f.issueId, { statusId: "in_review" }, boardMeta(f));
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)?.state).toBe("merged");
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+  });
+
+  it("does not move the status for an older linked PR without an automation status basis", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    const { board } = f.engine;
+    board.linkPull(
+      {
+        issueId: f.issueId,
+        repo: REPO,
+        pr,
+        url: original.url,
+        relation: "closes",
+        state: "open",
+        headSha: original.headSha,
+      },
+      { ...boardMeta(f), projectId: f.projectId },
+    );
+    board.updateIssue(f.issueId, { statusId: "in_review" }, boardMeta(f));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValueOnce({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)).toMatchObject({
+      state: "merged",
+      statusBasis: null,
+    });
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+  });
+
   it("treats GitHub repository name case independently of exact branch pairing", async () => {
     const f = await fixture();
     const host = new GitHubRepoHost({ token: "fixture" });

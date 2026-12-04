@@ -427,6 +427,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             scope: `tool.issue.create:${row.id}:${thread.id}`,
             key: idempotencyKey,
             input: payload,
+            replayLegacy: (data) => {
+              const created = typeof data.id === "string" ? board.getIssue(data.id) : undefined;
+              return created?.projectId === row.id && created.threadId === thread.id;
+            },
           },
           () => {
             const created = board.createIssue(
@@ -453,18 +457,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
               changeMeta,
             );
             return {
+              postId: mentions.postId,
               provisional: {
                 ...issueView(board.getIssue(created.id) ?? created, row.key),
                 ...(mentions.provisional.length === 0
                   ? {}
                   : { mentionDispatches: mentions.provisional }),
-              },
-              async finish() {
-                const mentionDispatches = await mentions.finish();
-                return {
-                  ...issueView(board.getIssue(created.id) ?? created, row.key),
-                  ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }),
-                };
               },
             };
           },
@@ -522,18 +520,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             changeMeta,
           );
           return {
+            postId: mentions.postId,
             provisional: {
               commentId: comment.id,
               ...(mentions.provisional.length === 0
                 ? {}
                 : { mentionDispatches: mentions.provisional }),
-            },
-            async finish() {
-              const mentionDispatches = await mentions.finish();
-              return {
-                commentId: comment.id,
-                ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }),
-              };
             },
           };
         },
@@ -877,7 +869,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const row = project(call);
       const repo = projectRepo(row, input.repo);
-      ownIssue(input.issueId, call);
+      const startingIssue = ownIssue(input.issueId, call);
+      const firstBasis = board.issueStatusRevision(startingIssue);
       const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
       assertProjectBase(row, status.baseRef);
       const change = { ...meta(call), projectId: row.id };
@@ -889,6 +882,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             "Only the pull request for the issue's paired branch may close it.",
           );
         }
+        const previous = board.pullLink(issue.id, repo, input.pr);
         const linked = board.linkPull(
           {
             issueId: issue.id,
@@ -901,7 +895,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           },
           change,
         );
-        updateLinkedIssue(board, issue, status, input.relation, change);
+        updateLinkedIssue(board, issue, linked, previous, firstBasis, change);
         return linked;
       });
     },
@@ -918,11 +912,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           const issue = board.getIssue(link.issueId);
           if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
             continue;
-          if (link.headSha !== status.headSha || link.state !== status.state) {
-            board.linkPull({ ...link, state: status.state, headSha: status.headSha }, change);
-          }
+          if (link.headSha === status.headSha && link.state === status.state) continue;
+          const updated = board.linkPull(
+            { ...link, state: status.state, headSha: status.headSha },
+            change,
+          );
           if (link.relation !== "closes" || pairedPullHead(deps.repo, repo, issue, status)) {
-            updateLinkedIssue(board, issue, status, link.relation, change);
+            updateLinkedIssue(board, issue, updated, link, undefined, change);
           }
         }
       });

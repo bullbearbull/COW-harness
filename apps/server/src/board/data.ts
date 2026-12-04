@@ -427,11 +427,24 @@ export abstract class BoardData {
       const ids = [...new Set(actorIds)];
       if (ids.length === 0) return [];
       if (ids.some((id) => !this.getActor(id))) throw notFound("A mentioned actor");
+      const existing = this.dataDb
+        .select()
+        .from(t.mention)
+        .where(
+          and(
+            eq(t.mention.issueId, issueId),
+            commentId === null ? isNull(t.mention.commentId) : eq(t.mention.commentId, commentId),
+          ),
+        )
+        .all();
+      const byActor = new Map(existing.map((row) => [row.actorId, row]));
+      const missing = ids.filter((id) => !byActor.has(id));
+      if (missing.length === 0) return ids.flatMap((id) => byActor.get(id) ?? []);
       const createdAt = this.dataClock.iso();
       const mentions = this.dataDb
         .insert(t.mention)
         .values(
-          ids.map((actorId) => ({
+          missing.map((actorId) => ({
             id: this.dataIds.next("men"),
             issueId,
             commentId,
@@ -445,10 +458,11 @@ export abstract class BoardData {
       this.notify(
         issue.projectId,
         "issue.mentions_recorded",
-        { issueId, commentId, mentionIds: mentions.map(({ id }) => id), actorIds: ids },
+        { issueId, commentId, mentionIds: mentions.map(({ id }) => id), actorIds: missing },
         this.byIssue(issue, meta),
       );
-      return mentions;
+      for (const row of mentions) byActor.set(row.actorId, row);
+      return ids.flatMap((id) => byActor.get(id) ?? []);
     });
   }
 

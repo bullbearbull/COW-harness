@@ -1,0 +1,312 @@
+import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
+import { SessionState } from "@cow-harness/protocol";
+import type { DispatchOutcome } from "../board/dispatch-record.js";
+import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
+import { roleSpec } from "../settings.js";
+import {
+  resolveStartResume,
+  sendBoardWorkerCall,
+  unconfirmedDispatch,
+  type WorkerCallDeps,
+  type WorkerResume,
+  workerStartNotSent,
+} from "./worker-dispatch.js";
+
+type Mode = "original" | "retry" | "startup";
+
+function originalPost(deps: WorkerCallDeps, row: BoardDispatchRow) {
+  const source = deps.log.get(row.postEventId)?.line;
+  const session = deps.board.getSession(row.sessionId);
+  const issue = session === undefined ? undefined : deps.board.getIssue(session.issueId);
+  if (session === undefined || issue === undefined) return undefined;
+  if (source === undefined || source.project !== issue.projectId) {
+    return fallbackPost(deps, session, issue);
+  }
+  let directive: unknown;
+  if (
+    source.type === "comment.created" &&
+    source.payload.commentId === row.postId &&
+    source.payload.issueId === issue.id
+  ) {
+    directive = source.payload.body;
+  } else if (
+    source.type === "issue.created" &&
+    row.postId === issue.id &&
+    typeof source.payload.issue === "object" &&
+    source.payload.issue !== null &&
+    "description" in source.payload.issue
+  ) {
+    directive = source.payload.issue.description;
+  }
+  if (typeof directive !== "string") return fallbackPost(deps, session, issue);
+  return {
+    directive,
+    session,
+    issue,
+    meta: {
+      projectId: issue.projectId,
+      threadId: source.thread,
+      actor: source.actor,
+      trust: source.trust,
+      causedBy: source.id,
+    } satisfies ChangeMeta & { projectId: string },
+  };
+}
+
+function fallbackPost(
+  deps: WorkerCallDeps,
+  session: NonNullable<ReturnType<WorkerCallDeps["board"]["getSession"]>>,
+  issue: IssueRow,
+) {
+  const system = deps.board.listActors("system").find(({ handle }) => handle === "engine");
+  return system === undefined
+    ? undefined
+    : {
+        directive: null,
+        session,
+        issue,
+        meta: {
+          projectId: issue.projectId,
+          threadId: issue.threadId,
+          actor: { kind: "system" as const, id: system.id },
+          trust: "relay" as const,
+        } satisfies ChangeMeta & { projectId: string },
+      };
+}
+
+function finish(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  phase: "reserved" | "sending",
+  outcome: DispatchOutcome,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+  reason?: string,
+) {
+  const { board, log } = deps;
+  const { issue, meta } = post;
+  const ids = { issueId: issue.id, sessionId: row.sessionId };
+  log.transaction(() => {
+    if (!board.settleBoardDispatch(row.id, phase, outcome)) return;
+    if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
+      // This request was never sent: release only its own pending lease.
+      if (board.getSession(row.sessionId)?.state === "pending") {
+        board.setSessionState(row.sessionId, "error", meta);
+        if (post.session.writes) board.finalizeSession(row.sessionId, meta);
+      }
+      log.append({ ...meta, type: "session.start_released", payload: { ...ids, reason } });
+      if (row.source === "delegate" && reason === "resume_lookup_failed") {
+        log.append({ ...meta, type: "session.start_rejected", payload: ids });
+      }
+    } else if (reason === "interrupted_send") {
+      log.append({
+        ...meta,
+        type: row.recipe.kind === "start" ? "session.start_unknown" : "session.prompt_unknown",
+        payload: { ...ids, reason },
+      });
+    }
+    if (row.mentionId !== null) {
+      log.append({
+        ...meta,
+        type: "issue.mention_dispatched",
+        payload: {
+          issueId: issue.id,
+          commentId: row.postId === issue.id ? null : row.postId,
+          mentionId: row.mentionId,
+          role: row.roleId,
+          ...outcome,
+        },
+      });
+    }
+  });
+}
+
+function unavailable(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+  mode: Mode,
+): "wait" | "missing_worker" | "closed" | "capacity" | "changed_branch" | undefined {
+  const { board } = deps;
+  const { issue, session } = post;
+  const worker = board.getWorkerByRole(row.roleId);
+  const state = SessionState.safeParse(session.state);
+  if (!state.success || !isOpenSession(state.data)) return "closed";
+  if (worker === undefined || worker.id !== session.workerId || worker.disabled)
+    return "missing_worker";
+  if (row.recipe.kind === "prompt") return undefined;
+  if (session.state !== "pending") return "closed";
+  if (row.recipe.waits) return "wait";
+  if (mode === "original") return undefined;
+  const spec = roleSpec(worker);
+  if (spec === undefined) return "missing_worker";
+  if (board.countSessions(worker.id, OPEN_SESSION_STATES) - 1 >= spec.limits.maxConcurrent)
+    return "capacity";
+  const request = row.recipe.request;
+  if (
+    (request.branch !== null && request.branch !== issue.branch) ||
+    (request.readBranch !== undefined && request.readBranch !== issue.branch)
+  )
+    return "changed_branch";
+  return undefined;
+}
+
+async function process(deps: WorkerCallDeps, row: BoardDispatchRow, mode: Mode): Promise<void> {
+  if (row.phase === "settled" || (row.phase === "sending" && mode !== "startup")) return;
+  const post = originalPost(deps, row);
+  if (post === undefined) {
+    // Immutable post/session references are integrity requirements. Invalid
+    // storage must never cause a different directive to be sent.
+    console.error("The engine could not recover a board dispatch snapshot.");
+    return;
+  }
+  if (row.phase === "sending") {
+    finish(deps, row, "sending", unconfirmedDispatch(row.sessionId), post, "interrupted_send");
+    return;
+  }
+  if (row.recipe.kind === "start" && post.session.startObserved) {
+    finish(deps, row, "reserved", { status: "started", sessionId: row.sessionId }, post);
+    return;
+  }
+  if (post.directive === null) {
+    finish(
+      deps,
+      row,
+      "reserved",
+      {
+        status: "failed",
+        sessionId: row.sessionId,
+        error: {
+          code: "not_found",
+          message: "The stored Worker directive could not be recovered.",
+        },
+      },
+      post,
+      "missing_directive",
+    );
+    return;
+  }
+  const reason = unavailable(deps, row, post, mode);
+  if (reason === "wait" && mode === "original") return;
+  if (reason !== undefined) {
+    finish(
+      deps,
+      row,
+      "reserved",
+      {
+        status: "failed",
+        sessionId: row.sessionId,
+        error: {
+          code: reason === "wait" || reason === "capacity" ? "limit" : "conflict",
+          message: "The engine released an unsent Worker reservation.",
+        },
+      },
+      post,
+      reason,
+    );
+    return;
+  }
+  let resume: Awaited<ReturnType<WorkerResume>> | undefined;
+  if (
+    row.recipe.kind === "start" &&
+    row.recipe.request.branch !== null &&
+    deps.resumeWorker !== undefined
+  ) {
+    const project = deps.board.getProject(post.issue.projectId);
+    if (project === undefined) return;
+    try {
+      resume = await resolveStartResume(deps, row.recipe.request, project, post.issue);
+    } catch (error) {
+      // Still before the send barrier. Only the owner of the reserved phase
+      // may release it; another replay may already have completed its lookup.
+      finish(
+        deps,
+        row,
+        "reserved",
+        workerStartNotSent(row.sessionId, error),
+        post,
+        "resume_lookup_failed",
+      );
+      return;
+    }
+    const latest = originalPost(deps, row);
+    if (latest === undefined) return;
+    // A concurrent transition can retire the reservation during the remote read.
+    if (latest.session.startObserved) {
+      finish(deps, row, "reserved", { status: "started", sessionId: row.sessionId }, latest);
+      return;
+    }
+    if (latest.session.state !== "pending") {
+      finish(deps, row, "reserved", workerStartNotSent(row.sessionId, undefined), latest, "closed");
+      return;
+    }
+    if (latest.issue.branch !== row.recipe.request.branch) {
+      finish(
+        deps,
+        row,
+        "reserved",
+        workerStartNotSent(row.sessionId, undefined),
+        latest,
+        "changed_branch",
+      );
+      return;
+    }
+  }
+  // This compare-and-set is durable before invoking the port. A restart may
+  // see it after the call reached the gateway but before a reply was saved.
+  if (!deps.log.transaction(() => deps.board.claimBoardDispatch(row.id))) return;
+  const outcome = await sendBoardWorkerCall(
+    deps,
+    row.sessionId,
+    post.issue.id,
+    row.recipe,
+    post.directive,
+    post.meta,
+    row.source,
+    resume,
+  );
+  finish(deps, row, "sending", outcome, post);
+}
+
+export async function runPostDispatches(
+  deps: WorkerCallDeps,
+  postId: string,
+  mode: "original" | "retry",
+) {
+  for (const row of deps.board.listBoardDispatches(postId)) {
+    try {
+      await process(deps, row, mode);
+    } catch {
+      // Leave the durable phase intact. The authored post is already saved.
+      console.error("The engine could not finish a board dispatch.");
+    }
+  }
+  return deps.board.listBoardDispatches(postId);
+}
+
+export async function recoverBoardDispatches(deps: WorkerCallDeps): Promise<void> {
+  for (const row of deps.board.boardDispatchesToRecover()) {
+    try {
+      await process(deps, row, "startup");
+    } catch {
+      console.error("The engine could not recover a board dispatch.");
+    }
+  }
+}
+
+export function boardDispatchOutcome(row: BoardDispatchRow): DispatchOutcome {
+  return (
+    row.outcome ??
+    (row.phase === "reserved" && row.recipe.kind === "start" && row.recipe.waits
+      ? { status: "pending", sessionId: row.sessionId }
+      : unconfirmedDispatch(row.sessionId))
+  );
+}
+
+export function postIssue(
+  deps: WorkerCallDeps,
+  rows: readonly BoardDispatchRow[],
+): IssueRow | undefined {
+  const first = rows[0];
+  const session = first === undefined ? undefined : deps.board.getSession(first.sessionId);
+  return session === undefined ? undefined : deps.board.getIssue(session.issueId);
+}

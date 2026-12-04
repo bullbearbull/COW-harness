@@ -2,31 +2,36 @@ import { createHash } from "node:crypto";
 import { type ErrorCode, RoleId as Role, type RoleId } from "@cow-harness/protocol";
 import { mentionedActors } from "../board/mentions.js";
 import type { ChangeMeta, IssueRow, ProjectRow } from "../board.js";
+import { boardDispatchOutcome, postIssue, runPostDispatches } from "./board-dispatch.js";
 import { ToolFailure } from "./errors.js";
 import { canonicalJson } from "./runner.js";
 import {
   type DispatchOutcome,
-  dispatchIssueDelegate,
   type PreparedDispatch,
   prepareWorkerCall,
-  unconfirmedDispatch,
   type WorkerCallDeps,
 } from "./worker-dispatch.js";
 
-type Replay = { actorId: string; scope: string; key: string | undefined; input: unknown };
-type PostDeps = Pick<WorkerCallDeps, "log" | "board">;
+type Replay = {
+  actorId: string;
+  scope: string;
+  key: string | undefined;
+  input: unknown;
+  replayLegacy?: (result: Record<string, unknown>) => boolean;
+};
 
 interface ReservedPost<T> {
+  postId: string;
   provisional: T;
-  finish(): Promise<T>;
 }
 
 /** Save the post, reservations and optional replay receipt before calling a gateway. */
 export async function runBoardPost<T extends Record<string, unknown>>(
-  { board, log }: PostDeps,
+  deps: WorkerCallDeps,
   replay: Replay,
   reserve: () => ReservedPost<T>,
 ): Promise<T> {
+  const { board, log } = deps;
   const { actorId, scope, key, input } = replay;
   const hash =
     key === undefined ? undefined : createHash("sha256").update(canonicalJson(input)).digest("hex");
@@ -39,26 +44,65 @@ export async function runBoardPost<T extends Record<string, unknown>>(
             "conflict",
             "This idempotency key was used with a different input.",
           );
+        const { boardPostId, data } = earlier.result;
+        if (typeof boardPostId === "string" && typeof data === "object" && data !== null) {
+          return { post: { postId: boardPostId, provisional: data as T }, mode: "retry" as const };
+        }
+        // Phase-one receipts have no send barrier. Never treat them as unsent.
         return { earlier: earlier.result as T };
+      }
+      const legacy =
+        replay.replayLegacy === undefined
+          ? undefined
+          : board.findIdempotent(actorId, "issue_save", key);
+      if (
+        legacy !== undefined &&
+        legacy.inputHash === hash &&
+        typeof legacy.result.data === "object" &&
+        legacy.result.data !== null &&
+        replay.replayLegacy?.(legacy.result.data as Record<string, unknown>)
+      ) {
+        return { earlier: legacy.result.data as T };
       }
     }
     const post = reserve();
     if (key !== undefined && hash !== undefined)
-      board.saveIdempotent(actorId, scope, key, hash, post.provisional);
-    return { post };
+      board.saveIdempotent(actorId, scope, key, hash, {
+        boardPostId: post.postId,
+        data: post.provisional,
+      });
+    return { post, mode: "original" as const };
   });
-  if (attempt.post === undefined) return attempt.earlier;
+  if (!("post" in attempt) || attempt.post === undefined) return attempt.earlier;
 
-  const result = await attempt.post.finish();
-  if (key !== undefined) {
-    try {
-      board.completeIdempotent(actorId, scope, key, result);
-    } catch {
-      // The receipt remains pessimistic and no later retry can call the gateway again.
-      console.error("The engine could not update a board post receipt.");
+  const { postId, provisional } = attempt.post;
+  const rows = await runPostDispatches(deps, postId, attempt.mode);
+  if (rows.length === 0) return provisional;
+  const current = postIssue(deps, rows);
+  const result: Record<string, unknown> = { ...provisional };
+  if (current !== undefined) {
+    if (typeof result.issue === "object" && result.issue !== null) {
+      result.issue = { ...result.issue, statusId: current.statusId, updatedAt: current.updatedAt };
+    } else if (result.id === current.id) {
+      result.statusId = current.statusId;
     }
   }
-  return result;
+  const delegate = rows.find(({ source }) => source === "delegate");
+  if (delegate !== undefined) result.dispatch = boardDispatchOutcome(delegate);
+  if (Array.isArray(result.mentionDispatches)) {
+    const byMention = new Map(rows.map((row) => [row.mentionId, row]));
+    result.mentionDispatches = (result.mentionDispatches as MentionOutcome[]).map((entry) => {
+      const row = byMention.get(entry.mentionId);
+      return row === undefined
+        ? entry
+        : {
+            mentionId: entry.mentionId,
+            role: entry.role,
+            ...boardDispatchOutcome(row),
+          };
+    });
+  }
+  return result as T;
 }
 
 type MentionOutcome = { mentionId: string; role: RoleId } & (
@@ -79,10 +123,6 @@ const DENIAL_MESSAGES: Record<ErrorCode, string> = {
   upstream: "The Worker call could not be reserved.",
 };
 
-type MentionCall =
-  | { mentionId: string; role: RoleId; call: PreparedDispatch; delegated: boolean }
-  | { denied: MentionOutcome };
-
 export function preparePostMentions(
   deps: WorkerCallDeps,
   project: ProjectRow,
@@ -93,6 +133,8 @@ export function preparePostMentions(
   delegate?: { workerId: string; call: PreparedDispatch },
 ) {
   const { log, board } = deps;
+  const identity = { projectId: project.id, ...meta };
+  const postId = commentId ?? issue.id;
   const actors = mentionedActors(board, project, directive);
   const mentions = board.recordMentions(
     issue.id,
@@ -107,90 +149,70 @@ export function preparePostMentions(
       meta.actor.kind === "orchestrator" &&
       issue.threadId !== null &&
       board.getThread(issue.threadId)?.orchestratorId === author.id);
-  const prepared: MentionCall[] = [];
+
+  let postEventId: string | undefined;
+  const reserve = (
+    call: PreparedDispatch,
+    source: "delegate" | "mention",
+    mentionId: string | null,
+  ) => {
+    postEventId ??= log.authoredPost(project.id, postId, commentId === null ? "issue" : "comment")
+      ?.line.id;
+    const session = board.getSession(call.sessionId);
+    if (postEventId === undefined || session === undefined)
+      throw new ToolFailure("upstream", "The authored Worker dispatch could not be reserved.");
+    return board.reserveBoardDispatch({
+      postId,
+      postEventId,
+      mentionId,
+      source,
+      recipe: call.recipe,
+      roleId: session.roleId,
+      sessionId: session.id,
+    });
+  };
+  const explicit = delegate === undefined ? undefined : reserve(delegate.call, "delegate", null);
+  const provisional: MentionOutcome[] = [];
   for (const mention of mentions) {
     const worker = actors.find(({ id, kind }) => id === mention.actorId && kind === "worker");
     if (!mayDispatch || worker === undefined) continue;
     const role = Role.parse(worker.handle);
     try {
-      const delegated = delegate !== undefined && delegate.workerId === worker.id;
-      const call = log.savepoint(() => {
-        const selected = delegated
-          ? delegate.call
-          : prepareWorkerCall(
-              deps,
-              project,
-              board.getIssue(issue.id) ?? issue,
-              { role, directive },
-              meta,
-              "mention",
-              worker.id,
-              commentId,
-            );
+      const row = log.savepoint(() => {
+        if (explicit !== undefined && delegate?.workerId === worker.id) {
+          board.linkMentionSession(mention.id, explicit.sessionId, meta);
+          board.attachBoardDispatchMention(explicit.id, mention.id);
+          return explicit;
+        }
+        const selected = prepareWorkerCall(
+          deps,
+          project,
+          board.getIssue(issue.id) ?? issue,
+          { role, directive },
+          meta,
+          "mention",
+          worker.id,
+          commentId,
+        );
         board.linkMentionSession(mention.id, selected.sessionId, meta);
-        return selected;
+        return reserve(selected, "mention", mention.id);
       });
-      prepared.push({ mentionId: mention.id, role, call, delegated });
+      provisional.push({ mentionId: mention.id, role, ...boardDispatchOutcome(row) });
     } catch (error) {
       const code = error instanceof ToolFailure ? error.error.code : "upstream";
-      prepared.push({
-        denied: {
-          mentionId: mention.id,
-          role,
-          status: "denied",
-          error: { code, message: DENIAL_MESSAGES[code] },
-        },
+      const outcome: MentionOutcome = {
+        mentionId: mention.id,
+        role,
+        status: "denied",
+        error: { code, message: DENIAL_MESSAGES[code] },
+      };
+      provisional.push(outcome);
+      log.append({
+        ...identity,
+        type: "issue.mention_dispatched",
+        payload: { issueId: issue.id, commentId, ...outcome },
       });
     }
   }
-  const identity = { projectId: project.id, ...meta };
-  const audit = (outcome: MentionOutcome) => {
-    log.append({
-      ...identity,
-      type: "issue.mention_dispatched",
-      payload: { issueId: issue.id, commentId, ...outcome },
-    });
-  };
-  // Persist denials with the post. For reserved calls, a crash before
-  // completion cannot authorize a second call using the same post receipt.
-  for (const entry of prepared) if ("denied" in entry) audit(entry.denied);
-
-  return {
-    provisional: prepared.map((entry) =>
-      "denied" in entry
-        ? entry.denied
-        : {
-            mentionId: entry.mentionId,
-            role: entry.role,
-            ...unconfirmedDispatch(entry.call.sessionId),
-          },
-    ),
-    async finish(delegateOutcome?: DispatchOutcome): Promise<MentionOutcome[]> {
-      const outcomes: MentionOutcome[] = [];
-      for (const entry of prepared) {
-        if ("denied" in entry) {
-          outcomes.push(entry.denied);
-          continue;
-        }
-        let result: DispatchOutcome | undefined;
-        try {
-          result = entry.delegated ? delegateOutcome : await dispatchIssueDelegate(entry.call);
-        } catch {
-          // Never expose a gateway or storage error after the post committed.
-        }
-        const outcome = {
-          mentionId: entry.mentionId,
-          role: entry.role,
-          ...(result ?? unconfirmedDispatch(entry.call.sessionId)),
-        };
-        try {
-          audit(outcome);
-        } catch {
-          console.error("The engine could not record the Worker mention outcome.");
-        }
-        outcomes.push(outcome);
-      }
-      return outcomes;
-    },
-  };
+  return { provisional, postId };
 }

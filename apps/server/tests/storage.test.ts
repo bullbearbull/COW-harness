@@ -158,6 +158,17 @@ describe("database", () => {
     }
   });
 
+  it("refuses to open a database with a newer schema rather than attempting a downgrade", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma(`user_version = ${MIGRATIONS.length + 1}`);
+      expect(() => migrate(sqlite)).toThrow(/newer than this engine/);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length + 1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   /** A database at schema version 1, before roles. */
   function versionOne() {
     const sqlite = new Database(":memory:");

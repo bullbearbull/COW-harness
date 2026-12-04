@@ -18,6 +18,8 @@ export interface WorkerStart {
   model: string;
   effort: Effort;
   directive: string;
+  /** The board reservation already persisted the immutable initial activity. */
+  initialPromptRecorded?: boolean;
   /** null for a session that does not write to a branch (02 P2). */
   branch: string | null;
   baseRef: string;
@@ -51,7 +53,7 @@ export class WorkerPromptRejected extends ToolFailure {
 
 export interface WorkerGateway {
   start(request: WorkerStart): Promise<void>;
-  prompt(sessionId: string, text: string): Promise<void>;
+  prompt(sessionId: string, text: string, options?: { requireRuntime?: boolean }): Promise<void>;
 }
 
 export type {

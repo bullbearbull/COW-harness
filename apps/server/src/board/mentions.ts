@@ -8,40 +8,39 @@ function asciiLower(value: string): string {
 /** Extract handles from prose, never from a fenced block or matched code span. */
 export function handlesIn(body: string): Set<string> {
   const result = new Set<string>();
-  let fence: string | undefined;
+  let fence: { marker: string; quoteDepth: number } | undefined;
   let prose: string[] = [];
   const flush = () => {
     scanProse(prose.join("\n"), result);
     prose = [];
   };
   for (const line of body.split(/\r?\n/)) {
-    // Recognize fences inside simple Markdown quotes as well as top-level ones.
-    const text = line.replace(/^(?: {0,3}>[ \t]?)+/, "");
-    const delimiter = (
-      fence === undefined
-        ? /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?(`{3,}|~{3,})(.*)$/
-        : /^[ \t]*(`{3,}|~{3,})(.*)$/
-    ).exec(text);
-    const marker = delimiter?.[1];
-    const rest = delimiter?.[2] ?? "";
+    const quote = /^(?: {0,3}>[ \t]?)+/.exec(line)?.[0] ?? "";
+    const quoteDepth = [...quote].filter((character) => character === ">").length;
+    const text = line.slice(quote.length);
+    if (fence !== undefined && quoteDepth < fence.quoteDepth) fence = undefined;
     if (fence !== undefined) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(text)?.[1];
       if (
-        marker !== undefined &&
-        marker[0] === fence[0] &&
-        marker.length >= fence.length &&
-        rest.trim() === ""
+        close !== undefined &&
+        close[0] === fence.marker[0] &&
+        close.length >= fence.marker.length
       ) {
         fence = undefined;
       }
       continue;
     }
+    const delimiter = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)]) +)?(`{3,}|~{3,})(.*)$/.exec(text);
+    const marker = delimiter?.[1];
+    const rest = delimiter?.[2] ?? "";
     if (marker !== undefined && (marker[0] !== "`" || !rest.includes("`"))) {
       flush();
-      fence = marker;
-    } else if (text.trim() === "" || /^(?: {4}| {0,3}\t)/.test(text)) {
+      fence = { marker, quoteDepth };
+    } else if (text.trim() === "") {
       flush();
-    } else {
-      prose.push(line);
+    } else if (prose.length > 0 || !/^(?: {4}| {0,3}\t)/.test(text)) {
+      // Indentation cannot open a code block inside an existing paragraph.
+      prose.push(text);
     }
   }
   flush();
@@ -52,6 +51,45 @@ function escaped(text: string, at: number): boolean {
   let slashes = 0;
   while (text[at - slashes - 1] === "\\") slashes++;
   return slashes % 2 === 1;
+}
+
+function emailRanges(text: string): { index: number; end: number; autolink?: true }[] {
+  // Match domains from each actual @, rather than searching an unanchored
+  // local-part expression across a long line with no @.
+  const local = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]/i;
+  const domain =
+    /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/iy;
+  const quotes = new Map<number, number>();
+  for (const quoted of text.matchAll(/"(?:[^"\\\r\n]|\\[^\r\n])+"/g)) {
+    quotes.set(quoted.index + quoted[0].length, quoted.index);
+  }
+  const ranges: { index: number; end: number; autolink?: true }[] = [];
+  for (const at of text.matchAll(/@(?=[a-z0-9])/gi)) {
+    domain.lastIndex = at.index + 1;
+    if (domain.exec(text) === null) continue;
+    const end = domain.lastIndex;
+    const quoted = quotes.get(at.index);
+    if (quoted !== undefined) {
+      ranges.push({ index: quoted, end });
+      continue;
+    }
+    let start = at.index;
+    let hasLetter = false;
+    while (start > 0 && local.test(text[start - 1] ?? "")) {
+      hasLetter ||= /[a-z0-9]/i.test(text[start - 1] ?? "");
+      start--;
+    }
+    if (start === at.index) continue; // A standalone @handle.
+    if (text[start - 1] === "<" && text[end] === ">") {
+      ranges.push({ index: start - 1, end: end + 1, autolink: true });
+    } else if (hasLetter) {
+      // Bare forms with a word-like local part include a@b and a!@b.
+      // Punctuation-only local parts are only special inside autolinks,
+      // so emphasized Markdown such as *@worker* still dispatches.
+      ranges.push({ index: start, end });
+    }
+  }
+  return ranges.sort((a, b) => a.index - b.index);
 }
 
 function scanProse(text: string, result: Set<string>): void {
@@ -66,17 +104,35 @@ function scanProse(text: string, result: Set<string>): void {
     if (end !== undefined && !escaped(text, run.index)) ends.set(run.index, end + length);
     next.set(length, run.index);
   }
+  const ranges = emailRanges(text);
+  let nextRange = 0;
+  let emailEnd = -1;
+  let autolinkEnd = -1;
   const token = /`+|@([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)/gu;
   for (let match = token.exec(text); match !== null; match = token.exec(text)) {
-    if (match[1] === undefined) {
-      token.lastIndex = ends.get(match.index) ?? token.lastIndex;
+    while (nextRange < ranges.length) {
+      const range = ranges[nextRange];
+      if (range === undefined || range.index > match.index) break;
+      emailEnd = Math.max(emailEnd, range.end);
+      if (range.autolink === true) autolinkEnd = Math.max(autolinkEnd, range.end);
+      nextRange++;
+    }
+    if (match[1] === undefined && match.index >= autolinkEnd) {
+      const end = ends.get(match.index);
+      if (end !== undefined) {
+        token.lastIndex = end;
+        continue;
+      }
+    }
+    if (match.index < emailEnd) {
+      token.lastIndex = Math.max(token.lastIndex, emailEnd);
       continue;
     }
-    // Ignore a local part of an email address (including a quoted local part),
-    // escaped literal @ symbols, and handles embedded in larger words.
+    if (match[1] === undefined) continue;
+    // Ignore escaped literal @ symbols and handles embedded in larger words.
     if (
       escaped(text, match.index) ||
-      /[\p{L}\p{M}\p{N}._%+@'"-]$/u.test(text.slice(Math.max(0, match.index - 2), match.index)) ||
+      /[\p{L}\p{M}\p{N}._%+@-]$/u.test(text.slice(Math.max(0, match.index - 2), match.index)) ||
       /^[\p{L}\p{M}\p{N}_-]/u.test(text.slice(token.lastIndex, token.lastIndex + 2))
     ) {
       continue;

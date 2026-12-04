@@ -369,6 +369,27 @@ WITH activity_times AS (
 )
 UPDATE agent_session SET last_activity_at = (SELECT at FROM latest WHERE session_id = agent_session.id);
 `,
+  `
+ALTER TABLE agent_session ADD COLUMN start_observed INTEGER NOT NULL DEFAULT 0;
+UPDATE agent_session SET start_observed = 1 WHERE state <> 'pending';
+
+CREATE TABLE board_dispatch (
+  id TEXT PRIMARY KEY,
+  post_id TEXT NOT NULL,
+  post_event_id TEXT NOT NULL REFERENCES event(id),
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  role_id TEXT NOT NULL,
+  mention_id TEXT REFERENCES mention(id),
+  source TEXT NOT NULL CHECK (source IN ('delegate', 'mention')),
+  recipe TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('reserved', 'sending', 'settled')),
+  outcome TEXT,
+  UNIQUE (post_id, role_id)
+);
+CREATE INDEX board_dispatch_recovery ON board_dispatch(phase, id);
+
+ALTER TABLE issue_pull ADD COLUMN status_basis TEXT;
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

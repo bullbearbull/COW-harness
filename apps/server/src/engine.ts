@@ -37,6 +37,7 @@ import {
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
+import { recoverBoardDispatches } from "./tools/board-dispatch.js";
 import { preparePostMentions } from "./tools/board-post.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
@@ -288,6 +289,21 @@ export class Engine {
     return project;
   }
 
+  get boardCalls() {
+    return {
+      board: this.board,
+      log: this.log,
+      assignments: this.assignments,
+      ids: this.ids,
+      workers: this.#workers,
+      resumeWorker: this.#resumeWorker,
+    };
+  }
+
+  recoverBoardDispatches(): Promise<void> {
+    return recoverBoardDispatches(this.boardCalls);
+  }
+
   preparePostMentions(
     project: ProjectRow,
     issue: IssueRow,
@@ -303,6 +319,7 @@ export class Engine {
         assignments: this.assignments,
         ids: this.ids,
         workers: this.#workers,
+        resumeWorker: this.#resumeWorker,
       },
       project,
       issue,

@@ -6,7 +6,7 @@ import {
   type ThreadId,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
@@ -134,6 +134,28 @@ export class EventLog {
 
   get(id: string): StoredEvent | undefined {
     const row = this.#database.db.select().from(event).where(eq(event.id, id)).get();
+    return row === undefined ? undefined : toStored(row);
+  }
+
+  /** The immutable authoring snapshot used only for recovering its own dispatch. */
+  authoredPost(
+    projectId: string,
+    postId: string,
+    kind: "issue" | "comment",
+  ): StoredEvent | undefined {
+    const path = kind === "issue" ? "$.issue.id" : "$.commentId";
+    const row = this.#database.db
+      .select()
+      .from(event)
+      .where(
+        and(
+          eq(event.projectId, projectId),
+          eq(event.type, `${kind}.created`),
+          sql`json_extract(${event.payload}, ${path}) = ${postId}`,
+        ),
+      )
+      .orderBy(desc(event.seq))
+      .get();
     return row === undefined ? undefined : toStored(row);
   }
 

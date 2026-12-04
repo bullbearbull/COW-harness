@@ -231,7 +231,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const { assigneeId, delegateId, parentId, threadId, ...input } = payload;
     const changeMeta = meta(c, threadId);
     const result = await runBoardPost(
-      engine,
+      engine.boardCalls,
       {
         actorId: changeMeta.actor.id,
         scope: `api.issue.create:${project.id}`,
@@ -266,6 +266,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
           delegate,
         );
         return {
+          postId: mentions.postId,
           provisional: {
             issue: issueView(board.getIssue(created.id) ?? created, project.key),
             ...(delegate === undefined
@@ -274,15 +275,6 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
             ...(mentions.provisional.length === 0
               ? {}
               : { mentionDispatches: mentions.provisional }),
-          },
-          async finish() {
-            const dispatch = await dispatchIssueDelegate(delegate?.call);
-            const mentionDispatches = await mentions.finish(dispatch);
-            return {
-              issue: issueView(board.getIssue(created.id) ?? created, project.key),
-              ...(dispatch === undefined ? {} : { dispatch }),
-              ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }),
-            };
           },
         };
       },
@@ -380,7 +372,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const input = await body(c, NewCommentInput);
     const changeMeta = meta(c, issue.threadId);
     const result = await runBoardPost(
-      engine,
+      engine.boardCalls,
       {
         actorId: changeMeta.actor.id,
         scope: `api.comment.create:${issue.id}`,
@@ -402,15 +394,12 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
           changeMeta,
         );
         return {
+          postId: mentions.postId,
           provisional: {
             comment,
             ...(mentions.provisional.length === 0
               ? {}
               : { mentionDispatches: mentions.provisional }),
-          },
-          async finish() {
-            const mentionDispatches = await mentions.finish();
-            return { comment, ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }) };
           },
         };
       },
