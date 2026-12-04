@@ -219,15 +219,22 @@ export class Workspaces {
     args: string[],
     options?: { maxBuffer?: number; allowTruncated?: boolean },
   ): Promise<GitExecution> {
+    return this.git(issueId, await this.requireWorktree(issueId), args, options);
+  }
+
+  async requireWorktree(
+    issueId: string,
+    message = "The workspace worktree does not exist.",
+  ): Promise<string> {
     const work = this.worktreePath(issueId);
     if (
       !(await this.checkedIssue(issueId)) ||
       !(await exists(work)) ||
       !(await exists(this.homePath(issueId)))
     ) {
-      throw new RunnerError("not_found", "The workspace worktree does not exist.");
+      throw new RunnerError("not_found", message);
     }
-    return this.git(issueId, work, args, options);
+    return work;
   }
 
   async ensureRepo(issueId: string, objectFormat: "sha1" | "sha256"): Promise<string> {
