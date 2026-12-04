@@ -7,9 +7,9 @@ const OMITTED_METADATA =
 const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
 const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
 const INLINE_AUTH =
-  /\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:[^\r\n]*|\b(?:bearer|basic)\s+[^\s<>"'`]+|\b(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|password|passwd|credentials?)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi;
+  /\b(?:authorization|proxy[-_ ]?authorization|cookies?|set[-_ ]?cookie|api[-_ ]?key|access[-_ ]?(?:token|key)|refresh[-_ ]?token|client[-_ ]?secret|private[-_ ]?key|password|passwd|credentials?)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic)\s+[^\s<>"'`]+|[^\s,;]+)|\b(?:bearer|basic)\s+[^\s<>"'`]+/gi;
 
-function stripUrlMetadata(input: string): string {
+function stripUrlMetadata(input: string, mask: (text: string) => string): string {
   try {
     const url = new URL(input);
     // Query, fragments and userinfo may contain credentials of any shape.
@@ -17,6 +17,13 @@ function stripUrlMetadata(input: string): string {
     url.password = "";
     url.search = "";
     url.hash = "";
+    url.pathname = url.pathname
+      .split("/")
+      .map((part) => {
+        const decoded = decodeURIComponent(part);
+        return redactSecrets(mask(decoded)).text === decoded ? part : "<SECRET>";
+      })
+      .join("/");
     return url.href;
   } catch {
     // Do not retain a URL-like token when its credential boundary is unclear.
@@ -28,7 +35,7 @@ function stripUrlMetadata(input: string): string {
 function redact(value: unknown, mask: (text: string) => string, stack: Set<object>): unknown {
   const redactText = (text: string) => {
     const transportSafe = text
-      .replace(URL_TEXT, stripUrlMetadata)
+      .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask))
       .replace(DATA_URL, "<DATA>")
       .replace(INLINE_AUTH, "<SECRET>");
     return redactSecrets(mask(transportSafe)).text;

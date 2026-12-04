@@ -22,6 +22,8 @@ describe("recorded model inputs", () => {
         `Look up https://test-user:${fixtureCredential}@fixture.invalid/docs?signature=small#tiny`,
         "Authorization: Basic low",
         "Password=low",
+        '{"Authorization":"tiny-header","Cookie":"tiny-cookie"}',
+        `https://fixture.invalid/docs/${[...fixtureToken].map((char) => `%${char.charCodeAt(0).toString(16)}`).join("")}`,
       ],
     };
     const mask = (text: string) => text.replaceAll(fixtureCredential, "<SECRET>");
@@ -36,10 +38,16 @@ describe("recorded model inputs", () => {
     expect(a).toEqual(b);
     expect(a.sha).toBe(createHash("sha256").update(a.json).digest("hex"));
     expect(JSON.parse(a.json)).toEqual({
-      messages: ["Look up https://fixture.invalid/docs", "<SECRET>", "<SECRET>"],
+      messages: [
+        "Look up https://fixture.invalid/docs",
+        "<SECRET>",
+        "<SECRET>",
+        '{"<SECRET>,"<SECRET>}',
+        "https://fixture.invalid/docs/%3CSECRET%3E",
+      ],
       properties: { "<SECRET>": "first", "<SECRET>~2": "second" },
     });
-    expect(a.json).not.toMatch(/test-user|local-low|signature|tiny|Basic|ghp_/);
+    expect(a.json).not.toMatch(/test-user|local-low|signature|tiny|Basic|ghp_|%67%68/);
   });
 
   it("records actual prepared messages, system and tool schemas without transport data", async () => {
