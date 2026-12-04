@@ -50,8 +50,16 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Start evidence is durable before this in-process gateway touches a workspace. */
+  durableStartEvents?: true;
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string): Promise<void>;
+  cancel?(sessionId: string, reason: string): Promise<void>;
+  checks?(input: {
+    repo: string;
+    ref: string;
+    profile: string;
+  }): Promise<{ checks: { exitCode: number; outputTail: string }[] }>;
 }
 
 export type {

@@ -112,6 +112,10 @@ export class ModelConnector {
     return Object.hasOwn(this.#entries, name);
   }
 
+  available(name: string): boolean {
+    return this.has(name) && this.#entries[name]?.unavailableReason === undefined;
+  }
+
   supportsEffort(name: string): boolean {
     return this.has(name) && this.#entries[name]?.effort === true;
   }

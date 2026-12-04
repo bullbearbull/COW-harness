@@ -37,6 +37,7 @@ import {
   type WorkerToolName,
   workerToolNames,
 } from "./tools.js";
+import { releaseUnstartedWorker } from "./unstarted.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
@@ -138,6 +139,7 @@ const TERMINAL_RETRY_MS = 100;
 const TIMER_MAX_MS = 2_147_483_647;
 
 export class BuiltinWorkers implements WorkerGateway {
+  readonly durableStartEvents = true;
   readonly #deps: WorkerDeps;
   readonly #runs = new Map<string, Runtime>();
   readonly #waitingPrompts = new Map<string, ModelMessage[]>();
@@ -241,6 +243,28 @@ export class BuiltinWorkers implements WorkerGateway {
       // effects succeeded. Reuse the captured outcome, not this new reason.
       await this.#finish(session, session.terminal.outcome);
       return;
+    }
+    if (session === undefined) {
+      const { board, log } = this.#deps;
+      const issue = board.getIssue(row.issueId);
+      if (
+        issue !== undefined &&
+        releaseUnstartedWorker(
+          board,
+          log,
+          row,
+          {
+            projectId: issue.projectId,
+            threadId: issue.threadId,
+            actor: { kind: "worker", id: row.workerId },
+            trust: "relay",
+          },
+          "canceled",
+        )
+      ) {
+        this.#waitingPrompts.delete(row.id);
+        return;
+      }
     }
     if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
@@ -499,7 +523,26 @@ export class BuiltinWorkers implements WorkerGateway {
       // record the exact call's eventual success without blocking the Worker.
       const confirmation = postSettlement ?? preparation.done.then(discard);
       void confirmation
-        .then(() => this.#event(session, "session.prepare_discarded", { outcome, late: true }))
+        .then(async () => {
+          this.#event(session, "session.prepare_discarded", { outcome, late: true });
+          if (!session.writes || this.#deps.finalizer === undefined) return;
+          await session.finishing?.catch(() => undefined);
+          await withCleanupDeadline(
+            this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
+            new ToolFailure("timeout", "The late Worker finalization did not finish in time."),
+            async (signal) => {
+              const finalizer = this.#deps.finalizer;
+              if (finalizer === undefined) return;
+              await finalizer.finalize(
+                session.row.id,
+                outcome === "canceled" ? "canceled" : "error",
+                { preparationDiscarded: true, signal, deferRelease: true },
+              );
+              signal.throwIfAborted();
+              this.#deps.board.finalizeSession(session.row.id, this.#meta(session));
+            },
+          );
+        })
         .catch(() => {
           console.error("Could not confirm a late Worker preparation discard.");
         });
@@ -805,7 +848,10 @@ export class BuiltinWorkers implements WorkerGateway {
       throw new RepairCleanupFailure();
     }
     if (retainOnly) return "retain_only";
-    if (failure !== undefined) throw failure.cause;
+    if (failure !== undefined) {
+      board.updateFinish(session.row.id, { retainOnly: true });
+      throw failure.cause;
+    }
     return undefined;
   }
 
@@ -1012,6 +1058,17 @@ export class BuiltinWorkers implements WorkerGateway {
           {
             type: "error",
             body: "Publication refused: the push URL does not match the repository host. Checked changes were retained.",
+          },
+          "error",
+        );
+      } else if (verified?.verificationRejected || verified?.correctionFailed) {
+        this.#emit(
+          session,
+          {
+            type: "error",
+            body: verified.verificationRejected
+              ? "Git verification limits were exceeded; unverified work was not published."
+              : "The Worker correction failed; checked changes, if any, were retained without publication.",
           },
           "error",
         );

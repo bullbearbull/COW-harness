@@ -1,4 +1,4 @@
-import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
+import { AliasTable, MessageEnvelope, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
@@ -93,4 +93,18 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
       turn({ ...entry });
     },
   });
+  if (trigger.line.type === "message.decision.answer") {
+    const parsed = MessageEnvelope.safeParse(trigger.line.payload);
+    if (parsed.success && parsed.data.kind === "decision.answer") {
+      deps.log.append({
+        projectId,
+        threadId,
+        actor,
+        trust: "relay",
+        type: "decision.answer_processed",
+        payload: { decisionId: parsed.data.body.decisionId },
+        causedBy: triggerEventId,
+      });
+    }
+  }
 }

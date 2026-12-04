@@ -52,6 +52,7 @@ describe("a request from chat to a Worker", () => {
       models: {
         coordinator: { model: coordinator.model },
         orchestrator: { model: orchestrator.model, price: { inputPerMTok: 3, outputPerMTok: 15 } },
+        "test-model": { model: scriptedModel([]).model },
       },
     });
 

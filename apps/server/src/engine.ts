@@ -6,6 +6,7 @@ import {
   RoleSpec,
   ToolError,
 } from "@cow-harness/protocol";
+import { recoverDecisionOutbox } from "./agents/decision-outbox.js";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
 import {
@@ -45,6 +46,7 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import { recoverInterruptedDispatches } from "./workers/unstarted.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -144,6 +146,7 @@ export class Engine {
             systemActorId: this.system.id,
             git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
           });
+    recoverInterruptedDispatches(this.board, this.log, this.system.id);
     this.#recovery =
       finish?.recover().catch(() => {
         console.error("Worker finalization recovery remains pending.");
@@ -183,6 +186,7 @@ export class Engine {
         board: this.board,
         messages: this.messages,
         assignments: this.assignments,
+        modelAvailable: (name) => this.connector.available(name),
         ids: this.ids,
         systemActorId: this.system.id,
         workers,
@@ -201,8 +205,14 @@ export class Engine {
       maxSteps: options.maxSteps ?? 8,
     };
     this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
+    const router = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20);
+    const detachRouter = router.attach(this.log);
+    recoverDecisionOutbox(
+      this.board,
       this.log,
+      router,
+      this.system.id,
+      options.external !== undefined,
     );
     const detachRecovery =
       finish === undefined
@@ -298,6 +308,7 @@ export class Engine {
         board: this.board,
         log: this.log,
         assignments: this.assignments,
+        modelAvailable: (name) => this.connector.available(name),
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,

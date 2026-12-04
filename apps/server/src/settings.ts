@@ -28,6 +28,8 @@ export const ProjectSettings = z.looseObject({
   repo: z.string().min(1).optional(),
   repoUrl: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** Name of a runner-managed, preconfigured project check profile. */
+  checkProfile: z.string().min(1).optional(),
   /** Programs and optional argument prefixes allowed for Worker commands. */
   workerCommands: z
     .array(

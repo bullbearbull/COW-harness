@@ -63,6 +63,7 @@ const Plan = z.strictObject({
   resetHead: z.string().nullable(),
   unpushedSha: z.string().nullable(),
   consume: z.boolean(),
+  verificationRejected: z.literal("limit").optional(),
   resetSource: z.enum(["candidate", "reset"]).optional(),
   remoteConflict: z.boolean().optional(),
   publicationRefused: z.literal("repository_mismatch").optional(),
@@ -141,12 +142,6 @@ export class WorkerFinalizer {
       const task = Promise.resolve()
         .then(() =>
           withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (signal) => {
-            for (const checkpoint of checkpoints) {
-              if (board.getSession(checkpoint)?.issueId === id) {
-                signal.throwIfAborted();
-                await this.cleanupReleasedSession(checkpoint, signal);
-              }
-            }
             for (const { session, finish } of sessions) {
               if (session.issueId === id) {
                 signal.throwIfAborted();
@@ -161,7 +156,16 @@ export class WorkerFinalizer {
             }
             signal.throwIfAborted();
             await this.cleanupClosed(id, signal);
-          }),
+          }).then(() =>
+            withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (signal) => {
+              for (const checkpoint of checkpoints) {
+                if (board.getSession(checkpoint)?.issueId === id) {
+                  signal.throwIfAborted();
+                  await this.cleanupReleasedSession(checkpoint, signal);
+                }
+              }
+            }),
+          ),
         )
         .catch((error: unknown) => this.#issueRecoveryFailure(id, error))
         .finally(() => this.#recovering.delete(id));
@@ -226,20 +230,28 @@ export class WorkerFinalizer {
         ...(prepare === undefined && started?.beforePrepare ? { preparationNotStarted: true } : {}),
         ...(finish === null && outcome === "error" ? { retainOnly: true } : {}),
         ...(prepare?.phase === "session.prepare_discarded" ? { preparationDiscarded: true } : {}),
+        ...(started?.beforePrepare && prepare === undefined ? { preparationNotStarted: true } : {}),
       });
       signal.throwIfAborted();
-      if (
-        session.state !== "canceled" &&
-        session.state !== "complete" &&
-        session.state !== "error"
-      ) {
-        const target = this.#target(session.id);
-        const state = result.publicationRefused
-          ? "error"
-          : outcome === "done"
-            ? "complete"
-            : outcome;
-        log.transaction(() => {
+      log.transaction(() => {
+        if (result.unpushedRef !== undefined && result.headSha === null) {
+          const target = this.#target(session.id);
+          this.#activity(target, "recovery_retained", [
+            "Recovered checked changes were preserved locally without publication.",
+          ]);
+        }
+        if (
+          session.state !== "canceled" &&
+          session.state !== "complete" &&
+          session.state !== "error"
+        ) {
+          const target = this.#target(session.id);
+          const state =
+            result.publicationRefused || result.verificationRejected || result.correctionFailed
+              ? "error"
+              : outcome === "done"
+                ? "complete"
+                : outcome;
           const activity = Activity.parse({
             id: this.#deps.ids.next("acv"),
             sessionId: session.id,
@@ -275,8 +287,8 @@ export class WorkerFinalizer {
             payload: { ...activity },
           });
           board.setSessionState(session.id, state, this.#meta(target));
-        });
-      }
+        }
+      });
     } catch (error) {
       signal.throwIfAborted();
       this.#eventForSession(session, "session.finalize_failed", {
@@ -333,6 +345,10 @@ export class WorkerFinalizer {
         headSha: target.row.headSha,
         filesChanged: plan.success ? plan.data.filesChanged : [],
         ...(start.rejected ? { rejected: true } : {}),
+        ...(plan.success && plan.data.verificationRejected ? { verificationRejected: true } : {}),
+        ...(start.outcome === "done" && start.retainOnly && !plan.data?.verificationRejected
+          ? { correctionFailed: true }
+          : {}),
         ...(plan.success && plan.data.remoteConflict ? { remoteConflict: true } : {}),
         ...(plan.success && plan.data.publicationRefused
           ? { publicationRefused: plan.data.publicationRefused }
@@ -391,13 +407,41 @@ export class WorkerFinalizer {
             consume: false,
           };
         } else {
-          plan = await this.#plan(target, start, remote, baseSha, control);
+          try {
+            plan = await this.#plan(target, start, remote, baseSha, control);
+          } catch (error) {
+            if (!(error instanceof VerificationLimit)) throw error;
+            control.signal?.throwIfAborted();
+            // A verification limit is not an authorization to publish unchecked work.
+            // Release only after the runner confirms removal of this preparation's artifacts.
+            plan = {
+              headSha: null,
+              filesChanged: [],
+              resetHead: null,
+              unpushedSha: null,
+              consume: false,
+              verificationRejected: "limit",
+            };
+            log.transaction(() => {
+              board.updateFinish(id, { plan: { ...plan }, retainOnly: true, rejected: true });
+              this.#event(target, "session.verification_rejected", { code: "limit" });
+              this.#activity(target, "verification_rejected", [
+                "Git verification limits were exceeded; unverified work was not published.",
+              ]);
+            });
+          }
         }
       }
       control.signal?.throwIfAborted();
       board.updateFinish(id, { plan: { ...plan } });
     }
 
+    if (plan.verificationRejected) {
+      // Keep the rejected plan durable before cleanup so a restart between
+      // cleanup and release does not need to inspect the removed workspace.
+      await workspace.discardPreparation(target.row.id);
+      control.signal?.throwIfAborted();
+    }
     if (plan.resetHead !== null) {
       const persistent = board.beginFinish(id, outcome);
       const reset = plan.resetSource === "candidate" ? target.candidate : target.reset;
@@ -486,6 +530,10 @@ export class WorkerFinalizer {
       headSha: plan.headSha,
       filesChanged: plan.filesChanged,
       ...(board.getFinish(id)?.rejected ? { rejected: true } : {}),
+      ...(plan.verificationRejected ? { verificationRejected: true } : {}),
+      ...(outcome === "done" && board.getFinish(id)?.retainOnly && !plan.verificationRejected
+        ? { correctionFailed: true }
+        : {}),
       ...(plan.remoteConflict ? { remoteConflict: true } : {}),
       ...(plan.publicationRefused ? { publicationRefused: plan.publicationRefused } : {}),
       ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
@@ -639,21 +687,23 @@ export class WorkerFinalizer {
           consume: false,
         };
       }
-      const bundle = await workspace.bundle(target.row.id, target.branch);
+      const bundle = await verification(() => workspace.bundle(target.row.id, target.branch));
       control.signal?.throwIfAborted();
-      const quarantine = await git.inspect({
-        projectId: target.project.id,
-        sessionId: target.row.id,
-        branch: target.branch,
-        from: base,
-        head: state.head,
-        bundle,
-      });
+      const quarantine = await verification(() =>
+        git.inspect({
+          projectId: target.project.id,
+          sessionId: target.row.id,
+          branch: target.branch,
+          from: base,
+          head: state.head,
+          bundle,
+        }),
+      );
       let instruction: string | undefined;
       try {
         control.signal?.throwIfAborted();
         let accepted = base;
-        for (const sha of await quarantine.commits()) {
+        for (const sha of await verification(() => quarantine.commits())) {
           control.signal?.throwIfAborted();
           const commit = await quarantine.scan(sha);
           control.signal?.throwIfAborted();
@@ -877,6 +927,7 @@ export class WorkerFinalizer {
     } catch (error) {
       control.signal?.throwIfAborted();
       if (error instanceof RepairCleanupFailure) throw error;
+      retainOnly = true;
       this.#activity(target, "repair_stopped", [
         "The Worker did not finish the requested correction.",
       ]);
@@ -972,13 +1023,17 @@ export class WorkerFinalizer {
       target.issue.threadId === null ? undefined : board.getThread(target.issue.threadId);
     if (
       messages !== undefined &&
-      thread !== undefined &&
-      (action === "commit_rejected" || action === "push_deferred")
+      ((thread !== undefined && (action === "commit_rejected" || action === "push_deferred")) ||
+        action === "recovery_retained" ||
+        action === "verification_rejected")
     ) {
-      for (const to of [
-        { kind: "orchestrator" as const, id: thread.orchestratorId },
+      const recipients = [
+        ...(thread === undefined
+          ? []
+          : [{ kind: "orchestrator" as const, id: thread.orchestratorId }]),
         { kind: "human" as const, id: target.project.ownerId },
-      ]) {
+      ];
+      for (const to of recipients) {
         messages.post({
           ...this.#meta(target),
           from: this.#meta(target).actor,
@@ -989,6 +1044,19 @@ export class WorkerFinalizer {
         });
       }
     }
+  }
+}
+
+class VerificationLimit extends Error {}
+
+async function verification<T>(check: () => Promise<T>): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    if (error instanceof ToolFailure && error.error.code === "limit") {
+      throw new VerificationLimit(error.error.message);
+    }
+    throw error;
   }
 }
 

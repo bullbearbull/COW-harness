@@ -151,6 +151,14 @@ describe("HTTP API", () => {
           local: false,
           effort: false,
         },
+        ...["test-model", "test-model-small"].map((name) => ({
+          name,
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          effort: false,
+        })),
       ],
     });
     const initial = await get(path);

@@ -1,0 +1,312 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ManualClock } from "../src/clock.js";
+import { Engine, type EngineOptions } from "../src/engine.js";
+import { effectKey } from "../src/repositories/tools.js";
+import { prepareWorkerCall } from "../src/tools/worker-dispatch.js";
+import {
+  counterRandom,
+  FakeRepo,
+  FakeWorkers,
+  fails,
+  ok,
+  openThread,
+  scriptedModel,
+  setup,
+} from "./helpers.js";
+
+const dirs: string[] = [];
+const open: Engine[] = [];
+
+afterEach(async () => {
+  for (const engine of open.splice(0)) engine.close();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+function close(engine: Engine) {
+  open.splice(open.indexOf(engine), 1);
+  engine.close();
+}
+
+async function durable() {
+  const dir = await mkdtemp(join(tmpdir(), "cow-lifecycle-"));
+  dirs.push(dir);
+  const model = scriptedModel([]).model;
+  const worker = new FakeWorkers();
+  const repo = new FakeRepo();
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const options: EngineOptions = {
+    databasePath: join(dir, "cow.sqlite"),
+    models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+    defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    workers: worker,
+    repo,
+    clock,
+    random: counterRandom(),
+  };
+  const state = setup(options);
+  open.push(state.engine);
+  return { ...state, options, worker, repo, model };
+}
+
+describe("worker lifecycle recovery", () => {
+  it("releases an immediate reservation lost before dispatch after recreating the engine", async () => {
+    const f = await durable();
+    const { thread } = await openThread(f);
+    await f.engine.idle();
+    const project = f.engine.board.getProject(f.projectId);
+    const issue = f.engine.board.createIssue(
+      { projectId: f.projectId, threadId: thread.id, title: "Fixture" },
+      {
+        actor: { kind: "human", id: f.ownerId },
+        trust: "principal",
+        threadId: thread.id,
+      },
+    );
+    if (project === undefined) throw new Error("project missing");
+    const reserve = () =>
+      prepareWorkerCall(
+        {
+          board: f.engine.board,
+          log: f.engine.log,
+          ids: f.engine.ids,
+          workers: f.worker,
+          assignments: f.engine.assignments,
+          modelAvailable: () => true,
+        },
+        project,
+        issue,
+        { role: "worker", directive: "Fixture directive." },
+        {
+          actor: { kind: "human", id: f.ownerId },
+          trust: "principal",
+          threadId: thread.id,
+        },
+        "worker_call",
+      );
+    reserve(); // crash before post-commit callback
+    const row = f.engine.board.listSessions(issue.id)[0];
+    if (row === undefined) throw new Error("reservation missing");
+    close(f.engine);
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    expect(next.board.getSession(row.id)).toMatchObject({
+      state: "error",
+      finalizedAt: expect.any(String),
+    });
+    expect(next.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
+    expect(f.worker.started).toEqual([]);
+    close(next);
+    const later = new Engine(f.options);
+    open.push(later);
+    await later.idle();
+    expect(later.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
+  });
+
+  it("keeps an ambiguous dispatch lease after crash and refuses an unverified cancellation", async () => {
+    const f = await durable();
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Fixture" });
+    const spawned = await ok(f, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      directive: "Fixture.",
+      reason: "Tests.",
+    });
+    expect(
+      (await fails(f, call, "worker_cancel", { sessionId: spawned.sessionId, reason: "Stop." }))
+        .code,
+    ).toBe("upstream");
+    close(f.engine);
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    expect(next.board.getSession(String(spawned.sessionId))).toMatchObject({
+      state: "pending",
+      finalizedAt: null,
+    });
+    expect(next.log.list({ types: ["session.unstarted_released"] })).toHaveLength(0);
+  });
+
+  it("blocks unavailable configured Worker models before accepting directive or reserving branch", async () => {
+    const model = scriptedModel([]).model;
+    const f = setup({
+      models: {
+        coordinator: { model },
+        orchestrator: { model },
+        "test-model": { model, unavailableReason: "missing_api_key" },
+      },
+    });
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Fixture" });
+    const error = await fails(f, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      branchSlug: "approved",
+      directive: "Fixture.",
+      reason: "Tests.",
+    });
+    expect(error).toMatchObject({
+      code: "upstream",
+      message: expect.stringContaining("model is unavailable"),
+    });
+    expect(f.engine.board.listSessions(String(issue.id))).toEqual([]);
+    expect(f.engine.board.getIssue(String(issue.id))).toMatchObject({
+      branch: null,
+      delegateId: null,
+    });
+    expect(
+      f.engine.log.list({
+        types: ["session.dispatch_reserved", "activity.created", "comment.created"],
+      }),
+    ).toHaveLength(0);
+    expect(f.workers.started).toEqual([]);
+  });
+
+  it("cancels an unstarted queue entry and scopes prompting", async () => {
+    const f = setup();
+    open.push(f.engine);
+    const { call } = await openThread(f);
+    const other = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Fixture" });
+    const issueId = String(issue.id);
+    const change = { actor: call.agent, trust: "relay" as const, threadId: call.threadId };
+    const queued = f.engine.board.createSession(
+      {
+        issueId,
+        workerId: f.workerId,
+        roleId: "worker",
+        model: "test-model",
+        effort: "medium",
+        trigger: "worker_call",
+        directiveCommentId: null,
+        state: "pending",
+        writes: true,
+        branch: "cow/lifecycle",
+      },
+      change,
+    );
+    expect(
+      (
+        await fails(f, other.call, "worker_prompt", {
+          sessionId: queued.id,
+          text: "Not your session.",
+        })
+      ).code,
+    ).toBe("forbidden");
+    await ok(f, call, "worker_prompt", { sessionId: queued.id, text: "Same thread." });
+    expect(f.workers.prompted).toEqual([{ sessionId: queued.id, text: "Same thread." }]);
+    expect(
+      await ok(f, call, "worker_cancel", { sessionId: queued.id, reason: "No longer needed." }),
+    ).toMatchObject({ state: "canceled" });
+    expect(f.engine.board.getSession(queued.id)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+    });
+    expect(f.engine.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
+  });
+
+  it("runs only configured checks against the project and a ref owned by the thread", async () => {
+    const fake = new FakeWorkers();
+    const checks = vi.fn(async () => ({ checks: [{ exitCode: 1, outputTail: "verifying..." }] }));
+    const base = setup({ workers: Object.assign(fake, { checks }) });
+    open.push(base.engine);
+    const project = base.engine.createProject({
+      key: "CHECKS",
+      name: "Checks",
+      ownerId: base.ownerId,
+      settings: { repo: "acme/app", checkProfile: "verify" },
+    });
+    const result = { ...base, projectId: project.id };
+    const { call } = await openThread(result);
+    const input = { repo: "acme/app", ref: "main", profile: "verify" };
+    expect((await fails(result, call, "checks_run", { ...input, ref: "cow/not-owned" })).code).toBe(
+      "forbidden",
+    );
+    expect(
+      (await fails(result, call, "checks_run", { ...input, profile: "unconfigured" })).code,
+    ).toBe("forbidden");
+    expect(checks).not.toHaveBeenCalled();
+    expect(await ok(result, call, "checks_run", input)).toEqual({
+      checks: [{ exitCode: 1, outputTail: "verifying..." }],
+    });
+    expect(checks).toHaveBeenCalledExactlyOnceWith(input);
+  });
+});
+
+describe("decision answer outbox", () => {
+  async function unansweredMove(mode: "resume" | "invalid" | "claimed") {
+    const f = await durable();
+    const { call, thread } = await openThread(f);
+    await f.engine.idle();
+    const card = await ok(f, call, "decision_request", {
+      question: "Merge the reviewed branch?",
+      options: [
+        { label: "Merge", consequence: "Merge the pinned review.", executes: true },
+        { label: "Wait", consequence: "Leave it open." },
+      ],
+      recommended: 0,
+      action: {
+        type: "pr.merge",
+        repo: "acme/app",
+        pr: 1,
+        headSha: "a".repeat(40),
+        method: "squash",
+      },
+    });
+    const id = String(card.decisionId);
+    // Simulate the interruption exactly after the principal answer committed and before a model move.
+    const deprive = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
+    const answer = f.engine.answerDecision(id, f.ownerId, 0);
+    deprive.mockRestore();
+    if (mode === "invalid") f.engine.board.setThreadStatus(thread.id, "stopped");
+    if (mode === "claimed")
+      f.engine.board.claimExternal(effectKey("decision", id), "unknown attempt");
+    const before = f.model.doGenerateCalls.length;
+    close(f.engine);
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    return { ...f, id, answer, next, before };
+  }
+
+  it("replays one unanswered model move after restart, then never replays the settled outbox item", async () => {
+    const f = await unansweredMove("resume");
+    expect(f.model.doGenerateCalls).toHaveLength(f.before + 1);
+    expect(f.next.log.list({ types: ["decision.answer_processed"] })[0]?.line.causedBy).toBe(
+      f.answer.id,
+    );
+    close(f.next);
+    const third = new Engine(f.options);
+    open.push(third);
+    await third.idle();
+    expect(f.model.doGenerateCalls).toHaveLength(f.before + 1);
+    expect(f.repo.merged).toEqual([]);
+  });
+
+  it("retires an unexecutable merge with an audit record without touching the host", async () => {
+    const f = await unansweredMove("invalid");
+    expect(f.next.board.getDecision(f.id)).toMatchObject({ status: "withdrawn", chosen: 0 });
+    expect(f.next.log.list({ types: ["decision.retired"] })[0]?.line.payload).toEqual({
+      decisionId: f.id,
+      reason: "thread_closed",
+    });
+    expect(f.model.doGenerateCalls).toHaveLength(f.before);
+    expect(f.repo.merged).toEqual([]);
+  });
+
+  it("never replays or retires an uncertain external claim", async () => {
+    const f = await unansweredMove("claimed");
+    expect(f.next.board.getDecision(f.id)).toMatchObject({ status: "answered" });
+    expect(
+      f.next.log.list({ types: ["decision.retired", "decision.answer_processed"] }),
+    ).toHaveLength(0);
+    expect(f.model.doGenerateCalls).toHaveLength(f.before);
+    expect(f.repo.merged).toEqual([]);
+  });
+});

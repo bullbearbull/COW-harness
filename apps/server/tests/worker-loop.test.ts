@@ -620,13 +620,13 @@ describe("BuiltinWorkers", () => {
 
     prep.open();
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.workspace.order).toEqual(["discard:pending", "discard:checkout"]);
+    expect(f.workspace.order).toEqual(["discard:pending", "discard:checkout", "finalize:canceled"]);
     expect(f.workspace.preparedCheckout).toBe(false);
     expect(f.matching("session.canceled")).toHaveLength(1);
     expect(f.matching("session.prepare_discarded").map(({ payload }) => payload)).toEqual([
       expect.objectContaining({ sessionId: f.row.id, outcome: "canceled", late: true }),
     ]);
-    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.rowNow()?.finalizedAt).not.toBeNull();
     expect(model.doGenerateCalls).toHaveLength(0);
   });
 
@@ -725,12 +725,13 @@ describe("BuiltinWorkers", () => {
     prep.open();
     await vi.advanceTimersByTimeAsync(0);
     expect(calls).toBe(2);
-    expect(f.workspace.order).toEqual(["discard:checkout"]);
+    expect(f.workspace.order).toEqual(["discard:checkout", "finalize:error"]);
     expect(f.workspace.preparedCheckout).toBe(false);
     firstDiscard.open();
     await vi.advanceTimersByTimeAsync(0);
     expect(f.workspace.preparedCheckout).toBe(false);
     expect(f.state()).toBe("error");
+    expect(f.rowNow()?.finalizedAt).not.toBeNull();
     expect(model.doGenerateCalls).toHaveLength(0);
   });
 

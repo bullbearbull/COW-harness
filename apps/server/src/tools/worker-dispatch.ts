@@ -51,6 +51,7 @@ interface WorkerCallDeps {
   board: Board;
   log: EventLog;
   assignments: ModelAssignments;
+  modelAvailable: (model: string) => boolean;
   ids: IdGenerator;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
@@ -228,6 +229,13 @@ export function prepareWorkerCall(
     };
   }
 
+  if (!deps.modelAvailable(plan.model)) {
+    throw new ToolFailure(
+      "upstream",
+      "The selected Worker model is unavailable. Check its configuration and credentials.",
+    );
+  }
+
   const writes = spec.writesBranch;
   // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
   const branch = writes
@@ -276,6 +284,14 @@ export function prepareWorkerCall(
       },
       changeMeta,
     );
+    if (plan.wait === null) {
+      log.append({
+        ...changeMeta,
+        projectId: row.id,
+        type: "session.dispatch_reserved",
+        payload: { issueId: issue.id, sessionId: opened.id },
+      });
+    }
     return opened;
   });
 
@@ -288,6 +304,19 @@ export function prepareWorkerCall(
           writes && branch !== null && deps.resumeWorker !== undefined
             ? await boundedResume(deps.resumeWorker, row, issue, branch)
             : undefined;
+        if (board.getSession(session.id)?.state !== "pending") {
+          throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
+        }
+        log.append({
+          ...changeMeta,
+          projectId: row.id,
+          type: "session.dispatching",
+          payload: {
+            issueId: issue.id,
+            sessionId: session.id,
+            external: deps.workers.durableStartEvents !== true,
+          },
+        });
         dispatched = true;
         await deps.workers.start({
           sessionId: session.id,
@@ -309,6 +338,7 @@ export function prepareWorkerCall(
         try {
           if (rejected) {
             log.transaction(() => {
+              if (board.getSession(session.id)?.state !== "pending") return;
               board.setSessionState(session.id, "error", sessionMeta);
               if (writes) board.finalizeSession(session.id, sessionMeta);
             });

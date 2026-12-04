@@ -52,6 +52,7 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import { releaseUnstartedWorker } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
@@ -78,6 +79,7 @@ export interface HandlerDeps {
   board: Board;
   messages: Messages;
   assignments: ModelAssignments;
+  modelAvailable: (model: string) => boolean;
   ids: IdGenerator;
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
@@ -148,6 +150,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       );
     }
     return row;
+  }
+
+  function ownSession(sessionId: string, call: ToolCall) {
+    ownThread(call);
+    const session = board.getSession(sessionId);
+    if (session === undefined) throw notFound("The Worker session");
+    ownIssue(session.issueId, call);
+    return session;
   }
 
   function ownDecision(decisionId: string, call: ToolCall): DecisionRow {
@@ -690,9 +700,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const limit = spec.limits.maxConcurrent;
         const detail = worker.disabled
           ? "The role is disabled."
-          : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
-            ? `All ${limit} session slots are in use; a new call waits for one to end.`
-            : undefined;
+          : !deps.modelAvailable(assignment.model)
+            ? "The selected Worker model is unavailable."
+            : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
+              ? `All ${limit} session slots are in use; a new call waits for one to end.`
+              : undefined;
         roles.push({
           role,
           displayName: spec.displayName,
@@ -720,6 +732,73 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         meta(call),
         "worker_call",
       )();
+    },
+
+    worker_prompt: async (input, call) => {
+      const session = ownSession(input.sessionId, call);
+      await deps.workerReady?.(session.issueId);
+      ownSession(input.sessionId, call);
+      if (input.text.trim() === "")
+        throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
+      if (!OPEN_SESSION_STATES.some((state) => state === board.getSession(session.id)?.state)) {
+        throw new ToolFailure("conflict", "The Worker session is closed.");
+      }
+      await deps.workers.prompt(session.id, input.text);
+      return { sessionId: session.id };
+    },
+
+    worker_cancel: async (input, call) => {
+      let session = ownSession(input.sessionId, call);
+      await deps.workerReady?.(session.issueId);
+      session = ownSession(input.sessionId, call);
+      if (session.state === "canceled") return { sessionId: session.id, state: session.state };
+      if (deps.workers.cancel !== undefined) {
+        await deps.workers.cancel(session.id, input.reason);
+      } else if (
+        !releaseUnstartedWorker(
+          board,
+          log,
+          session,
+          {
+            ...meta(call),
+            projectId: call.projectId,
+          },
+          "canceled",
+        )
+      ) {
+        throw new ToolFailure("upstream", "The Worker runner cannot cancel this session.");
+      }
+      return { sessionId: session.id, state: board.getSession(session.id)?.state ?? session.state };
+    },
+
+    checks_run: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      if (deps.workers.checks === undefined) {
+        throw new ToolFailure("upstream", "The Worker runner does not support on-demand checks.");
+      }
+      const config = projectSettings(row);
+      if (config.checkProfile !== input.profile) {
+        throw new ToolFailure("forbidden", "The check profile is not configured for this project.");
+      }
+      const issue = board.issueOfBranch(input.ref);
+      if (
+        input.ref !== (config.baseBranch ?? "main") &&
+        (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
+      ) {
+        throw new ToolFailure(
+          "forbidden",
+          "The ref is not the project base or a branch owned by this thread.",
+        );
+      }
+      const checked = await deps.workers.checks({ repo, ref: input.ref, profile: input.profile });
+      return {
+        checks: checked.checks.map(({ exitCode, outputTail }) => ({
+          exitCode,
+          outputTail: maskValue(outputTail.slice(-4000)),
+        })),
+      };
     },
 
     repo_branch_verify: async (input, call) => {

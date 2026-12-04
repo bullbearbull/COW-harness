@@ -186,6 +186,8 @@ describe("board HTTP API", () => {
         "issue.updated",
         "session.created",
         "activity.created",
+        "session.dispatch_reserved",
+        "session.dispatching",
       ],
       {
         title: "Add filters",
