@@ -365,12 +365,44 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
       expect(next, type).toBeGreaterThan(after);
       after = next;
     }
-    expect(
-      log.find((line) => line.type === "message.chat.message" && line.actor.kind === "coordinator")
-        ?.payload,
-    ).toMatchObject({
-      body: { text: "The inspected fixture PR was merged after approval." },
+    const summaryText = "The inspected fixture PR was merged after approval.";
+    const summary = log[after];
+    const previous = log[after - 1];
+    expect(summary).toMatchObject({
+      actor: { kind: "coordinator" },
+      payload: { body: { text: summaryText } },
     });
+    if (!summary || !previous) throw new Error("Expected committed summary and resume cursor.");
+
+    // Coordinator chat is a project event, not an Orchestrator thread message.
+    // Resume from the preceding committed event so the next SSE frame is deterministic.
+    const response = await api.request(`${base}/events`, {
+      headers: { ...AUTH, "Last-Event-ID": previous.id },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toContain("text/event-stream");
+    if (!response.body) throw new Error("Missing project event stream.");
+    const reader = response.body.getReader();
+    try {
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (!buffer.includes("\n\n")) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("Project stream closed before the summary.");
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+      const [frame] = buffer.split("\n\n");
+      const data = frame?.split("\n").find((line) => line.startsWith("data: "));
+      if (!data) throw new Error("Missing data in the project summary event.");
+      expect(JSON.parse(data.slice(6))).toMatchObject({
+        id: summary.id,
+        type: "message.chat.message",
+        actor: { kind: "coordinator" },
+        payload: { body: { text: summaryText } },
+      });
+    } finally {
+      await reader.cancel();
+    }
     const boundaryChecks = log.filter((line) => line.type === "policy.boundary_checked");
     expect(boundaryChecks).toEqual(
       expect.arrayContaining([
