@@ -1,3 +1,5 @@
+import { isIPv4 } from "node:net";
+
 export type AdapterProtocol = "anthropic" | "openai-compatible";
 
 export interface AdapterCapabilities {
@@ -86,4 +88,20 @@ export function providerBaseURL(value: string | undefined): URL | undefined {
   } catch {
     return undefined;
   }
+}
+
+export const KEY_TRANSPORT_ERROR = "API keys require HTTPS or a loopback address.";
+
+/** Restrict cleartext credentials to loopback hosts without resolving DNS. */
+export function permitsProviderKey(url: URL): boolean {
+  if (url.protocol === "https:") return true;
+  if (url.protocol !== "http:") return false;
+
+  const host = url.hostname;
+  return (
+    host === "localhost" ||
+    host === "localhost." ||
+    host === "[::1]" ||
+    (isIPv4(host) && host.startsWith("127."))
+  );
 }

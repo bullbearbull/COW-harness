@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { jsonSchema, type ToolSet, tool } from "ai";
+import { generateText, jsonSchema, type ToolSet, tool } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { ADAPTERS } from "../src/models/adapters.js";
@@ -254,6 +254,28 @@ describe("model configuration", () => {
     );
   });
 
+  it.each(["COW_OWNER_TOKEN", "COW_RUNNER_TOKEN", "cow_owner_token"])(
+    "rejects internal credential variable %s before reading it",
+    (apiKeyEnv) => {
+      const config = {
+        adapter: "anthropic",
+        modelId: "fixture",
+        apiKeyEnv,
+      };
+      expect(ModelConfig.safeParse(config).success).toBe(false);
+
+      const env = {};
+      const read = vi.fn(() => FIXTURE_AUTH);
+      Object.defineProperty(env, apiKeyEnv, { get: read });
+      const fetch = vi.fn();
+      expect(() => modelCatalog({ fixture: config }, { env, fetch })).toThrow(
+        new Error("apiKeyEnv must refer to a dedicated model key."),
+      );
+      expect(read).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
   it("continues accepting both legacy provider layouts without inline credentials", () => {
     const configs = ModelCatalogConfig.parse({
       ant: { provider: "anthropic", model: "fixture-anthropic" },
@@ -277,6 +299,96 @@ describe("model configuration", () => {
         .success,
     ).toBe(false);
   });
+});
+
+describe("credential transport", () => {
+  const transportError = "API keys require HTTPS or a loopback address.";
+
+  it.each(["http://models.example.test/v1", "http://localhost.example.test/v1"])(
+    "rejects keyed discovery over non-loopback HTTP (%s) before fetching",
+    async (baseURL) => {
+      const fetch = vi.fn();
+      await expect(
+        discoverModels("ollama", baseURL, { fetch, apiKey: FIXTURE_AUTH }),
+      ).rejects.toMatchObject({ error: { code: "invalid_input", message: transportError } });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects keyed generation over non-loopback HTTP before fetching", () => {
+    const fetch = vi.fn();
+    const config = ModelConfig.parse({
+      adapter: "openai-compatible",
+      modelId: "fixture",
+      apiKeyEnv: AUTH_ENV,
+      baseURL: "http://models.example.test/v1",
+    });
+    expect(() =>
+      modelCatalog({ fixture: config }, { env: { [AUTH_ENV]: FIXTURE_AUTH }, fetch }),
+    ).toThrow(new Error(transportError));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("also rejects insecure legacy Anthropic base URL overrides", () => {
+    const fetch = vi.fn();
+    const config = ModelConfig.parse({ provider: "anthropic", model: "fixture" });
+    const env = {
+      ANTHROPIC_API_KEY: FIXTURE_AUTH,
+      ANTHROPIC_BASE_URL: "http://models.example.test/v1",
+    };
+    expect(() => modelCatalog({ fixture: config }, { env, fetch })).toThrow(
+      new Error(transportError),
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { baseURL: "http://localhost:11434/v1", keyed: false },
+    { baseURL: "http://localhost:11434/v1", keyed: true },
+    { baseURL: "http://127.0.0.2:11434/v1", keyed: true },
+    { baseURL: "http://[::1]:11434/v1", keyed: true },
+    { baseURL: "https://models.example.test/v1", keyed: true },
+  ])(
+    "keeps discovery and generation on $baseURL available (keyed=$keyed)",
+    async ({ baseURL, keyed }) => {
+      const headerNames = keyed ? ["authorization"] : [];
+      const replay = replayFetch("ollama", [
+        { path: "/v1/models", headerNames, reply: "models" },
+        { path: "/v1/chat/completions", headerNames, model: "fixture-ollama", reply: "text" },
+      ]);
+      const request: typeof fetch = async (input, init) => {
+        const req = new Request(input, init);
+        expect(new URL(req.url).origin).toBe(new URL(baseURL).origin);
+        if (keyed) expect(req.redirect).toBe("error");
+        return replay.fetch(input, init);
+      };
+      await expect(
+        discoverModels("ollama", baseURL, {
+          fetch: request,
+          ...(keyed ? { apiKey: FIXTURE_AUTH } : {}),
+        }),
+      ).resolves.toEqual(["fixture-ollama"]);
+
+      const config = ModelConfig.parse({
+        adapter: "ollama",
+        modelId: "fixture-ollama",
+        baseURL,
+        ...(keyed ? { apiKeyEnv: AUTH_ENV } : {}),
+      });
+      const { fixture } = modelCatalog(
+        { fixture: config },
+        {
+          env: { [AUTH_ENV]: FIXTURE_AUTH },
+          fetch: request,
+        },
+      );
+      if (fixture === undefined) throw new Error("Missing fixture model.");
+      await expect(generateText({ model: fixture.model, prompt: "Reply." })).resolves.toMatchObject(
+        { text: "A short reply." },
+      );
+      replay.assertDone();
+    },
+  );
 });
 
 describe("model discovery failure", () => {

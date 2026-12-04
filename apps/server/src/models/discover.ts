@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { ToolFailure } from "../tools/errors.js";
-import { getAdapter, providerBaseURL } from "./adapters.js";
+import {
+  getAdapter,
+  KEY_TRANSPORT_ERROR,
+  permitsProviderKey,
+  providerBaseURL,
+} from "./adapters.js";
 
 const ModelList = z.object({ data: z.array(z.object({ id: z.string().min(1) })) });
 
@@ -18,9 +23,17 @@ export async function discoverModels(
 ): Promise<string[]> {
   const adapter = getAdapter(adapterId);
   const base = providerBaseURL(baseURL ?? adapter?.defaultBaseURL);
+  const unavailable = () =>
+    new ToolFailure("upstream", `Could not list models at ${base?.host ?? "the configured host"}.`);
+  if (adapter === undefined || base === undefined) throw unavailable();
+
+  const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
+  if (endpoint === null) throw unavailable();
+  if (apiKey !== undefined && !permitsProviderKey(endpoint)) {
+    throw new ToolFailure("invalid_input", KEY_TRANSPORT_ERROR);
+  }
+
   try {
-    if (adapter === undefined || base === undefined) throw new Error("invalid model endpoint");
-    const endpoint = new URL(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
     const headers = new Headers({ Accept: "application/json" });
     if (apiKey !== undefined) headers.set("Authorization", `Bearer ${apiKey}`);
     if (adapter.protocol === "anthropic") headers.set("anthropic-version", "2026-10-21");
@@ -35,9 +48,6 @@ export async function discoverModels(
     const list = ModelList.parse(await response.json());
     return list.data.map(({ id }) => id);
   } catch {
-    throw new ToolFailure(
-      "upstream",
-      `Could not list models at ${base?.host ?? "the configured host"}.`,
-    );
+    throw unavailable();
   }
 }

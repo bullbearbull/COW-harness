@@ -8,6 +8,18 @@ import { MergeMethod, RoleSpec } from "@cow-harness/protocol";
 import { z } from "zod";
 import type { ActorRow, ProjectRow } from "./board.js";
 
+// Service settings that supply internal credentials, never model-provider keys.
+const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
+  "COW_OWNER_TOKEN",
+  "COW_RUNNER_TOKEN",
+  // Register repository-host credential names here when its environment binding is added.
+]);
+
+export function isReservedServerSecretEnv(name: string): boolean {
+  // Environment names on Windows are case-insensitive.
+  return RESERVED_SERVER_SECRET_ENVS.has(name.toUpperCase());
+}
+
 const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
 
 /** 05 §1 `project.settings`: the parts the engine core reads. Other keys are kept as they are. */

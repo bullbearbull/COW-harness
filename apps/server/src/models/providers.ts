@@ -2,7 +2,13 @@ import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
-import { getAdapter, providerBaseURL } from "./adapters.js";
+import { isReservedServerSecretEnv } from "../settings.js";
+import {
+  getAdapter,
+  KEY_TRANSPORT_ERROR,
+  permitsProviderKey,
+  providerBaseURL,
+} from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
@@ -14,7 +20,11 @@ const Price = z.strictObject({
 });
 
 const BaseURL = z.url().refine((value) => providerBaseURL(value) !== undefined);
-const ApiKeyEnv = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const RESERVED_KEY_ERROR = "apiKeyEnv must refer to a dedicated model key.";
+const ApiKeyEnv = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  .refine((name) => !isReservedServerSecretEnv(name), RESERVED_KEY_ERROR);
 const Options = {
   baseURL: BaseURL.optional(),
   apiKeyEnv: ApiKeyEnv.optional(),
@@ -71,6 +81,9 @@ function modelEntry(
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
+  if (keyEnv !== undefined && isReservedServerSecretEnv(keyEnv)) {
+    throw new Error(RESERVED_KEY_ERROR);
+  }
   const apiKey =
     keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
@@ -82,9 +95,17 @@ function modelEntry(
     "provider" in config && config.provider === "anthropic" ? env.ANTHROPIC_BASE_URL : undefined;
   const base = providerBaseURL(config.baseURL ?? legacyBaseURL ?? adapter.defaultBaseURL);
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
+  if (apiKey && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
+
   const baseURL = base.href.replace(/\/$/, "");
   const providerFetch: typeof fetch | undefined = apiKey
-    ? (input, init) => (customFetch ?? fetch)(input, { ...init, redirect: "error" })
+    ? (input, init) => {
+        const destination = URL.parse(input instanceof Request ? input.url : input);
+        if (destination === null || !permitsProviderKey(destination)) {
+          throw new Error(KEY_TRANSPORT_ERROR);
+        }
+        return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
+      }
     : customFetch;
   const transport = {
     baseURL,
