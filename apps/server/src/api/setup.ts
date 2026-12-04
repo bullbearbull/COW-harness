@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
+import { getAdapter } from "../models/adapters.js";
 import type { ProviderCredentialStatus } from "../models/providers.js";
 import type { RepoHost } from "../ports.js";
 import { isReservedServerSecretEnv } from "../settings.js";
@@ -67,7 +68,25 @@ function credentialSummary(options: SetupOptions): ProviderCredentialStatus[] {
           ({ envName }) =>
             /^[A-Za-z_][A-Za-z0-9_]*$/.test(envName) && !isReservedServerSecretEnv(envName),
         )
-        .map(({ envName, present }) => [envName, { envName, present: present === true }]),
+        .map(({ envName, present, plan }) => {
+          const preset = plan === undefined ? undefined : getAdapter(plan.id)?.plan;
+          return [
+            envName,
+            {
+              envName,
+              present: present === true,
+              ...(preset === undefined || plan === undefined
+                ? {}
+                : {
+                    plan: {
+                      id: preset.id,
+                      termsURL: preset.termsURL,
+                      enabled: plan.enabled === true,
+                    },
+                  }),
+            },
+          ];
+        }),
     ).values(),
   ].sort((a, b) => a.envName.localeCompare(b.envName));
 }
