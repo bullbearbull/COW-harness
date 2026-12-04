@@ -1,0 +1,350 @@
+// Commands that can run arbitrary code (such as node or pnpm) give a Worker
+// control within the runner container. Deploy it without model or repository
+// keys and with networking closed by default. The token limits requests
+// from other containers; it does not provide isolation inside this container.
+import { createHash, timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
+import { type CommandRule, startCommand } from "./commands.js";
+import { RunnerError, type RunnerErrorCode } from "./errors.js";
+import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
+import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
+import type { ProcessTracker } from "./processes.js";
+import type { Workspaces } from "./workspaces.js";
+
+export interface RunnerHandlerOptions {
+  workspaces: Workspaces;
+  tracker: ProcessTracker;
+  token: string;
+  commandPath?: string;
+}
+
+const TOOLS = [
+  "read_file",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "list_dir",
+  "search_code",
+  "run_command",
+  "git_status",
+  "git_diff",
+  "git_commit",
+  "git_log",
+] as const;
+export type RunnerTool = (typeof TOOLS)[number];
+const tools = new Set<string>(TOOLS);
+
+const paths = new Set([
+  "/v1/health",
+  "/v1/repos/ensure",
+  "/v1/workspaces/prepare",
+  "/v1/workspaces/status",
+  "/v1/workspaces/discard",
+  "/v1/workspaces/reset",
+  "/v1/workspaces/commits",
+  "/v1/workspaces/remove",
+  "/v1/sessions/stop",
+]);
+
+const statusFor: Record<RunnerErrorCode, number> = {
+  invalid_input: 400,
+  not_found: 404,
+  forbidden: 403,
+  conflict: 409,
+  limit: 413,
+  timeout: 504,
+  upstream: 502,
+};
+const bodyLimit = 2 * 1024 * 1024;
+const sessionPattern = /^ses_[0-9A-Za-z]{1,64}$/u;
+
+type Fields = Record<string, unknown>;
+
+function invalid(): never {
+  throw new RunnerError("invalid_input", "The request body is invalid.");
+}
+
+function fields(input: unknown): Fields {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return invalid();
+  return input as Fields;
+}
+
+function requiredString(value: unknown): string {
+  return typeof value === "string" ? value : invalid();
+}
+
+function optionalString(value: unknown): string | undefined {
+  return value === undefined ? undefined : requiredString(value);
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return value === undefined || typeof value === "number" ? value : invalid();
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  return value === undefined || typeof value === "boolean" ? value : invalid();
+}
+
+function strings(value: unknown): string[] {
+  if (!Array.isArray(value)) return invalid();
+  return value.map(requiredString);
+}
+
+function optionalStrings(value: unknown): string[] | undefined {
+  return value === undefined ? undefined : strings(value);
+}
+
+function sessionId(value: unknown): string {
+  if (typeof value !== "string" || !sessionPattern.test(value)) return invalid();
+  return value;
+}
+
+function commandRules(value: unknown): CommandRule[] {
+  if (!Array.isArray(value)) return invalid();
+  return value.map((item: unknown) => {
+    const rule = fields(item);
+    const program = requiredString(rule.program);
+    if (!program) return invalid();
+    return { program, argsPrefix: optionalStrings(rule.argsPrefix) };
+  });
+}
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+function tooLarge(): never {
+  throw new RunnerError("limit", "The request body exceeds 2 MiB.");
+}
+
+async function readBody(req: IncomingMessage): Promise<Fields> {
+  const rawLength = req.headers["content-length"];
+  if (rawLength !== undefined && Number(rawLength) > bodyLimit) return tooLarge();
+  const contentType = req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+  if (contentType !== "application/json") return invalid();
+
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  // Keep the socket usable long enough to send a 413 when a chunked body
+  // exceeds the limit. The error response closes it instead of draining it.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buffer: Buffer = chunk;
+    bytes += buffer.length;
+    if (bytes > bodyLimit) return tooLarge();
+    chunks.push(buffer);
+  }
+
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes));
+    return fields(JSON.parse(text));
+  } catch {
+    return invalid();
+  }
+}
+
+function send(res: ServerResponse, status: number, body: unknown) {
+  if (res.destroyed) return;
+  const json = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(json);
+}
+
+export function createRunnerHandler({
+  workspaces,
+  tracker,
+  token,
+  commandPath,
+}: RunnerHandlerOptions): RequestListener {
+  const expectedToken = digest(token);
+  const queues = new Map<string, Promise<unknown>>();
+  const removing = new Set<string>();
+
+  function requireNotRemoving(issueId: string) {
+    if (removing.has(issueId)) {
+      throw new RunnerError("conflict", "The workspace is being removed.");
+    }
+  }
+
+  function queue<T>(issueId: string, action: () => Promise<T>): Promise<T> {
+    const next = (queues.get(issueId) ?? Promise.resolve()).then(action, action);
+    queues.set(issueId, next);
+    return next.finally(() => {
+      if (queues.get(issueId) === next) queues.delete(issueId);
+    });
+  }
+
+  async function callTool(tool: RunnerTool, issueId: string, data: Fields) {
+    const session = sessionId(data.sessionId);
+    const input = fields(data.input);
+    requireNotRemoving(issueId);
+    if (tool === "run_command") {
+      // Serialize admission and spawn, but let removal stop a running command
+      // without holding the issue queue until natural exit.
+      const { completion } = await queue(issueId, async () => {
+        requireNotRemoving(issueId);
+        const worktree = await workspaces.requireWorktree(
+          issueId,
+          "The workspace is not prepared.",
+        );
+        return startCommand(
+          { sessionId: session, worktree, home: workspaces.homePath(issueId), tracker },
+          { allow: commandRules(data.allow), path: commandPath },
+          {
+            argv: strings(input.argv),
+            cwd: optionalString(input.cwd),
+            timeoutMs: optionalNumber(input.timeoutMs),
+          },
+        );
+      });
+      return { result: await completion };
+    }
+    const perform = async () => {
+      const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
+      switch (tool) {
+        case "read_file":
+          return readFile(work, {
+            path: requiredString(input.path),
+            startLine: optionalNumber(input.startLine),
+            endLine: optionalNumber(input.endLine),
+          });
+        case "write_file":
+          return writeFile(work, {
+            path: requiredString(input.path),
+            content: requiredString(input.content),
+          });
+        case "edit_file":
+          return editFile(work, {
+            path: requiredString(input.path),
+            oldText: requiredString(input.oldText),
+            newText: requiredString(input.newText),
+          });
+        case "delete_file":
+          await deleteFile(work, { path: requiredString(input.path) });
+          return null;
+        case "list_dir":
+          return listDir(work, { path: optionalString(input.path) });
+        case "search_code":
+          return searchCode(work, {
+            query: requiredString(input.query),
+            regex: optionalBoolean(input.regex),
+            caseSensitive: optionalBoolean(input.caseSensitive),
+            path: optionalString(input.path),
+            maxResults: optionalNumber(input.maxResults),
+          });
+        case "git_status":
+          return gitStatus(workspaces, issueId);
+        case "git_diff":
+          return gitDiff(workspaces, issueId, {
+            staged: optionalBoolean(input.staged),
+            paths: optionalStrings(input.paths),
+          });
+        case "git_commit":
+          return gitCommit(workspaces, issueId, {
+            message: requiredString(input.message),
+            paths: optionalStrings(input.paths),
+          });
+        case "git_log":
+          return gitLog(workspaces, issueId, { max: optionalNumber(input.max) });
+      }
+    };
+    // Admitted file and Git operations finish before removal can enter this queue.
+    const result = await queue(issueId, perform);
+    return { result };
+  }
+
+  async function dispatch(path: string, data: Fields, tool?: RunnerTool): Promise<unknown> {
+    const issueId = requiredString(data.issueId);
+    // Validate the identifier before using it as a queue key.
+    const work = workspaces.worktreePath(issueId);
+    if (tool !== undefined) return callTool(tool, issueId, data);
+    switch (path) {
+      case "/v1/repos/ensure": {
+        const format = data.objectFormat;
+        if (format !== "sha1" && format !== "sha256") return invalid();
+        return queue(issueId, async () => ({ path: await workspaces.ensureRepo(issueId, format) }));
+      }
+      case "/v1/workspaces/prepare": {
+        const branch = requiredString(data.branch);
+        const start = requiredString(data.start);
+        return queue(issueId, () => workspaces.prepareBranch({ issueId, branch, start }));
+      }
+      case "/v1/workspaces/status":
+        return queue(issueId, () => workspaces.status(issueId));
+      case "/v1/workspaces/discard":
+        return queue(issueId, async () => ({ paths: await workspaces.discardChanges(issueId) }));
+      case "/v1/workspaces/reset": {
+        const sha = requiredString(data.sha);
+        return queue(issueId, async () => {
+          await workspaces.resetBranch(issueId, sha);
+          return {};
+        });
+      }
+      case "/v1/workspaces/commits": {
+        const base = requiredString(data.base);
+        return queue(issueId, async () => ({
+          commits: await workspaces.commitsSince(issueId, base),
+        }));
+      }
+      case "/v1/workspaces/remove":
+        requireNotRemoving(issueId);
+        removing.add(issueId);
+        return queue(issueId, async () => {
+          await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId));
+          await workspaces.remove(issueId);
+          return {};
+        }).finally(() => {
+          removing.delete(issueId);
+        });
+      case "/v1/sessions/stop": {
+        const session = sessionId(data.sessionId);
+        return queue(issueId, () => tracker.stopAll(session, work));
+      }
+      default:
+        throw new RunnerError("not_found", "The route does not exist.");
+    }
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const path = req.url?.split("?", 1)[0] ?? "";
+    const toolName = path.startsWith("/v1/tools/") ? path.slice("/v1/tools/".length) : "";
+    const tool = tools.has(toolName) ? (toolName as RunnerTool) : undefined;
+    const known = paths.has(path) || tool !== undefined;
+    // Log only service-owned paths or a fixed marker. An unknown request target
+    // can contain arbitrary caller data, including credentials.
+    const logPath = known ? path : "(unknown route)";
+    let status: number | undefined;
+    try {
+      if (path === "/v1/health" && req.method === "GET") {
+        send(res, 200, { ok: true });
+        return;
+      }
+      const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
+      if (!timingSafeEqual(digest(authorization ?? ""), expectedToken) || !authorization) {
+        status = 401;
+        throw new RunnerError("forbidden", "The runner token is missing or invalid.");
+      }
+      if (!known) throw new RunnerError("not_found", "The route does not exist.");
+      if (req.method !== "POST" || path === "/v1/health") {
+        status = 405;
+        res.setHeader("allow", path === "/v1/health" ? "GET" : "POST");
+        throw new RunnerError("invalid_input", "The request method is not supported.");
+      }
+      send(res, 200, await dispatch(path, await readBody(req), tool));
+    } catch (error) {
+      const failure =
+        error instanceof RunnerError
+          ? error
+          : new RunnerError("upstream", "Internal runner error.");
+      const code = failure.error.code;
+      process.stderr.write(`${logPath} ${code}\n`);
+      if (!req.complete && !res.headersSent) res.setHeader("connection", "close");
+      send(res, status ?? (error instanceof RunnerError ? statusFor[code] : 500), {
+        error: failure.error,
+      });
+    }
+  }
+
+  return (req, res) => {
+    void handle(req, res);
+  };
+}
