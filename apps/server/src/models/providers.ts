@@ -57,6 +57,22 @@ export const ModelConfig = z.union([AdapterModelConfig, LegacyModelConfig]);
 export type ModelConfig = z.infer<typeof ModelConfig>;
 export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConfig);
 
+/** Legacy generic endpoints remain local only when they have no named key. */
+export function isLocalModelConfig(config: ModelConfig): boolean {
+  if ("adapter" in config) return getAdapter(config.adapter)?.local === true;
+  return config.provider === "openai-compatible" && config.apiKeyEnv === undefined;
+}
+
+/** Only a configured, nonblank environment value belongs in a provider header. */
+export function readModelApiKey(
+  name: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  if (name === undefined) return undefined;
+  if (isReservedServerSecretEnv(name)) throw new Error(RESERVED_KEY_ERROR);
+  return Object.hasOwn(env, name) ? env[name]?.trim() || undefined : undefined;
+}
+
 interface CatalogOptions {
   env?: Readonly<Record<string, string | undefined>>;
   fetch?: typeof fetch;
@@ -82,15 +98,11 @@ function modelEntry(
   validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
-  const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
+  const local = isLocalModelConfig(config);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
-  if (keyEnv !== undefined && isReservedServerSecretEnv(keyEnv)) {
-    throw new Error(RESERVED_KEY_ERROR);
-  }
-  const apiKey =
-    keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
+  const apiKey = readModelApiKey(keyEnv, env);
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
-  if (keyEnv !== undefined && !apiKey && (!local || config.apiKeyEnv !== undefined)) {
+  if (!local && !apiKey) {
     throw new Error(`Model "${name}" needs the environment variable ${keyEnv}.`);
   }
 
