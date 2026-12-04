@@ -131,13 +131,20 @@ function findNames(
     if (name.length === 0) continue;
     const asciiOnly = ASCII_NAME.test(name);
     const pattern = new RegExp(escapeRegExp(name), "giu");
-    for (const match of text.matchAll(pattern)) {
-      const start = match.index ?? 0;
+    // A rejected match restarts one character after its start, so an occurrence
+    // that sits inside a longer word does not hide a later valid occurrence.
+    for (;;) {
+      const match = pattern.exec(text);
+      if (match === null) break;
+      const start = match.index;
       const end = start + match[0].length;
       if (asciiOnly) {
         const before = start === 0 ? "" : (text[start - 1] ?? "");
         const after = end >= text.length ? "" : (text[end] ?? "");
-        if (LATIN_ALNUM.test(before) || LATIN_ALNUM.test(after)) continue;
+        if (LATIN_ALNUM.test(before) || LATIN_ALNUM.test(after)) {
+          pattern.lastIndex = start + 1;
+          continue;
+        }
       }
       findings.push({ category, start, end, line: 1 });
     }

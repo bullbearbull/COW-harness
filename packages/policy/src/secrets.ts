@@ -200,6 +200,25 @@ function isHighEntropy(value: string): boolean {
   );
 }
 
+/** The sub-ranges of `range` that no range in `covered` overlaps. */
+function uncoveredRanges(range: Range, covered: readonly Range[]): Range[] {
+  let gaps: Range[] = [{ start: range.start, end: range.end }];
+  for (const block of covered) {
+    if (block.end <= block.start) continue;
+    const next: Range[] = [];
+    for (const gap of gaps) {
+      if (block.end <= gap.start || block.start >= gap.end) {
+        next.push(gap);
+        continue;
+      }
+      if (gap.start < block.start) next.push({ start: gap.start, end: block.start });
+      if (block.end < gap.end) next.push({ start: block.end, end: gap.end });
+    }
+    gaps = next;
+  }
+  return gaps.filter((gap) => gap.end > gap.start);
+}
+
 function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[] {
   const findings: SecretFinding[] = [];
   const urlPaths = urlPieces(text);
@@ -209,11 +228,14 @@ function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[]
     const end = start + match[0].length;
 
     for (const candidate of entropyCandidates(start, end, urlPaths)) {
-      if (claimed.some((finding) => overlaps(candidate, finding))) continue;
-      if (findings.some((finding) => overlaps(candidate, finding))) continue;
-      const value = text.slice(candidate.start, candidate.end);
-      if (!isHighEntropy(value)) continue;
-      findings.push({ kind: "high_entropy", ...candidate, line: 1 });
+      // A known-format finding may cover only part of the candidate: judge each
+      // uncovered sub-range on its own so a high-entropy tail is still caught.
+      for (const range of uncoveredRanges(candidate, claimed)) {
+        if (findings.some((finding) => overlaps(range, finding))) continue;
+        const value = text.slice(range.start, range.end);
+        if (!isHighEntropy(value)) continue;
+        findings.push({ kind: "high_entropy", ...range, line: 1 });
+      }
     }
   }
   return findings;

@@ -219,3 +219,41 @@ describe("scanSecrets ordering and redaction", () => {
     expect(serialized).not.toContain(GITHUB_TOKEN);
   });
 });
+
+describe("scanSecrets partial overlap with a known format", () => {
+  // biome-ignore-start lint/style/useTemplate: concatenation keeps each fake value out of plain text.
+  const tail = "Tq6wE9rT3yU7iO1pA5sDgH8jK0mN2";
+  const head = "Zx7Lm2Np8Qr4St6Uv0WaYb3Cd5Ef7G";
+  // biome-ignore-end lint/style/useTemplate: end of fake values.
+
+  it("redacts a high-entropy tail that follows an AWS key", () => {
+    const text = AWS_KEY + tail;
+    const result = redactSecrets(text);
+    // Touching findings stay separate spans, so each gets its own marker.
+    expect(result.text).toBe("<SECRET><SECRET>");
+    expect(result.text).not.toContain(tail);
+    const entropy = result.findings.find((finding) => finding.kind === "high_entropy");
+    expect(entropy?.start).toBe(AWS_KEY.length);
+    expect(entropy?.end).toBe(text.length);
+    expect(text.slice(entropy?.start, entropy?.end)).toBe(tail);
+  });
+
+  it("redacts a high-entropy head that comes right before an AWS key", () => {
+    const text = head + AWS_KEY;
+    const result = redactSecrets(text);
+    expect(result.text).toBe("<SECRET><SECRET>");
+    expect(result.text).not.toContain(head);
+    const entropy = result.findings.find((finding) => finding.kind === "high_entropy");
+    expect(entropy?.start).toBe(0);
+    expect(entropy?.end).toBe(head.length);
+    expect(text.slice(entropy?.start, entropy?.end)).toBe(head);
+  });
+
+  it("adds no extra finding when the leftover sub-range is too short or not random", () => {
+    const text = AWS_KEY + "_backup";
+    const findings = scanSecrets(text);
+    expect(findings.map((finding) => finding.kind)).toEqual(["aws_access_key"]);
+    expect(findings[0]?.start).toBe(0);
+    expect(findings[0]?.end).toBe(AWS_KEY.length);
+  });
+});

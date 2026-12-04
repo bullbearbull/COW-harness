@@ -316,6 +316,26 @@ describe("detector", () => {
   it("is not called when no detector is given", () => {
     expect(categories("Kimberl welcomes you", config())).toEqual([]);
   });
+
+  it("finds a name that follows a rejected in-word occurrence", () => {
+    const cfg = config({ internalNames: ["Bora Bora"], personNames: [] });
+    const result = checkBoundary("xBora Bora Bora", "pr_body", cfg);
+    if (result.ok) throw new Error("expected a denial");
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]).toMatchObject({ category: "internal_name", start: 6, end: 15 });
+  });
+
+  it("still rejects a standalone listed name", () => {
+    const cfg = config({ internalNames: ["Bora Bora"], personNames: [] });
+    const result = checkBoundary("Bora Bora", "pr_body", cfg);
+    if (result.ok) throw new Error("expected a denial");
+    expect(result.findings[0]).toMatchObject({ category: "internal_name", start: 0, end: 9 });
+  });
+
+  it("does not report a name that only occurs inside a longer word", () => {
+    const cfg = config({ internalNames: ["Bora Bora"], personNames: [] });
+    expect(categories("xBora Borax", cfg)).toEqual([]);
+  });
 });
 
 describe("kind, snippets and message", () => {
