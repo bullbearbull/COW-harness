@@ -1,6 +1,7 @@
 import { type FormEvent, useState } from "react";
 import type { CatalogModel, HarnessMode, ProviderAdapterSummary } from "../../api/models";
 import { errorMessage } from "../MessageForm";
+import { PlanNotice } from "./PlanNotice";
 
 const MODES = ["pure_harness", "small_coordinator"] as const;
 const LABELS: Record<HarnessMode, string> = {
@@ -134,35 +135,56 @@ export function ProviderAdapters({ adapters }: { adapters: readonly ProviderAdap
             </tr>
           </thead>
           <tbody>
-            {adapters.map(({ id, kind, localOrigins, defaultLocalOrigin, credentialEnvNames }) => (
-              <tr key={id}>
-                <th scope="row">{id}</th>
-                <td>{kind === "local" ? "Local serving" : "Pay-as-you-go API"}</td>
-                <td>
-                  {localOrigins.map((origin) => (
-                    <div key={origin}>
-                      <code>{origin}</code>
-                    </div>
-                  ))}
-                  {localOrigins.length === 0 &&
-                    (defaultLocalOrigin === undefined ? (
-                      "—"
-                    ) : (
-                      <>
-                        Default: <code>{defaultLocalOrigin}</code>
-                      </>
+            {adapters.map(
+              ({ id, kind, localOrigins, defaultLocalOrigin, credentialEnvNames, plan }) => (
+                <tr key={id}>
+                  <th scope="row">{id}</th>
+                  <td>
+                    {kind === "local"
+                      ? "Local serving"
+                      : kind === "subscription_plan"
+                        ? "Subscription plan"
+                        : "Pay-as-you-go API"}
+                    {plan === undefined ? null : (
+                      <div>
+                        <p>{plan.enabled ? "Preset enabled" : "Preset disabled"}</p>
+                        <PlanNotice
+                          model={{
+                            plan,
+                            ...(plan.enabled
+                              ? {}
+                              : { unavailableReason: "plan_preset_disabled" as const }),
+                          }}
+                        />
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    {localOrigins.map((origin) => (
+                      <div key={origin}>
+                        <code>{origin}</code>
+                      </div>
                     ))}
-                </td>
-                <td>
-                  {credentialEnvNames.map((name) => (
-                    <div key={name}>
-                      <code>{name}</code>
-                    </div>
-                  ))}
-                  {credentialEnvNames.length === 0 && "—"}
-                </td>
-              </tr>
-            ))}
+                    {localOrigins.length === 0 &&
+                      (defaultLocalOrigin === undefined ? (
+                        "—"
+                      ) : (
+                        <>
+                          Default: <code>{defaultLocalOrigin}</code>
+                        </>
+                      ))}
+                  </td>
+                  <td>
+                    {credentialEnvNames.map((name) => (
+                      <div key={name}>
+                        <code>{name}</code>
+                      </div>
+                    ))}
+                    {credentialEnvNames.length === 0 && "—"}
+                  </td>
+                </tr>
+              ),
+            )}
           </tbody>
         </table>
       </div>

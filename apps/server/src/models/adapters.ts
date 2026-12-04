@@ -1,6 +1,8 @@
 import { isIPv4 } from "node:net";
 import { PAYGO_ADAPTERS, type PaygoProvider } from "./paygo.js";
 
+import { PLAN_ADAPTERS, type PlanPreset } from "./plans.js";
+
 export type AdapterProtocol = "anthropic" | "openai-compatible";
 
 export interface AdapterCapabilities {
@@ -15,6 +17,7 @@ export interface ProviderAdapter {
   protocol: AdapterProtocol;
   local: boolean;
   paygo?: PaygoProvider;
+  plan?: PlanPreset;
   defaultBaseURL?: string;
   apiKeyEnv?: string;
   capabilities: AdapterCapabilities;
@@ -68,6 +71,7 @@ export const ADAPTERS: Readonly<Record<string, ProviderAdapter>> = {
   mlx: local("mlx", 8080, false, false),
   sglang: local("sglang", 30000, false),
   ...PAYGO_ADAPTERS,
+  ...PLAN_ADAPTERS,
 };
 
 export function getAdapter(id: string): ProviderAdapter | undefined {

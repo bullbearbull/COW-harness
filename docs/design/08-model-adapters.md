@@ -28,7 +28,7 @@ llama.cpp의 최신 공식 서버 기본 포트는 `9931`이다. 예전 빌드�
 | StepFun `stepfun`, `stepfun-anthropic` | `https://api.stepfun.ai/v1/chat/completions`, `https://api.stepfun.ai/v1/messages` | 둘 다 Bearer, `STEPFUN_API_KEY` | [`/v1/models`](https://platform.stepfun.ai/docs/en/api-reference/models/list)는 Bearer로 `stepfun`에서만 조회한다. Messages 전용 목록은 명세에 없다. [Chat](https://platform.stepfun.ai/docs/en/api-reference/chat/chat-completion-create) · [Messages](https://platform.stepfun.ai/docs/en/api-reference/chat/messages-create) |
 | QwenCloud `qwencloud`, `qwencloud-anthropic` | `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1/chat/completions`, `https://ap-southeast-1.maas.qwencloudapi.com/apps/anthropic/v1/messages` | 싱가포르 키 `QWENCLOUD_API_KEY`, Chat은 Bearer, Messages는 `x-api-key` | [Chat](https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/deepseek-harness)과 [Messages](https://docs.qwencloud.com/api-reference/chat/anthropic) 모두 목록 API를 제공하지 않는다. [리전과 PAYGO 주소](https://docs.qwencloud.com/developer-guides/getting-started/regions) |
 
-표에 있는 키 환경 변수에는 공급자가 발급한 **Standard/PAYGO 키만** 넣는다. 같은 주소에서 다른 과금 방식을 받을 수 있는 MiniMax와 Z.AI Messages도 있다. COW는 주소와 변수 이름을 고정할 뿐, 키의 접두사나 문자열로 종류·과금 방식을 추정하거나 검증하지 않는다. **구독 플랜 주소는 공급자가 서버 사용을 허가하기 전까지 넣지 않음.** 이 프리셋들은 중국 본토 주소도 제공하지 않는다.
+표에 있는 키 환경 변수에는 공급자가 발급한 **Standard/PAYGO 키만** 넣는다. 같은 주소에서 다른 과금 방식을 받을 수 있는 MiniMax와 Z.AI Messages도 있다. COW는 주소와 변수 이름을 고정할 뿐, 키의 접두사나 문자열로 종류·과금 방식을 추정하거나 검증하지 않는다. 아래 구독 플랜 설정은 종량제와 별개다. 두 종류 모두 중국 본토 주소를 제공하지 않는다.
 
 ### 모델별 기능과 추론 단계
 
@@ -57,6 +57,28 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 | QwenCloud | HTTP 401/403, `InvalidApiKey`·`invalid_api_key` | HTTP 429, `Throttling.RateQuota`·`Throttling.AllocationQuota` | `Arrearage`·`isv.OUT_OF_SERVICE`는 잔액 문제, `insufficient_quota`는 사용 한도, `context_length_exceeded`는 입력 초과. [공식 오류표](https://docs.qwencloud.com/api-reference/preparation/error-messages) |
 
 키가 없으면 환경 변수 이름만 알려주고 요청하지 않는다. 모델 목록 조회와 생성에서 분류된 오류는 실제 HTTP 상태와 정리된 안내 문구를 남긴다. 응답 본문이 64 KiB를 넘으면 별도 분류를 건너뛰고 원래 응답을 그대로 처리한다. 잔액·할당량·입력 문제는 자동 재시도하지 않는다. 키나 공급자의 원문 오류 본문을 정규화된 오류에 실어 보내지 않는다. 스트리밍 도중에는 공급자가 보고한 완료 이유를 사용하며 HTTP 오류 코드가 없는 이벤트에 잔액·한도 상태를 추정하지 않는다.
+
+## 구독 플랜 사용 시 주의
+
+아래 값은 국제 서비스의 문서상 주소와 모델이다. 한국에서 특정 계정으로 가입·호출할 수 있다고 확인한 것은 아니다. 플랜은 서버에서 기본적으로 사용할 수 없으며 키만 넣는 것으로 허용되지 않는다. 공급자가 **해당 서버 사용 방식을 명시적으로 허용**한 경우에만 운영자가 `COW_PLAN_PRESETS_ENABLED`에 해당 프리셋 기본 id를 넣는다. 이 변수는 공급자 허가를 대체하지 않는다. 약관 준수와 사용 책임은 운영자에게 있다. 예: `COW_PLAN_PRESETS_ENABLED=zai-coding-plan,minimax-m-plan`. 서버를 재시작해야 적용된다. 알 수 없는 ID, `-anthropic` 접미사, 비어 있지 않은 목록의 빈 항목이 있으면 시작을 거부한다. 서버는 활성화된 플랜마다 경고를 한 번 남긴다. 꺼진 모델 호출은 네트워크 요청 전에 `plan_preset_disabled`로 거부한다. **무인 서버·자동화·공용 서비스에는 종량제(PAYGO)를 권장한다.**
+
+표는 SDK Base URL이다. Chat은 `/chat/completions`, Messages는 `/messages`를 붙인다. 모든 기본 id에는 같은 구독 키를 쓰는 `-anthropic` 변형이 있다. 주소와 키 변수 이름은 바꿀 수 없다.
+
+| 프리셋 | Chat / Messages Base URL | 구독 키와 채팅 모델 | 사용량과 오류 |
+| --- | --- | --- | --- |
+| `zai-coding-plan` | `https://api.z.ai/api/coding/paas/v4` / `https://api.z.ai/api/anthropic/v1` | `ZAI_CODING_PLAN_API_KEY`. `glm-5.4`, `glm-5.3`, `glm-5.3-flash`. [키와 주소](https://docs.z.ai/devpack/notice/api-key-management) | [5시간·주간](https://docs.z.ai/devpack/overview). [오류표](https://docs.z.ai/api-reference/api-code)의 알려진 HTTP 429 사용 한도 코드만 `plan_quota`로 분류한다. 시간대가 명시된 리셋 시각만 보존한다. |
+| `qwen-token-plan` | `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` / `https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1` | 싱가포르 전용 `QWENCLOUD_TOKEN_PLAN_API_KEY`, 공급자의 `sk-sp-` 접두사를 검사한다. [공식 Individual 목록](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)의 고정 채팅 모델 일부만 지원한다. 자동 라우팅 `auto`, Team 전용 추가 모델, 미디어는 제외한다. [키](https://docs.qwencloud.com/api-reference/preparation/api-key) · [연결](https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools) | [월간 Credits](https://docs.qwencloud.com/token-plan/token-plan-usage-quota). [FAQ](https://docs.qwencloud.com/token-plan/token-plan-faq)의 HTTP 429 `insufficient_quota`만 플랜 소진으로 분류한다. |
+| `stepfun-step-plan` | 두 프로토콜 모두 `https://api.stepfun.ai/step_plan/v1` | `STEPFUN_PLAN_API_KEY`, `step-5`, `step-5-preview`, `step-3.7-flash`, `step-3.5-flash`, `step-3.5-flash-2603`. Claude Code에 설정하는 원문 주소와 COW SDK Base의 `/v1` 차이에 주의한다. [연결](https://platform.stepfun.ai/docs/en/step-plan/quick-start) | [월간 Credits](https://platform.stepfun.ai/docs/en/step-plan/overview). [공개 오류표](https://platform.stepfun.ai/docs/en/api-reference/error-codes)의 일반 HTTP 402/429만으로 플랜 소진이나 리셋을 추정하지 않는다. |
+| `minimax-m-plan` | `https://api.minimax.io/v1` / `https://api.minimax.io/anthropic/v1` | `MINIMAX_M_PLAN_API_KEY`, `MiniMax-M4`, `MiniMax-M3.1-Flash`. 종량제와 주소는 같고 키 종류로 과금이 갈린다. [연결](https://platform.minimax.io/docs/m-plan/quickstart) · [플랜 FAQ](https://platform.minimax.io/docs/m-plan/faq) | [주간 및 해당 모델·등급의 5시간](https://platform.minimax.io/docs/m-plan/usage-rules). [오류표](https://platform.minimax.io/docs/api-reference/errorcode)의 `2056`·`2067`은 플랜 소진이며 호출률 제한과 구분한다. |
+
+- [Z.AI 약관 §4](https://docs.z.ai/legal-agreement/subscription-terms): “unless you have entered into a separate written agreement”라고 명시한다. 미승인 자체 앱·봇·서버가 구독 모델을 직접 호출할 수 있다는 뜻이 아니다.
+- [QwenCloud 사용 정책](https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage): “must not be used for automation scripts, custom application backends, or any non-interactive batch call scenarios.” 일반 토큰 플랜 구매나 SDK 호환은 예외가 아니다.
+- [StepFun 약관 §3](https://platform.stepfun.ai/docs/en/step-plan/paid-service-agreement#3-use-of-the-services): “that we support or explicitly state as compatible”인 접근만 허용한다. COW의 단독 서버 사용이 포함된다고 가정하지 않는다.
+- [MiniMax M Plan FAQ](https://platform.minimax.io/docs/m-plan/faq)와 [플랫폼 약관](https://platform.minimax.io/protocol/terms-of-service): “Pay-as-you-go is recommended for production use.” 개인 개발용 구독과 프로덕션 호출을 구분한다.
+
+도구 호출, 스트리밍, 모델별 추론 단계는 위의 검증된 호환 경로를 사용한다. Z.AI Messages의 추론 강도와 명시적 도구 선택, MiniMax의 최종 출력 스키마, StepFun Messages의 최종 출력 스키마는 계약이 없어서 보내지 않는다. SDK가 제공하는 기능을 각 플랜이 실서비스에서 보장한다는 뜻은 아니다. Z.AI와 MiniMax의 키 유형은 문자열만 보고 판별할 수 없으므로 공급자 콘솔에서 확인한다. Z.AI는 전용 Coding Plan 키를 사용해야 한다. [키 관리 안내](https://docs.z.ai/devpack/notice/api-key-management)에 따르면 새 Standard 키는 Coding Plan 주소에서도 종량제로 과금될 수 있다. COW는 키의 과금 유형을 확인할 수 없다. 플랜 한도 소진은 자동 재시도하거나 PAYGO에 자동으로 넘기지 않는다. 남은 크레딧을 토큰 수에서 추정하지 않는다.
+
+`pnpm --filter @cow-harness/server plans:check --json`은 플랜 id, 문서상 주소, 모델, 키 변수 이름을 오프라인으로 출력한다. 계정 권한·잔량·네트워크 접속이나 한국 사용 가능성을 검사하지 않는다. 테스트는 합성 응답만 사용한다.
 
 ## 설정과 비밀값
 
@@ -115,23 +137,23 @@ pnpm --filter @cow-harness/server local:probe --capabilities --json
 고르고 Coordinator 배정만 저장한다. 방식 자체를 따로 저장하지 않으며
 Orchestrator와 Worker 배정은 바꾸지 않는다.
 
-공급자 목록에는 로컬·종량제 어댑터를 표시한다. 화면의 로컬 주소는
+공급자 목록에는 로컬·종량제·구독 플랜 어댑터를 구분해 표시한다. 화면의 로컬 주소는
 프로토콜·호스트·포트만 표시하고 요청 경로와 인증 정보는 표시하지 않는다.
 공급자·주소 변경은 서버의 `COW_MODELS`에서 하고, 자격 증명의 실제 값은
-표시하거나 입력받지 않는다. 구독 플랜 연동은 제공하지 않는다.
+표시하거나 입력받지 않는다. 구독 플랜에는 서버의 프리셋 활성화 여부와 약관 안내를 표시한다.
 
 ## 검증 범위
 
 `fixtures/providers/`의 JSON은 문서의 응답 형식을 본떠 만든 예시다. 테스트는 가짜 응답으로 단일·복수 도구 호출과 결과 연결, 스트리밍 조각과 캐시 사용량, 단계·형식의 전송 또는 생략, 오류 구분과 모델 목록을 확인한다. 실제 서버의 모델별 도구 품질, 추론 동작, 스트리밍 호환성과 인증 성공은 이 테스트로 확인하지 않는다. 로컬 서빙 수동 확인 명령은 루프백 모의 서버로 검증하며, 실제 로컬 서버의 연결과 모델별 응답은 사용자가 직접 실행해 확인한다. 실제 키를 쓰는 원격 연결 확인은 아래 라이브 명령으로 분리한다.
 
-호환성 매트릭스는 16개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
+호환성 매트릭스는 구독 플랜 프로토콜 8종을 포함한 24개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
 
 실패했다고 프로토콜이나 모델을 바꾸지 않는다. 명시한 대체 모델은 Orchestrator가 허용한 정책 및 기존 대체 조건을 모두 충족할 때만 사용한다.
 
 ## 검증 명령
 
 - `pnpm -r test`: 합성 응답으로 어댑터 시나리오를 확인한다. 실제 키와 공급자 요청은 없다. 벤치 명령의 테스트도 이때 실행되며, 임시 루프백 서버만 사용한다.
-- `pnpm adapters:live`: 환경에 전용 API 키가 있는 공급자에만 짧은 글 응답, 단일 툴 호출, 스트리밍을 한 번씩 요청한다. **실제 API 요청이며 비용이 발생할 수 있다.** 기본은 공급자당 한 가지 프로토콜이다. 예를 들어 `pnpm adapters:live -- --adapter stepfun-anthropic`으로 특정 프리셋을 고를 수 있다. 키가 없으면 `건너뜀(키 없음)`으로 표시하고, 하나라도 실패하면 종료 코드는 1이다. 키, 헤더, 응답 원문은 출력하지 않는다.
+- `pnpm adapters:live`: 환경에 전용 API 키가 있는 공급자에만 짧은 글 응답, 단일 툴 호출, 스트리밍을 한 번씩 요청한다. **실제 API 요청이며 비용이 발생할 수 있다.** 기본은 기존 종량제 공급자당 한 가지 프로토콜과 구독 플랜의 Chat·Messages 두 가지다. 구독 플랜은 `COW_PLAN_PRESETS_ENABLED`에 기본 ID가 없으면 키를 등록했어도 `비활성`으로 표시하고 요청하지 않는다. 활성화가 공급자 허가를 대신하지 않는다. 예를 들어 `pnpm adapters:live -- --adapter stepfun-anthropic`으로 특정 프리셋을 고를 수 있다. 활성화된 플랜이나 기존 공급자의 키가 없으면 `건너뜀(키 없음)`으로 표시하고, 하나라도 실패하면 종료 코드는 1이다. 키, 헤더, 응답 원문은 출력하지 않는다.
 - `pnpm adapters:bench -- --base-url http://127.0.0.1:11434/v1 --model <id> --runs 5 --out bench.json`: 키 없이 지정한 OpenAI 호환 서버에 위 세 시나리오를 반복한다. 기본 3회이며, 첫 번째 비어 있지 않은 텍스트 조각까지의 시간, 완료까지 공급자가 보고한 출력 토큰 수/초, 툴 성공률을 표시한다. 시간과 토큰/초는 성공 표본의 중앙값이다. 사용량이 없으면 토큰/초를 추정하지 않는다. JSON에는 모델 이름·성공 여부·시간·속도만 남긴다. `--out`을 생략하면 새 `adapters-bench-<시각>.json`에 저장한다. 기존 파일은 덮어쓰지 않는다. 출력 디렉터리와 그 상위 디렉터리의 권한을 확인한다. 출력 디렉터리는 명령을 실행한 사용자만 쓸 수 있어야 하며, 실제 경로의 상위 디렉터리는 `/tmp`처럼 sticky 비트가 설정된 경우에만 그룹·기타 쓰기를 허용한다.
 
 라이브 검증의 모델 ID는 선택적으로 `COW_ADAPTER_LIVE_ANTHROPIC_MODEL`, `COW_ADAPTER_LIVE_ZAI_MODEL`, `COW_ADAPTER_LIVE_MINIMAX_MODEL`, `COW_ADAPTER_LIVE_STEPFUN_MODEL`, `COW_ADAPTER_LIVE_QWENCLOUD_MODEL`로 지정한다. 일반 OpenAI 호환 공급자는 전용 `COW_ADAPTER_LIVE_OPENAI_API_KEY`, `COW_ADAPTER_LIVE_OPENAI_BASE_URL`, `COW_ADAPTER_LIVE_OPENAI_MODEL`이 필요하다. 키 값은 명령행 인수로 넘기지 않는다.

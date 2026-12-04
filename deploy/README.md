@@ -18,6 +18,37 @@
    there is no runner port on the host. The server starts after the runner is
    healthy, but an engine-to-runner call is not wired or tested by these checks.
 
+## Subscription plan cautions
+
+Subscription presets are unavailable by default. A subscription or tool
+compatibility does not authorize direct calls from this server. Confirm the
+provider's terms and permission for your use; responsibility for use rests
+with the operator. Use pay-as-you-go for unattended or production workloads.
+
+- [Z.AI subscription terms](https://docs.z.ai/legal-agreement/subscription-terms)
+  require “a separate written agreement” for direct use outside supported tools.
+- [QwenCloud's policy](https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage)
+  excludes “automation scripts, custom application backends” and non-interactive batches.
+- [StepFun's agreement](https://platform.stepfun.ai/docs/en/step-plan/paid-service-agreement#3-use-of-the-services)
+  permits methods it “support[s] or explicitly state[s] as compatible”; confirm your setup.
+- The [MiniMax M Plan FAQ](https://platform.minimax.io/docs/m-plan/faq) says
+  “Pay-as-you-go is recommended for production use.”
+
+Only after obtaining the applicable permission, add the specific base preset
+ID to the server-only `COW_PLAN_PRESETS_ENABLED` allowlist and set that
+preset's dedicated credential environment variable. For example, use
+`COW_PLAN_PRESETS_ENABLED=zai-coding-plan,minimax-m-plan` in `deploy/.env` and
+recreate the server container to load the change. Use base IDs only; unknown
+IDs or empty entries in a non-empty list prevent startup. This setting is not
+permission from the provider. Do not reuse, share or paste a key into
+`COW_MODELS`, the database, or source control. No request falls back to
+PAYGO when the plan is denied or exhausted. COW cannot validate the billing
+class of a key: a newly issued Z.AI Standard key can incur PAYGO charges even
+at the Coding Plan address. Confirm the dedicated Coding Plan key under
+[Z.AI key management](https://docs.z.ai/devpack/notice/api-key-management).
+`pnpm --filter @cow-harness/server plans:check` prints the public,
+offline [adapter matrix](../docs/design/08-model-adapters.md#구독-플랜-사용-시-주의).
+
 ## Network and repository access
 
 The server keeps its default network for provider access and publishes only

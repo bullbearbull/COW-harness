@@ -92,7 +92,10 @@ const INITIAL: AssignmentRow[] = [
   },
 ];
 
-function fakeServer(models: readonly CatalogModel[] = CATALOG) {
+function fakeServer(
+  models: readonly CatalogModel[] = CATALOG,
+  adapters: readonly ProviderAdapterSummary[] = PROVIDER_ADAPTERS,
+) {
   let assignments = INITIAL;
   let groups: ModelGroup[] = [
     { id: "workers", name: "All Workers", targets: ["worker", "search"], builtIn: true },
@@ -120,7 +123,7 @@ function fakeServer(models: readonly CatalogModel[] = CATALOG) {
       );
     }
     if (path === "/threads") return Response.json({ threads: [] });
-    if (path === "/models") return Response.json({ models, providerAdapters: PROVIDER_ADAPTERS });
+    if (path === "/models") return Response.json({ models, providerAdapters: adapters });
     if (path === "/model-assignments") {
       if (init?.method !== "POST") {
         const override = assignmentReads.shift();
@@ -305,6 +308,37 @@ afterEach(() => {
 });
 
 describe("models", () => {
+  it("shows the subscription terms on the model list and in assignment settings", async () => {
+    const termsURL = "https://docs.z.ai/legal-agreement/subscription-terms";
+    const { fetchImpl } = fakeServer(
+      CATALOG.map((row) =>
+        row.name === "Think"
+          ? {
+              ...row,
+              available: false,
+              unavailableReason: "plan_preset_disabled",
+              plan: { id: "zai-coding-plan", termsURL },
+            }
+          : row,
+      ),
+    );
+    render(<App fetchImpl={fetchImpl} />);
+    await openModels();
+    const plans = screen.getByRole("region", { name: "Subscription presets" });
+    const assignment = screen.getByRole("rowheader", { name: "coordinator" }).closest("tr");
+    if (assignment === null) throw new Error("Missing assignment row");
+    for (const section of [plans, assignment]) {
+      expect(
+        within(section)
+          .getByRole("link", { name: "구독 플랜 · 약관 확인 필요" })
+          .getAttribute("href"),
+      ).toBe(termsURL);
+      expect(within(section).getByText(/플랜 프리셋이 활성화되지 않음/)).toBeTruthy();
+      expect(within(section).getByText(/활성화는 공급자 허가를 대신하지 않으며/)).toBeTruthy();
+      expect(within(section).getByText("COW_PLAN_PRESETS_ENABLED")).toBeTruthy();
+    }
+  });
+
   it("switches both modes using only a Coordinator assignment and filters eligible models", async () => {
     const server = fakeServer([...CATALOG, LOCAL_MODEL]);
     render(<App fetchImpl={server.fetchImpl} />);
@@ -362,6 +396,37 @@ describe("models", () => {
     expect(adapters.queryAllByRole("button")).toHaveLength(0);
     expect(adapters.queryAllByRole("link")).toHaveLength(0);
     expect(assignmentWrites(server.fetchImpl)).toHaveLength(0);
+  });
+
+  it("shows enabled and disabled plan guidance in the provider adapter table", async () => {
+    const termsURL = "https://docs.z.ai/legal-agreement/subscription-terms";
+    const base = {
+      protocol: "openai-compatible",
+      kind: "subscription_plan",
+      localOrigins: [],
+      credentialEnvNames: ["ZAI_CODING_PLAN_API_KEY"],
+    } as const;
+    const { fetchImpl } = fakeServer(
+      CATALOG,
+      [true, false].map((enabled) => ({
+        ...base,
+        localOrigins: [],
+        credentialEnvNames: [...base.credentialEnvNames],
+        id: enabled ? "zai-coding-plan" : "zai-coding-plan-anthropic",
+        plan: { id: "zai-coding-plan", termsURL, enabled },
+      })),
+    );
+    render(<App fetchImpl={fetchImpl} />);
+    await openModels();
+    const adapters = within(screen.getByRole("region", { name: "Provider adapters" }));
+    expect(adapters.getByText("Preset enabled")).toBeTruthy();
+    expect(adapters.getByText("Preset disabled")).toBeTruthy();
+    expect(
+      adapters.getAllByRole("link", { name: /구독 플랜/ }).map((link) => link.getAttribute("href")),
+    ).toEqual([termsURL, termsURL]);
+    expect(adapters.getAllByText("COW_PLAN_PRESETS_ENABLED")).toHaveLength(2);
+    expect(adapters.queryAllByRole("textbox")).toHaveLength(0);
+    expect(assignmentWrites(fetchImpl)).toHaveLength(0);
   });
 
   it("loads the assignment table, displays server metadata, and saves a single assignment", async () => {
