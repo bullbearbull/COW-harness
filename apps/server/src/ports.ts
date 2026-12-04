@@ -34,6 +34,13 @@ export class WorkerStartRejected extends ToolFailure {
   }
 }
 
+/** Use only when the gateway knows that it did not accept the follow-up. */
+export class WorkerPromptRejected extends ToolFailure {
+  constructor() {
+    super("upstream", "The Worker did not accept the prompt.");
+  }
+}
+
 export interface WorkerGateway {
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string): Promise<void>;
@@ -81,7 +88,7 @@ export interface ExternalMessenger {
 /** Stand-ins until the Worker runner and the repository host are connected. */
 export const unconnectedWorkers: WorkerGateway = {
   start: () => Promise.reject(new WorkerStartRejected()),
-  prompt: () => Promise.reject(notConnected("Workers are")),
+  prompt: () => Promise.reject(new WorkerPromptRejected()),
 };
 
 export const unconnectedRepo: RepoHost = {

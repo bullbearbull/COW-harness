@@ -1,4 +1,10 @@
-import { Activity, ActorKind, type ActorRef, type ThreadId } from "@cow-harness/protocol";
+import {
+  Activity,
+  ActorKind,
+  type ActorRef,
+  type ThreadId,
+  Timestamp,
+} from "@cow-harness/protocol";
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, type SQL, sql } from "drizzle-orm";
 import type {
   ActorRow,
@@ -59,6 +65,33 @@ function readPage<T extends { id: string }, K>(
   const values = read(after, page.limit + 1);
   const rows = values.slice(0, page.limit);
   return { rows, nextCursor: values.length > page.limit ? (rows.at(-1)?.id ?? null) : null };
+}
+
+function linkCursor(row: Pick<LinkRow, "issueId" | "createdAt" | "id">): string {
+  return Buffer.from(JSON.stringify([row.issueId, row.createdAt, row.id])).toString("base64url");
+}
+
+function linkPosition(cursor: string, issueId: string): { createdAt: string; id: string } {
+  try {
+    const bytes = Buffer.from(cursor, "base64url");
+    if (bytes.toString("base64url") !== cursor) throw new Error();
+    const raw: unknown = JSON.parse(bytes.toString("utf8"));
+    if (Array.isArray(raw) && raw.length === 3) {
+      const [scope, createdAt, id] = raw;
+      if (
+        scope === issueId &&
+        typeof createdAt === "string" &&
+        Timestamp.safeParse(createdAt).success &&
+        typeof id === "string" &&
+        /^lnk_[0-9A-HJKMNP-TV-Z]{26}$/u.test(id)
+      ) {
+        return { createdAt, id };
+      }
+    }
+  } catch {
+    // Do not repeat caller data in the error.
+  }
+  throw new ToolFailure("invalid_input", "The cursor is not in this list.");
 }
 
 export const DEFAULT_STATUSES = [
@@ -669,35 +702,31 @@ export abstract class BoardData {
       .all();
   }
 
-  pageLinks(issueId: string, page: StoredPage) {
-    const scope = eq(t.link.issueId, issueId);
-    return readPage(
-      page,
-      (id) =>
-        this.dataDb
-          .select()
-          .from(t.link)
-          .where(and(scope, eq(t.link.id, id)))
-          .get(),
-      (after, limit) =>
-        this.dataDb
-          .select()
-          .from(t.link)
-          .where(
-            and(
-              scope,
-              after === undefined
-                ? undefined
-                : or(
-                    gt(t.link.createdAt, after.createdAt),
-                    and(eq(t.link.createdAt, after.createdAt), gt(t.link.id, after.id)),
-                  ),
-            ),
-          )
-          .orderBy(asc(t.link.createdAt), asc(t.link.id))
-          .limit(limit)
-          .all(),
-    );
+  pageLinks(issueId: string, { limit, cursor }: StoredPage) {
+    const after = cursor === undefined ? undefined : linkPosition(cursor, issueId);
+    const items = this.dataDb
+      .select()
+      .from(t.link)
+      .where(
+        and(
+          eq(t.link.issueId, issueId),
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.link.createdAt, after.createdAt),
+                and(eq(t.link.createdAt, after.createdAt), gt(t.link.id, after.id)),
+              ),
+        ),
+      )
+      .orderBy(asc(t.link.createdAt), asc(t.link.id))
+      .limit(limit + 1)
+      .all();
+    const rows = items.slice(0, limit);
+    const last = rows.at(-1);
+    return {
+      rows,
+      nextCursor: items.length > limit && last !== undefined ? linkCursor(last) : null,
+    };
   }
 
   removeLink(linkId: string, meta?: ChangeMeta): void {

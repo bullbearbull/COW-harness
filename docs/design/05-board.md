@@ -198,14 +198,18 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
 | `comment` | `id`, `issueId`, `parentId`, `authorId`, `body`, `createdAt`, `editedAt` |
 | `session` | `id`, `issueId`, `workerId`, `roleId`, `model`, `effort`, `trigger`, `directiveCommentId`, `state`, `writes`, `branch`, `headSha`, `finalizedAt`, `result`, `createdAt`, `updatedAt` |
 | `activity` | `id`, `sessionId`, `authorId`, `type`; 종류에 따라 `body` 또는 `action`, 선택 필드 `parameter`, `result`, `ephemeral` |
-| `dispatch` | `status`(`started`, `prompted`, `pending`, `failed`), `sessionId`; `failed`이면 `error: { code, message }` |
+| `dispatch` | `status`(`started`, `prompted`, `pending`, `failed`, `unknown`), `sessionId`; `failed` 또는 `unknown`이면 `error: { code, message }` |
 | `link` | `id`, `issueId`, `kind`, `url`, `relation`, `externalState`, `createdAt`, `updatedAt` |
 | `document` | `id`, `projectId`, `title`, `body`, `createdBy`, `createdAt`, `updatedAt` |
 | `mention` | `id`, `issueId`, `commentId`, `actorId`, `sessionId`, `createdAt` |
 
 이슈 목록은 `teamId`, `statusIds`, `labelIds`, `assigneeId`, `delegateId`, `text`를 받는다. 상태와 태그는 반복 매개변수나 쉼표로 구분한다. 상태 변경 본문은 `{ statusId }`, 태그 교체 본문은 `{ labelIds }`다. 관계 조회는 양쪽 방향을 반환하며, 삭제 경로에는 반환된 행의 `issueId`, `relatedId`, `type`을 순서대로 넣는다. 링크 수정 본문은 `{ externalState }`다.
 
-위임으로 이슈를 만들거나 수정하면 이슈와 세션, 처음 지시를 담은 `prompt` 활동을 함께 기록하고, 커밋 뒤 Worker에 지시한다. Worker 시작이 실패해도 이미 기록한 이슈는 201 또는 200으로 돌려주며, `dispatch` 오류에는 내부 원문을 넣지 않는다. 마지막 위임 시작이 거부됐다고 확인된 경우에만 같은 `delegateId`를 다시 보내면 새로 시작을 시도한다. 위임을 시작하거나 추가 지시를 보내지 않은 응답에는 `dispatch`가 없다.
+위임으로 새 세션을 만들 때만 이슈와 세션, 처음 지시를 담은 `prompt` 활동을 함께 기록한다. 이미 열린 세션에는 새 세션이나 첫 활동을 만들지 않고, 커밋 뒤 후속 지시를 보내 받아들여지면 `dispatch.status: "prompted"`를 돌려준다. 새 세션의 빈 첫 지시는 허용하지만, 기존 세션에 보낼 지시가 비어 있으면 이슈 수정도 커밋하지 않는다.
+
+Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는 201 또는 200으로 돌려주고, `dispatch` 오류에 내부 원문을 넣지 않는다. 가장 최근 거부가 게이트웨이에서 확인되어 기록된 경우에만 같은 `delegateId`를 다시 보내면 해당 동작을 재시도한다. 확실하지 않은 통신 오류만으로는 거부로 기록하지 않는다. 시작 여부를 확인하지 못한 세션은 `dispatch.status: "unknown"`으로 표시하고, 정상적인 취소나 종료까지 열린 세션으로 세며 자동으로 다시 시작하지 않는다. 위임을 시작하거나 추가 지시를 보내지 않은 응답에는 `dispatch`가 없다.
+
+댓글과 링크는 생성 시각과 ID 순으로 페이지를 나눈다. 링크의 `nextCursor`는 위치를 담은 불투명한 값이며, 마지막으로 읽은 링크가 삭제되어도 다음 페이지에 사용할 수 있다.
 
 받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 댓글 쓰기는 멘션을 자동 생성하거나 Worker를 호출하지 않는다.
 

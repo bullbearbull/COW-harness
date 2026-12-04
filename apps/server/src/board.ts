@@ -1,19 +1,20 @@
-import type {
-  ActorKind,
-  ActorRef,
-  ChecklistUpdate,
-  DecisionRequest,
-  Effort,
-  IssueSpec,
-  ProjectId,
-  RoleId,
-  RoleSpec,
+import { isOpenSession } from "@cow-harness/policy";
+import {
+  type ActorKind,
+  type ActorRef,
+  type ChecklistUpdate,
+  type DecisionRequest,
+  type Effort,
+  type IssueSpec,
+  type ProjectId,
+  type RoleId,
+  type RoleSpec,
   SessionState,
-  ThreadId,
-  ThreadState,
-  Trust,
+  type ThreadId,
+  type ThreadState,
+  type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
@@ -495,6 +496,51 @@ export class Board extends BoardData {
       .all();
   }
 
+  pageComments(issueId: string, { limit, cursor }: { limit: number; cursor?: string }) {
+    const scope = eq(t.comment.issueId, issueId);
+    const after =
+      cursor === undefined
+        ? undefined
+        : this.#db
+            .select({ id: t.comment.id, createdAt: t.comment.createdAt })
+            .from(t.comment)
+            .where(and(scope, eq(t.comment.id, cursor)))
+            .get();
+    if (cursor !== undefined && after === undefined) {
+      throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+    }
+
+    // Page the keys in storage before selecting any full comment bodies.
+    const keys = this.#db
+      .select({ id: t.comment.id })
+      .from(t.comment)
+      .where(
+        and(
+          scope,
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.comment.createdAt, after.createdAt),
+                and(eq(t.comment.createdAt, after.createdAt), gt(t.comment.id, after.id)),
+              ),
+        ),
+      )
+      .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
+      .limit(limit + 1)
+      .all();
+    const ids = keys.slice(0, limit).map(({ id }) => id);
+    const rows =
+      ids.length === 0
+        ? []
+        : this.#db
+            .select()
+            .from(t.comment)
+            .where(and(scope, inArray(t.comment.id, ids)))
+            .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
+            .all();
+    return { rows, nextCursor: keys.length > limit ? (rows.at(-1)?.id ?? null) : null };
+  }
+
   // Agent sessions
 
   createSession(
@@ -557,19 +603,52 @@ export class Board extends BoardData {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
   }
 
-  /** Only an explicitly rejected latest delegate attempt permits the same assignment to retry. */
+  /** Retry only a confirmed start refusal or the latest prompt's confirmed refusal. */
   canRetryIssueDelegate(issue: IssueRow, workerId: string): boolean {
-    const latest = this.listSessions(issue.id).findLast((session) => session.workerId === workerId);
-    if (latest?.trigger !== "delegate" || latest.state !== "error") return false;
+    const latest = this.#db
+      .select({
+        id: t.agentSession.id,
+        trigger: t.agentSession.trigger,
+        state: t.agentSession.state,
+      })
+      .from(t.agentSession)
+      .where(and(eq(t.agentSession.issueId, issue.id), eq(t.agentSession.workerId, workerId)))
+      .orderBy(desc(t.agentSession.createdAt), desc(t.agentSession.id))
+      .get();
+    if (latest === undefined) return false;
+    const eventScope = and(
+      eq(t.event.projectId, issue.projectId),
+      sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
+    );
+    if (latest.trigger === "delegate" && latest.state === "error") {
+      return (
+        this.#db
+          .select({ id: t.event.id })
+          .from(t.event)
+          .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
+          .get() !== undefined
+      );
+    }
+    const state = SessionState.safeParse(latest.state);
+    if (!state.success || !isOpenSession(state.data)) return false;
+
+    const attempt = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(and(eventScope, eq(t.event.type, "session.prompt_attempted")))
+      .orderBy(desc(t.event.seq))
+      .get();
+    // A late refusal for an older attempt must not reopen a retry after a newer attempt.
     return (
+      attempt !== undefined &&
       this.#db
         .select({ id: t.event.id })
         .from(t.event)
         .where(
           and(
-            eq(t.event.projectId, issue.projectId),
-            eq(t.event.type, "session.start_rejected"),
-            sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
+            eventScope,
+            eq(t.event.type, "session.prompt_rejected"),
+            eq(t.event.causedBy, attempt.id),
           ),
         )
         .get() !== undefined

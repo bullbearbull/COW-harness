@@ -337,7 +337,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/issues/:issueId/comments", (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
-    const { rows: comments, nextCursor } = keyed(c, board.listComments(issue.id));
+    const { rows: comments, nextCursor } = board.pageComments(issue.id, storedPage(c));
     return c.json({ comments, nextCursor });
   });
 

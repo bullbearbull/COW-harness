@@ -4,7 +4,7 @@ import type { Board, ChangeMeta, IssuePatch, IssueRow, ProjectRow } from "../boa
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelAssignments } from "../models/assignments.js";
-import { type WorkerGateway, WorkerStartRejected } from "../ports.js";
+import { type WorkerGateway, WorkerPromptRejected, WorkerStartRejected } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
@@ -21,18 +21,22 @@ interface WorkerCallDeps {
 
 class DelegateDispatchFailure extends Error {
   readonly outcome: {
-    status: "failed";
+    status: "failed" | "unknown";
     sessionId: string;
     error: { code: "upstream" | "timeout" | "not_found"; message: string };
   };
 
-  constructor(sessionId: string, kind: "start" | "prompt", error: unknown) {
+  constructor(sessionId: string, kind: "start" | "start-unknown" | "prompt", error: unknown) {
     const message =
-      kind === "start" ? "The Worker could not start." : "The Worker did not accept the prompt.";
+      kind === "start"
+        ? "The Worker could not start."
+        : kind === "start-unknown"
+          ? "The engine could not confirm whether the Worker started."
+          : "The Worker did not accept the prompt.";
     super(message);
     const code = error instanceof ToolFailure ? error.error.code : undefined;
     this.outcome = {
-      status: "failed",
+      status: kind === "start-unknown" ? "unknown" : "failed",
       sessionId,
       error: { code: code === "timeout" || code === "not_found" ? code : "upstream", message },
     };
@@ -136,16 +140,38 @@ export function prepareWorkerCall(
         "The open session of this role belongs to a Worker that no longer holds the role.",
       );
     }
-    if (source === "worker_call") {
-      board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
+    if (input.directive.trim() === "") {
+      throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
+    const promptMeta = { projectId: row.id, ...changeMeta };
+    const payload = { issueId: issue.id, sessionId: plan.sessionId };
+    const attempt = log.transaction(() => {
+      if (source === "worker_call") {
+        board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
+      }
+      // This reservation commits before dispatch so concurrent identical
+      // PATCHes cannot both spend the same rejected attempt.
+      return log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
+    });
     return async () => {
       try {
         await deps.workers.prompt(plan.sessionId, input.directive);
       } catch (error) {
-        if (source === "delegate")
-          throw new DelegateDispatchFailure(plan.sessionId, "prompt", error);
-        throw error;
+        if (source !== "delegate") throw error;
+        if (error instanceof WorkerPromptRejected) {
+          try {
+            log.append({
+              ...promptMeta,
+              type: "session.prompt_rejected",
+              payload,
+              causedBy: attempt.id,
+            });
+          } catch {
+            // No retry unless the rejection was durably recorded.
+            console.error("The engine could not record the Worker prompt refusal.");
+          }
+        }
+        throw new DelegateDispatchFailure(plan.sessionId, "prompt", error);
       }
       return { sessionId: plan.sessionId, kind: "prompt" as const };
     };
@@ -221,33 +247,32 @@ export function prepareWorkerCall(
       } catch (error) {
         const sessionMeta = { ...changeMeta, projectId: row.id };
         const rejected = error instanceof WorkerStartRejected;
+        const payload = { issueId: issue.id, sessionId: session.id };
         try {
-          log.transaction(() => {
-            board.setSessionState(session.id, "error", sessionMeta);
-            // A confirmed rejection has nothing to finalize. Do not release a
-            // delegate lease when the gateway did not confirm that start failed.
-            if (writes && (rejected || source === "worker_call")) {
-              board.finalizeSession(session.id, sessionMeta);
-            }
-            if (source === "delegate" && rejected) {
-              log.append({
-                projectId: row.id,
-                threadId: changeMeta.threadId,
-                type: "session.start_rejected",
-                actor: changeMeta.actor,
-                trust: changeMeta.trust,
-                payload: { issueId: issue.id, sessionId: session.id },
-                causedBy: changeMeta.causedBy,
-              });
-            }
-          });
+          if (rejected) {
+            log.transaction(() => {
+              board.setSessionState(session.id, "error", sessionMeta);
+              if (writes) board.finalizeSession(session.id, sessionMeta);
+              if (source === "delegate") {
+                log.append({ ...sessionMeta, type: "session.start_rejected", payload });
+              }
+            });
+          } else {
+            // Nothing confirms that the Worker did not start. Retain its
+            // current state and lease until the usual terminal path closes it.
+            log.append({ ...sessionMeta, type: "session.start_unknown", payload });
+          }
         } catch (recordingError) {
-          if (source !== "delegate") throw recordingError;
-          // The issue is already committed. Keep the failed dispatch reply,
-          // and do not grant a retry if recording the rejection rolled back.
+          if (source !== "delegate" && rejected) throw recordingError;
           console.error("The engine could not record the Worker start outcome.");
         }
-        if (source === "delegate") throw new DelegateDispatchFailure(session.id, "start", error);
+        const failure = new DelegateDispatchFailure(
+          session.id,
+          rejected ? "start" : "start-unknown",
+          error,
+        );
+        if (source === "delegate") throw failure;
+        if (!rejected) throw new ToolFailure(failure.outcome.error.code, failure.message);
         throw error;
       }
     }

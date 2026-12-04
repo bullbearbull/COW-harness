@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
@@ -470,6 +471,125 @@ describe("board HTTP API", () => {
     },
   );
 
+  it("retries a durably rejected follow-up exactly once without opening another session", async () => {
+    const s = fixture();
+    const before = s.issue({ description: "Initial directive." });
+    const path = `/issues/${before.id}`;
+    await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    await checked(s.request, path, "PATCH", 200, { delegateId: null });
+    const session = s.board.listSessions(before.id)[0];
+    if (session === undefined) throw new Error("Missing open session.");
+    const prompt = vi.spyOn(s.workers, "prompt").mockImplementationOnce(unconnectedWorkers.prompt);
+    const input = { delegateId: s.workerId, description: "Follow-up directive." };
+
+    const first = await checked(s.request, path, "PATCH", 200, input);
+    expect(await first.json()).toMatchObject({
+      issue: { id: before.id, delegateId: s.workerId, description: input.description },
+      dispatch: {
+        status: "failed",
+        sessionId: session.id,
+        error: {
+          code: "upstream",
+          message: "The Worker did not accept the prompt.",
+        },
+      },
+    });
+    const [attempt, rejected] = s.engine.log
+      .list({
+        types: ["session.prompt_attempted", "session.prompt_rejected"],
+      })
+      .map(({ line }) => line);
+    expect(rejected).toMatchObject({
+      type: "session.prompt_rejected",
+      causedBy: attempt?.id,
+      payload: { issueId: before.id, sessionId: session.id },
+    });
+    expect(rejected?.payload).toEqual({ issueId: before.id, sessionId: session.id });
+
+    const retries = await Promise.all([
+      checked(s.request, path, "PATCH", 200, input),
+      checked(s.request, path, "PATCH", 200, input),
+    ]);
+    const bodies = await Promise.all(retries.map((response) => response.json()));
+    expect(bodies.map((body) => body.dispatch).filter(Boolean)).toEqual([
+      { status: "prompted", sessionId: session.id },
+    ]);
+    const repeated = await checked(s.request, path, "PATCH", 200, input);
+    expect(await repeated.json()).not.toHaveProperty("dispatch");
+    expect(prompt.mock.calls).toEqual([
+      [session.id, input.description],
+      [session.id, input.description],
+    ]);
+    expect(s.workers.started).toHaveLength(1);
+    expect(s.board.listSessions(before.id)).toHaveLength(1);
+    expect(s.board.listActivities(session.id)).toMatchObject([
+      { type: "prompt", body: "Initial directive." },
+    ]);
+  });
+
+  it.each(["unknown", "not recorded"] as const)(
+    "does not retry a follow-up whose refusal is %s",
+    async (mode) => {
+      const s = fixture();
+      const before = s.issue({ description: "Initial directive." });
+      const path = `/issues/${before.id}`;
+      await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+      await checked(s.request, path, "PATCH", 200, { delegateId: null });
+      const prompt = vi.spyOn(s.workers, "prompt");
+      const diagnostic = "Private synthetic context.";
+      if (mode === "unknown") prompt.mockRejectedValueOnce(new ToolFailure("timeout", diagnostic));
+      else {
+        prompt.mockImplementationOnce(unconnectedWorkers.prompt);
+        const append = s.engine.log.append.bind(s.engine.log);
+        vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+          if (event.type === "session.prompt_rejected") throw new Error(diagnostic);
+          return append(event);
+        });
+        vi.spyOn(console, "error").mockImplementation(() => {});
+      }
+      const input = { delegateId: s.workerId, description: "Follow-up directive." };
+      const failed = await (await checked(s.request, path, "PATCH", 200, input)).json();
+      expect(failed).toMatchObject({ dispatch: { status: "failed" } });
+      expect(JSON.stringify(failed)).not.toContain(diagnostic);
+      expect(s.engine.log.list({ types: ["session.prompt_rejected"] })).toEqual([]);
+      const repeated = await checked(s.request, path, "PATCH", 200, input);
+      expect(await repeated.json()).not.toHaveProperty("dispatch");
+      expect(prompt).toHaveBeenCalledOnce();
+      expect(s.board.listSessions(before.id)).toHaveLength(1);
+    },
+  );
+
+  it.each(["", "   "] as const)(
+    "rejects a blank existing-session follow-up before committing (%j)",
+    async (description) => {
+      const s = fixture();
+      const before = s.issue({ description: "Initial directive." });
+      const path = `/issues/${before.id}`;
+      await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+      await checked(s.request, path, "PATCH", 200, { delegateId: null });
+      const prompt = vi.spyOn(s.workers, "prompt");
+      const count = s.engine.log.list().length;
+      await error(
+        await s.request(path, "PATCH", {
+          delegateId: s.workerId,
+          title: "Must not be committed",
+          description,
+        }),
+        400,
+        "invalid_input",
+        path,
+      );
+      expect(s.board.getIssue(before.id)).toMatchObject({
+        title: before.title,
+        delegateId: null,
+        description: before.description,
+      });
+      expect(s.engine.log.list()).toHaveLength(count);
+      expect(prompt).not.toHaveBeenCalled();
+      expect(s.board.listSessions(before.id)).toHaveLength(1);
+    },
+  );
+
   it("does not retry an unconfirmed start or expose gateway error detail", async () => {
     const s = fixture();
     const before = s.issue({ description: "Work from the description." });
@@ -485,18 +605,39 @@ describe("board HTTP API", () => {
     expect(body).toMatchObject({
       issue: { id: before.id, delegateId: s.workerId },
       dispatch: {
-        status: "failed",
+        status: "unknown",
         sessionId: failed?.id,
-        error: { code: "timeout", message: "The Worker could not start." },
+        error: {
+          code: "timeout",
+          message: "The engine could not confirm whether the Worker started.",
+        },
       },
     });
     expect(JSON.stringify(body)).not.toContain(detail);
     expect(s.engine.log.list({ types: ["session.start_rejected"] })).toEqual([]);
-    expect(failed).toMatchObject({ state: "error", finalizedAt: null });
+    if (failed === undefined) throw new Error("Missing unconfirmed session.");
+    expect(failed).toMatchObject({ state: "pending", finalizedAt: null });
+    expect(
+      s.engine.log.list({ types: ["session.start_unknown"] }).map(({ line }) => line.payload),
+    ).toEqual([{ issueId: before.id, sessionId: failed.id }]);
+    expect(s.board.countSessions(s.workerId, OPEN_SESSION_STATES)).toBe(1);
     const retry = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
     expect(await retry.json()).not.toHaveProperty("dispatch");
     expect(gateway).toHaveBeenCalledOnce();
     expect(s.board.listSessions(before.id)).toHaveLength(1);
+
+    const other = s.issue({ description: "Another worker task." });
+    const queued = s.issue({ description: "Wait for a slot." });
+    await checked(s.request, `/issues/${other.id}`, "PATCH", 200, { delegateId: s.workerId });
+    const blocked = await checked(s.request, `/issues/${queued.id}`, "PATCH", 200, {
+      delegateId: s.workerId,
+    });
+    expect(await blocked.json()).toMatchObject({ dispatch: { status: "pending" } });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    s.board.setSessionState(failed.id, "canceled", { ...s.meta, projectId: s.projectId });
+    s.board.finalizeSession(failed.id, { ...s.meta, projectId: s.projectId });
+    expect(s.board.countSessions(s.workerId, OPEN_SESSION_STATES)).toBe(2);
+    expect(gateway).toHaveBeenCalledTimes(2);
   });
 
   it("returns the committed issue even if recording the confirmed rejection fails", async () => {
@@ -555,9 +696,16 @@ describe("board HTTP API", () => {
       signal();
       await wait;
     });
-    const pending = checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    const pending = Promise.resolve(s.request(path, "PATCH", { delegateId: s.workerId }));
     try {
-      await started;
+      await Promise.race([
+        started,
+        pending.then(async (response) => {
+          throw new Error(
+            `PATCH finished before Worker start (HTTP ${response.status}): ${await response.clone().text()}`,
+          );
+        }),
+      ]);
       const session = s.board.listSessions(before.id)[0];
       if (session === undefined) throw new Error("Missing pending session.");
       expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ directive: "" }));
@@ -572,9 +720,11 @@ describe("board HTTP API", () => {
       expect(s.board.listSessions(before.id)).toHaveLength(1);
     } finally {
       release();
-      await pending;
+      await pending.catch(() => undefined);
     }
-    expect(await (await pending).json()).toMatchObject({ dispatch: { status: "started" } });
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ dispatch: { status: "started" } });
   });
 
   it("rolls back the issue and session and never starts a Worker if its first prompt cannot be saved", async () => {
@@ -692,17 +842,42 @@ describe("board HTTP API", () => {
       { kind: "url", url: "https://example.test/second", relation: "links" },
       s.meta,
     );
-    const foreignLink = s.link(s.issue().id);
+    const foreign = s.issue();
+    s.link(foreign.id);
+    s.board.upsertLink(
+      foreign.id,
+      { kind: "url", url: "https://example.test/foreign-next", relation: "links" },
+      s.meta,
+    );
     const links = `/issues/${issue.id}/links?limit=1`;
-    expect(await (await checked(s.request, links)).json()).toEqual({
-      links: [link],
-      nextCursor: link.id,
-    });
-    expect(await (await checked(s.request, `${links}&cursor=${link.id}`)).json()).toEqual({
+    const initial = (await (await checked(s.request, links)).json()) as {
+      links: unknown;
+      nextCursor: string;
+    };
+    expect(initial.links).toEqual([link]);
+    expect(JSON.parse(Buffer.from(initial.nextCursor, "base64url").toString("utf8"))).toEqual([
+      issue.id,
+      link.createdAt,
+      link.id,
+    ]);
+    expect(lastLink.createdAt).toBe(link.createdAt);
+    await checked(s.request, `/links/${link.id}`, "DELETE", 204);
+    expect(
+      await (await checked(s.request, `${links}&cursor=${initial.nextCursor}`)).json(),
+    ).toEqual({
       links: [lastLink],
       nextCursor: null,
     });
-    await error(await s.request(`${links}&cursor=${foreignLink.id}`), 400, "invalid_input", links);
+    const foreignPage = await (
+      await checked(s.request, `/issues/${foreign.id}/links?limit=1`)
+    ).json();
+    await error(
+      await s.request(`${links}&cursor=${foreignPage.nextCursor}`),
+      400,
+      "invalid_input",
+      links,
+    );
+    await error(await s.request(`${links}&cursor=bad`), 400, "invalid_input", links);
   });
 
   it("lists, upserts, updates, and removes links without moving the issue", async () => {
@@ -754,6 +929,45 @@ describe("board HTTP API", () => {
       documents: [{ id: document.id, body: "Second." }],
       nextCursor: null,
     });
+  });
+
+  it("seeks and limits comment keys in storage before reading bodies", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const first = s.board.addComment({ issueId: issue.id, body: "First".repeat(1000) }, s.meta);
+    const second = s.board.addComment({ issueId: issue.id, body: "Second".repeat(1000) }, s.meta);
+    expect(second.createdAt).toBe(first.createdAt);
+    s.clock.advance(1000);
+    const third = s.board.addComment({ issueId: issue.id, body: "Third".repeat(1000) }, s.meta);
+    const foreign = s.board.addComment({ issueId: s.issue().id, body: "Foreign" }, s.meta);
+    const fullList = vi.spyOn(s.board, "listComments");
+    const prepared = vi.spyOn(s.engine.database.sqlite, "prepare");
+    const path = `/issues/${issue.id}/comments?limit=1`;
+    expect(await (await checked(s.request, path)).json()).toEqual({
+      comments: [first],
+      nextCursor: first.id,
+    });
+    const selects = prepared.mock.calls
+      .map(([statement]) => statement)
+      .filter((statement) => /from "comment"/i.test(statement));
+    expect(selects).toHaveLength(2);
+    expect(selects[0]).toMatch(/^select "id" from "comment".*order by .*created_at.*id.*limit/i);
+    expect(selects[1]).toMatch(/"body".*from "comment".*"id" in \(\?\)/i);
+    prepared.mockClear();
+    expect(await (await checked(s.request, `${path}&cursor=${first.id}`)).json()).toEqual({
+      comments: [second],
+      nextCursor: second.id,
+    });
+    const nextKeys = prepared.mock.calls
+      .map(([statement]) => statement)
+      .find((statement) => /^select "id" from "comment"/i.test(statement));
+    expect(nextKeys).toMatch(/"created_at" > \?.*"id" > \?.*limit \?/i);
+    expect(await (await checked(s.request, `${path}&cursor=${second.id}`)).json()).toEqual({
+      comments: [third],
+      nextCursor: null,
+    });
+    await error(await s.request(`${path}&cursor=${foreign.id}`), 400, "invalid_input", path);
+    expect(fullList).not.toHaveBeenCalled();
   });
 
   it("paginates issues and resource lists and passes through all issue filters", async () => {

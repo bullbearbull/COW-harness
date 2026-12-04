@@ -705,6 +705,33 @@ describe("worker_call", () => {
     expect(session?.state).toBe("error");
   });
 
+  it("keeps the session and branch open when the Worker start outcome is unknown", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    vi.spyOn(s.workers, "start").mockRejectedValueOnce(new Error("Private synthetic context."));
+    const failure = await fails(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive,
+      branchSlug: "fix-export",
+      reason: "It writes code.",
+    });
+    expect(failure).toMatchObject({
+      code: "upstream",
+      message: "The engine could not confirm whether the Worker started.",
+    });
+    const session = s.engine.board.listSessions(issueId)[0];
+    expect(session).toMatchObject({
+      branch: "cow/fix-export",
+      state: "pending",
+      finalizedAt: null,
+    });
+    expect(
+      s.engine.log.list({ types: ["session.start_unknown"] }).map(({ line }) => line.payload),
+    ).toEqual([{ issueId, sessionId: session?.id }]);
+  });
+
   it("frees the branch for the next call when the Worker cannot start", async () => {
     const s = setup();
     const { call } = await openThread(s);
