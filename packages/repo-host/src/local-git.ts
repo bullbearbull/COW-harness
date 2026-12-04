@@ -8,6 +8,8 @@ export interface LocalGitOptions {
   repos: Record<string, string>;
   git?: string;
   identity?: { name: string; email: string };
+  /** Limit pull snapshots further for a constrained host. */
+  maxPullSnapshotBytes?: number;
 }
 
 interface PullRequest {
@@ -31,9 +33,12 @@ type FileStatus = BranchComparison["files"][number]["status"];
 const invoke = promisify(execFile);
 // This ref points to a JSON blob, not a branch or a tracked file.
 const PULLS_REF = "refs/cow/pull-requests";
+const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
 const REREADS = 8;
 const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
+const LANDED_RECORD_UNFINALIZED =
+  "The local merge landed, but its pull request could not be finalized.";
 const FILE_STATUS: Readonly<Record<string, FileStatus>> = {
   A: "added",
   D: "removed",
@@ -125,11 +130,20 @@ export class LocalGitRepoHost implements RepoHost {
   private readonly paths: Readonly<Record<string, string>>;
   private readonly git: string;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly maxPullSnapshotBytes: number;
   private versionCheck?: Promise<void>;
 
   constructor(options: LocalGitOptions) {
     this.paths = { ...options.repos };
     this.git = options.git ?? "git";
+    this.maxPullSnapshotBytes = options.maxPullSnapshotBytes ?? GIT_OUTPUT_LIMIT;
+    if (
+      !Number.isSafeInteger(this.maxPullSnapshotBytes) ||
+      this.maxPullSnapshotBytes < 1 ||
+      this.maxPullSnapshotBytes > GIT_OUTPUT_LIMIT
+    ) {
+      throw new RepoHostError("invalid_input", "The local pull request snapshot limit is invalid.");
+    }
     const identity = options.identity ?? {
       name: "COW Local Host",
       email: "local-host@cow.invalid",
@@ -157,12 +171,17 @@ export class LocalGitRepoHost implements RepoHost {
     return path;
   }
 
-  private async command(path: string, args: string[], input?: string): Promise<GitOutput> {
+  private async command(
+    path: string,
+    args: string[],
+    input?: string,
+    maxBuffer = GIT_OUTPUT_LIMIT,
+  ): Promise<GitOutput> {
     try {
       const child = invoke(this.git, ["--git-dir", path, ...args], {
         env: this.env,
         encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer,
       });
       if (input !== undefined) {
         child.child.stdin?.on("error", () => {
@@ -186,8 +205,13 @@ export class LocalGitRepoHost implements RepoHost {
     }
   }
 
-  private async requireOutput(path: string, args: string[], input?: string): Promise<string> {
-    const result = await this.command(path, args, input);
+  private async requireOutput(
+    path: string,
+    args: string[],
+    input?: string,
+    maxBuffer?: number,
+  ): Promise<string> {
+    const result = await this.command(path, args, input, maxBuffer);
     if (result.code !== 0) throw upstream();
     return result.stdout;
   }
@@ -236,7 +260,12 @@ export class LocalGitRepoHost implements RepoHost {
   private async readPulls(path: string): Promise<PullSnapshot> {
     const oid = await this.pullOid(path);
     if (oid === null) return { oid, pulls: [] };
-    const raw = await this.requireOutput(path, ["cat-file", "blob", oid]);
+    const raw = await this.requireOutput(
+      path,
+      ["cat-file", "blob", oid],
+      undefined,
+      this.maxPullSnapshotBytes,
+    );
     try {
       const data: unknown = JSON.parse(raw);
       if (Array.isArray(data) && data.every(validPull)) return { oid, pulls: data };
@@ -257,10 +286,16 @@ export class LocalGitRepoHost implements RepoHost {
     path: string,
     before: PullSnapshot,
     commands: readonly string[] = [],
+    reconcileUncertainResult = false,
   ): Promise<boolean> {
-    const oid = (
-      await this.requireOutput(path, ["hash-object", "-w", "--stdin"], JSON.stringify(before.pulls))
-    ).trim();
+    const encoded = JSON.stringify(before.pulls);
+    if (Buffer.byteLength(encoded, "utf8") > this.maxPullSnapshotBytes) {
+      throw new RepoHostError(
+        "limit",
+        "The local pull request records exceed the snapshot size limit.",
+      );
+    }
+    const oid = (await this.requireOutput(path, ["hash-object", "-w", "--stdin"], encoded)).trim();
     const oldOid = before.oid ?? "0".repeat(oid.length);
     const updates = [
       "start",
@@ -270,7 +305,46 @@ export class LocalGitRepoHost implements RepoHost {
       "commit",
       "",
     ];
-    return (await this.command(path, ["update-ref", "--stdin"], updates.join("\n"))).code === 0;
+    try {
+      return (await this.command(path, ["update-ref", "--stdin"], updates.join("\n"))).code === 0;
+    } catch (error) {
+      // Only merges have enough information to reconcile an ambiguous transaction result.
+      if (reconcileUncertainResult && error instanceof RepoHostError) return false;
+      throw error;
+    }
+  }
+
+  private async finalizeLandedMerge(
+    path: string,
+    pr: number,
+    original: PullRequest,
+    sha: string,
+    approvedHead: string,
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < REREADS; attempt++) {
+      const snapshot = await this.readPulls(path);
+      const pull = this.pull(snapshot.pulls, pr);
+      if (pull.head !== original.head || pull.base !== original.base) return false;
+      if (pull.state === "merged" && pull.mergeSha === sha) return true;
+      if (pull.state !== "open") return false;
+
+      snapshot.pulls[pr - 1] = {
+        ...pull,
+        state: "merged",
+        mergeSha: sha,
+        headSha: approvedHead,
+      };
+      // The merge commit is already in place. Only reconcile its record, preserving other PR edits.
+      if (await this.storePulls(path, snapshot, [`verify ${ref(pull.base)} ${sha}`], true))
+        return true;
+      if (
+        (await this.branchSha(path, pull.base)) !== sha ||
+        (await this.pullOid(path)) === snapshot.oid
+      ) {
+        return false;
+      }
+    }
+    return false;
   }
 
   private async currentPull(
@@ -403,11 +477,21 @@ export class LocalGitRepoHost implements RepoHost {
       ...(pull.head === pull.base ? [] : [`verify ${ref(pull.head)} ${input.headSha}`]),
       `update ${ref(pull.base)} ${sha} ${base}`,
     ];
-    if (await this.storePulls(path, snapshot, commands)) return { sha };
+    if (await this.storePulls(path, snapshot, commands, true)) return { sha };
+    const observedBase = await this.branchSha(path, pull.base);
+    if (observedBase === sha) {
+      try {
+        if (await this.finalizeLandedMerge(path, input.pr, pull, sha, input.headSha))
+          return { sha };
+      } catch (error) {
+        if (!(error instanceof RepoHostError)) throw error;
+      }
+      throw new RepoHostError("conflict", LANDED_RECORD_UNFINALIZED);
+    }
     if ((await this.branchSha(path, pull.head)) !== input.headSha) {
       throw new RepoHostError("conflict", HEAD_CHANGED);
     }
-    if ((await this.branchSha(path, pull.base)) !== base) {
+    if (observedBase !== base) {
       throw new RepoHostError("conflict", "The base branch moved; try again.");
     }
     if ((await this.pullOid(path)) !== snapshot.oid) {

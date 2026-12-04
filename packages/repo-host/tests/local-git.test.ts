@@ -3,11 +3,12 @@ import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
-import { LocalGitRepoHost } from "../src/index.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalGitRepoHost, RepoHostError } from "../src/index.js";
 
 const invoke = promisify(execFile);
 const REPO = "owner/repository";
+const PULLS_REF = "refs/cow/pull-requests";
 const directories: string[] = [];
 
 const env = {
@@ -57,8 +58,8 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
   await write("second.txt", "feature\n");
   const head = await commit("Develop");
   await push("cow/change");
-  const reopen = (executable?: string) =>
-    new LocalGitRepoHost({ repos: { [REPO]: bare }, git: executable });
+  const reopen = (executable?: string, maxPullSnapshotBytes?: number) =>
+    new LocalGitRepoHost({ repos: { [REPO]: bare }, git: executable, maxPullSnapshotBytes });
   const adapter = reopen();
   const open = (title = "Feature") =>
     adapter.openPullRequest({
@@ -151,6 +152,156 @@ describe("local git repo host", () => {
       mergeable: null,
     });
   });
+
+  it("keeps the last readable snapshot when UTF-8 serialization exceeds the write limit", async () => {
+    const f = await fixture();
+    await f.open();
+    const oid = await f.bareGit("rev-parse", PULLS_REF);
+    const json = await f.bareGit("cat-file", "blob", oid);
+    const previous: Record<string, unknown>[] = JSON.parse(json);
+    const body = "한".repeat(48);
+    const next = JSON.stringify([...previous, { ...previous[0], body }]);
+    const limit = next.length;
+    expect(Buffer.byteLength(json)).toBeLessThan(limit);
+    expect(Buffer.byteLength(next)).toBeGreaterThan(limit);
+    const constrained = f.reopen(undefined, limit);
+
+    await expect(
+      constrained.openPullRequest({
+        repo: REPO,
+        base: "main",
+        head: "cow/change",
+        title: "Feature",
+        body,
+      }),
+    ).rejects.toMatchObject({ error: { code: "limit", retryable: false } });
+    expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(oid);
+    expect(await f.bareGit("cat-file", "blob", oid)).toBe(json);
+    await expect(constrained.pullRequestStatus(REPO, 1)).resolves.toMatchObject({ state: "open" });
+    await expect(f.open()).resolves.toMatchObject({ number: 2 });
+  });
+
+  it("does not move the base when finalizing the snapshot would exceed its read limit", async () => {
+    const f = await fixture();
+    const { number } = await f.open();
+    const oid = await f.bareGit("rev-parse", PULLS_REF);
+    const bytes = Buffer.byteLength(await f.bareGit("cat-file", "blob", oid));
+    const limited = f.reopen(undefined, bytes);
+    await expect(limited.pullRequestHead(REPO, number)).resolves.toBe(f.head);
+    await expect(
+      limited.mergePullRequest({
+        repo: REPO,
+        pr: number,
+        headSha: f.head,
+        method: "squash",
+      }),
+    ).rejects.toMatchObject({ error: { code: "limit" } });
+    expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(oid);
+    await expect(limited.branchHead(REPO, "main")).resolves.toBe(f.base);
+  });
+
+  it.each([
+    "record pending",
+    "record already finalized",
+    "transaction result unavailable",
+  ] as const)(
+    "reconciles an already-landed merge without a second merge commit (%s)",
+    async (outcome) => {
+      const base = "a".repeat(40);
+      const head = "b".repeat(40);
+      const landed = "c".repeat(40);
+      const before = "d".repeat(40);
+      const concurrent = "e".repeat(40);
+      const written = "f".repeat(40);
+      const row = {
+        base: "main",
+        head: "cow/change",
+        title: "Feature",
+        body: "Details",
+        state: "open",
+        headSha: head,
+      };
+      const sibling = { ...row, title: "Another pull request" };
+      let baseTip = base;
+      let snapshotOid = before;
+      let stored = [row];
+      let buffered: typeof stored = [];
+      let commitCount = 0;
+      let transactionCount = 0;
+      const adapter = new LocalGitRepoHost({ repos: { [REPO]: "/unused" } });
+      type SimulatedCommand = (
+        path: string,
+        args: string[],
+        input?: string,
+      ) => Promise<{ code: number; stdout: string }>;
+      vi.spyOn(adapter as unknown as { command: SimulatedCommand }, "command").mockImplementation(
+        async (_path, args, input) => {
+          let stdout: string;
+          switch (args[0]) {
+            case "rev-parse":
+              stdout =
+                args[3] === PULLS_REF
+                  ? snapshotOid
+                  : args[3] === "refs/heads/main^{commit}"
+                    ? baseTip
+                    : head;
+              break;
+            case "cat-file":
+              expect(args[2]).toBe(snapshotOid);
+              stdout = JSON.stringify(stored);
+              break;
+            case "--version":
+              stdout = "git version 2.38.0";
+              break;
+            case "merge-tree":
+              stdout = "1".repeat(40);
+              break;
+            case "commit-tree":
+              commitCount += 1;
+              stdout = landed;
+              break;
+            case "hash-object":
+              buffered = JSON.parse(input ?? "");
+              stdout = written;
+              break;
+            case "update-ref":
+              transactionCount += 1;
+              if (transactionCount === 1) {
+                expect(input).toContain(`update refs/heads/main ${landed} ${base}`);
+                expect(input).toContain(`verify refs/heads/cow/change ${head}`);
+                baseTip = landed;
+                snapshotOid = concurrent;
+                stored =
+                  outcome === "record already finalized" ? [...buffered, sibling] : [row, sibling];
+                if (outcome === "transaction result unavailable")
+                  throw new RepoHostError("upstream", "The transaction result was unavailable.");
+                return { code: 1, stdout: "" };
+              }
+              expect(input).not.toContain("update refs/heads");
+              expect(input).toContain(`verify refs/heads/main ${landed}`);
+              expect(input).toContain(`update ${PULLS_REF} ${written} ${concurrent}`);
+              snapshotOid = written;
+              stored = buffered;
+              stdout = "";
+              break;
+            default:
+              throw new Error("Unexpected command in local fixture.");
+          }
+          return { stdout, code: 0 };
+        },
+      );
+
+      const request = { repo: REPO, pr: 1, headSha: head, method: "squash" } as const;
+      await expect(adapter.mergePullRequest(request)).resolves.toEqual({ sha: landed });
+      expect(stored).toEqual([{ ...row, state: "merged", mergeSha: landed }, sibling]);
+      await expect(adapter.mergePullRequest(request)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      expect(baseTip).toBe(landed);
+      expect(commitCount).toBe(1);
+      expect(transactionCount).toBe(outcome === "record already finalized" ? 1 : 2);
+    },
+  );
 
   it("creates a squash commit with the desired tree and one parent", async () => {
     const f = await fixture();

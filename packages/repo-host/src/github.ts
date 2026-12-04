@@ -311,7 +311,17 @@ export class GitHubRepoHost implements RepoHost {
       if (timedOut && error instanceof RepoHostError) throw unknownTimeout();
       throw error;
     }
-    if (current === null && outcomeUnknown) return;
+    if (current === null && outcomeUnknown) {
+      try {
+        // GitHub may return 404 when the repository is no longer visible.
+        const verifiedId = str(obj(await this.rest(prefix)).node_id);
+        if (verifiedId === repositoryId) return;
+      } catch (error) {
+        if (!(error instanceof RepoHostError)) throw error;
+      }
+      if (timedOut) throw unknownTimeout();
+      throw new RepoHostError("upstream", "The GitHub branch deletion outcome is unknown.", true);
+    }
     if (timedOut) throw unknownTimeout();
     if (current !== input.sha) throw new RepoHostError("conflict", BRANCH_CHANGED);
     throw new RepoHostError(

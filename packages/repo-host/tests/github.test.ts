@@ -172,6 +172,7 @@ describe("GitHub repo host", () => {
       json({ node_id: "repository-id" }),
       response(),
       json({}, { status: 404 }),
+      json({ node_id: "repository-id" }),
     );
     await expect(
       adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
@@ -180,7 +181,55 @@ describe("GitHub repo host", () => {
       ROOT,
       "https://api.github.com/graphql",
       `${ROOT}/git/ref/heads/cow/change`,
+      ROOT,
     ]);
+  });
+
+  it.each([
+    ["permission denied", () => json({}, { status: 403 })],
+    ["repository not found", () => json({}, { status: 404 })],
+    ["temporary failure", () => json({}, { status: 503 })],
+    ["replacement repository", () => json({ node_id: "a-different-repository-id" })],
+  ] as const)(
+    "does not confirm a timed-out deletion when the ref is absent but access is unverified (%s)",
+    async (_label, access) => {
+      const { adapter, fetch } = host(
+        json({ node_id: "repository-id" }),
+        new Response("Gateway Timeout", { status: 504 }),
+        json({}, { status: 404 }),
+        access(),
+      );
+      await expect(
+        adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+      ).rejects.toMatchObject({
+        error: {
+          code: "timeout",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: true,
+        },
+      });
+      expect(fetch.mock.calls[3]?.[0]).toBe(ROOT);
+      expect(fetch.mock.calls[3]?.[1]?.method).toBe("GET");
+    },
+  );
+
+  it("keeps a non-timeout deletion outcome unknown if the repository cannot be rechecked", async () => {
+    const { adapter, fetch } = host(
+      json({ node_id: "repository-id" }),
+      new TypeError("Connection lost"),
+      json({}, { status: 404 }),
+      json({}, { status: 401 }),
+    );
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "upstream",
+        message: expect.stringContaining("outcome is unknown"),
+        retryable: true,
+      },
+    });
+    expect(fetch.mock.calls[3]?.[0]).toBe(ROOT);
   });
 
   it.each([
