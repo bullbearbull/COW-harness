@@ -1,4 +1,5 @@
-import type { Effort, MergeMethod, RoleId } from "@cow-harness/protocol";
+import type { Effort, RoleId } from "@cow-harness/protocol";
+import type { RepoHost } from "../../../packages/repo-host/src/types.js";
 import { ToolFailure } from "./tools/errors.js";
 
 /**
@@ -20,6 +21,8 @@ export interface WorkerStart {
   /** null for a session that does not write to a branch (02 P2). */
   branch: string | null;
   baseRef: string;
+  resumeFrom?: string;
+  unpushedRefs?: string[];
   /**
    * For a session that does not write: the issue's paired branch, whose pushed
    * head the runner checks out detached (04 §5). Absent when the issue has none.
@@ -51,67 +54,19 @@ export interface WorkerGateway {
   prompt(sessionId: string, text: string): Promise<void>;
 }
 
-export interface PullRequestOpened {
-  number: number;
-  url: string;
-  headSha: string;
-}
-
-export interface PullRequestDiff {
-  headSha: string;
-  baseSha: string;
-  files: {
-    path: string;
-    previousPath?: string;
-    status: "added" | "modified" | "removed" | "renamed";
-    additions: number;
-    deletions: number;
-    patch: string | null;
-    patchTruncated: boolean;
-  }[];
-  truncated: boolean;
-}
-
-export interface PullRequestReviewStatus {
-  headSha: string;
-  state: "open" | "closed" | "merged";
-  mergeable: boolean | null;
-  checks: { name: string; status: string; conclusion: string | null }[];
-}
-
-export interface RepoHost {
-  openPullRequest(input: {
-    repo: string;
-    head: string;
-    base: string;
-    title: string;
-    body: string;
-  }): Promise<PullRequestOpened>;
-  /** The pull request's head right now (03 §4 re-check before a merge). */
-  pullRequestHead(repo: string, pr: number): Promise<string>;
-  pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
-  pullRequestStatus(repo: string, pr: number): Promise<PullRequestReviewStatus>;
-  mergePullRequest(input: {
-    repo: string;
-    pr: number;
-    headSha: string;
-    method: MergeMethod;
-  }): Promise<{ sha: string }>;
-  /** The branch's head right now, or null when the branch does not exist. */
-  branchHead(repo: string, branch: string): Promise<string | null>;
-  /**
-   * Deletes the branch only while its head is still `sha`, the head the person
-   * approved (02 P1). The comparison and the delete must be one step on the
-   * host: a separate read followed by a plain delete could remove commits
-   * pushed in between. When the head differs the call fails with `ToolFailure`
-   * code `conflict` and deletes nothing.
-   */
-  deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
-}
+export type {
+  PullRequestDiff,
+  PullRequestOpened,
+  RepoHost,
+} from "../../../packages/repo-host/src/types.js";
+export type PullRequestReviewStatus = Pick<
+  import("../../../packages/repo-host/src/types.js").PullRequestStatus,
+  "headSha" | "state" | "mergeable" | "checks"
+>;
 
 /** Sends a `message.external` action (03 §4). Optional: without it such cards cannot run. */
 export interface ExternalMessenger {
-  send(input: { channel: string; to: string[]; body: string }): Promise<void>;
+  send(input: { channel: string; to: string[]; body: string; actionId: string }): Promise<void>;
 }
 
 /** Stand-ins until the Worker runner and the repository host are connected. */
@@ -128,6 +83,7 @@ export const unconnectedRepo: RepoHost = {
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
   branchHead: () => Promise.reject(notConnected("The repository host is")),
   deleteBranch: () => Promise.reject(notConnected("The repository host is")),
+  compareBranches: () => Promise.reject(notConnected("The repository host is")),
 };
 
 function notConnected(what: string): ToolFailure {

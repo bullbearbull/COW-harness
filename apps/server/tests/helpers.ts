@@ -129,15 +129,6 @@ export class FakeRepo implements RepoHost {
     };
   }
 
-  async pullRequestStatus(repo: string, pr: number): ReturnType<RepoHost["pullRequestStatus"]> {
-    return {
-      headSha: await this.pullRequestHead(repo, pr),
-      state: "open",
-      mergeable: true,
-      checks: [],
-    };
-  }
-
   async mergePullRequest(input: Parameters<RepoHost["mergePullRequest"]>[0]) {
     this.merged.push(input);
     return { sha: "b".repeat(40) };
@@ -150,6 +141,52 @@ export class FakeRepo implements RepoHost {
   async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
     this.deleted.push(input);
   }
+  async compareBranches(
+    _repo: string,
+    _base: string,
+    _head: string,
+  ): ReturnType<RepoHost["compareBranches"]> {
+    return {
+      baseSha: "b".repeat(40),
+      headSha: "a".repeat(40),
+      mergeBaseSha: "b".repeat(40),
+      aheadBy: 0,
+      behindBy: 0,
+      files: [],
+      commits: [],
+      filesTruncated: false,
+      commitsTruncated: false,
+    };
+  }
+
+  async pullRequestStatus(repo: string, pr: number): ReturnType<RepoHost["pullRequestStatus"]> {
+    const input = this.opened[pr - 1];
+    return fakePullStatus(repo, pr, {
+      headSha: await this.pullRequestHead(repo, pr),
+      ...(input === undefined ? {} : { baseRef: input.base, headRef: input.head }),
+    });
+  }
+}
+
+export function fakePullStatus(
+  repo: string,
+  pr: number,
+  patch: Partial<Awaited<ReturnType<RepoHost["pullRequestStatus"]>>>,
+): Awaited<ReturnType<RepoHost["pullRequestStatus"]>> {
+  return {
+    number: pr,
+    url: `https://example.test/${repo}/pull/${pr}`,
+    state: "open",
+    baseRef: "main",
+    headRef: "fixture",
+    headRepo: repo,
+    headSha: "a".repeat(40),
+    mergeable: true,
+    checks: [],
+    reviews: [],
+    reviewComments: [],
+    ...patch,
+  };
 }
 
 /** A role's settings for tests (04 §1). Only the worker role writes to a branch. */
@@ -206,7 +243,12 @@ export function setup(options: Partial<EngineOptions> = {}): Setup {
     ...options,
   });
   const owner = engine.addPerson({ handle: "jane", displayName: "Jane Roe" });
-  const project = engine.createProject({ key: "APP", name: "Example App", ownerId: owner.id });
+  const project = engine.createProject({
+    key: "APP",
+    name: "Example App",
+    ownerId: owner.id,
+    settings: { repo: "acme/app" },
+  });
   const worker = engine.addWorker(testRole("worker"));
   return {
     engine,
