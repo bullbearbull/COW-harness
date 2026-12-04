@@ -12,7 +12,7 @@ const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
 
 /** 05 §1 `project.settings`: the parts the engine core reads. Other keys are kept as they are. */
 export const ProjectSettings = z.looseObject({
-  /** The repository and base branch Workers start from (04 §4.1 `baseRef`). */
+  /** The repository and base branch Workers start from (04 §2 `RunContext.baseRef`). */
   repo: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
   /** Programs and optional argument prefixes allowed for Worker commands. */

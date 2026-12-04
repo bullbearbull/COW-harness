@@ -1,0 +1,33 @@
+import type {
+  ChecklistUpdate,
+  DecisionRequest,
+  MessageEnvelope,
+  ThreadState,
+} from "@cow-harness/protocol";
+
+export interface ThreadView {
+  id: string;
+  title: string;
+  goal: string;
+  status: ThreadState;
+  checklist: ChecklistUpdate | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DecisionView {
+  id: string;
+  status: "open" | "answered" | "withdrawn";
+  request: DecisionRequest;
+  requestMessageId: string;
+  chosen: number | null;
+  answeredAt: string | null;
+  executedAt: string | null;
+  execution: { ok: boolean; detail: Record<string, unknown> } | null;
+}
+
+export interface ThreadDetail {
+  thread: ThreadView;
+  decisions: DecisionView[];
+  messages: MessageEnvelope[];
+}

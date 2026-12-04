@@ -1,4 +1,4 @@
-import { checkDecisionAnswer } from "@cow-harness/policy";
+import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
   type MessageEnvelope,
@@ -91,6 +91,10 @@ export class Engine {
       catalog: options.models,
       defaults: options.defaults,
     });
+    for (const { target, model } of this.assignments.staleTurnAssignments()) {
+      const name = JSON.stringify(redactSecrets(model).text);
+      console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
+    }
     this.system =
       this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
       this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
