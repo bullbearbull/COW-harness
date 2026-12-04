@@ -336,7 +336,33 @@ describe("models", () => {
       expect(within(section).getByText(/플랜 프리셋이 활성화되지 않음/)).toBeTruthy();
       expect(within(section).getByText(/활성화는 공급자 허가를 대신하지 않으며/)).toBeTruthy();
       expect(within(section).getByText("COW_PLAN_PRESETS_ENABLED")).toBeTruthy();
+      expect(within(section).queryByText(/해당 플랜 전용 키 환경변수를/)).toBeNull();
     }
+  });
+
+  it("offers only the plan key recovery when the plan is missing a credential", async () => {
+    const termsURL = "https://docs.z.ai/legal-agreement/subscription-terms";
+    const { fetchImpl } = fakeServer(
+      CATALOG.map((row) =>
+        row.name === "Think"
+          ? {
+              ...row,
+              available: false,
+              unavailableReason: "missing_api_key",
+              plan: { id: "zai-coding-plan", termsURL },
+            }
+          : row,
+      ),
+    );
+    render(<App fetchImpl={fetchImpl} />);
+    await openModels();
+    const plans = within(screen.getByRole("region", { name: "Subscription presets" }));
+    expect(
+      plans.getByText(/해당 플랜 전용 키 환경변수를 서버에 설정하고 재시작하세요/),
+    ).toBeTruthy();
+    expect(plans.getByText(/사용 책임은 운영자에게 있습니다/)).toBeTruthy();
+    expect(plans.getByRole("link", { name: /약관 확인 필요/ }).getAttribute("href")).toBe(termsURL);
+    expect(plans.queryByText("COW_PLAN_PRESETS_ENABLED")).toBeNull();
   });
 
   it("switches both modes using only a Coordinator assignment and filters eligible models", async () => {
@@ -424,7 +450,11 @@ describe("models", () => {
     expect(
       adapters.getAllByRole("link", { name: /구독 플랜/ }).map((link) => link.getAttribute("href")),
     ).toEqual([termsURL, termsURL]);
-    expect(adapters.getAllByText("COW_PLAN_PRESETS_ENABLED")).toHaveLength(2);
+    const enabled = within(adapters.getByRole("row", { name: /^zai-coding-plan / }));
+    const disabled = within(adapters.getByRole("row", { name: /^zai-coding-plan-anthropic / }));
+    expect(enabled.queryByText("COW_PLAN_PRESETS_ENABLED")).toBeNull();
+    expect(enabled.queryByText(/해당 플랜 전용 키 환경변수를/)).toBeNull();
+    expect(disabled.getByText("COW_PLAN_PRESETS_ENABLED")).toBeTruthy();
     expect(adapters.queryAllByRole("textbox")).toHaveLength(0);
     expect(assignmentWrites(fetchImpl)).toHaveLength(0);
   });

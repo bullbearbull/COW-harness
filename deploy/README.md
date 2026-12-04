@@ -54,6 +54,14 @@ at the Coding Plan address. Confirm the dedicated Coding Plan key under
 `pnpm --filter @cow-harness/server plans:check` prints the public,
 offline [adapter matrix](../docs/design/08-model-adapters.md#구독-플랜-사용-시-주의).
 
+Before upgrading, check whether a custom adapter in `COW_MODELS` uses any
+reserved plan credential environment name: `ZAI_CODING_PLAN_API_KEY`,
+`QWENCLOUD_TOKEN_PLAN_API_KEY`, `STEPFUN_PLAN_API_KEY`, or
+`MINIMAX_M_PLAN_API_KEY`. The server will refuse to start if a custom adapter
+references one of them. Move the custom adapter's credential to a different
+server environment variable, update its `apiKeyEnv` in `COW_MODELS`, and
+recreate the server container.
+
 ## Network and repository access
 
 The server keeps its default network for provider access and publishes only
