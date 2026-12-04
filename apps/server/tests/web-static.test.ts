@@ -1,0 +1,143 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { withWebUi } from "../src/web-static.js";
+import { setup } from "./helpers.js";
+
+const pending: string[] = [];
+const INDEX = "<!doctype html><title>Static UI fixture</title>";
+const SCRIPT = "export const label = 'fixture';";
+const ORIGIN = "http://localhost";
+
+async function fixture(withDist = true) {
+  const state = setup();
+  const token = randomUUID();
+  const api = createApi(state.engine, { tokens: [{ token, personId: state.ownerId }] });
+  const folder = await mkdtemp(join(tmpdir(), "cow-web-"));
+  pending.push(folder);
+  const dist = join(folder, "dist");
+  if (withDist) {
+    await mkdir(join(dist, "assets"), { recursive: true });
+    await writeFile(join(dist, "index.html"), INDEX);
+    await writeFile(join(dist, "assets", "bundle.js"), SCRIPT);
+  }
+  return { api, token, folder, dist, state, fetch: await withWebUi(api.fetch, dist) };
+}
+
+afterEach(async () => {
+  await Promise.all(
+    pending.splice(0).map((folder) => rm(folder, { recursive: true, force: true })),
+  );
+});
+
+describe("same-origin web build", () => {
+  it("serves a built asset with its media type and a bodyless HEAD", async () => {
+    const { fetch } = await fixture();
+    const target = `${ORIGIN}/assets/bundle.js?cache=0`;
+    const response = await fetch(new Request(target));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toMatch(/javascript/);
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await response.text()).toBe(SCRIPT);
+    const head = await fetch(new Request(target, { method: "HEAD" }));
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe(String(Buffer.byteLength(SCRIPT)));
+    expect(head.body).toBeNull();
+  });
+
+  it("uses the SPA index for missing routes and directories, never directory listings", async () => {
+    const { fetch } = await fixture();
+    for (const path of ["/", "/projects/example/issues", "/assets/"]) {
+      const response = await fetch(new Request(ORIGIN + path));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toMatch(/^text\/html/);
+      expect(await response.text()).toBe(INDEX);
+    }
+    expect(
+      (await fetch(new Request(`${ORIGIN}/projects/example`, { method: "POST" }))).status,
+    ).toBe(404);
+  });
+
+  it("does not serve an external symlink but can serve one that resolves inside the build", async () => {
+    const { fetch, dist, folder } = await fixture();
+    const privateFile = join(folder, "private.txt");
+    await writeFile(privateFile, "outside build fixture");
+    await symlink(privateFile, join(dist, "external.txt"));
+    await symlink(join(dist, "assets"), join(dist, "internal"));
+    const denied = await fetch(new Request(`${ORIGIN}/external.txt`));
+    expect(denied.status).toBe(404);
+    expect(await denied.text()).toBe("");
+    const internal = await fetch(new Request(`${ORIGIN}/internal/bundle.js`));
+    expect(await internal.text()).toBe(SCRIPT);
+  });
+
+  it("preserves API precedence, authentication, and missing API routes", async () => {
+    const { fetch, token, state } = await fixture();
+    const health = await fetch(new Request(`${ORIGIN}/api/health`));
+    expect(health.headers.get("content-type")).toContain("application/json");
+    expect(await health.json()).toEqual({ ok: true });
+
+    const threads = `${ORIGIN}/api/projects/${state.projectId}/threads`;
+    expect((await fetch(new Request(threads))).status).toBe(401);
+    const authorized = await fetch(
+      new Request(threads, { headers: { Authorization: `Bearer ${token}` } }),
+    );
+    expect(authorized.status).toBe(200);
+    expect(await authorized.json()).toEqual({ threads: [] });
+    for (const key of ["/api", "/api/oops", "/%61pi/oops"]) {
+      const missing = await fetch(
+        new Request(ORIGIN + key, { headers: { Authorization: `Bearer ${token}` } }),
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).not.toContain(INDEX);
+    }
+  });
+
+  it("passes through to the API unchanged when a web build is absent", async () => {
+    const { api, fetch } = await fixture(false);
+    expect(fetch).toBe(api.fetch);
+    expect(await (await fetch(new Request(`${ORIGIN}/api/health`))).json()).toEqual({ ok: true });
+    expect((await fetch(new Request(`${ORIGIN}/projects/example`))).status).toBe(404);
+  });
+
+  it("rejects unsafe raw paths over HTTP before URL normalization can hide them", async () => {
+    const { fetch } = await fixture();
+    const listener = getRequestListener((req, { incoming }) => fetch(req, incoming.url), {
+      overrideGlobalObjects: false,
+    });
+    const server = createServer(listener);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("No static fixture port.");
+      for (const path of [
+        "/assets/../index.html",
+        "/assets/%2E%2e/index.html",
+        "/assets/%252e%252e/index.html",
+        "/assets/..%2findex.html",
+        "/assets/%5cindex.html",
+      ]) {
+        const response = await new Promise<number>((resolve, reject) => {
+          const req = request({ hostname: "127.0.0.1", port: address.port, path }, (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          });
+          req.once("error", reject);
+          req.end();
+        });
+        expect(response, path).toBe(400);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

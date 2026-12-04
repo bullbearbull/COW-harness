@@ -1,0 +1,161 @@
+import type { ModelAssignmentChange } from "@cow-harness/protocol";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ApiClient } from "../../api/client";
+import type { AssignmentRow, CatalogModel, ModelGroup, ProviderAccount } from "../../api/models";
+import type { ModelUsage } from "../../api/usage";
+import { errorMessage } from "../MessageForm";
+import { Accounts } from "./Accounts";
+import { Assignments, BulkAssignments } from "./Assignments";
+import { Groups } from "./Groups";
+import { Usage } from "./Usage";
+
+interface ModelData {
+  models: CatalogModel[];
+  groups: ModelGroup[];
+  accounts: ProviderAccount[];
+}
+
+export function ModelsPanel({
+  api,
+  revision,
+  usage,
+}: {
+  api: ApiClient;
+  revision: number;
+  usage: ReadonlyMap<string, ModelUsage>;
+}) {
+  const [data, setData] = useState<ModelData | null>(null);
+  const [error, setError] = useState("");
+  const [assignments, setAssignments] = useState<AssignmentRow[] | null>(null);
+  const [assignmentsError, setAssignmentsError] = useState("");
+  const latest = useRef(0);
+  const initialRevision = useRef(revision);
+
+  useEffect(() => {
+    let current = true;
+    Promise.all([api.listModels(), api.listGroups(), api.listAccounts()]).then(
+      ([models, groups, accounts]) => {
+        if (current) {
+          setData({ models, groups, accounts });
+          setError("");
+        }
+      },
+      (failure: unknown) => {
+        if (current) setError(errorMessage(failure));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [api]);
+
+  const reload = useCallback(async (): Promise<boolean> => {
+    const version = ++latest.current;
+    try {
+      const next = await api.listAssignments();
+      if (version === latest.current) {
+        setAssignments(next);
+        setAssignmentsError("");
+      }
+      return true;
+    } catch (failure) {
+      if (version === latest.current) setAssignmentsError(errorMessage(failure));
+      return false;
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void reload();
+    return () => {
+      latest.current += 1;
+    };
+  }, [reload]);
+
+  useEffect(() => {
+    if (initialRevision.current === revision) return;
+    initialRevision.current = revision;
+    void reload();
+  }, [revision, reload]);
+
+  async function reloadGroups(): Promise<ModelGroup[]> {
+    const groups = await api.listGroups();
+    setData((previous) => (previous === null ? null : { ...previous, groups }));
+    return groups;
+  }
+
+  async function save(change: ModelAssignmentChange) {
+    await api.changeAssignments(change);
+    await reload();
+  }
+
+  function replaceGroup(group: ModelGroup) {
+    setData((previous) => {
+      if (previous === null) return previous;
+      return {
+        ...previous,
+        groups: previous.groups.some(({ id }) => id === group.id)
+          ? previous.groups.map((old) => (old.id === group.id ? group : old))
+          : [...previous.groups, group],
+      };
+    });
+  }
+
+  function deleteGroup(id: string) {
+    setData((previous) =>
+      previous === null
+        ? null
+        : { ...previous, groups: previous.groups.filter((group) => group.id !== id) },
+    );
+  }
+
+  function replaceAccount(account: ProviderAccount) {
+    setData((previous) =>
+      previous === null
+        ? null
+        : {
+            ...previous,
+            accounts: previous.accounts.map((old) =>
+              old.provider === account.provider ? account : old,
+            ),
+          },
+    );
+  }
+
+  return (
+    <>
+      <h1>Models</h1>
+      {error && <p role="alert">{error}</p>}
+      {assignmentsError && <p role="alert">{assignmentsError}</p>}
+      {data === null ? (
+        !error && <p>Loading models…</p>
+      ) : (
+        <>
+          {assignments === null ? (
+            !assignmentsError && <p>Loading assignments…</p>
+          ) : (
+            <>
+              <Assignments assignments={assignments} models={data.models} save={save} />
+              <BulkAssignments
+                assignments={assignments}
+                models={data.models}
+                groups={data.groups}
+                api={api}
+                reload={reload}
+                reloadGroups={reloadGroups}
+              />
+            </>
+          )}
+          <Groups
+            groups={data.groups}
+            api={api}
+            reloadGroups={reloadGroups}
+            onSave={replaceGroup}
+            onDelete={deleteGroup}
+          />
+          <Accounts accounts={data.accounts} api={api} onSave={replaceAccount} />
+        </>
+      )}
+      <Usage models={usage} />
+    </>
+  );
+}

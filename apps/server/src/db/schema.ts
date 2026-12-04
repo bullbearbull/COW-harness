@@ -1,4 +1,10 @@
-import type { AssignmentTarget, Effort, RoleId } from "@cow-harness/protocol";
+import type {
+  Activity,
+  ActivityKind,
+  AssignmentTarget,
+  Effort,
+  RoleId,
+} from "@cow-harness/protocol";
 import { integer, primaryKey, real, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
 
 /**
@@ -31,6 +37,7 @@ export const status = sqliteTable(
   "status",
   {
     projectId: text("project_id").notNull(),
+    teamId: text("team_id"),
     id: text("id").notNull(),
     name: text("name").notNull(),
     type: text("type").notNull(),
@@ -55,6 +62,7 @@ export const thread = sqliteTable("thread", {
 export const issue = sqliteTable("issue", {
   id: text("id").primaryKey(),
   projectId: text("project_id").notNull(),
+  teamId: text("team_id"),
   number: integer("number").notNull(),
   title: text("title").notNull(),
   description: text("description").notNull(),
@@ -188,3 +196,91 @@ export const providerAccount = sqliteTable(
   },
   (table) => [unique().on(table.projectId, table.provider)],
 );
+
+export const team = sqliteTable("team", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  key: text("key").notNull(),
+  name: text("name").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const label = sqliteTable("label", {
+  id: text("id").primaryKey(),
+  teamId: text("team_id").notNull(),
+  name: text("name").notNull(),
+  color: text("color").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const issueLabel = sqliteTable(
+  "issue_label",
+  {
+    issueId: text("issue_id").notNull(),
+    labelId: text("label_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.issueId, table.labelId] })],
+);
+
+export const issueRelation = sqliteTable(
+  "issue_relation",
+  {
+    issueId: text("issue_id").notNull(),
+    relatedId: text("related_id").notNull(),
+    type: text("type").$type<"blocks" | "related" | "duplicate">().notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.issueId, table.relatedId, table.type] })],
+);
+
+export const mention = sqliteTable("mention", {
+  id: text("id").primaryKey(),
+  issueId: text("issue_id").notNull(),
+  commentId: text("comment_id"),
+  actorId: text("actor_id").notNull(),
+  sessionId: text("session_id"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const agentActivity = sqliteTable("agent_activity", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull(),
+  type: text("type").$type<ActivityKind>().notNull(),
+  body: text("body", { mode: "json" }).$type<Extract<Activity, { body: unknown }>["body"]>(),
+  action: text("action"),
+  parameter: text("parameter"),
+  result: text("result"),
+  ephemeral: integer("ephemeral", { mode: "boolean" }).notNull().default(false),
+  authorId: text("author_id").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const link = sqliteTable("link", {
+  id: text("id").primaryKey(),
+  issueId: text("issue_id").notNull(),
+  kind: text("kind").$type<"pull_request" | "url">().notNull(),
+  url: text("url").notNull(),
+  relation: text("relation").$type<"closes" | "contributes" | "links">().notNull(),
+  externalState: text("external_state", { mode: "json" }).$type<Record<string, unknown>>(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const document = sqliteTable("document", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  createdBy: text("created_by").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const memory = sqliteTable("memory", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  subject: text("subject").notNull(),
+  content: text("content").notNull(),
+  updatedBy: text("updated_by").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

@@ -99,6 +99,35 @@ textarea {
   }
 }
 
+select {
+  font: inherit;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+  text-align: left;
+}
+
+th,
+td {
+  border-bottom: 1px solid #b9b9b9;
+  padding: 0.35rem;
+  vertical-align: top;
+}
+
+fieldset label {
+  display: flex;
+  align-items: center;
+}
+
+.table-scroll label {
+  display: grid;
+}
+
 .board-actions {
   align-items: center;
   display: flex;

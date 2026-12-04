@@ -7,9 +7,11 @@ import type { ApiClient, Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
+import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { BoardView } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
+import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
 import { ThreadView } from "./components/ThreadView";
 
@@ -94,6 +96,9 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [showModels, setShowModels] = useState(false);
+  const [assignmentRevision, setAssignmentRevision] = useState(0);
+  const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
   const [boardRevision, setBoardRevision] = useState(0);
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
@@ -102,6 +107,10 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
   useEffect(() => {
     const controller = new AbortController();
     const seen = new Set<string>();
+    const acceptTurn = recentTurnIds();
+    const assignments = createRefreshQueue(async () => {
+      if (!controller.signal.aborted) setAssignmentRevision((revision) => revision + 1);
+    });
     let opened = false;
     let listVersion = 0;
     const list = createRefreshQueue(async () => {
@@ -129,12 +138,17 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
         if (state !== "open") return;
         if (opened) {
           list.refresh();
+          assignments.refresh();
           setStreamRevision((revision) => revision + 1);
         }
         opened = true;
       },
       onEvent: (line) => {
         if (isBoardEvent(line.type)) setBoardRevision((revision) => revision + 1);
+        if (line.type === "model.assignment") assignments.schedule();
+        if (line.type === "model.turn" && acceptTurn(line.id)) {
+          setUsage((previous) => addTurn(previous, line.payload));
+        }
         if (line.thread !== null || line.type === "message.thread.open") list.schedule();
         const thread = line.thread;
         if (thread !== null) {
@@ -156,6 +170,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
     return () => {
       controller.abort();
       list.dispose();
+      assignments.dispose();
     };
   }, [api, connection, fetchImpl]);
 
@@ -173,15 +188,28 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
       </header>
       <div className="workspace">
         <nav aria-label="Threads">
-          <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>
+          <button
+            type="button"
+            aria-pressed={!showModels && selected === null}
+            onClick={() => {
+              setShowModels(false);
+              setSelected(null);
+            }}
+          >
             Project chat
           </button>
           <button
             type="button"
-            aria-pressed={selected === "board"}
-            onClick={() => setSelected("board")}
+            aria-pressed={!showModels && selected === "board"}
+            onClick={() => {
+              setShowModels(false);
+              setSelected("board");
+            }}
           >
             Board
+          </button>
+          <button type="button" aria-pressed={showModels} onClick={() => setShowModels(true)}>
+            Models
           </button>
           <h2>Threads</h2>
           {threadsError && <p role="alert">{threadsError}</p>}
@@ -190,8 +218,11 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
               <li key={thread.id}>
                 <button
                   type="button"
-                  aria-pressed={selected === thread.id}
-                  onClick={() => setSelected(thread.id)}
+                  aria-pressed={!showModels && selected === thread.id}
+                  onClick={() => {
+                    setShowModels(false);
+                    setSelected(thread.id);
+                  }}
                 >
                   {thread.title} ({thread.status})
                 </button>
@@ -200,7 +231,9 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
           </ul>
         </nav>
         <main>
-          {selected === null ? (
+          {showModels ? (
+            <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
+          ) : selected === null ? (
             <ProjectChat api={api} messages={chat} />
           ) : selected === "board" ? (
             <BoardView api={api} revision={boardRevision + streamRevision} />

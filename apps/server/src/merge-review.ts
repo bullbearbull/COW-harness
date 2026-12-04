@@ -1,0 +1,64 @@
+import { GitSha, type GuardedAction } from "@cow-harness/protocol";
+import type { PullRequestReviewStatus, RepoHost } from "./ports.js";
+
+export type MergeAction = Extract<GuardedAction, { type: "pr.merge" }>;
+
+export function reviewChecks(checks: PullRequestReviewStatus["checks"]) {
+  return checks.map((check) => ({
+    name: check.name,
+    state:
+      check.status !== "completed" || check.conclusion === null
+        ? ("pending" as const)
+        : ["success", "neutral", "skipped"].includes(check.conclusion)
+          ? ("passed" as const)
+          : ("failed" as const),
+  }));
+}
+
+export async function replacementReview(
+  repo: RepoHost,
+  action: MergeAction,
+  decisionId: string,
+  observedHead: string,
+): Promise<string> {
+  const [diffResult, statusResult] = await Promise.allSettled([
+    repo.pullRequestDiff(action.repo, action.pr),
+    repo.pullRequestStatus(action.repo, action.pr),
+  ]);
+  const diff = diffResult.status === "fulfilled" ? diffResult.value : undefined;
+  const status = statusResult.status === "fulfilled" ? statusResult.value : undefined;
+  const commonHead =
+    diff !== undefined && diff.headSha === status?.headSha
+      ? GitSha.safeParse(diff.headSha).data
+      : undefined;
+  const head = commonHead ?? observedHead;
+  let changes = "Diff preview is unavailable for this revision.";
+  if (diff?.headSha === head) {
+    const counts = diff.files.reduce(
+      (sum, file) => ({
+        additions: sum.additions + file.additions,
+        deletions: sum.deletions + file.deletions,
+      }),
+      { additions: 0, deletions: 0 },
+    );
+    const files = `${diff.files.length} ${diff.files.length === 1 ? "file" : "files"}`;
+    changes = `Diff preview: ${files}, +${counts.additions}/-${counts.deletions}${diff.truncated ? " (truncated)" : ""}.`;
+  }
+  let checks = "Check results are unavailable for this revision.";
+  if (status?.headSha === head) {
+    const counts = { passed: 0, failed: 0, pending: 0 };
+    for (const { state } of reviewChecks(status.checks)) counts[state]++;
+    checks =
+      status.checks.length === 0
+        ? "Checks: none reported."
+        : `Checks: ${counts.passed} passed, ${counts.failed} failed, ${counts.pending} pending.`;
+  }
+  // Use bounded counts and validated identifiers, not untrusted patch or check text.
+  return [
+    `Merge decision ${decisionId} was closed because the pull request head changed.`,
+    `Current observed head: ${head}.`,
+    changes,
+    checks,
+    "Review this revision and ask the owner to confirm a new merge decision. The previous approval does not apply.",
+  ].join("\n");
+}

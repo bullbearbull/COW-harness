@@ -26,7 +26,118 @@ function commitRef(sha: string, type = "commit"): Response {
   return json({ object: { type, sha } });
 }
 
+function reviewRevision(changedFiles: number, head = HEAD, base = BASE): Response {
+  return json({ changed_files: changedFiles, head: { sha: head }, base: { sha: base } });
+}
+
+function reviewFile(filename: string, fields: Record<string, unknown> = {}) {
+  return {
+    filename,
+    additions: 1,
+    deletions: 2,
+    status: "modified",
+    patch: "@@ -1,2 +1 @@\n+new",
+    ...fields,
+  };
+}
+
+function nextPage(data: unknown[]): Response {
+  return json(data, { headers: { link: `<${ROOT}/pulls/5/files?page=2>; rel="next"` } });
+}
+
 const merge = { repo: REPO, pr: 5, headSha: HEAD, method: "squash" } as const;
+
+describe("GitHub pull request diff", () => {
+  it("reads all pages and returns rename, deletion, and binary file metadata", async () => {
+    const { adapter, fetch } = host(
+      reviewRevision(4),
+      nextPage([
+        reviewFile("new.txt", { status: "renamed", previous_filename: "old.txt" }),
+        reviewFile("deleted.txt", { status: "removed", additions: 0 }),
+      ]),
+      json([
+        reviewFile("added.txt", { status: "added", deletions: 0 }),
+        reviewFile("fixture.bin", {
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          patch: undefined,
+        }),
+      ]),
+      reviewRevision(4),
+    );
+    await expect(adapter.pullRequestDiff(REPO, 5)).resolves.toMatchObject({
+      baseSha: BASE,
+      headSha: HEAD,
+      truncated: false,
+      files: [
+        {
+          path: "new.txt",
+          previousPath: "old.txt",
+          status: "renamed",
+          additions: 1,
+          deletions: 2,
+          patch: expect.stringContaining("+new"),
+          patchTruncated: false,
+        },
+        { path: "deleted.txt", status: "removed", additions: 0 },
+        { path: "added.txt", status: "added", deletions: 0 },
+        { path: "fixture.bin", status: "added", patch: null, patchTruncated: false },
+      ],
+    });
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`${ROOT}/pulls/5`, "GET"],
+      [`${ROOT}/pulls/5/files?per_page=100&page=1`, "GET"],
+      [`${ROOT}/pulls/5/files?per_page=100&page=2`, "GET"],
+      [`${ROOT}/pulls/5`, "GET"],
+    ]);
+  });
+
+  it("stops paging at the file cap and bounds each patch and the aggregate in valid UTF-8", async () => {
+    const page = (offset: number) =>
+      Array.from({ length: 100 }, (_, index) =>
+        reviewFile(`file-${offset + index}.txt`, { patch: "가".repeat(6000) }),
+      );
+    const { adapter, fetch } = host(
+      reviewRevision(210),
+      nextPage(page(0)),
+      nextPage(page(100)),
+      reviewRevision(210),
+    );
+    const patchList = await adapter.pullRequestDiff(REPO, 5);
+    expect(patchList.files).toHaveLength(200);
+    expect(patchList.truncated).toBe(true);
+    let total = 0;
+    for (const { patch, patchTruncated } of patchList.files) {
+      const bytes = Buffer.byteLength(patch ?? "");
+      expect(bytes).toBeLessThanOrEqual(16 * 1024);
+      expect(patch ?? "").not.toContain("\uFFFD");
+      expect(patchTruncated).toBe(true);
+      total += bytes;
+    }
+    expect(total).toBeLessThanOrEqual(128 * 1024);
+    expect(patchList.files.at(-1)?.patch).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("reports pull request file list 404 as not found", async () => {
+    const { adapter } = host(reviewRevision(1), json({}, { status: 404 }));
+    await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
+      error: { code: "not_found" },
+    });
+  });
+
+  it("discards a file list when the PR revision changed while reading it", async () => {
+    const { adapter } = host(
+      reviewRevision(1),
+      json([reviewFile("file.txt")]),
+      reviewRevision(1, "c".repeat(40)),
+    );
+    await expect(adapter.pullRequestDiff(REPO, 5)).rejects.toMatchObject({
+      error: { code: "conflict", retryable: true },
+    });
+  });
+});
 
 describe("GitHub repo host", () => {
   it("opens a pull request and sends guarded request options", async () => {
@@ -164,12 +275,15 @@ describe("GitHub repo host", () => {
     ["timeout", () => new DOMException("Request timed out", "TimeoutError")],
     ["transport failure", () => new TypeError("Connection lost")],
     ["unparseable body", () => new Response("incomplete")],
+    ["gateway timeout", () => new Response("Gateway Timeout", { status: 504 })],
+    ["edge timeout", () => json({ errors: [{ message: "Timed out" }] }, { status: 524 })],
     ["missing mutation payload", () => json({ data: { updateRefs: null } })],
   ] as const)("accepts an absent ref after an unknown outcome (%s)", async (_label, response) => {
     const { adapter, fetch } = host(
       json({ node_id: "repository-id" }),
       response(),
       json({}, { status: 404 }),
+      json({ node_id: "repository-id" }),
     );
     await expect(
       adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
@@ -178,7 +292,55 @@ describe("GitHub repo host", () => {
       ROOT,
       "https://api.github.com/graphql",
       `${ROOT}/git/ref/heads/cow/change`,
+      ROOT,
     ]);
+  });
+
+  it.each([
+    ["permission denied", () => json({}, { status: 403 })],
+    ["repository not found", () => json({}, { status: 404 })],
+    ["temporary failure", () => json({}, { status: 503 })],
+    ["replacement repository", () => json({ node_id: "a-different-repository-id" })],
+  ] as const)(
+    "does not confirm a timed-out deletion when the ref is absent but access is unverified (%s)",
+    async (_label, access) => {
+      const { adapter, fetch } = host(
+        json({ node_id: "repository-id" }),
+        new Response("Gateway Timeout", { status: 504 }),
+        json({}, { status: 404 }),
+        access(),
+      );
+      await expect(
+        adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+      ).rejects.toMatchObject({
+        error: {
+          code: "timeout",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: true,
+        },
+      });
+      expect(fetch.mock.calls[3]?.[0]).toBe(ROOT);
+      expect(fetch.mock.calls[3]?.[1]?.method).toBe("GET");
+    },
+  );
+
+  it("keeps a non-timeout deletion outcome unknown if the repository cannot be rechecked", async () => {
+    const { adapter, fetch } = host(
+      json({ node_id: "repository-id" }),
+      new TypeError("Connection lost"),
+      json({}, { status: 404 }),
+      json({}, { status: 401 }),
+    );
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "upstream",
+        message: expect.stringContaining("outcome is unknown"),
+        retryable: true,
+      },
+    });
+    expect(fetch.mock.calls[3]?.[0]).toBe(ROOT);
   });
 
   it.each([
@@ -195,21 +357,45 @@ describe("GitHub repo host", () => {
     ).rejects.toMatchObject({ error: { code: "conflict" } });
   });
 
-  it("requires a GraphQL URL with a custom API URL before issuing requests", () => {
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    expect(
-      () =>
-        new GitHubRepoHost({ token: TOKEN, apiUrl: "https://git.example.invalid/api/v3", fetch }),
-    ).toThrow(
-      expect.objectContaining({
-        error: {
-          code: "invalid_input",
-          message: expect.not.stringContaining(TOKEN),
-          retryable: false,
-        },
-      }),
+  it.each([
+    ["still present", () => commitRef(HEAD)],
+    ["at a different revision", () => commitRef(BASE)],
+    ["lookup failed", () => new Response("Unavailable", { status: 503 })],
+  ])("reports an unknown outcome when deletion timed out and the ref is %s", async (_, ref) => {
+    const { adapter, fetch } = host(
+      json({ node_id: "repository-id" }),
+      new Response("Upstream timed out", { status: 504 }),
+      ref(),
     );
-    expect(fetch).not.toHaveBeenCalled();
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "timeout",
+        message: expect.stringContaining("outcome is unknown"),
+        retryable: true,
+      },
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads a custom REST endpoint without GraphQL and requires it only for deletion", async () => {
+    const apiUrl = "https://git.example.invalid/api/v3";
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(commitRef(HEAD));
+    const adapter = new GitHubRepoHost({ token: TOKEN, apiUrl, fetch });
+    await expect(adapter.branchHead(REPO, "cow/change")).resolves.toBe(HEAD);
+    await expect(
+      adapter.deleteBranch({ repo: REPO, branch: "cow/change", sha: HEAD }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: expect.not.stringContaining(TOKEN),
+        retryable: false,
+      },
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      `${apiUrl}/repos/${REPO}/git/ref/heads/cow/change`,
+    ]);
   });
 
   it("uses the provided GraphQL URL with a custom REST API URL", async () => {

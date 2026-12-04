@@ -1,6 +1,14 @@
+import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
 import { RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
-import type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";
+import type {
+  BranchComparison,
+  PullRequestDiff,
+  PullRequestFile,
+  PullRequestOpened,
+  PullRequestStatus,
+  RepoHost,
+} from "./types.js";
 
 export interface GitHubOptions {
   token: string;
@@ -17,6 +25,7 @@ type Method = "GET" | "POST" | "PUT";
 const UPDATE_REFS =
   "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 const GITHUB_API = "https://api.github.com";
+const TIMEOUT_STATUSES = new Set([408, 504, 522, 524]);
 
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
 const HEAD_CHANGED = "The pull request head changed; nothing was merged.";
@@ -49,6 +58,27 @@ function num(value: unknown): number {
   return value;
 }
 
+const DIFF_PAGE_SIZE = 100;
+// A bounded safeguard for proxies that return short or empty pages with a next link.
+const MAX_DIFF_PAGES = 20;
+
+function pullFile(value: unknown): Omit<PullRequestFile, "patchTruncated"> {
+  const row = obj(value);
+  const status =
+    row.status === "copied" ? "added" : row.status === "changed" ? "modified" : row.status;
+  if (status !== "added" && status !== "modified" && status !== "removed" && status !== "renamed") {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected file status.");
+  }
+  return {
+    path: str(row.filename),
+    ...(status === "renamed" ? { previousPath: str(row.previous_filename) } : {}),
+    status,
+    additions: num(row.additions),
+    deletions: num(row.deletions),
+    patch: typeof row.patch === "string" ? row.patch : null,
+  };
+}
+
 function actor(value: unknown): { author: string; authorIsBot: boolean } {
   const user = value == null ? {} : obj(value);
   return {
@@ -77,19 +107,17 @@ async function tryJson(response: Response): Promise<unknown> {
 export class GitHubRepoHost implements RepoHost {
   private readonly token: string;
   private readonly apiUrl: string;
-  private readonly graphqlUrl: string;
+  private readonly graphqlUrl: string | undefined;
   private readonly apiVersion: string;
   private readonly timeoutMs: number;
   private readonly fetcher: typeof fetch;
 
   constructor(options: GitHubOptions) {
     const apiUrl = (options.apiUrl ?? GITHUB_API).replace(/\/+$/, "");
-    if (apiUrl !== GITHUB_API && !options.graphqlUrl?.trim()) {
-      throw new RepoHostError("invalid_input", "A custom GitHub API URL requires a GraphQL URL.");
-    }
     this.token = options.token;
     this.apiUrl = apiUrl;
-    this.graphqlUrl = options.graphqlUrl ?? `${GITHUB_API}/graphql`;
+    this.graphqlUrl =
+      options.graphqlUrl?.trim() || (apiUrl === GITHUB_API ? `${GITHUB_API}/graphql` : undefined);
     this.apiVersion = options.apiVersion ?? "2022-11-28";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetcher = options.fetch ?? globalThis.fetch;
@@ -253,6 +281,12 @@ export class GitHubRepoHost implements RepoHost {
     const prefix = repoPath(input.repo);
     validateBranch(input.branch);
     validateSha(input.sha);
+    if (!this.graphqlUrl) {
+      throw new RepoHostError(
+        "invalid_input",
+        "A custom GitHub API URL requires a GraphQL URL to delete a branch.",
+      );
+    }
     const repositoryId = str(obj(await this.rest(prefix)).node_id);
     const variables = {
       input: {
@@ -268,27 +302,56 @@ export class GitHubRepoHost implements RepoHost {
     };
     let detail = "";
     let outcomeUnknown = true;
+    let timedOut = false;
     try {
       const response = await this.request(this.graphqlUrl, "POST", {
         query: UPDATE_REFS,
         variables,
       });
-      if (response.status !== 200) outcomeUnknown = false;
-      const value = obj(await tryJson(response));
-      const errors = value.errors == null ? [] : list(value.errors);
-      if (errors.length > 0) {
-        outcomeUnknown = false;
-        detail = this.detail(obj(errors[0]).message);
-      } else if (response.status === 200) {
-        obj(obj(value.data).updateRefs);
-        return;
+      if (TIMEOUT_STATUSES.has(response.status)) {
+        timedOut = true;
+      } else {
+        if (response.status !== 200) outcomeUnknown = false;
+        const value = obj(await tryJson(response));
+        const errors = value.errors == null ? [] : list(value.errors);
+        if (errors.length > 0) {
+          outcomeUnknown = false;
+          detail = this.detail(obj(errors[0]).message);
+        } else if (response.status === 200) {
+          obj(obj(value.data).updateRefs);
+          return;
+        }
       }
     } catch (error) {
       if (!(error instanceof RepoHostError)) throw error;
+      timedOut ||= error.error.code === "timeout";
       detail = this.detail(error.message);
     }
-    const current = await this.branchHead(input.repo, input.branch);
-    if (current === null && outcomeUnknown) return;
+    const unknownTimeout = () =>
+      new RepoHostError(
+        "timeout",
+        "The GitHub branch deletion timed out; its outcome is unknown.",
+        true,
+      );
+    let current: string | null;
+    try {
+      current = await this.branchHead(input.repo, input.branch);
+    } catch (error) {
+      if (timedOut && error instanceof RepoHostError) throw unknownTimeout();
+      throw error;
+    }
+    if (current === null && outcomeUnknown) {
+      try {
+        // GitHub may return 404 when the repository is no longer visible.
+        const verifiedId = str(obj(await this.rest(prefix)).node_id);
+        if (verifiedId === repositoryId) return;
+      } catch (error) {
+        if (!(error instanceof RepoHostError)) throw error;
+      }
+      if (timedOut) throw unknownTimeout();
+      throw new RepoHostError("upstream", "The GitHub branch deletion outcome is unknown.", true);
+    }
+    if (timedOut) throw unknownTimeout();
     if (current !== input.sha) throw new RepoHostError("conflict", BRANCH_CHANGED);
     throw new RepoHostError(
       "upstream",
@@ -348,6 +411,53 @@ export class GitHubRepoHost implements RepoHost {
       commitsTruncated: num(data.total_commits) > commits.length,
       files,
       filesTruncated: rawFiles.length >= 300,
+    };
+  }
+
+  async pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const readRevision = async () => {
+      const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+      return {
+        headSha: str(obj(data.head).sha),
+        baseSha: str(obj(data.base).sha),
+        changedFiles: typeof data.changed_files === "number" ? num(data.changed_files) : undefined,
+      };
+    };
+    const before = await readRevision();
+    const preview = new DiffPreview();
+    let more = false;
+    for (let page = 1; page <= MAX_DIFF_PAGES; page++) {
+      const response = await this.request(
+        `${this.apiUrl}${prefix}/pulls/${pr}/files?per_page=${DIFF_PAGE_SIZE}&page=${page}`,
+        "GET",
+      );
+      if (!response.ok) throw await this.httpError(response);
+      const entries = list(await tryJson(response));
+      const available = MAX_DIFF_FILES - preview.files.length;
+      for (const row of entries.slice(0, available)) preview.add(pullFile(row));
+      // Use the link as a continuation signal; never forward credentials to a returned URL.
+      more = /;\s*rel="next"(?:\s*[,;]|\s*$)/u.test(response.headers.get("link") ?? "");
+      preview.truncated ||= entries.length > available;
+      if (!more || preview.files.length === MAX_DIFF_FILES) break;
+    }
+    preview.truncated ||=
+      more || (before.changedFiles !== undefined && before.changedFiles > preview.files.length);
+
+    const after = await readRevision();
+    if (after.headSha !== before.headSha || after.baseSha !== before.baseSha) {
+      throw new RepoHostError(
+        "conflict",
+        "The pull request changed while its diff was being read.",
+        true,
+      );
+    }
+    return {
+      headSha: before.headSha,
+      baseSha: before.baseSha,
+      files: preview.files,
+      truncated: preview.truncated,
     };
   }
 

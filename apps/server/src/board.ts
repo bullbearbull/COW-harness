@@ -1,24 +1,27 @@
-import type {
-  ActorKind,
-  ActorRef,
-  ChecklistUpdate,
-  DecisionRequest,
-  Effort,
-  IssueSpec,
-  ProjectId,
-  RoleId,
-  RoleSpec,
+import { isOpenSession } from "@cow-harness/policy";
+import {
+  type ActorKind,
+  type ActorRef,
+  type ChecklistUpdate,
+  type DecisionRequest,
+  type Effort,
+  type IssueSpec,
+  type ProjectId,
+  type RoleId,
+  type RoleSpec,
   SessionState,
-  ThreadId,
-  ThreadState,
-  Trust,
+  type ThreadId,
+  type ThreadState,
+  type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { ToolFailure } from "./tools/errors.js";
 
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
@@ -29,16 +32,19 @@ export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
 
-/** 05 §1. The default statuses; `id` is what `issue_save.statusId` takes. */
-export const DEFAULT_STATUSES = [
-  { id: "backlog", name: "Backlog", type: "backlog" },
-  { id: "todo", name: "Todo", type: "unstarted" },
-  { id: "in_progress", name: "In Progress", type: "started" },
-  { id: "in_review", name: "In Review", type: "review" },
-  { id: "done", name: "Done", type: "completed" },
-  { id: "canceled", name: "Canceled", type: "canceled" },
-  { id: "duplicate", name: "Duplicate", type: "canceled" },
-] as const;
+export {
+  DEFAULT_STATUSES,
+  type DocumentRow,
+  type IssueFilter,
+  type IssueRelationRow,
+  type LabelRow,
+  type LinkRow,
+  type MemoryRow,
+  type MentionRow,
+  type NewActivity,
+  type NewLink,
+  type TeamRow,
+} from "./board/data.js";
 
 /** Who caused a board change, for its event (06 §1). */
 export interface ChangeMeta {
@@ -50,6 +56,7 @@ export interface ChangeMeta {
 
 export interface NewIssue {
   projectId: ProjectId;
+  teamId?: string | undefined;
   title: string;
   description?: string | undefined;
   statusId?: string | undefined;
@@ -75,20 +82,21 @@ export type IssuePatch = Partial<
     | "branch"
     | "branchWorkerId"
   >
->;
+> & { teamId?: string | undefined };
 
 /**
  * The board and thread tables (05 §1). Every change that 06 §1 lists
  * (`issue.*`, `comment.*`, `session.*`, `decision.*`) writes its event in the
  * same transaction. Callers check permissions and policies first.
  */
-export class Board {
+export class Board extends BoardData {
   readonly #db: Db;
   readonly #log: EventLog;
   readonly #ids: IdGenerator;
   readonly #clock: Clock;
 
   constructor(db: Db, log: EventLog, ids: IdGenerator, clock: Clock) {
+    super(db, log, ids, clock);
     this.#db = db;
     this.#log = log;
     this.#ids = ids;
@@ -160,12 +168,11 @@ export class Board {
         })
         .returning()
         .get();
-      DEFAULT_STATUSES.forEach((status, position) => {
-        this.#db
-          .insert(t.status)
-          .values({ projectId: row.id, ...status, position })
-          .run();
-      });
+      this.insertTeam(
+        { id: defaultTeamId(row.id), key: row.key, name: row.name, projectId: row.id },
+        true,
+        { actor: { kind: "human", id: input.ownerId }, trust: "principal", threadId: null },
+      );
       return row;
     });
   }
@@ -186,12 +193,31 @@ export class Board {
       .get();
   }
 
-  /** The first status of a type, by position (05 §5 moves issues by type). */
-  statusOfType(projectId: string, type: string): StatusRow | undefined {
+  listStatuses(projectId: string, teamId: string): StatusRow[] {
     return this.#db
       .select()
       .from(t.status)
-      .where(and(eq(t.status.projectId, projectId), eq(t.status.type, type)))
+      .where(and(eq(t.status.projectId, projectId), eq(t.status.teamId, teamId)))
+      .orderBy(asc(t.status.position), asc(t.status.id))
+      .all();
+  }
+
+  /** The first status of a type, by position (05 §5 moves issues by type). */
+  statusOfType(
+    projectId: string,
+    type: string,
+    teamId = defaultTeamId(projectId),
+  ): StatusRow | undefined {
+    return this.#db
+      .select()
+      .from(t.status)
+      .where(
+        and(
+          eq(t.status.projectId, projectId),
+          eq(t.status.type, type),
+          eq(t.status.teamId, teamId),
+        ),
+      )
       .orderBy(asc(t.status.position))
       .get();
   }
@@ -272,6 +298,14 @@ export class Board {
     return this.#log.transaction(() => {
       const project = this.getProject(input.projectId);
       if (project === undefined) throw new Error("project disappeared");
+      const team = this.teamForProject(project.id, input.teamId);
+      const initial =
+        input.statusId === undefined
+          ? this.statusOfType(project.id, "backlog", team.id)
+          : this.getStatus(project.id, input.statusId);
+      if (!initial || initial.teamId !== team.id) {
+        throw new ToolFailure("invalid_input", "The issue status must belong to its team.");
+      }
       this.#db
         .update(t.project)
         .set({ nextIssueNumber: project.nextIssueNumber + 1 })
@@ -283,10 +317,11 @@ export class Board {
         .values({
           id: this.#ids.next("iss"),
           projectId: project.id,
+          teamId: team.id,
           number: project.nextIssueNumber,
           title: input.title,
           description: input.description ?? "",
-          statusId: input.statusId ?? "backlog",
+          statusId: initial.id,
           priority: input.priority ?? 0,
           assigneeId: input.assigneeId ?? null,
           delegateId: input.delegateId ?? null,
@@ -343,8 +378,54 @@ export class Board {
     return this.#log.transaction(() => {
       const before = this.getIssue(id);
       if (before === undefined) throw new Error("issue disappeared");
+      const team = this.teamForProject(
+        before.projectId,
+        patch.teamId ?? before.teamId ?? undefined,
+      );
+      const moving = team.id !== before.teamId;
+      if (moving) {
+        const blockingLabels = this.#db
+          .select({ id: t.label.id })
+          .from(t.issueLabel)
+          .innerJoin(t.label, eq(t.issueLabel.labelId, t.label.id))
+          .where(and(eq(t.issueLabel.issueId, id), ne(t.label.teamId, team.id)))
+          .orderBy(asc(t.label.id))
+          .all();
+        if (blockingLabels.length > 0) {
+          throw new ToolFailure(
+            "invalid_input",
+            `Remove labels from other teams before moving the issue: ${blockingLabels.map(({ id }) => id).join(", ")}.`,
+          );
+        }
+      }
+      let applied = patch;
+      if (moving || patch.statusId !== undefined) {
+        const requested = this.getStatus(before.projectId, patch.statusId ?? before.statusId);
+        const suitable =
+          requested && moving && requested.teamId !== team.id
+            ? this.statusOfType(before.projectId, requested.type, team.id)
+            : requested;
+        if (!suitable || suitable.teamId !== team.id) {
+          throw new ToolFailure("invalid_input", "The issue status must belong to its team.");
+        }
+        if (
+          suitable.id !== before.statusId &&
+          suitable.type === "canceled" &&
+          this.#db
+            .select({ id: t.link.id })
+            .from(t.link)
+            .where(and(eq(t.link.issueId, id), eq(t.link.kind, "pull_request")))
+            .get() !== undefined
+        ) {
+          throw new ToolFailure(
+            "invalid_input",
+            "Remove the pull request link before canceling or marking the issue as a duplicate.",
+          );
+        }
+        applied = { ...patch, teamId: team.id, statusId: suitable.id };
+      }
       const changes: Record<string, { from: unknown; to: unknown }> = {};
-      for (const [key, value] of Object.entries(patch) as [keyof IssuePatch, unknown][]) {
+      for (const [key, value] of Object.entries(applied) as [keyof IssuePatch, unknown][]) {
         if (value === undefined) continue;
         const from = before[key];
         if (JSON.stringify(from) !== JSON.stringify(value)) changes[key] = { from, to: value };
@@ -352,7 +433,7 @@ export class Board {
       if (Object.keys(changes).length === 0) return before;
       const row = this.#db
         .update(t.issue)
-        .set({ ...patch, updatedAt: this.#clock.iso() })
+        .set({ ...applied, updatedAt: this.#clock.iso() })
         .where(eq(t.issue.id, id))
         .returning()
         .get();
@@ -395,13 +476,69 @@ export class Board {
     return this.#db.select().from(t.comment).where(eq(t.comment.id, id)).get();
   }
 
-  listComments(issueId: string): CommentRow[] {
+  /** Oldest first; when requested, limit the read to the most recent comments. */
+  listComments(issueId: string, latest?: number): CommentRow[] {
+    if (latest !== undefined) {
+      return this.#db
+        .select()
+        .from(t.comment)
+        .where(eq(t.comment.issueId, issueId))
+        .orderBy(desc(t.comment.createdAt), desc(t.comment.id))
+        .limit(latest)
+        .all()
+        .reverse();
+    }
     return this.#db
       .select()
       .from(t.comment)
       .where(eq(t.comment.issueId, issueId))
       .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
       .all();
+  }
+
+  pageComments(issueId: string, { limit, cursor }: { limit: number; cursor?: string }) {
+    const scope = eq(t.comment.issueId, issueId);
+    const after =
+      cursor === undefined
+        ? undefined
+        : this.#db
+            .select({ id: t.comment.id, createdAt: t.comment.createdAt })
+            .from(t.comment)
+            .where(and(scope, eq(t.comment.id, cursor)))
+            .get();
+    if (cursor !== undefined && after === undefined) {
+      throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+    }
+
+    // Page the keys in storage before selecting any full comment bodies.
+    const keys = this.#db
+      .select({ id: t.comment.id })
+      .from(t.comment)
+      .where(
+        and(
+          scope,
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.comment.createdAt, after.createdAt),
+                and(eq(t.comment.createdAt, after.createdAt), gt(t.comment.id, after.id)),
+              ),
+        ),
+      )
+      .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
+      .limit(limit + 1)
+      .all();
+    const ids = keys.slice(0, limit).map(({ id }) => id);
+    const rows =
+      ids.length === 0
+        ? []
+        : this.#db
+            .select()
+            .from(t.comment)
+            .where(and(scope, inArray(t.comment.id, ids)))
+            .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
+            .all();
+    return { rows, nextCursor: keys.length > limit ? (rows.at(-1)?.id ?? null) : null };
   }
 
   // Agent sessions
@@ -414,7 +551,7 @@ export class Board {
       model: string;
       effort: Effort | null;
       trigger: string;
-      directiveCommentId: string;
+      directiveCommentId: string | null;
       writes: boolean;
       branch: string | null;
       state: SessionState;
@@ -464,6 +601,58 @@ export class Board {
 
   getSession(id: string): SessionRow | undefined {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
+  }
+
+  /** Retry only a confirmed start refusal or the latest prompt's confirmed refusal. */
+  canRetryIssueDelegate(issue: IssueRow, workerId: string): boolean {
+    const latest = this.#db
+      .select({
+        id: t.agentSession.id,
+        trigger: t.agentSession.trigger,
+        state: t.agentSession.state,
+      })
+      .from(t.agentSession)
+      .where(and(eq(t.agentSession.issueId, issue.id), eq(t.agentSession.workerId, workerId)))
+      .orderBy(desc(t.agentSession.id))
+      .get();
+    if (latest === undefined) return false;
+    const eventScope = and(
+      eq(t.event.projectId, issue.projectId),
+      sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
+    );
+    if (latest.trigger === "delegate" && latest.state === "error") {
+      return (
+        this.#db
+          .select({ id: t.event.id })
+          .from(t.event)
+          .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
+          .get() !== undefined
+      );
+    }
+    const state = SessionState.safeParse(latest.state);
+    if (!state.success || !isOpenSession(state.data)) return false;
+
+    const attempt = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(and(eventScope, eq(t.event.type, "session.prompt_attempted")))
+      .orderBy(desc(t.event.seq))
+      .get();
+    // A late refusal for an older attempt must not reopen a retry after a newer attempt.
+    return (
+      attempt !== undefined &&
+      this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(
+          and(
+            eventScope,
+            eq(t.event.type, "session.prompt_rejected"),
+            eq(t.event.causedBy, attempt.id),
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   /** Oldest first, as `decideWorkerCall` expects (02 P2). */

@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { Effort } from "@cow-harness/protocol";
 import { serve } from "@hono/node-server";
 import { z } from "zod";
@@ -8,11 +9,11 @@ import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
 import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
+import { withWebUi } from "./web-static.js";
 
 /**
- * Server entry. Settings come from the environment (07 §2). Model keys are
- * read by the providers from their usual variables (for example
- * `ANTHROPIC_API_KEY`) and never written anywhere by the engine.
+ * Server entry. Settings come from the environment (07 §2). The model catalog
+ * reads provider keys from the named environment variables at startup.
  */
 const Env = z.object({
   COW_DATABASE: z.string().min(1).default("data/cow.db"),
@@ -36,15 +37,28 @@ const Env = z.object({
 });
 
 function parseModels(json: string) {
+  const invalid = "COW_MODELS must be a valid JSON object mapping names to model configurations.";
+  let input: unknown;
   try {
-    const parsed = ModelCatalogConfig.safeParse(JSON.parse(json));
-    if (parsed.success) return modelCatalog(parsed.data);
+    input = JSON.parse(json);
   } catch {
-    // A parse error can contain excerpts from the configuration, including keys.
+    // Do not surface raw JSON excerpts from the configuration.
+    throw new Error(invalid);
   }
-  throw new Error(
-    "COW_MODELS must be a valid JSON object mapping model names to model configurations.",
-  );
+  if (
+    input !== null &&
+    typeof input === "object" &&
+    !Array.isArray(input) &&
+    Object.values(input).some(
+      (config: unknown) =>
+        config !== null && typeof config === "object" && Object.hasOwn(config, "apiKey"),
+    )
+  ) {
+    throw new Error("COW_MODELS cannot contain an inline apiKey. Set apiKeyEnv instead.");
+  }
+  const parsed = ModelCatalogConfig.safeParse(input);
+  if (!parsed.success) throw new Error(invalid);
+  return modelCatalog(parsed.data);
 }
 
 const env = Env.parse(process.env);
@@ -81,8 +95,16 @@ const project =
   engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
 
 const app = createApi(engine, { tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }] });
-serve({ fetch: app.fetch, port: env.COW_PORT, hostname: env.COW_HOST }, (info) => {
-  console.log(
-    `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
-  );
-});
+const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)));
+serve(
+  {
+    fetch: (request, { incoming }) => web(request, incoming.url),
+    port: env.COW_PORT,
+    hostname: env.COW_HOST,
+  },
+  (info) => {
+    console.log(
+      `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
+    );
+  },
+);

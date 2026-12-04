@@ -1,23 +1,21 @@
 import {
-  checkBoundary,
   checkDecisionExecute,
   checkMergeMethod,
   checkSecrets,
   type DecisionRecord,
-  decideWorkerCall,
   type LiveState,
   OPEN_SESSION_STATES,
-  type OutboundKind,
 } from "@cow-harness/policy";
 import {
   type ActorRef,
   DecisionRequestShape,
+  GitSha,
   type GuardedAction,
   MessageKind,
   RoleId,
   type RoleListResult,
-  type SessionState,
   type ThreadState,
+  ToolError,
   type Trust,
 } from "@cow-harness/protocol";
 import {
@@ -32,18 +30,16 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
+import { type MergeAction, replacementReview } from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
-import {
-  boundaryConfig,
-  branchName,
-  mergeMethods,
-  projectSettings,
-  roleSpec,
-} from "../settings.js";
+import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { checkOutbound } from "./outbound.js";
+import { createProjectHandlers } from "./project.js";
 import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
+import { prepareWorkerCall } from "./worker-dispatch.js";
 
 export interface HandlerDeps {
   log: EventLog;
@@ -58,8 +54,6 @@ export interface HandlerDeps {
   external?: ExternalMessenger | undefined;
 }
 
-/** 04 §5. A branch slug from `worker_call`: lowercase letters joined by `-`. */
-const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
 const THREAD_READ_PAGE = 50;
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
 
@@ -136,19 +130,66 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
   }
 
-  /** 02 P5, P6. Text that leaves for the repository host. */
-  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind): void {
-    const secrets = checkSecrets(text);
-    if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
-    const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
-    if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
-  }
+  async function pendReplacementMerge(
+    call: ToolCall,
+    thread: ThreadRow,
+    card: DecisionRow,
+    action: MergeAction,
+    liveHead: string,
+    message: string,
+  ): Promise<void> {
+    const actor: ActorRef = { kind: "system", id: deps.systemActorId };
+    const closed = log.transaction(() => {
+      const current = ownDecision(card.id, call);
+      if (current.status === "withdrawn" || current.executedAt !== null) return false;
+      board.withdrawDecision(card.id);
+      board.recordExecution(
+        card.id,
+        {
+          ok: false,
+          detail: {
+            code: "conflict",
+            reason: "head_changed",
+            message,
+            pinnedHeadSha: action.headSha,
+            currentHeadSha: liveHead,
+          },
+        },
+        { ...meta(call), actor, projectId: call.projectId },
+      );
+      messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: actor,
+        to: owner(project(call)),
+        kind: "decision.close",
+        body: { decisionId: card.id, reason: "The pull request head changed." },
+        replyTo: card.requestEventId,
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      settleThreadStatus(thread.id);
+      return true;
+    });
+    if (!closed) return;
 
-  function randomSlug(): string {
-    return `task-${ids.ulid().slice(-6).toLowerCase()}`;
+    // No fresh card or approval is created here. The existing message router wakes the Orchestrator.
+    const text = await replacementReview(deps.repo, action, card.id, liveHead);
+    messages.post({
+      projectId: call.projectId,
+      threadId: thread.id,
+      from: actor,
+      to: { kind: "orchestrator", id: thread.orchestratorId },
+      kind: "thread.message",
+      body: { text },
+      trust: "relay",
+      causedBy: call.callEventId,
+    });
   }
 
   return {
+    ...createProjectHandlers(board, messages),
+
     // Coordinator (03 §5)
 
     thread_open: (input, call) =>
@@ -453,7 +494,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }),
 
     decision_execute: async (input, call) => {
-      ownThread(call);
+      const thread = ownThread(call);
       const card = ownDecision(input.decisionId, call);
       const record = decisionRecord(card);
       const allowed = mergeMethods(projectSettings(project(call)));
@@ -467,7 +508,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const live = await readLive(deps, action);
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
-        // 03 §4: a moved head is kept on the card for the person to see.
+        if (
+          action.type === "pr.merge" &&
+          live.type === "pr.merge" &&
+          live.headSha !== action.headSha
+        ) {
+          await pendReplacementMerge(call, thread, card, action, live.headSha, check.message);
+          throw ToolFailure.fromDenial(check);
+        }
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: check.code, message: check.message } },
@@ -480,7 +528,25 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       try {
         detail = await perform(deps, action);
       } catch (error) {
-        const failure = toToolError(error);
+        const reported = ToolError.safeParse(
+          error instanceof Error && "error" in error ? error.error : undefined,
+        );
+        const staleHeadRefusal = "The pull request head changed; nothing was merged.";
+        if (
+          action.type === "pr.merge" &&
+          reported.data?.code === "conflict" &&
+          reported.data.message === staleHeadRefusal
+        ) {
+          // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
+          const head = GitSha.safeParse(
+            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+          );
+          if (head.success && head.data !== action.headSha) {
+            await pendReplacementMerge(call, thread, card, action, head.data, staleHeadRefusal);
+            throw new ToolFailure("conflict", staleHeadRefusal);
+          }
+        }
+        const failure = reported.data ?? toToolError(error);
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: failure.code, message: failure.message } },
@@ -529,165 +595,22 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
     worker_call: async (input, call) => {
       ownThread(call);
-      const row = project(call);
-      const issue = ownIssue(input.issueId, call);
-      const worker = board.getWorkerByRole(input.role);
-      if (worker === undefined) throw notFound(`Role ${input.role}`);
-      if (worker.disabled) throw new ToolFailure("forbidden", "The role is disabled.");
-      const spec = roleSpec(worker);
-      if (spec === undefined)
-        throw new ToolFailure("forbidden", "The role has no usable settings.");
-      const settings = projectSettings(row);
-
-      let requested: string | undefined;
-      if (input.branchSlug !== undefined) {
-        if (!SLUG.test(input.branchSlug)) {
-          throw new ToolFailure(
-            "invalid_input",
-            "branchSlug must be lowercase English letters joined by '-'.",
-          );
-        }
-        requested = branchName(settings, input.branchSlug);
-        checkOutbound(row, requested, "branch_name");
-      }
-
-      const owners = new Map<string, string>();
-      if (requested !== undefined) {
-        const holder = board.issueOfBranch(requested);
-        if (holder !== undefined) owners.set(requested, holder.id);
-      }
-      const sessions = board.listSessions(issue.id);
-      // Current model choices limit new sessions, not follow-ups to an open session (02 R17).
-      const decided = decideWorkerCall(
-        {
-          issueId: issue.id,
-          branch: issue.branch,
-          // 04 §4 step 5: a session's head_sha is the head the engine pushed for it.
-          branchPushed: sessions.some((session) => session.headSha !== null),
-          sessions: sessions.map((session) => ({
-            sessionId: session.id,
-            roleId: session.roleId,
-            model: session.model ?? "", // none on sessions recorded before roles
-            ...(session.effort === null ? {} : { effort: session.effort }),
-            state: session.state as SessionState,
-            // 02 P2: a finished branch-writing session holds the branch until
-            // its finalization record is written (04 §4 step 5).
-            finalized: session.finalizedAt !== null,
-          })),
-        },
-        {
-          caller: call.agent.kind,
-          role: input.role,
-          ...(input.model === undefined ? {} : { model: input.model }),
-          ...(input.effort === undefined ? {} : { effort: input.effort }),
-          ...(requested === undefined ? {} : { branch: requested }),
-        },
-        deps.assignments.roleChoices(row.id, spec),
-        owners,
-        {
-          openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),
-          maxConcurrent: spec.limits.maxConcurrent,
-        },
-      );
-      if (!decided.ok) throw ToolFailure.fromDenial(decided);
-      const plan = decided.value;
-      const changeMeta = meta(call);
-
-      if (plan.kind === "prompt") {
-        // 05 §1: the open session must belong to the actor that now holds the
-        // role, so the directive never reaches a Worker that was replaced.
-        if (board.getSession(plan.sessionId)?.workerId !== worker.id) {
-          throw new ToolFailure(
-            "conflict",
-            "The open session of this role belongs to a Worker that no longer holds the role.",
-          );
-        }
-        log.transaction(() =>
-          board.addComment({ issueId: issue.id, body: input.directive }, changeMeta),
-        );
-        await deps.workers.prompt(plan.sessionId, input.directive);
-        return { sessionId: plan.sessionId, kind: "prompt" };
-      }
-
-      const writes = spec.writesBranch;
-      // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
-      const branch = writes ? (plan.branch ?? branchName(settings, randomSlug())) : null;
-      // 04 §5: a branch name is checked before it is bound to the issue.
-      if (branch !== null && branch !== issue.branch && branch !== requested) {
-        checkOutbound(row, branch, "branch_name");
-      }
-
-      const session = log.transaction(() => {
-        const comment = board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
-        const patch: IssuePatch = { delegateId: worker.id };
-        if (branch !== null) patch.branch = branch;
-        // 05 §5: starting a session moves a waiting issue to In Progress.
-        const status = board.getStatus(row.id, issue.statusId);
-        if (status?.type === "backlog" || status?.type === "unstarted") {
-          const started = board.statusOfType(row.id, "started");
-          if (started !== undefined) patch.statusId = started.id;
-        }
-        board.updateIssue(issue.id, patch, changeMeta);
-        return board.createSession(
-          {
-            issueId: issue.id,
-            workerId: worker.id,
-            roleId: spec.id,
-            model: plan.model,
-            effort: plan.effort,
-            trigger: "worker_call",
-            directiveCommentId: comment.id,
-            writes,
-            branch,
-            state: "pending",
-          },
-          changeMeta,
-        );
-      });
-
-      // 04 §6, 02 P2: a session that has to wait stays pending.
-      if (plan.wait === null) {
-        try {
-          await deps.workers.start({
-            sessionId: session.id,
-            issueId: issue.id,
-            workerId: worker.id,
-            role: spec.id,
-            model: plan.model,
-            effort: plan.effort,
-            directive: input.directive,
-            branch,
-            baseRef: settings.baseBranch ?? "main",
-            ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
-          });
-        } catch (error) {
-          const sessionMeta = { ...changeMeta, projectId: row.id };
-          log.transaction(() => {
-            board.setSessionState(session.id, "error", sessionMeta);
-            // 04 §4 step 5: a Worker that never started has nothing to push,
-            // so its finalization record is written now and frees the branch.
-            if (writes) board.finalizeSession(session.id, sessionMeta);
-          });
-          throw error;
-        }
-      }
-      return {
-        sessionId: session.id,
-        kind: plan.kind,
-        branch,
-        model: plan.model,
-        effort: plan.effort,
-        handoff: plan.handoff,
-        queued: plan.wait !== null,
-        ...(plan.wait === null ? {} : { wait: plan.wait }),
-      };
+      return prepareWorkerCall(
+        deps,
+        project(call),
+        ownIssue(input.issueId, call),
+        input,
+        meta(call),
+        "worker_call",
+      )();
     },
 
     pr_open: async (input, call) => {
       ownThread(call);
       const row = project(call);
-      checkOutbound(row, input.title, "pr_title");
-      checkOutbound(row, input.body, "pr_body");
+      const changeMeta = meta(call);
+      checkOutbound(board, log, row, input.title, "pr_title", changeMeta);
+      checkOutbound(board, log, row, input.body, "pr_body", changeMeta);
       const opened = await deps.repo.openPullRequest({
         repo: input.repo,
         head: input.head,
@@ -725,7 +648,10 @@ function mirrorOf(action: GuardedAction | undefined): LiveState {
 async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveState> {
   switch (action.type) {
     case "pr.merge":
-      return { type: "pr.merge", headSha: await deps.repo.pullRequestHead(action.repo, action.pr) };
+      return {
+        type: "pr.merge",
+        headSha: GitSha.parse(await deps.repo.pullRequestHead(action.repo, action.pr)),
+      };
     case "branch.delete":
       return { type: "branch.delete", sha: await deps.repo.branchHead(action.repo, action.branch) };
     case "message.external":
