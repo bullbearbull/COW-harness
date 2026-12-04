@@ -359,6 +359,32 @@ UPDATE worker_finish SET checkpoints_pending = 1
 ALTER TABLE external_effect ADD COLUMN project_id TEXT REFERENCES project(id);
 CREATE INDEX external_effect_pending_project ON external_effect(project_id) WHERE result IS NULL;
 `,
+  // Answers from before the durable first-call fence are ambiguous. Append
+  // audit entries inside the migration; never infer dispatch from old model turns.
+  `
+INSERT INTO event
+  (id, project_id, thread_id, ts, type, schema_version, actor_kind, actor_id, trust, payload, caused_by)
+SELECT 'evt_0' || substr(upper(hex(randomblob(13))), 1, 25),
+       t.project_id, t.id, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+       'decision.answer_processed', COALESCE(a.schema_version, 1),
+       CASE WHEN system.id IS NULL THEN 'coordinator' ELSE 'system' END,
+       COALESCE(system.id, p.coordinator_id), 'relay',
+       json_object('decisionId', d.id, 'reason', 'legacy_before_outbox'), a.id
+FROM decision d
+JOIN thread t ON t.id = d.thread_id
+JOIN project p ON p.id = t.project_id
+LEFT JOIN actor system ON system.kind = 'system' AND system.handle = 'engine'
+LEFT JOIN event a ON a.seq = (
+  SELECT MAX(candidate.seq) FROM event candidate
+  WHERE candidate.thread_id = d.thread_id AND candidate.type = 'message.decision.answer'
+    AND json_extract(candidate.payload, '$.body.decisionId') = d.id
+)
+WHERE (d.status = 'answered' OR d.answered_at IS NOT NULL) AND NOT EXISTS (
+  SELECT 1 FROM event audit
+  WHERE audit.thread_id = d.thread_id AND audit.type = 'decision.answer_processed'
+    AND (audit.caused_by = a.id OR json_extract(audit.payload, '$.decisionId') = d.id)
+);
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

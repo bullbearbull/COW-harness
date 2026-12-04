@@ -1,4 +1,4 @@
-import { AliasTable, MessageEnvelope, toolDefinitions } from "@cow-harness/protocol";
+import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
@@ -6,6 +6,7 @@ import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
 import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
 import { coordinatorInput, type MoveInput, orchestratorInput } from "./context.js";
+import { decisionAnswerFence } from "./decision-outbox.js";
 import { TOOL_DESCRIPTIONS } from "./prompts.js";
 
 export interface MoveDeps {
@@ -82,6 +83,8 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
   // A failed run ends the move; what already ran stays in the log, and the
   // connector records the failure next to the turns so the board can show
   // that the agent stopped.
+  const answer = decisionAnswerFence(deps.log, trigger, actor, thread);
+  if (answer === false) return;
   await deps.models.run({
     role: layer,
     ...assignment,
@@ -93,18 +96,15 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
       turn({ ...entry });
     },
   });
-  if (trigger.line.type === "message.decision.answer") {
-    const parsed = MessageEnvelope.safeParse(trigger.line.payload);
-    if (parsed.success && parsed.data.kind === "decision.answer") {
-      deps.log.append({
-        projectId,
-        threadId,
-        actor,
-        trust: "relay",
-        type: "decision.answer_processed",
-        payload: { decisionId: parsed.data.body.decisionId },
-        causedBy: triggerEventId,
-      });
-    }
+  if (answer !== undefined) {
+    deps.log.append({
+      projectId,
+      threadId,
+      actor,
+      trust: "relay",
+      type: "decision.answer_processed",
+      payload: { decisionId: answer },
+      causedBy: triggerEventId,
+    });
   }
 }

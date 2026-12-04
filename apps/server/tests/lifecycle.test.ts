@@ -34,7 +34,7 @@ function close(engine: Engine) {
   engine.close();
 }
 
-async function durable(readModel?: MockLanguageModelV4) {
+async function durable(readModel?: MockLanguageModelV4, orchestratorModel?: MockLanguageModelV4) {
   const dir = await mkdtemp(join(tmpdir(), "cow-lifecycle-"));
   dirs.push(dir);
   const model = scriptedModel([]).model;
@@ -45,7 +45,7 @@ async function durable(readModel?: MockLanguageModelV4) {
     databasePath: join(dir, "cow.sqlite"),
     models: {
       coordinator: { model },
-      orchestrator: { model },
+      orchestrator: { model: orchestratorModel ?? model },
       "test-model": { model },
       ...(readModel === undefined ? {} : { "read-model": { model: readModel } }),
     },
@@ -201,15 +201,60 @@ describe("worker lifecycle recovery", () => {
     expect(f.engine.board.getSession(active.id)?.state).toBe("active");
     close(f.engine);
     f.clock.advance(1_000);
-    const next = new Engine(f.options);
+    const disconnected = new Engine(f.options);
+    open.push(disconnected);
+    await disconnected.idle();
+    expect(disconnected.board.getSession(pending.id)?.state).toBe("pending");
+    expect(disconnected.board.getSession(active.id)?.state).toBe("active");
+    expect(disconnected.log.list({ types: ["session.read_stop_pending"] })).toHaveLength(2);
+    expect(
+      (
+        await fails({ ...f, engine: disconnected }, call, "worker_prompt", {
+          sessionId: active.id,
+          text: "Must not reach lost runtime.",
+        })
+      ).code,
+    ).toBe("conflict");
+    close(disconnected);
+    f.clock.advance(1_000);
+    let confirm!: () => void;
+    const confirmation = new Promise<void>((resolve) => {
+      confirm = resolve;
+    });
+    let pendingAttempts = 0;
+    const stopRecoveredRead = vi.fn(async (sessionId: string) => {
+      if (sessionId === pending.id) {
+        if (pendingAttempts++ === 0) throw new Error("Fixture stop failed.");
+        await confirmation;
+      }
+    });
+    const next = new Engine({ ...f.options, stopRecoveredRead });
     open.push(next);
     await next.idle();
+    expect(next.board.getSession(pending.id)?.state).toBe("pending");
+    expect(next.board.getSession(active.id)?.state).toBe("error");
+    expect(next.log.list({ types: ["session.read_stop_pending"] })).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(stopRecoveredRead).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stopRecoveredRead).toHaveBeenCalledTimes(3);
+    expect(next.board.getSession(pending.id)?.state).toBe("pending");
+    confirm();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopRecoveredRead.mock.calls.map(([id]) => id)).toEqual([
+      pending.id,
+      active.id,
+      pending.id,
+    ]);
     expect(next.board.getSession(pending.id)?.state).toBe("error");
     expect(next.board.getSession(active.id)?.state).toBe("error");
     expect(next.board.getSession(realQueue.id)?.state).toBe("pending");
     expect(next.board.getSession(external.id)?.state).toBe("active");
     expect(
-      next.log.list({ types: ["session.read_runtime_lost"] }).map(({ line }) => line.payload),
+      next.log
+        .list({ types: ["session.read_runtime_lost"] })
+        .map(({ line }) => line.payload)
+        .sort((a, b) => String(a.sessionId).localeCompare(String(b.sessionId))),
     ).toEqual([
       expect.objectContaining({ sessionId: pending.id, previousState: "pending" }),
       expect.objectContaining({ sessionId: active.id, previousState: "active" }),
@@ -357,11 +402,19 @@ describe("worker lifecycle recovery", () => {
       checks: [{ exitCode: 1, outputTail: "verifying..." }],
     });
     expect(checks).toHaveBeenCalledExactlyOnceWith(input);
+    const fakeToken = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+    const fallback = "x".repeat(3995);
+    checks.mockResolvedValueOnce({
+      checks: [{ exitCode: 1, outputTail: `check ${fakeToken}${fallback}` }],
+    });
+    const redacted = JSON.stringify(await ok(result, call, "checks_run", input));
+    expect(redacted).not.toContain("ABCDEFGHIJKLMNOP");
+    expect(redacted).not.toContain(fakeToken.slice(15));
   });
 });
 
 describe("decision answer outbox", () => {
-  async function unansweredMove(mode: "resume" | "invalid" | "claimed") {
+  async function unansweredMove(mode: "resume" | "invalid" | "claimed" | "legacy") {
     const f = await durable();
     const { call, thread } = await openThread(f);
     await f.engine.idle();
@@ -389,12 +442,140 @@ describe("decision answer outbox", () => {
     if (mode === "claimed")
       f.engine.board.claimExternal(effectKey("decision", id), "unknown attempt");
     const before = f.model.doGenerateCalls.length;
+    if (mode === "legacy") {
+      const version = f.engine.database.sqlite.pragma("user_version", { simple: true }) as number;
+      f.engine.database.sqlite.pragma(`user_version = ${version - 1}`);
+    }
     close(f.engine);
     const next = new Engine(f.options);
     open.push(next);
     await next.idle();
     return { ...f, id, answer, next, before };
   }
+
+  it("migrates pre-fence answers to processed without waking a model", async () => {
+    const f = await unansweredMove("legacy");
+    expect(f.model.doGenerateCalls).toHaveLength(f.before);
+    expect(f.next.log.list({ types: ["decision.answer_processed"] })).toEqual([
+      expect.objectContaining({
+        line: expect.objectContaining({
+          causedBy: f.answer.id,
+          payload: { decisionId: f.id, reason: "legacy_before_outbox" },
+        }),
+      }),
+    ]);
+  });
+
+  it.each(["done", "failed", "stopped"] as const)(
+    "closes a nonexecuting answer on a %s thread without waking a model",
+    async (status) => {
+      const f = await durable();
+      const { call, thread } = await openThread(f);
+      const card = await ok(f, call, "decision_request", {
+        question: "Proceed?",
+        recommended: 0,
+        options: [
+          { label: "Proceed", consequence: "Continue discussion." },
+          { label: "Wait", consequence: "Stop discussion." },
+        ],
+      });
+      const ignored = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
+      const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 1);
+      ignored.mockRestore();
+      f.engine.board.setThreadStatus(thread.id, status);
+      const before = f.model.doGenerateCalls.length;
+      close(f.engine);
+      f.clock.advance(1_000);
+      const next = new Engine(f.options);
+      open.push(next);
+      await next.idle();
+      expect(f.model.doGenerateCalls).toHaveLength(before);
+      expect(next.log.list({ types: ["decision.answer_processed"] })).toEqual([
+        expect.objectContaining({
+          line: expect.objectContaining({
+            causedBy: answer.id,
+            payload: { decisionId: card.decisionId, reason: "thread_closed" },
+          }),
+        }),
+      ]);
+    },
+  );
+
+  it("does not re-dispatch a Worker when an answer move is interrupted after its first tool", async () => {
+    let generate:
+      | ((
+          options: Parameters<MockLanguageModelV4["doGenerate"]>[0],
+        ) => ReturnType<MockLanguageModelV4["doGenerate"]>)
+      | undefined;
+    const quiet = scriptedModel([]).model;
+    const model = new MockLanguageModelV4({
+      provider: "test",
+      modelId: "interrupt-fixture",
+      doGenerate: (options) => (generate ?? quiet.doGenerate)(options),
+    });
+    const f = await durable(undefined, model);
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", { title: "Fixture" });
+    const card = await ok(f, call, "decision_request", {
+      question: "Proceed?",
+      recommended: 0,
+      options: [
+        { label: "Proceed", consequence: "Continue." },
+        { label: "Wait", consequence: "Stop." },
+      ],
+    });
+    const workerCall = scriptedModel([
+      {
+        calls: [
+          {
+            name: "worker_call",
+            input: {
+              issueId: issue.id,
+              role: "worker",
+              directive: "Read the fixture.",
+              reason: "Requested.",
+            },
+          },
+        ],
+      },
+    ]).model;
+    let paused!: () => void;
+    const interrupted = new Promise<void>((resolve) => {
+      paused = resolve;
+    });
+    let first = true;
+    generate = (options) => {
+      if (!first) {
+        paused();
+        return new Promise<never>(() => {});
+      }
+      first = false;
+      expect(f.engine.log.list({ types: ["decision.answer_started"] })).toHaveLength(1);
+      return workerCall.doGenerate(options);
+    };
+    const answer = f.engine.answerDecision(String(card.decisionId), f.ownerId, 0);
+    await interrupted;
+    expect(f.worker.started).toHaveLength(1);
+    expect(f.engine.log.list({ types: ["decision.answer_processed"] })).toHaveLength(0);
+    close(f.engine);
+    f.clock.advance(1_000);
+    generate = undefined;
+    const before = model.doGenerateCalls.length;
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    expect(model.doGenerateCalls).toHaveLength(before);
+    expect(f.worker.started).toHaveLength(1);
+    expect(next.log.list({ types: ["decision.answer_processed"] })[0]?.line).toMatchObject({
+      causedBy: answer.id,
+      payload: { decisionId: card.decisionId, reason: "interrupted" },
+    });
+    expect(next.log.list({ types: ["message.thread.note"] })[0]?.line).toMatchObject({
+      causedBy: answer.id,
+      actor: { kind: "system" },
+      payload: { body: { text: expect.stringContaining("다시 실행하지 않았어요") } },
+    });
+  });
 
   it("replays one unanswered model move after restart, then never replays the settled outbox item", async () => {
     const f = await unansweredMove("resume");

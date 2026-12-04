@@ -59,7 +59,7 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
-import { releaseUnstartedWorker } from "../workers/unstarted.js";
+import { isReadStopPending, releaseUnstartedWorker } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
@@ -834,6 +834,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const session = ownSession(input.sessionId, call);
       await deps.workerReady?.(session.issueId);
       ownSession(input.sessionId, call);
+      if (isReadStopPending(log, call.projectId, session.id)) {
+        throw new ToolFailure(
+          "conflict",
+          "The interrupted read Worker is waiting for runner cleanup.",
+        );
+      }
       if (input.text.trim() === "")
         throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
       if (!OPEN_SESSION_STATES.some((state) => state === board.getSession(session.id)?.state)) {
@@ -847,6 +853,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       let session = ownSession(input.sessionId, call);
       await deps.workerReady?.(session.issueId);
       session = ownSession(input.sessionId, call);
+      if (isReadStopPending(log, call.projectId, session.id)) {
+        throw new ToolFailure(
+          "conflict",
+          "The interrupted read Worker is waiting for runner cleanup.",
+        );
+      }
       if (session.state === "canceled") return { sessionId: session.id, state: session.state };
       if (deps.workers.cancel !== undefined) {
         await deps.workers.cancel(session.id, input.reason);
@@ -892,7 +904,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       return {
         checks: checked.checks.map(({ exitCode, outputTail }) => ({
           exitCode,
-          outputTail: maskValue(outputTail.slice(-4000)),
+          outputTail: maskValue(outputTail).slice(-4000),
         })),
       };
     },

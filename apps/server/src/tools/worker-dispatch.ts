@@ -12,6 +12,7 @@ import {
 } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { mask } from "../workers/records.js";
+import { isReadStopPending } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
@@ -175,6 +176,12 @@ export function prepareWorkerCall(
   const plan = decided.value;
 
   if (plan.kind === "prompt") {
+    if (isReadStopPending(log, row.id, plan.sessionId)) {
+      throw new ToolFailure(
+        "conflict",
+        "The interrupted read Worker is waiting for runner cleanup.",
+      );
+    }
     // 05 §1: the open session must belong to the actor that now holds the
     // role, so the directive never reaches a Worker that was replaced.
     if (board.getSession(plan.sessionId)?.workerId !== worker.id) {

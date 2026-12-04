@@ -47,7 +47,11 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
-import { recoverInterruptedDispatches, recoverLostReadRuntimes } from "./workers/unstarted.js";
+import {
+  type RecoveredReadStop,
+  recoverInterruptedDispatches,
+  recoverLostReadRuntimes,
+} from "./workers/unstarted.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -59,6 +63,8 @@ export interface EngineOptions {
   models: ModelCatalog;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Authenticated runner stop for an owned read session after engine restart. */
+  stopRecoveredRead?: RecoveredReadStop;
   finalization?: {
     workspace: FinalizationWorkspace;
     git: FinalizationGit | EngineGitOptions;
@@ -147,12 +153,17 @@ export class Engine {
             systemActorId: this.system.id,
             git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
           });
-    recoverLostReadRuntimes(this.board, this.log, this.system.id);
+    const readRecovery = recoverLostReadRuntimes(
+      this.board,
+      this.log,
+      this.system.id,
+      options.stopRecoveredRead,
+    );
     recoverInterruptedDispatches(this.board, this.log, this.system.id);
-    this.#recovery =
-      finish?.recover().catch(() => {
-        console.error("Worker finalization recovery remains pending.");
-      }) ?? Promise.resolve();
+    const finalizationRecovery = finish?.recover().catch(() => {
+      console.error("Worker finalization recovery remains pending.");
+    });
+    this.#recovery = Promise.all([readRecovery.firstPass, finalizationRecovery]).then(() => {});
     const workers =
       options.workers ??
       (finish === undefined || finalization === undefined
@@ -212,6 +223,7 @@ export class Engine {
     recoverDecisionOutbox(
       this.board,
       this.log,
+      this.messages,
       router,
       this.system.id,
       options.external !== undefined,
@@ -238,6 +250,7 @@ export class Engine {
             this.#cleanup.add(task);
           });
     this.#detach = () => {
+      readRecovery.close();
       detachRouter();
       detachRecovery?.();
     };
