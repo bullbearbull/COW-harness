@@ -1,6 +1,12 @@
 import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
-import { type MergeAnswerState, type MergeReview, reviewDisplayText } from "./merge-review";
+import {
+  type MergeAnswerState,
+  type MergeReview,
+  newMergeAnswerKey,
+  reviewDisplayText,
+  storedMergeAnswer,
+} from "./merge-review";
 import type {
   AssignmentChangeResult,
   AssignmentRow,
@@ -43,6 +49,7 @@ type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: 
 
 export class ApiClient {
   private readonly mergeAnswers = new Map<string, MergeAnswerState>();
+  private readonly activeMergeAnswers = new Set<string>();
 
   constructor(
     protected readonly connection: Connection,
@@ -63,16 +70,33 @@ export class ApiClient {
     return result.threads;
   }
 
-  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
-    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, undefined, signal);
+  getThread(threadId: string, signal?: AbortSignal, cache?: RequestCache): Promise<ThreadDetail> {
+    return this.request(
+      `/api/threads/${encodeURIComponent(threadId)}`,
+      undefined,
+      signal,
+      "GET",
+      undefined,
+      cache,
+    );
   }
 
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, { text });
   }
 
-  answerDecision(decisionId: string, chosen: number): Promise<MessageReceipt> {
-    return this.request(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, { chosen });
+  answerDecision(
+    decisionId: string,
+    chosen: number,
+    idempotencyKey?: string,
+  ): Promise<MessageReceipt> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/answer`,
+      { chosen },
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
   }
 
   getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
@@ -83,7 +107,7 @@ export class ApiClient {
     );
   }
 
-  /** Persist only a delivery flag, not a credential or request, across panel changes/reloads. */
+  /** Persist attempt metadata but never credentials, review text, or an answer body. */
   private mergeAnswerKey(decisionId: string): string {
     const { baseUrl, projectId } = this.connection;
     return `cow.merge-answer:${JSON.stringify([baseUrl, projectId, decisionId])}`;
@@ -93,24 +117,69 @@ export class ApiClient {
     const current = this.mergeAnswers.get(decisionId);
     if (current !== undefined) return current;
     try {
-      const saved = sessionStorage.getItem(this.mergeAnswerKey(decisionId));
-      if (saved === "submitted") return saved;
-      if (saved === "pending" || saved === "unconfirmed") return "unconfirmed";
+      return storedMergeAnswer(sessionStorage.getItem(this.mergeAnswerKey(decisionId)));
     } catch {
       // An unavailable session store cannot remove the in-memory guard.
+      return undefined;
     }
-    return undefined;
   }
 
-  setMergeAnswerState(decisionId: string, state?: MergeAnswerState): void {
-    if (state === undefined) this.mergeAnswers.delete(decisionId);
-    else this.mergeAnswers.set(decisionId, state);
+  mergeAnswerInFlight(decisionId: string): boolean {
+    return this.activeMergeAnswers.has(decisionId);
+  }
+
+  private setMergeAnswerState(decisionId: string, state: MergeAnswerState): void {
+    this.mergeAnswers.set(decisionId, state);
     try {
-      const key = this.mergeAnswerKey(decisionId);
-      if (state === undefined) sessionStorage.removeItem(key);
-      else sessionStorage.setItem(key, state);
+      sessionStorage.setItem(this.mergeAnswerKey(decisionId), JSON.stringify(state));
     } catch {
       // Still retain the flag for the lifetime of this connection.
+    }
+  }
+
+  /** Only a freshly observed open, unanswered card can unlock a lost reply. */
+  async recoverMergeAnswer(
+    threadId: string,
+    decisionId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.mergeAnswerInFlight(decisionId)) return;
+    const detail = await this.getThread(threadId, signal, "no-store");
+    const card = detail.decisions.find(({ id }) => id === decisionId);
+    const saved = this.mergeAnswerState(decisionId);
+    if (
+      !signal.aborted &&
+      saved?.status === "unconfirmed" &&
+      !this.mergeAnswerInFlight(decisionId) &&
+      card?.id === decisionId &&
+      card.status === "open" &&
+      card.chosen === null &&
+      card.answeredAt === null &&
+      card.executedAt === null &&
+      card.execution === null
+    ) {
+      this.setMergeAnswerState(decisionId, { ...saved, status: "retryable" });
+    }
+  }
+
+  async sendMergeAnswer(decisionId: string, chosen: number): Promise<void> {
+    const saved = this.mergeAnswerState(decisionId);
+    if (
+      this.mergeAnswerInFlight(decisionId) ||
+      (saved !== undefined && saved.status !== "retryable")
+    )
+      return;
+    const attempt =
+      saved?.attempt?.chosen === chosen ? saved.attempt : { chosen, key: newMergeAnswerKey() };
+    this.activeMergeAnswers.add(decisionId);
+    try {
+      // There is no persistent lock during preflight. Write it immediately
+      // before sending because a lost response cannot establish the outcome.
+      this.setMergeAnswerState(decisionId, { status: "unconfirmed", attempt });
+      await this.answerDecision(decisionId, chosen, attempt.key);
+      this.setMergeAnswerState(decisionId, { status: "submitted", attempt });
+    } finally {
+      this.activeMergeAnswers.delete(decisionId);
     }
   }
 
@@ -196,6 +265,7 @@ export class ApiClient {
     signal?: AbortSignal,
     method = body === undefined ? "GET" : "POST",
     idempotencyKey?: string,
+    cache?: RequestCache,
   ): Promise<T> {
     const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
@@ -206,6 +276,7 @@ export class ApiClient {
       method,
       headers,
       signal,
+      ...(cache === undefined ? {} : { cache }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.ok) {

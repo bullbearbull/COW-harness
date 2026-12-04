@@ -21,7 +21,50 @@ export interface MergeReview {
   truncated: boolean;
 }
 
-export type MergeAnswerState = "pending" | "unconfirmed" | "submitted";
+export interface MergeAnswerState {
+  status: "unconfirmed" | "submitted" | "retryable";
+  attempt?: { chosen: number; key: string };
+}
+
+export function storedMergeAnswer(value: string | null): MergeAnswerState | undefined {
+  if (value === null) return undefined;
+  // Older builds stored a bare flag, including during preflight. Its delivery
+  // cannot be inferred; require the same fresh-card recovery as a lost reply.
+  if (value === "pending" || value === "unconfirmed") return { status: "unconfirmed" };
+  if (value === "submitted") return { status: "submitted" };
+  let saved: unknown;
+  try {
+    saved = JSON.parse(value);
+  } catch {
+    return { status: "unconfirmed" };
+  }
+  if (typeof saved !== "object" || saved === null || !("status" in saved))
+    return { status: "unconfirmed" };
+  const { status } = saved;
+  if (status !== "unconfirmed" && status !== "submitted" && status !== "retryable")
+    return { status: "unconfirmed" };
+  const attempt = "attempt" in saved ? saved.attempt : undefined;
+  if (
+    typeof attempt === "object" &&
+    attempt !== null &&
+    "chosen" in attempt &&
+    typeof attempt.chosen === "number" &&
+    Number.isSafeInteger(attempt.chosen) &&
+    attempt.chosen >= 0 &&
+    "key" in attempt &&
+    typeof attempt.key === "string" &&
+    /^[0-9a-f]{32}$/.test(attempt.key)
+  ) {
+    return { status, attempt: { chosen: attempt.chosen, key: attempt.key } };
+  }
+  return { status };
+}
+
+export function newMergeAnswerKey(): string {
+  return Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
 
 // Display-only masking for untrusted source patches, file names and provider check names.
 // The web image has no server/policy sources at build time.
