@@ -28,8 +28,8 @@ describe("ToolRunner", () => {
 
   it("names a protocol tool that this engine does not have yet", async () => {
     const s = setup();
-    const chat = s.engine.postChat(s.projectId, s.ownerId, "Hello.");
-    const error = await fails(s, coordinatorCall(s, chat.id), "memory_read", {});
+    const { call } = await openThread(s);
+    const error = await fails(s, call, "pr_status", { repo: REPO, pr: 1 });
     expect(error.code).toBe("not_found");
   });
 
