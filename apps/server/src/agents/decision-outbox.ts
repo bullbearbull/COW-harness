@@ -103,7 +103,7 @@ function inspectDecisionOutbox(
     const envelope = parsed.data;
     if (envelope.kind !== "decision.answer" || envelope.from.kind !== "human") continue;
     const card = board.getDecision(envelope.body.decisionId);
-    const thread = board.getThread(line.thread);
+    const thread = board.getThread(threadId);
     const project = board.getProject(line.project);
     if (
       card?.threadId !== line.thread ||
