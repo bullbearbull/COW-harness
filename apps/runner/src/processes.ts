@@ -142,6 +142,7 @@ export function workspaceKey(worktree: string): string {
 }
 
 type DirectoryIdentity = { dev: bigint; ino: bigint };
+type ProcCwdIdentity = DirectoryIdentity & { nlink?: bigint };
 
 interface ObservedCwd {
   directory: string;
@@ -170,27 +171,35 @@ const statCwdDirectory = (directory: string): Promise<DirectoryIdentity> =>
 
 async function cwdPathMatches(
   directory: string,
-  identity: DirectoryIdentity,
+  identity: ProcCwdIdentity,
+  repeated: ProcCwdIdentity,
   lookup: (candidate: string) => Promise<DirectoryIdentity>,
 ): Promise<boolean> {
   const suffix = " (deleted)";
-  const candidatePaths = directory.endsWith(suffix)
-    ? [directory, directory.slice(0, -suffix.length)]
-    : [directory];
-  for (const candidate of candidatePaths) {
-    try {
-      // If the literal path exists, it is authoritative, not its stripped name.
-      return sameDirectory(await lookup(candidate), identity);
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") return false;
-    }
+  const stripped = directory.endsWith(suffix) ? directory.slice(0, -suffix.length) : undefined;
+  let literalExists = false;
+  try {
+    const literal = await lookup(directory);
+    literalExists = true;
+    if (sameDirectory(literal, identity)) return true;
+    if (stripped === undefined) return false;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") return false;
+    if (stripped === undefined) return false;
   }
-  return false;
+  try {
+    if (sameDirectory(await lookup(stripped), identity)) return !literalExists;
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") return false;
+  }
+  // A suffix and two lookup misses are not sufficient: the repeated procfs
+  // identities must also prove this directory inode was actually unlinked.
+  return identity.nlink === 0n && repeated.nlink === 0n;
 }
 
 export async function readStableCwd(
   readDirectory: () => Promise<string>,
-  readIdentity: () => Promise<DirectoryIdentity | undefined>,
+  readIdentity: () => Promise<ProcCwdIdentity | undefined>,
   lookup: (candidate: string) => Promise<DirectoryIdentity> = statCwdDirectory,
 ): Promise<ObservedCwd> {
   const paths = new Set<string>();
@@ -216,7 +225,7 @@ export async function readStableCwd(
       identity !== undefined &&
       repeated !== undefined &&
       sameDirectory(identity, repeated) &&
-      (await cwdPathMatches(directory, identity, lookup)) &&
+      (await cwdPathMatches(directory, identity, repeated, lookup)) &&
       (await observePath()) === directory
     ) {
       return { directory, identity };
@@ -801,7 +810,7 @@ export class ProcessTracker {
       const knownHere = confirmed.get(item.pid) === item.start;
       const foreign = foreignGroups.get(item.pgrp) ?? this.isForeignGroup(workspace, item.pgrp);
       foreignGroups.set(item.pgrp, foreign);
-      if (foreign && (recordedGroup || pending || knownHere)) throw foreignWorkspaceGroup();
+      if (foreign && (recordedGroup || knownHere)) throw foreignWorkspaceGroup();
 
       let matchedCwd = false;
       let uidFallback = false;
@@ -836,7 +845,10 @@ export class ProcessTracker {
               "Workspace cwd could not be verified because a possible member's path and identity disagree.",
             );
           }
-          if (foreign) continue;
+          if (foreign) {
+            if (pending) throw foreignWorkspaceGroup();
+            continue;
+          }
           if (!pending && !recordedGroup && !trackedLineage && !unverified.has(item.pid)) {
             // An unreadable cwd only brings another process into scope when
             // its effective UID matches the runner.
@@ -863,7 +875,15 @@ export class ProcessTracker {
           }
           if (matchedCwd && foreign) throw foreignWorkspaceGroup();
         }
-        if (foreign) continue;
+        if (foreign) {
+          if (pending) {
+            if (observed?.identity === undefined) throw foreignWorkspaceGroup();
+            // A stable outside observation resolves the specific stale cwd
+            // suspicion; the other workspace's process remains untouched.
+            unresolvedCwd.delete(item.pid);
+          }
+          continue;
+        }
         // A readable cwd outside is not by itself sufficient even for
         // tracked ancestry. A recorded group can justify marker verification;
         // ancestry-only candidates are reported, not inspected or signaled.

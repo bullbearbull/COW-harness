@@ -552,7 +552,9 @@ it("does not count a mixed cwd sample as occupancy of a workspace", async () => 
       lookup,
     ),
   ).rejects.toThrow(/observations did not agree/);
-  expect(lookup.mock.calls).toEqual(Array.from({ length: 3 }, () => ["/workspace (deleted)"]));
+  expect(lookup.mock.calls).toEqual(
+    Array.from({ length: 3 }, () => [["/workspace (deleted)"], ["/workspace"]]).flat(),
+  );
 });
 
 it("ignores an unrelated live process with exclusively outside unstable observations", async () => {
@@ -764,7 +766,10 @@ it("ignores a foreign group's literal deleted-looking sibling after checking its
       readEnvironment,
       readCwd: async (pid) =>
         pid === neighbor.pid
-          ? { directory: sibling, identity: await stat(sibling, { bigint: true }) }
+          ? readStableCwd(
+              async () => sibling,
+              async () => stat(sibling, { bigint: true }),
+            )
           : outside,
       readUid: async () => runnerUid(),
       readIdentity: async (pid) => identity(pid),
@@ -774,6 +779,87 @@ it("ignores a foreign group's literal deleted-looking sibling after checking its
   tracker.bindWorkspace("ses_ForeignSibling", foreignWork);
   tracker.track("ses_ForeignSibling", leader.pid);
   await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
+  expect(readEnvironment).not.toHaveBeenCalled();
+  expect(signal).not.toHaveBeenCalled();
+});
+
+it("accepts a stably unlinked workspace subdirectory through cwd sampling", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const deleted = syntheticProcess(2_200_091, "15");
+  const procDirectory = { dev: 1n, ino: 2n, nlink: 0n };
+  const readDirectory = async () => path.join(work, "sub (deleted)");
+  const missing = async () => {
+    throw Object.assign(new Error("No path resolves to the deleted directory."), {
+      code: "ENOENT",
+    });
+  };
+  let present = true;
+  const identity = (pid: number) => (present && pid === deleted.pid ? deleted : undefined);
+  const signal = vi.fn(() => {
+    present = false;
+    return true;
+  });
+  const tracker = new ProcessTracker(
+    {
+      table: async () => (present ? new Map([[deleted.pid, deleted]]) : new Map()),
+      readEnvironment: async () => `COW_WORKSPACE=${work}\0`,
+      readCwd: async () => readStableCwd(readDirectory, async () => procDirectory, missing),
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
+  expect(signal).toHaveBeenCalledExactlyOnceWith(deleted.pid, "SIGTERM");
+});
+
+it("resamples a previously unresolved foreign member before retrying workspace removal", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const { work: foreignWork } = await temp();
+  const leader = syntheticProcess(2_200_092, "20");
+  const neighbor = syntheticProcess(2_200_093, "21", leader.pid, leader.pid);
+  const live = new Map([
+    [leader.pid, leader],
+    [neighbor.pid, neighbor],
+  ]);
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async () => "");
+  const signal = vi.fn(() => true);
+  let stable = false;
+  let reads = 0;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment,
+      readCwd: async (pid) => {
+        if (pid !== neighbor.pid) return outside;
+        reads += 1;
+        const procDirectory = { dev: 1n, ino: 2n, nlink: 2n };
+        return readStableCwd(
+          async () => (stable ? foreignWork : path.join(work, "suspected")),
+          async () => procDirectory,
+          async () => (stable ? procDirectory : { dev: 1n, ino: 3n }),
+        );
+      },
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  tracker.bindWorkspace("ses_ForeignRetry", foreignWork);
+  tracker.track("ses_ForeignRetry", leader.pid);
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringContaining("path and identity disagree") },
+  });
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringContaining("path and identity disagree") },
+  });
+  expect(reads).toBe(2);
+  stable = true;
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
+  expect(reads).toBeGreaterThan(2);
   expect(readEnvironment).not.toHaveBeenCalled();
   expect(signal).not.toHaveBeenCalled();
 });
