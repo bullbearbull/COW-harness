@@ -29,7 +29,7 @@ services:
   server:            # 엔진 + 게시판 API + 화면
     ports: ["8080:8080"]
     volumes:
-      - data:/data               # SQLite, 이벤트 기록, 첨부 파일
+      - data:/data               # SQLite, 이벤트 기록, 첨부 파일, 엔진 전용 git 저장소
       - workspaces:/workspaces   # git worktree (러너와 함께 쓴다)
     env_file: .env               # 모델 API 키, 저장소 호스트 토큰
   runner:            # Worker 프로세스를 띄운다. 에이전트 CLI와 git이 들어 있다
@@ -44,7 +44,7 @@ volumes:
 ```
 
 - `docker compose up`으로 `server`와 `runner`가 뜬다. 로컬 모델을 쓸 때는 `docker compose --profile local-llm up`이다.
-- 브랜치 푸시는 `server`가 공유 볼륨의 worktree에서 한다. 그래서 저장소 호스트 토큰은 `server`에만 있다(04의 7절).
+- 브랜치 푸시는 `server`가 한다. 공유 볼륨의 worktree에서 커밋을 `data` 볼륨의 엔진 전용 저장소로 가져와, 검사한 뒤 프로젝트 설정의 저장소 주소로 훅을 끈 채 푸시한다. Worker가 바꿀 수 있는 git 설정과 원격 주소는 쓰지 않는다. 그래서 저장소 호스트 토큰은 `server`에만 있다(04의 7절).
 - `.env`, `.env.worker`는 git에서 뺀다. 예시 파일(`.env.example`)만 저장소에 둔다.
 - 처음 실행하면 화면이 설정 단계를 보여 준다. 사람 계정, 저장소 연결, 모델 공급자, 첫 Worker를 정한다.
 

@@ -36,7 +36,7 @@ erDiagram
 | `thread` | `id`, `project_id`, `title`, `status`, `orchestrator_id` | 02의 스레드 상태 |
 | `decision` | `id`, `thread_id`, `issue_id`, `request`, `status`, `chosen`, `answered_by`, `answered_at`, `executed_at`, `execution` | 03의 결정 카드. `status`는 `open`, `answered`, `withdrawn` |
 | `memory` | `id`, `project_id`, `subject`, `content`, `updated_by` | 주제 하나에 문서 하나 |
-| `event` | `id`, `project_id`, `thread_id`, `ts`, `type`, `actor`, `trust`, `payload`, `caused_by` | 고칠 수 없는 이벤트 기록. 06 |
+| `event` | `id`, `project_id`, `thread_id`, `ts`, `type`, `schema_version`, `actor`, `trust`, `payload`, `caused_by` | 고칠 수 없는 이벤트 기록. `schema_version`은 기록할 때의 `packages/protocol` 스키마 버전. 06 |
 
 `issue.spec`은 Orchestrator가 쓰는 구조화된 명세다. 이슈 본문은 사람이 읽는 글이고, 엔진이 검사에 쓰는 값은 여기에 둔다.
 
@@ -73,10 +73,10 @@ interface IssueSpec {
 | `awaitingInput` | 마지막 활동이 `elicitation` |
 | `complete` | 마지막 활동이 `response` |
 | `error` | 마지막 활동이 `error` |
-| `stale` | 30분 동안 활동이 없음. 새 활동이 오면 돌아간다 |
+| `stale` | `active` 세션에 30분 동안 활동이 없음. 새 활동이 오면 그 활동으로 상태를 다시 정한다 |
 | `canceled` | Orchestrator나 사람이 멈춤 |
 
-상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다.
+상태는 Worker가 직접 바꾸지 않는다. 엔진이 마지막 활동과 시간으로 정한다. `complete`, `error`, `canceled`는 끝난 상태다. 끝난 세션은 `stale`이 되지 않고 다시 열리지도 않는다. 그 뒤의 호출은 새 세션을 연다(3절).
 
 | 활동 | 누가 | 내용 |
 | --- | --- | --- |
@@ -93,13 +93,13 @@ interface IssueSpec {
 
 - `@이름`은 이슈 본문과 댓글에서 찾는다. 이름이 Worker면 세션을 연다. 사람이면 알림만 보낸다.
 - Worker를 부를 수 있는 것은 사람과 Orchestrator뿐이다. Worker가 쓴 글의 `@이름`은 화면에 표시만 하고 세션을 열지 않는다. Worker끼리 서로 부르지 않게 하려는 것이다.
-- 같은 이슈에서 같은 Worker의 세션이 열려 있으면 새 호출은 그 세션의 `prompt`가 된다(P2). 끝난 세션 뒤의 새 호출은 새 세션을 열고, 앞 세션의 브랜치를 `resumeFrom`으로 넘긴다.
-- 이슈의 `delegate`를 Worker로 정해도 세션이 열린다. 이때 지시는 이슈 본문의 "할 일"이다.
+- 한 이슈에서 열린 세션은 Worker와 상관없이 하나다(P2). 같은 Worker의 세션이 열려 있으면 새 호출은 그 세션의 `prompt`가 된다. 다른 Worker의 세션이 열려 있으면 새 호출은 세션을 열지 않고, 부른 사람이나 Orchestrator에게 그 사실을 알린다. 끝난 세션 뒤의 새 호출은 새 세션을 열고, 앞 세션의 브랜치를 `resumeFrom`으로 넘긴다.
+- 이슈의 `delegate`를 Worker로 정해도 세션이 열린다. 부른 댓글이 없으므로 이슈 본문이 지시가 된다(4절). 세션 잠금도 @호출과 같이 적용된다.
 - 세션이 시작될 때 이슈가 `backlog`나 `unstarted` 상태면 첫 `started` 상태(In Progress)로 옮긴다.
 
 ## 4. Worker에게 주는 문맥
 
-Worker는 부른 댓글만 지시로 따르고, 나머지는 참고 자료로 읽는다. 문맥은 아래 형식으로 만든다.
+Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 읽는다. `<directive>`는 @호출이나 `worker_call`이면 부른 댓글이고, `delegate` 지정으로 열린 세션이면 이슈 본문이다. 이슈 본문이 지시가 될 때는 `<description>`에 다시 넣지 않는다. 문맥은 아래 형식으로 만든다.
 
 ```xml
 <issue key="APP-12" status="In Progress">
@@ -107,7 +107,8 @@ Worker는 부른 댓글만 지시로 따르고, 나머지는 참고 자료로 �
   <description>…이슈 본문 전체…</description>
   <spec allowed-paths="src/export/**,tests/export/**" check-profile="default"/>
 </issue>
-<directive comment-id="cmt_…" author="orchestrator">…부른 댓글…</directive>
+<directive source="comment" comment-id="cmt_…" author="orchestrator">…부른 댓글…</directive>
+<!-- delegate 지정이면: <directive source="delegate">…이슈 본문…</directive> -->
 <reference>
   <comment author="worker:claude-code" created-at="…">…앞 세션의 응답…</comment>
 </reference>
@@ -115,6 +116,7 @@ Worker는 부른 댓글만 지시로 따르고, 나머지는 참고 자료로 �
 <workspace repo="owner/name" base="main" branch="claude-code/safari-export"/>
 ```
 
+- 태그와 속성은 엔진만 만든다. 이슈 본문, 댓글, 이름처럼 사람이나 에이전트가 쓴 값은 본문이든 속성이든 XML 문자로 이스케이프한다(`&`, `<`, `>`, `"`, `'`). 그래서 참고 댓글이 `<directive>`, `<reference>`, `<rules>` 같은 태그를 만들 수 없다. `<directive>`는 문맥마다 하나뿐이다.
 - 이슈 본문이 Worker의 `maxDirectiveChars`를 넘으면, 엔진은 Worker를 부르기 전에 Orchestrator에게 알린다. 잘린 명세로 일을 시작하지 않게 하려는 것이다.
 - 참고 댓글은 최근 것부터 정해진 개수만 넣는다. 큰 패치나 로그는 댓글 본문 대신 첨부 파일로 둔다.
 - 프로젝트 채팅과 스레드의 대화는 넣지 않는다(P10).

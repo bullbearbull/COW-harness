@@ -16,10 +16,12 @@ COW-harness는 Coordinator를 로컬에서 돌릴 수 있는 크기의 모델로
 | `issue.*`, `comment.*`, `link.*` | 게시판의 변경 |
 | `memory.updated` | 기억 문서의 변경(앞뒤 내용) |
 
+이벤트마다 기록할 때의 `packages/protocol` 스키마 버전(`schema`)을 적는다. 스키마가 호환되지 않게 바뀔 때마다 1씩 올린다. 학습 샘플을 만들 때 어느 도구 정의를 쓸지 이 값으로 정한다(2절).
+
 내보내기 형식은 한 줄에 이벤트 하나인 JSONL이다.
 
 ```json
-{"id":"evt_01JF3Q9A0B1C2D3E4F5G6H7J8K","ts":"2026-12-04T06:29:40Z","project":"prj_01JF3Q2A4B5C6D7E8F9G0H1J2K","thread":null,"type":"tool.call","actor":{"kind":"coordinator","id":"act_01JF3Q2C0RD1NAT0R00000000A"},"trust":"relay","payload":{"tool":"thread_open","callId":"call_1","input":{"title":"Fix the export button on Safari","goal":"Export works on Safari 18 and the fix has a test.","citeMessageIds":["evt_01JF3Q7Y6X5W4V3T2S1R0Q9P8N"]}}}
+{"id":"evt_01JF3Q9A0B1C2D3E4F5G6H7J8K","ts":"2026-12-04T06:29:40Z","project":"prj_01JF3Q2A4B5C6D7E8F9G0H1J2K","thread":null,"type":"tool.call","schema":1,"actor":{"kind":"coordinator","id":"act_01JF3Q2C0RD1NAT0R00000000A"},"trust":"relay","payload":{"tool":"thread_open","callId":"call_1","input":{"title":"Fix the export button on Safari","goal":"Export works on Safari 18 and the fix has a test.","citeMessageIds":["evt_01JF3Q7Y6X5W4V3T2S1R0Q9P8N"]}}}
 ```
 
 ## 2. Coordinator 학습 샘플
@@ -36,7 +38,7 @@ Coordinator가 한 번 움직일 때마다 샘플 하나를 만든다.
   "tools": [{"type": "function", "function": {"name": "thread_open", "parameters": {"type": "object"}}}],
   "messages": [
     {"role": "system", "content": "You are the Coordinator of project <PROJECT_1>. …"},
-    {"role": "user", "content": "<PERSON_1>: The export button does nothing on Safari. Can you look?"},
+    {"role": "user", "content": "[m_1] <PERSON_1>: The export button does nothing on Safari. Can you look?"},
     {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "thread_open", "arguments": "{\"title\":\"Fix the export button on Safari\",\"goal\":\"Export works on Safari 18 and the fix has a test.\",\"citeMessageIds\":[\"m_1\"]}"}}]},
     {"role": "tool", "tool_call_id": "call_1", "content": "{\"ok\":true,\"data\":{\"threadId\":\"t_1\"}}"},
     {"role": "assistant", "content": "I started a thread for the Safari export bug."}
@@ -46,8 +48,8 @@ Coordinator가 한 번 움직일 때마다 샘플 하나를 만든다.
 
 샘플을 만들 때 지키는 것:
 
-- 도구 정의는 그 시점의 `packages/protocol` 스키마에서 만든다. 스키마가 바뀌면 이전 샘플은 버전을 표시하고 변환하거나 뺀다.
-- 식별자는 샘플 안에서만 통하는 짧은 이름(`m_1`, `t_1`)으로 바꾼다.
+- 도구 정의는 그 움직임을 기록한 이벤트의 `schema` 버전에서 만든다. 학습 세트 하나는 한 버전으로 맞춘다. 이전 버전 샘플은 변환기가 있으면 지금 버전으로 바꾸고, 없으면 뺀다. 다른 하네스에서 들여온 대화(3절)는 변환기가 정한 버전을 쓴다.
+- 식별자는 샘플 안에서만 통하는 짧은 이름(`m_1`, `t_1`)으로 바꾼다. 메시지에는 그 짧은 이름을 앞에 붙여, 모델이 첨부할 메시지 id를 입력에서 찾을 수 있게 한다.
 - Coordinator가 하지 말아야 할 일(직접 작업, 사람 대신 결정)을 한 움직임은 샘플에서 빼고 따로 모아, 평가의 "하면 안 되는 예"로 쓴다.
 
 ## 3. 다른 하네스의 대화 들여오기
@@ -84,7 +86,7 @@ Coordinator가 한 번 움직일 때마다 샘플 하나를 만든다.
 | 내부 식별자 | 비공개 저장소·조직 이름, 비공개 주소, 게시판 이슈 키 | `<REPO_n>`, `<ORG_n>`, `<URL_n>`, `<ISSUE_n>` |
 | 프로젝트 고유 이름 | 제품명, 고객명 | 프로젝트마다 정한 목록으로 `<PROJECT_n>` 등 |
 
-이름처럼 패턴으로 찾기 어려운 항목은 프로젝트마다 목록 파일(git에서 뺀다)을 두고 거기서 찾는다. 개인정보 탐지 라이브러리를 더할지는 학습을 시작할 때 정한다.
+이름처럼 패턴으로 찾기 어려운 항목은 두 가지로 찾는다. 프로젝트마다 둔 목록 파일(git에서 뺀다)로 아는 이름을 바꾸고, 내보낼 모든 레코드에 이름 탐지기를 돌린다. 탐지기가 목록에 없는 이름 후보를 찾으면, 그 레코드는 사람이 확인하고 목록을 고칠 때까지 내보내지 않는다. 표본 확인(4번)은 이 검사를 대신하지 않는다. 어떤 탐지기(개인정보 탐지 라이브러리, 로컬 모델)를 쓸지는 학습을 시작할 때 정한다.
 
 ## 5. 평가
 
