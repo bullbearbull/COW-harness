@@ -157,6 +157,12 @@ export class ToolRunner {
     }
     const input = parsed.data as ToolInputs[ToolName] & { idempotencyKey?: string };
 
+    // Board creates reserve their receipt in the same transaction as the
+    // post and Worker reservations, before calling any gateway.
+    if (tool === "comment_save" || (tool === "issue_save" && !("id" in input))) {
+      return await handler(input, call);
+    }
+
     const key = input.idempotencyKey;
     if (key === undefined) return maskValue(await handler(input, call));
 

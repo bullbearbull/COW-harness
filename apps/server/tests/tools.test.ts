@@ -1245,6 +1245,28 @@ describe("worker_call", () => {
     ).toEqual([{ kind: "branch_name", ok: true, nameCoverage: "list" }]);
   });
 
+  it("requires a live runtime when worker_call acknowledges a follow-up", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call, "Follow-up test");
+    await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "First directive",
+      reason: "Start the original task.",
+    });
+    const prompt = vi.spyOn(s.workers, "prompt");
+    await ok(s, call, "worker_call", {
+      issueId,
+      role: "worker",
+      directive: "Second directive",
+      reason: "Refine the original task.",
+    });
+    expect(prompt).toHaveBeenCalledWith(expect.any(String), "Second directive", {
+      requireRuntime: true,
+    });
+  });
+
   it("uses the project's branch template and a model the call picks", async () => {
     const base = setup();
     const project = base.engine.createProject({

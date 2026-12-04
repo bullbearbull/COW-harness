@@ -18,6 +18,8 @@ export interface WorkerStart {
   model: string;
   effort: Effort;
   directive: string;
+  /** The board reservation already persisted the immutable initial activity. */
+  initialPromptRecorded?: boolean;
   /** null for a session that does not write to a branch (02 P2). */
   branch: string | null;
   baseRef: string;
@@ -50,8 +52,11 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Omitted by adapters that are ready for their whole lifetime. */
+  isReady?(): boolean;
+  onReady?(listener: () => void): () => void;
   start(request: WorkerStart): Promise<void>;
-  prompt(sessionId: string, text: string): Promise<void>;
+  prompt(sessionId: string, text: string, options?: { requireRuntime?: boolean }): Promise<void>;
 }
 
 export type {
@@ -71,6 +76,7 @@ export interface ExternalMessenger {
 
 /** Stand-ins until the Worker runner and the repository host are connected. */
 export const unconnectedWorkers: WorkerGateway = {
+  isReady: () => false,
   start: () => Promise.reject(new WorkerStartRejected()),
   prompt: () => Promise.reject(new WorkerPromptRejected()),
 };

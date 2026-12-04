@@ -254,10 +254,33 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       });
       const send = async (stored: StoredEvent) => {
         if (stored.seq <= after) return;
+        const payload = stored.line.payload;
+        const activity = payload.activity;
+        const sessionId =
+          payload.sessionId ??
+          (typeof activity === "object" && activity !== null && "sessionId" in activity
+            ? activity.sessionId
+            : undefined);
+        const projectsSession =
+          stored.line.type.startsWith("session.") ||
+          stored.line.type === "activity.created" ||
+          stored.line.type === "issue.mention_dispatched";
+        const session =
+          projectsSession && typeof sessionId === "string"
+            ? engine.board.getSession(sessionId)
+            : undefined;
+        const state =
+          session !== undefined && engine.board.getIssue(session.issueId)?.projectId === project.id
+            ? engine.board.sessionView(session).state
+            : undefined;
         await stream.writeSSE({
           id: stored.line.id,
           event: stored.line.type,
-          data: JSON.stringify(stored.line),
+          data: JSON.stringify(
+            state === undefined
+              ? stored.line
+              : { ...stored.line, payload: { ...payload, sessionState: state } },
+          ),
         });
         after = stored.seq;
       };

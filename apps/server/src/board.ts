@@ -16,8 +16,24 @@ import {
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  like,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
+import type { DispatchOutcome } from "./board/dispatch-record.js";
+import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
@@ -51,6 +67,7 @@ export type ThreadRow = typeof t.thread.$inferSelect;
 export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
+export type BoardDispatchRow = typeof t.boardDispatch.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
 export type IssuePullRow = typeof t.issuePull.$inferSelect;
 export type FinishRow = typeof t.workerFinish.$inferSelect;
@@ -479,6 +496,7 @@ export class Board extends BoardData {
         .returning()
         .get();
       this.#event("issue.created", project.id, meta, { issue: issueView(row, project.key) });
+      if (meta.actor.kind === "worker") this.recordWorkerMentions(row, null, row.description, meta);
       return row;
     });
   }
@@ -645,8 +663,26 @@ export class Board extends BoardData {
         ...(row.parentId === null ? {} : { parentId: row.parentId }),
         body: row.body,
       });
+      if (meta.actor.kind === "worker") this.recordWorkerMentions(issue, row.id, row.body, meta);
       return row;
     });
+  }
+
+  private recordWorkerMentions(
+    issue: IssueRow,
+    commentId: string | null,
+    body: string,
+    meta: ChangeMeta,
+  ) {
+    const project = this.getProject(issue.projectId);
+    if (project === undefined || this.getActor(meta.actor.id)?.kind !== "worker") return;
+    const actors = mentionedActors(this, project, body);
+    this.recordMentions(
+      issue.id,
+      commentId,
+      actors.map(({ id }) => id),
+      meta,
+    );
   }
 
   getComment(id: string): CommentRow | undefined {
@@ -781,6 +817,47 @@ export class Board extends BoardData {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
   }
 
+  /** A read projection, not a terminal transition or a lease release. */
+  sessionView(row: SessionRow): SessionRow {
+    const lastActivity = Date.parse(row.lastActivityAt ?? row.updatedAt);
+    return row.state === "active" && this.#clock.now() - lastActivity >= 30 * 60_000
+      ? { ...row, state: "stale" }
+      : row;
+  }
+
+  /** Dispatch success and a first real Worker activity can both establish that work started. */
+  advanceIssueForSession(sessionId: string, meta: ChangeMeta): void {
+    this.#log.transaction(() => {
+      const session = this.getSession(sessionId);
+      if (
+        session === undefined ||
+        session.startObserved ||
+        session.state === "canceled" ||
+        session.state === "error"
+      )
+        return;
+      const issue = this.getIssue(session.issueId);
+      if (issue === undefined) return;
+      this.#db
+        .update(t.agentSession)
+        .set({ startObserved: true })
+        .where(eq(t.agentSession.id, sessionId))
+        .run();
+      if (this.hasUnknownWorkerStart(sessionId)) {
+        this.#log.append({
+          ...meta,
+          projectId: issue.projectId,
+          type: "session.start_observed_after_unknown",
+          payload: { issueId: issue.id, sessionId },
+        });
+      }
+      const status = this.getStatus(issue.projectId, issue.statusId);
+      if (status?.type !== "backlog" && status?.type !== "unstarted") return;
+      const started = this.statusOfType(issue.projectId, "started", issue.teamId ?? undefined);
+      if (started !== undefined) this.updateIssue(issue.id, { statusId: started.id }, meta);
+    });
+  }
+
   /** Retry only a confirmed start refusal or the latest prompt's confirmed refusal. */
   canRetryIssueDelegate(issue: IssueRow, workerId: string): boolean {
     const latest = this.#db
@@ -853,6 +930,11 @@ export class Board extends BoardData {
         .set({ state, updatedAt: this.#clock.iso() })
         .where(eq(t.agentSession.id, id))
         .run();
+      if (
+        before.state === "pending" &&
+        (state === "active" || state === "complete" || state === "awaitingInput")
+      )
+        this.advanceIssueForSession(id, meta);
       this.#event("session.updated", meta.projectId, meta, {
         sessionId: id,
         issueId: before.issueId,
@@ -971,7 +1053,49 @@ export class Board extends BoardData {
       .all();
   }
 
-  linkPull(input: IssuePullRow, meta: ChangeMeta & { projectId: string }): IssuePullRow {
+  pullLink(issueId: string, repo: string, pr: number): IssuePullRow | undefined {
+    return this.#db
+      .select()
+      .from(t.issuePull)
+      .where(
+        and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.repo, repo), eq(t.issuePull.pr, pr)),
+      )
+      .get();
+  }
+
+  /** A durable revision independent of the clock or the current status value. */
+  issueStatusRevision(issue: IssueRow): string {
+    return (
+      this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            eq(t.event.type, "issue.updated"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_type(${t.event.payload}, '$.changes.statusId') IS NOT NULL`,
+          ),
+        )
+        .orderBy(desc(t.event.seq))
+        .get()?.id ?? issue.id
+    );
+  }
+
+  setPullStatusBasis(issueId: string, repo: string, pr: number, statusBasis: string): void {
+    this.#db
+      .update(t.issuePull)
+      .set({ statusBasis })
+      .where(
+        and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.repo, repo), eq(t.issuePull.pr, pr)),
+      )
+      .run();
+  }
+
+  linkPull(
+    input: Omit<IssuePullRow, "statusBasis">,
+    meta: ChangeMeta & { projectId: string },
+  ): Omit<IssuePullRow, "statusBasis"> {
     return this.#log.transaction(() => {
       const linked = this.#db
         .insert(t.issuePull)
@@ -1002,8 +1126,9 @@ export class Board extends BoardData {
         },
         meta,
       );
-      this.#event("issue.pull_linked", meta.projectId, meta, { ...linked });
-      return linked;
+      const { statusBasis: _basis, ...view } = linked;
+      this.#event("issue.pull_linked", meta.projectId, meta, view);
+      return view;
     });
   }
 
@@ -1235,6 +1360,220 @@ export class Board extends BoardData {
       });
       return row;
     });
+  }
+
+  reserveBoardDispatch(
+    input: Omit<typeof t.boardDispatch.$inferInsert, "id" | "phase" | "outcome">,
+  ): BoardDispatchRow {
+    return this.#db
+      .insert(t.boardDispatch)
+      .values({ ...input, id: this.#ids.next("evt"), phase: "reserved" })
+      .returning()
+      .get();
+  }
+
+  attachBoardDispatchMention(id: string, mentionId: string): void {
+    this.#db.update(t.boardDispatch).set({ mentionId }).where(eq(t.boardDispatch.id, id)).run();
+  }
+
+  listBoardDispatches(postId: string): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(eq(t.boardDispatch.postId, postId))
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  boardDispatchesToRecover(): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(inArray(t.boardDispatch.phase, ["reserved", "sending"]))
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  getBoardDispatch(id: string): BoardDispatchRow | undefined {
+    return this.#db.select().from(t.boardDispatch).where(eq(t.boardDispatch.id, id)).get();
+  }
+
+  queuedWorkerPrompts(sessionId: string): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, sessionId),
+          eq(t.boardDispatch.phase, "reserved"),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+          sql`json_extract(${t.boardDispatch.recipe}, '$.queued') IS NOT 0`,
+        ),
+      )
+      .orderBy(asc(t.boardDispatch.id))
+      .all();
+  }
+
+  hasUnconfirmedWorkerStart(sessionId: string): boolean {
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, sessionId),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            inArray(t.boardDispatch.phase, ["reserved", "sending"]),
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  isWorkerStartUnconfirmed(sessionId: string): boolean {
+    return (
+      this.getSession(sessionId)?.startObserved === false && this.hasUnknownWorkerStart(sessionId)
+    );
+  }
+
+  private hasUnknownWorkerStart(sessionId: string): boolean {
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, sessionId),
+            eq(t.boardDispatch.phase, "settled"),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            sql`json_extract(${t.boardDispatch.outcome}, '$.status') = 'unknown'`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  isQueuedWorkerPrompt(row: BoardDispatchRow): boolean {
+    if (row.recipe.kind !== "prompt") return false;
+    if (row.recipe.queued !== undefined) return row.recipe.queued;
+    // Rows written before queued provenance was stored can still be restored.
+    // Only apply this inference to prompts paired with an older queued start.
+    return (
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, row.sessionId),
+            lt(t.boardDispatch.id, row.id),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+            sql`json_extract(${t.boardDispatch.recipe}, '$.waits') = 1`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  hasEarlierQueuedWorkerPrompt(row: BoardDispatchRow): boolean {
+    return this.hasPendingQueuedWorkerPrompt(row.sessionId, row.id);
+  }
+
+  hasPendingQueuedWorkerPrompt(sessionId: string, beforeId?: string): boolean {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, sessionId),
+          beforeId === undefined ? undefined : lt(t.boardDispatch.id, beforeId),
+          inArray(t.boardDispatch.phase, ["reserved", "sending"]),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+        ),
+      )
+      .all()
+      .some((earlier) => this.isQueuedWorkerPrompt(earlier));
+  }
+
+  countQueuedWorkerStarts(workerId: string): number {
+    return (
+      this.#db
+        .select({ count: sql<number>`count(*)` })
+        .from(t.agentSession)
+        .where(
+          and(
+            eq(t.agentSession.workerId, workerId),
+            eq(t.agentSession.state, "pending"),
+            eq(t.agentSession.startObserved, false),
+            sql`exists (
+        select 1 from ${t.boardDispatch} where ${t.boardDispatch.sessionId} = ${t.agentSession.id}
+        and ${t.boardDispatch.phase} = 'reserved'
+        and json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'
+        and json_extract(${t.boardDispatch.recipe}, '$.waits') = 1
+      )`,
+          ),
+        )
+        .get()?.count ?? 0
+    );
+  }
+
+  finalizeBoardPostReceipt(
+    postId: string,
+    build: (data: Record<string, unknown>) => Record<string, unknown>,
+  ): void {
+    const rows = this.#db
+      .select()
+      .from(t.idempotency)
+      .where(
+        and(
+          or(
+            like(t.idempotency.tool, "api.issue.create:%"),
+            like(t.idempotency.tool, "api.comment.create:%"),
+            like(t.idempotency.tool, "tool.issue.create:%"),
+            like(t.idempotency.tool, "tool.comment.create:%"),
+          ),
+          sql`json_extract(${t.idempotency.result}, '$.boardPostId') = ${postId}`,
+        ),
+      )
+      .all();
+    for (const row of rows) {
+      const data = row.result.data;
+      if (typeof data !== "object" || data === null) continue;
+      this.#db
+        .update(t.idempotency)
+        .set({ result: build(data as Record<string, unknown>) })
+        .where(
+          and(
+            eq(t.idempotency.actorId, row.actorId),
+            eq(t.idempotency.tool, row.tool),
+            eq(t.idempotency.key, row.key),
+          ),
+        )
+        .run();
+    }
+  }
+
+  claimBoardDispatch(id: string, bootId: string | null = null): boolean {
+    return (
+      this.#db
+        .update(t.boardDispatch)
+        .set({ phase: "sending", sendingBootId: bootId })
+        .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, "reserved")))
+        .run().changes === 1
+    );
+  }
+
+  settleBoardDispatch(
+    id: string,
+    phase: "reserved" | "sending",
+    outcome: DispatchOutcome,
+  ): boolean {
+    return (
+      this.#db
+        .update(t.boardDispatch)
+        .set({ phase: "settled", outcome })
+        .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, phase)))
+        .run().changes === 1
+    );
   }
 
   // Idempotency (03 §6)

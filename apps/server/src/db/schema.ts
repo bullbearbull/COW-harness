@@ -5,7 +5,17 @@ import type {
   Effort,
   RoleId,
 } from "@cow-harness/protocol";
-import { integer, primaryKey, real, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import {
+  index,
+  integer,
+  primaryKey,
+  real,
+  sqliteTable,
+  text,
+  unique,
+} from "drizzle-orm/sqlite-core";
+import type { DispatchOutcome, DispatchRecipe } from "../board/dispatch-record.js";
 
 /**
  * 05 §1. The tables the engine core needs. `migrations.ts` creates them; this
@@ -108,6 +118,8 @@ export const agentSession = sqliteTable("agent_session", {
   finalizedAt: text("finalized_at"),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),
+  startObserved: integer("start_observed", { mode: "boolean" }).notNull().default(false),
+  lastActivityAt: text("last_activity_at"),
   updatedAt: text("updated_at").notNull(),
 });
 
@@ -137,7 +149,10 @@ export const idempotency = sqliteTable(
     result: text("result", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
     createdAt: text("created_at").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.actorId, table.tool, table.key] })],
+  (table) => [
+    primaryKey({ columns: [table.actorId, table.tool, table.key] }),
+    index("idempotency_board_post").on(sql`json_extract(${table.result}, '$.boardPostId')`),
+  ],
 );
 
 export const event = sqliteTable("event", {
@@ -242,6 +257,20 @@ export const mention = sqliteTable("mention", {
   createdAt: text("created_at").notNull(),
 });
 
+export const boardDispatch = sqliteTable("board_dispatch", {
+  id: text("id").primaryKey(),
+  postId: text("post_id").notNull(),
+  postEventId: text("post_event_id").notNull(),
+  sessionId: text("session_id").notNull(),
+  roleId: text("role_id").$type<RoleId>().notNull(),
+  mentionId: text("mention_id"),
+  source: text("source").$type<"delegate" | "mention">().notNull(),
+  recipe: text("recipe", { mode: "json" }).$type<DispatchRecipe>().notNull(),
+  phase: text("phase").$type<"reserved" | "sending" | "settled">().notNull(),
+  sendingBootId: text("sending_boot_id"),
+  outcome: text("outcome", { mode: "json" }).$type<DispatchOutcome>(),
+});
+
 export const agentActivity = sqliteTable("agent_activity", {
   id: text("id").primaryKey(),
   sessionId: text("session_id").notNull(),
@@ -306,6 +335,7 @@ export const issuePull = sqliteTable(
     relation: text("relation").$type<"closes" | "contributes">().notNull(),
     state: text("state").$type<"open" | "closed" | "merged">().notNull(),
     headSha: text("head_sha").notNull(),
+    statusBasis: text("status_basis"),
   },
   (t) => [primaryKey({ columns: [t.issueId, t.repo, t.pr] })],
 );
