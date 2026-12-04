@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { DecisionView, ThreadDetail, ThreadView } from "../src/api/types";
+import { DecisionCard } from "../src/components/DecisionCard";
 import {
   CARD,
   COMPLETE_SETUP,
@@ -470,4 +471,57 @@ it("uses a rejection error instead of an unknown outcome for a refused message",
   expect(await screen.findByText("Message was rejected.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+});
+
+it("shows reconciliation instead of a definitive failure when an approved effect is unconfirmed", () => {
+  render(
+    <DecisionCard
+      decision={{
+        ...card,
+        status: "answered",
+        chosen: 0,
+        execution: {
+          ok: false,
+          outcome: "result_unknown",
+          detail: { message: "Reconcile the first attempt before retrying." },
+        },
+      }}
+      stale={false}
+      onChoose={vi.fn()}
+      onAccepted={vi.fn()}
+    />,
+  );
+  expect(
+    screen.getByText("Result unknown: Reconcile the first attempt before retrying."),
+  ).toBeTruthy();
+  expect(screen.queryByText(/^Failed:/)).toBeNull();
+});
+
+it("shows Korean Coordinator setup guidance for a refused chat and keeps the unaccepted draft", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  server.reply(CHAT_PATH, async () =>
+    Response.json(
+      {
+        error: {
+          code: "conflict",
+          message:
+            "Coordinator 모델 사용 불가(키 설정 필요). 서버 환경 변수에 키를 설정하고 재시작하거나 Models에서 사용 가능한 모델을 선택하세요.",
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = userEvent.setup();
+  const draft = await screen.findByLabelText<HTMLTextAreaElement>("Project message");
+  await user.type(draft, "Draft to keep");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Coordinator 모델 사용 불가(키 설정 필요)",
+  );
+  expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+  expect(draft.value).toBe("Draft to keep");
+  expect(count(server, CHAT_PATH)).toBe(1);
 });

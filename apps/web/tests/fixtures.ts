@@ -47,5 +47,6 @@ export const COMPLETE_SETUP: SetupStatus = {
   repository: { repo: "org/demo", baseBranch: "main" },
   repositoryDeferred: false,
   workerRoleConfigured: true,
+  workerAssignmentReady: true,
   providers: [{ envName: "DEMO_KEY", present: true }],
 };

@@ -462,6 +462,57 @@ describe("credential transport", () => {
 });
 
 describe("model discovery failure", () => {
+  it("keeps the inherited Anthropic credential on its normalized official origin", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(new URL(request.url).origin).toBe("https://api.anthropic.com");
+      expect(request.headers.get("authorization")).toBe(`Bearer ${FIXTURE_AUTH}`);
+      expect(request.redirect).toBe("error");
+      return Response.json({ data: [{ id: "fixture-discovered" }] });
+    });
+    for (const base of [undefined, "https://API.ANTHROPIC.COM:443/v1"]) {
+      await expect(
+        discoverModels("anthropic", base, { fetch, env: { ANTHROPIC_API_KEY: FIXTURE_AUTH } }),
+      ).resolves.toEqual(["fixture-discovered"]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    "https://models.example.test/v1",
+    "https://api.anthropic.com:8443/v1",
+    "https://api.anthropic.com.example.test/v1",
+    "http://127.0.0.1:19999/v1",
+  ])("never passes the default Anthropic key to %s", async (base) => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(
+      discoverModels("anthropic", base, { fetch, env: { ANTHROPIC_API_KEY: FIXTURE_AUTH } }),
+    ).rejects.toMatchObject({ error: { code: "forbidden", message: /explicit provider key/ } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("uses only explicit credentials for a custom Anthropic discovery origin", async () => {
+    const base = "https://models.example.test/v1";
+    const explicit = randomUUID();
+    const env = { ANTHROPIC_API_KEY: FIXTURE_AUTH, [AUTH_ENV]: explicit };
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(new URL(request.url).origin).toBe(new URL(base).origin);
+      expect(request.headers.get("authorization")).toBe(`Bearer ${explicit}`);
+      expect(request.redirect).toBe("error");
+      return Response.json({ data: [{ id: "fixture-discovered" }] });
+    });
+    for (const options of [{ apiKey: explicit }, { apiKeyEnv: AUTH_ENV }]) {
+      await expect(discoverModels("anthropic", base, { ...options, fetch, env })).resolves.toEqual([
+        "fixture-discovered",
+      ]);
+    }
+    await expect(
+      discoverModels("anthropic", base, { apiKeyEnv: "UNSET_FIXTURE_KEY", fetch, env }),
+    ).rejects.toMatchObject({ error: { code: "forbidden" } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects missing configured keys before discovery without transport fallback", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     const error = {

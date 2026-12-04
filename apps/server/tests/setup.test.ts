@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { SetupOptions } from "../src/api/setup.js";
+import { Engine } from "../src/engine.js";
 import {
   ModelCatalogConfig,
   modelCatalog,
   providerCredentialStatus,
 } from "../src/models/providers.js";
-import { setup } from "./helpers.js";
+import { FakeRepo, FakeWorkers, scriptedModel, setup } from "./helpers.js";
 
 const OWNER_TOKEN = "example-owner-token";
 const OTHER_TOKEN = "example-other-token";
@@ -74,7 +75,7 @@ describe("first-run API", () => {
     });
     const status = `/api/setup/status?projectId=${project.id}`;
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
-      steps: { owner: true, repository: false, providers: true, assignments: false },
+      steps: { owner: true, repository: false, providers: true, assignments: true },
       repositoryDeferred: false,
       nextStep: "repository",
     });
@@ -92,7 +93,8 @@ describe("first-run API", () => {
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
       repository: { repo: "org/demo", baseBranch: "release/next" },
       repositoryDeferred: false,
-      nextStep: "assignments",
+      workerAssignmentReady: false,
+      nextStep: null,
     });
     const modelResponse = await s.app.request(`/api/projects/${project.id}/model-assignments`, {
       headers: { Authorization: `Bearer ${OWNER_TOKEN}`, "Content-Type": "application/json" },
@@ -102,6 +104,7 @@ describe("first-run API", () => {
     expect(modelResponse.status).toBe(200);
     expect(await (await s.app.request(status, request())).json()).toMatchObject({
       steps: { owner: true, repository: true, providers: true, assignments: true },
+      workerAssignmentReady: true,
       nextStep: null,
     });
   });
@@ -213,6 +216,7 @@ describe("first-run API", () => {
 
   it("reports the host is not connected and does not save when the reader has not been wired", async () => {
     const s = fixture();
+    const before = s.engine.board.getProject(s.projectId)?.settings;
     const response = await s.app.request(
       s.repo,
       request(OWNER_TOKEN, { repo: "org/demo", baseBranch: "main" }),
@@ -221,7 +225,7 @@ describe("first-run API", () => {
     expect(await response.json()).toMatchObject({
       error: { message: expect.stringContaining("not connected yet") },
     });
-    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual(before);
   });
 
   it("opens setup with only a keyless model and defers but never saves an unverified repository", async () => {
@@ -236,10 +240,12 @@ describe("first-run API", () => {
         defaults: { coordinator: "local", orchestrator: "local" },
       },
     );
+    const before = s.engine.board.getProject(s.projectId)?.settings;
     expect(await (await s.app.request(s.status, request())).json()).toMatchObject({
-      nextStep: "assignments",
+      nextStep: null,
       repositoryDeferred: true,
-      steps: { owner: true, repository: true, providers: true, assignments: false },
+      steps: { owner: true, repository: true, providers: true, assignments: true },
+      workerAssignmentReady: false,
       repository: null,
       providers: [],
     });
@@ -252,14 +258,54 @@ describe("first-run API", () => {
       nextStep: null,
       repositoryDeferred: true,
       steps: { owner: true, repository: true, providers: true, assignments: true },
+      workerAssignmentReady: true,
     });
     const rejected = await s.app.request(
       s.repo,
       request(OWNER_TOKEN, { repo: "org/demo", baseBranch: "main" }),
     );
     expect(rejected.status).toBe(502);
-    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual(before);
     expect(fakeFetch).not.toHaveBeenCalled();
+  });
+
+  it("allows Board reads without a Worker role but refuses delegation without mutations", async () => {
+    const workers = new FakeWorkers();
+    const engine = new Engine({
+      databasePath: ":memory:",
+      models: { ready: { model: scriptedModel([]).model } },
+      defaults: { coordinator: "ready", orchestrator: "ready" },
+      workers,
+      repo: new FakeRepo(),
+    });
+    engines.push(engine);
+    const owner = engine.addPerson({ handle: "fixture", displayName: "Workspace owner" });
+    const project = engine.createProject({ key: "APP", name: "Project", ownerId: owner.id });
+    const issue = engine.board.createIssue(
+      { projectId: project.id, title: "Existing issue", threadId: null },
+      { actor: { kind: "human", id: owner.id }, trust: "principal", threadId: null },
+    );
+    const app = createApi(engine, { tokens: [{ token: OWNER_TOKEN, personId: owner.id }] });
+    const status = await app.request(`/api/setup/status?projectId=${project.id}`, request());
+    expect(await status.json()).toMatchObject({
+      nextStep: null,
+      steps: { owner: true, repository: true, providers: true, assignments: true },
+      workerRoleConfigured: false,
+      workerAssignmentReady: false,
+    });
+    const board = await app.request(`/api/projects/${project.id}/issues`, request());
+    expect(board.status).toBe(200);
+    expect(await board.json()).toMatchObject({ issues: [{ id: issue.id }] });
+    const before = engine.log.list({ projectId: project.id });
+    const rejected = await app.request(`/api/issues/${issue.id}`, {
+      ...request(OWNER_TOKEN, { delegateId: owner.id, description: "Do not save." }),
+      method: "PATCH",
+    });
+    expect(rejected.status).toBe(404);
+    expect(engine.board.getIssue(issue.id)).toEqual(issue);
+    expect(engine.board.listSessions(issue.id)).toEqual([]);
+    expect(engine.log.list({ projectId: project.id })).toEqual(before);
+    expect(workers.started).toEqual([]);
   });
 
   it("does not treat credential metadata as an available model", async () => {
@@ -309,6 +355,7 @@ describe("first-run API", () => {
   it("rejects credentials, untrusted repository addresses, and invalid refs before the read", async () => {
     const probe = vi.fn(async () => "a".repeat(40));
     const s = fixture({ branchHead: probe });
+    const before = s.engine.board.getProject(s.projectId)?.settings;
     for (const invalid of [
       { repo: "org/demo", baseBranch: "main", token: "not a valid field" },
       { repo: "https://example.test/org/demo", baseBranch: "main" },
@@ -320,6 +367,6 @@ describe("first-run API", () => {
       expect((await s.app.request(s.repo, request(OWNER_TOKEN, invalid))).status).toBe(400);
     }
     expect(probe).not.toHaveBeenCalled();
-    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({});
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual(before);
   });
 });
