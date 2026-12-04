@@ -21,7 +21,7 @@ const ToolResultPayload = z.strictObject({
 /**
  * 06 §1. The accepted `type` values:
  * - `message.<kind>`, one of the 03 §3 message kinds
- * - `tool.call`, `tool.result`, `model.turn`, `activity.created`, `memory.updated`
+ * - `tool.call`, `tool.result`, `model.turn`, `model.assignment`, `activity.created`, `memory.updated`
  * - `session.`, `decision.`, `issue.`, `comment.` or `link.` and `[a-z_]+`
  */
 const MESSAGE_KINDS = [
@@ -39,7 +39,7 @@ const MESSAGE_KINDS = [
 ] as const;
 
 const EVENT_TYPE_PATTERN = new RegExp(
-  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|model\\.turn|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
+  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|model\\.(?:turn|assignment)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
 );
 
 /**

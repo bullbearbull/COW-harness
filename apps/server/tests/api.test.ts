@@ -115,6 +115,209 @@ describe("HTTP API", () => {
     expect(extra.status).toBe(400);
   });
 
+  it("reads the catalog and applies model assignments at every scope", async () => {
+    const s = setup();
+    const app = api(s);
+    const project = `/api/projects/${s.projectId}`;
+    const path = `${project}/model-assignments`;
+    const get = (url: string) => app.request(url, { headers: headers() });
+    async function change(body: unknown, status = 200) {
+      const response = await app.request(path, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(status);
+      return response.json();
+    }
+
+    const catalog = await get(`${project}/models`);
+    expect(catalog.status).toBe(200);
+    expect(await catalog.json()).toEqual({
+      models: [
+        { name: "coordinator", provider: "test", modelId: "scripted", effort: false },
+        { name: "orchestrator", provider: "test", modelId: "scripted", effort: false },
+      ],
+    });
+    const initial = await get(path);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({
+      assignments: [
+        { target: "coordinator", model: "coordinator", effort: null, changedBy: null },
+        { target: "orchestrator", model: "orchestrator", effort: null, changedBy: null },
+        { target: "worker", model: "test-model", effort: "medium", changedBy: null },
+      ],
+    });
+
+    expect(
+      await change({ change: { scope: "one", target: "worker", model: "coordinator" } }),
+    ).toMatchObject({ applied: true, changes: [{ target: "worker" }] });
+    expect(
+      await change({
+        change: { scope: "group", groupId: "workers", model: "orchestrator", effort: "low" },
+      }),
+    ).toMatchObject({
+      applied: true,
+      changes: [{ target: "worker", to: { model: "orchestrator", effort: "low" } }],
+    });
+    expect(
+      await change({ change: { scope: "all", model: "coordinator", effort: "high" } }),
+    ).toMatchObject({
+      applied: true,
+      changes: [{ target: "orchestrator" }, { target: "worker" }],
+    });
+
+    const replacement = { scope: "model", from: "coordinator", to: "orchestrator" };
+    const targets = ["coordinator", "orchestrator", "worker"];
+    const preview = {
+      applied: false,
+      changes: targets.map((target) => ({
+        target,
+        from: { model: "coordinator", effort: target === "coordinator" ? null : "high" },
+        to: { model: "orchestrator", effort: target === "coordinator" ? null : "high" },
+      })),
+    };
+    expect(await change({ change: replacement })).toEqual(preview);
+    expect(await (await get(path)).json()).toMatchObject({
+      assignments: preview.changes.map(({ target, from }) => ({ target, ...from })),
+    });
+    expect(await change({ change: replacement, confirm: ["worker"] }, 409)).toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await change({ change: replacement, confirm: targets })).toEqual({
+      ...preview,
+      applied: true,
+    });
+    expect(await (await get(path)).json()).toMatchObject({
+      assignments: preview.changes.map(({ target, to }) => ({
+        target,
+        ...to,
+        changedBy: s.ownerId,
+      })),
+    });
+  });
+
+  it("creates, changes and deletes project model groups", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}/model-groups`;
+    const listed = await app.request(path, { headers: headers() });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({
+      groups: [{ id: "workers", name: "All Workers", targets: ["worker"], builtIn: true }],
+    });
+
+    const created = await app.request(path, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ name: "Planning", targets: ["coordinator", "orchestrator"] }),
+    });
+    expect(created.status).toBe(201);
+    const { group } = (await created.json()) as {
+      group: { id: string; name: string; targets: string[]; builtIn: boolean };
+    };
+    expect(group).toEqual({
+      id: expect.stringMatching(/^grp_/),
+      name: "Planning",
+      targets: ["coordinator", "orchestrator"],
+      builtIn: false,
+    });
+
+    const updated = await app.request(`${path}/${group.id}`, {
+      method: "PUT",
+      headers: headers(),
+      body: JSON.stringify({ name: "Exploration", targets: ["explore"] }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toEqual({
+      group: { ...group, name: "Exploration", targets: ["explore"] },
+    });
+
+    const deleted = await app.request(`${path}/${group.id}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(deleted.status).toBe(204);
+    expect(await deleted.text()).toBe("");
+    expect(await (await app.request(path, { headers: headers() })).json()).toEqual({
+      groups: [{ id: "workers", name: "All Workers", targets: ["worker"], builtIn: true }],
+    });
+  });
+
+  it("stores provider balance preferences without requiring credentials", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}/provider-accounts`;
+    const listed = await app.request(path, { headers: headers() });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ accounts: [] });
+    const response = await app.request(`${path}/anthropic`, {
+      method: "PUT",
+      headers: headers(),
+      body: JSON.stringify({ balanceSource: "provider_api" }),
+    });
+    const account = {
+      provider: "anthropic",
+      balanceSource: "provider_api",
+      lastBalance: null,
+      checkedAt: null,
+    };
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ account });
+    expect(await (await app.request(path, { headers: headers() })).json()).toEqual({
+      accounts: [account],
+    });
+  });
+
+  it("rejects malformed model management requests and foreign project access", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}`;
+    const invalidBodies = [
+      ["/model-assignments", "POST", { change: { scope: "one", target: "unknown", model: "x" } }],
+      [
+        "/model-assignments",
+        "POST",
+        { change: { scope: "all", model: "coordinator" }, extra: true },
+      ],
+      ["/model-groups", "POST", { name: "Empty group", targets: [] }],
+      ["/model-groups", "POST", { name: "x".repeat(101), targets: ["worker"] }],
+      ["/model-groups/workers", "PUT", { name: "Invalid", targets: ["unknown"] }],
+      ["/provider-accounts/test", "PUT", { balanceSource: "unknown" }],
+      ["/provider-accounts/test", "PUT", { balanceSource: "counted", apiKey: "not accepted" }],
+    ] as const;
+    for (const [route, method, body] of invalidBodies) {
+      const response = await app.request(path + route, {
+        method,
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    }
+
+    const foreignRequests: [string, string, unknown?][] = [
+      ["/models", "GET"],
+      ["/model-assignments", "GET"],
+      ["/model-assignments", "POST", { change: { scope: "all", model: "coordinator" } }],
+      ["/model-groups", "GET"],
+      ["/model-groups", "POST", { name: "Group", targets: ["worker"] }],
+      ["/model-groups/unknown", "PUT", { name: "Group", targets: ["worker"] }],
+      ["/model-groups/unknown", "DELETE"],
+      ["/provider-accounts", "GET"],
+      ["/provider-accounts/test", "PUT", { balanceSource: "counted" }],
+    ];
+    for (const [route, method, body] of foreignRequests) {
+      const response = await app.request(path + route, {
+        method,
+        headers: headers(OTHER_TOKEN),
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: { code: "forbidden" } });
+    }
+  });
+
   it("posts to the project chat and shows threads with their messages", async () => {
     const s = setup();
     const app = api(s);

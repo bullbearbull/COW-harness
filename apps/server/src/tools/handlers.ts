@@ -14,6 +14,8 @@ import {
   DecisionRequestShape,
   type GuardedAction,
   MessageKind,
+  RoleId,
+  type RoleListResult,
   type SessionState,
   type ThreadState,
   type Trust,
@@ -31,6 +33,7 @@ import {
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { Messages } from "../messages.js";
+import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import {
   boundaryConfig,
@@ -46,6 +49,7 @@ export interface HandlerDeps {
   log: EventLog;
   board: Board;
   messages: Messages;
+  assignments: ModelAssignments;
   ids: IdGenerator;
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
@@ -492,6 +496,37 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       return { decisionId: card.id, executed: true, type: action.type, ...detail };
     },
 
+    role_list: (_input, call): RoleListResult => {
+      const roles: RoleListResult["roles"] = [];
+      for (const role of RoleId.options) {
+        const worker = board.getWorkerByRole(role);
+        if (worker === undefined) continue;
+        const spec = roleSpec(worker);
+        if (spec === undefined) continue;
+        const assignment = deps.assignments.current(call.projectId, role);
+        if (assignment === undefined) continue;
+
+        const limit = spec.limits.maxConcurrent;
+        const detail = worker.disabled
+          ? "The role is disabled."
+          : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
+            ? `All ${limit} session slots are in use; a new call waits for one to end.`
+            : undefined;
+        roles.push({
+          role,
+          displayName: spec.displayName,
+          model: assignment.model,
+          ...(assignment.effort === null ? {} : { effort: assignment.effort }),
+          allowedModels: [...new Set([assignment.model, ...spec.fallbackModels])],
+          allowedEfforts: spec.effort.allowed,
+          limits: spec.limits,
+          available: detail === undefined,
+          ...(detail === undefined ? {} : { detail }),
+        });
+      }
+      return { roles };
+    },
+
     worker_call: async (input, call) => {
       ownThread(call);
       const row = project(call);
@@ -522,6 +557,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         if (holder !== undefined) owners.set(requested, holder.id);
       }
       const sessions = board.listSessions(issue.id);
+      // Current model choices limit new sessions, not follow-ups to an open session (02 R17).
       const decided = decideWorkerCall(
         {
           issueId: issue.id,
@@ -546,7 +582,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           ...(input.effort === undefined ? {} : { effort: input.effort }),
           ...(requested === undefined ? {} : { branch: requested }),
         },
-        spec,
+        deps.assignments.roleChoices(row.id, spec),
         owners,
         {
           openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),

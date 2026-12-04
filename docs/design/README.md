@@ -47,6 +47,7 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 7. [SPEC] 엔진과 게시판은 TypeScript, 학습 도구는 Python으로 만든다. 저장소는 pnpm 모노레포이고, 데이터베이스 기본값은 SQLite다.
 8. [SPEC] Orchestrator가 일의 난이도를 보고 역할과 모델을 고른다. Coordinator는 프로젝트 맥락과 대화, 요약만 맡는다.
 9. [SPEC] 사람은 세 계층의 모델 배정을 개별, 그룹, 전체, 특정 모델 단위로 바꾼다. Coordinator를 뺀 Orchestrator와 Worker의 배정에는 effort도 있다.
+10. [SPEC] 하네스는 두 방식으로 돈다. 순수 하네스(세 계층 모두 기존 모델)와 Coordinator 전용 소형 모델(학습한 작은 모델을 Coordinator에 배정)이다. 두 방식은 엔진 하나에서 Coordinator의 모델 배정으로 고르고, 학습 도구는 두 번째 방식에만 쓴다(06).
 
 ## 용어
 

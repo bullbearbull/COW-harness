@@ -1,0 +1,69 @@
+import type { MergeMethod } from "@cow-harness/protocol";
+
+export interface PullRequestOpened {
+  number: number;
+  url: string;
+  headSha: string;
+}
+
+export interface BranchComparison {
+  baseSha: string;
+  headSha: string;
+  mergeBaseSha: string;
+  aheadBy: number;
+  behindBy: number;
+  commits: { sha: string; message: string }[];
+  commitsTruncated: boolean;
+  files: {
+    path: string;
+    status: "added" | "removed" | "modified" | "renamed" | "copied" | "changed";
+    previousPath?: string;
+  }[];
+  filesTruncated: boolean;
+}
+
+export interface PullRequestStatus {
+  number: number;
+  url: string;
+  state: "open" | "closed" | "merged";
+  headRef: string;
+  baseRef: string;
+  headSha: string;
+  mergeable: boolean | null;
+  checks: { name: string; status: string; conclusion: string | null }[];
+  reviews: {
+    author: string;
+    authorIsBot: boolean;
+    state: string;
+    submittedAt: string | null;
+    body: string;
+  }[];
+  reviewComments: {
+    author: string;
+    authorIsBot: boolean;
+    path: string;
+    line: number | null;
+    body: string;
+  }[];
+}
+
+export interface RepoHost {
+  openPullRequest(input: {
+    repo: string;
+    head: string;
+    base: string;
+    title: string;
+    body: string;
+  }): Promise<PullRequestOpened>;
+  pullRequestHead(repo: string, pr: number): Promise<string>;
+  mergePullRequest(input: {
+    repo: string;
+    pr: number;
+    headSha: string;
+    method: MergeMethod;
+  }): Promise<{ sha: string }>;
+  branchHead(repo: string, branch: string): Promise<string | null>;
+  deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
+  compareBranches(repo: string, base: string, head: string): Promise<BranchComparison>;
+  pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus>;
+}

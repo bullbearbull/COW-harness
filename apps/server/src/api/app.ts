@@ -1,5 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { type ErrorCode, MessageKind, ThreadState } from "@cow-harness/protocol";
+import {
+  AssignmentTarget,
+  type ErrorCode,
+  MessageKind,
+  ModelAssignmentChange,
+  Text,
+  ThreadState,
+} from "@cow-harness/protocol";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
@@ -34,15 +41,24 @@ const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
 const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
 const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
+const AssignmentChangeBody = z.strictObject({
+  change: ModelAssignmentChange,
+  confirm: z.array(AssignmentTarget).optional(),
+});
+const ModelGroupBody = z.strictObject({
+  name: Text.max(100),
+  targets: z.array(AssignmentTarget).min(1),
+});
+const ProviderAccountBody = z.strictObject({ balanceSource: z.enum(["provider_api", "counted"]) });
 const PAGE = 500;
 
 type Env = { Variables: { personId: string } };
 
 /**
  * 05 §6. The HTTP API for people: project chat, threads and their cards,
- * answering a card, and the event stream (Server-Sent Events, resumable with
- * `Last-Event-ID`). The health probe is public; all other API routes need a
- * person's bearer token and run as `principal` (02 §4).
+ * answering a card, model settings, and the event stream (Server-Sent Events,
+ * resumable with `Last-Event-ID`). The health probe is public; all other API
+ * routes need a person's bearer token and run as `principal` (02 §4).
  */
 export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
   const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
@@ -94,6 +110,70 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
     const status = c.req.query("status");
     const parsed = status === undefined ? undefined : parse(ThreadState, status);
     return c.json({ threads: engine.board.listThreads(project.id, parsed).map(threadView) });
+  });
+
+  app.get("/api/projects/:projectId/models", (c) => {
+    engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    return c.json({ models: engine.connector.list() });
+  });
+
+  app.get("/api/projects/:projectId/model-assignments", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    return c.json({ assignments: engine.assignments.list(project.id) });
+  });
+
+  app.post("/api/projects/:projectId/model-assignments", async (c) => {
+    const { change, confirm } = parse(AssignmentChangeBody, await readJson(c.req.raw));
+    const result = engine.changeModelAssignments(
+      c.req.param("projectId"),
+      c.get("personId"),
+      change,
+      confirm,
+    );
+    return c.json(result, 200);
+  });
+
+  app.get("/api/projects/:projectId/model-groups", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    return c.json({ groups: engine.assignments.groups(project.id) });
+  });
+
+  app.post("/api/projects/:projectId/model-groups", async (c) => {
+    const body = parse(ModelGroupBody, await readJson(c.req.raw));
+    const group = engine.createModelGroup(c.req.param("projectId"), c.get("personId"), body);
+    return c.json({ group }, 201);
+  });
+
+  app.put("/api/projects/:projectId/model-groups/:groupId", async (c) => {
+    const body = parse(ModelGroupBody, await readJson(c.req.raw));
+    const group = engine.updateModelGroup(
+      c.req.param("projectId"),
+      c.get("personId"),
+      c.req.param("groupId"),
+      body,
+    );
+    return c.json({ group }, 200);
+  });
+
+  app.delete("/api/projects/:projectId/model-groups/:groupId", (c) => {
+    engine.deleteModelGroup(c.req.param("projectId"), c.get("personId"), c.req.param("groupId"));
+    return c.body(null, 204);
+  });
+
+  app.get("/api/projects/:projectId/provider-accounts", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    return c.json({ accounts: engine.assignments.accounts(project.id) });
+  });
+
+  app.put("/api/projects/:projectId/provider-accounts/:provider", async (c) => {
+    const { balanceSource } = parse(ProviderAccountBody, await readJson(c.req.raw));
+    const account = engine.saveProviderAccount(
+      c.req.param("projectId"),
+      c.get("personId"),
+      c.req.param("provider"),
+      balanceSource,
+    );
+    return c.json({ account }, 200);
   });
 
   app.get("/api/threads/:threadId", (c) => {

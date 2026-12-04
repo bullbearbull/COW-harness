@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { IdPrefix } from "@cow-harness/protocol";
 
+/** Row IDs for the 05 §1 model tables, not used in protocol messages or tools. */
+export type LocalIdPrefix = "mas" | "grp" | "pac";
+
 /** Crockford base32, the ULID alphabet. */
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const TIME_LENGTH = 10;
@@ -33,7 +36,7 @@ export class IdGenerator {
     this.#source = source;
   }
 
-  next(prefix: IdPrefix): string {
+  next(prefix: IdPrefix | LocalIdPrefix): string {
     return `${prefix}_${this.ulid()}`;
   }
 
