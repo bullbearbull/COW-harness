@@ -156,16 +156,42 @@ interface WorkspaceInspection {
   readIdentity(pid: number): Promise<LinuxProcess | undefined>;
 }
 
+class CwdObservationChanged extends Error {}
+
+export async function readStableCwd(
+  readDirectory: () => Promise<string>,
+  readIdentity: () => Promise<DirectoryIdentity | undefined>,
+): Promise<ObservedCwd> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const directory = await readDirectory();
+    const identity = await readIdentity();
+    if ((await readDirectory()) !== directory) continue;
+    const repeated = await readIdentity();
+    if (
+      (await readDirectory()) === directory &&
+      (identity === undefined
+        ? repeated === undefined
+        : repeated !== undefined && sameDirectory(identity, repeated))
+    ) {
+      return { directory, identity };
+    }
+  }
+  throw new CwdObservationChanged();
+}
+
 async function readCwd(pid: number): Promise<ObservedCwd> {
   const procCwd = `/proc/${pid}/cwd`;
-  const directory = await readlink(procCwd);
-  try {
-    return { directory, identity: await stat(procCwd, { bigint: true }) };
-  } catch {
-    // Preserve path evidence if inode inspection failed. A possible member
-    // must not be silently discarded just because stat could not finish.
-    return { directory, identity: undefined };
-  }
+  return readStableCwd(
+    () => readlink(procCwd),
+    async () => {
+      try {
+        return await stat(procCwd, { bigint: true });
+      } catch {
+        // Preserve stable path evidence when inode inspection fails.
+        return undefined;
+      }
+    },
+  );
 }
 
 async function readEffectiveUid(pid: number): Promise<number> {
@@ -735,7 +761,15 @@ export class ProcessTracker {
         let observed: ObservedCwd | undefined;
         try {
           observed = await this.inspection.readCwd(item.pid);
-        } catch {
+        } catch (error) {
+          if (error instanceof CwdObservationChanged) {
+            // An incoherent observation is not just an unreadable cwd: do not
+            // fall back to markers or signal based on a potentially mixed pair.
+            await this.inspectLive(item, async () => {
+              throw error;
+            });
+            continue;
+          }
           if (foreign) continue;
           if (!pending && !recordedGroup && !trackedLineage && !unverified.has(item.pid)) {
             // An unreadable cwd only brings another process into scope when

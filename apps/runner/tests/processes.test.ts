@@ -11,6 +11,7 @@ import {
   matchesSessionOrCwd,
   matchesWorkspaceDirectory,
   readLinuxProcessTable,
+  readStableCwd,
   retainProcessIdentities,
   sendLinuxSelection,
 } from "../src/processes.js";
@@ -509,6 +510,66 @@ it("does not open the environment of an outside descendant lacking group or mark
   expect(readEnvironment.mock.calls).toEqual([[root.pid]]);
   expect(signal).toHaveBeenCalledExactlyOnceWith(root.pid, "SIGTERM");
   expect(live.get(detached.pid)).toEqual(detached);
+});
+
+it("retries cwd observations when either the path or its inode changes", async () => {
+  const left = { dev: 1n, ino: 2n };
+  const right = { dev: 1n, ino: 3n };
+  const paths = [
+    "/work/a",
+    "/work/b",
+    "/work/b",
+    "/work/b",
+    "/work/b",
+    "/work/b",
+    "/work/b",
+    "/work/b",
+  ];
+  const identities = [right, left, right, right, right];
+  const readDirectory = vi.fn(async () => {
+    const observed = paths.shift();
+    if (!observed) throw new Error("Unexpected read.");
+    return observed;
+  });
+  const readIdentity = vi.fn(async () => identities.shift());
+  await expect(readStableCwd(readDirectory, readIdentity)).resolves.toEqual({
+    directory: "/work/b",
+    identity: right,
+  });
+  expect(readDirectory).toHaveBeenCalledTimes(8);
+  expect(readIdentity).toHaveBeenCalledTimes(5);
+});
+
+it("refuses workspace removal before environment reads or signals when cwd never stabilizes", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const member = syntheticProcess(2_200_075, "15");
+  const identity = (pid: number) => (pid === member.pid ? member : undefined);
+  const readEnvironment = vi.fn(async () => "");
+  const readUid = vi.fn(async () => runnerUid());
+  const signal = vi.fn(() => true);
+  let pathReads = 0;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map([[member.pid, member]]),
+      readEnvironment,
+      readCwd: async () =>
+        readStableCwd(
+          async () => (++pathReads % 2 ? path.join(work, "a") : path.join(work, "b")),
+          async () => ({ dev: 1n, ino: 2n }),
+        ),
+      readUid,
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringMatching(/verif/) },
+  });
+  expect(pathReads).toBe(6);
+  expect(readUid).not.toHaveBeenCalled();
+  expect(readEnvironment).not.toHaveBeenCalled();
+  expect(signal).not.toHaveBeenCalled();
 });
 
 it("retains a verified marker identity after its cwd moves outside", async () => {
