@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { ADAPTERS } from "../src/models/adapters.js";
 import { describeError, ModelConnector, type ModelRecord } from "../src/models/connector.js";
+import { PLAN_ENABLE_ENV } from "../src/models/plans.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 
 type JsonMode = "supported" | "lowered" | "unsupported";
@@ -40,6 +41,14 @@ const cases = {
   "stepfun-anthropic": ["step-5-preview", "unsupported", "supported", true],
   qwencloud: ["qwen4-max", "supported", "supported", true],
   "qwencloud-anthropic": ["qwen4-max", "supported", "supported", true],
+  "zai-coding-plan": ["glm-5.3", "lowered", "supported", true],
+  "zai-coding-plan-anthropic": ["glm-5.3", "unsupported", "lowered", true],
+  "minimax-m-plan": ["MiniMax-M4", "unsupported", "supported", true],
+  "minimax-m-plan-anthropic": ["MiniMax-M4", "unsupported", "supported", true],
+  "stepfun-step-plan": ["step-5-preview", "supported", "supported", true],
+  "stepfun-step-plan-anthropic": ["step-5-preview", "unsupported", "supported", true],
+  "qwen-token-plan": ["qwen4-max", "supported", "supported", true],
+  "qwen-token-plan-anthropic": ["qwen4-max", "supported", "supported", true],
 } as const satisfies Record<string, Case>;
 
 interface Fixture {
@@ -87,7 +96,9 @@ describe.each(Object.entries(cases))(
     const fixture = messages ? dialogues.anthropic : dialogues.openai;
     const keyEnv = adapter.apiKeyEnv ?? genericKey;
     const config = caseConfig(id, modelId);
-    const env = { [keyEnv]: randomUUID() };
+    const plan = adapter.plan;
+    const key = plan?.id === "qwen-token-plan" ? `sk-sp-${randomUUID()}` : randomUUID();
+    const env = { [keyEnv]: key, ...(plan === undefined ? {} : { [PLAN_ENABLE_ENV]: plan.id }) };
     const catalog = (fetch: typeof globalThis.fetch) =>
       modelCatalog({ target: config }, { env, fetch });
     const model = (fetch: typeof globalThis.fetch) => {
@@ -179,7 +190,7 @@ describe.each(Object.entries(cases))(
         expect(body?.response_format).toMatchObject({
           type: json === "lowered" ? "json_object" : "json_schema",
         });
-        if (id === "zai" && json === "lowered") {
+        if ((id === "zai" || id === "zai-coding-plan") && json === "lowered") {
           expect(body?.response_format).toEqual({ type: "json_object" });
           const messages = body?.messages as Array<{ role: string; content: string }>;
           const marker = "Match this JSON Schema:\n";
@@ -235,7 +246,22 @@ describe.each(Object.entries(cases))(
     it("keeps keyless local models available and rejects missing credentials before transport", async () => {
       const fetch = vi.fn<typeof globalThis.fetch>();
       const noKey = () => modelCatalog({ target: config }, { env: {}, fetch });
-      if (keyed) expect(noKey).toThrow(/environment variable/);
+      if (plan !== undefined) {
+        const disabled = modelCatalog({ target: config }, { env: { [keyEnv]: key }, fetch }).target;
+        const keyless = modelCatalog(
+          { target: config },
+          { env: { [PLAN_ENABLE_ENV]: plan.id }, fetch },
+        ).target;
+        expect(disabled?.unavailableReason).toBe("plan_preset_disabled");
+        expect(keyless?.unavailableReason).toBe("missing_api_key");
+        if (!disabled || !keyless) throw new Error("Missing tested plan catalog entry.");
+        await expect(
+          generateText({ model: disabled.model, prompt, maxRetries: 0 }),
+        ).rejects.toMatchObject({ kind: "plan_preset_disabled", statusCode: 403 });
+        await expect(
+          generateText({ model: keyless.model, prompt, maxRetries: 0 }),
+        ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+      } else if (keyed) expect(noKey).toThrow(/environment variable/);
       else {
         const keyless = noKey().target;
         expect(keyless).toMatchObject({ local: true });

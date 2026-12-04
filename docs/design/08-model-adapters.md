@@ -124,14 +124,14 @@ pnpm --filter @cow-harness/server local:probe --capabilities --json
 
 `fixtures/providers/`의 JSON은 문서의 응답 형식을 본떠 만든 예시다. 테스트는 가짜 응답으로 단일·복수 도구 호출과 결과 연결, 스트리밍 조각과 캐시 사용량, 단계·형식의 전송 또는 생략, 오류 구분과 모델 목록을 확인한다. 실제 서버의 모델별 도구 품질, 추론 동작, 스트리밍 호환성과 인증 성공은 이 테스트로 확인하지 않는다. 로컬 서빙 수동 확인 명령은 루프백 모의 서버로 검증하며, 실제 로컬 서버의 연결과 모델별 응답은 사용자가 직접 실행해 확인한다. 실제 키를 쓰는 원격 연결 확인은 아래 라이브 명령으로 분리한다.
 
-호환성 매트릭스는 16개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
+호환성 매트릭스는 구독 플랜 프로토콜 8종을 포함한 24개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
 
 실패했다고 프로토콜이나 모델을 바꾸지 않는다. 명시한 대체 모델은 Orchestrator가 허용한 정책 및 기존 대체 조건을 모두 충족할 때만 사용한다.
 
 ## 검증 명령
 
 - `pnpm -r test`: 합성 응답으로 어댑터 시나리오를 확인한다. 실제 키와 공급자 요청은 없다. 벤치 명령의 테스트도 이때 실행되며, 임시 루프백 서버만 사용한다.
-- `pnpm adapters:live`: 환경에 전용 API 키가 있는 공급자에만 짧은 글 응답, 단일 툴 호출, 스트리밍을 한 번씩 요청한다. **실제 API 요청이며 비용이 발생할 수 있다.** 기본은 공급자당 한 가지 프로토콜이다. 예를 들어 `pnpm adapters:live -- --adapter stepfun-anthropic`으로 특정 프리셋을 고를 수 있다. 키가 없으면 `건너뜀(키 없음)`으로 표시하고, 하나라도 실패하면 종료 코드는 1이다. 키, 헤더, 응답 원문은 출력하지 않는다.
+- `pnpm adapters:live`: 환경에 전용 API 키가 있는 공급자에만 짧은 글 응답, 단일 툴 호출, 스트리밍을 한 번씩 요청한다. **실제 API 요청이며 비용이 발생할 수 있다.** 기본은 기존 종량제 공급자당 한 가지 프로토콜과 구독 플랜의 Chat·Messages 두 가지다. 구독 플랜은 `COW_PLAN_PRESETS_ENABLED`에 기본 ID가 없으면 키를 등록했어도 `비활성`으로 표시하고 요청하지 않는다. 활성화가 공급자 허가를 대신하지 않는다. 예를 들어 `pnpm adapters:live -- --adapter stepfun-anthropic`으로 특정 프리셋을 고를 수 있다. 활성화된 플랜이나 기존 공급자의 키가 없으면 `건너뜀(키 없음)`으로 표시하고, 하나라도 실패하면 종료 코드는 1이다. 키, 헤더, 응답 원문은 출력하지 않는다.
 - `pnpm adapters:bench -- --base-url http://127.0.0.1:11434/v1 --model <id> --runs 5 --out bench.json`: 키 없이 지정한 OpenAI 호환 서버에 위 세 시나리오를 반복한다. 기본 3회이며, 첫 번째 비어 있지 않은 텍스트 조각까지의 시간, 완료까지 공급자가 보고한 출력 토큰 수/초, 툴 성공률을 표시한다. 시간과 토큰/초는 성공 표본의 중앙값이다. 사용량이 없으면 토큰/초를 추정하지 않는다. JSON에는 모델 이름·성공 여부·시간·속도만 남긴다. `--out`을 생략하면 새 `adapters-bench-<시각>.json`에 저장한다. 기존 파일은 덮어쓰지 않는다. 출력 디렉터리와 그 상위 디렉터리의 권한을 확인한다. 출력 디렉터리는 명령을 실행한 사용자만 쓸 수 있어야 하며, 실제 경로의 상위 디렉터리는 `/tmp`처럼 sticky 비트가 설정된 경우에만 그룹·기타 쓰기를 허용한다.
 
 라이브 검증의 모델 ID는 선택적으로 `COW_ADAPTER_LIVE_ANTHROPIC_MODEL`, `COW_ADAPTER_LIVE_ZAI_MODEL`, `COW_ADAPTER_LIVE_MINIMAX_MODEL`, `COW_ADAPTER_LIVE_STEPFUN_MODEL`, `COW_ADAPTER_LIVE_QWENCLOUD_MODEL`로 지정한다. 일반 OpenAI 호환 공급자는 전용 `COW_ADAPTER_LIVE_OPENAI_API_KEY`, `COW_ADAPTER_LIVE_OPENAI_BASE_URL`, `COW_ADAPTER_LIVE_OPENAI_MODEL`이 필요하다. 키 값은 명령행 인수로 넘기지 않는다.
