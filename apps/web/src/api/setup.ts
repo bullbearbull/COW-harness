@@ -15,5 +15,9 @@ export interface SetupStatus {
   chatReady?: { coordinator: boolean; orchestrator: boolean };
   workerRoleConfigured: boolean;
   workerAssignmentReady: boolean;
-  providers: { envName: string; present: boolean }[];
+  providers: {
+    envName: string;
+    present: boolean;
+    plan?: { id: string; termsURL: string; enabled: boolean };
+  }[];
 }
