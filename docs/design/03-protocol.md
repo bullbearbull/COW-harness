@@ -151,7 +151,7 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |
 | `board_query(filter)` | 게시판을 읽는다 | 예 |
 | `role_list()` | 역할 목록. 역할마다 배정된 모델과 effort, 이번 호출에 고를 수 있는 모델과 effort, 한도, 지금 쓸 수 있는지 | 예 |
-| `worker_call(issueId, role, model?, effort?, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. `model`과 `effort`를 비우면 역할의 배정값을 쓴다. 넘기면 사람이 그 역할에 허용한 범위(04의 1절) 안이어야 하고, 밖이면 `forbidden`이다. 같은 역할의 열린 세션이 있으면 그 세션에 `prompt`로 들어가고, 그 세션과 다른 모델이나 effort를 넘기면 `conflict`다. 브랜치에 쓰지 않는 역할은 `branchSlug`를 받지 않고(넘기면 `invalid_input`), 다른 세션과 함께 열린다. `branchSlug`는 이슈의 첫 worker 호출에서만 쓴다. 이슈에 묶기 전에 경계 검사를 거치고, 걸리면 `invalid_input`이다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다. 넘기기는 같은 브랜치에서 이어 간다(P2) | 예 |
+| `worker_call(issueId, role, model?, effort?, directive, branchSlug?, reason)` | Worker를 부른다. 지시 댓글이 달리고 세션이 열린다. `model`과 `effort`를 비우면 새 세션은 역할의 배정값을 쓰고, 열린 세션에 들어갈 때는 그 세션의 값을 그대로 쓴다. 넘기면 사람이 그 역할에 허용한 범위(04의 1절) 안이어야 하고, 밖이면 `forbidden`이다. 같은 역할의 열린 세션이 있으면 그 세션에 `prompt`로 들어가고, 그 세션과 다른 모델이나 effort를 넘기면 `conflict`다. 브랜치에 쓰지 않는 역할은 `branchSlug`를 받지 않고(넘기면 `invalid_input`), 다른 세션과 함께 열린다. `branchSlug`는 이슈의 첫 worker 호출에서만 쓴다. 이슈에 묶기 전에 경계 검사를 거치고, 걸리면 `invalid_input`이다. 이슈에 이미 브랜치가 있으면 그 브랜치를 쓰고, 다른 `branchSlug`를 넘기면 `conflict`다. 넘기기는 같은 브랜치에서 이어 간다(P2) | 예 |
 | `worker_prompt(sessionId, text)`, `worker_cancel(sessionId, reason)` | 세션에 말을 더하거나 멈춘다 | 예 |
 | `repo_branch_verify(repo, branch, base, allowedPaths)` | 원격 head, 커밋, 바뀐 파일, 범위 밖 파일, 경계 검사 결과 | 예 |
 | `checks_run(repo, ref, profile)` | 확인 명령을 돌린다. 명령마다 종료 코드와 출력 끝부분 | 예 |
