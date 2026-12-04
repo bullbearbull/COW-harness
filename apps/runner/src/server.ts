@@ -219,7 +219,13 @@ export function createRunnerHandler({
           "The workspace is not prepared.",
         );
         return startCommand(
-          { sessionId: session, worktree, home: workspaces.homePath(issueId), tracker },
+          {
+            sessionId: session,
+            worktree,
+            home: workspaces.homePath(issueId),
+            tracker,
+            generation: await workspaces.commandGeneration(issueId),
+          },
           { allow: commandRules(data.allow), path: commandPath },
           {
             argv: strings(input.argv),

@@ -39,6 +39,7 @@ export interface CommandContext {
   worktree: string;
   home: string;
   tracker: ProcessTracker;
+  generation?: string | null;
 }
 
 export interface CommandInput {
@@ -257,7 +258,6 @@ function launch(
       });
     }
 
-    if (child.pid !== undefined) ctx.tracker.track(ctx.sessionId, child.pid);
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
     child.once("error", () => {
@@ -275,6 +275,22 @@ function launch(
         return false;
       }
     };
+
+    if (child.pid !== undefined) {
+      try {
+        ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation);
+      } catch (error) {
+        // The freshly launched child is still tracked in this process. Do
+        // not report successful admission if its recovery record failed.
+        settled = true;
+        void signalGroup("SIGKILL").finally(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          reject(error);
+        });
+        return;
+      }
+    }
 
     // Linux launches through the verified directory descriptor. This check
     // detects a bad observed cwd and stops the group; it does not sandbox

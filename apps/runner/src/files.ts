@@ -1,5 +1,5 @@
-import { constants } from "node:fs";
-import { type FileHandle, lstat, open, readdir, stat, unlink } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import { type FileHandle, lstat, open, opendir, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { createContext, Script } from "node:vm";
 import { errorCode, RunnerError } from "./errors.js";
@@ -17,6 +17,9 @@ import {
 const READ_LIMIT = 256 * 1024;
 const WRITE_LIMIT = 1024 * 1024;
 const BINARY_PROBE = 8 * 1024;
+export const SEARCH_TIMEOUT_MS = 2_000;
+export const SEARCH_MAX_RESULTS = 500;
+export const SEARCH_MAX_BYTES = 64 * 1024;
 
 function translate(error: unknown): never {
   if (error instanceof RunnerError) throw error;
@@ -308,10 +311,23 @@ export async function searchCode(
   worktree: string,
   input: SearchCodeInput,
 ): Promise<{ matches: CodeMatch[]; truncated: boolean }> {
-  const max = input.maxResults ?? 200;
-  if (!input.query || input.query.length > 500 || !Number.isSafeInteger(max) || max < 1) {
+  const requested = input.maxResults ?? 200;
+  if (
+    !input.query ||
+    input.query.length > 500 ||
+    !Number.isSafeInteger(requested) ||
+    requested < 1
+  ) {
     throw new RunnerError("invalid_input", "The search query or result limit is invalid.");
   }
+  const max = Math.min(requested, SEARCH_MAX_RESULTS);
+  const deadline = performance.now() + SEARCH_TIMEOUT_MS;
+  const checkTime = () => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0)
+      throw new RunnerError("timeout", "The workspace search exceeded its time limit.");
+    return remaining;
+  };
   const caseSensitive = input.caseSensitive ?? true;
   let match: (value: string) => boolean;
   if (input.regex) {
@@ -329,8 +345,9 @@ export async function searchCode(
     match = (value) => {
       if (value.length > 10_000) return false;
       scope.value = value;
+      const timeout = Math.max(1, Math.min(100, Math.floor(checkTime())));
       try {
-        return check.runInContext(context, { timeout: 100 }) === true;
+        return check.runInContext(context, { timeout }) === true;
       } catch {
         throw new RunnerError("timeout", "The search regular expression exceeded its time limit.");
       }
@@ -341,11 +358,13 @@ export async function searchCode(
   }
 
   const root = await resolveInside(worktree, input.path ?? ".");
+  checkTime();
   // Explicit search roots follow the same no-links policy as the traversal.
   let rootComponent = path.resolve(worktree);
   for (const name of path.relative(worktree, root).split(path.sep).filter(Boolean)) {
     rootComponent = path.join(rootComponent, name);
     try {
+      checkTime();
       if ((await lstat(rootComponent)).isSymbolicLink()) return { matches: [], truncated: false };
     } catch (error) {
       return translate(error);
@@ -353,8 +372,10 @@ export async function searchCode(
   }
   const matches: CodeMatch[] = [];
   let truncated = false;
+  let bytes = Buffer.byteLength(JSON.stringify({ matches: [], truncated: false }));
   const stack = [root];
   while (stack.length > 0 && !truncated) {
+    checkTime();
     const target = stack.pop();
     if (target === undefined) break;
     const rel = workspaceRelative(worktree, target);
@@ -373,7 +394,14 @@ export async function searchCode(
           entry.root,
           entry.physical,
           false,
-          async (bound) => (await readdir(bound, { withFileTypes: true })).sort(byName),
+          async (bound) => {
+            const names: Dirent[] = [];
+            for await (const item of await opendir(bound)) {
+              checkTime();
+              if (item.isDirectory() || item.isFile()) names.push(item);
+            }
+            return names.sort(byName);
+          },
         );
         for (const entry of entries.reverse()) {
           if (entry.isDirectory() || entry.isFile()) stack.push(path.join(target, entry.name));
@@ -385,17 +413,23 @@ export async function searchCode(
       if (fileTruncated || buffer.subarray(0, BINARY_PROBE).includes(0)) continue;
       const fileLines = lines(Buffer.from(buffer).toString("utf8"));
       for (const [index, value] of fileLines.entries()) {
+        checkTime();
         if (!match(value)) continue;
-        if (matches.length === max) {
+        const result = { path: rel, line: index + 1, text: value.slice(0, 300) };
+        const resultBytes =
+          Buffer.byteLength(JSON.stringify(result)) + (matches.length > 0 ? 1 : 0);
+        if (matches.length === max || bytes + resultBytes > SEARCH_MAX_BYTES) {
           truncated = true;
           break;
         }
-        matches.push({ path: rel, line: index + 1, text: value.slice(0, 300) });
+        bytes += resultBytes;
+        matches.push(result);
       }
     } catch (error) {
       if (!isMissingSearchDescendant(target === root, error)) translate(error);
     }
   }
 
+  checkTime();
   return { matches, truncated };
 }
