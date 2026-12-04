@@ -3,6 +3,27 @@ import { describe, expect, it } from "vitest";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 
 describe("merging the mentions migration history after main", () => {
+  it("preserves a sending row inherited from migration 9 without a boot id", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(MIGRATIONS.slice(0, 9).join("\n"));
+      db.pragma("user_version = 9");
+      db.pragma("foreign_keys = OFF");
+      db.prepare(`
+        INSERT INTO board_dispatch
+          (id, post_id, post_event_id, session_id, role_id, source, recipe, phase)
+        VALUES ('dispatch', 'post', 'event', 'session', 'worker', 'mention', '{}', 'sending')
+      `).run();
+      migrate(db);
+      expect(db.prepare("SELECT phase, sending_boot_id FROM board_dispatch").get()).toEqual({
+        phase: "sending",
+        sending_boot_id: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it.each([
     { version: 7, branch: false },
     { version: 7, branch: true },

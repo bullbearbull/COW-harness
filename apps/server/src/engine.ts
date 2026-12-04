@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
@@ -38,7 +39,11 @@ import {
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
-import { drainBoardDispatches, recoverBoardDispatches } from "./tools/board-dispatch.js";
+import {
+  drainBoardDispatches,
+  recoverInterruptedBoardDispatches,
+  recoverReservedBoardDispatches,
+} from "./tools/board-dispatch.js";
 import { preparePostMentions } from "./tools/board-post.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
@@ -103,6 +108,8 @@ export class Engine {
   readonly #workers: WorkerGateway;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly #dispatchBootId = randomUUID();
+  readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
   #dispatchRecovery: Promise<void> | undefined;
   #dispatchRecovered = false;
   #drain: Promise<void> | undefined;
@@ -203,6 +210,8 @@ export class Engine {
         systemActorId: this.system.id,
         workers,
         resumeWorker: this.#resumeWorker,
+        dispatchCanSend: this.#dispatchCanSend,
+        dispatchBootId: this.#dispatchBootId,
         workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
         repo: options.repo,
         external: options.external,
@@ -326,24 +335,27 @@ export class Engine {
       ids: this.ids,
       workers: this.#workers,
       resumeWorker: this.#resumeWorker,
+      dispatchBootId: this.#dispatchBootId,
+      dispatchCanSend: this.#dispatchCanSend,
     };
   }
 
   async recoverBoardDispatches(): Promise<void> {
     if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-    if (!this.#dispatchRecovered) {
+    if (!this.#dispatchRecovered || this.#dispatchRecovery !== undefined) {
       this.#dispatchRecovery ??= (async () => {
         await this.#recovery;
         if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-        await recoverBoardDispatches(this.boardCalls);
-        // If readiness dropped during the scan, keep startup fencing until
-        // the next proven-ready signal can finish reconciliation.
-        if (this.#workers.isReady?.() !== false) this.#dispatchRecovered = true;
+        const settled = await recoverInterruptedBoardDispatches(this.boardCalls);
+        if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+        this.#dispatchRecovered = true;
+        await recoverReservedBoardDispatches(this.boardCalls);
       })().finally(() => {
         this.#dispatchRecovery = undefined;
       });
       await this.#dispatchRecovery;
     }
+    if (!this.#dispatchRecovered) return;
     this.#requestDrain();
     await this.#drain;
   }
@@ -388,6 +400,7 @@ export class Engine {
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
+        dispatchCanSend: this.#dispatchCanSend,
       },
       project,
       issue,
@@ -417,6 +430,7 @@ export class Engine {
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
+        dispatchCanSend: this.#dispatchCanSend,
       },
       project,
       issue,

@@ -255,6 +255,7 @@ export const boardDispatch = sqliteTable("board_dispatch", {
   source: text("source").$type<"delegate" | "mention">().notNull(),
   recipe: text("recipe", { mode: "json" }).$type<DispatchRecipe>().notNull(),
   phase: text("phase").$type<"reserved" | "sending" | "settled">().notNull(),
+  sendingBootId: text("sending_boot_id"),
   outcome: text("outcome", { mode: "json" }).$type<DispatchOutcome>(),
 });
 

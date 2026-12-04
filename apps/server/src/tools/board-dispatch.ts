@@ -191,7 +191,7 @@ function unavailable(
     return "missing_worker";
   if (row.recipe.kind === "prompt") {
     if (board.isQueuedWorkerPrompt(row)) {
-      if (board.hasUnknownQueuedWorkerStart(session.id)) return "start_unknown";
+      if (board.isQueuedWorkerStartUnconfirmed(session.id)) return "start_unknown";
       if (board.hasEarlierQueuedWorkerPrompt(row)) return "wait";
     }
     if (
@@ -246,28 +246,42 @@ async function process(
   deps: WorkerCallDeps,
   candidate: BoardDispatchRow,
   mode: Mode,
+  drainSession = true,
+): Promise<void> {
+  if (deps.dispatchCanSend?.() === false) return;
+  const before = deps.board.getBoardDispatch(candidate.id);
+  if (before === undefined || before.phase !== "reserved") return;
+  try {
+    await processReserved(deps, before, mode);
+  } finally {
+    if (
+      drainSession &&
+      deps.board.getBoardDispatch(before.id)?.phase === "settled" &&
+      ((before.recipe.kind === "start" && before.recipe.waits) ||
+        deps.board.isQueuedWorkerPrompt(before))
+    ) {
+      // Completion on any path (including a keyed retry) wakes the next
+      // directive for this session, without waiting on unrelated Workers.
+      for (const prompt of deps.board.queuedWorkerPrompts(before.sessionId)) {
+        await process(deps, prompt, "drain", false);
+      }
+    }
+  }
+}
+
+async function processReserved(
+  deps: WorkerCallDeps,
+  candidate: BoardDispatchRow,
+  mode: Mode,
 ): Promise<void> {
   const row = deps.board.getBoardDispatch(candidate.id);
-  if (row === undefined) return;
+  if (row?.phase !== "reserved") return;
   if (mode !== "original" && deps.workers.isReady?.() === false) return;
-  if (
-    row.phase === "settled" ||
-    (row.phase === "sending" && (mode !== "startup" || candidate.phase !== "sending"))
-  )
-    return;
   const post = originalPost(deps, row);
   if (post === undefined) {
     // Immutable post/session references are integrity requirements. Invalid
     // storage must never cause a different directive to be sent.
     console.error("The engine could not recover a board dispatch snapshot.");
-    return;
-  }
-  if (row.phase === "sending") {
-    if (row.recipe.kind === "start" && post.session.startObserved) {
-      finish(deps, row, "sending", { status: "started", sessionId: row.sessionId }, post);
-    } else {
-      finish(deps, row, "sending", unconfirmedDispatch(row.sessionId), post, "interrupted_send");
-    }
     return;
   }
   if (row.recipe.kind === "start" && post.session.startObserved) {
@@ -376,13 +390,6 @@ async function process(
     resume,
   );
   finish(deps, row, "sending", outcome, post);
-  if (row.recipe.kind === "start" && row.recipe.waits && outcome.status === "started") {
-    // Once accepted, deliver this Worker’s follow-ups before another gateway
-    // or resume lookup can delay them behind unrelated queued work.
-    for (const prompt of deps.board.queuedWorkerPrompts(row.sessionId)) {
-      await process(deps, prompt, "drain");
-    }
-  }
 }
 
 async function claim(deps: WorkerCallDeps, row: BoardDispatchRow, mode: Mode): Promise<boolean> {
@@ -393,12 +400,16 @@ async function claim(deps: WorkerCallDeps, row: BoardDispatchRow, mode: Mode): P
   for (let attempt = 0; ; attempt++) {
     try {
       return log.transaction(() => {
-        if (mode !== "original" && deps.workers.isReady?.() === false) return false;
+        if (
+          deps.dispatchCanSend?.() === false ||
+          (mode !== "original" && deps.workers.isReady?.() === false)
+        )
+          return false;
         const latest = originalPost(deps, row);
         return (
           latest !== undefined &&
           unavailable(deps, row, latest, mode) === undefined &&
-          board.claimBoardDispatch(row.id)
+          board.claimBoardDispatch(row.id, deps.dispatchBootId)
         );
       });
     } catch (error) {
@@ -429,8 +440,55 @@ export async function runPostDispatches(
   return deps.board.listBoardDispatches(postId);
 }
 
-export async function recoverBoardDispatches(deps: WorkerCallDeps): Promise<void> {
+/** Reconcile inherited uncertain sends before opening the delivery barrier. */
+export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): Promise<boolean> {
+  const { board } = deps;
+  const inherited = (row: BoardDispatchRow) =>
+    row.phase === "sending" && row.sendingBootId !== deps.dispatchBootId;
+  const delay =
+    deps.dispatchRetryDelay ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (const candidate of board.boardDispatchesToRecover().filter(inherited)) {
+    for (let attempt = 0; ; attempt++) {
+      if (deps.workers.isReady?.() === false) return false;
+      const row = board.getBoardDispatch(candidate.id);
+      if (row === undefined || !inherited(row)) break;
+      try {
+        const post = originalPost(deps, row);
+        if (post === undefined) throw new Error("Missing interrupted dispatch snapshot.");
+        if (row.recipe.kind === "start" && post.session.startObserved) {
+          finish(deps, row, "sending", { status: "started", sessionId: row.sessionId }, post);
+        } else {
+          finish(
+            deps,
+            row,
+            "sending",
+            unconfirmedDispatch(row.sessionId),
+            post,
+            "interrupted_send",
+          );
+        }
+      } catch {
+        // Re-read durable state: even a write that threw may have committed.
+        // Never re-enter the send path while reconciling an inherited row.
+      }
+      const latest = board.getBoardDispatch(row.id);
+      if (latest === undefined || !inherited(latest)) break;
+      const backoff = CLAIM_BACKOFF_MS[attempt];
+      if (backoff === undefined) {
+        console.error("The engine could not settle an inherited Worker dispatch.");
+        return false;
+      }
+      await delay(backoff);
+    }
+  }
+  return true;
+}
+
+/** Recover known-unsent reservations after the delivery barrier opens. */
+export async function recoverReservedBoardDispatches(deps: WorkerCallDeps): Promise<void> {
   for (const row of deps.board.boardDispatchesToRecover()) {
+    if (row.phase !== "reserved") continue;
     try {
       await process(deps, row, "startup");
     } catch {
@@ -480,14 +538,26 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
   const result: Record<string, unknown> = { ...provisional };
   if (current !== undefined) {
     if (typeof result.issue === "object" && result.issue !== null) {
-      result.issue = { ...result.issue, statusId: current.statusId, updatedAt: current.updatedAt };
-    } else if (result.id === current.id) result.statusId = current.statusId;
+      result.issue = {
+        ...result.issue,
+        teamId: current.teamId,
+        statusId: current.statusId,
+        updatedAt: current.updatedAt,
+      };
+    } else if (result.id === current.id) {
+      Object.assign(result, {
+        teamId: current.teamId,
+        statusId: current.statusId,
+        updatedAt: current.updatedAt,
+      });
+    }
   }
   const delegate = rows.find(({ source }) => source === "delegate");
   if (delegate !== undefined)
     result.dispatch = boardDispatchOutcome(
       delegate,
-      deps.board.isQueuedWorkerPrompt(delegate) ||
+      deps.dispatchCanSend?.() === false ||
+        deps.board.isQueuedWorkerPrompt(delegate) ||
         deps.board.hasUnconfirmedQueuedWorkerStart(delegate.sessionId),
     );
   if (Array.isArray(result.mentionDispatches)) {
@@ -503,7 +573,8 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
             role: entry.role,
             ...boardDispatchOutcome(
               row,
-              deps.board.isQueuedWorkerPrompt(row) ||
+              deps.dispatchCanSend?.() === false ||
+                deps.board.isQueuedWorkerPrompt(row) ||
                 deps.board.hasUnconfirmedQueuedWorkerStart(row.sessionId),
             ),
           };

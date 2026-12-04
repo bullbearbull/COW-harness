@@ -56,6 +56,8 @@ export interface WorkerCallDeps {
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
   dispatchRetryDelay?: (ms: number) => Promise<void>;
+  dispatchBootId?: string;
+  dispatchCanSend?: () => boolean;
 }
 
 class DelegateDispatchFailure extends Error {
@@ -251,7 +253,7 @@ export function prepareWorkerCall(
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
-    if (board.hasUnknownQueuedWorkerStart(plan.sessionId)) {
+    if (board.isQueuedWorkerStartUnconfirmed(plan.sessionId)) {
       throw new ToolFailure("conflict", "The Worker start could not be confirmed.");
     }
     const promptMeta = { projectId: row.id, ...changeMeta };
@@ -265,8 +267,10 @@ export function prepareWorkerCall(
       // PATCHes cannot both spend the same rejected attempt.
       const event = log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
       const waiting =
-        board.getSession(plan.sessionId)?.startObserved === false &&
-        board.hasUnconfirmedQueuedWorkerStart(plan.sessionId);
+        deps.dispatchCanSend?.() === false ||
+        board.hasPendingQueuedWorkerPrompt(plan.sessionId) ||
+        (board.getSession(plan.sessionId)?.startObserved === false &&
+          board.hasUnconfirmedQueuedWorkerStart(plan.sessionId));
       if (waiting)
         persistQueued(
           plan.sessionId,
@@ -319,6 +323,7 @@ export function prepareWorkerCall(
     };
   }
 
+  const startupDeferred = deps.dispatchCanSend?.() === false;
   const writes = spec.writesBranch;
   // 02 P2: a handoff keeps the issue's branch, so only a first call names one.
   const branch = writes
@@ -373,8 +378,13 @@ export function prepareWorkerCall(
       baseRef: settings.baseBranch ?? "main",
       ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
     };
-    if (plan.wait !== null)
-      persistQueued(opened.id, spec.id, { kind: "start", request, waits: true }, comment?.id);
+    if (plan.wait !== null || startupDeferred)
+      persistQueued(
+        opened.id,
+        spec.id,
+        { kind: "start", request, waits: plan.wait !== null },
+        comment?.id,
+      );
     return { session: opened, request };
   });
 
@@ -382,7 +392,7 @@ export function prepareWorkerCall(
     sessionId: session.id,
     recipe: { kind: "start", request, waits: plan.wait !== null } as const satisfies DispatchRecipe,
     run: async () => {
-      if (plan.wait === null)
+      if (plan.wait === null && !startupDeferred)
         await sendWorkerStart(
           deps,
           { ...request, directive: input.directive },
@@ -397,7 +407,7 @@ export function prepareWorkerCall(
         model: plan.model,
         effort: plan.effort,
         handoff: plan.handoff,
-        queued: plan.wait !== null,
+        queued: plan.wait !== null || startupDeferred,
         ...(plan.wait === null ? {} : { wait: plan.wait }),
       };
     },

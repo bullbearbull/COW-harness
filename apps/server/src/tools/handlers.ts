@@ -91,6 +91,8 @@ export interface HandlerDeps {
   systemActorId: string;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
+  dispatchCanSend?: () => boolean;
+  dispatchBootId?: string;
   workerReady?: ((issueId: string) => Promise<void>) | undefined;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;

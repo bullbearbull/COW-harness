@@ -833,6 +833,14 @@ export class Board extends BoardData {
         .set({ startObserved: true })
         .where(eq(t.agentSession.id, sessionId))
         .run();
+      if (this.hasUnknownQueuedWorkerStart(sessionId)) {
+        this.#log.append({
+          ...meta,
+          projectId: issue.projectId,
+          type: "session.start_observed_after_unknown",
+          payload: { issueId: issue.id, sessionId },
+        });
+      }
       const status = this.getStatus(issue.projectId, issue.statusId);
       if (status?.type !== "backlog" && status?.type !== "unstarted") return;
       const started = this.statusOfType(issue.projectId, "started", issue.teamId ?? undefined);
@@ -1413,7 +1421,14 @@ export class Board extends BoardData {
     );
   }
 
-  hasUnknownQueuedWorkerStart(sessionId: string): boolean {
+  isQueuedWorkerStartUnconfirmed(sessionId: string): boolean {
+    return (
+      this.getSession(sessionId)?.startObserved === false &&
+      this.hasUnknownQueuedWorkerStart(sessionId)
+    );
+  }
+
+  private hasUnknownQueuedWorkerStart(sessionId: string): boolean {
     return (
       this.#db
         .select({ id: t.boardDispatch.id })
@@ -1453,13 +1468,17 @@ export class Board extends BoardData {
   }
 
   hasEarlierQueuedWorkerPrompt(row: BoardDispatchRow): boolean {
+    return this.hasPendingQueuedWorkerPrompt(row.sessionId, row.id);
+  }
+
+  hasPendingQueuedWorkerPrompt(sessionId: string, beforeId?: string): boolean {
     return this.#db
       .select()
       .from(t.boardDispatch)
       .where(
         and(
-          eq(t.boardDispatch.sessionId, row.sessionId),
-          lt(t.boardDispatch.id, row.id),
+          eq(t.boardDispatch.sessionId, sessionId),
+          beforeId === undefined ? undefined : lt(t.boardDispatch.id, beforeId),
           inArray(t.boardDispatch.phase, ["reserved", "sending"]),
           sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
         ),
@@ -1526,11 +1545,11 @@ export class Board extends BoardData {
     }
   }
 
-  claimBoardDispatch(id: string): boolean {
+  claimBoardDispatch(id: string, bootId: string | null = null): boolean {
     return (
       this.#db
         .update(t.boardDispatch)
-        .set({ phase: "sending" })
+        .set({ phase: "sending", sendingBootId: bootId })
         .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, "reserved")))
         .run().changes === 1
     );

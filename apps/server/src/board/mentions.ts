@@ -18,7 +18,7 @@ export function handlesIn(body: string): Set<string> {
     scanProse(prose.join("\n"), result);
     prose = [];
   };
-  for (const line of body.split(/\r?\n/)) {
+  for (const line of body.split(/\r\n|[\r\n]/)) {
     const expanded = expandTabs(line);
     // A quote aligned within a list is inner content, not a new outer quote.
     const retained = listIndent() > 0 ? stripQuotes(expanded, lastOuterQuote) : undefined;
@@ -141,7 +141,9 @@ function escaped(text: string, at: number): boolean {
   return slashes % 2 === 1;
 }
 
-function emailRanges(text: string): { index: number; end: number; autolink?: true }[] {
+type TextRange = { index: number; end: number; autolink?: true };
+
+function emailRanges(text: string, code: readonly TextRange[] = []): TextRange[] {
   // Match domains from each actual @, rather than searching an unanchored
   // local-part expression across a long line with no @.
   const local = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]/i;
@@ -151,19 +153,28 @@ function emailRanges(text: string): { index: number; end: number; autolink?: tru
   for (const quoted of text.matchAll(/"(?:[^"\\\r\n]|\\[^\r\n])+"/g)) {
     quotes.set(quoted.index + quoted[0].length, quoted.index);
   }
-  const ranges: { index: number; end: number; autolink?: true }[] = [];
+  const ranges: TextRange[] = [];
+  let span = 0;
   for (const at of text.matchAll(/@(?=[a-z0-9])/gi)) {
+    for (
+      let range = code[span];
+      range !== undefined && range.end <= at.index;
+      range = code[++span]
+    ) {}
+    const boundary = code[span - 1]?.end ?? 0;
+    const enclosing = code[span];
+    if (enclosing !== undefined && enclosing.index <= at.index) continue;
     domain.lastIndex = at.index + 1;
     if (domain.exec(text) === null) continue;
     const end = domain.lastIndex;
     const quoted = quotes.get(at.index);
-    if (quoted !== undefined) {
+    if (quoted !== undefined && quoted >= boundary) {
       ranges.push({ index: quoted, end });
       continue;
     }
     let start = at.index;
     let hasLetter = false;
-    while (start > 0 && local.test(text[start - 1] ?? "")) {
+    while (start > boundary && local.test(text[start - 1] ?? "")) {
       hasLetter ||= /[a-z0-9]/i.test(text[start - 1] ?? "");
       start--;
     }
@@ -195,40 +206,55 @@ function scanProse(text: string, result: Set<string>): void {
     if (end !== undefined) ends.set(run.index, end + openWidth);
     next.set(length, run.index);
   }
-  const ranges = emailRanges(text);
-  let nextRange = 0;
-  let emailEnd = -1;
-  let autolinkEnd = -1;
-  const token = /`+|@([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)/gu;
-  for (let match = token.exec(text); match !== null; match = token.exec(text)) {
-    while (nextRange < ranges.length) {
-      const range = ranges[nextRange];
-      if (range === undefined || range.index > match.index) break;
-      emailEnd = Math.max(emailEnd, range.end);
-      if (range.autolink === true) autolinkEnd = Math.max(autolinkEnd, range.end);
-      nextRange++;
-    }
-    if (match[1] === undefined && match.index >= autolinkEnd) {
-      const end = ends.get(match.index);
-      if (end !== undefined) {
-        token.lastIndex = end;
-        continue;
-      }
-    }
-    if (match.index < emailEnd) {
-      token.lastIndex = Math.max(token.lastIndex, emailEnd);
+  const autolinks = emailRanges(text).filter(({ autolink }) => autolink === true);
+  const code: TextRange[] = [];
+  let link = 0;
+  let proseStart = 0;
+  for (const run of runs.reverse()) {
+    if (run.index < proseStart) continue;
+    for (
+      let range = autolinks[link];
+      range !== undefined && range.end <= run.index;
+      range = autolinks[++link]
+    ) {}
+    const enclosing = autolinks[link];
+    if (
+      enclosing !== undefined &&
+      enclosing.index >= proseStart &&
+      enclosing.index <= run.index &&
+      run.index < enclosing.end
+    )
       continue;
+    const end = ends.get(run.index);
+    if (end === undefined) continue;
+    code.push({ index: run.index, end });
+    proseStart = end;
+  }
+
+  const excluded = [...emailRanges(text, code), ...code].sort((a, b) => a.index - b.index);
+  let nextRange = 0;
+  let excludedEnd = 0;
+  const token = /@([\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*)/gu;
+  for (const match of text.matchAll(token)) {
+    for (
+      let range = excluded[nextRange];
+      range !== undefined && range.index <= match.index;
+      range = excluded[++nextRange]
+    ) {
+      excludedEnd = Math.max(excludedEnd, range.end);
     }
-    if (match[1] === undefined) continue;
+    if (match.index < excludedEnd) continue;
     // Ignore escaped literal @ symbols and handles embedded in larger words.
     if (
       escaped(text, match.index) ||
       /[\p{L}\p{M}\p{N}._%+@-]$/u.test(text.slice(Math.max(0, match.index - 2), match.index)) ||
-      /^[\p{L}\p{M}\p{N}_-]/u.test(text.slice(token.lastIndex, token.lastIndex + 2))
+      /^[\p{L}\p{M}\p{N}_-]/u.test(
+        text.slice(match.index + match[0].length, match.index + match[0].length + 2),
+      )
     ) {
       continue;
     }
-    result.add(asciiLower(match[1]));
+    if (match[1] !== undefined) result.add(asciiLower(match[1]));
   }
 }
 

@@ -394,6 +394,9 @@ CREATE INDEX board_dispatch_recovery ON board_dispatch(phase, id);
 
 ALTER TABLE issue_pull ADD COLUMN status_basis TEXT;
 `,
+  `
+ALTER TABLE board_dispatch ADD COLUMN sending_boot_id TEXT;
+`,
 ];
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main
