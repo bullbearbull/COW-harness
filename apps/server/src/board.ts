@@ -13,7 +13,7 @@ import type {
   ThreadState,
   Trust,
 } from "@cow-harness/protocol";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
@@ -373,6 +373,21 @@ export class Board extends BoardData {
         patch.teamId ?? before.teamId ?? undefined,
       );
       const moving = team.id !== before.teamId;
+      if (moving) {
+        const blockingLabels = this.#db
+          .select({ id: t.label.id })
+          .from(t.issueLabel)
+          .innerJoin(t.label, eq(t.issueLabel.labelId, t.label.id))
+          .where(and(eq(t.issueLabel.issueId, id), ne(t.label.teamId, team.id)))
+          .orderBy(asc(t.label.id))
+          .all();
+        if (blockingLabels.length > 0) {
+          throw new ToolFailure(
+            "invalid_input",
+            `Remove labels from other teams before moving the issue: ${blockingLabels.map(({ id }) => id).join(", ")}.`,
+          );
+        }
+      }
       let applied = patch;
       if (moving || patch.statusId !== undefined) {
         const requested = this.getStatus(before.projectId, patch.statusId ?? before.statusId);

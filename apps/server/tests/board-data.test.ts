@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
-import { setup } from "./helpers.js";
+import { issueLabel } from "../src/db/schema.js";
+import { ok, openThread, setup } from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
 
@@ -81,6 +82,88 @@ describe("board data", () => {
     const done = s.board.statusOfType(s.projectId, "completed");
     expect(done?.teamId).toBe(s.defaultTeam.id);
     expect(s.board.getTeam(team.id)).toEqual(team);
+  });
+
+  it.each(["backlog", "unstarted"])(
+    "moves a non-default team's %s issue to its own started status when opening a Worker session",
+    async (type) => {
+      const s = fixture();
+      const team = s.anotherTeam();
+      const { thread, call } = await openThread(s);
+      const initial = s.board.statusOfType(s.projectId, type, team.id);
+      if (!initial) throw new Error("missing initial status");
+      const issue = s.issue({ teamId: team.id, statusId: initial.id, threadId: thread.id });
+
+      const result = await ok(s, call, "worker_call", {
+        issueId: issue.id,
+        role: "worker",
+        directive: "Implement the change.",
+        branchSlug: "implement-change",
+        reason: "The issue needs a code change.",
+      });
+
+      const updated = s.board.getIssue(issue.id);
+      expect(updated).toMatchObject({ teamId: team.id, delegateId: s.workerId });
+      expect(s.board.getStatus(s.projectId, updated?.statusId ?? "")).toMatchObject({
+        teamId: team.id,
+        type: "started",
+      });
+      expect(s.board.listSessions(issue.id)).toMatchObject([{ id: result.sessionId }]);
+      expect(s.workers.started).toMatchObject([{ sessionId: result.sessionId, issueId: issue.id }]);
+      await s.engine.idle();
+    },
+  );
+
+  it("rejects a team move atomically with only the incompatible label IDs", () => {
+    const s = fixture();
+    const issue = s.issue({ statusId: "todo" });
+    const destination = s.anotherTeam();
+    const first = s.label(s.defaultTeam.id, "Source tag Z");
+    const second = s.label(s.defaultTeam.id, "Source tag A");
+    const compatible = s.label(destination.id, "Destination tag");
+    s.board.setIssueLabels(issue.id, [first.id, second.id], s.meta);
+    // A legacy inconsistent row may already contain a destination-team label.
+    s.engine.database.db
+      .insert(issueLabel)
+      .values({ issueId: issue.id, labelId: compatible.id })
+      .run();
+    const previousLabels = s.board.listIssueLabels(issue.id);
+    const previousEvents = s.engine.log.list({ types: ["issue.updated"] });
+
+    expect(() => s.board.updateIssue(issue.id, { teamId: destination.id }, s.meta)).toThrow(
+      expect.objectContaining({
+        error: {
+          code: "invalid_input",
+          message: `Remove labels from other teams before moving the issue: ${[first.id, second.id].sort().join(", ")}.`,
+          retryable: false,
+        },
+      }),
+    );
+    expect(s.board.getIssue(issue.id)).toEqual(issue);
+    expect(s.board.listIssueLabels(issue.id)).toEqual(previousLabels);
+    expect(s.engine.log.list({ types: ["issue.updated"] })).toEqual(previousEvents);
+  });
+
+  it.each([false, true])("allows a team move with destination label present: %s", (withLabel) => {
+    const s = fixture();
+    const issue = s.issue({ statusId: "todo" });
+    const destination = s.anotherTeam();
+    const labels = withLabel ? [s.label(destination.id)] : [];
+    for (const label of labels) {
+      // Simulate a destination label already attached before enforcing team moves.
+      s.engine.database.db
+        .insert(issueLabel)
+        .values({ issueId: issue.id, labelId: label.id })
+        .run();
+    }
+
+    const moved = s.board.updateIssue(issue.id, { teamId: destination.id }, s.meta);
+    expect(moved.teamId).toBe(destination.id);
+    expect(s.board.getStatus(s.projectId, moved.statusId)).toMatchObject({
+      teamId: destination.id,
+      type: "unstarted",
+    });
+    expect(s.board.listIssueLabels(issue.id)).toEqual(labels);
   });
 
   it("rejects other-team labels and atomically replaces the current set", () => {
