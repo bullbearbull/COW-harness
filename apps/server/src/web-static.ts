@@ -136,6 +136,7 @@ export async function withWebUi(
         const index = await fileResponse(files, root, "index.html", head);
         if (index !== "missing") return index;
       }
+      apiOnly("missing_build");
     } catch (error) {
       apiOnly(failureReason(error));
     }

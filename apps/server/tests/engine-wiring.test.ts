@@ -19,10 +19,12 @@ import { FakeRepo, scriptedModel, setup, testRole } from "./helpers.js";
 
 const HEAD = "a".repeat(40);
 const RUNNER_TOKEN = "unit-test-placeholder-only";
+const READ_TOKEN = "different-read-only-placeholder";
 const GITHUB_TOKEN = "placeholder-for-test-only";
 const runnerEnv = {
   COW_RUNNER_URL: "https://runner.example.invalid",
   COW_RUNNER_TOKEN: RUNNER_TOKEN,
+  COW_RUNNER_READ_TOKEN: READ_TOKEN,
 };
 const githubEnv = {
   COW_REPO_HOST: "github",
@@ -54,7 +56,15 @@ describe("runner startup wiring", () => {
     ]) {
       expect(() => configureRunner(env)).toThrow("must be set together");
     }
-    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_TOKEN: "too short" })).toThrow("24");
+    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: "too short" })).toThrow(
+      "24",
+    );
+    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: "" })).toThrow(
+      "COW_RUNNER_READ_TOKEN must be set together",
+    );
+    expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_READ_TOKEN: RUNNER_TOKEN })).toThrow(
+      "must differ",
+    );
     expect(() =>
       configureRunner({
         ...runnerEnv,
@@ -73,6 +83,31 @@ describe("runner startup wiring", () => {
     ).toBeDefined();
     expect(() => configureRunner({ ...runnerEnv, COW_WORKER_WRITES: "yes" })).toThrow(
       "must be 0 or 1",
+    );
+  });
+
+  it.each([false, true])("selects only the expected bearer (write opt-in: %s)", async (writes) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json({ result: {}, detachedHead: HEAD }),
+    );
+    const { client } = configureRunner(
+      { ...runnerEnv, COW_WORKER_WRITES: writes ? "1" : "0" },
+      fetch,
+    );
+    await client?.call({
+      issueId: "iss_fixture",
+      sessionId: "ses_fixture",
+      input: {},
+      tool: "git_status",
+      expectedDetachedHead: HEAD,
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `${runnerEnv.COW_RUNNER_URL}/v1/tools/git_status`,
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          authorization: `Bearer ${writes ? RUNNER_TOKEN : READ_TOKEN}`,
+        }),
+      }),
     );
   });
 
@@ -280,7 +315,7 @@ describe("runner-backed read-only Workspaces", () => {
     const [, status, read] = fetch.mock.calls;
     expect(status?.[0]).toBe(`${runnerEnv.COW_RUNNER_URL}/v1/tools/git_status`);
     expect(read?.[0]).toBe(`${runnerEnv.COW_RUNNER_URL}/v1/tools/read_file`);
-    expect(read?.[1]?.headers).toMatchObject({ authorization: `Bearer ${RUNNER_TOKEN}` });
+    expect(read?.[1]?.headers).toMatchObject({ authorization: `Bearer ${READ_TOKEN}` });
     expect(JSON.parse(String(read?.[1]?.body))).toEqual({
       sessionId: prepareInput.sessionId,
       issueId: prepareInput.issueId,

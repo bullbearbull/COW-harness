@@ -15,7 +15,9 @@ services:
       COW_PORT: "8080"
       COW_RUNNER_URL: http://runner:8788
       COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1"
-      COW_RUNNER_TOKEN: "${COW_RUNNER_TOKEN:?Set COW_RUNNER_TOKEN in deploy/.env}"
+      # Override env_file so the default API container never receives the full credential.
+      COW_RUNNER_TOKEN: ""
+      COW_RUNNER_READ_TOKEN: "${COW_RUNNER_READ_TOKEN:-}"
     networks:
       - default
       - runner-link
@@ -49,6 +51,7 @@ services:
       COW_RUNNER_ROOT: /runner-data/workspaces
       COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1"
       COW_RUNNER_TOKEN: "${COW_RUNNER_TOKEN:?Set COW_RUNNER_TOKEN in deploy/.env}"
+      COW_RUNNER_READ_TOKEN: "${COW_RUNNER_READ_TOKEN:-}"
     networks:
       - runner-link
     healthcheck:

@@ -114,6 +114,37 @@ describe("same-origin web build", () => {
     expect((await fetch(new Request(`${ORIGIN}/projects/example`))).status).toBe(404);
   });
 
+  it.each(["/", "/projects/fixture"] as const)(
+    "degrades health if the index vanishes at runtime (%s)",
+    async (route) => {
+      const { dist, state } = await fixture();
+      let web: WebUiHealth = { status: "ready" };
+      const api = createApi(state.engine, {
+        tokens: [],
+        serviceHealth: () => ({ runner: { status: "not_configured" }, web }),
+      });
+      try {
+        const onStatus = vi.fn((health: WebUiHealth) => {
+          web = health;
+        });
+        const fetch = await withWebUi(api.fetch, dist, { onStatus });
+        expect((await fetch(new Request(`${ORIGIN}/assets/missing.js`))).status).toBe(200);
+        expect(web).toEqual({ status: "ready" });
+        await rm(join(dist, "index.html"));
+        expect((await fetch(new Request(`${ORIGIN}${route}`))).status).toBe(404);
+        expect(onStatus.mock.calls.map(([health]) => health)).toEqual([
+          { status: "ready" },
+          { status: "api_only", reason: "missing_build" },
+        ]);
+        expect(await (await fetch(new Request(`${ORIGIN}/api/health`))).json()).toMatchObject({
+          web: { status: "api_only", reason: "missing_build" },
+        });
+      } finally {
+        state.engine.close();
+      }
+    },
+  );
+
   it.each([
     ["EACCES", "access_denied"],
     ["EIO", "io_error"],

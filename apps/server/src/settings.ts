@@ -12,6 +12,7 @@ import type { ActorRow, ProjectRow } from "./board.js";
 const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
   "COW_OWNER_TOKEN",
   "COW_RUNNER_TOKEN",
+  "COW_RUNNER_READ_TOKEN",
   "COW_GITHUB_TOKEN",
 ]);
 

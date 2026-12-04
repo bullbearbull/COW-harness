@@ -15,6 +15,7 @@ export interface RunnerHandlerOptions {
   workspaces: Workspaces;
   tracker: ProcessTracker;
   token: string;
+  readToken?: string;
   commandPath?: string;
 }
 
@@ -161,11 +162,26 @@ export function createRunnerHandler({
   workspaces,
   tracker,
   token,
+  readToken,
   commandPath,
 }: RunnerHandlerOptions): RequestListener {
   const expectedToken = digest(token);
+  const readDigest = readToken ? digest(readToken) : undefined;
+  if (readDigest !== undefined && timingSafeEqual(expectedToken, readDigest)) {
+    throw new Error("COW_RUNNER_READ_TOKEN must differ from COW_RUNNER_TOKEN.");
+  }
   const queues = new Map<string, Promise<unknown>>();
   const removing = new Set<string>();
+  const runningChildren = new Map<string, number>();
+
+  function trackCommand(issueId: string, closed: Promise<void>) {
+    runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
+    void closed.then(() => {
+      const pending = runningChildren.get(issueId) ?? 0;
+      if (pending > 1) runningChildren.set(issueId, pending - 1);
+      else runningChildren.delete(issueId);
+    });
+  }
 
   function requireNotRemoving(issueId: string) {
     if (removing.has(issueId)) {
@@ -209,6 +225,7 @@ export function createRunnerHandler({
             cwd: optionalString(input.cwd),
             timeoutMs: optionalNumber(input.timeoutMs),
           },
+          (closed) => trackCommand(issueId, closed),
         );
       });
       return { result: await completion };
@@ -265,6 +282,9 @@ export function createRunnerHandler({
     // Admitted file and Git operations finish before removal can enter this queue.
     return queue(issueId, async () => {
       if (expected !== undefined) {
+        if (runningChildren.has(issueId)) {
+          throw new RunnerError("conflict", "A workspace command is still running.");
+        }
         // The check and read share admission with workspace mutations. The only
         // supported provisioner is a trusted operator who does not edit live
         // worktrees outside the runner's queue.
@@ -345,7 +365,10 @@ export function createRunnerHandler({
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
-      if (!timingSafeEqual(digest(authorization ?? ""), expectedToken) || !authorization) {
+      const receivedToken = digest(authorization ?? "");
+      const full = timingSafeEqual(receivedToken, expectedToken);
+      const read = readDigest !== undefined && timingSafeEqual(receivedToken, readDigest);
+      if ((!full && !read) || !authorization) {
         status = 401;
         throw new RunnerError("forbidden", "The runner token is missing or invalid.");
       }
@@ -355,7 +378,14 @@ export function createRunnerHandler({
         res.setHeader("allow", path === "/v1/health" ? "GET" : "POST");
         throw new RunnerError("invalid_input", "The request method is not supported.");
       }
-      send(res, 200, await dispatch(path, await readBody(req), tool));
+      if (!full && (tool === undefined || !readTools.has(tool))) {
+        throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      const data = await readBody(req);
+      if (!full && data.expectedDetachedHead === undefined) {
+        throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      send(res, 200, await dispatch(path, data, tool));
     } catch (error) {
       const failure =
         error instanceof RunnerError

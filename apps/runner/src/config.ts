@@ -7,6 +7,7 @@ export interface RunnerConfig {
   host: string;
   port: number;
   token: string;
+  readToken?: string;
   commandPath?: string;
   allowPrivateNetwork?: boolean;
 }
@@ -48,6 +49,13 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv): RunnerConfig {
     invalid("COW_RUNNER_TOKEN");
   }
 
+  const readToken = env.COW_RUNNER_READ_TOKEN || undefined;
+  if (readToken !== undefined) {
+    if (!/^[!-~]{24,}$/u.test(readToken)) invalid("COW_RUNNER_READ_TOKEN");
+    if (readToken === token)
+      throw new Error("COW_RUNNER_READ_TOKEN must differ from COW_RUNNER_TOKEN.");
+  }
+
   const commandPath = env.COW_RUNNER_COMMAND_PATH;
   if (commandPath !== undefined && (!commandPath || commandPath.includes("\0"))) {
     invalid("COW_RUNNER_COMMAND_PATH");
@@ -58,6 +66,7 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv): RunnerConfig {
     host,
     port,
     token,
+    ...(readToken === undefined ? {} : { readToken }),
     commandPath,
     ...(allowPrivateNetwork ? { allowPrivateNetwork } : {}),
   };

@@ -32,13 +32,19 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   const writes = flag(env, "COW_WORKER_WRITES");
   const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
   const baseUrl = env.COW_RUNNER_URL;
-  const token = env.COW_RUNNER_TOKEN;
-  if (!baseUrl && !token) return { client: undefined, probe: undefined, writes };
+  const fullToken = env.COW_RUNNER_TOKEN;
+  const readToken = env.COW_RUNNER_READ_TOKEN;
+  if (!baseUrl && !fullToken && !readToken) return { client: undefined, probe: undefined, writes };
+  const tokenName = writes ? "COW_RUNNER_TOKEN" : "COW_RUNNER_READ_TOKEN";
+  const token = writes ? fullToken : readToken;
   if (!baseUrl || !token) {
-    throw new Error("COW_RUNNER_URL and COW_RUNNER_TOKEN must be set together.");
+    throw new Error(`COW_RUNNER_URL and ${tokenName} must be set together.`);
   }
   if (!/^[!-~]{24,}$/u.test(token)) {
-    throw new Error("COW_RUNNER_TOKEN must be at least 24 visible ASCII characters.");
+    throw new Error(`${tokenName} must be at least 24 visible ASCII characters.`);
+  }
+  if (readToken && readToken === fullToken) {
+    throw new Error("COW_RUNNER_READ_TOKEN must differ from COW_RUNNER_TOKEN.");
   }
   const options = { baseUrl, token, allowPrivateNetwork, fetch };
   try {

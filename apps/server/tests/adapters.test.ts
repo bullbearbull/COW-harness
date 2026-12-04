@@ -263,7 +263,7 @@ describe("model configuration", () => {
     );
   });
 
-  it.each(["COW_OWNER_TOKEN", "COW_RUNNER_TOKEN", "cow_owner_token"])(
+  it.each(["COW_OWNER_TOKEN", "COW_RUNNER_TOKEN", "cow_runner_read_token", "cow_owner_token"])(
     "rejects internal credential variable %s before reading it",
     (apiKeyEnv) => {
       const config = {

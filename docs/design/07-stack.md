@@ -28,10 +28,10 @@
 | 서비스 | 외부 연결과 상태 확인 | 저장소·인증 |
 | --- | --- | --- |
 | `server` | `127.0.0.1:8080` 한 포트로 Vite 빌드와 Hono API를 제공한다. `/api/health`가 상태 확인에 쓰인다 | `data` 볼륨에 SQLite를 둔다. 소유자 토큰과 모델 키는 서버에만 둔다 |
-| `runner` | `internal: true` 네트워크만 사용하고 호스트에 포트를 열지 않는다. `/v1/health`는 러너 컨테이너 내부에서 확인한다 | root가 아닌 사용자로 실행한다. `workspaces` 볼륨 안의 `COW_RUNNER_ROOT`를 쓰며, 공유 통신용 러너 토큰 외 비밀값은 받지 않는다 |
+| `runner` | `internal: true` 네트워크만 사용하고 호스트에 포트를 열지 않는다. `/v1/health`는 러너 컨테이너 내부에서 확인한다 | root가 아닌 사용자로 실행한다. `workspaces` 볼륨 안의 `COW_RUNNER_ROOT`를 쓰며, 러너 전용 전체 권한·읽기 권한 토큰 외 비밀값은 받지 않는다 |
 
 - 서버는 시작 시 러너 상태를 짧게 확인하되, 실패해도 API를 시작한다. `/api/health`에서 러너 시작 검사와 웹 제공 상태를 확인한다. 화면의 GET·HEAD 파일 제공 및 SPA 대체 경로는 `/api` 밖에서만 동작한다. 웹 빌드가 없거나 읽을 수 없으면 API만 제공한다.
-- Compose는 `COW_RUNNER_URL=http://runner:8788`과 양쪽에 같은 `COW_RUNNER_TOKEN`을 쓴다. 이 평문 HTTP 연결은 격리된 내부 네트워크에서만 허용한다. `COW_REPO_HOST`에 GitHub 또는 읽기 전용 local-git를 선택할 수 있으며 구체적인 환경 변수는 [배포 안내](../../deploy/README.md)에 적었다.
+- Compose는 `COW_RUNNER_URL=http://runner:8788`과 양쪽에 같은 `COW_RUNNER_READ_TOKEN`을 쓴다. 전체 권한인 `COW_RUNNER_TOKEN`은 기본 구성에서 러너에만 제공한다. 이 평문 HTTP 연결은 격리된 내부 네트워크에서만 허용한다. `COW_REPO_HOST`에 GitHub 또는 읽기 전용 local-git를 선택할 수 있으며 구체적인 환경 변수는 [배포 안내](../../deploy/README.md)에 적었다.
 - 읽기 Worker는 운영자가 사전에 준비한 깨끗한 detached worktree에서 저장소 호스트가 돌려준 정확한 커밋만 읽는다. 원격 clone/fetch/push나 bundle 교환은 러너 HTTP API에 없다. `COW_WORKER_WRITES`는 기본으로 꺼 두며, 값을 `1`로 설정해도 세션 단위 준비 취소·프로세스 확인·번들 기반 마무리를 제공하지 않는 러너에서는 쓰기를 거부한다. local-git는 발행하지 않는다.
 - `.env`는 저장소에서 제외한다. 서버와 러너의 볼륨은 분리하며, 러너는 서버의 `.env` 파일을 전달받지 않는다. 호스트 루프백 밖으로 서버를 공개할 때는 TLS를 종료하는 프록시를 사용한다.
 

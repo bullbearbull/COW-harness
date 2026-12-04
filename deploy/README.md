@@ -1,10 +1,11 @@
 # Run the server and runner with Compose
 
 1. Copy `deploy/.env.example` to `deploy/.env`. Set the named model catalog
-   (`COW_MODELS`, `COW_COORDINATOR_MODEL`) and two different tokens:
-   `COW_OWNER_TOKEN` for the UI/API and `COW_RUNNER_TOKEN` for the runner. Generate
-   each independently with `openssl rand -hex 32`. Keep values and provider
-   credentials out of version control.
+   (`COW_MODELS`, `COW_COORDINATOR_MODEL`) and three distinct tokens:
+   `COW_OWNER_TOKEN` for the UI/API, `COW_RUNNER_TOKEN` for full runner access,
+   and `COW_RUNNER_READ_TOKEN` for guarded reads. Generate each independently
+   with `openssl rand -hex 32`. Keep values and provider credentials out of
+   version control.
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -29,15 +30,20 @@ The server keeps its default network for provider access and publishes only
 runs as a non-root user. The server and runner have separate volumes. The
 runner's `COW_RUNNER_ROOT=/runner-data/workspaces` is a writable subdirectory
 of its named volume. The runner receives no provider credentials or repository
-tokens; its token is the only secret passed to it.
+tokens; the full and read-only runner tokens are its only secrets.
 
-The internal endpoint `COW_RUNNER_URL=http://runner:8788` is plain HTTP. Both
-services receive the same `COW_RUNNER_TOKEN`. Compose opts both sides into
-non-loopback HTTP with `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose,
-set the runner URL and token together or omit both, and prefer HTTPS for a
-remote link. Keep both ports off public interfaces unless a corresponding
-access design has been approved. For the UI/API, use a TLS-terminating proxy
-before exposing the loopback service beyond its host.
+The internal endpoint `COW_RUNNER_URL=http://runner:8788` is plain HTTP.
+Only the runner gets the full credential in the default Compose deployment.
+Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
+permits only guarded reads, and health does not require a credential.
+Compose opts both sides into non-loopback HTTP with
+`COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose, configure the runner
+URL and read token together when Worker writes are off; the server never falls
+back to the full token in that mode. With no runner client, omit the URL and
+both runner credentials on the API server. Prefer HTTPS for a remote link.
+Keep both ports off public interfaces unless a corresponding access design
+has been approved. For the UI/API, use a TLS-terminating proxy before exposing
+the loopback service beyond its host.
 
 To select a repository host, set `COW_REPO_HOST=github` or `local-git` and
 `COW_REPO_OWNER` and `COW_REPO_NAME` for a single repository. GitHub needs
@@ -52,14 +58,17 @@ name; startup does not change an existing project's repository.
 A read-only Worker can use a clean detached checkout that a trusted operator
 has already provisioned for that issue inside the runner volume. It must match
 the branch head returned by the repository host, and must have no changes,
-untracked files, or ignored files. Prepare it before dispatch. Keep this runner exclusive to the engine and trusted
-provisioner, and do not make administrative changes while an issue is
-being read. The adapter never creates, resets, or
+untracked files, or ignored files. Prepare it before dispatch. A guarded
+read is rejected while a runner command's child is still running in that
+workspace. Keep the runner exclusive to the engine and trusted provisioner,
+and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
 The runner HTTP API does not clone, fetch, push, or exchange bundles.
-`COW_WORKER_WRITES` defaults to off; setting it to `1` still refuses write
-sessions until the runner supports cancelable preparation, exact session
-ownership, independent process verification, and archive-based finalization.
+`COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
+A separate writes-enabled server configuration requires the full runner
+credential and still refuses write sessions until the runner supports
+cancelable preparation, exact session ownership, independent process
+verification, and archive-based finalization.
 
 Prefer prebuilt or offline inputs. If outbound access is approved, use a
 separate, restricted egress network or proxy in a deployment override rather

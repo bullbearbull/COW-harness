@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -7,10 +7,11 @@ import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from ".
 import { git, temp } from "./fixture.js";
 
 const token = "placeholder-fixture-value";
+const readToken = "second-placeholder-fixture-value";
 const issueId = "iss_read";
 const sessionId = "ses_read";
 
-async function fixture() {
+async function fixture(readEnabled = false) {
   const { root } = await temp();
   const workspaces = new Workspaces({ root });
   const bare = await workspaces.ensureRepo(issueId, "sha1");
@@ -29,7 +30,13 @@ async function fixture() {
   git(bare, "worktree", "add", "--detach", work, head);
 
   // Use the real request handler without a socket or a live runner service.
-  const handle = createRunnerHandler({ workspaces, tracker: new ProcessTracker(), token });
+  const handle = createRunnerHandler({
+    workspaces,
+    tracker: new ProcessTracker(),
+    token,
+    ...(readEnabled ? { readToken } : {}),
+    commandPath: path.dirname(process.execPath),
+  });
   const fetch = vi.fn<typeof globalThis.fetch>(async (url, options) => {
     const req = Object.assign(
       Readable.from(typeof options?.body === "string" ? [Buffer.from(options.body)] : []),
@@ -60,7 +67,13 @@ async function fixture() {
     client: new RunnerClient({ baseUrl: "https://runner.example.invalid", token, fetch }),
     fetch,
     head,
+    root,
     work,
+    reader: new RunnerClient({
+      baseUrl: "https://runner.example.invalid",
+      token: readToken,
+      fetch,
+    }),
   };
 }
 
@@ -79,6 +92,80 @@ describe("guarded detached checkout reads", () => {
     ).rejects.toMatchObject({
       error: { code: "conflict" },
     });
+  });
+
+  it("does not prove a checkout while any admitted child is still running", async () => {
+    const { client, head, root } = await fixture();
+    const ready = path.join(root, "child-ready");
+    const release = path.join(root, "child-release");
+    const call = { issueId, sessionId, tool: "read_file" as const, input: { path: "readme.txt" } };
+    const command = (code: string, ...args: string[]) =>
+      client.call({
+        issueId,
+        sessionId,
+        tool: "run_command",
+        allow: [{ program: "node", argsPrefix: ["-e"] }],
+        input: { argv: ["node", "-e", code, ...args], timeoutMs: 8_000 },
+      });
+    const first = command(
+      'const fs = require("node:fs"); const [ready, release] = process.argv.slice(1); const t = setInterval(() => { if (fs.existsSync(release)) clearInterval(t); }, 10); fs.writeFileSync(ready, "ready");',
+      ready,
+      release,
+    );
+    try {
+      await vi.waitFor(() => stat(ready), { timeout: 5_000 });
+      await expect(command("void 0")).resolves.toMatchObject({ result: { exitCode: 0 } });
+      await expect(client.call({ ...call, expectedDetachedHead: head })).rejects.toMatchObject({
+        error: { code: "conflict", message: expect.stringContaining("still running") },
+      });
+      await expect(client.call(call)).resolves.not.toHaveProperty("detachedHead");
+    } finally {
+      await writeFile(release, "exit");
+      await first;
+    }
+    await expect(client.call({ ...call, expectedDetachedHead: head })).resolves.toMatchObject({
+      detachedHead: head,
+    });
+  });
+
+  it("accepts the optional read bearer only for guarded file and Git reads", async () => {
+    const { reader, fetch, head } = await fixture(true);
+    const base = { issueId, sessionId, input: {} };
+    await expect(reader.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
+    await expect(
+      reader.call({ ...base, tool: "git_status", expectedDetachedHead: head }),
+    ).resolves.toMatchObject({ detachedHead: head });
+    await expect(reader.call({ ...base, tool: "git_status" })).rejects.toMatchObject({
+      error: { code: "forbidden" },
+    });
+    for (const route of [
+      "/v1/repos/ensure",
+      "/v1/workspaces/reset",
+      "/v1/workspaces/remove",
+      "/v1/sessions/stop",
+      "/v1/tools/run_command",
+      "/v1/tools/write_file",
+      "/v1/tools/git_commit",
+    ]) {
+      const response = await fetch(`https://runner.example.invalid${route}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${readToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...base, expectedDetachedHead: head }),
+      });
+      expect(response.status, route).toBe(403);
+      expect(await response.text()).not.toContain(readToken);
+    }
+  });
+
+  it("rejects a read bearer when that credential is not configured", async () => {
+    const { reader, fetch, head } = await fixture();
+    const response = await fetch("https://runner.example.invalid/v1/tools/git_status", {
+      method: "POST",
+      headers: { authorization: `Bearer ${readToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ issueId, sessionId, input: {}, expectedDetachedHead: head }),
+    });
+    expect(response.status).toBe(401);
+    await expect(reader.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
   });
 
   it("refuses named, dirty, untracked or ignored worktrees rather than treating them as pinned", async () => {
