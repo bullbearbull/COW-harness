@@ -61,11 +61,14 @@ export function inputSummary(name: string, input: unknown): string {
     }
     return brief({ program, arguments: args.length }, 200);
   }
-  if (input !== null && typeof input === "object") {
-    const raw = input as Record<string, unknown>;
-    if (name === "write_file" || name === "edit_file") {
-      return brief({ path: raw.path }, 200);
+  if (name === "write_file" || name === "edit_file") {
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+      return "Invalid file input.";
     }
+    const file = (input as Record<string, unknown>).path;
+    return typeof file === "string" && file.length > 0 && !/[\0\r\n]/.test(file)
+      ? brief({ path: file }, 200)
+      : "Invalid file input.";
   }
   return brief(input, 200);
 }
