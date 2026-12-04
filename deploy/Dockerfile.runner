@@ -1,0 +1,29 @@
+FROM node:24-bookworm-slim AS build
+
+WORKDIR /app
+RUN corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/runner/package.json apps/runner/tsconfig.json ./apps/runner/
+RUN pnpm --filter . install --frozen-lockfile
+
+COPY apps/runner/src ./apps/runner/src
+RUN pnpm exec tsc --project apps/runner/tsconfig.json \
+      --rootDir apps/runner/src --outDir /runner --noEmitOnError
+
+FROM node:24-bookworm-slim AS runtime
+
+ENV NODE_ENV=production \
+    COW_RUNNER_ROOT=/runner-data/workspaces
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o node -g node /runner-data/workspaces
+
+COPY --from=build /app/apps/runner/package.json ./package.json
+COPY --from=build /runner/ ./
+
+USER node
+EXPOSE 8788
+CMD ["node", "./main.js"]
