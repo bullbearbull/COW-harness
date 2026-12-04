@@ -24,7 +24,7 @@
 
 ### 바꿀 점
 
-- Linear에서는 새 @호출마다 세션이 하나 생기고, 세션에 더한 말은 그 세션의 `prompt`가 된다. 세션마다 작업 공간을 새로 만드는 에이전트는 같은 이슈에서 다시 불릴 때마다 새 브랜치를 만들 수 있다. COW-harness는 같은 이슈에서 같은 Worker의 세션이 열려 있으면 새 호출을 그 세션의 `prompt`로 넣고, 다른 Worker는 그 세션이 끝날 때까지 부를 수 없게 한다. 검토 필요: 이 규칙은 이 저장소를 개발하며 쓴 원격 에이전트 한 곳의 동작에서 나왔다(02의 R9).
+- Linear에서는 같은 이슈에서 외부 에이전트를 댓글로 다시 @호출하면, 그 에이전트의 가장 최근 세션(진행 중이든 끝났든)에 후속 `prompt`로 들어간다(2026-09-24 변경). 다른 에이전트는 같은 이슈에서 따로 세션을 연다. COW-harness도 같은 Worker를 다시 부르면 열린 세션의 `prompt`로 넣는다. 다른 점은, 한 Worker의 세션이 열려 있는 동안 다른 Worker를 부를 수 없게 한다는 것이다. 검토 필요: 이 제한은 이 저장소의 개발 방식에서 왔다(02의 R9).
 - 취소 상태(`canceled`)를 더한다. 사람이나 Orchestrator가 멈춘 세션을 실패(`error`)와 구분하기 위해서다.
 
 ## 2. Vibe Kanban
@@ -106,6 +106,7 @@ desplega-ai의 `agent-swarm` 저장소(MIT 라이선스)를 읽었다.
 - Linear Developers, "Getting Started": <https://linear.app/developers/agents>
 - Linear Developers, "Developing the Agent Interaction": <https://linear.app/developers/agent-interaction>
 - Linear Developers, "Interaction Best Practices": <https://linear.app/developers/agent-best-practices>
+- Linear Changelog, "New controls for Linear coding agent" (2026-09-24): <https://linear.app/changelog/2026-09-24-new-controls-for-linear-coding-agent>
 - Vibe Kanban README: <https://github.com/BloopAI/vibe-kanban>
 - Vibe Kanban, "Goodbye bloop" (2026-04-10): <https://www.vibekanban.com/blog/shutdown>
 - Agent Swarm README: <https://github.com/desplega-ai/agent-swarm>
