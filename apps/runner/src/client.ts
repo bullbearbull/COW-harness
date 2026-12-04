@@ -1,6 +1,6 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
-import { isGeneration, isRunnerSessionId } from "./generation.js";
+import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
 import { isLoopbackHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
@@ -80,6 +80,8 @@ function statusBody(body: unknown): boolean {
     (!Object.hasOwn(body, "generation") || isGeneration(body.generation)) &&
     (!Object.hasOwn(body, "sessionId") ||
       (isGeneration(body.generation) && isRunnerSessionId(body.sessionId))) &&
+    (!Object.hasOwn(body, "prepareComplete") ||
+      (isGeneration(body.generation) && typeof body.prepareComplete === "boolean")) &&
     Array.isArray(body.changed) &&
     body.changed.every(
       (item) =>
@@ -232,6 +234,16 @@ export class RunnerClient {
     }
     if (!response.ok) {
       const failure = errorFrom(body);
+      if (
+        (route === GUARDED_PREPARE || route === GUARDED_REMOVE) &&
+        response.status === 404 &&
+        failure?.error.code === "not_found" &&
+        failure.error.message === "The route does not exist."
+      )
+        throw new RunnerError(
+          "upstream",
+          "The runner does not support this workspace operation; no mutation was made.",
+        );
       if (failure?.error.code === "timeout") throw timeout();
       throw failure ?? invalidResponse();
     }
@@ -272,7 +284,7 @@ export class RunnerClient {
 
   async prepare(input: { issueId: string; sessionId: string; branch: string; start: string }) {
     await this.requireGenerationSupport();
-    return this.request<PreparedWorktree>("/v1/workspaces/prepare", "write", input, preparedBody);
+    return this.request<PreparedWorktree>(GUARDED_PREPARE, "write", input, preparedBody);
   }
 
   status(issueId: string) {
@@ -317,7 +329,7 @@ export class RunnerClient {
   async remove(issueId: string, generation?: string) {
     await this.requireGenerationSupport();
     return this.request<{ generationChecked?: true }>(
-      "/v1/workspaces/remove",
+      generation === undefined ? "/v1/workspaces/remove" : GUARDED_REMOVE,
       "write",
       { issueId, generation },
       generation === undefined

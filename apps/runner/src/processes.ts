@@ -325,6 +325,7 @@ interface WorkspaceAdmission {
   closed: boolean;
   confirmed: Map<number, string>;
   markerVerified: Map<number, string>;
+  verifiedStops: Map<number, string>;
   unresolvedCwd: Map<number, string>;
 }
 
@@ -348,6 +349,22 @@ interface ProcessOperations {
 }
 
 const processOperations: ProcessOperations = { readIdentity: verifiedCurrentStat, signal };
+
+/** Resolve the physical spelling even when the worktree and some parents are gone. */
+async function physicalPathForMissing(worktree: string): Promise<string> {
+  let ancestor = worktree;
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return path.join(await realpath(ancestor), ...missing.reverse());
+    } catch (error) {
+      const parent = path.dirname(ancestor);
+      if (errorCode(error) !== "ENOENT" || parent === ancestor) throw error;
+      missing.push(path.basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
 
 function inWorkspacePath(worktree: string, observed: string): boolean {
   if (!path.isAbsolute(observed)) return false;
@@ -452,6 +469,7 @@ export class ProcessTracker {
       closed: false,
       confirmed: new Map<number, string>(),
       markerVerified: new Map<number, string>(),
+      verifiedStops: new Map<number, string>(),
       unresolvedCwd: new Map<number, string>(),
     };
     this.workspaceAdmissions.set(workspace, admission);
@@ -561,14 +579,15 @@ export class ProcessTracker {
           "The workspace process directory could not be verified.",
         );
       }
-      if (path.parse(resolved).root === resolved) {
-        throw new RunnerError("forbidden", "A filesystem root is not a workspace.");
-      }
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
       if (inspected !== undefined) {
         throw new RunnerError("upstream", "The workspace process directory could not be verified.");
       }
+      if (workspaceWide) resolved = await physicalPathForMissing(workspace);
+    }
+    if (resolved !== undefined && path.parse(resolved).root === resolved) {
+      throw new RunnerError("forbidden", "A filesystem root is not a workspace.");
     }
     const table = workspaceWide ? await this.inspection.table() : await processTable();
     const protect = protectedPids(table);
@@ -645,7 +664,7 @@ export class ProcessTracker {
     table: Map<number, LinuxProcess>,
     protectedIds: Set<number>,
     tracked: ReadonlyMap<number, string | undefined>,
-    { confirmed, markerVerified, unresolvedCwd }: WorkspaceAdmission,
+    { confirmed, markerVerified, verifiedStops, unresolvedCwd }: WorkspaceAdmission,
   ): Promise<Selection> {
     const known = new Map(tracked);
     for (const admission of this.admissions.values()) {
@@ -691,6 +710,16 @@ export class ProcessTracker {
     const foreignGroups = new Map<number, boolean>();
     for (const item of table.values()) {
       if (protectedIds.has(item.pid) || !stillRunning(item)) continue;
+      if (verifiedStops.get(item.pid) === item.start) {
+        // Shutdown may change cwd or environ. This identity already passed
+        // full verification; keep stopping it without opening environ again.
+        const current = this.operations.readIdentity(item.pid);
+        if (current?.start === item.start && stillRunning(current)) {
+          if (this.isForeignGroup(workspace, current.pgrp)) throw foreignWorkspaceGroup();
+          starts.set(item.pid, item.start);
+        }
+        continue;
+      }
       const trackedLineage = lineage.has(item.pid);
       const recordedGroup = groups.has(item.pgrp);
       const verifiedGroup = groups.get(item.pgrp) === true;
@@ -730,7 +759,6 @@ export class ProcessTracker {
           }
         }
         if (observed && inWorkspacePath(physical, observed.directory)) {
-          if (foreign) throw foreignWorkspaceGroup();
           const cwd = observed;
           try {
             matchedCwd =
@@ -739,9 +767,11 @@ export class ProcessTracker {
                 return observedCwdInside(physical, cwd, true);
               })) === true;
           } catch (error) {
+            if (foreign) throw foreignWorkspaceGroup();
             unresolvedCwd.set(item.pid, item.start);
             throw error;
           }
+          if (matchedCwd && foreign) throw foreignWorkspaceGroup();
         }
         if (foreign) continue;
         // A readable cwd outside is not by itself sufficient even for
@@ -808,6 +838,7 @@ export class ProcessTracker {
 
       unresolvedCwd.delete(item.pid);
       if (hasMatchingMarker) markerVerified.set(item.pid, item.start);
+      verifiedStops.set(item.pid, item.start);
       confirmed.set(item.pid, item.start);
       starts.set(item.pid, item.start);
     }

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { stat } from "node:fs/promises";
+import { mkdir, realpath, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ProcessTracker, runCommand } from "../src/index.js";
@@ -548,6 +548,129 @@ it("retains a verified marker identity after its cwd moves outside", async () =>
   live.delete(blocked.pid);
   await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
   expect(signal).toHaveBeenCalledExactlyOnceWith(marked.pid, "SIGTERM");
+});
+
+it("continues stopping a verified unmarked identity after it moves cwd on SIGTERM", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const processInWorkspace = syntheticProcess(2_200_061, "11");
+  const unrelated = syntheticProcess(2_200_062, "12");
+  const live = new Map([
+    [processInWorkspace.pid, processInWorkspace],
+    [unrelated.pid, unrelated],
+  ]);
+  const identity = (pid: number) => live.get(pid);
+  const originalDirectory = { directory: work, identity: await stat(work, { bigint: true }) };
+  let moved = false;
+  let time = 0;
+  const readEnvironment = vi.fn(async (pid: number) => {
+    if (pid !== processInWorkspace.pid || moved) throw unreadable();
+    return "";
+  });
+  const signal = vi.fn((pid: number, value: NodeJS.Signals) => {
+    if (pid !== processInWorkspace.pid) throw new Error("Unexpected fixture signal.");
+    if (value === "SIGTERM") {
+      moved = true;
+      return true;
+    }
+    return live.delete(pid);
+  });
+  const tracker = new ProcessTracker(
+    {
+      table: async () => {
+        if (moved) time = 5001;
+        return new Map(live);
+      },
+      readEnvironment,
+      readCwd: async (pid) =>
+        pid === processInWorkspace.pid && !moved ? originalDirectory : outside,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
+  try {
+    await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  } finally {
+    clock.mockRestore();
+  }
+  expect(readEnvironment.mock.calls).toEqual([[processInWorkspace.pid]]);
+  expect(signal.mock.calls).toEqual([
+    [processInWorkspace.pid, "SIGTERM"],
+    [processInWorkspace.pid, "SIGKILL"],
+  ]);
+  expect(live.get(unrelated.pid)).toEqual(unrelated);
+});
+
+it("ignores a foreign group's literal deleted-looking sibling after checking its inode", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const { work: foreignWork } = await temp();
+  const sibling = `${work} (deleted)`;
+  await mkdir(sibling);
+  const leader = syntheticProcess(2_200_071, "13");
+  const neighbor = syntheticProcess(2_200_072, "14", leader.pid, leader.pid);
+  const live = new Map([
+    [leader.pid, leader],
+    [neighbor.pid, neighbor],
+  ]);
+  const identity = (pid: number) => live.get(pid);
+  const readEnvironment = vi.fn(async () => {
+    throw unreadable();
+  });
+  const signal = vi.fn(() => {
+    throw new Error("A foreign process must not receive a signal.");
+  });
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map(live),
+      readEnvironment,
+      readCwd: async (pid) =>
+        pid === neighbor.pid
+          ? { directory: sibling, identity: await stat(sibling, { bigint: true }) }
+          : outside,
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  tracker.bindWorkspace("ses_ForeignSibling", foreignWork);
+  tracker.track("ses_ForeignSibling", leader.pid);
+  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  expect(readEnvironment).not.toHaveBeenCalled();
+  expect(signal).not.toHaveBeenCalled();
+});
+
+it("finds a deleted physical cwd when the nearest existing workspace ancestor is linked", async () => {
+  if (process.platform !== "linux") return;
+  const { root, work } = await temp();
+  const alias = path.join(root, "work-alias");
+  await symlink(work, alias, "dir");
+  const tail = path.join("missing", "issue", "work");
+  const requested = path.join(alias, tail);
+  const physical = path.join(await realpath(work), tail);
+  const gone = syntheticProcess(2_200_081, "15");
+  let present = true;
+  const identity = () => (present ? gone : undefined);
+  const readEnvironment = vi.fn(async () => `COW_WORKSPACE=${requested}\0`);
+  const signal = vi.fn(() => {
+    present = false;
+    return true;
+  });
+  const tracker = new ProcessTracker(
+    {
+      table: async () => (present ? new Map([[gone.pid, gone]]) : new Map()),
+      readEnvironment,
+      readCwd: async () => ({ directory: `${physical} (deleted)`, identity: outside.identity }),
+      readUid: async () => runnerUid(),
+      readIdentity: async () => identity(),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(requested)).resolves.toBeUndefined();
+  expect(readEnvironment).toHaveBeenCalledExactlyOnceWith(gone.pid);
+  expect(signal).toHaveBeenCalledExactlyOnceWith(gone.pid, "SIGTERM");
 });
 
 it.each(["observed", "before signal"] as const)(

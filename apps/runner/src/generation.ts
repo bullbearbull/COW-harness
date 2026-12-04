@@ -16,3 +16,6 @@ export function isRunnerSessionId(value: unknown): value is string {
     typeof value === "string" && value.trim() === value && /^ses_[0-9A-Za-z]{1,64}$/u.test(value)
   );
 }
+
+export const GUARDED_PREPARE = "/v1/workspaces/prepare-guarded";
+export const GUARDED_REMOVE = "/v1/workspaces/remove-guarded";

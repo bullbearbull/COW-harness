@@ -7,7 +7,7 @@ import type { IncomingMessage, RequestListener, ServerResponse } from "node:http
 import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
-import { isRunnerSessionId } from "./generation.js";
+import { GUARDED_PREPARE, GUARDED_REMOVE, isRunnerSessionId } from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
 import type { Workspaces } from "./workspaces.js";
@@ -38,12 +38,13 @@ const tools = new Set<string>(TOOLS);
 const paths = new Set([
   "/v1/health",
   "/v1/repos/ensure",
-  "/v1/workspaces/prepare",
+  GUARDED_PREPARE,
   "/v1/workspaces/status",
   "/v1/workspaces/discard",
   "/v1/workspaces/reset",
   "/v1/workspaces/commits",
   "/v1/workspaces/remove",
+  GUARDED_REMOVE,
   "/v1/sessions/stop",
 ]);
 
@@ -263,7 +264,7 @@ export function createRunnerHandler({
         if (format !== "sha1" && format !== "sha256") return invalid();
         return queue(issueId, async () => ({ path: await workspaces.ensureRepo(issueId, format) }));
       }
-      case "/v1/workspaces/prepare": {
+      case GUARDED_PREPARE: {
         const branch = requiredString(data.branch);
         const start = requiredString(data.start);
         const session = sessionId(data.sessionId);
@@ -289,8 +290,10 @@ export function createRunnerHandler({
           commits: await workspaces.commitsSince(issueId, base),
         }));
       }
-      case "/v1/workspaces/remove": {
-        const generation = optionalString(data.generation);
+      case "/v1/workspaces/remove":
+      case GUARDED_REMOVE: {
+        if (path !== GUARDED_REMOVE && data.generation !== undefined) return invalid();
+        const generation = path === GUARDED_REMOVE ? requiredString(data.generation) : undefined;
         requireNotRemoving(issueId);
         removing.add(issueId);
         return queue(issueId, async () => {

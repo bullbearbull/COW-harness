@@ -405,7 +405,7 @@ describe("runner HTTP service", () => {
 
   it("does not apply a timed-out removal retry to a prepared replacement", async () => {
     const fixture = await setup();
-    const { client, tracker, root, workspaces } = fixture;
+    const { client, tracker, root } = fixture;
     const original = await prepare(fixture);
     const stop = vi.spyOn(tracker, "stopWorkspace").mockResolvedValue(undefined);
     const lost = new RunnerClient({
@@ -435,7 +435,7 @@ describe("runner HTTP service", () => {
     });
     expect(stop).toHaveBeenCalledOnce();
     await expect(client.status(issueId)).resolves.toMatchObject({ head: original.start });
-    await rm(path.join(path.dirname(workspaces.worktreePath(issueId)), ".workspace-generation"));
+    await rm(path.join(fixture.root, ".runner-generations", `${issueId}.json`));
     await expect(client.remove(issueId, newWork.generation)).rejects.toMatchObject({
       error: { code: "conflict" },
     });
@@ -447,7 +447,7 @@ describe("runner HTTP service", () => {
 
   it("recovers a replacement generation through status after losing the prepare response", async () => {
     const fixture = await setup();
-    const { workspaces, client } = fixture;
+    const { client } = fixture;
     const initial = await prepare(fixture);
     const dropped = new RunnerClient({
       baseUrl: fixture.baseUrl,
@@ -474,6 +474,7 @@ describe("runner HTTP service", () => {
       head: initial.start,
       generation: expect.any(String),
       sessionId,
+      prepareComplete: true,
     });
     expect(current.generation).not.toBe(initial.generation);
     const anotherSession = "ses_Another";
@@ -487,10 +488,11 @@ describe("runner HTTP service", () => {
       head: initial.start,
       sessionId: anotherSession,
       generation: replacement.generation,
+      prepareComplete: true,
     });
     expect(replacement.generation).not.toBe(current.generation);
 
-    await rm(path.join(path.dirname(workspaces.worktreePath(issueId)), ".workspace-generation"));
+    await rm(path.join(fixture.root, ".runner-generations", `${issueId}.json`));
     expect(await client.status(issueId)).toEqual({
       branch,
       changed: [],
@@ -502,8 +504,8 @@ describe("runner HTTP service", () => {
   it("retains Git status for a corrupt generation marker without authorizing removal", async () => {
     const fixture = await setup();
     const { client, workspaces, tracker } = fixture;
-    const { path: work, start, generation } = await prepare(fixture);
-    await writeFile(path.join(path.dirname(work), ".workspace-generation"), "{");
+    const { start, generation } = await prepare(fixture);
+    await writeFile(path.join(fixture.root, ".runner-generations", `${issueId}.json`), "{");
     await expect(client.status(issueId)).resolves.toEqual({
       branch,
       head: start,
@@ -999,7 +1001,7 @@ describe("runner HTTP service", () => {
     await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
       generationChecked: true,
     });
-    expect(readEnvironment).toHaveBeenCalledTimes(2);
+    expect(readEnvironment).toHaveBeenCalledOnce();
     expect(deliver.mock.calls).toEqual([
       [live.pid, "SIGTERM"],
       [live.pid, "SIGTERM"],
@@ -1233,6 +1235,81 @@ describe("runner HTTP client", () => {
     },
   );
 
+  it("does not send guarded mutations to legacy write routes after a successful preflight", async () => {
+    const legacyMutations = vi.fn();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (target) => {
+      const route = new URL(String(target)).pathname;
+      if (route === "/v1/health") return compatibleHealth();
+      if (route === "/v1/workspaces/prepare" || route === "/v1/workspaces/remove") {
+        legacyMutations(route);
+        return Response.json({});
+      }
+      return Response.json(
+        { error: { code: "not_found", message: "The route does not exist.", retryable: false } },
+        { status: 404 },
+      );
+    });
+    const client = new RunnerClient({
+      baseUrl: "http://127.0.0.1",
+      token: randomToken(),
+      fetch,
+    });
+    for (const mutate of [
+      () => client.prepare({ issueId, sessionId, branch, start: "base" }),
+      () => client.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+    ]) {
+      await expect(mutate()).rejects.toMatchObject({
+        error: {
+          code: "upstream",
+          message: "The runner does not support this workspace operation; no mutation was made.",
+          retryable: false,
+        },
+      });
+    }
+    expect(fetch.mock.calls.map(([target]) => new URL(String(target)).pathname)).toEqual([
+      "/v1/health",
+      "/v1/workspaces/prepare-guarded",
+      "/v1/health",
+      "/v1/workspaces/remove-guarded",
+    ]);
+    expect(legacyMutations).not.toHaveBeenCalled();
+  });
+
+  it("rejects a generation mistakenly sent to the legacy removal route", async () => {
+    const fixture = await setup();
+    const { generation, start } = await prepare(fixture);
+    const stop = vi.spyOn(fixture.tracker, "stopWorkspace");
+    const response = await fetch(`${fixture.baseUrl}/v1/workspaces/remove`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${fixture.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ issueId, generation }),
+    });
+    expect(response.status).toBe(400);
+    await response.body?.cancel();
+    expect(stop).not.toHaveBeenCalled();
+    await expect(fixture.client.status(issueId)).resolves.toMatchObject({
+      generation,
+      head: start,
+    });
+  });
+
+  it("preserves a recognized guarded route's missing-commit result", async () => {
+    const fixture = await setup();
+    const prepared = await prepare(fixture);
+    await expect(
+      fixture.client.prepare({ issueId, sessionId, branch, start: "f".repeat(40) }),
+    ).rejects.toMatchObject({
+      error: { code: "not_found", message: "The start commit is not in the workspace repository." },
+    });
+    await expect(fixture.client.status(issueId)).resolves.toMatchObject({
+      generation: prepared.generation,
+      prepareComplete: true,
+    });
+  });
+
   it("marks only read timeouts as retryable, even though runner tools use POST", async () => {
     const token = randomToken();
     let advertiseGenerationSupport = false;
@@ -1428,6 +1505,20 @@ describe("runner HTTP client", () => {
     [
       "status malformed generation",
       { branch, head: "1".repeat(40), clean: true, changed: [], generation: null },
+      (c: RunnerClient) => c.status(issueId),
+      "read",
+    ],
+    [
+      "status malformed preparation completion",
+      {
+        branch,
+        head: "1".repeat(40),
+        clean: true,
+        changed: [],
+        generation: "123e4567-e89b-42d3-a456-426614174000",
+        sessionId,
+        prepareComplete: "true",
+      },
       (c: RunnerClient) => c.status(issueId),
       "read",
     ],
