@@ -9,9 +9,11 @@ import {
   loadRunnerConfig,
   ProcessTracker,
   RunnerClient,
+  RunnerError,
   startRunner,
   Workspaces,
 } from "../src/index.js";
+import { currentStat, stillRunning } from "../src/processes.js";
 import { git, temp } from "./fixture.js";
 
 const servers = new Set<Server>();
@@ -43,6 +45,14 @@ const branch = "cow/service";
 
 function randomToken() {
   return randomBytes(24).toString("hex");
+}
+
+function latch() {
+  let resolve = () => {};
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
 }
 
 async function setup(options: { commandPath?: string } = {}) {
@@ -140,6 +150,28 @@ describe("runner configuration", () => {
       );
     }
     expect(() => loadRunnerConfig({})).toThrow(new Error("Invalid or missing COW_RUNNER_TOKEN."));
+  });
+
+  it("requires an explicit opt-in for a non-loopback listener including programmatic startup", async () => {
+    const { root } = await temp();
+    const token = randomToken();
+    for (const host of ["0.0.0.0", "::", "runner.private.invalid"]) {
+      const env = { COW_RUNNER_TOKEN: token, COW_RUNNER_HOST: host };
+      expect(() => loadRunnerConfig(env)).toThrow("COW_RUNNER_ALLOW_PRIVATE_NETWORK=1");
+      expect(() => startRunner({ root, token, host, port: 0 })).toThrow(
+        "COW_RUNNER_ALLOW_PRIVATE_NETWORK=1",
+      );
+      expect(loadRunnerConfig({ ...env, COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1" })).toMatchObject({
+        host,
+        allowPrivateNetwork: true,
+      });
+    }
+    expect(() =>
+      loadRunnerConfig({
+        COW_RUNNER_TOKEN: token,
+        COW_RUNNER_ALLOW_PRIVATE_NETWORK: "yes",
+      }),
+    ).toThrow("Invalid or missing COW_RUNNER_ALLOW_PRIVATE_NETWORK.");
   });
 
   it("starts on the configured host and removes its signal handler when closed", async () => {
@@ -301,8 +333,13 @@ describe("runner HTTP service", () => {
     expect(await client.reset(issueId, start)).toEqual({});
     expect(await client.commitsSince(issueId, start)).toEqual({ commits: [] });
     expect(await client.stopAll(sessionId, issueId)).toEqual({ stopped: 0 });
-    expect(await client.remove(issueId)).toEqual({});
-    await expect(client.status(issueId)).rejects.toMatchObject({ error: { code: "not_found" } });
+    if (process.platform === "linux") {
+      expect(await client.remove(issueId)).toEqual({});
+      await expect(client.status(issueId)).rejects.toMatchObject({ error: { code: "not_found" } });
+    } else {
+      await expect(client.remove(issueId)).rejects.toMatchObject({ error: { code: "upstream" } });
+      await expect(client.status(issueId)).resolves.toMatchObject({ head: start });
+    }
   });
 
   it("requires a prepared workspace and validates tool payloads", async () => {
@@ -343,6 +380,138 @@ describe("runner HTTP service", () => {
     await expect(
       client.call({ ...command, allow: [{ program: "node", argsPrefix: ["--version"] }] }),
     ).resolves.toMatchObject({ result: { exitCode: 0, stdout: expect.stringContaining("v") } });
+  });
+
+  it("does not remove a workspace if process verification fails, and refuses new commands while waiting", async () => {
+    const fixture = await setup({ commandPath: path.dirname(process.execPath) });
+    const { client, tracker, workspaces } = fixture;
+    const { start } = await prepare(fixture);
+    const entered = latch();
+    const release = latch();
+    vi.spyOn(tracker, "stopWorkspace").mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw new RunnerError("upstream", "Workspace processes could not be verified.");
+    });
+    const remove = vi.spyOn(workspaces, "remove");
+    const removal = expect(client.remove(issueId)).rejects.toMatchObject({
+      error: { code: "upstream", message: "Workspace processes could not be verified." },
+    });
+    await entered.promise;
+    try {
+      await expect(
+        client.call({
+          issueId,
+          sessionId,
+          tool: "run_command",
+          input: { argv: ["node", "--version"] },
+          allow: [{ program: "node" }],
+        }),
+      ).rejects.toMatchObject({
+        error: { code: "conflict", message: "The workspace is being removed." },
+      });
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    await removal;
+    expect(remove).not.toHaveBeenCalled();
+    await expect(client.status(issueId)).resolves.toMatchObject({ head: start });
+  });
+
+  it("keeps command admission closed until filesystem removal finishes", async () => {
+    const fixture = await setup({ commandPath: path.dirname(process.execPath) });
+    const { client, tracker, workspaces } = fixture;
+    await prepare(fixture);
+    const entered = latch();
+    const release = latch();
+    vi.spyOn(tracker, "stopWorkspace").mockResolvedValueOnce(undefined);
+    const remove = workspaces.remove.bind(workspaces);
+    vi.spyOn(workspaces, "remove").mockImplementationOnce(async (id) => {
+      entered.resolve();
+      await release.promise;
+      await remove(id);
+    });
+    const removing = client.remove(issueId);
+    await entered.promise;
+    try {
+      await expect(
+        client.call({
+          issueId,
+          sessionId,
+          tool: "run_command",
+          input: { argv: ["node", "--version"] },
+          allow: [{ program: "node" }],
+        }),
+      ).rejects.toMatchObject({ error: { code: "conflict" } });
+    } finally {
+      release.resolve();
+    }
+    await expect(removing).resolves.toEqual({});
+    await expect(client.status(issueId)).rejects.toMatchObject({ error: { code: "not_found" } });
+  });
+
+  it("stops every session and verifies no old command survives workspace recreation", async () => {
+    const fixture = await setup({ commandPath: path.dirname(process.execPath) });
+    const { client, tracker, root, workspaces } = fixture;
+    const { start, path: work } = await prepare(fixture);
+    if (process.platform !== "linux") {
+      await expect(client.remove(issueId)).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(await client.status(issueId)).toMatchObject({ head: start });
+      return;
+    }
+
+    const spawned = latch();
+    const pids: number[] = [];
+    const track = tracker.track.bind(tracker);
+    vi.spyOn(tracker, "track").mockImplementation((id, pid) => {
+      track(id, pid);
+      pids.push(pid);
+      if (pids.length === 2) spawned.resolve();
+    });
+    const sessions = [sessionId, "ses_Second"];
+    const commands = sessions.map((id) =>
+      client.call({
+        issueId,
+        sessionId: id,
+        tool: "run_command",
+        input: { argv: ["node", "-e", "setInterval(() => {}, 1000)"] },
+        allow: [{ program: "node", argsPrefix: ["-e"] }],
+      }),
+    );
+    const finished = Promise.all(commands);
+    try {
+      await Promise.race([
+        spawned.promise,
+        Promise.race(commands).then(() => {
+          throw new Error("A command ended before cleanup.");
+        }),
+      ]);
+      expect(pids).toHaveLength(2);
+      for (const pid of pids) expect(currentStat(pid)).toBeDefined();
+      await expect(client.remove(issueId)).resolves.toEqual({});
+      await expect(finished).resolves.toMatchObject(
+        sessions.map(() => ({
+          result: { signal: "SIGTERM" },
+        })),
+      );
+      const { path: repo } = await client.ensureRepo(issueId, "sha1");
+      git(path.join(root, "source"), "push", "--quiet", repo, "HEAD:refs/heads/main");
+      await expect(client.prepare({ issueId, branch, start })).resolves.toEqual({
+        path: workspaces.worktreePath(issueId),
+        created: true,
+        head: start,
+      });
+      for (const pid of pids) {
+        const observed = currentStat(pid);
+        expect(observed === undefined || !stillRunning(observed)).toBe(true);
+      }
+      for (const session of sessions)
+        await expect(tracker.alive(session, work)).resolves.toEqual([]);
+    } finally {
+      await tracker.stopWorkspace(work);
+      await finished.catch(() => {});
+    }
   });
 
   it("serializes Git and workspace requests by issue during a fault without delaying file tools", async () => {
@@ -399,6 +568,74 @@ describe("runner HTTP client", () => {
     });
   });
 
+  it("allows loopback HTTP and remote HTTPS without opting in to a private network", async () => {
+    const token = randomToken();
+    const mock = vi.fn<typeof globalThis.fetch>(async () => Response.json({ ok: true }));
+    for (const baseUrl of [
+      "http://127.0.0.1:8788",
+      "http://127.18.0.10:8788",
+      "http://[::1]:8788",
+      "https://runner.private.invalid",
+    ]) {
+      await expect(new RunnerClient({ baseUrl, token, fetch: mock }).health()).resolves.toEqual({
+        ok: true,
+      });
+    }
+    const baseUrl = "http://runner.private.invalid:8788";
+    expect(() => new RunnerClient({ baseUrl, token, fetch: mock })).toThrow(
+      "private network opt-in",
+    );
+    await expect(
+      new RunnerClient({
+        baseUrl,
+        token,
+        allowPrivateNetwork: true,
+        fetch: mock,
+      }).health(),
+    ).resolves.toEqual({ ok: true });
+    expect(mock).toHaveBeenCalledTimes(5);
+  });
+
+  it("marks only read timeouts as retryable, even though runner tools use POST", async () => {
+    const token = randomToken();
+    const mock = vi.fn<typeof globalThis.fetch>(
+      async () => new Response("Timeout", { status: 504 }),
+    );
+    const client = new RunnerClient({ baseUrl: "http://127.0.0.1", token, fetch: mock });
+    const tool = { issueId, sessionId, input: {} };
+    for (const read of [
+      () => client.health(),
+      () => client.status(issueId),
+      () => client.commitsSince(issueId, "base"),
+      () => client.call({ ...tool, tool: "read_file" }),
+      () => client.call({ ...tool, tool: "git_log" }),
+    ]) {
+      await expect(read()).rejects.toMatchObject({
+        error: { code: "timeout", retryable: true },
+      });
+    }
+    for (const write of [
+      () => client.reset(issueId, "base"),
+      () => client.remove(issueId),
+      () => client.discard(issueId),
+      () => client.prepare({ issueId, branch, start: "base" }),
+      () => client.ensureRepo(issueId, "sha1"),
+      () => client.stopAll(sessionId, issueId),
+      () => client.call({ ...tool, tool: "git_commit" }),
+      () => client.call({ ...tool, tool: "run_command" }),
+      () => client.call({ ...tool, tool: "write_file" }),
+    ]) {
+      await expect(write()).rejects.toMatchObject({
+        error: {
+          code: "timeout",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: false,
+        },
+      });
+    }
+    expect(mock).toHaveBeenCalledTimes(14);
+  });
+
   it("times out when a connected server does not send headers or complete the body", async () => {
     for (const sendHeaders of [false, true]) {
       const server = createServer((_req, res) => {
@@ -411,6 +648,13 @@ describe("runner HTTP client", () => {
       const client = new RunnerClient({ baseUrl, token: randomToken(), timeoutMs: 50 });
       await expect(client.health()).rejects.toMatchObject({
         error: { code: "timeout", retryable: true },
+      });
+      await expect(client.reset(issueId, "base")).rejects.toMatchObject({
+        error: {
+          code: "timeout",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: false,
+        },
       });
     }
   });

@@ -356,6 +356,13 @@ export class Workspaces {
     return parseLog(stdout);
   }
 
+  async workspaceForRemoval(issueId: string): Promise<string> {
+    const worktree = this.worktreePath(issueId);
+    // Refuse linked issue paths before any process discovery follows a cwd.
+    if (await this.checkedIssue(issueId)) await exists(worktree);
+    return worktree;
+  }
+
   async remove(issueId: string): Promise<void> {
     const target = this.issuePath(issueId);
     if (!(await this.checkedIssue(issueId))) return;

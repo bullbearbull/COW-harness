@@ -1,10 +1,11 @@
 import { createServer } from "node:http";
-import { loadRunnerConfig, type RunnerConfig } from "./config.js";
+import { loadRunnerConfig, type RunnerConfig, requireSafeRunnerHost } from "./config.js";
 import { ProcessTracker } from "./processes.js";
 import { createRunnerHandler } from "./server.js";
 import { Workspaces } from "./workspaces.js";
 
 export function startRunner(config: RunnerConfig) {
+  requireSafeRunnerHost(config.host, config.allowPrivateNetwork);
   const server = createServer(
     createRunnerHandler({
       workspaces: new Workspaces({ root: config.root }),

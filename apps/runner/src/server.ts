@@ -4,7 +4,7 @@
 // from other containers; it does not provide isolation inside this container.
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
-import { type CommandRule, runCommand } from "./commands.js";
+import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
@@ -157,6 +157,13 @@ export function createRunnerHandler({
 }: RunnerHandlerOptions): RequestListener {
   const expectedToken = digest(token);
   const queues = new Map<string, Promise<unknown>>();
+  const removing = new Set<string>();
+
+  function requireNotRemoving(issueId: string) {
+    if (removing.has(issueId)) {
+      throw new RunnerError("conflict", "The workspace is being removed.");
+    }
+  }
 
   function queue<T>(issueId: string, action: () => Promise<T>): Promise<T> {
     const next = (queues.get(issueId) ?? Promise.resolve()).then(action, action);
@@ -169,6 +176,28 @@ export function createRunnerHandler({
   async function callTool(tool: RunnerTool, issueId: string, data: Fields) {
     const session = sessionId(data.sessionId);
     const input = fields(data.input);
+    requireNotRemoving(issueId);
+    if (tool === "run_command") {
+      // Serialize admission and spawn, but let removal stop a running command
+      // without holding the issue queue until natural exit.
+      const { completion } = await queue(issueId, async () => {
+        requireNotRemoving(issueId);
+        const worktree = await workspaces.requireWorktree(
+          issueId,
+          "The workspace is not prepared.",
+        );
+        return startCommand(
+          { sessionId: session, worktree, home: workspaces.homePath(issueId), tracker },
+          { allow: commandRules(data.allow), path: commandPath },
+          {
+            argv: strings(input.argv),
+            cwd: optionalString(input.cwd),
+            timeoutMs: optionalNumber(input.timeoutMs),
+          },
+        );
+      });
+      return { result: await completion };
+    }
     const perform = async () => {
       const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
       switch (tool) {
@@ -202,16 +231,6 @@ export function createRunnerHandler({
             path: optionalString(input.path),
             maxResults: optionalNumber(input.maxResults),
           });
-        case "run_command":
-          return runCommand(
-            { sessionId: session, worktree: work, home: workspaces.homePath(issueId), tracker },
-            { allow: commandRules(data.allow), path: commandPath },
-            {
-              argv: strings(input.argv),
-              cwd: optionalString(input.cwd),
-              timeoutMs: optionalNumber(input.timeoutMs),
-            },
-          );
         case "git_status":
           return gitStatus(workspaces, issueId);
         case "git_diff":
@@ -266,12 +285,19 @@ export function createRunnerHandler({
         }));
       }
       case "/v1/workspaces/remove":
+        requireNotRemoving(issueId);
+        removing.add(issueId);
         return queue(issueId, async () => {
+          await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId));
           await workspaces.remove(issueId);
           return {};
+        }).finally(() => {
+          removing.delete(issueId);
         });
-      case "/v1/sessions/stop":
-        return tracker.stopAll(sessionId(data.sessionId), work);
+      case "/v1/sessions/stop": {
+        const session = sessionId(data.sessionId);
+        return queue(issueId, () => tracker.stopAll(session, work));
+      }
       default:
         throw new RunnerError("not_found", "The route does not exist.");
     }

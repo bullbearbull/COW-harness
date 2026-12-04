@@ -1,5 +1,6 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
+import { isLoopbackHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { WorktreeStatus } from "./workspaces.js";
 
@@ -7,6 +8,7 @@ export interface RunnerClientOptions {
   baseUrl: string;
   token: string;
   timeoutMs?: number;
+  allowPrivateNetwork?: boolean;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -17,6 +19,18 @@ export interface RunnerToolCall {
   input: unknown;
   allow?: CommandRule[];
 }
+
+const readOnlyTools = new Set<RunnerTool>([
+  "read_file",
+  "list_dir",
+  "search_code",
+  "git_status",
+  "git_diff",
+  "git_log",
+]);
+const timeoutStatuses = new Set([408, 504, 522, 524]);
+
+type Access = "read" | "write";
 
 const errorCodes = new Set<string>([
   "invalid_input",
@@ -47,6 +61,10 @@ function errorFrom(body: unknown): RunnerError | undefined {
   return undefined;
 }
 
+function timedOut(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (error instanceof Error && error.name === "TimeoutError");
+}
+
 export class RunnerClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -57,6 +75,7 @@ export class RunnerClient {
     baseUrl,
     token,
     timeoutMs = 660_000,
+    allowPrivateNetwork = false,
     fetch = globalThis.fetch,
   }: RunnerClientOptions) {
     const invalidUrl = () =>
@@ -76,6 +95,16 @@ export class RunnerClient {
     ) {
       throw invalidUrl();
     }
+    if (
+      base.protocol === "http:" &&
+      !isLoopbackHost(base.hostname) &&
+      allowPrivateNetwork !== true
+    ) {
+      throw new RunnerError(
+        "invalid_input",
+        "Plain HTTP to a non-loopback runner requires private network opt-in.",
+      );
+    }
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
       throw new RunnerError("invalid_input", "The runner timeout is invalid.");
     }
@@ -85,7 +114,7 @@ export class RunnerClient {
     this.fetch = fetch;
   }
 
-  private async request<T>(route: string, input?: object): Promise<T> {
+  private async request<T>(route: string, access: Access, input?: object): Promise<T> {
     const signal = AbortSignal.timeout(this.timeoutMs);
     const options: RequestInit = { signal, redirect: "error" };
     if (input !== undefined) {
@@ -101,74 +130,88 @@ export class RunnerClient {
       }
     }
 
-    const timeout = () => new RunnerError("timeout", "The runner request timed out.", true);
+    const timeout = () =>
+      access === "read"
+        ? new RunnerError("timeout", "The runner request timed out.", true)
+        : new RunnerError("timeout", "The runner request timed out; its outcome is unknown.");
     let response: Response;
     try {
       response = await this.fetch(`${this.baseUrl}${route}`, options);
-    } catch {
-      if (signal.aborted) throw timeout();
+    } catch (error) {
+      if (timedOut(error, signal)) throw timeout();
       throw new RunnerError("upstream", "The runner is not reachable.", true);
     }
+    if (timeoutStatuses.has(response.status)) throw timeout();
 
     let body: unknown;
     try {
       body = await response.json();
-    } catch {
-      if (signal.aborted) throw timeout();
+    } catch (error) {
+      if (timedOut(error, signal)) throw timeout();
       throw new RunnerError("upstream", "The runner returned an invalid response.", true);
     }
     if (!response.ok) {
+      const failure = errorFrom(body);
+      if (failure?.error.code === "timeout") throw timeout();
       throw (
-        errorFrom(body) ??
-        new RunnerError("upstream", "The runner returned an invalid response.", true)
+        failure ?? new RunnerError("upstream", "The runner returned an invalid response.", true)
       );
     }
     return body as T;
   }
 
   health() {
-    return this.request<{ ok: true }>("/v1/health");
+    return this.request<{ ok: true }>("/v1/health", "read");
   }
 
   ensureRepo(issueId: string, objectFormat: "sha1" | "sha256") {
-    return this.request<{ path: string }>("/v1/repos/ensure", { issueId, objectFormat });
+    return this.request<{ path: string }>("/v1/repos/ensure", "write", { issueId, objectFormat });
   }
 
   prepare(input: { issueId: string; branch: string; start: string }) {
     return this.request<{ path: string; head: string; created: boolean }>(
       "/v1/workspaces/prepare",
+      "write",
       input,
     );
   }
 
   status(issueId: string) {
-    return this.request<WorktreeStatus>("/v1/workspaces/status", { issueId });
+    return this.request<WorktreeStatus>("/v1/workspaces/status", "read", { issueId });
   }
 
   discard(issueId: string) {
-    return this.request<{ paths: string[] }>("/v1/workspaces/discard", { issueId });
+    return this.request<{ paths: string[] }>("/v1/workspaces/discard", "write", { issueId });
   }
 
   reset(issueId: string, sha: string) {
-    return this.request<Record<string, never>>("/v1/workspaces/reset", { issueId, sha });
+    return this.request<Record<string, never>>("/v1/workspaces/reset", "write", { issueId, sha });
   }
 
   commitsSince(issueId: string, base: string) {
-    return this.request<{ commits: { sha: string; subject: string }[] }>("/v1/workspaces/commits", {
-      issueId,
-      base,
-    });
+    return this.request<{ commits: { sha: string; subject: string }[] }>(
+      "/v1/workspaces/commits",
+      "read",
+      {
+        issueId,
+        base,
+      },
+    );
   }
 
   remove(issueId: string) {
-    return this.request<Record<string, never>>("/v1/workspaces/remove", { issueId });
+    return this.request<Record<string, never>>("/v1/workspaces/remove", "write", { issueId });
   }
 
   stopAll(sessionId: string, issueId: string) {
-    return this.request<{ stopped: number }>("/v1/sessions/stop", { sessionId, issueId });
+    return this.request<{ stopped: number }>("/v1/sessions/stop", "write", { sessionId, issueId });
   }
 
   call<T = unknown>({ tool, ...input }: RunnerToolCall) {
-    return this.request<{ result: T }>(`/v1/tools/${encodeURIComponent(tool)}`, input);
+    return this.request<{ result: T }>(
+      `/v1/tools/${encodeURIComponent(tool)}`,
+      readOnlyTools.has(tool) ? "read" : "write",
+      input,
+    );
   }
 }

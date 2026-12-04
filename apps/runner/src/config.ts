@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
+import { isLoopbackHost } from "./network.js";
 
 export interface RunnerConfig {
   root: string;
@@ -7,10 +8,17 @@ export interface RunnerConfig {
   port: number;
   token: string;
   commandPath?: string;
+  allowPrivateNetwork?: boolean;
 }
 
 function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}.`);
+}
+
+export function requireSafeRunnerHost(host: string, allowPrivateNetwork?: boolean): void {
+  if (allowPrivateNetwork !== true && !isLoopbackHost(host)) {
+    throw new Error("A non-loopback runner listener requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1.");
+  }
 }
 
 export function loadRunnerConfig(env: NodeJS.ProcessEnv): RunnerConfig {
@@ -23,6 +31,13 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv): RunnerConfig {
   if (isIP(host) === 0 && (host.length > 253 || !hostname.test(host))) {
     invalid("COW_RUNNER_HOST");
   }
+
+  const privateNetwork = env.COW_RUNNER_ALLOW_PRIVATE_NETWORK;
+  if (privateNetwork !== undefined && privateNetwork !== "0" && privateNetwork !== "1") {
+    invalid("COW_RUNNER_ALLOW_PRIVATE_NETWORK");
+  }
+  const allowPrivateNetwork = privateNetwork === "1";
+  requireSafeRunnerHost(host, allowPrivateNetwork);
 
   const portText = env.COW_RUNNER_PORT ?? "8788";
   const port = Number(portText);
@@ -38,5 +53,12 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv): RunnerConfig {
     invalid("COW_RUNNER_COMMAND_PATH");
   }
 
-  return { root, host, port, token, commandPath };
+  return {
+    root,
+    host,
+    port,
+    token,
+    commandPath,
+    ...(allowPrivateNetwork ? { allowPrivateNetwork } : {}),
+  };
 }
