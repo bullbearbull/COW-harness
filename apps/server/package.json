@@ -6,6 +6,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "start": "node --import tsx src/main.ts",
+    "plans:check": "node --import tsx src/models/plan-check-cli.ts",
     "local:probe": "node --import tsx src/models/local-probe-cli.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests"

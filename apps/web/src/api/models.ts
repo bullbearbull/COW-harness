@@ -8,7 +8,8 @@ export interface CatalogModel {
   modelId: string;
   effort: boolean;
   available?: boolean;
-  unavailableReason?: "missing_api_key";
+  unavailableReason?: "missing_api_key" | "plan_preset_disabled";
+  plan?: { id: string; termsURL: string };
   price?: {
     inputPerMTok: number;
     outputPerMTok: number;
@@ -22,7 +23,8 @@ export type HarnessMode = "pure_harness" | "small_coordinator";
 export interface ProviderAdapterSummary {
   id: string;
   protocol: "anthropic" | "openai-compatible";
-  kind: "local" | "pay_as_you_go";
+  kind: "local" | "pay_as_you_go" | "subscription_plan";
+  plan?: { id: string; termsURL: string; enabled: boolean };
   localOrigins: string[];
   defaultLocalOrigin?: string;
   credentialEnvNames: string[];

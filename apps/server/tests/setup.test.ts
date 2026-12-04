@@ -381,6 +381,56 @@ describe("first-run API", () => {
     expect(fakeFetch).not.toHaveBeenCalled();
   });
 
+  it("publishes plan status for setup without exposing keys or attempting fetch", async () => {
+    const configs = ModelCatalogConfig.parse({
+      disabled: { adapter: "zai-coding-plan", modelId: "glm-5.3" },
+      missing: { adapter: "minimax-m-plan", modelId: "MiniMax-M4" },
+    });
+    const fixtureKey = ["synthetic", "credential"].join("-");
+    const env = {
+      COW_PLAN_PRESETS_ENABLED: "minimax-m-plan",
+      ZAI_CODING_PLAN_API_KEY: fixtureKey,
+    };
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const s = fixture(
+      { credentialStatus: () => providerCredentialStatus(configs, env) },
+      {
+        models: modelCatalog(configs, { env, fetch }),
+        defaults: { coordinator: "disabled", orchestrator: "missing" },
+      },
+    );
+    const status = await (await s.app.request(s.status, request())).text();
+    expect(status).not.toContain(fixtureKey);
+    expect(JSON.parse(status)).toMatchObject({
+      steps: { providers: false },
+      chatReady: { coordinator: false, orchestrator: false },
+      providers: [
+        {
+          envName: "MINIMAX_M_PLAN_API_KEY",
+          present: false,
+          plan: { id: "minimax-m-plan", enabled: true },
+        },
+        {
+          envName: "ZAI_CODING_PLAN_API_KEY",
+          present: true,
+          plan: {
+            id: "zai-coding-plan",
+            enabled: false,
+            termsURL: "https://docs.z.ai/legal-agreement/subscription-terms",
+          },
+        },
+      ],
+    });
+    const catalog = await s.app.request(`/api/projects/${s.projectId}/models`, request());
+    expect(await catalog.json()).toMatchObject({
+      models: [
+        { name: "disabled", available: false, unavailableReason: "plan_preset_disabled" },
+        { name: "missing", available: false, unavailableReason: "missing_api_key" },
+      ],
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("allows updating only the owner's display name and never echoes unexpected fields", async () => {
     const s = fixture();
     s.engine.board.setPersonDisplayName(s.ownerId, "");

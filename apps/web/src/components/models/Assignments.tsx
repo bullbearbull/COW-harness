@@ -9,6 +9,7 @@ import type {
 } from "../../api/models";
 import { errorMessage } from "../MessageForm";
 import { EffortSelect, ModelSelect, modelNames } from "./Inputs";
+import { PlanNotice } from "./PlanNotice";
 
 type Save = (change: ModelAssignmentChange) => Promise<void>;
 
@@ -101,6 +102,7 @@ function Assignment({
           onChange={setModel}
           disabled={busy}
         />
+        {selected?.plan !== undefined && <PlanNotice model={selected} />}
         {!row.registered && <span>Not registered</span>}
         {models.find(({ name }) => name === row.model)?.unavailableReason === "missing_api_key" && (
           <span>Provider key missing</span>

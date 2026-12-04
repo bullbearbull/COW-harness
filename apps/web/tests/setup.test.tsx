@@ -361,3 +361,27 @@ it("unblocks chat when a setup retry succeeds after the workspace has opened", a
   expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(false);
   expect(count).toBe(2);
 });
+
+it("shows plan permission and enablement details on the first-run provider step", async () => {
+  const setup = fake({
+    ...COMPLETE_SETUP,
+    providers: [
+      {
+        envName: "ZAI_CODING_PLAN_API_KEY",
+        present: true,
+        plan: {
+          id: "zai-coding-plan",
+          termsURL: "https://docs.z.ai/legal-agreement/subscription-terms",
+          enabled: false,
+        },
+      },
+    ],
+    steps: { ...COMPLETE_SETUP.steps, providers: false },
+    nextStep: "providers",
+  });
+  render(<App fetchImpl={setup.fetchImpl} />);
+  const terms = await screen.findByRole("link", { name: /구독 플랜/ });
+  expect(terms.getAttribute("href")).toBe("https://docs.z.ai/legal-agreement/subscription-terms");
+  expect(screen.getByText(/플랜 프리셋이 활성화되지 않음/)).toBeTruthy();
+  expect(screen.getByText("COW_PLAN_PRESETS_ENABLED")).toBeTruthy();
+});
