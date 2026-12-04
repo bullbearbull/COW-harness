@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -335,3 +335,29 @@ it.each(["model-not-ready", "status-error"])(
     expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(false);
   },
 );
+
+it("unblocks chat when a setup retry succeeds after the workspace has opened", async () => {
+  let count = 0;
+  let complete!: (result: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    complete = resolve;
+  });
+  const server = fake(COMPLETE_SETUP);
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input) === STATUS_API) {
+      count += 1;
+      if (count === 1) return new Response(null, { status: 503 });
+      return pending;
+    }
+    return server.fetchImpl(input, init);
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("button", { name: "Retry setup status" }));
+  // Keep the incomplete setup visible while its retry is pending.
+  await user.click(screen.getByRole("button", { name: "작업 공간으로 가기" }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(true);
+  await act(async () => complete(Response.json(COMPLETE_SETUP)));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Project message").disabled).toBe(false);
+  expect(count).toBe(2);
+});

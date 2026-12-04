@@ -41,10 +41,10 @@ export function SetupGate({
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    setError("");
     try {
       const result = await api.setupStatus(controller.signal);
       if (controller.signal.aborted) return null;
+      setError("");
       setStatus(result);
       return result;
     } catch (failure) {

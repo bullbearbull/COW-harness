@@ -128,6 +128,9 @@ function Workspace({
   const [assignmentRevision, setAssignmentRevision] = useState(0);
   const [setup, setSetup] = useState(initialSetup);
   const [setupRevision, setSetupRevision] = useState(0);
+  useEffect(() => {
+    setSetup(initialSetup);
+  }, [initialSetup]);
   const chatReady = readChatReady(setup);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);

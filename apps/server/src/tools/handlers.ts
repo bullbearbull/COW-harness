@@ -545,8 +545,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (!precheck.ok) throw ToolFailure.fromDenial(precheck);
       const action = precheck.value;
       const changeMeta = { ...meta(call), projectId: call.projectId };
-      if (action.type !== "message.external") projectRepo(project(call), action.repo);
-      else {
+      const repository =
+        action.type === "message.external"
+          ? undefined
+          : { projectId: call.projectId, repo: projectRepo(project(call), action.repo) };
+      if (action.type === "message.external") {
         if (deps.external === undefined)
           throw new ToolFailure("upstream", "No external message channel is configured.");
         const secret = checkSecrets(action.body);
@@ -608,7 +611,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
       // Claim before dispatch. An adapter timeout or a crash after sending
       // is not permission to repeat the once-approved effect.
-      if (effectClaim(board, key, action) !== null) {
+      if (effectClaim(board, key, action, repository) !== null) {
         throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
       }
       let detail: Record<string, unknown>;
@@ -782,7 +785,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       checkOutbound(board, log, row, input.title, "pr_title", meta(call));
       checkOutbound(board, log, row, input.body, "pr_body", meta(call));
       const key = effectKey("pull-open", row.id, repo, input.head, input.base);
-      const prior = effectClaim(board, key, { title: input.title, body: input.body });
+      const prior = effectClaim(
+        board,
+        key,
+        { title: input.title, body: input.body },
+        { projectId: row.id, repo, baseBranch: input.base },
+      );
       if (prior !== null) return prior;
       const opened = await hostCall(async () => {
         try {

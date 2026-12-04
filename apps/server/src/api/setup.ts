@@ -1,6 +1,7 @@
 import { checkSecrets } from "@cow-harness/policy";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { ProviderCredentialStatus } from "../models/providers.js";
 import type { RepoHost } from "../ports.js";
@@ -163,7 +164,17 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       throw new ToolFailure("upstream", "Could not verify the repository base branch.", true);
     }
     engine.requireMember(projectId, personId);
-    engine.board.setProjectRepository(projectId, settings);
+    try {
+      engine.board.setProjectRepository(projectId, settings);
+    } catch (error) {
+      if (error instanceof RepositoryChangeConflict) {
+        return c.json(
+          { error: error.error, pendingRepositoryEffects: error.pendingRepositoryEffects },
+          409,
+        );
+      }
+      throw error;
+    }
     return c.json(settings);
   });
 }
