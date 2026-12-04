@@ -1,0 +1,235 @@
+import { checkBoundary, checkSecrets, OPEN_SESSION_STATES } from "@cow-harness/policy";
+import { MemoryReadInput, MemoryWriteInput, RequestThreadInput } from "@cow-harness/protocol";
+import type { TeamRow } from "../board/data.js";
+import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
+import type { Messages } from "../messages.js";
+import { boundaryConfig } from "../settings.js";
+import { notFound, ToolFailure } from "./errors.js";
+import type { ToolCall, ToolHandlers } from "./runner.js";
+
+const ISSUE_PAGE = 20;
+const RECENT_COMMENTS = 20;
+
+function requireProject(board: Board, projectId: string): ProjectRow {
+  const project = board.getProject(projectId);
+  if (project === undefined) throw notFound("The project");
+  return project;
+}
+
+function requireTeam(teams: readonly TeamRow[], reference: string): TeamRow {
+  const team = teams.find((row) => row.id === reference || row.key === reference);
+  if (team === undefined) throw notFound("The team");
+  return team;
+}
+
+function getIssue(board: Board, project: ProjectRow, reference: string): IssueRow {
+  const keyPrefix = `${project.key}-`;
+  const issue = reference.startsWith(keyPrefix)
+    ? board.getIssueByNumber(project.id, Number(reference.slice(keyPrefix.length)))
+    : board.getIssue(reference);
+  if (issue === undefined || issue.projectId !== project.id) throw notFound("The issue");
+  return issue;
+}
+
+function teamView(team: TeamRow) {
+  return { id: team.id, key: team.key, name: team.name };
+}
+
+function issueSummary(
+  board: Board,
+  issue: IssueRow,
+  project: ProjectRow,
+  teams: readonly TeamRow[],
+) {
+  const status = board.getStatus(project.id, issue.statusId);
+  const team = teams.find((row) => row.id === issue.teamId);
+  return {
+    key: `${project.key}-${issue.number}`,
+    title: issue.title,
+    status: status === undefined ? null : { id: status.id, name: status.name, type: status.type },
+    team: team === undefined ? null : teamView(team),
+    labels: board
+      .listIssueLabels(issue.id)
+      .filter((label) => label.teamId === team?.id)
+      .map(({ id, name, color }) => ({ id, name, color })),
+    assigneeId: issue.assigneeId,
+    delegateId: issue.delegateId,
+    updatedAt: issue.updatedAt,
+  };
+}
+
+function meta(call: ToolCall): ChangeMeta {
+  return { actor: call.agent, trust: "relay", threadId: call.threadId, causedBy: call.callEventId };
+}
+
+function checkMemory(subject: string, content?: string): void {
+  if (!checkSecrets(subject).ok || (content !== undefined && !checkSecrets(content).ok)) {
+    throw new ToolFailure("invalid_input", "P6: Project memory must not contain secrets.");
+  }
+}
+
+function checkRequest(board: Board, project: ProjectRow, text: string): void {
+  if (!checkSecrets(text).ok) {
+    throw new ToolFailure("invalid_input", "P6: A thread request must not contain secrets.");
+  }
+  const boundary = checkBoundary(
+    text,
+    "pr_body",
+    boundaryConfig(project, board.listActors("human")),
+  );
+  if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
+}
+
+/**
+ * Keep valid call arguments for replay, but never write arguments for requests
+ * whose sensitive text failed validation or policy. The actual handlers still
+ * check the input before storing memory or sending a message.
+ */
+export function projectToolAuditInput(
+  board: Board,
+  projectId: string,
+  tool: string,
+  input: unknown,
+): unknown {
+  try {
+    if (tool === "memory_read") {
+      const parsed = MemoryReadInput.parse(input);
+      if (parsed.subject !== undefined) checkMemory(parsed.subject);
+      return parsed;
+    }
+    if (tool === "memory_write") {
+      const parsed = MemoryWriteInput.parse(input);
+      checkMemory(parsed.subject, parsed.content);
+      return parsed;
+    }
+    if (tool === "request_thread") {
+      const parsed = RequestThreadInput.parse(input);
+      checkRequest(board, requireProject(board, projectId), parsed.text);
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return input ?? null;
+}
+
+export function createProjectHandlers(board: Board, messages: Messages): ToolHandlers {
+  return {
+    board_query: ({ filter }, call) => {
+      const project = requireProject(board, call.projectId);
+      const teams = board.listTeams(project.id);
+      switch (filter.kind) {
+        case "teams":
+          return { teams: teams.map(teamView) };
+        case "labels": {
+          const team = requireTeam(teams, filter.team);
+          return {
+            labels: board.listLabels(team.id).map(({ id, name, color }) => ({ id, name, color })),
+          };
+        }
+        case "issues": {
+          const team = filter.team === undefined ? undefined : requireTeam(teams, filter.team);
+          if (filter.labels !== undefined) {
+            const labelIds = new Set(
+              (team === undefined ? teams : [team]).flatMap((team) =>
+                board.listLabels(team.id).map((label) => label.id),
+              ),
+            );
+            if (filter.labels.some((id) => !labelIds.has(id))) throw notFound("A label");
+          }
+          const limit = filter.limit ?? ISSUE_PAGE;
+          const page = board.listIssues(project.id, {
+            ...(team === undefined ? {} : { teamId: team.id }),
+            ...(filter.statusTypes === undefined ? {} : { statusTypes: filter.statusTypes }),
+            ...(filter.labels === undefined ? {} : { labelIds: filter.labels }),
+            ...(filter.assignee === undefined ? {} : { assigneeId: filter.assignee }),
+            ...(filter.delegate === undefined ? {} : { delegateId: filter.delegate }),
+            ...(filter.text === undefined ? {} : { text: filter.text }),
+            ...(filter.cursor === undefined ? {} : { cursor: filter.cursor }),
+            limit: limit + 1,
+          });
+          const shown = page.slice(0, limit);
+          return {
+            issues: shown.map((issue) => issueSummary(board, issue, project, teams)),
+            nextCursor: page.length > limit ? (shown.at(-1)?.number ?? null) : null,
+          };
+        }
+        case "issue": {
+          const issue = getIssue(board, project, filter.issue);
+          return {
+            issue: {
+              ...issueSummary(board, issue, project, teams),
+              id: issue.id,
+              description: issue.description,
+              comments: board.listComments(issue.id, RECENT_COMMENTS),
+              links: board.listLinks(issue.id),
+              relations: board.listRelations(issue.id),
+              sessions: board
+                .listSessions(issue.id)
+                .filter((session) => OPEN_SESSION_STATES.some((state) => state === session.state))
+                .map(({ id, workerId, roleId, state, model, effort, updatedAt }) => ({
+                  id,
+                  workerId,
+                  roleId,
+                  state,
+                  model,
+                  effort,
+                  updatedAt,
+                })),
+            },
+          };
+        }
+      }
+    },
+
+    memory_read: ({ subject }, call) => {
+      requireProject(board, call.projectId);
+      if (subject === undefined) return { subjects: board.listMemorySubjects(call.projectId) };
+      checkMemory(subject);
+      const memory = board.readMemory(call.projectId, subject);
+      if (memory === undefined) throw notFound("The memory subject");
+      return { subject: memory.subject, content: memory.content };
+    },
+
+    memory_write: ({ subject, content }, call) => {
+      requireProject(board, call.projectId);
+      checkMemory(subject, content);
+      board.writeMemory(call.projectId, subject, content, meta(call));
+      return { subject };
+    },
+
+    request_thread: ({ text, citeMessageIds }, call) => {
+      const project = requireProject(board, call.projectId);
+      if (call.threadId === null) {
+        throw new ToolFailure("forbidden", "This tool needs a thread.");
+      }
+      const thread = board.getThread(call.threadId);
+      if (thread === undefined || thread.projectId !== project.id) throw notFound("The thread");
+      if (thread.orchestratorId !== call.agent.id) {
+        throw new ToolFailure("forbidden", "An Orchestrator can only request from its own thread.");
+      }
+      checkRequest(board, project, text);
+      try {
+        const envelope = messages.post({
+          projectId: project.id,
+          threadId: thread.id,
+          from: call.agent,
+          to: { kind: "coordinator", id: project.coordinatorId },
+          kind: "thread.request",
+          body: { text },
+          trust: "relay",
+          citeMessageIds,
+          causedBy: call.callEventId,
+        });
+        return { messageId: envelope.id };
+      } catch (error) {
+        // Messages.post only raises ToolFailure for an unusable citation.
+        if (!(error instanceof ToolFailure)) throw error;
+        throw new ToolFailure(
+          "invalid_input",
+          "Citations must name human messages in this project.",
+        );
+      }
+    },
+  };
+}

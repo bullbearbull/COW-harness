@@ -43,6 +43,7 @@ import {
   roleSpec,
 } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { createProjectHandlers } from "./project.js";
 import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
 
 export interface HandlerDeps {
@@ -149,6 +150,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   return {
+    ...createProjectHandlers(board, messages),
+
     // Coordinator (03 §5)
 
     thread_open: (input, call) =>
