@@ -10,7 +10,13 @@ import { canonicalJson } from "../tools/runner.js";
 
 export function projectRepo(project: ProjectRow, requested?: string): string {
   const repo = projectSettings(project).repo;
-  if (repo === undefined || (requested !== undefined && requested !== repo)) {
+  if (repo === undefined) {
+    throw new ToolFailure(
+      "forbidden",
+      "No repository is connected. Set it in First-run setup or PUT the project setup repository endpoint.",
+    );
+  }
+  if (requested !== undefined && requested !== repo) {
     throw new ToolFailure(
       "forbidden",
       "The repository is not the project's configured repository.",

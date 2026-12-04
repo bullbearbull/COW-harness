@@ -33,7 +33,7 @@ export interface RunnerToolCall {
 export interface RunnerHealth {
   workspaceGenerations?: boolean;
   ok: true;
-  readOnlyDetachedHead?: true;
+  readOnlyDetachedHead?: boolean;
 }
 
 const readOnlyTools = new Set<RunnerTool>([

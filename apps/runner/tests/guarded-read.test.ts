@@ -81,7 +81,11 @@ describe("guarded detached checkout reads", () => {
   it("advertises and proves the requested detached SHA, and leaves normal reads compatible", async () => {
     const { client, head } = await fixture();
     const call = { issueId, sessionId, tool: "read_file" as const, input: { path: "readme.txt" } };
-    await expect(client.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
+    await expect(client.health()).resolves.toEqual({
+      ok: true,
+      readOnlyDetachedHead: true,
+      workspaceGenerations: true,
+    });
     await expect(client.call({ ...call, expectedDetachedHead: head })).resolves.toMatchObject({
       result: { content: "Fixture content.\n" },
       detachedHead: head,
@@ -131,7 +135,11 @@ describe("guarded detached checkout reads", () => {
   it("accepts the optional read bearer only for guarded file and Git reads", async () => {
     const { reader, fetch, head } = await fixture(true);
     const base = { issueId, sessionId, input: {} };
-    await expect(reader.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
+    await expect(reader.health()).resolves.toEqual({
+      ok: true,
+      readOnlyDetachedHead: true,
+      workspaceGenerations: true,
+    });
     await expect(
       reader.call({ ...base, tool: "git_status", expectedDetachedHead: head }),
     ).resolves.toMatchObject({ detachedHead: head });
@@ -165,7 +173,11 @@ describe("guarded detached checkout reads", () => {
       body: JSON.stringify({ issueId, sessionId, input: {}, expectedDetachedHead: head }),
     });
     expect(response.status).toBe(401);
-    await expect(reader.health()).resolves.toEqual({ ok: true, readOnlyDetachedHead: true });
+    await expect(reader.health()).resolves.toEqual({
+      ok: true,
+      readOnlyDetachedHead: true,
+      workspaceGenerations: true,
+    });
   });
 
   it("refuses named, dirty, untracked or ignored worktrees rather than treating them as pinned", async () => {

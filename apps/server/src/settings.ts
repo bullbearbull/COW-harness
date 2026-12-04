@@ -29,6 +29,11 @@ export const ProjectSettings = z.looseObject({
   repo: z.string().min(1).optional(),
   repoUrl: z.string().min(1).optional(),
   baseBranch: z.string().min(1).optional(),
+  /** Last verified head at setup time; Worker execution still resolves live. */
+  baseHead: z
+    .string()
+    .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+    .optional(),
   /** Programs and optional argument prefixes allowed for Worker commands. */
   workerCommands: z
     .array(

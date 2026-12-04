@@ -130,7 +130,10 @@ if (runner.status === "unavailable") {
 let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
-  setup: { credentialStatus: () => providerCredentialStatus(configs) },
+  setup: {
+    credentialStatus: () => providerCredentialStatus(configs),
+    ...(repository === undefined ? {} : { branchHead: repo.branchHead }),
+  },
   serviceHealth: () => ({ runner, web: webHealth }),
 });
 const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {

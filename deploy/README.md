@@ -53,7 +53,13 @@ absolute `COW_LOCAL_GIT_DIR` pointing to a mounted Git directory inside the
 server; use a read-only mount. This mode cannot publish branches, delete
 branches, or open or merge pull requests. Omitting `COW_REPO_HOST` leaves the
 repository host disconnected. A new project receives the configured repository
-name; startup does not change an existing project's repository.
+name; startup does not change an existing project's repository. For an existing
+project with no repository, connect it in First-run setup or call the
+owner-only `PUT /api/projects/:projectId/setup/repository` with `repo` and
+`baseBranch`. The configured host verifies the branch and the server records
+its current head before guarded reads can work. This setup record is not a
+permanent pin; the Worker still resolves the branch at run time. If outstanding
+repository operations block the change, resolve those before reconnecting.
 
 A read-only Worker can use a clean detached checkout that a trusted operator
 has already provisioned for that issue inside the runner volume. It must match
