@@ -311,7 +311,7 @@ describe("subscription preset boundaries", () => {
         },
         context,
       ),
-    ).toThrow(/reserved/);
+    ).toThrow(/reserved.*custom COW_MODELS.*environment variable.*update apiKeyEnv.*recreate/);
     expect(() =>
       modelCatalog({ x: valid }, { env: { ...context.env, ZAI_API_KEY: fixtureKey } }),
     ).toThrow(/different credentials/);

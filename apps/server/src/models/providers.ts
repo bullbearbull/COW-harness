@@ -148,7 +148,10 @@ function modelEntry(
     if (error !== undefined) throw new Error(error);
   }
   if (plan === undefined && keyEnv !== undefined && isPlanCredentialEnv(keyEnv)) {
-    throw new Error("A subscription key variable is reserved for its fixed plan preset.");
+    throw new Error(
+      "A subscription key variable is reserved for its fixed plan preset. " +
+        "For custom COW_MODELS adapters, move the credential to a different server environment variable, update apiKeyEnv, and recreate the server.",
+    );
   }
   if (plan !== undefined && !enabled.has(plan.id)) {
     return {
