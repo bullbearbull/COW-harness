@@ -216,6 +216,20 @@ describe("board HTTP API", () => {
       { projectId: s.projectId, key: "UI", name: "Interface" },
       s.meta,
     );
+    const beforeMove = s.engine.log.list().length;
+    const blocked = await checked(s.request, path, "PATCH", 400, { teamId: other.id });
+    expect(await blocked.json()).toEqual({
+      error: {
+        code: "invalid_input",
+        message: `Remove labels from other teams before moving the issue: ${label.id}.`,
+        retryable: false,
+      },
+    });
+    expect(s.engine.log.list()).toHaveLength(beforeMove);
+    const cleared = await written(s, `${path}/labels`, "PUT", 200, "issue.labels_set", {
+      labelIds: [],
+    });
+    expect(await cleared.json()).toEqual({ labels: [] });
     const moved = await written(s, path, "PATCH", 200, "issue.updated", { teamId: other.id });
     const target = s.board.statusOfType(s.projectId, "unstarted", other.id);
     expect(await moved.json()).toMatchObject({
