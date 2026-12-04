@@ -451,6 +451,31 @@ describe("worker_call", () => {
     const [session] = s.engine.board.listSessions(issueId);
     expect(session?.state).toBe("error");
   });
+
+  it("keeps the issue unchanged when a keyed call cannot create its session", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const issueId = await newIssue(s, call);
+    const before = s.engine.board.getIssue(issueId);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(s.engine.board, "createSession").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    const error = await fails(s, call, "worker_call", {
+      issueId,
+      workerId: s.workerId,
+      directive,
+      reason: "It writes code.",
+      idempotencyKey: "call-coder",
+    });
+    expect(error.code).toBe("upstream");
+    expect(s.engine.board.getIssue(issueId)).toEqual(before);
+    expect(s.engine.board.listComments(issueId)).toEqual([]);
+    expect(s.workers.started).toEqual([]);
+    expect(s.engine.board.findIdempotent(call.agent.id, "worker_call", "call-coder")).toBe(
+      undefined,
+    );
+  });
 });
 
 describe("pr_open", () => {

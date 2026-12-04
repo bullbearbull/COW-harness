@@ -27,10 +27,14 @@ export interface ToolCall {
   callEventId: string;
 }
 
+/** A handler that waits on a port (a Worker, the repository host) is declared `async`. */
 export type ToolHandler<K extends ToolName> = (
   input: ToolInputs[K],
   call: ToolCall,
 ) => unknown | Promise<unknown>;
+
+/** Tells an `async` handler apart before it runs (see `ToolRunner#execute`). */
+const AsyncFunction = (async () => undefined).constructor;
 
 export type ToolHandlers = { [K in ToolName]?: ToolHandler<K> };
 
@@ -151,15 +155,13 @@ export class ToolRunner {
       this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
       return data;
     };
-    // A handler that finishes without waiting commits its board writes and the
-    // replay record in one transaction, so a crash cannot keep one without the
-    // other. A handler that waits on a port (a Worker, the repository host)
-    // cannot hold a transaction open; its record is saved once it returns.
-    const immediate = this.#log.transaction(() => {
-      const result = handler(input, call);
-      return result instanceof Promise ? { later: result } : { now: save(result) };
-    });
-    return "now" in immediate ? immediate.now : save(await immediate.later);
+    // A handler that waits on a port cannot hold a transaction open. It runs
+    // outside one, so that each of its own transactions still rolls back on
+    // its own, and its record is saved once it returns. Any other handler
+    // commits its board writes and the replay record in one transaction, so a
+    // crash cannot keep one without the other.
+    if (handler instanceof AsyncFunction) return save(await handler(input, call));
+    return this.#log.transaction(() => save(handler(input, call)));
   }
 }
 
