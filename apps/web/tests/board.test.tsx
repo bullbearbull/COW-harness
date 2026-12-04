@@ -85,7 +85,19 @@ const session: BoardSession = {
   state: "active",
   createdAt: TS,
 };
-const activity: BoardActivity = { id: "activity-first", type: "thought", body: "Drafting first." };
+const activity: BoardActivity = {
+  id: "activity-first",
+  sessionId: session.id,
+  authorId: ACTOR,
+  type: "thought",
+  body: "Drafting first.",
+};
+const firstPrompt: BoardActivity = {
+  ...activity,
+  id: "activity-prompt",
+  type: "prompt",
+  body: "Use the configured credential <SECRET> for the draft.",
+};
 
 function withPage<T, C = null>(name: string, rows: T[], nextCursor: C | null = null) {
   return Response.json({ [name]: rows, nextCursor });
@@ -95,9 +107,13 @@ function fakeBoardServer() {
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let currentIssue = { ...issue };
   let currentLink = { ...link };
+  let issueCursor: number | string = 2;
+  let commentCursorVersion = 1;
+  const commentCursor = (id: string) => `page +/=${commentCursorVersion}:${id}`;
   const comments = [
     firstComment,
     { ...firstComment, id: "comment-mention", body: "The mention is on the second page." },
+    { ...firstComment, id: "comment-final", body: "A third comment." },
   ];
   let decision = { ...DECISION };
   let serial = 10;
@@ -117,6 +133,14 @@ function fakeBoardServer() {
       );
     }
     if (path === `/api/projects/${PROJECT}/threads`) return Response.json({ threads: [] });
+    for (const [endpoint, key] of [
+      ["models", "models"],
+      ["model-assignments", "assignments"],
+      ["model-groups", "groups"],
+      ["provider-accounts", "accounts"],
+    ] as const) {
+      if (path === `/api/projects/${PROJECT}/${endpoint}`) return Response.json({ [key]: [] });
+    }
     if (path === `/api/projects/${PROJECT}/teams`) {
       return more ? withPage("teams", [teams[1]]) : withPage("teams", [teams[0]], "team-design");
     }
@@ -141,7 +165,13 @@ function fakeBoardServer() {
       }
       if (query.get("teamId") === "team-studio") return withPage("issues", []);
       if (query.get("labelIds") === "label-research") return withPage("issues", [second]);
-      return more ? withPage("issues", [second]) : withPage("issues", [currentIssue], 2);
+      if (more && query.get("cursor") !== String(issueCursor)) {
+        return Response.json(
+          { error: { message: "Expected the server cursor." } },
+          { status: 400 },
+        );
+      }
+      return more ? withPage("issues", [second]) : withPage("issues", [currentIssue], issueCursor);
     }
     if (path === `/api/issues/${issue.id}`) return Response.json({ issue: currentIssue });
     if (path === `/api/issues/${second.id}`) return Response.json({ issue: second });
@@ -153,12 +183,20 @@ function fakeBoardServer() {
         return Response.json({ comment: saved }, { status: 201 });
       }
       const cursor = query.get("cursor");
-      const page = cursor === null ? 0 : comments.findIndex((comment) => comment.id === cursor) + 1;
+      const page =
+        cursor === null
+          ? 0
+          : comments.findIndex((comment) => commentCursor(comment.id) === cursor) + 1;
+      if (page === 0 && cursor !== null)
+        return Response.json(
+          { error: { message: "Expected the current cursor." } },
+          { status: 400 },
+        );
       const entry = comments[page];
       return withPage(
         "comments",
         entry ? [entry] : [],
-        comments[page + 1] && entry ? entry.id : null,
+        comments[page + 1] && entry ? commentCursor(entry.id) : null,
       );
     }
     if (path === `/api/issues/${second.id}/comments`) return withPage("comments", []);
@@ -182,7 +220,7 @@ function fakeBoardServer() {
     if (path.endsWith("/sessions"))
       return withPage("sessions", path.includes(issue.id) ? [session] : []);
     if (path === `/api/sessions/${session.id}/activities`)
-      return withPage("activities", [activity]);
+      return withPage("activities", [firstPrompt, activity]);
     if (path === `/api/threads/${THREAD}`) {
       return Response.json({ decisions: [decision], messages: [] } satisfies Omit<
         ThreadDetail,
@@ -205,6 +243,17 @@ function fakeBoardServer() {
   return {
     fetchImpl,
     requests: () => fetchImpl.mock.calls.map(([path]) => String(path)),
+    commentCursor,
+    setIssueCursor(cursor: number | string) {
+      issueCursor = cursor;
+    },
+    moveMentionToFirstPage() {
+      const mentionIndex = comments.findIndex(({ id }) => id === "comment-mention");
+      const [mention] = comments.splice(mentionIndex, 1);
+      if (mention === undefined) throw new Error("Missing mention.");
+      comments.unshift({ ...mention, body: "The mention moved to page one." });
+      commentCursorVersion++;
+    },
     editIssue(changed: Partial<BoardIssue>) {
       currentIssue = { ...currentIssue, ...changed };
     },
@@ -305,6 +354,11 @@ describe("web project board", () => {
     const sessions = screen.getByRole("region", { name: "Session timeline" });
     await user.click(within(sessions).getByText(/worker: active/));
     expect(await screen.findByText("Drafting first.")).toBeTruthy();
+    const prompt = within(sessions).getByText(firstPrompt.body);
+    const timeline = prompt.closest("ol");
+    if (timeline === null) throw new Error("Missing activity timeline.");
+    expect(prompt.closest("li")).toBe(within(timeline).getAllByRole("listitem")[0]);
+    expect(within(timeline).queryByText(/Write one concise draft/)).toBeNull();
 
     await user.type(screen.getByLabelText("Issue comment"), "Ready to review.");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -334,7 +388,8 @@ describe("web project board", () => {
     await user.click(await screen.findByRole("button", { name: "Open mentioned comment" }));
     expect(await screen.findByText("Mentioned comment.")).toBeTruthy();
     expect(screen.getByText("The mention is on the second page.")).toBeTruthy();
-    expect(server.requests()).toContain(`/api/issues/${issue.id}/comments?cursor=comment-first`);
+    const query = new URLSearchParams({ cursor: server.commentCursor("comment-first") });
+    expect(server.requests()).toContain(`/api/issues/${issue.id}/comments?${query}`);
     await user.click(screen.getByRole("button", { name: "Back to inbox" }));
     await user.click(await screen.findByRole("button", { name: "Open mentioned issue" }));
     expect(await screen.findByText("This issue is not in a thread.")).toBeTruthy();
@@ -377,11 +432,60 @@ describe("web project board", () => {
     expect(screen.getByRole("button", { name: /Review the outline/ })).toBeTruthy();
 
     server.failIssues(false);
+    const cursor = "opaque issue page +/=:2";
+    server.setIssueCursor(cursor);
     server.editIssue({ title: "Refreshed draft" });
     await user.click(screen.getByRole("button", { name: "Refresh issues" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(screen.getByRole("button", { name: /Refreshed draft/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Review the outline/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Write the first draft/ })).toBeNull();
+    const query = new URLSearchParams({ cursor });
+    expect(server.requests()).toContain(`/api/projects/${PROJECT}/issues?${query}`);
     expect(screen.queryByRole("button", { name: "Load more issues" })).toBeNull();
+  });
+
+  it("keeps pages expanded by a mention after reloading from fresh cursors", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await user.click(screen.getByRole("button", { name: "Inbox" }));
+    await user.click(await screen.findByRole("button", { name: "Open mentioned comment" }));
+    expect(await screen.findByText("The mention is on the second page.")).toBeTruthy();
+    expect(screen.getByText("Start with the draft.")).toBeTruthy();
+    expect(screen.queryByText("A third comment.")).toBeNull();
+    await act(async () => {
+      server.moveMentionToFirstPage();
+      server.emit("comment.edited");
+    });
+    expect(await screen.findByText("The mention moved to page one.")).toBeTruthy();
+    expect(screen.getByText("Start with the draft.")).toBeTruthy();
+    expect(screen.queryByText("The mention is on the second page.")).toBeNull();
+    expect(screen.queryByText("A third comment.")).toBeNull();
+    const query = new URLSearchParams({ cursor: server.commentCursor("comment-mention") });
+    expect(server.requests()).toContain(`/api/issues/${issue.id}/comments?${query}`);
+  });
+
+  it("keeps Board, Models, and Project chat navigation independent", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    const board = screen.getByRole("button", { name: "Board" });
+    const models = screen.getByRole("button", { name: "Models" });
+    const chat = screen.getByRole("button", { name: "Project chat" });
+    await screen.findByRole("button", { name: /Write the first draft/ });
+    expect(board.getAttribute("aria-pressed")).toBe("true");
+
+    await user.click(models);
+    expect(await screen.findByRole("heading", { name: "Assignments" })).toBeTruthy();
+    expect(board.getAttribute("aria-pressed")).toBe("false");
+    expect(models.getAttribute("aria-pressed")).toBe("true");
+
+    await user.click(board);
+    expect(await screen.findByRole("button", { name: /Write the first draft/ })).toBeTruthy();
+    expect(models.getAttribute("aria-pressed")).toBe("false");
+
+    await user.click(chat);
+    expect(chat.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("region", { name: "Project board" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Assignments" })).toBeNull();
   });
 });

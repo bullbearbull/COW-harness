@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { BoardClient, BoardIssue, BoardStatus, BoardTeam } from "../api/board";
+import type { BoardClient, BoardIssue, BoardStatus, BoardTeam, Cursor } from "../api/board";
 import { useBoardPages } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { IssueDetail } from "./IssueDetail";
@@ -197,7 +197,7 @@ function IssueResults({
 }: BoardProps & Pick<IssuesProps, "filters" | "layout" | "onIssue"> & { teams: BoardTeam[] }) {
   const { team, label } = filters;
   const load = useCallback(
-    (cursor: number | undefined, signal: AbortSignal) =>
+    (cursor: Cursor | undefined, signal: AbortSignal) =>
       api.listIssues(
         {
           ...(team === "" ? {} : { teamId: team }),

@@ -161,11 +161,17 @@ function ActivityList({ api, revision, id }: IssueProps) {
         {activities.data?.rows.map((row) => (
           <li key={row.id}>
             <strong>{row.type}</strong>
-            {row.action && <p>{row.action}</p>}
-            {row.parameter && <p>{row.parameter}</p>}
-            {row.result && <p>{row.result}</p>}
-            {row.body !== undefined && row.body !== null && (
-              <p>{typeof row.body === "string" ? row.body : JSON.stringify(row.body)}</p>
+            {row.type === "action" ? (
+              <>
+                <p>{row.action}</p>
+                {row.parameter && <p>{row.parameter}</p>}
+                {row.result && <p>{row.result}</p>}
+              </>
+            ) : row.type === "response" ? (
+              <p>{JSON.stringify(row.body)}</p>
+            ) : (
+              // Render the prompt as supplied by the server; never substitute the issue body.
+              typeof row.body === "string" && <p>{row.body}</p>
             )}
           </li>
         ))}

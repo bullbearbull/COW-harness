@@ -88,7 +88,13 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
 ) {
   const minimum = useRef(1);
   const load = useCallback(
-    (signal: AbortSignal) => readPages(loadPage, signal, all ? Infinity : minimum.current, seek),
+    async (signal: AbortSignal) => {
+      const page = await readPages(loadPage, signal, all ? Infinity : minimum.current, seek);
+      signal.throwIfAborted();
+      // Seeking a comment can also expand the visible window before the user presses Load more.
+      minimum.current = Math.max(minimum.current, page.pages);
+      return page;
+    },
     [all, loadPage, seek],
   );
   const read = useBoardRead(load, revision);
@@ -96,7 +102,7 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
     ...read,
     more() {
       if (read.loading || !read.data || read.data.nextCursor === null) return;
-      minimum.current = read.data.pages + 1;
+      minimum.current = Math.max(minimum.current, read.data.pages + 1);
       read.reload();
     },
   };

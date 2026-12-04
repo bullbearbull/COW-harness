@@ -1,6 +1,8 @@
+import type { Activity } from "@cow-harness/protocol";
 import { ApiClient, projectPath } from "./client";
 
-export type Cursor = number | string;
+/** An opaque server token; current issue lists may still return a JSON number. */
+export type Cursor = string | number;
 export interface BoardPage<Row, C extends Cursor> {
   rows: Row[];
   nextCursor: C | null;
@@ -38,6 +40,27 @@ export interface BoardIssue {
   threadId: string | null;
 }
 
+interface BoardIssueResponse {
+  issue: BoardIssue;
+}
+
+interface DispatchError {
+  code: "upstream" | "timeout" | "not_found";
+  message: string;
+}
+
+export type BoardDispatch =
+  | { status: "started" | "prompted" | "pending"; sessionId: string }
+  /** The gateway confirmed it rejected the operation. */
+  | { status: "failed"; sessionId: string; error: DispatchError }
+  /** Delivery was inconclusive. It must not be treated as a rejection or retried automatically. */
+  | { status: "unknown"; sessionId: string; error: DispatchError };
+
+/** Issue create/update only. Reading the issue or writing comments never returns dispatch. */
+export interface BoardIssueWriteResponse extends BoardIssueResponse {
+  dispatch?: BoardDispatch;
+}
+
 export interface BoardComment {
   id: string;
   parentId: string | null;
@@ -56,14 +79,7 @@ export interface BoardSession {
   createdAt: string;
 }
 
-export interface BoardActivity {
-  id: string;
-  type: string;
-  body?: unknown;
-  action?: string;
-  parameter?: string;
-  result?: string;
-}
+export type BoardActivity = Activity;
 
 export interface BoardLink {
   id: string;
@@ -109,11 +125,11 @@ export class BoardClient extends ApiClient {
     );
   }
 
-  listIssues({ teamId, labelIds }: IssueFilters, cursor?: number, signal?: AbortSignal) {
+  listIssues({ teamId, labelIds }: IssueFilters, cursor?: Cursor, signal?: AbortSignal) {
     const query = new URLSearchParams();
     if (teamId !== undefined) query.set("teamId", teamId);
     for (const labelId of labelIds ?? []) query.append("labelIds", labelId);
-    return this.page<BoardIssue, number, "issues">(
+    return this.page<BoardIssue, Cursor, "issues">(
       `${projectPath(this.connection)}/issues`,
       "issues",
       cursor,
@@ -123,7 +139,7 @@ export class BoardClient extends ApiClient {
   }
 
   async getIssue(id: string, signal?: AbortSignal) {
-    const result = await this.request<{ issue: BoardIssue }>(issuePath(id), undefined, signal);
+    const result = await this.request<BoardIssueResponse>(issuePath(id), undefined, signal);
     return result.issue;
   }
 
