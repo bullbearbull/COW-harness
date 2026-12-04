@@ -5,32 +5,69 @@ import type { GroupInput, ModelGroup } from "../../api/models";
 import { errorMessage } from "../MessageForm";
 import { TARGETS } from "./Inputs";
 
+interface UnconfirmedCreate {
+  name: string;
+  existing: ReadonlySet<string>;
+}
+
+function foundCreatedGroup(groups: readonly ModelGroup[], pending: UnconfirmedCreate): boolean {
+  return groups.some(
+    ({ builtIn, id, name }) => !builtIn && name === pending.name && !pending.existing.has(id),
+  );
+}
+
 export function Groups({
   groups,
   api,
+  reloadGroups,
   onSave,
   onDelete,
 }: {
   groups: ModelGroup[];
   api: ApiClient;
+  reloadGroups: () => Promise<ModelGroup[]>;
   onSave: (group: ModelGroup) => void;
   onDelete: (id: string) => void;
 }) {
   const [edited, setEdited] = useState<ModelGroup | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedCreate | null>(null);
 
   async function save(input: GroupInput) {
     if (busy) return false;
     setBusy(true);
     setError("");
+    let currentGroups = groups;
+    let sent: UnconfirmedCreate | null = null;
     try {
-      onSave(
-        edited === null ? await api.createGroup(input) : await api.updateGroup(edited.id, input),
-      );
+      if (edited === null && unconfirmed !== null) {
+        // A previous response and its follow-up read failed. Do not retry the
+        // write until a fresh read tells us whether it already took effect.
+        currentGroups = await reloadGroups();
+        setUnconfirmed(null);
+        if (input.name === unconfirmed.name && foundCreatedGroup(currentGroups, unconfirmed)) {
+          return true;
+        }
+      }
+      if (edited === null) {
+        sent = { name: input.name, existing: new Set(currentGroups.map(({ id }) => id)) };
+        onSave(await api.createGroup(input));
+      } else {
+        onSave(await api.updateGroup(edited.id, input));
+      }
       setEdited(null);
       return true;
     } catch (failure) {
+      if (sent !== null) {
+        try {
+          if (foundCreatedGroup(await reloadGroups(), sent)) return true;
+        } catch {
+          setUnconfirmed(sent);
+          setError("Group creation could not be verified. Retry will check before sending again.");
+          return false;
+        }
+      }
       setError(errorMessage(failure));
       return false;
     } finally {

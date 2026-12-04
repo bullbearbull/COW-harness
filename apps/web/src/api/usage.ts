@@ -31,3 +31,23 @@ export function addTurn(
     errors: (previous?.errors ?? 0) + Number(failed),
   });
 }
+
+const RECENT_TURN_LIMIT = 256;
+
+/**
+ * The server resumes strictly after Last-Event-ID. This fixed-size window
+ * ignores additional nearby transport replays without assuming event IDs
+ * sort across server process restarts.
+ */
+export function recentTurnIds(): (id: string) => boolean {
+  const seen = new Set<string>();
+  return (id) => {
+    if (seen.has(id)) return false;
+    if (seen.size === RECENT_TURN_LIMIT) {
+      const oldest = seen.values().next();
+      if (!oldest.done) seen.delete(oldest.value);
+    }
+    seen.add(id);
+    return true;
+  };
+}
