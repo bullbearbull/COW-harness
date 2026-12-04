@@ -285,10 +285,14 @@ describe("first-run API", () => {
 
   it("reports the first incomplete step, updates status, and preserves unrelated project settings", async () => {
     const probe = vi.fn(async () => "a".repeat(40));
-    const s = fixture({
-      branchHead: probe,
-      credentialStatus: () => [{ envName: "DEMO_KEY", present: true }],
-    });
+    const model = scriptedModel([]).model;
+    const s = fixture(
+      {
+        branchHead: probe,
+        credentialStatus: () => [{ envName: "DEMO_KEY", present: true }],
+      },
+      { models: { coordinator: { model }, orchestrator: { model } } },
+    );
     const project = s.engine.createProject({
       key: "DEMO",
       name: "Demo",
