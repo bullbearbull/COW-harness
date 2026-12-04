@@ -156,27 +156,73 @@ interface WorkspaceInspection {
   readIdentity(pid: number): Promise<LinuxProcess | undefined>;
 }
 
-class CwdObservationChanged extends Error {}
+class CwdObservationChanged extends Error {
+  constructor(
+    readonly paths: ReadonlySet<string>,
+    readonly identities: readonly DirectoryIdentity[],
+  ) {
+    super("The process cwd observations did not agree.");
+  }
+}
+
+const statCwdDirectory = (directory: string): Promise<DirectoryIdentity> =>
+  stat(directory, { bigint: true });
+
+async function cwdPathMatches(
+  directory: string,
+  identity: DirectoryIdentity,
+  lookup: (candidate: string) => Promise<DirectoryIdentity>,
+): Promise<boolean> {
+  const suffix = " (deleted)";
+  const candidatePaths = directory.endsWith(suffix)
+    ? [directory, directory.slice(0, -suffix.length)]
+    : [directory];
+  for (const candidate of candidatePaths) {
+    try {
+      // If the literal path exists, it is authoritative, not its stripped name.
+      return sameDirectory(await lookup(candidate), identity);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") return false;
+    }
+  }
+  return false;
+}
 
 export async function readStableCwd(
   readDirectory: () => Promise<string>,
   readIdentity: () => Promise<DirectoryIdentity | undefined>,
+  lookup: (candidate: string) => Promise<DirectoryIdentity> = statCwdDirectory,
 ): Promise<ObservedCwd> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  const paths = new Set<string>();
+  const identities: DirectoryIdentity[] = [];
+  const observePath = async () => {
     const directory = await readDirectory();
+    paths.add(directory);
+    return directory;
+  };
+  const observeIdentity = async () => {
     const identity = await readIdentity();
-    if ((await readDirectory()) !== directory) continue;
-    const repeated = await readIdentity();
+    if (identity !== undefined) identities.push(identity);
+    return identity;
+  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const directory = await observePath();
+    const identity = await observeIdentity();
+    if ((await observePath()) !== directory) continue;
+    const repeated = await observeIdentity();
+    if ((await observePath()) !== directory) continue;
+    if (identity === undefined && repeated === undefined) return { directory, identity };
     if (
-      (await readDirectory()) === directory &&
-      (identity === undefined
-        ? repeated === undefined
-        : repeated !== undefined && sameDirectory(identity, repeated))
+      identity !== undefined &&
+      repeated !== undefined &&
+      sameDirectory(identity, repeated) &&
+      (await cwdPathMatches(directory, identity, lookup)) &&
+      (await observePath()) === directory
     ) {
       return { directory, identity };
     }
   }
-  throw new CwdObservationChanged();
+  throw new CwdObservationChanged(paths, identities);
 }
 
 async function readCwd(pid: number): Promise<ObservedCwd> {
@@ -622,6 +668,7 @@ export class ProcessTracker {
       return this.findWorkspace(
         workspace,
         resolved ?? workspace,
+        inspected,
         table,
         protect,
         tracked,
@@ -687,6 +734,7 @@ export class ProcessTracker {
   private async findWorkspace(
     workspace: string,
     physical: string,
+    workspaceIdentity: DirectoryIdentity | undefined,
     table: Map<number, LinuxProcess>,
     protectedIds: Set<number>,
     tracked: ReadonlyMap<number, string | undefined>,
@@ -763,12 +811,30 @@ export class ProcessTracker {
           observed = await this.inspection.readCwd(item.pid);
         } catch (error) {
           if (error instanceof CwdObservationChanged) {
-            // An incoherent observation is not just an unreadable cwd: do not
-            // fall back to markers or signal based on a potentially mixed pair.
-            await this.inspectLive(item, async () => {
-              throw error;
-            });
-            continue;
+            const couldBelong =
+              recordedGroup ||
+              pending ||
+              knownHere ||
+              [...error.paths].some((directory) => inWorkspacePath(physical, directory)) ||
+              (workspaceIdentity !== undefined &&
+                error.identities.some((identity) => sameDirectory(identity, workspaceIdentity)));
+            if (!couldBelong) continue;
+            // An incoherent observation is not merely an unreadable cwd: do not
+            // fall back to markers or send a signal from a potentially mixed pair.
+            let current: LinuxProcess | undefined;
+            try {
+              current = await this.inspection.readIdentity(item.pid);
+            } catch (recheck) {
+              if (hasExited(recheck)) continue;
+              throw verificationError();
+            }
+            if (current !== undefined && (current.start !== item.start || !stillRunning(current)))
+              continue;
+            unresolvedCwd.set(item.pid, item.start);
+            throw new RunnerError(
+              "upstream",
+              "Workspace cwd could not be verified because a possible member's path and identity disagree.",
+            );
           }
           if (foreign) continue;
           if (!pending && !recordedGroup && !trackedLineage && !unverified.has(item.pid)) {
@@ -925,11 +991,34 @@ export class ProcessTracker {
     admission.closed = true;
     const { confirmed } = admission;
     const observe = () => this.find(undefined, worktree, admission);
-    await this.stopSelection(observe, 5000, confirmed, (item) => {
-      if (this.isForeignGroup(workspace, item.pgrp)) throw foreignWorkspaceGroup();
-    });
-    if ((await observe()).pids.length > 0) {
-      throw new RunnerError("upstream", "Some processes of the workspace did not stop.");
+    let signalDelivered = false;
+    try {
+      await this.stopSelection(
+        observe,
+        5000,
+        confirmed,
+        (item) => {
+          if (this.isForeignGroup(workspace, item.pgrp)) throw foreignWorkspaceGroup();
+        },
+        () => {
+          signalDelivered = true;
+        },
+      );
+      if ((await observe()).pids.length > 0) {
+        throw new RunnerError("upstream", "Some processes of the workspace did not stop.");
+      }
+    } catch (error) {
+      if (!signalDelivered) throw error;
+      if (error instanceof RunnerError) {
+        throw new RunnerError(
+          error.error.code,
+          `${error.error.message} Workspace commands remain blocked until cleanup is verified.`,
+        );
+      }
+      throw new RunnerError(
+        "upstream",
+        "Workspace cleanup could not be verified. Workspace commands remain blocked until cleanup is verified.",
+      );
     }
     for (const [session, owner] of this.workspaceOwners) {
       if (owner === workspace) {
@@ -954,6 +1043,7 @@ export class ProcessTracker {
     grace: number,
     confirmed: Map<number, string>,
     beforeSignal?: (item: LinuxProcess) => void,
+    afterSignal?: () => void,
   ): Promise<{ stopped: number }> {
     const stopped = new Set<number>();
     const terms = new Set<string>();
@@ -998,7 +1088,10 @@ export class ProcessTracker {
         },
         (target) => {
           const delivered = this.operations.signal(target, value);
-          if (delivered && target < 0 && value === "SIGTERM") signaledGroups.add(-target);
+          if (delivered) {
+            afterSignal?.();
+            if (target < 0 && value === "SIGTERM") signaledGroups.add(-target);
+          }
           return delivered;
         },
       );

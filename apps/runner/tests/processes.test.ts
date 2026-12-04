@@ -524,6 +524,7 @@ it("retries cwd observations when either the path or its inode changes", async (
     "/work/b",
     "/work/b",
     "/work/b",
+    "/work/b",
   ];
   const identities = [right, left, right, right, right];
   const readDirectory = vi.fn(async () => {
@@ -532,12 +533,54 @@ it("retries cwd observations when either the path or its inode changes", async (
     return observed;
   });
   const readIdentity = vi.fn(async () => identities.shift());
-  await expect(readStableCwd(readDirectory, readIdentity)).resolves.toEqual({
+  await expect(readStableCwd(readDirectory, readIdentity, async () => right)).resolves.toEqual({
     directory: "/work/b",
     identity: right,
   });
-  expect(readDirectory).toHaveBeenCalledTimes(8);
+  expect(readDirectory).toHaveBeenCalledTimes(9);
   expect(readIdentity).toHaveBeenCalledTimes(5);
+});
+
+it("does not count a mixed cwd sample as occupancy of a workspace", async () => {
+  const literal = { dev: 1n, ino: 2n };
+  const unrelated = { dev: 1n, ino: 3n };
+  const lookup = vi.fn(async (_candidate: string) => literal);
+  await expect(
+    readStableCwd(
+      async () => "/workspace (deleted)",
+      async () => unrelated,
+      lookup,
+    ),
+  ).rejects.toThrow(/observations did not agree/);
+  expect(lookup.mock.calls).toEqual(Array.from({ length: 3 }, () => ["/workspace (deleted)"]));
+});
+
+it("ignores an unrelated live process with exclusively outside unstable observations", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const unrelated = syntheticProcess(2_200_076, "16");
+  const identity = (pid: number) => (pid === unrelated.pid ? unrelated : undefined);
+  const readEnvironment = vi.fn(async () => "");
+  const signal = vi.fn(() => true);
+  let reads = 0;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => new Map([[unrelated.pid, unrelated]]),
+      readEnvironment,
+      readCwd: async () =>
+        readStableCwd(
+          async () => (++reads % 2 ? "/outside/a" : "/outside/b"),
+          async () => ({ dev: -1n, ino: 3n }),
+        ),
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    { readIdentity: identity, signal },
+  );
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
+  expect(reads).toBeGreaterThanOrEqual(6);
+  expect(readEnvironment).not.toHaveBeenCalled();
+  expect(signal).not.toHaveBeenCalled();
 });
 
 it("refuses workspace removal before environment reads or signals when cwd never stabilizes", async () => {
@@ -570,6 +613,38 @@ it("refuses workspace removal before environment reads or signals when cwd never
   expect(readUid).not.toHaveBeenCalled();
   expect(readEnvironment).not.toHaveBeenCalled();
   expect(signal).not.toHaveBeenCalled();
+});
+
+it("explains why workspace command admission stays closed after a failed post-signal rescan", async () => {
+  if (process.platform !== "linux") return;
+  const { work } = await temp();
+  const member = syntheticProcess(2_200_077, "17");
+  const identity = (pid: number) => (pid === member.pid ? member : undefined);
+  let signaled = false;
+  const tracker = new ProcessTracker(
+    {
+      table: async () => {
+        if (signaled) throw new Error("Synthetic rescan failure.");
+        return new Map([[member.pid, member]]);
+      },
+      readEnvironment: async () => "",
+      readCwd: async () => ({ directory: work, identity: await stat(work, { bigint: true }) }),
+      readUid: async () => runnerUid(),
+      readIdentity: async (pid) => identity(pid),
+    },
+    {
+      readIdentity: identity,
+      signal: () => {
+        signaled = true;
+        return true;
+      },
+    },
+  );
+  await expect(tracker.stopWorkspace(work)).rejects.toMatchObject({
+    error: { code: "upstream", message: expect.stringContaining("commands remain blocked") },
+  });
+  expect(signaled).toBe(true);
+  expect(() => tracker.requireWorkspaceAdmission(work)).toThrow("stopping its commands");
 });
 
 it("retains a verified marker identity after its cwd moves outside", async () => {
