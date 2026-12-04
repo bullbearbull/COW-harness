@@ -52,11 +52,23 @@ export class WorkerPromptRejected extends ToolFailure {
 }
 
 export interface WorkerGateway {
+  /** Start evidence is durable before this in-process gateway touches a workspace. */
+  durableStartEvents?: true;
+  /** Only the in-process borrowed read runtime may record this restart proof. */
+  ephemeralReadRuntime?: true;
+  /** Synchronous deployment capability check before reserving a new session. */
+  requireStart?(writes: boolean): void;
   /** Omitted by adapters that are ready for their whole lifetime. */
   isReady?(): boolean;
   onReady?(listener: () => void): () => void;
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string, options?: { requireRuntime?: boolean }): Promise<void>;
+  cancel?(sessionId: string, reason: string): Promise<void>;
+  checks?(input: {
+    repo: string;
+    ref: string;
+    profile: string;
+  }): Promise<{ checks: { exitCode: number; outputTail: string }[] }>;
 }
 
 export type {

@@ -25,14 +25,18 @@ RUN apt-get update \
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/server/package.json ./apps/server/package.json
+COPY apps/runner/package.json ./apps/runner/package.json
+COPY packages/repo-host/package.json ./packages/repo-host/package.json
 COPY packages/policy/package.json ./packages/policy/package.json
 COPY packages/protocol/package.json ./packages/protocol/package.json
 
 RUN npm_config_build_from_source=true npm_config_nodedir=/usr/local \
-    pnpm --filter @cow-harness/server... install --prod --frozen-lockfile \
+    pnpm --filter @cow-harness/server... --filter @cow-harness/repo-host... install --prod --frozen-lockfile \
       --allow-build=better-sqlite3
 
 COPY apps/server/src ./apps/server/src
+COPY apps/runner/src ./apps/runner/src
+COPY packages/repo-host/src ./packages/repo-host/src
 COPY packages/policy/src ./packages/policy/src
 COPY packages/protocol/src ./packages/protocol/src
 
@@ -42,7 +46,11 @@ ENV NODE_ENV=production \
     COREPACK_HOME=/opt/corepack \
     COREPACK_ENABLE_NETWORK=0
 
-RUN corepack enable && install -d -o node -g node /data
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && corepack enable \
+    && install -d -o node -g node /data
 COPY --from=build /opt/corepack /opt/corepack
 COPY --from=build /app /app
 COPY --from=web-build /app/apps/web/dist /app/apps/web/dist

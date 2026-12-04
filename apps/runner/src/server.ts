@@ -10,12 +10,13 @@ import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "
 import { GUARDED_PREPARE, GUARDED_REMOVE, isRunnerSessionId } from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
-import type { Workspaces } from "./workspaces.js";
+import { validateSha, type Workspaces } from "./workspaces.js";
 
 export interface RunnerHandlerOptions {
   workspaces: Workspaces;
   tracker: ProcessTracker;
   token: string;
+  readToken?: string;
   commandPath?: string;
 }
 
@@ -34,6 +35,14 @@ const TOOLS = [
 ] as const;
 export type RunnerTool = (typeof TOOLS)[number];
 const tools = new Set<string>(TOOLS);
+const readTools = new Set<RunnerTool>([
+  "read_file",
+  "list_dir",
+  "search_code",
+  "git_status",
+  "git_diff",
+  "git_log",
+]);
 
 const paths = new Set([
   "/v1/health",
@@ -154,11 +163,26 @@ export function createRunnerHandler({
   workspaces,
   tracker,
   token,
+  readToken,
   commandPath,
 }: RunnerHandlerOptions): RequestListener {
   const expectedToken = digest(token);
+  const readDigest = readToken ? digest(readToken) : undefined;
+  if (readDigest !== undefined && timingSafeEqual(expectedToken, readDigest)) {
+    throw new Error("COW_RUNNER_READ_TOKEN must differ from COW_RUNNER_TOKEN.");
+  }
   const queues = new Map<string, Promise<unknown>>();
   const removing = new Set<string>();
+  const runningChildren = new Map<string, number>();
+
+  function trackCommand(issueId: string, closed: Promise<void>) {
+    runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
+    void closed.then(() => {
+      const pending = runningChildren.get(issueId) ?? 0;
+      if (pending > 1) runningChildren.set(issueId, pending - 1);
+      else runningChildren.delete(issueId);
+    });
+  }
 
   function requireNotRemoving(issueId: string) {
     if (removing.has(issueId)) {
@@ -177,6 +201,13 @@ export function createRunnerHandler({
   async function callTool(tool: RunnerTool, issueId: string, data: Fields) {
     const session = sessionId(data.sessionId);
     const input = fields(data.input);
+    const expected = optionalString(data.expectedDetachedHead);
+    if (expected !== undefined) {
+      validateSha(expected);
+      if (!readTools.has(tool)) {
+        throw new RunnerError("forbidden", "The detached checkout only supports read tools.");
+      }
+    }
     requireNotRemoving(issueId);
     if (tool === "run_command") {
       // Serialize admission and spawn, but let removal stop a running command
@@ -195,6 +226,7 @@ export function createRunnerHandler({
             cwd: optionalString(input.cwd),
             timeoutMs: optionalNumber(input.timeoutMs),
           },
+          (closed) => trackCommand(issueId, closed),
         );
       });
       return { result: await completion };
@@ -233,24 +265,49 @@ export function createRunnerHandler({
             maxResults: optionalNumber(input.maxResults),
           });
         case "git_status":
-          return gitStatus(workspaces, issueId);
+          return gitStatus(workspaces, issueId, expected !== undefined);
         case "git_diff":
-          return gitDiff(workspaces, issueId, {
-            staged: optionalBoolean(input.staged),
-            paths: optionalStrings(input.paths),
-          });
+          return gitDiff(
+            workspaces,
+            issueId,
+            {
+              staged: optionalBoolean(input.staged),
+              paths: optionalStrings(input.paths),
+            },
+            expected !== undefined,
+          );
         case "git_commit":
           return gitCommit(workspaces, issueId, {
             message: requiredString(input.message),
             paths: optionalStrings(input.paths),
           });
         case "git_log":
-          return gitLog(workspaces, issueId, { max: optionalNumber(input.max) });
+          return gitLog(
+            workspaces,
+            issueId,
+            { max: optionalNumber(input.max) },
+            expected !== undefined,
+          );
       }
     };
     // Admitted file and Git operations finish before removal can enter this queue.
-    const result = await queue(issueId, perform);
-    return { result };
+    return queue(issueId, async () => {
+      if (expected !== undefined) {
+        if (runningChildren.has(issueId)) {
+          throw new RunnerError("conflict", "A workspace command is still running.");
+        }
+        // The check and read share admission with workspace mutations. The only
+        // supported provisioner is a trusted operator who does not edit live
+        // worktrees outside the runner's queue.
+        await tracker.requireStoppedWorkspaceGroups(workspaces.worktreePath(issueId));
+        const checkout = await workspaces.status(issueId, true);
+        if (checkout.branch !== null || checkout.head !== expected || !checkout.clean) {
+          throw new RunnerError("conflict", "The exact clean detached checkout is not available.");
+        }
+      }
+      const result = await perform();
+      return expected === undefined ? { result } : { result, detachedHead: expected };
+    });
   }
 
   async function dispatch(path: string, data: Fields, tool?: RunnerTool): Promise<unknown> {
@@ -339,11 +396,14 @@ export function createRunnerHandler({
     let status: number | undefined;
     try {
       if (path === "/v1/health" && req.method === "GET") {
-        send(res, 200, { ok: true, workspaceGenerations: true });
+        send(res, 200, { ok: true, workspaceGenerations: true, readOnlyDetachedHead: true });
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
-      if (!timingSafeEqual(digest(authorization ?? ""), expectedToken) || !authorization) {
+      const receivedToken = digest(authorization ?? "");
+      const full = timingSafeEqual(receivedToken, expectedToken);
+      const read = readDigest !== undefined && timingSafeEqual(receivedToken, readDigest);
+      if ((!full && !read) || !authorization) {
         status = 401;
         throw new RunnerError("forbidden", "The runner token is missing or invalid.");
       }
@@ -353,7 +413,14 @@ export function createRunnerHandler({
         res.setHeader("allow", path === "/v1/health" ? "GET" : "POST");
         throw new RunnerError("invalid_input", "The request method is not supported.");
       }
-      send(res, 200, await dispatch(path, await readBody(req), tool));
+      if (!full && (tool === undefined || !readTools.has(tool))) {
+        throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      const data = await readBody(req);
+      if (!full && data.expectedDetachedHead === undefined) {
+        throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      send(res, 200, await dispatch(path, data, tool));
     } catch (error) {
       const failure =
         error instanceof RunnerError

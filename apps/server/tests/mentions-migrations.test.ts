@@ -50,6 +50,31 @@ describe("merging the mentions migration history after main", () => {
     }
   });
 
+  it.each([8, 9])(
+    "integrates an unmerged lifecycle v%s DB without skipping any main schema",
+    (version) => {
+      const db = new Database(":memory:");
+      try {
+        db.exec(MIGRATIONS.slice(0, 7).join("\n"));
+        db.exec(MIGRATIONS[11] ?? "");
+        if (version === 9) db.exec(MIGRATIONS[12] ?? "");
+        db.pragma(`user_version = ${version}`);
+        migrate(db);
+        expect(db.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+        expect(db.prepare("SELECT sending_boot_id FROM board_dispatch").all()).toEqual([]);
+        const names = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .pluck()
+          .all();
+        expect(names).toEqual(
+          expect.arrayContaining(["event_decision_answer_marker", "idempotency_board_post"]),
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   it.each([
     { version: 7, branch: false },
     { version: 7, branch: true },

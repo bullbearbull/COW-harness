@@ -401,6 +401,43 @@ ALTER TABLE board_dispatch ADD COLUMN sending_boot_id TEXT;
   `
 CREATE INDEX idempotency_board_post ON idempotency(json_extract(result, '$.boardPostId'));
 `,
+  // Answers from before the durable first-call fence are ambiguous. Append
+  // audit entries inside the migration; never infer dispatch from old model turns.
+  `
+WITH answers AS MATERIALIZED (
+  SELECT thread_id, json_extract(payload, '$.body.decisionId') AS decision_id, MAX(seq) AS seq
+  FROM event WHERE type = 'message.decision.answer'
+  GROUP BY thread_id, decision_id
+), processed AS MATERIALIZED (
+  SELECT thread_id, caused_by, json_extract(payload, '$.decisionId') AS decision_id
+  FROM event WHERE type = 'decision.answer_processed'
+)
+INSERT INTO event
+  (id, project_id, thread_id, ts, type, schema_version, actor_kind, actor_id, trust, payload, caused_by)
+SELECT 'evt_0' || substr(upper(hex(randomblob(13))), 1, 25),
+       t.project_id, t.id, strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+       'decision.answer_processed', COALESCE(a.schema_version, 1),
+       CASE WHEN system.id IS NULL THEN 'coordinator' ELSE 'system' END,
+       COALESCE(system.id, p.coordinator_id), 'relay',
+       json_object('decisionId', d.id, 'reason', 'legacy_before_outbox'), a.id
+FROM decision d
+JOIN thread t ON t.id = d.thread_id
+JOIN project p ON p.id = t.project_id
+LEFT JOIN actor system ON system.kind = 'system' AND system.handle = 'engine'
+LEFT JOIN answers latest ON latest.thread_id = d.thread_id AND latest.decision_id = d.id
+LEFT JOIN event a ON a.seq = latest.seq
+LEFT JOIN (SELECT DISTINCT thread_id, caused_by FROM processed) via_answer
+  ON via_answer.thread_id = d.thread_id AND via_answer.caused_by = a.id
+LEFT JOIN (SELECT DISTINCT thread_id, decision_id FROM processed) via_decision
+  ON via_decision.thread_id = d.thread_id AND via_decision.decision_id = d.id
+WHERE (d.status = 'answered' OR d.answered_at IS NOT NULL)
+  AND via_answer.caused_by IS NULL AND via_decision.decision_id IS NULL;
+`,
+  `
+CREATE INDEX IF NOT EXISTS event_decision_answer_marker
+  ON event(project_id, thread_id, caused_by, type)
+  WHERE type IN ('decision.answer_started', 'decision.answer_processed');
+`,
   `
 CREATE TABLE IF NOT EXISTS audit_installation (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -410,7 +447,7 @@ INSERT OR IGNORE INTO audit_installation(singleton, key) VALUES (1, randomblob(3
 `,
 ];
 
-const AUDIT_RECEIPTS_VERSION = 12;
+const AUDIT_RECEIPTS_VERSION = 14;
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main
 // shipped its own v7. The published sequence remains main v7 then the old
@@ -462,6 +499,32 @@ function recoverPreMergeMentions(sqlite: Database.Database, version: number): nu
   })();
 }
 
+/**
+ * Branch-only v8/v9 already ran the old outbox data migration. Preserve its
+ * dispositions while installing main's v8–v11 schema before the relocated index.
+ */
+function recoverPreMergeLifecycle(sqlite: Database.Database, version: number): number {
+  if (version !== 8 && version !== 9) return version;
+  const hasColumn = (table: string, column: string) =>
+    (sqlite.pragma(`table_info(${table})`) as { name: string }[]).some(
+      ({ name }) => name === column,
+    );
+  if (!hasColumn("external_effect", "project_id") || hasColumn("agent_session", "last_activity_at"))
+    return version;
+  const oldIndex = (sqlite.pragma("index_list(event)") as { name: string }[]).some(
+    ({ name }) => name === "event_decision_answer_marker",
+  );
+  if ((version === 9) !== oldIndex) return version;
+  return sqlite.transaction(() => {
+    for (const sql of MIGRATIONS.slice(7, 11)) sqlite.exec(sql);
+    const answerIndex = MIGRATIONS[12];
+    if (!answerIndex) throw new Error("Missing relocated decision answer index.");
+    sqlite.exec(answerIndex);
+    sqlite.pragma("user_version = 13");
+    return 13;
+  })();
+}
+
 /** Runs the migrations that have not run yet, each in its own transaction. */
 export function migrate(sqlite: Database.Database): void {
   const current = sqlite.pragma("user_version", { simple: true }) as number;
@@ -471,7 +534,7 @@ export function migrate(sqlite: Database.Database): void {
     );
   }
   for (
-    let version = recoverPreMergeMentions(sqlite, current);
+    let version = recoverPreMergeLifecycle(sqlite, recoverPreMergeMentions(sqlite, current));
     version < MIGRATIONS.length;
     version++
   ) {

@@ -42,7 +42,7 @@ describe("ToolRunner", () => {
     expect(error.code).toBe("forbidden");
   });
 
-  it("names a protocol tool that this engine does not have yet", async () => {
+  it("clearly refuses on-demand checks without runner support", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const error = await fails(s, call, "checks_run", {
@@ -50,7 +50,10 @@ describe("ToolRunner", () => {
       ref: "main",
       profile: "default",
     });
-    expect(error.code).toBe("not_found");
+    expect(error).toMatchObject({
+      code: "upstream",
+      message: "The Worker runner does not support on-demand checks.",
+    });
   });
 
   it("checks the input and logs the call with its result", async () => {
@@ -304,7 +307,7 @@ describe("ToolRunner", () => {
           JSON.stringify({ data: { accepted: true, [FAKE_KEY]: "fixture" } }),
         );
       expect(keys()).toEqual([input.idempotencyKey]);
-      sqlite.exec("DROP TABLE audit_installation; PRAGMA user_version = 11;");
+      sqlite.exec("DROP TABLE audit_installation; PRAGMA user_version = 13;");
       sqlite
         .prepare(
           "INSERT INTO idempotency SELECT actor_id, tool, ?, input_hash, result, created_at FROM idempotency",
@@ -989,6 +992,7 @@ describe("decision cards", () => {
           board: s.engine.board,
           messages: s.engine.messages,
           assignments: s.engine.assignments,
+          modelAvailable: (name) => s.engine.connector.isAvailable(name),
           ids: s.engine.ids,
           systemActorId: s.engine.system.id,
           workers: s.workers,

@@ -1,5 +1,7 @@
 import { redactSecrets } from "@cow-harness/policy";
 
+export function maskValue(value: string): string;
+export function maskValue(value: unknown): unknown;
 export function maskValue(value: unknown): unknown {
   if (typeof value === "string") return redactSecrets(value).text;
   if (Array.isArray(value)) return value.map(maskValue);

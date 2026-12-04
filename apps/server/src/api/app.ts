@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AssignmentTarget,
   type ErrorCode,
+  IdempotencyKey,
   MessageKind,
   ModelAssignmentChange,
   Text,
@@ -15,6 +16,8 @@ import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
+import type { WebUiHealth } from "../web-static.js";
+import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { parse, readJson } from "./input.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
@@ -29,6 +32,7 @@ export interface ApiOptions {
   tokens: ApiToken[];
   /** How often an idle event stream sends a keep-alive comment. */
   keepAliveMs?: number;
+  serviceHealth?: () => { runner: RunnerHealth; web: WebUiHealth };
   setup?: SetupOptions;
 }
 
@@ -80,7 +84,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     );
   });
 
-  app.get("/api/health", (c) => c.json({ ok: true }, 200));
+  app.get("/api/health", (c) => c.json({ ok: true, ...options.serviceHealth?.() }, 200));
 
   app.use("/api/*", async (c, next) => {
     const header = c.req.header("Authorization") ?? "";
@@ -217,10 +221,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.post("/api/decisions/:decisionId/answer", async (c) => {
     const body = parse(AnswerBody, await readJson(c.req.raw));
+    const key = c.req.header("Idempotency-Key");
     const envelope = engine.answerDecision(
       c.req.param("decisionId"),
       c.get("personId"),
       body.chosen,
+      parse(IdempotencyKey.optional(), key),
     );
     return c.json({ messageId: envelope.id }, 201);
   });

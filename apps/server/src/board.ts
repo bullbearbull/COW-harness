@@ -228,7 +228,10 @@ export class Board extends BoardData {
     return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
   }
 
-  setProjectRepository(id: string, repository: { repo: string; baseBranch: string }): void {
+  setProjectRepository(
+    id: string,
+    repository: { repo: string; baseBranch: string; baseHead?: string },
+  ): void {
     this.#log.transaction(() => {
       const project = this.getProject(id);
       if (project === undefined) throw new ToolFailure("not_found", "The project was not found.");
@@ -247,7 +250,7 @@ export class Board extends BoardData {
       }
       this.#db
         .update(t.project)
-        .set({ settings: { ...project.settings, ...repository } })
+        .set({ settings: { ...project.settings, ...repository, baseHead: repository.baseHead } })
         .where(eq(t.project.id, id))
         .run();
     });
@@ -761,6 +764,7 @@ export class Board extends BoardData {
       writes: boolean;
       branch: string | null;
       state: SessionState;
+      runtime?: "ephemeral_read";
     },
     meta: ChangeMeta,
   ): SessionRow {
@@ -801,6 +805,7 @@ export class Board extends BoardData {
         state: row.state,
         writes: row.writes,
         branch: row.branch,
+        ...(input.runtime === undefined ? {} : { runtime: input.runtime }),
       });
       return row;
     });
@@ -1235,7 +1240,30 @@ export class Board extends BoardData {
     return this.#db
       .select()
       .from(t.agentSession)
-      .where(and(eq(t.agentSession.workerId, workerId), inArray(t.agentSession.state, [...states])))
+      .where(
+        and(
+          eq(t.agentSession.workerId, workerId),
+          or(
+            inArray(t.agentSession.state, [...states]),
+            and(
+              inArray(t.agentSession.state, ["error", "canceled"]),
+              eq(t.agentSession.writes, false),
+              isNull(t.agentSession.branch),
+              sql`(
+            SELECT e.type FROM event e
+            WHERE json_extract(e.payload, '$.sessionId') = agent_session.id
+              AND json_extract(e.payload, '$.issueId') = agent_session.issue_id
+              AND e.trust = 'relay'
+              AND (
+                (e.type = 'session.cleanup_failed' AND e.actor_kind = 'worker' AND e.actor_id = agent_session.worker_id)
+                OR (e.type = 'session.read_runtime_lost' AND e.actor_kind = 'system')
+              )
+            ORDER BY e.seq DESC LIMIT 1
+          ) = 'session.cleanup_failed'`,
+            ),
+          ),
+        ),
+      )
       .all().length;
   }
 
