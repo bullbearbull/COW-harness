@@ -1,10 +1,15 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LocalGitRepoHost, PullOpenNoEffectError, RepoHostError } from "../src/index.js";
+import {
+  LocalGitRepoHost,
+  MergeNoEffectError,
+  PullOpenNoEffectError,
+  RepoHostError,
+} from "../src/index.js";
 
 const invoke = promisify(execFile);
 const REPO = "owner/repository";
@@ -42,6 +47,7 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
   await git(directory, "init", "--initial-branch=main", `--object-format=${format}`, work);
   const write = (file: string, data: string) => writeFile(join(work, file), data);
   const move = (from: string, to: string) => rename(join(work, from), join(work, to));
+  const makeDir = (file: string) => mkdir(join(work, file), { recursive: true });
   async function commit(message: string) {
     await git(work, "add", "-A");
     await git(work, "commit", "-m", message);
@@ -93,6 +99,7 @@ process.exit(result.status ?? 1);
     checkout,
     write,
     move,
+    makeDir,
     commit,
     push,
     bareGit,
@@ -108,6 +115,90 @@ afterEach(async () => {
 });
 
 describe("local git repo host", () => {
+  it("keeps each patch on its exact path when a file and a directory swap shapes", async () => {
+    const f = await fixture();
+    const fileToDirectory = "profile[old]";
+    const directoryToFile = "settings";
+    await f.checkout("main");
+    await f.makeDir(directoryToFile);
+    await f.write(fileToDirectory, "Previous flat profile.\n");
+    await f.write(`${directoryToFile}/option.txt`, "Previous nested setting.\n");
+    await f.commit("Define original profile layout");
+    await f.push("main");
+    await f.checkout("cow/change");
+    await f.workGit("merge", "--no-edit", "main");
+    await f.workGit("rm", "-r", "--", fileToDirectory, directoryToFile);
+    await f.makeDir(`${fileToDirectory}/nested`);
+    await f.write(`${fileToDirectory}/nested/metadata.txt`, "New nested metadata.\n");
+    await f.write(directoryToFile, "New flat settings.\n");
+    const head = await f.commit("Reorganize local files");
+    await f.push("cow/change");
+    const { number } = await f.open();
+
+    const diff = await f.adapter.pullRequestDiff(REPO, number);
+    const rows = new Map(diff.files.map(({ path, ...row }) => [path, row]));
+    expect(diff.headSha).toBe(head);
+    expect(rows.get(fileToDirectory)).toMatchObject({
+      status: "removed",
+      additions: 0,
+      deletions: 1,
+      patch: expect.stringContaining("-Previous flat profile."),
+    });
+    expect(rows.get(fileToDirectory)?.patch).not.toContain("New nested metadata.");
+    expect(rows.get(`${fileToDirectory}/nested/metadata.txt`)?.patch).toContain(
+      "+New nested metadata.",
+    );
+    expect(rows.get(directoryToFile)).toMatchObject({
+      status: "added",
+      additions: 1,
+      deletions: 0,
+      patch: expect.stringContaining("+New flat settings."),
+    });
+    expect(rows.get(directoryToFile)?.patch).not.toContain("Previous nested setting.");
+    expect(rows.get(`${directoryToFile}/option.txt`)?.patch).toContain("-Previous nested setting.");
+  });
+
+  it.each(["other", "extra"])(
+    "keeps each identical-content patch on the complete diff's rename pair for %s",
+    async (other) => {
+      const f = await fixture();
+      await f.checkout("main");
+      await f.write("nest", "identical content\n");
+      await f.write(other, "identical content\n");
+      await f.commit("Create two matching files");
+      await f.push("main");
+      await f.checkout("cow/change");
+      await f.workGit("merge", "--no-edit", "main");
+      await f.move("nest", "rename-stash");
+      await f.makeDir("nest");
+      await f.move("rename-stash", "nest/renamed");
+      await f.move(other, "nest/extra");
+      await f.commit("Move both files under the new directory");
+      await f.push("cow/change");
+      const { number } = await f.open();
+
+      const { files } = await f.adapter.pullRequestDiff(REPO, number);
+      const renamed = files.filter(({ status }) => status === "renamed");
+      expect(renamed.map(({ path }) => path).sort()).toEqual(["nest/extra", "nest/renamed"]);
+      expect(renamed.map(({ previousPath }) => previousPath).sort()).toEqual(
+        [other, "nest"].sort(),
+      );
+      // With identical blobs, Git determines the pairs; the preview must match
+      // the unfiltered diff's previousPath and not rediscover a different pair.
+      for (const { path, previousPath, patch, additions, deletions, patchTruncated } of renamed) {
+        expect({ additions, deletions, patchTruncated }).toEqual({
+          additions: 0,
+          deletions: 0,
+          patchTruncated: false,
+        });
+        const competingPath = path === "nest/extra" ? "nest/renamed" : "nest/extra";
+        expect(patch).toContain(`diff --git a/${previousPath} b/${path}\n`);
+        expect(patch).toContain(`rename from ${previousPath}\nrename to ${path}\n`);
+        expect(patch).not.toContain(competingPath);
+      }
+    },
+  );
+
   it("reads exact branch heads and returns null for missing branches", async () => {
     const f = await fixture();
     await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
@@ -187,6 +278,31 @@ describe("local git repo host", () => {
     });
     expect(writes).not.toHaveBeenCalled();
     expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(snapshot);
+  });
+
+  it("reconciles only from the stored pull snapshot and performs no Git writes", async () => {
+    const f = await fixture();
+    const { number } = await f.open();
+    const readOnly = f.reopen();
+    const commands = vi.spyOn(readOnly as unknown as { command(): Promise<unknown> }, "command");
+    await expect(readOnly.pullRequestMergeResult(REPO, number)).resolves.toBeNull();
+    const { sha } = await f.adapter.mergePullRequest({
+      repo: REPO,
+      pr: number,
+      headSha: f.head,
+      method: "squash",
+    });
+    await expect(readOnly.pullRequestMergeResult(REPO, number)).resolves.toEqual({
+      mergeSha: sha,
+      mergedHeadSha: f.head,
+    });
+    const observed = commands.mock.calls as unknown as [string, string[]][];
+    expect(observed.map(([, args]) => args[0])).toEqual([
+      "rev-parse",
+      "cat-file",
+      "rev-parse",
+      "cat-file",
+    ]);
   });
 
   it("keeps the last readable snapshot when UTF-8 serialization exceeds the write limit", async () => {
@@ -354,6 +470,38 @@ describe("local git repo host", () => {
     },
   );
 
+  it("reports a typed no-effect conflict and can merge the same head after the base resolves it", async () => {
+    const f = await fixture();
+    await f.checkout("main");
+    await f.write("initial.txt", "A base-side edit.\n");
+    const conflictingBase = await f.commit("Edit base");
+    await f.push("main");
+    await f.checkout("cow/change");
+    await f.write("initial.txt", "A separate feature-side edit.\n");
+    const head = await f.commit("Edit feature");
+    await f.push("cow/change");
+
+    const { number } = await f.open();
+    const snapshot = await f.bareGit("rev-parse", PULLS_REF);
+    const merge = { repo: REPO, pr: number, headSha: head, method: "squash" } as const;
+    const refused = await f.adapter.mergePullRequest(merge).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(MergeNoEffectError);
+    expect(refused).toMatchObject({ outcome: "no_effect", reason: "merge_refused" });
+    expect(await f.bareGit("rev-parse", PULLS_REF)).toBe(snapshot);
+    await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(conflictingBase);
+    await expect(f.adapter.pullRequestMergeResult(REPO, number)).resolves.toBeNull();
+
+    await f.checkout("main");
+    await f.write("initial.txt", "root\n");
+    await f.commit("Resolve base conflict");
+    await f.push("main");
+    const { sha } = await f.adapter.mergePullRequest(merge);
+    await expect(f.adapter.pullRequestMergeResult(REPO, number)).resolves.toEqual({
+      mergeSha: sha,
+      mergedHeadSha: head,
+    });
+  });
+
   it("creates a squash commit with the desired tree and one parent", async () => {
     const f = await fixture();
     const opened = await f.open();
@@ -427,7 +575,7 @@ describe("local git repo host", () => {
           code: "conflict",
           message:
             moving === "head"
-              ? "The pull request head changed; nothing was merged."
+              ? "The pull request head changed during the merge attempt; its outcome could not be confirmed."
               : "The base branch moved; try again.",
         },
       });

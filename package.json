@@ -12,7 +12,9 @@
     "format": "biome format --write .",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "license:check": "node scripts/license-check.mjs"
+    "license:check": "node scripts/license-check.mjs",
+    "adapters:live": "pnpm --filter @cow-harness/server exec node --import tsx src/models/diagnostics-cli.ts live",
+    "adapters:bench": "pnpm --filter @cow-harness/server exec node --import tsx src/models/diagnostics-cli.ts bench"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
