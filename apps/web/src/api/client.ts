@@ -42,7 +42,7 @@ type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: 
 
 export class ApiClient {
   constructor(
-    private readonly connection: Connection,
+    protected readonly connection: Connection,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
 
@@ -143,7 +143,7 @@ export class ApiClient {
     return `${projectPath(this.connection)}${endpoint}`;
   }
 
-  private async request<T>(
+  protected async request<T>(
     path: string,
     body?: object,
     signal?: AbortSignal,

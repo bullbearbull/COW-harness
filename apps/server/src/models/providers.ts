@@ -2,7 +2,6 @@ import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
-import { isReservedServerSecretEnv } from "../settings.js";
 import {
   getAdapter,
   KEY_TRANSPORT_ERROR,
@@ -10,6 +9,14 @@ import {
   providerBaseURL,
 } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
+import {
+  type CredentialEnvironment,
+  credentialEnvError,
+  missingProviderKeyError,
+  readModelKey,
+} from "./credentials.js";
+import { validatePaygoConfig } from "./paygo.js";
+import { paygoModel } from "./paygo-model.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -20,11 +27,10 @@ const Price = z.strictObject({
 });
 
 const BaseURL = z.url().refine((value) => providerBaseURL(value) !== undefined);
-const RESERVED_KEY_ERROR = "apiKeyEnv must refer to a dedicated model key.";
-const ApiKeyEnv = z
-  .string()
-  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
-  .refine((name) => !isReservedServerSecretEnv(name), RESERVED_KEY_ERROR);
+const ApiKeyEnv = z.string().superRefine((name, ctx) => {
+  const error = credentialEnvError(name);
+  if (error !== undefined) ctx.addIssue({ code: "custom", message: error });
+});
 const Options = {
   baseURL: BaseURL.optional(),
   apiKeyEnv: ApiKeyEnv.optional(),
@@ -55,8 +61,14 @@ export const ModelConfig = z.union([AdapterModelConfig, LegacyModelConfig]);
 export type ModelConfig = z.infer<typeof ModelConfig>;
 export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConfig);
 
+/** Legacy generic endpoints remain local only when they have no named key. */
+export function isLocalModelConfig(config: ModelConfig): boolean {
+  if ("adapter" in config) return getAdapter(config.adapter)?.local === true;
+  return config.provider === "openai-compatible" && config.apiKeyEnv === undefined;
+}
+
 interface CatalogOptions {
-  env?: Readonly<Record<string, string | undefined>>;
+  env?: CredentialEnvironment;
   fetch?: typeof fetch;
 }
 
@@ -77,17 +89,18 @@ function modelEntry(
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
   if (adapter === undefined) throw new Error(`Model "${name}" has an unknown adapter.`);
+  validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
-  const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
+  const local = isLocalModelConfig(config);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
-  if (keyEnv !== undefined && isReservedServerSecretEnv(keyEnv)) {
-    throw new Error(RESERVED_KEY_ERROR);
+  if (keyEnv !== undefined) {
+    const error = credentialEnvError(keyEnv);
+    if (error !== undefined) throw new Error(error);
   }
-  const apiKey =
-    keyEnv !== undefined && Object.hasOwn(env, keyEnv) ? env[keyEnv]?.trim() : undefined;
+  const apiKey = readModelKey(keyEnv, env);
   if (!local && keyEnv === undefined) throw new Error(`Model "${name}" must set apiKeyEnv.`);
-  if (keyEnv !== undefined && !apiKey && (!local || config.apiKeyEnv !== undefined)) {
+  if (!local && !apiKey) {
     throw new Error(`Model "${name}" needs the environment variable ${keyEnv}.`);
   }
 
@@ -97,21 +110,48 @@ function modelEntry(
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
   if (apiKey && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
 
-  const baseURL = base.href.replace(/\/$/, "");
-  const providerFetch: typeof fetch | undefined = apiKey
-    ? (input, init) => {
-        const destination = URL.parse(input instanceof Request ? input.url : input);
-        if (destination === null || !permitsProviderKey(destination)) {
-          throw new Error(KEY_TRANSPORT_ERROR);
-        }
-        return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
-      }
-    : customFetch;
-  const transport = {
-    baseURL,
-    ...(apiKey ? { apiKey } : {}),
-    ...(providerFetch === undefined ? {} : { fetch: providerFetch }),
+  const metadata = {
+    adapter: adapter.id,
+    local,
+    effort: config.effort ?? adapter.capabilities.reasoningEffort,
+    ...(config.price === undefined ? {} : { price: config.price }),
   };
+  if (keyEnv !== undefined && apiKey === undefined) {
+    return {
+      ...metadata,
+      model: missingKeyModel(`${adapter.id}.chat`, modelId),
+      unavailableReason: "missing_api_key",
+    };
+  }
+
+  const baseURL = base.href.replace(/\/$/, "");
+  const providerFetch: typeof fetch = (input, init) => {
+    if (apiKey !== undefined) {
+      const destination = URL.parse(input instanceof Request ? input.url : input);
+      if (destination === null || !permitsProviderKey(destination)) {
+        throw new Error(KEY_TRANSPORT_ERROR);
+      }
+    }
+    return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
+  };
+  if (adapter.paygo !== undefined && apiKey !== undefined) {
+    return {
+      ...paygoModel({
+        adapter,
+        provider: adapter.paygo,
+        modelId,
+        baseURL,
+        apiKey,
+        enableEffort: config.effort !== false,
+        fetch: providerFetch,
+      }),
+      adapter: adapter.id,
+      local: false,
+      ...(config.price === undefined ? {} : { price: config.price }),
+      maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
+    };
+  }
+  const transport = { baseURL, ...(apiKey ? { apiKey } : {}), fetch: providerFetch };
   const model =
     adapter.protocol === "anthropic"
       ? createAnthropic(transport)(modelId)
@@ -122,11 +162,23 @@ function modelEntry(
         })(modelId);
 
   return {
+    ...metadata,
     model,
-    adapter: adapter.id,
-    local,
-    effort: config.effort ?? adapter.capabilities.reasoningEffort,
-    ...(config.price === undefined ? {} : { price: config.price }),
     ...(apiKey ? { maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>") } : {}),
+  };
+}
+
+// No SDK provider or URL is needed when this model cannot authenticate.
+function missingKeyModel(provider: string, modelId: string): ModelEntry["model"] {
+  const refuse = async (): Promise<never> => {
+    throw missingProviderKeyError();
+  };
+  return {
+    specificationVersion: "v4",
+    provider,
+    modelId,
+    supportedUrls: {},
+    doGenerate: refuse,
+    doStream: refuse,
   };
 }
