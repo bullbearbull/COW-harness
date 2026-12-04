@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { type BigIntStats, constants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
@@ -84,6 +85,10 @@ interface Sample {
   tokensPerSecond: number | null;
 }
 
+function interrupted(result: { finishReason: string; rawFinishReason?: string | undefined }) {
+  return result.finishReason === "interrupted" || result.rawFinishReason === "interrupted";
+}
+
 async function sample(
   model: Model,
   scenario: Scenario,
@@ -114,21 +119,19 @@ async function sample(
         if (
           part.type === "error" ||
           part.type === "abort" ||
-          (part.type === "finish" &&
-            (part.finishReason === "interrupted" || part.rawFinishReason === "interrupted"))
+          (part.type === "finish" && interrupted(part))
         )
           failed = true;
         if (part.type === "text-delta" && first === null && part.text.trim().length > 0)
           first = now();
+        if (part.type === "finish-step") {
+          // One generation step: the pinned SDK can synthesize a normalized zero.
+          // Raw usage distinguishes an explicitly reported zero from an absent count.
+          const reported = part.usage.raw?.completion_tokens ?? part.usage.raw?.output_tokens;
+          tokens = typeof reported === "number" ? reported : undefined;
+        }
       }
       passed = first !== null && !failed;
-      if (passed) {
-        // Metrics are optional and never establish whether a stream succeeded.
-        tokens = await result.usage.then(
-          (usage) => usage.outputTokens,
-          () => undefined,
-        );
-      }
     } else if (scenario === "tool") {
       const result = await generateText({
         ...options,
@@ -137,6 +140,7 @@ async function sample(
       });
       const firstCall = result.toolCalls[0];
       passed =
+        !interrupted(result) &&
         result.toolCalls.length === 1 &&
         firstCall?.toolName === "echo" &&
         !firstCall.dynamic &&
@@ -147,7 +151,7 @@ async function sample(
         ...options,
         prompt: "Reply with a short greeting in plain text. Do not explain.",
       });
-      passed = result.text.trim().length > 0;
+      passed = !interrupted(result) && result.text.trim().length > 0;
     }
   } catch {
     // Upstream errors may contain request, response, or credential details. Keep only status.
@@ -199,13 +203,15 @@ export async function runLiveDiagnostics({
   );
   if (selected.length === 0 || (adapter !== undefined && !getAdapter(adapter)))
     throw new DiagnosticsInputError("Choose a documented remote adapter preset.");
+  const liveKeys = new Set(LIVE_DEFAULTS.map(({ keyEnv }) => env[keyEnv]?.trim()));
   const rows: LiveRow[] = [];
   for (const entry of selected) {
     const id = adapter ?? entry.adapter;
     const key = env[entry.keyEnv]?.trim();
     const modelId = env[entry.modelEnv] ?? entry.model;
-    const display =
-      modelId && validModel(modelId) && !(key && modelId.includes(key)) ? modelId : "–";
+    const configured =
+      validModel(modelId) && !liveKeys.has(modelId) && !(key && modelId.includes(key));
+    const display = configured ? modelId : "–";
     if (!key) {
       for (const scenario of DIAGNOSTIC_SCENARIOS)
         rows.push({
@@ -218,7 +224,6 @@ export async function runLiveDiagnostics({
       continue;
     }
 
-    const configured = validModel(modelId) && !modelId.includes(key);
     let model: Model | undefined;
     if (configured) {
       try {
@@ -374,6 +379,48 @@ export function runBenchmarkToFile(
   return writeReport(out, cwd, () => runBenchmark(options));
 }
 
+function sameIdentity(actual: BigIntStats, expected: BigIntStats): boolean {
+  return actual.dev === expected.dev && actual.ino === expected.ino;
+}
+
+async function sameDirectory(
+  path: string,
+  expected: BigIntStats,
+  follow = false,
+): Promise<boolean> {
+  try {
+    const actual = follow
+      ? await stat(path, { bigint: true })
+      : await lstat(path, { bigint: true });
+    return actual.isDirectory() && sameIdentity(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+function changedDirectory() {
+  return new DiagnosticsInputError("The benchmark output directory changed during collection.");
+}
+
+async function sameStaging(path: string, expected: BigIntStats): Promise<boolean> {
+  try {
+    const actual = await lstat(path, { bigint: true });
+    return actual.isFile() && sameIdentity(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+async function cleanStaging(path: string, expected: BigIntStats): Promise<boolean> {
+  try {
+    if (!(await sameStaging(path, expected))) return false;
+    await rm(path, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function writeReport(
   out: string,
   cwd: string,
@@ -382,9 +429,10 @@ async function writeReport(
   const requested = resolve(cwd, out);
   const requestedParent = dirname(requested);
   await mkdir(requestedParent, { recursive: true, mode: 0o700 });
-  // Validate and use the same physical directory for staging and publication.
+  // Validate the physical directory, including the owners of any sticky ancestors.
   const parent = await realpath(requestedParent);
-  const path = join(parent, basename(requested));
+  const reportName = basename(requested);
+  const path = join(parent, reportName);
   try {
     await lstat(path);
     throw Object.assign(new DiagnosticsInputError("Benchmark output path already exists."), {
@@ -394,11 +442,12 @@ async function writeReport(
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
       throw error;
   }
-  const directory = await stat(parent);
-  const effectiveUser = process.geteuid?.();
+  const directory = await lstat(parent, { bigint: true });
+  const uid = process.geteuid?.();
+  const effectiveUser = uid === undefined ? undefined : BigInt(uid);
   if (
     !directory.isDirectory() ||
-    (directory.mode & 0o022) !== 0 ||
+    (directory.mode & 0o022n) !== 0n ||
     (effectiveUser !== undefined && directory.uid !== effectiveUser)
   ) {
     throw new DiagnosticsInputError(
@@ -406,39 +455,77 @@ async function writeReport(
     );
   }
   for (let child = parent, ancestor = dirname(child); child !== ancestor; ) {
-    const { mode } = await stat(ancestor);
-    if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0)
+    const entry = await lstat(ancestor, { bigint: true });
+    if (
+      !entry.isDirectory() ||
+      (effectiveUser !== undefined && entry.uid !== 0n && entry.uid !== effectiveUser)
+    ) {
+      throw new DiagnosticsInputError(
+        "The benchmark output directory has an ancestor not owned by root or the executing user.",
+      );
+    }
+    if ((entry.mode & 0o022n) !== 0n && (entry.mode & 0o1000n) === 0n)
       throw new DiagnosticsInputError(
         "The benchmark output directory has a writable ancestor without the sticky bit.",
       );
     child = ancestor;
     ancestor = dirname(child);
   }
-  const temporary = join(parent, `.cow-bench-${randomUUID()}.tmp`);
-  // Creating the private staging file also checks directory writability before any requests.
-  const handle = await open(temporary, "wx", 0o600);
-  let closed = false;
-  let published = false;
+
+  // Keep the original Linux directory reachable for cleanup even if its name
+  // changes. Elsewhere only use the original pathname after checking identity.
+  const pin =
+    process.platform === "linux"
+      ? await open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      : undefined;
   try {
-    const result = await collect();
-    await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
-    await handle.close();
-    closed = true;
-    // Atomically publish without clobbering a path created by a competing run.
-    // Node's rename would replace an existing target; link + unlink does not.
-    await link(temporary, path);
-    published = true;
-    return result;
-  } finally {
-    // The primary error (if any) is more useful than a follow-up cleanup error.
-    if (!closed) await handle.close().catch(() => {});
+    if (pin !== undefined && !sameIdentity(await pin.stat({ bigint: true }), directory))
+      throw changedDirectory();
+    const fdPath = pin === undefined ? undefined : `/proc/self/fd/${pin.fd}`;
+    const anchored =
+      fdPath !== undefined && (await sameDirectory(fdPath, directory, true)) ? fdPath : undefined;
+    if (!(await sameDirectory(parent, directory))) throw changedDirectory();
+
+    const stageName = `.cow-bench-${randomUUID()}.tmp`;
+    const temporary = join(anchored ?? parent, stageName);
+    const handle = await open(temporary, "wx", 0o600);
+    let staged: BigIntStats | undefined;
+    let result: BenchResult;
+    let current: boolean;
+    let published = false;
     try {
-      await rm(temporary, { force: true });
-    } catch {
-      if (published)
+      staged = await handle.stat({ bigint: true });
+      result = await collect();
+      await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
+      if (!(await sameStaging(temporary, staged)))
+        throw new DiagnosticsInputError("The benchmark staging file changed during collection.");
+      if (!(await sameDirectory(parent, directory))) throw changedDirectory();
+      // A same-directory hard link is atomic and does not clobber another report.
+      await link(temporary, join(anchored ?? parent, reportName));
+      published = true;
+    } finally {
+      // Check both directory and staging identity: never remove a replacement.
+      current = await sameDirectory(parent, directory);
+      const cleanupParent =
+        anchored !== undefined && (await sameDirectory(anchored, directory, true))
+          ? anchored
+          : current
+            ? parent
+            : undefined;
+      const cleaned =
+        cleanupParent !== undefined &&
+        staged !== undefined &&
+        (await cleanStaging(join(cleanupParent, stageName), staged));
+      // Keeping the staging descriptor open until now also prevents inode reuse.
+      await handle.close().catch(() => {});
+      if (!cleaned && published && current)
         console.warn(
-          `Benchmark report saved, but staging cleanup failed: ${JSON.stringify(temporary)}`,
+          `Benchmark report saved, but staging cleanup failed: ${JSON.stringify(join(parent, stageName))}`,
         );
     }
+    if (!current) throw changedDirectory();
+    return result;
+  } finally {
+    await pin?.close().catch(() => {});
   }
 }

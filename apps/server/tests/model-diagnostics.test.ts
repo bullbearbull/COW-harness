@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { type BigIntStats, readFileSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -27,7 +28,7 @@ import {
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, rm: vi.fn(fs.rm) };
+  return { ...fs, lstat: vi.fn(fs.lstat), rm: vi.fn(fs.rm) };
 });
 
 // Exercise the real SDK fullStream. The OpenAI-compatible transport maps
@@ -41,6 +42,13 @@ vi.mock("@ai-sdk/openai-compatible", async (importOriginal) => {
       const provider = sdk.createOpenAICompatible(options);
       return Object.assign((modelId: string) => {
         const model = provider(modelId);
+        if (modelId === "fixture-generate-interrupted") {
+          const doGenerate = model.doGenerate.bind(model);
+          model.doGenerate = async (input) => ({
+            ...(await doGenerate(input)),
+            finishReason: { unified: "interrupted", raw: undefined },
+          });
+        }
         if (modelId !== "fixture-interrupted") return model;
         const doStream = model.doStream.bind(model);
         type Stream = Awaited<ReturnType<typeof doStream>>["stream"];
@@ -81,6 +89,15 @@ const streaming = JSON.parse(
   ),
 ) as { openai: { stream: unknown[] } };
 
+function fakeMetadata(change: (path: string, stat: BigIntStats) => void) {
+  return vi.mocked(lstat).mockImplementation((async (...args) => {
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const entry = await fs.lstat(...args);
+    if (typeof entry?.ino === "bigint") change(String(args[0]), entry as BigIntStats);
+    return entry;
+  }) as typeof lstat);
+}
+
 describe("live adapter diagnostics", () => {
   it("marks every unconfigured provider as missing its key without making a request", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -94,6 +111,30 @@ describe("live adapter diagnostics", () => {
     );
     expect(fetch).not.toHaveBeenCalled();
     expect(liveExitCode(rows)).toBe(0);
+  });
+
+  it("masks a model label equal to any configured live key, even without its own key", async () => {
+    const elsewhere = randomUUID();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const rows = await runLiveDiagnostics({
+      env: {
+        ZAI_API_KEY: elsewhere,
+        COW_ADAPTER_LIVE_ZAI_MODEL: elsewhere,
+        COW_ADAPTER_LIVE_ANTHROPIC_MODEL: elsewhere,
+        QWENCLOUD_API_KEY: randomUUID(),
+        COW_ADAPTER_LIVE_QWENCLOUD_MODEL: elsewhere,
+      },
+      fetch,
+    });
+    expect(rows.filter(({ provider }) => provider === "anthropic")).toMatchObject(
+      Array.from({ length: 3 }, () => ({ model: "–", status: "건너뜀(키 없음)" })),
+    );
+    expect(rows.filter(({ provider }) => provider === "qwencloud")).toMatchObject(
+      Array.from({ length: 3 }, () => ({ model: "–", status: "fail" })),
+    );
+    expect(rows.find(({ provider }) => provider === "minimax")?.model).toBe("MiniMax-M4");
+    expect(formatLiveRows(rows)).not.toContain(elsewhere);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("formats only safe columns and treats invalid keyed configuration as failure without fetching", async () => {
@@ -290,6 +331,84 @@ describe("loopback adapter benchmark", () => {
     },
   );
 
+  it.each(["normalized", "wire"] as const)(
+    "rejects interrupted %s non-stream completions with text or a valid tool call",
+    async (reason) => {
+      const modelId = reason === "normalized" ? "fixture-generate-interrupted" : "fixture";
+      const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { stream?: boolean; tools?: unknown[] };
+        if (!body.stream) {
+          const response = (body.tools?.length ? legacy.toolCall : legacy.text) as {
+            choices: Record<string, unknown>[];
+          };
+          return Response.json(
+            reason === "wire"
+              ? {
+                  ...response,
+                  choices: response.choices.map((choice) => ({
+                    ...choice,
+                    finish_reason: "interrupted",
+                  })),
+                }
+              : response,
+          );
+        }
+        const events = streaming.openai.stream
+          .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+          .join("");
+        return new Response(`${events}data: [DONE]\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      });
+      const result = await runBenchmark({
+        baseURL: "http://127.0.0.1:1/v1",
+        modelId,
+        runs: 1,
+        fetch,
+      });
+      expect(result.scenarios).toMatchObject([
+        { scenario: "text", passed: 0, medianLatencyMs: null },
+        { scenario: "tool", passed: 0, medianLatencyMs: null },
+        { scenario: "stream", passed: 1 },
+      ]);
+      expect(result.toolSuccessPercent).toBe(0);
+    },
+  );
+
+  it.each([
+    [{ prompt_tokens: 12 }, null],
+    [{ prompt_tokens: 12, completion_tokens: null }, null],
+    [{ prompt_tokens: 12, completion_tokens: 0 }, 0],
+  ] as const)("counts only a reported output token count: %j", async (usage, expected) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { stream?: boolean; tools?: unknown[] };
+      if (!body.stream) return Response.json(body.tools?.length ? legacy.toolCall : legacy.text);
+      const [first, last, tail] = streaming.openai.stream;
+      const events = [first, last, { ...(tail as object), usage }]
+        .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+        .join("");
+      return new Response(`${events}data: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    let time = 0;
+    const result = await runBenchmark({
+      baseURL: "http://127.0.0.1:1/v1",
+      modelId: "fixture",
+      runs: 1,
+      fetch,
+      now: () => (time += 10),
+    });
+    expect(result.samples.at(-1)).toMatchObject({
+      scenario: "stream",
+      passed: true,
+      firstTokenMs: 10,
+      tokensPerSecond: expected,
+    });
+    expect(result.scenarios.every(({ passed }) => passed === 1)).toBe(true);
+    expect(result.medianTokensPerSecond).toBe(expected);
+  });
+
   it("refuses existing or unusable output paths before the first request", async () => {
     const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
     const fetch = vi.fn<typeof globalThis.fetch>();
@@ -376,6 +495,93 @@ describe("loopback adapter benchmark", () => {
       expect(JSON.parse(await readFile(join(output, "bench.json"), "utf8"))).toEqual(result);
     } finally {
       await chmod(ancestor, 0o700);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a foreign-owned ancestor even when it is not writable by other users", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const ancestor = join(await realpath(directory), "middle");
+    const output = join(ancestor, "private");
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const foreign = BigInt((process.geteuid?.() ?? 0) + 1);
+    await mkdir(output, { recursive: true, mode: 0o700 });
+    const metadata = fakeMetadata((path, entry) => {
+      if (path === ancestor) {
+        entry.uid = foreign;
+        entry.mode = (entry.mode & ~0o777n) | 0o755n;
+      }
+    });
+    try {
+      await expect(
+        runBenchmarkToFile(
+          { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", fetch },
+          join(output, "bench.json"),
+          directory,
+        ),
+      ).rejects.toThrow(/ancestor not owned by root or the executing user/i);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await readdir(output)).toEqual([]);
+    } finally {
+      metadata.mockReset();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["dev", "ino"] as const)(
+    "refuses publication and checks pinned cleanup if directory %s changes",
+    async (field) => {
+      const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+      const physical = await realpath(directory);
+      let collecting = false;
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        collecting = true;
+        return Response.json(legacy.text);
+      });
+      const metadata = fakeMetadata((path, entry) => {
+        if (collecting && path === physical) entry[field] += 1n;
+      });
+      try {
+        await expect(
+          runBenchmarkToFile(
+            { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch },
+            "bench.json",
+            directory,
+          ),
+        ).rejects.toThrow(/output directory changed/i);
+        expect(fetch).toHaveBeenCalledTimes(3);
+        const names = await readdir(directory);
+        expect(names).not.toContain("bench.json");
+        if (process.platform === "linux") expect(names).toEqual([]);
+      } finally {
+        metadata.mockReset();
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("does not remove a staging entry whose identity cannot be verified", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-diagnostics-"));
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(legacy.text));
+    let stageReads = 0;
+    const metadata = fakeMetadata((path, entry) => {
+      if (path.includes(".cow-bench-") && ++stageReads === 2) entry.ino += 1n;
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await runBenchmarkToFile(
+        { baseURL: "http://127.0.0.1:1/v1", modelId: "fixture", runs: 1, fetch },
+        "bench.json",
+        directory,
+      );
+      expect(await readdir(directory)).toEqual([
+        expect.stringMatching(/^\.cow-bench-.*\.tmp$/),
+        "bench.json",
+      ]);
+      expect(warning).toHaveBeenCalledOnce();
+    } finally {
+      warning.mockRestore();
+      metadata.mockReset();
       await rm(directory, { recursive: true, force: true });
     }
   });
