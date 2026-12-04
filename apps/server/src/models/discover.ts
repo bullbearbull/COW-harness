@@ -29,6 +29,7 @@ interface DiscoverOptions {
   timeoutMs?: number;
   /** Only for generic adapters. Named presets use their fixed environment variable. */
   apiKey?: string;
+  /** An explicitly configured key name is required even for a local preset. */
   apiKeyEnv?: string;
   env?: CredentialEnvironment;
 }

@@ -83,6 +83,12 @@ export function providerCredentialStatus(
   }));
 }
 
+/** Legacy generic endpoints remain local only when they have no named key. */
+export function isLocalModelConfig(config: ModelConfig): boolean {
+  if ("adapter" in config) return getAdapter(config.adapter)?.local === true;
+  return config.provider === "openai-compatible" && config.apiKeyEnv === undefined;
+}
+
 interface CatalogOptions {
   env?: CredentialEnvironment;
   fetch?: typeof fetch;
@@ -108,7 +114,7 @@ function modelEntry(
   validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
-  const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
+  const local = isLocalModelConfig(config);
   const keyEnv = config.apiKeyEnv ?? adapter.apiKeyEnv;
   if (keyEnv !== undefined) {
     const error = credentialEnvError(keyEnv);
@@ -146,10 +152,12 @@ function modelEntry(
   }
 
   const baseURL = base.href.replace(/\/$/, "");
-  const providerFetchWithKey: typeof fetch = (input, init) => {
-    const destination = URL.parse(input instanceof Request ? input.url : input);
-    if (destination === null || !permitsProviderKey(destination)) {
-      throw new Error(KEY_TRANSPORT_ERROR);
+  const providerFetch: typeof fetch = (input, init) => {
+    if (apiKey !== undefined) {
+      const destination = URL.parse(input instanceof Request ? input.url : input);
+      if (destination === null || !permitsProviderKey(destination)) {
+        throw new Error(KEY_TRANSPORT_ERROR);
+      }
     }
     return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
   };
@@ -163,17 +171,12 @@ function modelEntry(
         baseURL,
         apiKey,
         enableEffort: config.effort !== false,
-        fetch: providerFetchWithKey,
+        fetch: providerFetch,
       }),
       maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
     };
   }
-  const providerFetch = apiKey ? providerFetchWithKey : customFetch;
-  const transport = {
-    baseURL,
-    ...(apiKey ? { apiKey } : {}),
-    ...(providerFetch === undefined ? {} : { fetch: providerFetch }),
-  };
+  const transport = { baseURL, ...(apiKey ? { apiKey } : {}), fetch: providerFetch };
   const model =
     adapter.protocol === "anthropic"
       ? createAnthropic(transport)(modelId)
