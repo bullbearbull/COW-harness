@@ -2,7 +2,13 @@ import type { RoleId, RoleSpec } from "@cow-harness/protocol";
 import { MockLanguageModelV4 } from "ai/test";
 import { ManualClock } from "../src/clock.js";
 import { Engine, type EngineOptions } from "../src/engine.js";
-import type { PullRequestOpened, RepoHost, WorkerGateway, WorkerStart } from "../src/ports.js";
+import {
+  type PullRequestOpened,
+  type RepoHost,
+  type WorkerGateway,
+  type WorkerStart,
+  WorkerStartRejected,
+} from "../src/ports.js";
 import type { ToolCall } from "../src/tools/runner.js";
 
 type GenerateResult = Awaited<ReturnType<MockLanguageModelV4["doGenerate"]>>;
@@ -81,7 +87,7 @@ export class FakeWorkers implements WorkerGateway {
   async start(request: WorkerStart): Promise<void> {
     if (this.failNext) {
       this.failNext = false;
-      throw new Error("runner unavailable");
+      throw new WorkerStartRejected();
     }
     this.started.push(request);
   }

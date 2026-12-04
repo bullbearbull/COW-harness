@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { Effort } from "@cow-harness/protocol";
 import { serve } from "@hono/node-server";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
 import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
+import { withWebUi } from "./web-static.js";
 
 /**
  * Server entry. Settings come from the environment (07 §2). The model catalog
@@ -97,8 +99,16 @@ const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
   setup: { credentialStatus: () => providerCredentialStatus(configs) },
 });
-serve({ fetch: app.fetch, port: env.COW_PORT, hostname: env.COW_HOST }, (info) => {
-  console.log(
-    `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
-  );
-});
+const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)));
+serve(
+  {
+    fetch: (request, { incoming }) => web(request, incoming.url),
+    port: env.COW_PORT,
+    hostname: env.COW_HOST,
+  },
+  (info) => {
+    console.log(
+      `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
+    );
+  },
+);

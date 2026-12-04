@@ -1,3 +1,17 @@
+FROM node:24-bookworm-slim AS web-build
+
+WORKDIR /app
+RUN corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/web/package.json apps/web/tsconfig.json apps/web/vite.config.ts apps/web/index.html ./apps/web/
+COPY packages/protocol/package.json ./packages/protocol/package.json
+RUN pnpm --filter . --filter @cow-harness/web... install --frozen-lockfile
+
+COPY apps/web/src ./apps/web/src
+COPY packages/protocol/src ./packages/protocol/src
+RUN pnpm --filter @cow-harness/web build
+
 FROM node:24-bookworm-slim AS build
 
 ENV COREPACK_HOME=/opt/corepack
@@ -31,6 +45,7 @@ ENV NODE_ENV=production \
 RUN corepack enable && install -d -o node -g node /data
 COPY --from=build /opt/corepack /opt/corepack
 COPY --from=build /app /app
+COPY --from=web-build /app/apps/web/dist /app/apps/web/dist
 
 USER node
 WORKDIR /app/apps/server

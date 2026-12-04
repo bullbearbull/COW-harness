@@ -1,0 +1,459 @@
+import { IssueSpec, type ThreadId } from "@cow-harness/protocol";
+import type { Context, Hono } from "hono";
+import { z } from "zod";
+import type { ChangeMeta, IssueRow } from "../board.js";
+import type { Engine } from "../engine.js";
+import { notFound, ToolFailure } from "../tools/errors.js";
+import { dispatchIssueDelegate } from "../tools/worker-dispatch.js";
+import type { ApiEnv } from "./app.js";
+import { parse, readJson } from "./input.js";
+import { pageIssues, pageLimit, pageRows } from "./pagination.js";
+
+const ID = z.string().min(1).max(250);
+const IdList = z.array(ID).max(200);
+const Title = z.string().trim().min(1).max(250);
+const Content = z.string().max(100_000);
+const Comment = z
+  .string()
+  .min(1)
+  .max(20_000)
+  .refine((value) => value.trim().length > 0, "The comment must not be blank.");
+const TeamInput = z.strictObject({ key: z.string().regex(/^[A-Z][A-Z0-9]{0,9}$/), name: Title });
+const LabelInput = z.strictObject({
+  name: Title,
+  color: z.string().trim().min(1).max(32),
+});
+const editableIssue = {
+  description: Content.optional(),
+  teamId: ID.optional(),
+  statusId: ID.optional(),
+  priority: z.number().int().nonnegative().optional(),
+  assigneeId: ID.nullable().optional(),
+  delegateId: ID.nullable().optional(),
+  parentId: ID.nullable().optional(),
+} as const;
+const NewIssueInput = z.strictObject({
+  ...editableIssue,
+  title: Title,
+  threadId: ID.nullable().optional(),
+  spec: IssueSpec.optional(),
+});
+const IssuePatchInput = z
+  .strictObject({
+    ...editableIssue,
+    title: Title.optional(),
+    spec: IssueSpec.nullable().optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0, "At least one field is required.");
+const StatusInput = z.strictObject({ statusId: ID });
+const LabelsInput = z.strictObject({ labelIds: IdList });
+const RelationType = z.enum(["blocks", "related", "duplicate"]);
+const RelationInput = z.strictObject({ relatedId: ID, type: RelationType });
+const NewCommentInput = z.strictObject({ body: Comment, parentId: ID.nullable().optional() });
+const CommentPatchInput = z.strictObject({ body: Comment });
+const ExternalState = z.record(z.string(), z.unknown()).nullable();
+const LinkInput = z.strictObject({
+  kind: z.enum(["pull_request", "url"]),
+  url: z.url({ protocol: /^https?$/ }).max(2_048),
+  relation: z.enum(["closes", "contributes", "links"]),
+  externalState: ExternalState.optional(),
+});
+const LinkStateInput = z.strictObject({ externalState: ExternalState });
+const DocumentInput = z.strictObject({ title: Title, body: Content });
+const DocumentPatchInput = DocumentInput.partial().refine(
+  (value) => Object.keys(value).length > 0,
+  "At least one field is required.",
+);
+
+function found<T>(row: T | undefined, label: string): T {
+  if (row === undefined) throw notFound(label);
+  return row;
+}
+
+function member(engine: Engine, c: Context<ApiEnv>, projectId: string) {
+  return engine.requireMember(projectId, c.get("personId"));
+}
+
+function issueFor(engine: Engine, c: Context<ApiEnv>, id: string) {
+  const issue = found(engine.board.getIssue(id), "The issue");
+  const project = member(engine, c, issue.projectId);
+  return { issue, project };
+}
+
+function sessionFor(engine: Engine, c: Context<ApiEnv>, id: string) {
+  const session = found(engine.board.getSession(id), "The session");
+  issueFor(engine, c, session.issueId);
+  return session;
+}
+
+function meta(c: Context<ApiEnv>, threadId: string | null = null): ChangeMeta {
+  return {
+    actor: { kind: "human", id: c.get("personId") },
+    trust: "principal",
+    threadId: threadId as ThreadId | null,
+  };
+}
+
+async function body<T>(c: Context<ApiEnv>, schema: z.ZodType<T>): Promise<T> {
+  return parse(schema, await readJson(c.req.raw));
+}
+
+function issueView(issue: IssueRow, projectKey: string) {
+  const { branchWorkerId: _internal, ...fields } = issue;
+  return { ...fields, key: `${projectKey}-${issue.number}` };
+}
+
+function checkIssueRefs(
+  engine: Engine,
+  projectId: string,
+  ownerId: string,
+  input: {
+    teamId?: string;
+    parentId?: string | null;
+    threadId?: string | null;
+    assigneeId?: string | null;
+    delegateId?: string | null;
+  },
+  issueId?: string,
+) {
+  const { board } = engine;
+  if (input.teamId && board.getTeam(input.teamId)?.projectId !== projectId)
+    throw notFound("The team");
+  if (input.threadId && board.getThread(input.threadId)?.projectId !== projectId)
+    throw notFound("The thread");
+  if (input.assigneeId && input.assigneeId !== ownerId) throw notFound("The project member");
+  if (input.delegateId && board.getActor(input.delegateId)?.kind !== "worker")
+    throw notFound("The worker");
+  if (input.parentId) {
+    const parent = board.getIssue(input.parentId);
+    if (!parent || parent.projectId !== projectId) throw notFound("The parent issue");
+    const seen = new Set<string>(issueId ? [issueId] : []);
+    let id: string | null = parent.id;
+    while (id !== null) {
+      if (seen.has(id))
+        throw new ToolFailure("invalid_input", "Issue parents cannot form a cycle.");
+      seen.add(id);
+      const next = board.getIssue(id);
+      if (!next || next.projectId !== projectId) throw notFound("The parent issue");
+      id = next.parentId;
+    }
+  }
+}
+
+function queryList(values: string[] | undefined): string[] | undefined {
+  return values === undefined
+    ? undefined
+    : parse(
+        IdList,
+        values.flatMap((part) => part.split(",")),
+      );
+}
+
+function paginate<T>(c: Context<ApiEnv>, rows: readonly T[], key: (row: T) => string) {
+  return pageRows(rows, { limit: c.req.query("limit"), cursor: c.req.query("cursor") }, key);
+}
+
+function keyed<T extends { id: string }>(c: Context<ApiEnv>, rows: readonly T[]) {
+  return paginate(c, rows, (row) => row.id);
+}
+
+function storedPage(c: Context<ApiEnv>) {
+  const cursor = c.req.query("cursor");
+  return {
+    limit: pageLimit(c.req.query("limit")),
+    ...(cursor === undefined ? {} : { cursor: parse(ID, cursor) }),
+  };
+}
+
+export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
+  const { board } = engine;
+
+  app.get("/api/projects/:projectId/teams", (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const page = keyed(c, board.listTeams(project.id));
+    const teams = page.rows.map((team) => ({
+      ...team,
+      statuses: board.listStatuses(project.id, team.id),
+    }));
+    return c.json({ teams, nextCursor: page.nextCursor });
+  });
+
+  app.post("/api/projects/:projectId/teams", async (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const input = await body(c, TeamInput);
+    const team = board.createTeam({ ...input, projectId: project.id }, meta(c));
+    return c.json({ team: { ...team, statuses: board.listStatuses(project.id, team.id) } }, 201);
+  });
+
+  app.get("/api/teams/:teamId/labels", (c) => {
+    const team = found(board.getTeam(c.req.param("teamId")), "The team");
+    member(engine, c, team.projectId);
+    const { rows: labels, nextCursor } = keyed(c, board.listLabels(team.id));
+    return c.json({ labels, nextCursor });
+  });
+
+  app.post("/api/teams/:teamId/labels", async (c) => {
+    const team = found(board.getTeam(c.req.param("teamId")), "The team");
+    member(engine, c, team.projectId);
+    const input = await body(c, LabelInput);
+    const label = board.createLabel({ ...input, teamId: team.id }, meta(c));
+    return c.json({ label }, 201);
+  });
+
+  app.get("/api/projects/:projectId/issues", (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const { rows, nextCursor } = pageIssues(
+      board,
+      project.id,
+      { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
+      {
+        teamId: c.req.query("teamId"),
+        statusIds: queryList(c.req.queries("statusIds")),
+        labelIds: queryList(c.req.queries("labelIds")),
+        assigneeId: c.req.query("assigneeId"),
+        delegateId: c.req.query("delegateId"),
+        text: c.req.query("text"),
+      },
+    );
+    return c.json({ issues: rows.map((row) => issueView(row, project.key)), nextCursor });
+  });
+
+  app.post("/api/projects/:projectId/issues", async (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const { assigneeId, delegateId, parentId, threadId, ...input } = await body(c, NewIssueInput);
+    checkIssueRefs(engine, project.id, project.ownerId, {
+      ...input,
+      assigneeId,
+      delegateId,
+      parentId,
+      threadId,
+    });
+    const changeMeta = meta(c, threadId);
+    const { issue, dispatch } = engine.log.transaction(() => {
+      const created = board.createIssue(
+        {
+          ...input,
+          projectId: project.id,
+          assigneeId: assigneeId ?? undefined,
+          delegateId: delegateId ?? undefined,
+          parentId: parentId ?? undefined,
+          threadId: threadId ?? null,
+        },
+        changeMeta,
+      );
+      const dispatch = delegateId
+        ? engine.prepareIssueDelegate(created, delegateId, changeMeta)
+        : undefined;
+      return { issue: board.getIssue(created.id) ?? created, dispatch };
+    });
+    const outcome = await dispatchIssueDelegate(dispatch);
+    return c.json(
+      {
+        issue: issueView(issue, project.key),
+        ...(outcome === undefined ? {} : { dispatch: outcome }),
+      },
+      201,
+    );
+  });
+
+  app.get("/api/issues/:issueId", (c) => {
+    const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
+    return c.json({ issue: issueView(issue, project.key) });
+  });
+
+  app.patch("/api/issues/:issueId", async (c) => {
+    const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, IssuePatchInput);
+    checkIssueRefs(engine, project.id, project.ownerId, input, issue.id);
+    const changeMeta = meta(c, issue.threadId);
+    const { changed, dispatch } = engine.log.transaction(() => {
+      const before = found(board.getIssue(issue.id), "The issue");
+      const changed = board.updateIssue(issue.id, input, changeMeta);
+      const delegate = input.delegateId;
+      const dispatch =
+        delegate &&
+        (delegate !== before.delegateId || board.canRetryIssueDelegate(before, delegate))
+          ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
+          : undefined;
+      return { changed: board.getIssue(changed.id) ?? changed, dispatch };
+    });
+    const outcome = await dispatchIssueDelegate(dispatch);
+    return c.json({
+      issue: issueView(changed, project.key),
+      ...(outcome === undefined ? {} : { dispatch: outcome }),
+    });
+  });
+
+  app.patch("/api/issues/:issueId/status", async (c) => {
+    const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, StatusInput);
+    const changed = board.updateIssue(issue.id, input, meta(c, issue.threadId));
+    return c.json({ issue: issueView(changed, project.key) });
+  });
+
+  app.get("/api/issues/:issueId/labels", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: labels, nextCursor } = keyed(c, board.listIssueLabels(issue.id));
+    return c.json({ labels, nextCursor });
+  });
+
+  app.put("/api/issues/:issueId/labels", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, LabelsInput);
+    const labels = board.setIssueLabels(issue.id, input.labelIds, meta(c, issue.threadId));
+    return c.json({ labels });
+  });
+
+  app.get("/api/issues/:issueId/relations", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: relations, nextCursor } = paginate(c, board.listRelations(issue.id), (row) =>
+      JSON.stringify([row.issueId, row.relatedId, row.type]),
+    );
+    return c.json({ relations, nextCursor });
+  });
+
+  app.post("/api/issues/:issueId/relations", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, RelationInput);
+    if (board.getIssue(input.relatedId)?.projectId !== issue.projectId)
+      throw notFound("The related issue");
+    return c.json(
+      {
+        relation: board.addRelation(issue.id, input.relatedId, input.type, meta(c, issue.threadId)),
+      },
+      201,
+    );
+  });
+
+  app.delete("/api/issues/:issueId/relations/:relatedId/:type", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const relatedId = c.req.param("relatedId");
+    if (board.getIssue(relatedId)?.projectId !== issue.projectId)
+      throw notFound("The related issue");
+    const type = parse(RelationType, c.req.param("type"));
+    board.removeRelation(issue.id, relatedId, type, meta(c, issue.threadId));
+    return c.body(null, 204);
+  });
+
+  app.get("/api/issues/:issueId/comments", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: comments, nextCursor } = board.pageComments(issue.id, storedPage(c));
+    return c.json({ comments, nextCursor });
+  });
+
+  app.post("/api/issues/:issueId/comments", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, NewCommentInput);
+    if (input.parentId && board.getComment(input.parentId)?.issueId !== issue.id)
+      throw notFound("The parent comment");
+    const comment = board.addComment(
+      { issueId: issue.id, body: input.body, parentId: input.parentId ?? undefined },
+      meta(c, issue.threadId),
+    );
+    return c.json({ comment }, 201);
+  });
+
+  app.patch("/api/comments/:commentId", async (c) => {
+    const before = found(board.getComment(c.req.param("commentId")), "The comment");
+    const { issue } = issueFor(engine, c, before.issueId);
+    const input = await body(c, CommentPatchInput);
+    const comment = board.editComment(before.id, input.body, meta(c, issue.threadId));
+    return c.json({ comment });
+  });
+
+  app.get("/api/issues/:issueId/sessions", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: sessions, nextCursor } = keyed(c, board.listSessions(issue.id));
+    return c.json({ sessions, nextCursor });
+  });
+
+  app.get("/api/sessions/:sessionId", (c) => {
+    const session = sessionFor(engine, c, c.req.param("sessionId"));
+    return c.json({ session });
+  });
+
+  app.get("/api/sessions/:sessionId/activities", (c) => {
+    const session = sessionFor(engine, c, c.req.param("sessionId"));
+    const value = c.req.query("includeEphemeral");
+    const includeEphemeral =
+      value === undefined ? false : parse(z.enum(["true", "false"]), value) === "true";
+    const { rows: activities, nextCursor } = board.pageActivities(session.id, {
+      ...storedPage(c),
+      includeEphemeral,
+    });
+    return c.json({ activities, nextCursor });
+  });
+
+  app.get("/api/issues/:issueId/links", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: links, nextCursor } = board.pageLinks(issue.id, storedPage(c));
+    return c.json({ links, nextCursor });
+  });
+
+  app.post("/api/issues/:issueId/links", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const input = await body(c, LinkInput);
+    const { link, exists } = engine.log.transaction(() => {
+      const exists = board.hasLink(issue.id, input.url);
+      const link = board.upsertLink(issue.id, input, meta(c, issue.threadId));
+      return { link, exists };
+    });
+    return c.json({ link }, exists ? 200 : 201);
+  });
+
+  app.patch("/api/links/:linkId", async (c) => {
+    const before = found(board.getLink(c.req.param("linkId")), "The link");
+    const { issue } = issueFor(engine, c, before.issueId);
+    const input = await body(c, LinkStateInput);
+    const link = board.updateLinkState(before.id, input.externalState, meta(c, issue.threadId));
+    return c.json({ link });
+  });
+
+  app.delete("/api/links/:linkId", (c) => {
+    const link = found(board.getLink(c.req.param("linkId")), "The link");
+    const { issue } = issueFor(engine, c, link.issueId);
+    board.removeLink(link.id, meta(c, issue.threadId));
+    return c.body(null, 204);
+  });
+
+  app.get("/api/projects/:projectId/documents", (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const { rows: documents, nextCursor } = board.pageDocuments(project.id, storedPage(c));
+    return c.json({ documents, nextCursor });
+  });
+
+  app.post("/api/projects/:projectId/documents", async (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const input = await body(c, DocumentInput);
+    const document = board.createDocument({ ...input, projectId: project.id }, meta(c));
+    return c.json({ document }, 201);
+  });
+
+  app.get("/api/documents/:documentId", (c) => {
+    const document = found(board.getDocument(c.req.param("documentId")), "The document");
+    member(engine, c, document.projectId);
+    return c.json({ document });
+  });
+
+  app.patch("/api/documents/:documentId", async (c) => {
+    const before = found(board.getDocument(c.req.param("documentId")), "The document");
+    member(engine, c, before.projectId);
+    const input = await body(c, DocumentPatchInput);
+    return c.json({ document: board.updateDocument(before.id, input, meta(c)) });
+  });
+
+  app.get("/api/issues/:issueId/mentions", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { rows: mentions, nextCursor } = keyed(c, board.listMentions(issue.id));
+    return c.json({ mentions, nextCursor });
+  });
+
+  app.get("/api/projects/:projectId/inbox", (c) => {
+    const project = member(engine, c, c.req.param("projectId"));
+    const { rows: mentions, nextCursor } = keyed(
+      c,
+      board.listInboxMentions(project.id, c.get("personId")),
+    );
+    return c.json({ mentions, nextCursor });
+  });
+}

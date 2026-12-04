@@ -23,30 +23,17 @@
 
 ## 2. 배포
 
-```yaml
-# deploy/docker-compose.yml (윤곽)
-services:
-  server:            # 엔진 + 게시판 API + 화면. 모델 호출과 Worker 루프도 여기서 돈다
-    ports: ["8080:8080"]
-    volumes:
-      - data:/data               # SQLite, 이벤트 기록, 첨부 파일, 엔진 전용 git 저장소
-      - workspaces:/workspaces   # git worktree (러너와 함께 쓴다)
-    env_file: .env               # 모델 API 키, 저장소 호스트 토큰
-  runner:            # Worker 도구를 작업 공간 안에서 실행한다. git, 셸 도구, 브라우저(demo tester용)가 들어 있다
-    volumes:
-      - workspaces:/workspaces
-    # 비밀값 파일(env_file)이 없다. 네트워크는 기본으로 닫는다(04의 7절)
-  llm:               # 선택. OpenAI 호환 로컬 모델 서버
-    profiles: ["local-llm"]
-volumes:
-  data: {}
-  workspaces: {}
-```
+[배포 안내](../../deploy/README.md)대로 `deploy/.env`를 설정하고 그 디렉터리에서 `docker compose up -d`를 실행한다.
 
-- `docker compose up`으로 `server`와 `runner`가 뜬다. 로컬 모델을 쓸 때는 `docker compose --profile local-llm up`이다.
-- 브랜치 푸시는 `server`가 한다. 공유 볼륨의 worktree에서 커밋을 `data` 볼륨의 엔진 전용 저장소로 가져와, 검사한 뒤 프로젝트 설정의 저장소 주소로 훅을 끈 채 푸시한다. Worker가 바꿀 수 있는 git 설정과 원격 주소는 쓰지 않는다. 그래서 저장소 호스트 토큰은 `server`에만 있다(04의 7절).
-- `.env`는 git에서 뺀다. 예시 파일(`.env.example`)만 저장소에 둔다. 모델 키와 저장소 호스트 토큰이 모두 `server`에만 있으므로 `runner`용 비밀값 파일은 없다.
-- 처음 실행하면 화면이 설정 단계를 보여 준다. 사람 계정, 저장소 연결, 모델 공급자, 역할별 모델 배정을 정한다.
+| 서비스 | 외부 연결과 상태 확인 | 저장소·인증 |
+| --- | --- | --- |
+| `server` | `127.0.0.1:8080` 한 포트로 Vite 빌드와 Hono API를 제공한다. `/api/health`가 상태 확인에 쓰인다 | `data` 볼륨에 SQLite를 둔다. 소유자 토큰과 모델 키는 서버에만 둔다 |
+| `runner` | `internal: true` 네트워크만 사용하고 호스트에 포트를 열지 않는다. `/v1/health`는 러너 컨테이너 내부에서 확인한다 | root가 아닌 사용자로 실행한다. `workspaces` 볼륨 안의 `COW_RUNNER_ROOT`를 쓰며, 공유 통신용 러너 토큰 외 비밀값은 받지 않는다 |
+
+- 서버는 러너가 healthy가 된 뒤 시작한다. 화면의 GET·HEAD 파일 제공 및 SPA 대체 경로는 `/api` 밖에서만 동작한다. 빌드가 없으면 API만 제공한다.
+- 서버↔러너 주소는 `COW_RUNNER_URL=http://runner:8788`이고 양쪽에 같은 `COW_RUNNER_TOKEN`을 넣는다. 내부 네트워크에서 평문 HTTP를 사용하며 TLS 적용은 소유자 결정을 기다린다. 이번 구성은 주소·변수와 각 서비스의 상태 확인만 제공한다. 엔진이 러너에 실제 작업을 보내는 연결은 아직 없다.
+- 현재 러너는 로컬 bare 저장소를 만들고 이미 있는 커밋으로 worktree를 준비한다. 원격 clone/fetch/push나 bundle 업로드는 러너 HTTP API에 없다. 저장소는 사전에 로컬로 주입하며, 향후 기본 흐름에서도 원격 저장소 자격 증명·가져오기·푸시는 엔진 측에 둔다(04의 7절). 작업의 설치 과정에 외부 다운로드가 꼭 필요하면 별도 제한된 네트워크나 프록시를 배포자가 승인해 추가한다. 기본 러너에는 외부 연결이 없다.
+- `.env`는 저장소에서 제외한다. 서버와 러너의 볼륨은 분리하며, 러너는 서버의 `.env` 파일을 전달받지 않는다. 호스트 루프백 밖으로 서버를 공개할 때는 TLS를 종료하는 프록시를 사용한다.
 
 ## 3. 저장소 구조
 
