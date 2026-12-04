@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BuiltinWorkers,
   type Engine,
   EngineGit,
   type FinalizationGit,
@@ -39,6 +40,9 @@ class TestWorkspace implements FinalizationWorkspace {
     return { head: this.head };
   }
 
+  async discardPreparation() {
+    this.operations.push("discard-preparation");
+  }
   async call() {
     return { ok: true };
   }
@@ -194,6 +198,72 @@ describe("Worker finalization", () => {
     const row = f.engine.board.getSession(f.session);
     expect(row?.finalizedAt).toBeNull();
     expect(f.git.pushes).toEqual([]);
+  });
+
+  it("releases a discarded preparation without inspecting a worktree", async () => {
+    const f = await fixture();
+    f.workspace.missing = true;
+    const completed = await f.finalizer.finalize(f.session, "canceled", {
+      preparationDiscarded: true,
+    });
+    expect(completed.headSha).toBeNull();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("releases the lease through the merged Worker loop only after real cancellation confirms discard", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("fixture start missing");
+    let ready = () => {};
+    const preparation = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    vi.spyOn(f.workspace as FinalizationWorkspace, "prepare").mockImplementation(
+      async (_input, signal) => {
+        ready();
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    );
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await preparation;
+    await worker.cancel(f.session, "Stop the fixture.");
+    expect(f.workspace.operations).toEqual(["discard-preparation"]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "canceled",
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
+    expect(f.engine.log.list({ types: ["session.prepare_discarded"] })).toHaveLength(1);
+  });
+
+  it("preserves the lease for unconfirmed preparation after restart", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("fixture session missing");
+    f.engine.board.beginFinish(f.session, "canceled");
+    f.engine.log.append({
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      payload: { sessionId: row.id },
+    });
+    await f.finalizer.recover();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
   });
 
   it("publishes checked commits and records a final remote SHA after a second process check", async () => {

@@ -95,10 +95,31 @@ export class WorkerFinalizer {
         return [line.payload.sessionId, refs.success ? refs.data : []] as const;
       }),
     );
+    const preparation = new Map(
+      log
+        .list({
+          types: ["session.preparing", "session.prepared", "session.prepare_discarded"],
+          limit: Number.MAX_SAFE_INTEGER,
+        })
+        .map(
+          ({ line }) =>
+            [line.payload.sessionId, { phase: line.type, outcome: line.payload.outcome }] as const,
+        ),
+    );
     for (const { session, finish } of board.unfinished()) {
       if (finish === null && session.state === "pending" && !started.has(session.id)) continue;
+      const prepare = preparation.get(session.id);
+      if (prepare?.phase === "session.preparing") {
+        this.#eventForSession(session, "session.finalize_failed", {
+          error: "Unconfirmed Worker preparation remains locked after restart.",
+        });
+        continue;
+      }
       const outcome =
         finish?.outcome ??
+        (prepare?.phase === "session.prepare_discarded" && prepare.outcome === "canceled"
+          ? "canceled"
+          : undefined) ??
         (session.state === "complete"
           ? "done"
           : session.state === "canceled"
@@ -107,6 +128,7 @@ export class WorkerFinalizer {
       try {
         const result = await this.finalize(session.id, outcome, {
           unpushedRefs: started.get(session.id) ?? [],
+          ...(prepare?.phase === "session.prepare_discarded" ? { preparationDiscarded: true } : {}),
         });
         if (
           session.state !== "canceled" &&
@@ -195,6 +217,22 @@ export class WorkerFinalizer {
         ...(start.rejected ? { rejected: true } : {}),
         ...(plan.success && plan.data.unpushedSha !== null ? { unpushedRef: target.unpushed } : {}),
       };
+    }
+    if (control.preparationDiscarded) {
+      // The prepare never became model-visible. The confirmed discard is the
+      // cleanup barrier; there is no session worktree to inspect or push.
+      const empty: Plan = {
+        headSha: null,
+        filesChanged: [],
+        resetHead: null,
+        unpushedSha: null,
+        consume: false,
+      };
+      log.transaction(() => {
+        board.updateFinish(id, { plan: { ...empty } });
+        board.finalizeSession(id, this.#meta(target), { headSha: null, filesChanged: [] });
+      });
+      return { branch: target.branch, headSha: null, filesChanged: [] };
     }
     await this.#quiet(target);
     let plan: Plan;

@@ -66,6 +66,8 @@ export interface FinishResult {
 }
 
 export interface FinishControl {
+  /** The bounded prepare never completed and its owned artifacts were confirmed discarded. */
+  preparationDiscarded?: boolean;
   repair?(instruction: string): Promise<void>;
   unpushedRefs?: string[];
 }
