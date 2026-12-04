@@ -29,6 +29,7 @@ import {
   ModelAssignments,
 } from "./models/assignments.js";
 import { type ModelCatalog, ModelConnector } from "./models/connector.js";
+import type { PlanId } from "./models/plans.js";
 import {
   type ExternalMessenger,
   type RepoHost,
@@ -54,6 +55,7 @@ export interface EngineOptions {
   databasePath: string;
   /** The model for each role; the engine calls them only through its model connector. */
   models: ModelCatalog;
+  enabledPlans?: ReadonlySet<PlanId>;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
   finalization?: {
@@ -104,7 +106,7 @@ export class Engine {
       now: () => clock.now(),
       random: options.random ?? systemIdSource.random,
     });
-    this.connector = new ModelConnector(options.models, this.clock);
+    this.connector = new ModelConnector(options.models, this.clock, options.enabledPlans);
     for (const target of ["coordinator", "orchestrator"] as const) {
       if (!this.connector.has(options.defaults[target])) {
         throw new Error(`The default ${target} model is not registered with the model connector.`);

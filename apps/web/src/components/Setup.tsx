@@ -5,6 +5,7 @@ import type { AssignmentRow, CatalogModel } from "../api/models";
 import { SETUP_STEPS, type SetupStatus, type SetupStep } from "../api/setup";
 import { errorMessage } from "./MessageForm";
 import { Assignments } from "./models/Assignments";
+import { PlanNotice } from "./models/PlanNotice";
 
 const STEP_LABELS: Record<SetupStep, string> = {
   owner: "Owner account",
@@ -183,9 +184,21 @@ function SetupWizard({
                   keys in this application.
                 </p>
                 <ul>
-                  {status.providers.map(({ envName, present }) => (
+                  {status.providers.map(({ envName, present, plan }) => (
                     <li key={envName}>
                       <code>{envName}</code>: {present ? "Present" : "Key missing"}
+                      {plan === undefined ? null : (
+                        <PlanNotice
+                          model={{
+                            plan,
+                            ...(!plan.enabled
+                              ? { unavailableReason: "plan_preset_disabled" as const }
+                              : present
+                                ? {}
+                                : { unavailableReason: "missing_api_key" as const }),
+                          }}
+                        />
+                      )}
                     </li>
                   ))}
                 </ul>
