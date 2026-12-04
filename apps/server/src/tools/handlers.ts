@@ -302,8 +302,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           trust: "relay",
           causedBy: call.callEventId,
         });
-        // 02 §6: a result is ready for the person; a block or question waits on them.
-        const status: ThreadState = input.outcome === "result" ? "review_ready" : "blocked";
+        // 02 §6: a result is ready for the person; a block or question waits on
+        // them, and so does a result while a decision card is still open.
+        const openCard = board.listDecisions(thread.id).some((card) => card.status === "open");
+        const status: ThreadState =
+          input.outcome === "result" && !openCard ? "review_ready" : "blocked";
         board.setThreadStatus(thread.id, status);
         return { messageId: envelope.id };
       }),
@@ -380,6 +383,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       log.transaction(() => {
         const thread = ownThread(call);
         const { idempotencyKey: _key, ...request } = input;
+        // 02 P6: an external message leaves the project, so its text is checked
+        // before the person is asked to approve it.
+        if (request.action?.type === "message.external") {
+          const secrets = checkSecrets(request.action.body);
+          if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
+        }
         const decisionId = ids.next("dec");
         const envelope = messages.post({
           projectId: call.projectId,
@@ -670,12 +679,16 @@ async function perform(deps: HandlerDeps, action: GuardedAction): Promise<Record
     case "branch.delete":
       await deps.repo.deleteBranch({ repo: action.repo, branch: action.branch, sha: action.sha });
       return {};
-    case "message.external":
+    case "message.external": {
       if (deps.external === undefined) {
         throw new ToolFailure("upstream", "No external message channel is configured.");
       }
+      // 02 P6, once more right before the text leaves.
+      const secrets = checkSecrets(action.body);
+      if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
       await deps.external.send({ channel: action.channel, to: action.to, body: action.body });
       return {};
+    }
   }
 }
 

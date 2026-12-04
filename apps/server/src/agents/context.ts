@@ -41,10 +41,16 @@ export function coordinatorInput(
 ): MoveInput {
   const project = deps.board.getProject(projectId);
   if (project === undefined) throw new Error("project not found");
+  // History stops at the trigger: an event that arrived after it while this
+  // move waited in the queue is not shown as earlier than the trigger.
   const chat = deps.log
-    .list({ projectId, types: ["message.chat.message"], latest: CHAT_WINDOW + 1 })
-    .filter((stored) => stored.line.thread === null && stored.line.id !== trigger.line.id)
-    .slice(-CHAT_WINDOW);
+    .list({
+      projectId,
+      types: ["message.chat.message"],
+      beforeSeq: trigger.seq,
+      latest: CHAT_WINDOW,
+    })
+    .filter((stored) => stored.line.thread === null);
   const threads = deps.board.listThreads(projectId);
   const render = renderer(deps.board, aliases, project.coordinatorId);
 
@@ -89,8 +95,13 @@ export function orchestratorInput(
   const render = renderer(deps.board, aliases, agentId);
   const opened = deps.log.get(thread.openEventId);
   const history = deps.log
-    .list({ threadId: thread.id, types: MESSAGE_TYPES, latest: THREAD_WINDOW + 2 })
-    .filter((stored) => stored.line.id !== thread.openEventId && stored.line.id !== trigger.line.id)
+    .list({
+      threadId: thread.id,
+      types: MESSAGE_TYPES,
+      beforeSeq: trigger.seq,
+      latest: THREAD_WINDOW + 1,
+    })
+    .filter((stored) => stored.line.id !== thread.openEventId)
     .slice(-THREAD_WINDOW);
   const issues = deps.board.listIssuesOfThread(thread.id);
   const decisions = deps.board.listDecisions(thread.id);

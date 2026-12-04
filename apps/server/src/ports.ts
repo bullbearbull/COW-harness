@@ -53,6 +53,13 @@ export interface RepoHost {
   }): Promise<{ sha: string }>;
   /** The branch's head right now, or null when the branch does not exist. */
   branchHead(repo: string, branch: string): Promise<string | null>;
+  /**
+   * Deletes the branch only while its head is still `sha`, the head the person
+   * approved (02 P1). The comparison and the delete must be one step on the
+   * host: a separate read followed by a plain delete could remove commits
+   * pushed in between. When the head differs the call fails with `ToolFailure`
+   * code `conflict` and deletes nothing.
+   */
   deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
 }
 

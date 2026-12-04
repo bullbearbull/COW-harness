@@ -531,7 +531,16 @@ export class Board {
       .all();
   }
 
-  answerDecision(id: string, chosen: number, answeredBy: string, trust: Trust): DecisionRow {
+  /**
+   * Answers an open card. The update only touches a card that is still open,
+   * so a second answer can never replace the first; it returns undefined then.
+   */
+  answerDecision(
+    id: string,
+    chosen: number,
+    answeredBy: string,
+    trust: Trust,
+  ): DecisionRow | undefined {
     return this.#db
       .update(t.decision)
       .set({
@@ -541,7 +550,7 @@ export class Board {
         answeredBy,
         answeredAt: this.#clock.iso(),
       })
-      .where(eq(t.decision.id, id))
+      .where(and(eq(t.decision.id, id), eq(t.decision.status, "open")))
       .returning()
       .get();
   }

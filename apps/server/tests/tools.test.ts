@@ -1,10 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExternalMessenger } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import type { ToolCall } from "../src/tools/runner.js";
 import { coordinatorCall, fails, ok, openThread, type Setup, setup } from "./helpers.js";
 
 const REPO = "acme/app";
 type Call = Omit<ToolCall, "callEventId">;
+// Built from parts so the fake key never appears in plain text.
+const FAKE_KEY = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 async function newIssue(s: Setup, call: Call, title = "Export button"): Promise<string> {
   return (await ok(s, call, "issue_save", { title })).id as string;
@@ -58,6 +65,25 @@ describe("ToolRunner", () => {
     const changed = await fails(s, call, "thread_open", { ...input, title: "Another" });
     expect(changed.code).toBe("conflict");
     await s.engine.idle();
+  });
+
+  it("keeps no thread when its replay record cannot be saved", async () => {
+    const s = setup();
+    const chat = s.engine.postChat(s.projectId, s.ownerId, "Please fix the export button.");
+    await s.engine.idle();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(s.engine.board, "saveIdempotent").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    const error = await fails(s, coordinatorCall(s, chat.id), "thread_open", {
+      title: "Fix export",
+      goal: "Export works.",
+      citeMessageIds: [chat.id],
+      idempotencyKey: "open-export",
+    });
+    expect(error.code).toBe("upstream");
+    expect(s.engine.board.listThreads(s.projectId)).toEqual([]);
+    expect(s.engine.log.list({ types: ["message.thread.open"] })).toEqual([]);
   });
 });
 
@@ -212,6 +238,68 @@ describe("decision cards", () => {
     expect((thrown as ToolFailure).error.code).toBe("conflict");
     expect(s.engine.board.getDecision(decisionId)?.chosen).toBe(1);
     await s.engine.idle();
+  });
+
+  it("never lets a second write replace the first answer", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    expect(s.engine.board.answerDecision(decisionId, 1, s.ownerId, "principal")).toBeDefined();
+    expect(s.engine.board.answerDecision(decisionId, 0, s.ownerId, "principal")).toBeUndefined();
+    expect(s.engine.board.getDecision(decisionId)?.chosen).toBe(1);
+    await s.engine.idle();
+  });
+
+  it("keeps the thread blocked when a result comes while a card is open", async () => {
+    const s = setup();
+    const { thread, call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    await ok(s, call, "report", { outcome: "result", summary: "The fix is ready.", outputs: [] });
+    expect(s.engine.board.getThread(thread.id)?.status).toBe("blocked");
+
+    s.engine.answerDecision(decisionId, s.ownerId, 1);
+    await s.engine.idle();
+    await ok(s, call, "report", { outcome: "result", summary: "Left it open.", outputs: [] });
+    expect(s.engine.board.getThread(thread.id)?.status).toBe("review_ready");
+  });
+
+  it("refuses an external message with a secret, when asked and when sent", async () => {
+    const sent: Parameters<ExternalMessenger["send"]>[0][] = [];
+    const s = setup({ external: { send: async (input) => void sent.push(input) } });
+    const { thread, call } = await openThread(s);
+    const request = {
+      question: "Send the release note?",
+      options: [
+        { label: "Send", consequence: "Sends the note.", executes: true },
+        { label: "Wait", consequence: "Keeps it here." },
+      ],
+      recommended: 0,
+      action: {
+        type: "message.external",
+        channel: "email",
+        to: ["team@example.test"],
+        body: `The key is ${FAKE_KEY}.`,
+      },
+    };
+    const asked = await fails(s, call, "decision_request", request);
+    expect(asked.code).toBe("forbidden");
+    expect(s.engine.board.listDecisions(thread.id)).toEqual([]);
+
+    // A card stored some other way is still checked right before sending.
+    const decisionId = "dec_01JF3Q2A4B5C6D7E8F9G0H1J2K";
+    s.engine.board.createDecision({
+      id: decisionId,
+      threadId: thread.id,
+      issueId: null,
+      request: request as never,
+      requestEventId: thread.openEventId,
+    });
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    await s.engine.idle();
+    const executed = await fails(s, call, "decision_execute", { decisionId });
+    expect(executed.code).toBe("forbidden");
+    expect(sent).toEqual([]);
+    expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({ ok: false });
   });
 });
 

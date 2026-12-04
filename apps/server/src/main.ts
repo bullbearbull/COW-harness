@@ -16,6 +16,12 @@ import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
 const Env = z.object({
   COW_DATABASE: z.string().min(1).default("data/cow.db"),
   COW_PORT: z.coerce.number().int().positive().default(8787),
+  /**
+   * The address to listen on. The server speaks plain HTTP and the owner's
+   * token travels in a header, so it listens on this machine only unless told
+   * otherwise. Open it wider only behind a proxy that terminates TLS.
+   */
+  COW_HOST: z.string().min(1).default("127.0.0.1"),
   COW_COORDINATOR_MODEL: z.string().min(1),
   COW_ORCHESTRATOR_MODEL: z.string().min(1).optional(),
   /** First run only: the owner, their token and the first project. */
@@ -46,14 +52,25 @@ const engine = new Engine({
   repo: unconnectedRepo,
 });
 
+const known = engine.board
+  .listActors("human")
+  .find((actor) => actor.handle === env.COW_OWNER_HANDLE);
+const existing = engine.board.listProjects().find((row) => row.key === env.COW_PROJECT_KEY);
+// Never hand an existing project to someone else by changing a setting.
+if (existing !== undefined && existing.ownerId !== known?.id) {
+  throw new Error(
+    `Project ${existing.key} belongs to another person than COW_OWNER_HANDLE "${env.COW_OWNER_HANDLE}". Set COW_OWNER_HANDLE to the project's owner.`,
+  );
+}
 const owner =
-  engine.board.listActors("human").find((actor) => actor.handle === env.COW_OWNER_HANDLE) ??
-  engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
+  known ?? engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
 const project =
-  engine.board.listProjects().find((row) => row.key === env.COW_PROJECT_KEY) ??
+  existing ??
   engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
 
 const app = createApi(engine, { tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }] });
-serve({ fetch: app.fetch, port: env.COW_PORT }, (info) => {
-  console.log(`engine listening on port ${info.port}, project ${project.key} (${project.id})`);
+serve({ fetch: app.fetch, port: env.COW_PORT, hostname: env.COW_HOST }, (info) => {
+  console.log(
+    `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
+  );
 });

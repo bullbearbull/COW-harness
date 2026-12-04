@@ -6,7 +6,7 @@ import {
   type ThreadId,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
@@ -36,6 +36,8 @@ export interface EventQuery {
   threadId?: string;
   types?: string[];
   afterSeq?: number;
+  /** Only events before this position, for history up to a triggering event. */
+  beforeSeq?: number;
   /** At most this many, from the start (or after `afterSeq`). */
   limit?: number;
   /** Only the newest this many, still returned oldest first. Overrides `limit`. */
@@ -128,6 +130,7 @@ export class EventLog {
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
+    if (query.beforeSeq !== undefined) conditions.push(lt(event.seq, query.beforeSeq));
     const where = and(...conditions);
     if (query.latest !== undefined) {
       const rows = this.#database.db

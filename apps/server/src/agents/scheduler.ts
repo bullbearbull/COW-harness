@@ -1,6 +1,7 @@
 import type { MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
+import { describeError } from "../models/connector.js";
 
 export type MoveRunner = (agentId: string, triggerEventId: string) => Promise<void>;
 
@@ -25,7 +26,8 @@ export class Scheduler {
     const next = previous
       .then(() => this.#run(agentId, triggerEventId))
       .catch((error: unknown) => {
-        console.error("agent move failed", error);
+        // A provider error can carry a key in its message: log the masked description only.
+        console.error("agent move failed", describeError(error));
       })
       .finally(() => {
         this.#pending -= 1;

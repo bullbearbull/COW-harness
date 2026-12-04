@@ -187,13 +187,17 @@ export class Engine {
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */
   answerDecision(decisionId: string, personId: string, chosen: number): MessageEnvelope {
-    const card = this.board.getDecision(decisionId);
-    if (card === undefined) throw notFound(`Decision ${decisionId}`);
-    const thread = this.threadFor(card.threadId, personId);
-    const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
-    if (!check.ok) throw ToolFailure.fromDenial(check);
+    // The read, the check and the write share one transaction, and the write
+    // only answers a card that is still open.
     return this.log.transaction(() => {
-      this.board.answerDecision(card.id, chosen, personId, "principal");
+      const card = this.board.getDecision(decisionId);
+      if (card === undefined) throw notFound(`Decision ${decisionId}`);
+      const thread = this.threadFor(card.threadId, personId);
+      const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
+      if (!check.ok) throw ToolFailure.fromDenial(check);
+      if (this.board.answerDecision(card.id, chosen, personId, "principal") === undefined) {
+        throw new ToolFailure("conflict", "The decision card already has an answer.");
+      }
       const envelope = this.messages.post({
         projectId: thread.projectId,
         threadId: thread.id,

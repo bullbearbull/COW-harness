@@ -147,9 +147,19 @@ export class ToolRunner {
       }
       return earlier.result.data;
     }
-    const data = await handler(input, call);
-    this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
-    return data;
+    const save = (data: unknown) => {
+      this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
+      return data;
+    };
+    // A handler that finishes without waiting commits its board writes and the
+    // replay record in one transaction, so a crash cannot keep one without the
+    // other. A handler that waits on a port (a Worker, the repository host)
+    // cannot hold a transaction open; its record is saved once it returns.
+    const immediate = this.#log.transaction(() => {
+      const result = handler(input, call);
+      return result instanceof Promise ? { later: result } : { now: save(result) };
+    });
+    return "now" in immediate ? immediate.now : save(await immediate.later);
   }
 }
 

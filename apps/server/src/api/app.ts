@@ -138,11 +138,13 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
 
     return streamSSE(c, async (stream) => {
       // Subscribe before reading the backlog so nothing falls between the two.
-      const fresh: StoredEvent[] = [];
+      // The subscription only marks that new events exist; they are read back
+      // from the log a page at a time, so a slow client holds no queue in memory.
+      let fresh = false;
       let wake: (() => void) | undefined;
       const unsubscribe = engine.log.subscribe((stored) => {
         if (stored.line.project !== project.id) return;
-        fresh.push(stored);
+        fresh = true;
         wake?.();
       });
       stream.onAbort(() => {
@@ -158,16 +160,23 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
         });
         after = stored.seq;
       };
-      try {
+      const catchUp = async () => {
         for (;;) {
           const page = engine.log.list({ projectId: project.id, afterSeq: after, limit: PAGE });
-          for (const stored of page) await send(stored);
-          if (page.length < PAGE) break;
+          for (const stored of page) {
+            if (stream.aborted) return;
+            await send(stored);
+          }
+          if (page.length < PAGE) return;
         }
+      };
+      try {
+        await catchUp();
         while (!stream.aborted) {
-          while (fresh.length > 0) {
-            const next = fresh.shift();
-            if (next !== undefined) await send(next);
+          if (fresh) {
+            fresh = false;
+            await catchUp();
+            continue;
           }
           const timedOut = await new Promise<boolean>((resolve) => {
             const timer = setTimeout(() => resolve(true), keepAliveMs);
