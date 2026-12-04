@@ -109,7 +109,7 @@ interface DecisionAnswer { decisionId: Id; chosen: number }
 
 ```ts
 type GuardedAction =
-  | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: "squash" }
+  | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: "squash" }  // 병합 방식은 검토 필요(02의 R7)
   | { type: "branch.delete"; repo: string; branch: string; sha: string }
   | { type: "message.external"; channel: string; to: string[]; body: string };
 ```
