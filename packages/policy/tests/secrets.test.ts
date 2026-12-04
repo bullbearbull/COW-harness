@@ -222,8 +222,8 @@ describe("scanSecrets ordering and redaction", () => {
 
 describe("scanSecrets partial overlap with a known format", () => {
   // biome-ignore-start lint/style/useTemplate: concatenation keeps each fake value out of plain text.
-  const tail = "Tq6wE9rT3yU7iO1pA5sDgH8jK0mN2";
-  const head = "Zx7Lm2Np8Qr4St6Uv0WaYb3Cd5Ef7G";
+  const tail = "Tq6wE9rT3yU7iO" + "1pA5sDgH8jK0mN2";
+  const head = "Zx7Lm2Np8Qr4St6" + "Uv0WaYb3Cd5Ef7G";
   // biome-ignore-end lint/style/useTemplate: end of fake values.
 
   it("redacts a high-entropy tail that follows an AWS key", () => {

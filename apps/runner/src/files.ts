@@ -1,17 +1,18 @@
 import { constants } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  stat,
-  unlink,
-  writeFile as writeFsFile,
-} from "node:fs/promises";
+import { type FileHandle, lstat, open, readdir, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { createContext, Script } from "node:vm";
 import { errorCode, RunnerError } from "./errors.js";
-import { resolveInside, workspaceRelative } from "./paths.js";
+import {
+  NO_FOLLOW,
+  resolveInside,
+  resolveWorkspacePath,
+  verifyWorkspaceHandle,
+  type WorkspacePath,
+  withWorkspaceDirectory,
+  withWorkspaceEntry,
+  workspaceRelative,
+} from "./paths.js";
 
 const READ_LIMIT = 256 * 1024;
 const WRITE_LIMIT = 1024 * 1024;
@@ -30,43 +31,53 @@ function translate(error: unknown): never {
   throw new RunnerError("upstream", "The workspace filesystem operation failed.");
 }
 
-function textContents(buffer: Buffer, truncated: boolean): string {
+function textContents(buffer: Buffer, truncated: boolean, editing = false): string {
   if (buffer.subarray(0, BINARY_PROBE).includes(0)) {
     throw new RunnerError("invalid_input", "The file looks binary.");
   }
-  return new TextDecoder().decode(buffer, { stream: truncated });
+  try {
+    return new TextDecoder("utf-8", { fatal: editing, ignoreBOM: editing }).decode(buffer, {
+      stream: truncated,
+    });
+  } catch {
+    throw new RunnerError("invalid_input", "The file is not valid UTF-8.");
+  }
 }
 
 async function readPrefix(
-  target: string,
+  target: WorkspacePath,
   max: number,
-): Promise<{
-  buffer: Buffer;
-  truncated: boolean;
-}> {
+): Promise<{ buffer: Buffer; truncated: boolean }> {
+  if (target.physical === target.root) {
+    throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+  }
   try {
-    if (!(await stat(target)).isFile()) {
-      throw new RunnerError("invalid_input", "The workspace entry is not a file.");
-    }
-    const handle = await open(target, constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      if (!(await handle.stat()).isFile()) {
-        throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+    return await withWorkspaceEntry(target, false, async (entry) => {
+      const handle = await open(entry, constants.O_RDONLY | constants.O_NONBLOCK | NO_FOLLOW);
+      try {
+        if (!(await handle.stat()).isFile()) {
+          throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+        }
+        await verifyWorkspaceHandle(target.root, handle, target.physical);
+        return await readFrom(handle, max);
+      } finally {
+        await handle.close();
       }
-      const data = Buffer.allocUnsafe(max + 1);
-      let offset = 0;
-      while (offset < data.length) {
-        const { bytesRead } = await handle.read(data, offset, data.length - offset, null);
-        if (bytesRead === 0) break;
-        offset += bytesRead;
-      }
-      return { buffer: data.subarray(0, Math.min(offset, max)), truncated: offset > max };
-    } finally {
-      await handle.close();
-    }
+    });
   } catch (error) {
     return translate(error);
   }
+}
+
+async function readFrom(handle: FileHandle, max: number) {
+  const data = Buffer.allocUnsafe(max + 1);
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return { buffer: data.subarray(0, Math.min(offset, max)), truncated: offset > max };
 }
 
 function lines(text: string): string[] {
@@ -98,12 +109,12 @@ export async function readFile(worktree: string, input: ReadFileInput): Promise<
   ) {
     throw new RunnerError("invalid_input", "The line range is invalid.");
   }
-  const target = await resolveInside(worktree, input.path);
+  const target = await resolveWorkspacePath(worktree, input.path);
   const { buffer, truncated } = await readPrefix(target, READ_LIMIT);
   const text = textContents(buffer, truncated);
   const fileLines = lines(text);
   return {
-    path: workspaceRelative(worktree, target),
+    path: workspaceRelative(worktree, target.candidate),
     content:
       startLine === undefined && endLine === undefined
         ? text
@@ -118,55 +129,39 @@ export interface WriteFileInput {
   content: string;
 }
 
-async function createParents(worktree: string, target: string) {
-  const names = path.relative(worktree, path.dirname(target)).split(path.sep).filter(Boolean);
-  let rel = ".";
-  for (const name of names) {
-    rel = path.join(rel, name);
-    const dir = await resolveInside(worktree, rel);
-    try {
-      await mkdir(dir);
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") translate(error);
-    }
-    try {
-      const checked = await resolveInside(worktree, rel);
-      if (!(await stat(checked)).isDirectory()) {
-        throw new RunnerError("invalid_input", "A parent workspace entry is not a directory.");
-      }
-    } catch (error) {
-      translate(error);
-    }
-  }
-}
-
 export async function writeFile(
   worktree: string,
   input: WriteFileInput,
 ): Promise<{ path: string; bytes: number }> {
   const bytes = Buffer.byteLength(input.content);
   if (bytes > WRITE_LIMIT) throw new RunnerError("limit", "The file content exceeds 1 MiB.");
-  const target = await resolveInside(worktree, input.path);
-  if (workspaceRelative(worktree, target) === ".") {
+  const target = await resolveWorkspacePath(worktree, input.path);
+  if (target.physical === target.root) {
     throw new RunnerError("invalid_input", "The workspace entry is not a file.");
   }
   try {
-    await createParents(worktree, target);
-    const checked = await resolveInside(worktree, input.path);
-    try {
-      if (!(await stat(checked)).isFile()) {
-        throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+    await withWorkspaceEntry(target, true, async (entry) => {
+      // Opening without O_TRUNC keeps an existing file unchanged until its
+      // descriptor has been verified. Parent traversal is descriptor-bound on Linux.
+      const handle = await open(
+        entry,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_NONBLOCK | NO_FOLLOW,
+      );
+      try {
+        if (!(await handle.stat()).isFile()) {
+          throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+        }
+        await verifyWorkspaceHandle(target.root, handle, target.physical);
+        await handle.truncate(0);
+        await handle.writeFile(input.content);
+      } finally {
+        await handle.close();
       }
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT") throw error;
-    }
-    await writeFsFile(checked, input.content, {
-      flag: constants.O_WRONLY | constants.O_TRUNC | constants.O_CREAT | constants.O_NONBLOCK,
     });
   } catch (error) {
     translate(error);
   }
-  return { path: workspaceRelative(worktree, target), bytes };
+  return { path: workspaceRelative(worktree, target.candidate), bytes };
 }
 
 export interface EditFileInput {
@@ -177,36 +172,75 @@ export interface EditFileInput {
 
 export async function editFile(worktree: string, input: EditFileInput): Promise<{ path: string }> {
   if (!input.oldText) throw new RunnerError("invalid_input", "The old text must not be empty.");
-  const target = await resolveInside(worktree, input.path);
-  const { buffer, truncated } = await readPrefix(target, WRITE_LIMIT);
-  if (truncated) throw new RunnerError("limit", "The file content exceeds 1 MiB.");
-  const text = textContents(buffer, false);
-  let count = 0;
-  let first = -1;
-  let next = text.indexOf(input.oldText);
-  while (next !== -1) {
-    if (first === -1) first = next;
-    count += 1;
-    next = text.indexOf(input.oldText, next + 1);
+  const target = await resolveWorkspacePath(worktree, input.path);
+  if (target.physical === target.root) {
+    throw new RunnerError("invalid_input", "The workspace entry is not a file.");
   }
-  if (count === 0) throw new RunnerError("not_found", "The text was not found.");
-  if (count > 1) {
-    throw new RunnerError("conflict", `The text occurs ${count} times; include more context.`);
+  try {
+    await withWorkspaceEntry(target, false, async (entry) => {
+      const handle = await open(entry, constants.O_RDWR | constants.O_NONBLOCK | NO_FOLLOW);
+      try {
+        if (!(await handle.stat()).isFile()) {
+          throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+        }
+        await verifyWorkspaceHandle(target.root, handle, target.physical);
+        const { buffer, truncated } = await readFrom(handle, WRITE_LIMIT);
+        if (truncated) throw new RunnerError("limit", "The file content exceeds 1 MiB.");
+        const text = textContents(buffer, false, true);
+        const first = text.indexOf(input.oldText);
+        if (first < 0) throw new RunnerError("not_found", "The text was not found.");
+        let count = 1;
+        for (
+          let next = text.indexOf(input.oldText, first + 1);
+          next !== -1;
+          next = text.indexOf(input.oldText, next + 1)
+        ) {
+          count++;
+        }
+        if (count > 1) {
+          throw new RunnerError(
+            "conflict",
+            `The text occurs ${count} times; include more context.`,
+          );
+        }
+        const content =
+          text.slice(0, first) + input.newText + text.slice(first + input.oldText.length);
+        if (Buffer.byteLength(content) > WRITE_LIMIT) {
+          throw new RunnerError("limit", "The file content exceeds 1 MiB.");
+        }
+        // Read and update the same verified file rather than reopening the path.
+        await verifyWorkspaceHandle(target.root, handle, target.physical);
+        await handle.truncate(0);
+        await handle.writeFile(content);
+      } finally {
+        await handle.close();
+      }
+    });
+  } catch (error) {
+    translate(error);
   }
-  const result = await writeFile(worktree, {
-    path: input.path,
-    content: text.slice(0, first) + input.newText + text.slice(first + input.oldText.length),
-  });
-  return { path: result.path };
+  return { path: workspaceRelative(worktree, target.candidate) };
 }
 
 export async function deleteFile(worktree: string, input: { path: string }): Promise<void> {
-  const target = await resolveInside(worktree, input.path);
+  // Unlink the named entry, not the target of a stable internal link.
+  const validated = await resolveWorkspacePath(worktree, input.path);
+  if (validated.physical === validated.root) {
+    throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+  }
+  const parent = await resolveWorkspacePath(
+    worktree,
+    path.dirname(workspaceRelative(worktree, validated.candidate)),
+  );
   try {
-    if (!(await stat(target)).isFile()) {
-      throw new RunnerError("invalid_input", "The workspace entry is not a file.");
-    }
-    await unlink(target);
+    await withWorkspaceEntry(validated, false, async (entry) => {
+      if (!(await lstat(entry)).isFile()) {
+        throw new RunnerError("invalid_input", "The workspace entry is not a file.");
+      }
+    });
+    await withWorkspaceDirectory(parent.root, parent.physical, false, async (directory) => {
+      await unlink(path.join(directory, path.basename(validated.candidate)));
+    });
   } catch (error) {
     translate(error);
   }
@@ -226,22 +260,24 @@ export async function listDir(
   worktree: string,
   input: { path?: string } = {},
 ): Promise<{ entries: DirectoryEntry[]; truncated: boolean }> {
-  const target = await resolveInside(worktree, input.path ?? ".");
+  const target = await resolveWorkspacePath(worktree, input.path ?? ".");
   try {
-    const candidates = (await readdir(target, { withFileTypes: true }))
-      .filter((entry) => entry.name.toLowerCase() !== ".git")
-      .sort(byName);
-    const entries: DirectoryEntry[] = [];
-    for (const item of candidates.slice(0, 1000)) {
-      if (item.isFile()) {
-        const info = await lstat(path.join(target, item.name));
-        entries.push({ name: item.name, type: "file", size: info.size });
-      } else {
-        const type = item.isDirectory() ? "dir" : item.isSymbolicLink() ? "symlink" : "other";
-        entries.push({ name: item.name, type });
+    return await withWorkspaceDirectory(target.root, target.physical, false, async (entry) => {
+      const candidates = (await readdir(entry, { withFileTypes: true }))
+        .filter((entry) => entry.name.toLowerCase() !== ".git")
+        .sort(byName);
+      const entries: DirectoryEntry[] = [];
+      for (const item of candidates.slice(0, 1000)) {
+        if (item.isFile()) {
+          const info = await lstat(path.join(entry, item.name));
+          entries.push({ name: item.name, type: "file", size: info.size });
+        } else {
+          const type = item.isDirectory() ? "dir" : item.isSymbolicLink() ? "symlink" : "other";
+          entries.push({ name: item.name, type });
+        }
       }
-    }
-    return { entries, truncated: candidates.length > 1000 };
+      return { entries, truncated: candidates.length > 1000 };
+    });
   } catch (error) {
     return translate(error);
   }
@@ -259,6 +295,13 @@ export interface CodeMatch {
   path: string;
   line: number;
   text: string;
+}
+
+export function isMissingSearchDescendant(isRoot: boolean, error: unknown): boolean {
+  if (isRoot) return false;
+  return error instanceof RunnerError
+    ? error.error.code === "not_found"
+    : errorCode(error) === "ENOENT";
 }
 
 export async function searchCode(
@@ -320,18 +363,25 @@ export async function searchCode(
     }
     try {
       // Search must not follow links, even those that remain inside the worktree.
-      const info = await lstat(target);
+      const entry = await resolveWorkspacePath(worktree, rel, false);
+      const info = await withWorkspaceEntry(entry, false, (bound) =>
+        entry.physical === entry.root ? stat(bound) : lstat(bound),
+      );
       if (info.isSymbolicLink()) continue;
       if (info.isDirectory()) {
-        const entries = (await readdir(target, { withFileTypes: true })).sort(byName);
+        const entries = await withWorkspaceDirectory(
+          entry.root,
+          entry.physical,
+          false,
+          async (bound) => (await readdir(bound, { withFileTypes: true })).sort(byName),
+        );
         for (const entry of entries.reverse()) {
           if (entry.isDirectory() || entry.isFile()) stack.push(path.join(target, entry.name));
         }
         continue;
       }
       if (!info.isFile() || info.size > WRITE_LIMIT) continue;
-      await resolveInside(worktree, rel);
-      const { buffer, truncated: fileTruncated } = await readPrefix(target, WRITE_LIMIT);
+      const { buffer, truncated: fileTruncated } = await readPrefix(entry, WRITE_LIMIT);
       if (fileTruncated || buffer.subarray(0, BINARY_PROBE).includes(0)) continue;
       const fileLines = lines(Buffer.from(buffer).toString("utf8"));
       for (const [index, value] of fileLines.entries()) {
@@ -343,8 +393,7 @@ export async function searchCode(
         matches.push({ path: rel, line: index + 1, text: value.slice(0, 300) });
       }
     } catch (error) {
-      if (target === root || error instanceof RunnerError) throw error;
-      if (errorCode(error) !== "ENOENT") translate(error);
+      if (!isMissingSearchDescendant(target === root, error)) translate(error);
     }
   }
 

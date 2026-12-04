@@ -1,6 +1,6 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "../src/index.js";
 import { git, makeFixture } from "./fixture.js";
 
@@ -79,11 +79,15 @@ it("commits only targeted paths and verifies ordered history", async () => {
   expect((await gitDiff(ws, issueId, { paths: ["tracked.txt"] })).diff).toContain(
     "+Changed fixture",
   );
+  const observedGit = vi.spyOn(ws, "runWorktreeGit");
   const changed = await gitCommit(ws, issueId, {
     message: "Change fixture",
     paths: ["tracked.txt"],
   });
   expect(changed.filesChanged).toEqual(["tracked.txt"]);
+  const show = observedGit.mock.calls.find(([, args]) => args[0] === "show");
+  expect(show?.[1].at(-1)).toBe(changed.sha);
+  observedGit.mockRestore();
   expect((await gitStatus(ws, issueId)).changed).toEqual([{ path: "other.txt", kind: "added" }]);
   expect(await ws.commitsSince(issueId, first)).toEqual([
     { sha: changed.sha, subject: "Change fixture" },

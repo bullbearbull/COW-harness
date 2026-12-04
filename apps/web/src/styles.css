@@ -1,0 +1,100 @@
+input,
+textarea,
+button {
+  font: inherit;
+}
+
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0 auto;
+  max-width: 75rem;
+  padding: 1rem;
+}
+
+header {
+  align-items: center;
+  border-bottom: 1px solid #b9b9b9;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+header h1,
+header p {
+  margin: 0 0 0.65rem;
+}
+
+header button {
+  margin: 0 0 0.65rem auto;
+}
+
+.workspace {
+  display: grid;
+  gap: 1.5rem;
+  grid-template-columns: minmax(10rem, 1fr) minmax(0, 3fr);
+}
+
+nav {
+  border-right: 1px solid #b9b9b9;
+  padding: 1rem 0.65rem 0 0;
+}
+
+nav ul,
+.messages {
+  list-style: none;
+  padding: 0;
+}
+
+nav li,
+.messages li {
+  margin-bottom: 0.5rem;
+}
+
+nav [aria-pressed="true"] {
+  font-weight: bold;
+}
+
+.messages p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.messages time {
+  font-size: 0.85rem;
+}
+
+.decision {
+  border: 1px solid #b9b9b9;
+  padding: 0 0.75rem 0.5rem;
+}
+
+form,
+form label {
+  display: grid;
+  gap: 0.4rem;
+}
+
+form {
+  justify-items: start;
+  margin-bottom: 1.5rem;
+  max-width: 36rem;
+}
+
+form label {
+  width: 100%;
+}
+
+textarea {
+  min-height: 4rem;
+}
+
+@media (max-width: 36rem) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  nav {
+    border-bottom: 1px solid #b9b9b9;
+    border-right: 0;
+  }
+}

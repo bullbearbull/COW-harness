@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
-import { RunnerError } from "./errors.js";
-import { resolveInside } from "./paths.js";
-import type { ProcessTracker } from "./processes.js";
+import { realpathSync } from "node:fs";
+import { errorCode, RunnerError } from "./errors.js";
+import { isInside, resolveWorkspacePath, withWorkspaceDirectory } from "./paths.js";
+import { checkSessionId, currentStat, type ProcessTracker, stillRunning } from "./processes.js";
 
 export interface CommandRule {
   program: string;
@@ -77,11 +77,43 @@ class Tail {
   }
 }
 
+/** A quick exit is not an unsafe live child with an unverified directory. */
+export function verifyLinuxChildCwd(
+  root: string,
+  lookup: () => string,
+  hasExited: () => boolean,
+): boolean {
+  try {
+    return isInside(root, lookup());
+  } catch {
+    return hasExited();
+  }
+}
+
+export function observedCommandExit(child: {
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+}) {
+  return { exitCode: child.exitCode, signal: child.signalCode };
+}
+
+function childHasExited(pid: number): boolean {
+  const current = currentStat(pid);
+  if (current !== undefined) return !stillRunning(current);
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+}
+
 export async function runCommand(
   ctx: CommandContext,
   options: CommandOptions,
   input: CommandInput,
 ): Promise<CommandResult> {
+  checkSessionId(ctx.sessionId);
   const [program, ...args] = input.argv;
   if (!program || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
     throw new RunnerError("invalid_input", "The command arguments are invalid.");
@@ -112,16 +144,52 @@ export async function runCommand(
     throw new RunnerError("invalid_input", "The command limits are invalid.");
   }
   const timeout = Math.min(requestedTimeout, 600_000);
-  const cwd = await resolveInside(ctx.worktree, input.cwd ?? ".");
+  const checkAdmission = ctx.tracker.commandAdmission(ctx.sessionId);
+  const cwd = await resolveWorkspacePath(ctx.worktree, input.cwd ?? ".");
   try {
-    if (!(await stat(cwd)).isDirectory()) {
-      throw new RunnerError("invalid_input", "The command working directory is not a directory.");
-    }
+    const launched = await withWorkspaceDirectory(cwd.root, cwd.physical, false, async (bound) => {
+      checkAdmission();
+      // Box the running command so the cwd descriptor is released immediately
+      // after synchronous spawn/track, not held until command completion.
+      const completion = launch(
+        ctx,
+        options,
+        program,
+        args,
+        bound,
+        cwd.root,
+        timeout,
+        maxOutputBytes,
+      );
+      // The directory handle closes asynchronously; keep an early launch
+      // rejection handled until the caller receives the completion promise.
+      void completion.catch(() => {});
+      return { completion };
+    });
+    return launched.completion;
   } catch (error) {
     if (error instanceof RunnerError) throw error;
-    throw new RunnerError("not_found", "The command working directory does not exist.");
+    const code = errorCode(error);
+    if (code === "ENOENT") {
+      throw new RunnerError("not_found", "The command working directory does not exist.");
+    }
+    if (code === "ENOTDIR") {
+      throw new RunnerError("invalid_input", "The command working directory is not a directory.");
+    }
+    throw new RunnerError("forbidden", "The command working directory could not be opened safely.");
   }
+}
 
+function launch(
+  ctx: CommandContext,
+  options: CommandOptions,
+  program: string,
+  args: string[],
+  cwd: string,
+  root: string,
+  timeout: number,
+  maxOutputBytes: number,
+): Promise<CommandResult> {
   const out = new Tail(maxOutputBytes);
   const err = new Tail(maxOutputBytes);
   const start = performance.now();
@@ -185,6 +253,31 @@ export async function runCommand(
       }
     };
 
+    // Linux launches through the verified directory descriptor. This check
+    // detects a bad observed cwd and stops the group; it does not sandbox
+    // running code. Other platforms lack the descriptor launch/post-check and
+    // require deployment-level filesystem isolation.
+    const pid = child.pid;
+    if (
+      process.platform === "linux" &&
+      pid !== undefined &&
+      !verifyLinuxChildCwd(
+        root,
+        () => realpathSync(`/proc/${pid}/cwd`),
+        () => childHasExited(pid),
+      )
+    ) {
+      settled = true;
+      void signalGroup("SIGKILL").finally(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        reject(
+          new RunnerError("forbidden", "The command working directory could not be verified."),
+        );
+      });
+      return;
+    }
+
     child.once("close", (code, sig) => {
       if (!timedOut) {
         finish(code, sig);
@@ -205,7 +298,8 @@ export async function runCommand(
           // An escaped child can keep the pipes open after this group exits.
           child.stdout.destroy();
           child.stderr.destroy();
-          finish(child.exitCode, child.signalCode ?? "SIGKILL");
+          const observed = observedCommandExit(child);
+          finish(observed.exitCode, observed.signal);
         });
       }, 5_000);
     }, timeout);
