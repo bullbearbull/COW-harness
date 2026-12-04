@@ -45,11 +45,25 @@ interface StoredGeneration {
   source: "state" | "legacy";
 }
 
-export interface WorkspaceStatus extends WorktreeStatus {
+interface ExistingWorkspaceStatus extends WorktreeStatus {
+  worktreeMissing?: never;
   generation?: string;
   sessionId?: string;
   prepareComplete?: boolean;
 }
+
+export interface PendingWorkspaceStatus {
+  worktreeMissing: true;
+  generation: string;
+  sessionId: string;
+  prepareComplete: false;
+  branch?: never;
+  head?: never;
+  clean?: never;
+  changed?: never;
+}
+
+export type WorkspaceStatus = ExistingWorkspaceStatus | PendingWorkspaceStatus;
 
 const MAX_GENERATION_BYTES = 384;
 const fileIdentityPattern = /^[0-9]{1,20}:[0-9]{1,20}:-?[0-9]{1,25}$/u;
@@ -756,15 +770,37 @@ export class Workspaces {
   }
 
   async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
-    const status = await this.status(issueId);
+    // Preserve checked parent directories and do not run Git when there is no worktree.
+    const worktreeMissing =
+      (await this.checkedIssue(issueId)) &&
+      (await directoryIdentity(this.worktreePath(issueId))) === undefined;
+    const status = worktreeMissing ? undefined : await this.status(issueId);
     const stored = await this.readGeneration(issueId).catch((error: unknown) => {
       if (error instanceof RunnerError && error.error.code === "conflict") return undefined;
       throw error;
     });
-    if (stored === undefined || !(await this.matchesGenerationDirectory(issueId, stored))) {
-      return status;
+    const verified =
+      stored !== undefined && (await this.matchesGenerationDirectory(issueId, stored))
+        ? stored.record
+        : undefined;
+    if (status === undefined) {
+      if (
+        verified?.prepareComplete === false &&
+        verified.sessionId !== undefined &&
+        verified.issueIdentity !== undefined &&
+        verified.worktreeIdentity === undefined
+      ) {
+        return {
+          worktreeMissing: true,
+          generation: verified.generation,
+          sessionId: verified.sessionId,
+          prepareComplete: false,
+        };
+      }
+      throw new RunnerError("not_found", "The workspace worktree does not exist.");
     }
-    const { generation, sessionId, prepareComplete } = stored.record;
+    if (verified === undefined) return status;
+    const { generation, sessionId, prepareComplete } = verified;
     return {
       ...status,
       generation,

@@ -489,6 +489,69 @@ function workspaceFixture(fetch: typeof globalThis.fetch) {
 }
 
 describe("runner-backed read-only Workspaces", () => {
+  it("refuses a second Engine before recovering persisted ephemeral read runtimes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cow-wire-lease-recovery-"));
+    const databasePath = join(dir, "engine.sqlite");
+    const fixture = setup({ databasePath });
+    let first: Engine | undefined = fixture.engine;
+    let second: Engine | undefined;
+    try {
+      const meta = {
+        actor: { kind: "human" as const, id: fixture.ownerId },
+        trust: "principal" as const,
+        threadId: null,
+      };
+      const issue = first.board.createIssue(
+        { projectId: fixture.projectId, threadId: null, title: "Lease recovery fixture" },
+        meta,
+      );
+      const reader = first.addWorker(testRole("explore"));
+      const pending = first.board.createSession(
+        {
+          issueId: issue.id,
+          workerId: reader.id,
+          roleId: "explore",
+          model: "test-model",
+          effort: null,
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes: false,
+          branch: null,
+          state: "pending",
+          runtime: "ephemeral_read",
+        },
+        meta,
+      );
+      const quiet = scriptedModel([]).model;
+      const reopen = () =>
+        new Engine({
+          databasePath,
+          models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+          defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+          repo: fixture.repo,
+          recoverEphemeralReadRuntime: true,
+        });
+      const interrupted = { types: ["session.read_runtime_interrupted"] };
+      expect(() => {
+        second = reopen();
+      }).toThrow("already open by another COW Engine");
+      expect(first.board.getSession(pending.id)?.state).toBe("pending");
+      expect(first.log.list(interrupted)).toEqual([]);
+
+      first.close();
+      first = undefined;
+      second = reopen();
+      expect(second.board.getSession(pending.id)?.state).toBe("error");
+      expect(second.log.list(interrupted)).toMatchObject([
+        { line: { payload: { sessionId: pending.id, previousState: "pending" } } },
+      ]);
+    } finally {
+      second?.close();
+      first?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["pending", "active"] as const)(
     "releases the previous ephemeral %s reservation and starts a new read Worker",
     async (state) => {
@@ -573,7 +636,7 @@ describe("runner-backed read-only Workspaces", () => {
         ).toMatchObject([{ line: { payload: { sessionId: previous.id, previousState: state } } }]);
         const refreshed = engine.board.getIssue(issue.id);
         if (refreshed === undefined) throw new Error("Missing persisted issue.");
-        const retry = await engine.prepareIssueDelegate(refreshed, reader.id, meta)();
+        const retry = await engine.prepareIssueDelegate(refreshed, reader.id, meta).run();
         expect(retry).toMatchObject({ kind: "open", queued: false });
         expect(retry.sessionId).not.toBe(previous.id);
         const reopened = engine;

@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { checkBoundary, type OutboundKind, redactSecrets } from "@cow-harness/policy";
 import { IssueSpec, ToolError } from "@cow-harness/protocol";
-import type { PullRequestStatus } from "../../../../packages/repo-host/src/types.js";
-import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
+import type { Board, ChangeMeta, IssuePullRow, IssueRow, ProjectRow } from "../board.js";
 import { boundaryConfig, projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import { canonicalJson } from "../tools/runner.js";
@@ -120,21 +119,34 @@ export function issuePaths(issue: IssueRow): string[] | undefined {
 export function updateLinkedIssue(
   board: Board,
   issue: IssueRow,
-  status: PullRequestStatus,
-  relation: "contributes" | "closes",
+  link: Omit<IssuePullRow, "statusBasis">,
+  previous: IssuePullRow | undefined,
+  firstBasis: string | undefined,
   meta: ChangeMeta & { projectId: string },
+  useFirstBasis = false,
 ): void {
+  // Previously linked rows with no recorded basis cannot prove that a
+  // person has not changed their status. Preserve them rather than guessing.
+  const expected =
+    useFirstBasis || previous === undefined ? firstBasis : (previous.statusBasis ?? undefined);
+  if (expected === undefined) return;
+  if (previous === undefined) board.setPullStatusBasis(issue.id, link.repo, link.pr, expected);
+  if (previous?.state === link.state && previous.relation === link.relation) return;
+  if (board.issueStatusRevision(issue) !== expected) return;
+
   const current = board.getStatus(issue.projectId, issue.statusId)?.type;
   if (current === "completed" || current === "canceled") return;
   const next =
-    status.state === "merged" && relation === "closes"
+    link.state === "merged" && link.relation === "closes"
       ? "completed"
-      : status.state === "open"
+      : link.state === "open"
         ? "review"
         : undefined;
   const id =
     next === undefined
       ? undefined
       : board.statusOfType(issue.projectId, next, issue.teamId ?? undefined)?.id;
-  if (id !== undefined) board.updateIssue(issue.id, { statusId: id }, meta);
+  if (id === undefined || id === issue.statusId) return;
+  const changed = board.updateIssue(issue.id, { statusId: id }, meta);
+  board.setPullStatusBasis(issue.id, link.repo, link.pr, board.issueStatusRevision(changed));
 }

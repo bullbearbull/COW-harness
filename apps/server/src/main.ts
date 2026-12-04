@@ -157,6 +157,11 @@ serve(
     console.log(
       `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
     );
+    // Recovery owns the dispatch admission fence and retry/backoff; neither
+    // recovery nor the health probe should block the API from listening.
+    void engine.recoverBoardDispatches().catch(() => {
+      console.error("The engine could not resume Worker dispatch recovery.");
+    });
     void runnerHealth.check().then((runner) => {
       if (runner.status === "unavailable") {
         console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);

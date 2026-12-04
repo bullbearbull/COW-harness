@@ -23,3 +23,18 @@ Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입
 - It is provided "as is", without warranty of any kind.
 - External contributions (issues, pull requests) are not accepted at this time.
 - A license will be chosen for the first public release.
+
+## 개발 흐름 검증
+
+- `pnpm --filter @cow-harness/server test tests/http-flow.test.ts`: HTTP 사용 흐름을
+  스크립트 모델·내장 읽기 Worker·임시 로컬 Git 호스트로 확인합니다. 실제 네트워크는 쓰지 않습니다.
+- 쓰기 Worker가 만든 브랜치의 검증 및 발행은 이 테스트 범위가 아닙니다. PR 열기·승인·병합은
+  별도로 준비한 로컬 브랜치로 확인합니다.
+- 수동 모델 스모크는 기본 검사나 CI에서 실행하지 않습니다. 호출 비용과 공급자 약관을 확인한 뒤,
+  별도 테스트 자격을 해당 환경 변수에만 설정하고 `COW_SMOKE_RUN=1`로 직접 실행합니다.
+  실제 저장소는 연결하지 않으며 응답과 자격 값도 출력하지 않습니다.
+
+```sh
+COW_SMOKE_RUN=1 COW_SMOKE_MODEL='{"adapter":"anthropic","modelId":"YOUR_TEST_MODEL"}' \
+  pnpm --filter @cow-harness/server exec node --import tsx src/flow-smoke-cli.ts
+```
