@@ -17,7 +17,7 @@
 | 학습 도구 | Python 3.12 이상, uv, ruff, pytest | 학습 생태계가 Python이다. 학습 라이브러리는 학습을 시작할 때 고른다 |
 | 배포 | Docker Compose | 2절 |
 
-엔진과 화면이 의존하는 라이브러리는 모두 MIT 또는 Apache-2.0 라이선스다. [OPS] 실행 때 쓰는 의존성은 이런 허용형 라이선스(MIT, Apache-2.0, BSD, ISC)만 받는다. 개발 도구에만 쓰고 배포물에 들어가지 않는 의존성은 MPL-2.0도 받는다(예: Vitest가 쓰는 Vite의 lightningcss). 둘 다 확인 명령에서 검사한다. [OPS] 정확한 버전은 첫 코드 PR에서 잠금 파일로 고정한다.
+엔진과 화면이 의존하는 라이브러리는 모두 MIT 또는 Apache-2.0 라이선스다. [OPS] 실행 때 쓰는 의존성은 허용형 라이선스 여덟 가지(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, BlueOak-1.0.0, CC0-1.0)만 받는다. 개발 도구에만 쓰고 배포물에 들어가지 않는 의존성은 MPL-2.0도 받는다(예: Vitest가 쓰는 Vite의 lightningcss). 둘 다 확인 명령에서 검사한다. [OPS] 정확한 버전은 첫 코드 PR에서 잠금 파일로 고정한다.
 
 Worker로 띄우는 에이전트(Claude Code, Codex 등)와 그 ACP 어댑터는 엔진의 의존성에 넣지 않는다. 각자 자기 라이선스를 따르는 별도 프로그램이고, `runner` 이미지에 설치한다. 예를 들어 Claude Code와 Claude Agent SDK는 Anthropic의 이용 약관을 따르므로, 이미지를 배포하기 전에 재배포 조건을 확인하고, 필요하면 사용자가 처음 실행할 때 설치하게 한다.
 
