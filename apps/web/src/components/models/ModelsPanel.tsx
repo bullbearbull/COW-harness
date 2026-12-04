@@ -7,6 +7,7 @@ import { errorMessage } from "../MessageForm";
 import { Accounts } from "./Accounts";
 import { Assignments, BulkAssignments } from "./Assignments";
 import { Groups } from "./Groups";
+import { PlanNotice } from "./PlanNotice";
 import { Usage } from "./Usage";
 
 interface ModelData {
@@ -144,6 +145,21 @@ export function ModelsPanel({
                 reloadGroups={reloadGroups}
               />
             </>
+          )}
+          {data.models.some(({ plan }) => plan !== undefined) && (
+            <section aria-labelledby="model-plans-title">
+              <h2 id="model-plans-title">Subscription presets</h2>
+              <p>Use pay-as-you-go for unattended workloads.</p>
+              <ul>
+                {data.models
+                  .filter(({ plan }) => plan !== undefined)
+                  .map((model) => (
+                    <li key={model.name}>
+                      {model.name} <PlanNotice model={model} />
+                    </li>
+                  ))}
+              </ul>
+            </section>
           )}
           <Groups
             groups={data.groups}

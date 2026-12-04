@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { z } from "zod";
 import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
+import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
 import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
 import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
 import { withWebUi } from "./web-static.js";
@@ -64,6 +65,7 @@ function parseModels(json: string) {
 const env = Env.parse(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
 const models = parseModels(env.COW_MODELS);
+warnEnabledPlans(enabledPlanPresets(process.env), (notice) => console.warn(notice));
 const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,

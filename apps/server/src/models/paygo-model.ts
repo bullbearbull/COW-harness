@@ -59,8 +59,9 @@ export function paygoModel(options: PaygoModelOptions) {
   const output = outputMode(provider, adapter.protocol, modelId);
   const levels = options.enableEffort ? effortMap(provider, adapter.protocol, modelId) : undefined;
   const request: typeof fetch = async (input, init) =>
-    checkPaygoResponse(provider, await options.fetch(input, init));
+    checkPaygoResponse(provider, await options.fetch(input, init), adapter.plan !== undefined);
   const name = adapter.id;
+  const optionsKey = name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
   const transport = { baseURL, fetch: request };
   const model = isMessages
     ? createAnthropic({
@@ -92,7 +93,31 @@ export function paygoModel(options: PaygoModelOptions) {
     model: wrapLanguageModel({
       model,
       middleware: {
-        transformParams: async ({ params }) => {
+        transformParams: async ({ params, type }) => {
+          if (adapter.plan !== undefined) {
+            if (type === "stream" && !adapter.capabilities.streaming)
+              throw new UnsupportedFunctionalityError({
+                functionality: "streaming on this subscription preset",
+              });
+            if ((params.tools?.length ?? 0) > 0 && !adapter.capabilities.tools)
+              throw new UnsupportedFunctionalityError({
+                functionality: "tools on this subscription preset",
+              });
+            if (params.reasoning !== undefined && levels === undefined)
+              throw new UnsupportedFunctionalityError({
+                functionality:
+                  "configurable reasoning effort on this subscription model and protocol",
+              });
+            if (
+              provider === "zai" &&
+              isMessages &&
+              params.toolChoice !== undefined &&
+              params.toolChoice.type !== "auto"
+            )
+              throw new UnsupportedFunctionalityError({
+                functionality: "explicit tool selection on Z.AI plan Messages",
+              });
+          }
           const { reasoning, providerOptions: _vendorOptions, ...plain } = params;
           const format = params.responseFormat;
           const json = format?.type === "json";
@@ -141,7 +166,7 @@ export function paygoModel(options: PaygoModelOptions) {
               : { prompt: [{ role: "system", content: jsonInstruction }, ...plain.prompt] }),
             ...(effort === undefined
               ? {}
-              : { providerOptions: { [name]: { reasoningEffort: effort } } }),
+              : { providerOptions: { [optionsKey]: { reasoningEffort: effort } } }),
           };
         },
       },

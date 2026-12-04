@@ -11,7 +11,8 @@ import {
 } from "ai";
 import type { Clock } from "../clock.js";
 import { missingProviderKeyError } from "./credentials.js";
-import { PaygoFailure } from "./paygo-errors.js";
+import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
+import { type PlanPreset, PlanPresetDisabled } from "./plans.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -25,7 +26,8 @@ export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
-  unavailableReason?: "missing_api_key";
+  unavailableReason?: "missing_api_key" | "plan_preset_disabled";
+  plan?: PlanPreset;
   /** Masks the exact configured credential without exposing it to the connector. */
   maskCredential?: (text: string) => string;
   /** Without a price the connector records tokens but no cost. */
@@ -62,7 +64,15 @@ export interface ModelStepRecord {
  * `provider` (the provider failed or could not be reached), `request` (the
  * provider refused the request), `other`.
  */
-export type ModelErrorKind = "auth" | "rate_limit" | "timeout" | "provider" | "request" | "other";
+export type ModelErrorKind =
+  | "auth"
+  | "rate_limit"
+  | "timeout"
+  | "provider"
+  | "request"
+  | "plan_quota"
+  | "plan_preset_disabled"
+  | "other";
 
 /** A run that ended with an error. The message is shortened and has secrets masked. */
 export interface ModelErrorRecord {
@@ -73,6 +83,7 @@ export interface ModelErrorRecord {
   error: string;
   errorKind: ModelErrorKind;
   statusCode?: number;
+  resetAt?: string;
 }
 
 export type ModelRecord = ModelStepRecord | ModelErrorRecord;
@@ -126,6 +137,7 @@ export class ModelConnector {
         adapter: entry.adapter ?? entry.model.provider,
         local: entry.local ?? false,
         effort: entry.effort === true,
+        ...(entry.plan === undefined ? {} : { plan: entry.plan }),
         ...(entry.unavailableReason === undefined
           ? {}
           : { available: false, unavailableReason: entry.unavailableReason }),
@@ -152,6 +164,8 @@ export class ModelConnector {
     let started = this.#clock.now();
     try {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
+      if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
+        throw new PlanPresetDisabled(entry.plan);
       await (request.workerGenerate ?? generateText)({
         model: entry.model,
         ...(effort === null ? {} : { reasoning: effort }),
@@ -188,7 +202,12 @@ export class ModelConnector {
         ...failure,
       });
       const cause = RetryError.isInstance(error) ? error.lastError : error;
-      if (cause instanceof PaygoFailure) throw cause;
+      if (
+        cause instanceof PaygoFailure ||
+        cause instanceof PlanQuotaFailure ||
+        cause instanceof PlanPresetDisabled
+      )
+        throw cause;
       // SDK errors can carry whole upstream responses and request metadata.
       if (entry.maskCredential !== undefined) throw credentialSafeError(failure);
       throw error;
@@ -246,7 +265,7 @@ export function costUsd(usage: LanguageModelUsage, price: ModelPrice | undefined
 export function describeError(
   error: unknown,
   mask: (text: string) => string = (text) => text,
-): Pick<ModelErrorRecord, "error" | "errorKind" | "statusCode"> {
+): Pick<ModelErrorRecord, "error" | "errorKind" | "statusCode" | "resetAt"> {
   const message = redactSecrets(
     mask(error instanceof Error ? error.message : "The model call failed."),
   ).text.slice(0, ERROR_TEXT_LIMIT);
@@ -255,7 +274,15 @@ export function describeError(
     const status = cause.statusCode;
     return {
       error: message,
-      errorKind: cause instanceof PaygoFailure ? cause.kind : kindOfStatus(status),
+      errorKind:
+        cause instanceof PaygoFailure ||
+        cause instanceof PlanQuotaFailure ||
+        cause instanceof PlanPresetDisabled
+          ? cause.kind
+          : kindOfStatus(status),
+      ...(cause instanceof PlanQuotaFailure && cause.resetAt !== undefined
+        ? { resetAt: cause.resetAt }
+        : {}),
       ...(status === undefined ? {} : { statusCode: status }),
     };
   }
