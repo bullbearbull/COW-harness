@@ -107,7 +107,3 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
     },
   };
 }
-
-export function isBoardEvent(type: string): boolean {
-  return /^(?:issue|comment|link|session|activity|decision|message\.decision)\./.test(type);
-}

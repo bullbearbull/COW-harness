@@ -181,6 +181,102 @@ describe("HTTP API", () => {
     },
   );
 
+  it.each([
+    ["default", "blocked"],
+    ["saved", "review_ready"],
+  ] as const)(
+    "rejects thread messages before changing a %s assignment's %s thread if the key is missing",
+    async (source, status) => {
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const ready = scriptedModel([]);
+      const coordinator = scriptedModel([]);
+      const s = setup({
+        models: {
+          ready: { model: ready.model },
+          coordinator: { model: coordinator.model },
+          ...modelCatalog(
+            { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+            { env: {}, fetch },
+          ),
+        },
+        defaults: {
+          coordinator: "coordinator",
+          orchestrator: source === "default" ? "missing" : "ready",
+        },
+      });
+      try {
+        const { board, ids, log } = s.engine;
+        const orchestrator = board.createActor({
+          kind: "orchestrator",
+          handle: "fixture-orchestrator",
+          displayName: "Orchestrator",
+        });
+        const thread = board.createThread({
+          projectId: s.projectId,
+          title: "A waiting thread",
+          goal: "Continue only after a message is accepted.",
+          orchestratorId: orchestrator.id,
+          openEventId: ids.next("evt"),
+        });
+        board.setThreadStatus(thread.id, status);
+        if (source === "saved") {
+          s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+            scope: "one",
+            target: "orchestrator",
+            model: "missing",
+          });
+        }
+
+        const app = api(s);
+        const path = `/api/threads/${thread.id}`;
+        const query = { projectId: s.projectId, threadId: thread.id };
+        const get = async () => (await app.request(path, { headers: headers() })).json();
+        const post = () =>
+          app.request(`${path}/messages`, {
+            method: "POST",
+            headers: headers(),
+            body: JSON.stringify({ text: "Please continue." }),
+          });
+        const before = await get();
+        const prior = log.list(query);
+        const refused = await post();
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({
+          error: {
+            code: "conflict",
+            message: expect.stringMatching(
+              /Orchestrator 모델 사용 불가\(키 설정 필요\).*재시작하거나 Models/u,
+            ),
+          },
+        });
+        await s.engine.idle();
+        expect(await get()).toEqual(before);
+        expect(board.getThread(thread.id)?.status).toBe(status);
+        expect(log.list(query)).toEqual(prior);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(ready.prompts).toHaveLength(0);
+        expect(coordinator.prompts).toHaveLength(0);
+
+        s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+          scope: "one",
+          target: "orchestrator",
+          model: "ready",
+        });
+        const accepted = await post();
+        expect(accepted.status).toBe(201);
+        expect(await accepted.json()).toMatchObject({ messageId: expect.any(String) });
+        await s.engine.idle();
+        expect(board.getThread(thread.id)?.status).toBe("working");
+        expect(log.list({ ...query, types: ["message.thread.message"] })).toHaveLength(1);
+        expect(ready.prompts).toHaveLength(1);
+        expect(coordinator.prompts).toHaveLength(0);
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
+
   it("reads the catalog and applies model assignments at every scope", async () => {
     const s = setup();
     const app = api(s);
