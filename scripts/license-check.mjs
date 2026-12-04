@@ -24,7 +24,8 @@ const FAILING_MARKERS = new Set(["WITH", "INVALID", "UNKNOWN", "UNLICENSED"]);
 
 // Matches an SPDX license identifier: an identifier[+] such as MIT, GPL-2.0+,
 // or a LicenseRef-, optionally prefixed by a DocumentRef-. Anything else, e.g.
-// the "???" placeholder or the "UNLICENSED" marker, is not a valid id.
+// the "???" placeholder, is not a valid id. Note that "UNLICENSED" does match
+// this pattern; FAILING_MARKERS is what rejects it.
 const SPDX_ID = /^(?:(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+|[A-Za-z0-9.-]+\+?)$/;
 
 // Returns every package entry reported by pnpm. The recursive (-r) run reports
@@ -155,11 +156,11 @@ let failed = false;
 
 // pnpm's --prod filter does not include optionalDependencies, so the runtime
 // check unions the --prod and --optional listings to cover them.
+// The two listings are concatenated without deduplicating by name: pnpm groups
+// entries by license, so the same package name can appear twice with different
+// licenses and both entries must be checked.
 const runtimePackages = [...listPackages(["--prod"]), ...listPackages(["--optional"])];
-const uniqueRuntimePackages = [
-  ...new Map(runtimePackages.map((item) => [item.name, item])).values(),
-];
-const runtimeOffenders = collectOffenders(uniqueRuntimePackages, RUNTIME_ALLOWED);
+const runtimeOffenders = collectOffenders(runtimePackages, RUNTIME_ALLOWED);
 failed = reportOffenders("Disallowed licenses in runtime dependencies", runtimeOffenders) || failed;
 
 const allPackages = listPackages([]);
