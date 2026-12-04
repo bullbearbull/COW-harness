@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
-  type MessageEnvelope,
+  MessageEnvelope,
   type ModelAssignmentChange,
   RoleSpec,
   ToolError,
@@ -458,13 +459,47 @@ export class Engine {
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */
-  answerDecision(decisionId: string, personId: string, chosen: number): MessageEnvelope {
+  answerDecision(
+    decisionId: string,
+    personId: string,
+    chosen: number,
+    idempotencyKey?: string,
+  ): MessageEnvelope {
     // The read, the check and the write share one transaction, and the write
     // only answers a card that is still open.
     return this.log.transaction(() => {
       const card = this.board.getDecision(decisionId);
       if (card === undefined) throw notFound(`Decision ${decisionId}`);
       const thread = this.threadFor(card.threadId, personId);
+      const scope = `decision.answer:${card.id}`;
+      const hash = createHash("sha256").update(String(chosen)).digest("hex");
+      if (idempotencyKey !== undefined) {
+        const earlier = this.board.findIdempotent(personId, scope, idempotencyKey);
+        if (earlier !== undefined) {
+          if (earlier.inputHash !== hash) {
+            throw new ToolFailure(
+              "conflict",
+              "This idempotency key was used with a different decision choice.",
+            );
+          }
+          const id = earlier.result.messageId;
+          const saved = typeof id === "string" ? this.log.get(id)?.line : undefined;
+          const result = MessageEnvelope.safeParse(saved?.payload);
+          if (
+            !result.success ||
+            result.data.kind !== "decision.answer" ||
+            result.data.body.decisionId !== card.id ||
+            result.data.body.chosen !== chosen ||
+            result.data.from.kind !== "human" ||
+            result.data.from.id !== personId ||
+            result.data.threadId !== thread.id ||
+            result.data.projectId !== thread.projectId
+          ) {
+            throw new ToolFailure("upstream", "The saved decision response is unavailable.");
+          }
+          return result.data;
+        }
+      }
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
       if (this.board.answerDecision(card.id, chosen, personId, "principal") === undefined) {
@@ -483,6 +518,11 @@ export class Engine {
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");
+      if (idempotencyKey !== undefined) {
+        this.board.saveIdempotent(personId, scope, idempotencyKey, hash, {
+          messageId: envelope.id,
+        });
+      }
       return envelope;
     });
   }

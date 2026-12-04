@@ -262,7 +262,7 @@ describe("decision answer outbox", () => {
     const id = String(card.decisionId);
     // Simulate the interruption exactly after the principal answer committed and before a model move.
     const deprive = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined);
-    const answer = f.engine.answerDecision(id, f.ownerId, 0);
+    const answer = f.engine.answerDecision(id, f.ownerId, 0, "durable-answer");
     deprive.mockRestore();
     if (mode === "invalid") f.engine.board.setThreadStatus(thread.id, "stopped");
     if (mode === "claimed")
@@ -287,6 +287,46 @@ describe("decision answer outbox", () => {
     await third.idle();
     expect(f.model.doGenerateCalls).toHaveLength(f.before + 1);
     expect(f.repo.merged).toEqual([]);
+  });
+
+  it("replays the persisted response across restart without creating a second outbox item", async () => {
+    const f = await unansweredMove("resume");
+    expect(f.next.answerDecision(f.id, f.ownerId, 0, "durable-answer")).toEqual(f.answer);
+    expect(() => f.next.answerDecision(f.id, f.ownerId, 1, "durable-answer")).toThrow(
+      "This idempotency key was used with a different decision choice.",
+    );
+    expect(f.next.log.list({ types: ["message.decision.answer"] })).toHaveLength(1);
+    const outsider = f.next.addPerson({ handle: "outsider", displayName: "Outside owner" });
+    expect(() => f.next.answerDecision(f.id, outsider.id, 0, "durable-answer")).toThrow(
+      "Only the project's owner can act in this project.",
+    );
+  });
+
+  it("rolls back the answer and unsent outbox if the replay record cannot be saved", async () => {
+    const f = await durable();
+    const { call } = await openThread(f);
+    await f.engine.idle();
+    const card = await ok(f, call, "decision_request", {
+      question: "Proceed?",
+      recommended: 0,
+      options: [
+        { label: "Proceed", consequence: "Continue discussion." },
+        { label: "Wait", consequence: "Stop discussion." },
+      ],
+    });
+    const cardId = String(card.decisionId);
+    const fail = vi.spyOn(f.engine.board, "saveIdempotent").mockImplementationOnce(() => {
+      throw new Error("Fixture storage was unavailable.");
+    });
+    expect(() => f.engine.answerDecision(cardId, f.ownerId, 0, "durable-answer")).toThrow(
+      "Fixture storage was unavailable.",
+    );
+    expect(f.engine.board.getDecision(cardId)?.status).toBe("open");
+    expect(f.engine.log.list({ types: ["message.decision.answer"] })).toHaveLength(0);
+    fail.mockRestore();
+    f.engine.answerDecision(cardId, f.ownerId, 0, "durable-answer");
+    await f.engine.idle();
+    expect(f.engine.log.list({ types: ["message.decision.answer"] })).toHaveLength(1);
   });
 
   it("retires an unexecutable merge with an audit record without touching the host", async () => {

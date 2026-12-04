@@ -392,6 +392,48 @@ describe("HTTP API", () => {
     await s.engine.idle();
   });
 
+  it("replays the lost answer response only for the same decision, request key and choice", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call } = await openThread(s);
+    const ask = () =>
+      ok(s, call, "decision_request", {
+        question: "Pick a name.",
+        options: [
+          { label: "Export", consequence: "Keep the name." },
+          { label: "Save", consequence: "Change the name." },
+        ],
+        recommended: 0,
+      });
+    const card = await ask();
+    const path = `/api/decisions/${card.decisionId}/answer`;
+    const answer = (chosen: number, key: string, url = path) =>
+      app.request(url, {
+        method: "POST",
+        headers: { ...headers(), "Idempotency-Key": key },
+        body: JSON.stringify({ chosen }),
+      });
+    expect((await answer(1, "x".repeat(129))).status).toBe(400);
+    const discarded = await answer(1, "answer-attempt");
+    expect(discarded.status).toBe(201);
+    const saved = await discarded.json();
+    const replayed = await answer(1, "answer-attempt");
+    expect(replayed.status).toBe(201);
+    expect(await replayed.json()).toEqual(saved);
+    expect((await answer(0, "answer-attempt")).status).toBe(409);
+    expect((await answer(1, "different-key")).status).toBe(409);
+    await s.engine.idle();
+    expect(
+      s.engine.log.list({ types: ["message.decision.answer", "decision.answer_processed"] }),
+    ).toHaveLength(2);
+
+    const separate = await ask();
+    expect(
+      (await answer(0, "answer-attempt", `/api/decisions/${separate.decisionId}/answer`)).status,
+    ).toBe(201);
+    await s.engine.idle();
+  });
+
   it("streams project events and resumes after the last one seen", async () => {
     const s = setup();
     const app = api(s);
