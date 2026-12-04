@@ -107,7 +107,7 @@ async function written(
   path: string,
   method: string,
   status: number,
-  event: string,
+  event: string | readonly string[],
   input?: unknown,
 ) {
   const { engine, request, meta, projectId } = fixture;
@@ -117,9 +117,14 @@ async function written(
     .list()
     .slice(before)
     .map(({ line }) => line);
-  expect(events, `event written by ${method} ${path}`).toMatchObject([
-    { type: event, actor: meta.actor, project: projectId, trust: "principal" },
-  ]);
+  expect(events, `event written by ${method} ${path}`).toMatchObject(
+    (typeof event === "string" ? [event] : event).map((type) => ({
+      type,
+      actor: meta.actor,
+      project: projectId,
+      trust: "principal",
+    })),
+  );
   return response;
 }
 
@@ -171,7 +176,7 @@ describe("board HTTP API", () => {
       `/projects/${s.projectId}/issues`,
       "POST",
       201,
-      "issue.created",
+      ["issue.created", "issue.updated", "session.created"],
       {
         title: "Add filters",
         description: "Search issues",
@@ -188,7 +193,7 @@ describe("board HTTP API", () => {
       createdBy: s.ownerId,
       parentId: seed.id,
       teamId: s.team.id,
-      statusId: "backlog",
+      statusId: "in_progress",
     });
     expect(issue).not.toHaveProperty("branchWorkerId");
     const path = `/issues/${issue.id}`;
@@ -342,6 +347,149 @@ describe("board HTTP API", () => {
       nextCursor: null,
     });
     expect((await s.request(`${path}/activities`, "POST", {})).status).toBe(404);
+  });
+
+  it("opens and reuses Worker sessions when the issue delegate actually changes", async () => {
+    const s = fixture();
+    const response = await checked(s.request, `/projects/${s.projectId}/issues`, "POST", 201, {
+      title: "Delegated issue",
+      description: "Use this issue body as the directive.",
+      delegateId: s.workerId,
+    });
+    const { issue } = (await response.json()) as { issue: { id: string } };
+    const path = `/issues/${issue.id}`;
+    const session = s.board.listSessions(issue.id)[0];
+    expect(session).toMatchObject({
+      workerId: s.workerId,
+      trigger: "delegate",
+      directiveCommentId: null,
+    });
+    expect(s.workers.started).toEqual([
+      expect.objectContaining({
+        sessionId: session?.id,
+        directive: "Use this issue body as the directive.",
+      }),
+    ]);
+    expect(s.board.listComments(issue.id)).toEqual([]);
+    await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    await checked(s.request, path, "PATCH", 200, { delegateId: null });
+    expect(s.workers.prompted).toEqual([]);
+    await checked(s.request, path, "PATCH", 200, {
+      delegateId: s.workerId,
+      description: "Use the updated issue body.",
+    });
+    expect(s.workers.started).toHaveLength(1);
+    expect(s.workers.prompted).toEqual([
+      { sessionId: session?.id, text: "Use the updated issue body." },
+    ]);
+    expect(s.board.listSessions(issue.id)).toHaveLength(1);
+
+    const another = s.issue({ description: "Start on this issue." });
+    await checked(s.request, `/issues/${another.id}`, "PATCH", 200, { delegateId: s.workerId });
+    expect(s.board.listSessions(another.id)).toHaveLength(1);
+  });
+
+  it("blocks canceled and duplicate status types while a pull request link remains", async () => {
+    const s = fixture();
+    const team = s.board.createTeam(
+      { projectId: s.projectId, key: "EXTRA", name: "Extra" },
+      s.meta,
+    );
+    const row = s.issue({ teamId: team.id });
+    const canceled = s.board
+      .listStatuses(s.projectId, team.id)
+      .filter(({ type }) => type === "canceled");
+    expect(canceled).toHaveLength(2);
+    const link = s.board.upsertLink(
+      row.id,
+      { kind: "pull_request", relation: "links", url: "https://example.test/repo/pull/7" },
+      s.meta,
+    );
+    const path = `/issues/${row.id}`;
+    for (const target of canceled) {
+      await error(
+        await s.request(path, "PATCH", { statusId: target.id }),
+        400,
+        "invalid_input",
+        path,
+      );
+      expect(s.board.getIssue(row.id)?.statusId).toBe(row.statusId);
+    }
+    await checked(s.request, `/links/${link.id}`, "DELETE", 204);
+    const target = canceled[0];
+    if (target === undefined) throw new Error("missing fixture status");
+    await checked(s.request, `${path}/status`, "PATCH", 200, { statusId: target.id });
+    expect(s.board.getIssue(row.id)?.statusId).toBe(target.id);
+  });
+
+  it("passes cursor and limit to activity storage and rejects an out-of-scope cursor", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const comment = s.board.addComment({ issueId: issue.id, body: "Review" }, s.meta);
+    const session = s.newSession(issue.id, comment.id);
+    const other = s.newSession(issue.id, comment.id);
+    const thought = (sessionId: string, body: string, ephemeral = false) =>
+      s.board.addActivity({
+        sessionId,
+        type: "thought",
+        body,
+        authorId: s.workerId,
+        ...(ephemeral ? { ephemeral } : {}),
+      });
+    const first = thought(session.id, "First");
+    const hidden = thought(session.id, "Hidden", true);
+    const last = thought(session.id, "Last");
+    const foreign = thought(other.id, "From another session");
+    const page = `/sessions/${session.id}/activities?limit=1`;
+    expect(await (await checked(s.request, page)).json()).toEqual({
+      activities: [first],
+      nextCursor: first.id,
+    });
+    expect(await (await checked(s.request, `${page}&cursor=${first.id}`)).json()).toEqual({
+      activities: [last],
+      nextCursor: null,
+    });
+    await error(await s.request(`${page}&cursor=${hidden.id}`), 400, "invalid_input", page);
+    await error(await s.request(`${page}&cursor=${foreign.id}`), 400, "invalid_input", page);
+  });
+
+  it("pages documents and links at their storage scope", async () => {
+    const s = fixture();
+    const first = s.doc();
+    const last = s.doc();
+    const foreignDoc = s.board.createDocument(
+      { projectId: s.secondProject.id, title: "Other", body: "Other." },
+      { ...s.meta, actor: { id: s.outsider.id, kind: "human" } },
+    );
+    const docs = `/projects/${s.projectId}/documents?limit=1`;
+    expect(await (await checked(s.request, docs)).json()).toEqual({
+      documents: [first],
+      nextCursor: first.id,
+    });
+    expect(await (await checked(s.request, `${docs}&cursor=${first.id}`)).json()).toEqual({
+      documents: [last],
+      nextCursor: null,
+    });
+    await error(await s.request(`${docs}&cursor=${foreignDoc.id}`), 400, "invalid_input", docs);
+
+    const issue = s.issue();
+    const link = s.link(issue.id);
+    const lastLink = s.board.upsertLink(
+      issue.id,
+      { kind: "url", url: "https://example.test/second", relation: "links" },
+      s.meta,
+    );
+    const foreignLink = s.link(s.issue().id);
+    const links = `/issues/${issue.id}/links?limit=1`;
+    expect(await (await checked(s.request, links)).json()).toEqual({
+      links: [link],
+      nextCursor: link.id,
+    });
+    expect(await (await checked(s.request, `${links}&cursor=${link.id}`)).json()).toEqual({
+      links: [lastLink],
+      nextCursor: null,
+    });
+    await error(await s.request(`${links}&cursor=${foreignLink.id}`), 400, "invalid_input", links);
   });
 
   it("lists, upserts, updates, and removes links without moving the issue", async () => {

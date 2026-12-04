@@ -1,5 +1,5 @@
 import { Activity, ActorKind, type ActorRef, type ThreadId } from "@cow-harness/protocol";
-import { and, asc, desc, eq, inArray, isNull, lt, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, type SQL, sql } from "drizzle-orm";
 import type {
   ActorRow,
   ChangeMeta,
@@ -40,6 +40,25 @@ export interface IssueFilter {
 export type NewLink = Pick<LinkRow, "kind" | "url" | "relation"> & {
   externalState?: LinkRow["externalState"];
 };
+
+interface StoredPage {
+  limit: number;
+  cursor?: string;
+}
+
+function readPage<T extends { id: string }, K>(
+  page: StoredPage,
+  find: (id: string) => K | undefined,
+  read: (after: K | undefined, limit: number) => T[],
+): { rows: T[]; nextCursor: string | null } {
+  const after = page.cursor === undefined ? undefined : find(page.cursor);
+  if (page.cursor !== undefined && after === undefined) {
+    throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+  }
+  const values = read(after, page.limit + 1);
+  const rows = values.slice(0, page.limit);
+  return { rows, nextCursor: values.length > page.limit ? (rows.at(-1)?.id ?? null) : null };
+}
 
 export const DEFAULT_STATUSES = [
   { id: "backlog", name: "Backlog", type: "backlog" },
@@ -531,6 +550,53 @@ export abstract class BoardData {
       .map(asActivity);
   }
 
+  pageActivities(
+    sessionId: string,
+    {
+      includeEphemeral,
+      limit,
+      cursor,
+    }: { includeEphemeral: boolean; limit: number; cursor?: string },
+  ): { rows: Activity[]; nextCursor: string | null } {
+    const scope = and(
+      eq(t.agentActivity.sessionId, sessionId),
+      includeEphemeral ? undefined : eq(t.agentActivity.ephemeral, false),
+    );
+    const after =
+      cursor === undefined
+        ? undefined
+        : this.dataDb
+            .select({ id: t.agentActivity.id, createdAt: t.agentActivity.createdAt })
+            .from(t.agentActivity)
+            .where(and(scope, eq(t.agentActivity.id, cursor)))
+            .get();
+    if (cursor !== undefined && after === undefined) {
+      throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+    }
+    const items = this.dataDb
+      .select()
+      .from(t.agentActivity)
+      .where(
+        and(
+          scope,
+          after === undefined
+            ? undefined
+            : or(
+                gt(t.agentActivity.createdAt, after.createdAt),
+                and(
+                  eq(t.agentActivity.createdAt, after.createdAt),
+                  gt(t.agentActivity.id, after.id),
+                ),
+              ),
+        ),
+      )
+      .orderBy(asc(t.agentActivity.createdAt), asc(t.agentActivity.id))
+      .limit(limit + 1)
+      .all();
+    const rows = items.slice(0, limit).map(asActivity);
+    return { rows, nextCursor: items.length > limit ? (rows.at(-1)?.id ?? null) : null };
+  }
+
   upsertLink(issueId: string, input: NewLink, meta?: ChangeMeta): LinkRow {
     return this.dataLog.transaction(() => {
       const issue = this.requireIssue(issueId);
@@ -602,6 +668,37 @@ export abstract class BoardData {
       .all();
   }
 
+  pageLinks(issueId: string, page: StoredPage) {
+    const scope = eq(t.link.issueId, issueId);
+    return readPage(
+      page,
+      (id) =>
+        this.dataDb
+          .select()
+          .from(t.link)
+          .where(and(scope, eq(t.link.id, id)))
+          .get(),
+      (after, limit) =>
+        this.dataDb
+          .select()
+          .from(t.link)
+          .where(
+            and(
+              scope,
+              after === undefined
+                ? undefined
+                : or(
+                    gt(t.link.createdAt, after.createdAt),
+                    and(eq(t.link.createdAt, after.createdAt), gt(t.link.id, after.id)),
+                  ),
+            ),
+          )
+          .orderBy(asc(t.link.createdAt), asc(t.link.id))
+          .limit(limit)
+          .all(),
+    );
+  }
+
   removeLink(linkId: string, meta?: ChangeMeta): void {
     this.dataLog.transaction(() => {
       const row = this.dataDb.delete(t.link).where(eq(t.link.id, linkId)).returning().get();
@@ -669,6 +766,37 @@ export abstract class BoardData {
       .where(eq(t.document.projectId, projectId))
       .orderBy(asc(t.document.createdAt), asc(t.document.id))
       .all();
+  }
+
+  pageDocuments(projectId: string, page: StoredPage) {
+    const scope = eq(t.document.projectId, projectId);
+    return readPage(
+      page,
+      (id) =>
+        this.dataDb
+          .select()
+          .from(t.document)
+          .where(and(scope, eq(t.document.id, id)))
+          .get(),
+      (after, limit) =>
+        this.dataDb
+          .select()
+          .from(t.document)
+          .where(
+            and(
+              scope,
+              after === undefined
+                ? undefined
+                : or(
+                    gt(t.document.createdAt, after.createdAt),
+                    and(eq(t.document.createdAt, after.createdAt), gt(t.document.id, after.id)),
+                  ),
+            ),
+          )
+          .orderBy(asc(t.document.createdAt), asc(t.document.id))
+          .limit(limit)
+          .all(),
+    );
   }
 
   writeMemory(projectId: string, subject: string, content: string, meta: ChangeMeta): MemoryRow {

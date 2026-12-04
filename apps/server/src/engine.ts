@@ -7,7 +7,14 @@ import {
 } from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
-import { type ActorRow, Board, type ProjectRow, type ThreadRow } from "./board.js";
+import {
+  type ActorRow,
+  Board,
+  type ChangeMeta,
+  type IssueRow,
+  type ProjectRow,
+  type ThreadRow,
+} from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
@@ -21,9 +28,11 @@ import {
 } from "./models/assignments.js";
 import { type ModelCatalog, ModelConnector } from "./models/connector.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "./ports.js";
+import { roleSpec } from "./settings.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
+import { prepareWorkerCall } from "./tools/worker-dispatch.js";
 
 export interface EngineOptions {
   /** SQLite file, or ":memory:". */
@@ -62,8 +71,10 @@ export class Engine {
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
   readonly #detach: () => void;
+  readonly #workers: WorkerGateway;
 
   constructor(options: EngineOptions) {
+    this.#workers = options.workers;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
     this.ids = new IdGenerator({
@@ -179,6 +190,29 @@ export class Engine {
       throw new ToolFailure("forbidden", "Only the project's owner can act in this project.");
     }
     return project;
+  }
+
+  prepareIssueDelegate(issue: IssueRow, delegateId: string, meta: ChangeMeta) {
+    const project = this.requireMember(issue.projectId, meta.actor.id);
+    const worker = this.board.getActor(delegateId);
+    if (worker?.kind !== "worker") throw notFound("The worker");
+    const role = roleSpec(worker);
+    if (role === undefined) throw new ToolFailure("forbidden", "The role has no usable settings.");
+    return prepareWorkerCall(
+      {
+        board: this.board,
+        log: this.log,
+        assignments: this.assignments,
+        ids: this.ids,
+        workers: this.#workers,
+      },
+      project,
+      issue,
+      { role: role.id, directive: issue.description ?? "" },
+      meta,
+      "delegate",
+      worker.id,
+    );
   }
 
   changeModelAssignments(

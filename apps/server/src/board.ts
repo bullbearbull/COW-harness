@@ -407,6 +407,20 @@ export class Board extends BoardData {
         if (!suitable || suitable.teamId !== team.id) {
           throw new ToolFailure("invalid_input", "The issue status must belong to its team.");
         }
+        if (
+          suitable.id !== before.statusId &&
+          suitable.type === "canceled" &&
+          this.#db
+            .select({ id: t.link.id })
+            .from(t.link)
+            .where(and(eq(t.link.issueId, id), eq(t.link.kind, "pull_request")))
+            .get() !== undefined
+        ) {
+          throw new ToolFailure(
+            "invalid_input",
+            "Remove the pull request link before canceling or marking the issue as a duplicate.",
+          );
+        }
         applied = { ...patch, teamId: team.id, statusId: suitable.id };
       }
       const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -480,7 +494,7 @@ export class Board extends BoardData {
       model: string;
       effort: Effort | null;
       trigger: string;
-      directiveCommentId: string;
+      directiveCommentId: string | null;
       writes: boolean;
       branch: string | null;
       state: SessionState;

@@ -6,7 +6,7 @@ import type { Engine } from "../engine.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
-import { pageIssues, pageRows } from "./pagination.js";
+import { pageIssues, pageLimit, pageRows } from "./pagination.js";
 
 const ID = z.string().min(1).max(250);
 const IdList = z.array(ID).max(200);
@@ -156,6 +156,14 @@ function keyed<T extends { id: string }>(c: Context<ApiEnv>, rows: readonly T[])
   return paginate(c, rows, (row) => row.id);
 }
 
+function storedPage(c: Context<ApiEnv>) {
+  const cursor = c.req.query("cursor");
+  return {
+    limit: pageLimit(c.req.query("limit")),
+    ...(cursor === undefined ? {} : { cursor: parse(ID, cursor) }),
+  };
+}
+
 export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   const { board } = engine;
 
@@ -219,18 +227,28 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       parentId,
       threadId,
     });
-    const issue = board.createIssue(
-      {
-        ...input,
-        projectId: project.id,
-        assigneeId: assigneeId ?? undefined,
-        delegateId: delegateId ?? undefined,
-        parentId: parentId ?? undefined,
-        threadId: threadId ?? null,
-      },
-      meta(c, threadId),
-    );
-    return c.json({ issue: issueView(issue, project.key) }, 201);
+    const changeMeta = meta(c, threadId);
+    const { issue, dispatch } = engine.log.transaction(() => {
+      const issue = board.createIssue(
+        {
+          ...input,
+          projectId: project.id,
+          assigneeId: assigneeId ?? undefined,
+          delegateId: delegateId ?? undefined,
+          parentId: parentId ?? undefined,
+          threadId: threadId ?? null,
+        },
+        changeMeta,
+      );
+      return {
+        issue,
+        dispatch: delegateId
+          ? engine.prepareIssueDelegate(issue, delegateId, changeMeta)
+          : undefined,
+      };
+    });
+    await dispatch?.();
+    return c.json({ issue: issueView(board.getIssue(issue.id) ?? issue, project.key) }, 201);
   });
 
   app.get("/api/issues/:issueId", (c) => {
@@ -242,8 +260,21 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const input = await body(c, IssuePatchInput);
     checkIssueRefs(engine, project.id, project.ownerId, input, issue.id);
-    const changed = board.updateIssue(issue.id, input, meta(c, issue.threadId));
-    return c.json({ issue: issueView(changed, project.key) });
+    const changeMeta = meta(c, issue.threadId);
+    const { changed, dispatch } = engine.log.transaction(() => {
+      const before = found(board.getIssue(issue.id), "The issue");
+      const changed = board.updateIssue(issue.id, input, changeMeta);
+      const delegate = input.delegateId;
+      return {
+        changed,
+        dispatch:
+          delegate && delegate !== before.delegateId
+            ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
+            : undefined,
+      };
+    });
+    await dispatch?.();
+    return c.json({ issue: issueView(board.getIssue(issue.id) ?? changed, project.key) });
   });
 
   app.patch("/api/issues/:issueId/status", async (c) => {
@@ -339,16 +370,16 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const value = c.req.query("includeEphemeral");
     const includeEphemeral =
       value === undefined ? false : parse(z.enum(["true", "false"]), value) === "true";
-    const { rows: activities, nextCursor } = keyed(
-      c,
-      board.listActivities(session.id, { includeEphemeral }),
-    );
+    const { rows: activities, nextCursor } = board.pageActivities(session.id, {
+      ...storedPage(c),
+      includeEphemeral,
+    });
     return c.json({ activities, nextCursor });
   });
 
   app.get("/api/issues/:issueId/links", (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
-    const { rows: links, nextCursor } = keyed(c, board.listLinks(issue.id));
+    const { rows: links, nextCursor } = board.pageLinks(issue.id, storedPage(c));
     return c.json({ links, nextCursor });
   });
 
@@ -377,7 +408,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/projects/:projectId/documents", (c) => {
     const project = member(engine, c, c.req.param("projectId"));
-    const { rows: documents, nextCursor } = keyed(c, board.listDocuments(project.id));
+    const { rows: documents, nextCursor } = board.pageDocuments(project.id, storedPage(c));
     return c.json({ documents, nextCursor });
   });
 
