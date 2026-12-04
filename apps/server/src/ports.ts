@@ -36,8 +36,13 @@ export class WorkerStartRejected extends ToolFailure {
 
 /** Use only when the gateway knows that it did not accept the follow-up. */
 export class WorkerPromptRejected extends ToolFailure {
-  constructor() {
-    super("upstream", "The Worker did not accept the prompt.");
+  constructor(code: "upstream" | "conflict" = "upstream") {
+    super(
+      code,
+      code === "conflict"
+        ? "The Worker session is closed."
+        : "The Worker did not accept the prompt.",
+    );
   }
 }
 

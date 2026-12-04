@@ -393,8 +393,11 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   app.post("/api/issues/:issueId/links", async (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
     const input = await body(c, LinkInput);
-    const exists = board.listLinks(issue.id).some((link) => link.url === input.url);
-    const link = board.upsertLink(issue.id, input, meta(c, issue.threadId));
+    const { link, exists } = engine.log.transaction(() => {
+      const exists = board.hasLink(issue.id, input.url);
+      const link = board.upsertLink(issue.id, input, meta(c, issue.threadId));
+      return { link, exists };
+    });
     return c.json({ link }, exists ? 200 : 201);
   });
 

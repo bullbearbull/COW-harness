@@ -549,7 +549,21 @@ describe("board HTTP API", () => {
       }
       const input = { delegateId: s.workerId, description: "Follow-up directive." };
       const failed = await (await checked(s.request, path, "PATCH", 200, input)).json();
-      expect(failed).toMatchObject({ dispatch: { status: "failed" } });
+      expect(failed).toMatchObject({
+        dispatch:
+          mode === "unknown"
+            ? {
+                status: "unknown",
+                error: {
+                  code: "timeout",
+                  message: "The engine could not confirm whether the Worker accepted the prompt.",
+                },
+              }
+            : {
+                status: "failed",
+                error: { code: "upstream", message: "The Worker did not accept the prompt." },
+              },
+      });
       expect(JSON.stringify(failed)).not.toContain(diagnostic);
       expect(s.engine.log.list({ types: ["session.prompt_rejected"] })).toEqual([]);
       const repeated = await checked(s.request, path, "PATCH", 200, input);
@@ -640,7 +654,68 @@ describe("board HTTP API", () => {
     expect(gateway).toHaveBeenCalledTimes(2);
   });
 
-  it("returns the committed issue even if recording the confirmed rejection fails", async () => {
+  it.each([false, true])(
+    "masks the first activity and its API and event copies while preserving the Worker directive (rejected=%s)",
+    async (rejected) => {
+      const s = fixture();
+      const syntheticSecret = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+      const directive = `Use the test credential ${syntheticSecret} in the fixture.`;
+      const issue = s.issue({ description: directive });
+      const start = vi.spyOn(s.workers, "start");
+      if (rejected) start.mockImplementationOnce(unconnectedWorkers.start);
+
+      const response = await checked(s.request, `/issues/${issue.id}`, "PATCH", 200, {
+        delegateId: s.workerId,
+      });
+      expect(await response.json()).toMatchObject({
+        dispatch: { status: rejected ? "failed" : "started" },
+      });
+      const session = s.board.listSessions(issue.id)[0];
+      if (session === undefined) throw new Error("Missing delegated session.");
+      expect(start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: session.id, directive }),
+      );
+      expect(s.board.getIssue(issue.id)?.description).toBe(directive);
+      const activities = s.board.listActivities(session.id);
+      expect(activities).toMatchObject([
+        { type: "prompt", body: "Use the test credential <SECRET> in the fixture." },
+      ]);
+      const records = s.engine.log.list({ types: ["activity.created"] }).map(({ line }) => line);
+      expect(records).toMatchObject([{ payload: { issueId: issue.id, activity: activities[0] } }]);
+      const api = await (await checked(s.request, `/sessions/${session.id}/activities`)).json();
+      expect(api).toEqual({ activities, nextCursor: null });
+      expect(JSON.stringify({ activities, records, api })).not.toContain(syntheticSecret);
+    },
+  );
+
+  it("uses monotonic session IDs when the wall clock moves backwards before a successful retry", async () => {
+    const s = fixture();
+    const issue = s.issue({ description: "Initial directive." });
+    const path = `/issues/${issue.id}`;
+    const start = vi.spyOn(s.workers, "start").mockImplementationOnce(unconnectedWorkers.start);
+
+    const rejected = await (
+      await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId })
+    ).json();
+    expect(rejected.dispatch.status).toBe("failed");
+    const first = s.board.getSession(rejected.dispatch.sessionId);
+    s.clock.advance(-1000);
+    const accepted = await (
+      await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId })
+    ).json();
+    expect(accepted.dispatch.status).toBe("started");
+    const latest = s.board.getSession(accepted.dispatch.sessionId);
+    if (first === undefined || latest === undefined) throw new Error("Missing fixture sessions.");
+    expect(latest.id > first.id).toBe(true);
+    expect(latest.createdAt < first.createdAt).toBe(true);
+
+    const repeated = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    expect(await repeated.json()).not.toHaveProperty("dispatch");
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(s.workers.prompted).toEqual([]);
+  });
+
+  it("releases the confirmed-rejection lease even if recording the retry marker fails", async () => {
     const s = fixture();
     const gateway = vi.spyOn(s.workers, "start").mockImplementationOnce(unconnectedWorkers.start);
     const append = s.engine.log.append.bind(s.engine.log);
@@ -660,7 +735,13 @@ describe("board HTTP API", () => {
     };
     const session = s.board.listSessions(issue.id)[0];
     expect(s.board.getIssue(issue.id)).toBeDefined();
-    expect(session?.state).toBe("pending");
+    expect(session).toMatchObject({ state: "error", finalizedAt: expect.any(String) });
+    expect(s.board.countSessions(s.workerId, OPEN_SESSION_STATES)).toBe(0);
+    expect(
+      s.engine.log
+        .list({ types: ["session.updated", "session.finalized"] })
+        .map(({ line }) => line.type),
+    ).toEqual(["session.updated", "session.finalized"]);
     expect(dispatch).toEqual({
       status: "failed",
       sessionId: session?.id,
@@ -908,6 +989,29 @@ describe("board HTTP API", () => {
     });
     expect(await (await written(s, single, "DELETE", 204, "link.removed")).text()).toBe("");
     expect(s.board.getIssue(issue.id)?.statusId).toBe(issue.statusId);
+  });
+
+  it("checks link existence in storage by target issue and URL without listing links", async () => {
+    const s = fixture();
+    const target = s.issue();
+    const other = s.issue();
+    const input = { url: "https://example.test/shared", kind: "url", relation: "links" } as const;
+    s.board.upsertLink(other.id, input, s.meta);
+    const list = vi.spyOn(s.board, "listLinks");
+    const prepared = vi.spyOn(s.engine.database.sqlite, "prepare");
+    const path = `/issues/${target.id}/links`;
+
+    const created = await (await checked(s.request, path, "POST", 201, input)).json();
+    const updated = await (await checked(s.request, path, "POST", 200, input)).json();
+    expect(updated).toEqual(created);
+    expect(list).not.toHaveBeenCalled();
+    const queries = prepared.mock.calls
+      .map(([statement]) => statement)
+      .filter((statement) => /from "link"/i.test(statement));
+    expect(queries).toHaveLength(2);
+    for (const query of queries) {
+      expect(query).toMatch(/^select "id" from "link" where .*"issue_id" = \?.*"url" = \?/i);
+    }
   });
 
   it("lists, creates, reads, and edits documents", async () => {

@@ -6,6 +6,7 @@ import type { IdGenerator } from "../ids.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import { type WorkerGateway, WorkerPromptRejected, WorkerStartRejected } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
+import { mask } from "../workers/records.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 
@@ -26,17 +27,22 @@ class DelegateDispatchFailure extends Error {
     error: { code: "upstream" | "timeout" | "not_found"; message: string };
   };
 
-  constructor(sessionId: string, kind: "start" | "start-unknown" | "prompt", error: unknown) {
-    const message =
-      kind === "start"
-        ? "The Worker could not start."
-        : kind === "start-unknown"
-          ? "The engine could not confirm whether the Worker started."
-          : "The Worker did not accept the prompt.";
+  constructor(
+    sessionId: string,
+    kind: "start" | "start-unknown" | "prompt" | "prompt-unknown",
+    error: unknown,
+  ) {
+    const messages = {
+      start: "The Worker could not start.",
+      "start-unknown": "The engine could not confirm whether the Worker started.",
+      prompt: "The Worker did not accept the prompt.",
+      "prompt-unknown": "The engine could not confirm whether the Worker accepted the prompt.",
+    } as const;
+    const message = messages[kind];
     super(message);
     const code = error instanceof ToolFailure ? error.error.code : undefined;
     this.outcome = {
-      status: kind === "start-unknown" ? "unknown" : "failed",
+      status: kind === "start-unknown" || kind === "prompt-unknown" ? "unknown" : "failed",
       sessionId,
       error: { code: code === "timeout" || code === "not_found" ? code : "upstream", message },
     };
@@ -157,8 +163,17 @@ export function prepareWorkerCall(
       try {
         await deps.workers.prompt(plan.sessionId, input.directive);
       } catch (error) {
-        if (source !== "delegate") throw error;
-        if (error instanceof WorkerPromptRejected) {
+        const rejected = error instanceof WorkerPromptRejected;
+        const failure = new DelegateDispatchFailure(
+          plan.sessionId,
+          rejected ? "prompt" : "prompt-unknown",
+          error,
+        );
+        if (source !== "delegate") {
+          if (rejected) throw error;
+          throw new ToolFailure(failure.outcome.error.code, failure.message);
+        }
+        if (rejected) {
           try {
             log.append({
               ...promptMeta,
@@ -171,7 +186,7 @@ export function prepareWorkerCall(
             console.error("The engine could not record the Worker prompt refusal.");
           }
         }
-        throw new DelegateDispatchFailure(plan.sessionId, "prompt", error);
+        throw failure;
       }
       return { sessionId: plan.sessionId, kind: "prompt" as const };
     };
@@ -221,7 +236,7 @@ export function prepareWorkerCall(
         sessionId: opened.id,
         authorId: changeMeta.actor.id,
         type: "prompt",
-        body: input.directive,
+        body: mask(input.directive, Number.MAX_SAFE_INTEGER),
       },
       changeMeta,
     );
@@ -253,10 +268,11 @@ export function prepareWorkerCall(
             log.transaction(() => {
               board.setSessionState(session.id, "error", sessionMeta);
               if (writes) board.finalizeSession(session.id, sessionMeta);
-              if (source === "delegate") {
-                log.append({ ...sessionMeta, type: "session.start_rejected", payload });
-              }
             });
+            // A failed retry marker must not reopen the session or its lease.
+            if (source === "delegate") {
+              log.append({ ...sessionMeta, type: "session.start_rejected", payload });
+            }
           } else {
             // Nothing confirms that the Worker did not start. Retain its
             // current state and lease until the usual terminal path closes it.

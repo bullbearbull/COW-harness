@@ -613,7 +613,7 @@ export class Board extends BoardData {
       })
       .from(t.agentSession)
       .where(and(eq(t.agentSession.issueId, issue.id), eq(t.agentSession.workerId, workerId)))
-      .orderBy(desc(t.agentSession.createdAt), desc(t.agentSession.id))
+      .orderBy(desc(t.agentSession.id))
       .get();
     if (latest === undefined) return false;
     const eventScope = and(

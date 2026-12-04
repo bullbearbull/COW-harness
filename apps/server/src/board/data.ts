@@ -665,6 +665,16 @@ export abstract class BoardData {
     });
   }
 
+  hasLink(issueId: string, url: string): boolean {
+    return (
+      this.dataDb
+        .select({ id: t.link.id })
+        .from(t.link)
+        .where(and(eq(t.link.issueId, issueId), eq(t.link.url, url)))
+        .get() !== undefined
+    );
+  }
+
   getLink(id: string): LinkRow | undefined {
     return this.dataDb.select().from(t.link).where(eq(t.link.id, id)).get();
   }
