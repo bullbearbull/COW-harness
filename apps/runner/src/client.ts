@@ -13,6 +13,13 @@ export interface RunnerClientOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+export interface WorkspaceRemoval {
+  generationChecked?: true;
+  issueDirectoryMissing?: true;
+  /** Omitted if no candidates were skipped. */
+  skippedOutsideWorkspace?: number;
+}
+
 export interface RunnerToolCall {
   sessionId: string;
   issueId: string;
@@ -326,16 +333,40 @@ export class RunnerClient {
     );
   }
 
-  async remove(issueId: string, generation?: string) {
+  async remove(
+    issueId: string,
+    generation?: string,
+    sessionId?: string,
+  ): Promise<WorkspaceRemoval> {
     await this.requireGenerationSupport();
-    return this.request<{ generationChecked?: true }>(
+    const result = await this.request<WorkspaceRemoval>(
       generation === undefined ? "/v1/workspaces/remove" : GUARDED_REMOVE,
       "write",
-      { issueId, generation },
-      generation === undefined
-        ? emptyBody
-        : (body) => record(body) && body.generationChecked === true,
+      { issueId, generation, sessionId },
+      (body) => {
+        if (!record(body)) return false;
+        if (
+          body.skippedOutsideWorkspace !== undefined &&
+          (typeof body.skippedOutsideWorkspace !== "number" ||
+            !Number.isSafeInteger(body.skippedOutsideWorkspace) ||
+            body.skippedOutsideWorkspace < 0)
+        )
+          return false;
+        if (generation === undefined) {
+          return Object.keys(body).every((key) => key === "skippedOutsideWorkspace");
+        }
+        return (
+          (body.generationChecked === true && body.issueDirectoryMissing === undefined) ||
+          (body.issueDirectoryMissing === true && body.generationChecked === undefined)
+        );
+      },
     );
+    if (result.skippedOutsideWorkspace !== undefined && result.skippedOutsideWorkspace > 0) {
+      console.warn(
+        `Workspace removal skipped ${result.skippedOutsideWorkspace} outside-workspace process candidate(s) without verifying their environment.`,
+      );
+    }
+    return result;
   }
 
   stopAll(sessionId: string, issueId: string) {

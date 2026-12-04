@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { gitCommit, gitDiff, gitLog, gitStatus, Workspaces } from "../src/index.js";
@@ -6,7 +6,7 @@ import { git, makeFixture } from "./fixture.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, rm: vi.fn(fs.rm) };
+  return { ...fs, rename: vi.fn(fs.rename), rm: vi.fn(fs.rm) };
 });
 
 const sessionId = "ses_WorkspacesFixture";
@@ -71,6 +71,8 @@ it("stores a new generation on every successful prepare outside its worktree", a
     generation: prepared.generation,
     sessionId,
     prepareComplete: true,
+    issueIdentity: expect.any(String),
+    worktreeIdentity: expect.any(String),
   });
   expect(git(prepared.path, "status", "--porcelain")).toBe("");
   const restarted = new Workspaces({ root: path.resolve(path.dirname(repo), "../..") });
@@ -84,7 +86,7 @@ it("stores a new generation on every successful prepare outside its worktree", a
     error: { code: "conflict" },
   });
   await expect(ws.status(issueId)).resolves.toMatchObject({ head: first });
-  await expect(ws.remove(issueId, reused.generation)).resolves.toBeUndefined();
+  await expect(ws.remove(issueId, reused.generation)).resolves.toBe("checked");
 });
 
 it("recovers a legacy token without attributing it to any session", async () => {
@@ -101,7 +103,7 @@ it("recovers a legacy token without attributing it to any session", async () => 
     generation: prepared.generation,
     prepareComplete: false,
   });
-  await expect(ws.remove(issueId, prepared.generation)).resolves.toBeUndefined();
+  await expect(ws.remove(issueId, prepared.generation)).resolves.toBe("checked");
 });
 
 it("does not move a worktree until it can record the replacement generation", async () => {
@@ -141,9 +143,12 @@ it("records an unsuccessful prepare as incomplete without reauthorizing stale re
     expect(current.generation).not.toBe(original.generation);
     if (current.generation === undefined) throw new Error("Missing pending generation.");
     await expect(ws.remove(issueId, current.generation)).rejects.toMatchObject({
-      error: { code: "conflict", message: "The workspace was not completely prepared." },
+      error: { code: "conflict", message: "Only the pending preparation's session can remove it." },
     });
-    await expect(ws.remove(issueId, original.generation)).rejects.toMatchObject({
+    await expect(ws.remove(issueId, current.generation, sessionId)).rejects.toMatchObject({
+      error: { code: "conflict", message: expect.stringMatching(/pending preparation/) },
+    });
+    await expect(ws.remove(issueId, original.generation, preparingSession)).rejects.toMatchObject({
       error: { code: "conflict", message: expect.stringMatching(/generation has changed/) },
     });
   } finally {
@@ -161,6 +166,36 @@ it("records an unsuccessful prepare as incomplete without reauthorizing stale re
     prepareComplete: true,
     head: second,
   });
+});
+
+it("uses already verified external state without saving it again", async () => {
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const renameState = vi
+    .mocked(rename)
+    .mockRejectedValueOnce(Object.assign(new Error("Fixture device is full."), { code: "ENOSPC" }));
+  renameState.mockClear();
+  try {
+    await expect(ws.remove(issueId, generation)).resolves.toBe("checked");
+    expect(renameState).not.toHaveBeenCalled();
+    await expect(stat(generationState(repo, issueId))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    renameState.mockReset();
+  }
+});
+
+it("never accepts an identity-less external record on an existing directory", async () => {
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  await writeFile(
+    generationState(repo, issueId),
+    `${JSON.stringify({ generation, sessionId, prepareComplete: true })}\n`,
+  );
+  await expect(ws.remove(issueId, generation)).rejects.toMatchObject({
+    error: { code: "conflict", message: expect.stringMatching(/generation has changed/) },
+  });
+  expect(await ws.statusWithGeneration(issueId)).not.toHaveProperty("generation");
+  await expect(stat(ws.worktreePath(issueId))).resolves.toBeDefined();
 });
 
 it("retains guarded deletion evidence across partial deletion and a runner restart", async () => {
@@ -195,7 +230,7 @@ it("retains guarded deletion evidence across partial deletion and a runner resta
   await expect(restarted.workspaceForRemoval(issueId, prepared.generation)).resolves.toBe(
     prepared.path,
   );
-  await expect(restarted.remove(issueId, prepared.generation)).resolves.toBeUndefined();
+  await expect(restarted.remove(issueId, prepared.generation)).resolves.toBe("checked");
   await expect(stat(issue)).rejects.toMatchObject({ code: "ENOENT" });
   await expect(stat(state)).rejects.toMatchObject({ code: "ENOENT" });
 });

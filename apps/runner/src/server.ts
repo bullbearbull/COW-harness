@@ -292,14 +292,29 @@ export function createRunnerHandler({
       }
       case "/v1/workspaces/remove":
       case GUARDED_REMOVE: {
-        if (path !== GUARDED_REMOVE && data.generation !== undefined) return invalid();
+        if (
+          path !== GUARDED_REMOVE &&
+          (data.generation !== undefined || data.sessionId !== undefined)
+        ) {
+          return invalid();
+        }
         const generation = path === GUARDED_REMOVE ? requiredString(data.generation) : undefined;
+        const removalSession = data.sessionId === undefined ? undefined : sessionId(data.sessionId);
         requireNotRemoving(issueId);
         removing.add(issueId);
         return queue(issueId, async () => {
-          await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId, generation));
-          await workspaces.remove(issueId, generation);
-          return generation !== undefined ? { generationChecked: true } : {};
+          const { skippedOutsideWorkspace } = await tracker.stopWorkspace(
+            await workspaces.workspaceForRemoval(issueId, generation, removalSession),
+          );
+          const outcome = await workspaces.remove(issueId, generation, removalSession);
+          return {
+            ...(generation === undefined
+              ? {}
+              : outcome === "checked"
+                ? { generationChecked: true }
+                : { issueDirectoryMissing: true }),
+            ...(skippedOutsideWorkspace > 0 ? { skippedOutsideWorkspace } : {}),
+          };
         }).finally(() => {
           removing.delete(issueId);
         });

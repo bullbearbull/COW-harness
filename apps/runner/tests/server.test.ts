@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, request, type Server } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -407,7 +407,9 @@ describe("runner HTTP service", () => {
     const fixture = await setup();
     const { client, tracker, root } = fixture;
     const original = await prepare(fixture);
-    const stop = vi.spyOn(tracker, "stopWorkspace").mockResolvedValue(undefined);
+    const stop = vi
+      .spyOn(tracker, "stopWorkspace")
+      .mockResolvedValue({ skippedOutsideWorkspace: 0 });
     const lost = new RunnerClient({
       baseUrl: fixture.baseUrl,
       token: fixture.token,
@@ -443,6 +445,67 @@ describe("runner HTTP service", () => {
     // A legacy request without a generation explicitly retains the old behavior.
     await expect(client.remove(issueId)).resolves.toEqual({});
     expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["issue", "worktree"] as const)(
+    "rejects a rollback replacement of the %s before inspecting processes",
+    async (directory) => {
+      const fixture = await setup();
+      const { client, tracker, root } = fixture;
+      const { generation, path: work } = await prepare(fixture);
+      const original = directory === "issue" ? path.dirname(work) : work;
+      const kept = path.join(root, "retired");
+      // Keep the original inode live so replacement is deterministic.
+      await rename(original, kept);
+      await mkdir(work, { recursive: true });
+      await writeFile(path.join(work, "fixture.txt"), "replacement");
+      const stop = vi.spyOn(tracker, "stopWorkspace");
+
+      await expect(client.remove(issueId, generation)).rejects.toMatchObject({
+        error: { code: "conflict", message: expect.stringContaining("generation has changed") },
+      });
+      expect(stop).not.toHaveBeenCalled();
+      await expect(readFile(path.join(work, "fixture.txt"), "utf8")).resolves.toBe("replacement");
+    },
+  );
+
+  it("reports a missing issue without claiming a generation comparison", async () => {
+    const fixture = await setup();
+    const { generation, path: work } = await prepare(fixture);
+    await rm(path.dirname(work), { recursive: true });
+    vi.spyOn(fixture.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
+      issueDirectoryMissing: true,
+    });
+  });
+
+  it("transports recovery session and warns about skipped outside-workspace candidates", async () => {
+    const fixture = await setup();
+    const { generation } = await prepare(fixture);
+    const state = path.join(fixture.root, ".runner-generations", `${issueId}.json`);
+    const record = JSON.parse(await readFile(state, "utf8"));
+    // Simulate a failure after pending was persisted but before prepare replied.
+    await writeFile(state, `${JSON.stringify({ ...record, prepareComplete: false })}\n`);
+    const stop = vi.spyOn(fixture.tracker, "stopWorkspace").mockResolvedValue({
+      skippedOutsideWorkspace: 2,
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(fixture.client.remove(issueId, generation, "ses_Other")).rejects.toMatchObject({
+        error: { code: "conflict", message: expect.stringContaining("pending preparation") },
+      });
+      expect(stop).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+
+      await expect(fixture.client.remove(issueId, generation, sessionId)).resolves.toEqual({
+        generationChecked: true,
+        skippedOutsideWorkspace: 2,
+      });
+      expect(stop).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/skipped 2.*candidate/));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("recovers a replacement generation through status after losing the prepare response", async () => {
@@ -665,7 +728,9 @@ describe("runner HTTP service", () => {
     await prepare(fixture);
     const started = latch();
     const release = latch();
-    const stop = vi.spyOn(tracker, "stopWorkspace").mockResolvedValueOnce(undefined);
+    const stop = vi
+      .spyOn(tracker, "stopWorkspace")
+      .mockResolvedValueOnce({ skippedOutsideWorkspace: 0 });
     const remove = vi.spyOn(workspaces, "remove");
     const requireWorktree = workspaces.requireWorktree.bind(workspaces);
     vi.spyOn(workspaces, "requireWorktree").mockImplementationOnce(async (...args) => {
@@ -1017,12 +1082,12 @@ describe("runner HTTP service", () => {
     await prepare(fixture);
     const entered = latch();
     const release = latch();
-    vi.spyOn(tracker, "stopWorkspace").mockResolvedValueOnce(undefined);
+    vi.spyOn(tracker, "stopWorkspace").mockResolvedValueOnce({ skippedOutsideWorkspace: 0 });
     const remove = workspaces.remove.bind(workspaces);
     vi.spyOn(workspaces, "remove").mockImplementationOnce(async (id) => {
       entered.resolve();
       await release.promise;
-      await remove(id);
+      return remove(id);
     });
     const removing = settle(client.remove(issueId));
     await entered.promise;
@@ -1531,6 +1596,18 @@ describe("runner HTTP client", () => {
     [
       "guarded remove not acknowledged",
       { generationChecked: false },
+      (c: RunnerClient) => c.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+      "write",
+    ],
+    [
+      "guarded removal conflicting statuses",
+      { generationChecked: true, issueDirectoryMissing: true },
+      (c: RunnerClient) => c.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+      "write",
+    ],
+    [
+      "guarded removal fractional skip count",
+      { generationChecked: true, skippedOutsideWorkspace: 1.5 },
       (c: RunnerClient) => c.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
       "write",
     ],

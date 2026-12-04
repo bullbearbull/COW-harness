@@ -378,7 +378,7 @@ it("does not trace an intermediate PID after its identity changes", async () => 
   );
   tracker.bindWorkspace("ses_Tracked", work);
   tracker.track("ses_Tracked", root.pid);
-  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   expect(readEnvironment.mock.calls).toEqual([[root.pid]]);
   expect(signal.mock.calls).toEqual([[root.pid, "SIGTERM"]]);
   expect(live.get(child.pid)).toEqual(child);
@@ -427,7 +427,7 @@ it.each(["identity changed", "marker established"] as const)(
       cwd = { directory: work, identity: await stat(work, { bigint: true }) };
       marker = `COW_WORKSPACE=${work}\0`;
     }
-    await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+    await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
     if (resolution === "identity changed") {
       expect(signal).not.toHaveBeenCalled();
       expect(readEnvironment).not.toHaveBeenCalled();
@@ -475,7 +475,7 @@ it("retains recorded group members after the leader exits without opening unrela
   expect(signal).not.toHaveBeenCalled();
 
   marker = `COW_LABEL=fixture\0COW_WORKSPACE=${work}\0`;
-  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   expect(readEnvironment.mock.calls).toEqual([[member.pid], [member.pid]]);
   expect(signal).toHaveBeenCalledExactlyOnceWith(member.pid, "SIGTERM");
   expect(live.get(unrelated.pid)).toEqual(unrelated);
@@ -505,7 +505,7 @@ it("does not open the environment of an outside descendant lacking group or mark
   );
   tracker.bindWorkspace("ses_Parent", work);
   tracker.track("ses_Parent", root.pid);
-  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 1 });
   expect(readEnvironment.mock.calls).toEqual([[root.pid]]);
   expect(signal).toHaveBeenCalledExactlyOnceWith(root.pid, "SIGTERM");
   expect(live.get(detached.pid)).toEqual(detached);
@@ -546,7 +546,7 @@ it("retains a verified marker identity after its cwd moves outside", async () =>
   expect(signal).not.toHaveBeenCalled();
   outsideCwd = true;
   live.delete(blocked.pid);
-  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   expect(signal).toHaveBeenCalledExactlyOnceWith(marked.pid, "SIGTERM");
 });
 
@@ -591,7 +591,7 @@ it("continues stopping a verified unmarked identity after it moves cwd on SIGTER
   );
   const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
   try {
-    await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+    await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   } finally {
     clock.mockRestore();
   }
@@ -637,7 +637,7 @@ it("ignores a foreign group's literal deleted-looking sibling after checking its
   );
   tracker.bindWorkspace("ses_ForeignSibling", foreignWork);
   tracker.track("ses_ForeignSibling", leader.pid);
-  await expect(tracker.stopWorkspace(work)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(work)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   expect(readEnvironment).not.toHaveBeenCalled();
   expect(signal).not.toHaveBeenCalled();
 });
@@ -668,7 +668,7 @@ it("finds a deleted physical cwd when the nearest existing workspace ancestor is
     },
     { readIdentity: identity, signal },
   );
-  await expect(tracker.stopWorkspace(requested)).resolves.toBeUndefined();
+  await expect(tracker.stopWorkspace(requested)).resolves.toEqual({ skippedOutsideWorkspace: 0 });
   expect(readEnvironment).toHaveBeenCalledExactlyOnceWith(gone.pid);
   expect(signal).toHaveBeenCalledExactlyOnceWith(gone.pid, "SIGTERM");
 });

@@ -324,7 +324,7 @@ function newAdmission(): Admission {
 interface WorkspaceAdmission {
   closed: boolean;
   confirmed: Map<number, string>;
-  markerVerified: Map<number, string>;
+  skippedOutsideWorkspace: Set<string>;
   verifiedStops: Map<number, string>;
   unresolvedCwd: Map<number, string>;
 }
@@ -468,7 +468,7 @@ export class ProcessTracker {
     const admission = this.workspaceAdmissions.get(workspace) ?? {
       closed: false,
       confirmed: new Map<number, string>(),
-      markerVerified: new Map<number, string>(),
+      skippedOutsideWorkspace: new Set<string>(),
       verifiedStops: new Map<number, string>(),
       unresolvedCwd: new Map<number, string>(),
     };
@@ -664,7 +664,7 @@ export class ProcessTracker {
     table: Map<number, LinuxProcess>,
     protectedIds: Set<number>,
     tracked: ReadonlyMap<number, string | undefined>,
-    { confirmed, markerVerified, verifiedStops, unresolvedCwd }: WorkspaceAdmission,
+    { confirmed, skippedOutsideWorkspace, verifiedStops, unresolvedCwd }: WorkspaceAdmission,
   ): Promise<Selection> {
     const known = new Map(tracked);
     for (const admission of this.admissions.values()) {
@@ -724,24 +724,14 @@ export class ProcessTracker {
       const recordedGroup = groups.has(item.pgrp);
       const verifiedGroup = groups.get(item.pgrp) === true;
       const pending = unresolvedCwd.has(item.pid);
-      let previouslyMarked = markerVerified.get(item.pid) === item.start;
       const knownHere = confirmed.get(item.pid) === item.start;
-      if (previouslyMarked && !recordedGroup) {
-        const uid = await this.inspectLive(item, () => this.inspection.readUid(item.pid));
-        if (uid === undefined) {
-          unresolvedCwd.delete(item.pid);
-          continue;
-        }
-        previouslyMarked = uid === process.geteuid?.();
-      }
       const foreign = foreignGroups.get(item.pgrp) ?? this.isForeignGroup(workspace, item.pgrp);
       foreignGroups.set(item.pgrp, foreign);
-      if (foreign && (recordedGroup || pending || previouslyMarked || knownHere))
-        throw foreignWorkspaceGroup();
+      if (foreign && (recordedGroup || pending || knownHere)) throw foreignWorkspaceGroup();
 
       let matchedCwd = false;
       let uidFallback = false;
-      if (!verifiedGroup && !previouslyMarked) {
+      if (!verifiedGroup) {
         let observed: ObservedCwd | undefined;
         try {
           observed = await this.inspection.readCwd(item.pid);
@@ -775,10 +765,13 @@ export class ProcessTracker {
         }
         if (foreign) continue;
         // A readable cwd outside is not by itself sufficient even for
-        // tracked ancestry. Never read its environment without one of the
-        // two independently established kinds of outside-cwd evidence.
+        // tracked ancestry. A recorded group can justify marker verification;
+        // ancestry-only candidates are reported, not inspected or signaled.
         if (observed && !matchedCwd && !recordedGroup) {
           if (pending || knownHere) throw verificationError();
+          if (trackedLineage || unverified.has(item.pid)) {
+            skippedOutsideWorkspace.add(`${item.pid}:${item.start}`);
+          }
           continue;
         }
         if (
@@ -804,10 +797,7 @@ export class ProcessTracker {
         continue;
       }
       const independentlyVerified =
-        previouslyMarked ||
-        trackedLineage ||
-        matchedCwd ||
-        (verifiedGroup && before.pgrp === item.pgrp);
+        trackedLineage || matchedCwd || (verifiedGroup && before.pgrp === item.pgrp);
       if (independentlyVerified) confirmed.set(item.pid, item.start);
       const environment = await this.inspectLive(item, () =>
         this.inspection.readEnvironment(item.pid),
@@ -837,7 +827,7 @@ export class ProcessTracker {
         throw verificationError();
 
       unresolvedCwd.delete(item.pid);
-      if (hasMatchingMarker) markerVerified.set(item.pid, item.start);
+      skippedOutsideWorkspace.delete(`${item.pid}:${item.start}`);
       verifiedStops.set(item.pid, item.start);
       confirmed.set(item.pid, item.start);
       starts.set(item.pid, item.start);
@@ -894,7 +884,7 @@ export class ProcessTracker {
   }
 
   /** Stop and verify all commands for a workspace before its queued removal. */
-  async stopWorkspace(worktree: string): Promise<void> {
+  async stopWorkspace(worktree: string): Promise<{ skippedOutsideWorkspace: number }> {
     if (process.platform !== "linux") throw unsupportedWorkspace();
     const workspace = workspaceKey(worktree);
     const admission = this.workspaceAdmission(workspace);
@@ -922,6 +912,7 @@ export class ProcessTracker {
       }
     }
     this.workspaceAdmissions.delete(workspace);
+    return { skippedOutsideWorkspace: admission.skippedOutsideWorkspace.size };
   }
 
   private async stopSelection(
