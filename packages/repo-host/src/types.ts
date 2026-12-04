@@ -46,6 +46,8 @@ export interface PullRequestStatus {
   url: string;
   state: "open" | "closed" | "merged";
   headRef: string;
+  /** Canonical owner/name; null when the head repository cannot be resolved. */
+  headRepo: string | null;
   baseRef: string;
   headSha: string;
   mergeable: boolean | null;
@@ -66,7 +68,16 @@ export interface PullRequestStatus {
   }[];
 }
 
+export interface RepositoryIdentity {
+  host: string;
+  name: string;
+}
+
 export interface RepoHost {
+  /** The hosting service behind branch queries, not an address selected by an agent. */
+  repositoryIdentity?(repo: string): RepositoryIdentity | undefined;
+  /** Omit for a host whose repository names use exact comparison. */
+  sameRepositoryName?(expected: string, observed: string): boolean;
   openPullRequest(input: {
     repo: string;
     head: string;

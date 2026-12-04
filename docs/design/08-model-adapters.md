@@ -13,6 +13,7 @@
 | vLLM (`vllm`) | `http://localhost:8000/v1` | `/v1/chat/completions` / `/v1/models` | 자동 선택에는 `--enable-auto-tool-choice`, 모델에 맞는 `--tool-call-parser` 및 호환 템플릿을 사용한다. [도구 호출](https://docs.vllm.ai/en/latest/features/tool_calling/) | 지원. 모델과 템플릿에 따라 동작하며 `--reasoning-effort-map`으로 단계 이름을 바꿀 수 있다. [서버 옵션](https://docs.vllm.ai/en/latest/cli/serve/) | 둘 다 지원. [온라인 서빙](https://docs.vllm.ai/en/latest/serving/online_serving/), [구조화 출력](https://docs.vllm.ai/en/latest/features/structured_outputs/) |
 | LM Studio (`lmstudio`) | `http://localhost:1234/v1` | `/v1/chat/completions` / `/v1/models` | 개발자 탭에서 서버를 시작하고 도구 호출이 가능한 모델에 `tools`를 전달한다. [도구 호출](https://lmstudio.ai/docs/developer/openai-compat/tools) | Chat Completions 공식 문서에는 명시되지 않아 기본으로 보내지 않는다. [Responses](https://lmstudio.ai/docs/developer/openai-compat/responses)의 `reasoning.effort`는 별개다. | 둘 다 지원. [Chat Completions](https://lmstudio.ai/docs/developer/openai-compat/chat-completions), [구조화 출력](https://lmstudio.ai/docs/developer/openai-compat/structured-output), [목록](https://lmstudio.ai/docs/developer/openai-compat/models) |
 | MLX LM (`mlx`) | `http://localhost:8080/v1` | `/v1/chat/completions` / `/v1/models` | `mlx_lm.server`에 호환 모델을 올리고 `tools`를 전달한다. 토크나이저에 도구 호출 파서가 있어야 한다. [서버 구현](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/server.py) | API에서 문서화되지 않아 기본으로 보내지 않는다. | JSON 스키마는 문서화되지 않았다. 스트리밍은 지원한다. [서버 문서](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md) |
+| SGLang (`sglang`) | `http://localhost:30000/v1` | `/v1/chat/completions` / `/v1/models` | 모델에 맞는 `--tool-call-parser`로 서버를 시작한다. [도구 호출](https://docs.sglang.io/docs/advanced_features/tool_parser) | 모델별 `--reasoning-parser`는 서버에서 지정하며 COW는 `reasoning_effort`를 기본으로 보내지 않는다. [추론 파서](https://docs.sglang.io/docs/advanced_features/separate_reasoning) | 둘 다 지원. [구조화 출력](https://docs.sglang.io/docs/advanced_features/structured_outputs), [Chat Completions](https://docs.sglang.io/docs/basic_usage/openai_api_completions) |
 
 llama.cpp의 최신 공식 서버 기본 포트는 `9931`이다. 예전 빌드나 문서의 Docker 예시처럼 다른 포트로 띄운 서버는 `baseURL`을 직접 지정한다. 추론 단계를 지원하지 않는 특정 모델은 설정에서 `effort: false`로 끌 수 있다. LM Studio나 MLX LM의 Chat Completions 호환 경로에서는 공식 문서에 없는 옵션을 기본값으로 켜지 않는다. 로컬 서버에 접속하기 위해 인증 없는 포트를 외부에 공개할 필요는 없다.
 
@@ -59,11 +60,17 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 
 ## 설정과 비밀값
 
-`COW_MODELS`의 항목에는 어댑터 id, 모델 id, 필요한 경우 API 주소와 환경 변수 **이름**만 둔다. 실제 값은 서버 시작 시 지정한 환경 변수에서 한 번 읽는다. 키는 DB나 저장소에 두지 않으며, 모델 목록이나 오류에도 싣지 않는다. 일반 OpenAI 호환 어댑터는 `baseURL`과 `apiKeyEnv`를 지정한다. 기본 로컬 서버는 키가 필요 없고, 인증을 켠 서버에는 `apiKeyEnv`를 추가할 수 있다.
+`COW_MODELS`의 항목에는 어댑터 id, 모델 id, 필요한 경우 API 주소와 환경 변수 **이름**만 둔다. 실제 값은 서버 시작 시 지정한 환경 변수에서 한 번 읽는다. 키는 DB나 저장소에 두지 않으며, 모델 목록이나 오류에도 싣지 않는다. 일반 OpenAI 호환 어댑터는 `baseURL`과 `apiKeyEnv`를 지정한다. 로컬 프리셋에 `apiKeyEnv`를 설정하지 않았을 때만 키 없이 요청한다. 변수 이름을 지정했지만 값이 없거나 공백이면 COW 서버는 시작하되 해당 모델을 `missing_api_key`로 표시한다. 그 모델의 생성이나 목록 확인은 네트워크 요청 전에 중단한다. 키를 환경 변수에 넣고 COW 서버를 다시 시작하면 사용할 수 있다.
 
 ```json
 {
   "local-chat": { "adapter": "ollama", "modelId": "local-tool-model" },
+  "lan-chat": {
+    "adapter": "sglang",
+    "modelId": "local-tool-model",
+    "baseURL": "https://models.lan.example.test/v1",
+    "apiKeyEnv": "LAN_MODEL_KEY"
+  },
   "paygo-chat": { "adapter": "qwencloud", "modelId": "qwen4-max" },
   "hosted-chat": {
     "adapter": "openai-compatible",
@@ -76,11 +83,24 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 
 기존의 `provider` 및 `model` 방식과 키 없이 접속하는 로컬 설정은 유지한다. 다만 이전 설정의 인라인 `apiKey`는 더 이상 받지 않는다. 시작할 때 그 값을 표시하지 않고 `apiKeyEnv`로 옮기라는 오류를 낸다. Anthropic의 기본 변수 이름은 `ANTHROPIC_API_KEY`다.
 
-키를 보내는 모델 목록 조회와 생성 요청은 HTTPS 또는 루프백 HTTP만 허용한다. `apiKeyEnv`는 `COW_OWNER_TOKEN`이나 `COW_RUNNER_TOKEN` 등 서버 설정에 등록된 내부 비밀 변수 이름을 참조할 수 없다.
+인증을 켠 LAN 서버에 키를 보낼 때는 HTTPS 주소를 사용한다. 키를 보내는 모델 목록 조회와 생성 요청은 HTTPS 또는 루프백 HTTP만 허용하므로 내부망 주소라도 평문 HTTP로는 키를 보낼 수 없다. 로컬 서버 요청은 키를 보내는 경우와 보내지 않는 경우 모두 리디렉션을 따라가지 않는다. `apiKeyEnv`는 `COW_OWNER_TOKEN`이나 `COW_RUNNER_TOKEN` 등 서버 설정에 등록된 내부 비밀 변수 이름을 참조할 수 없다.
+
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments), [vLLM](https://docs.vllm.ai/en/latest/usage/security/)과 [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)는 서버의 `--api-key` 옵션을 지원한다. COW는 지정된 키를 OpenAI 호환 API의 Bearer 헤더로 보낸다. 이 옵션의 인증 범위는 서버마다 다르므로 키만으로 서버 전체가 보호된다고 가정하지 않는다.
+
+## 로컬 서버 수동 확인
+
+로컬 추론 서버를 먼저 실행하고, 모델 카탈로그와 필요한 키를 현재 셸의 환경 변수에 둔 뒤 저장소 루트에서 다음 명령을 실행한다. COW 서버는 켜 둘 필요가 없으며, COW 서버 시작이나 일반 요청 때는 이 검사를 자동으로 실행하지 않는다.
+
+```sh
+pnpm --filter @cow-harness/server local:probe
+pnpm --filter @cow-harness/server local:probe --capabilities --json
+```
+
+기본 호출은 로컬 프리셋의 `GET /v1/models`에만 접속해 HTTP 응답과 모델 ID가 목록에 있는지 확인한다. 지정한 키 값이 없으면 접속하지 않고 `missing_api_key`를 표시한다. 목록에 있다고 해서 모델 가중치가 이미 메모리에 올라와 있다는 뜻은 아니다. `--capabilities`를 붙이면 목록에 있는 모델마다 짧은 도구 호출 및 JSON 스키마 요청을 각각 한 번 보낸다. 도구를 실행하지 않으며, 응답에서 예상 형식이 확인되지 않으면 `not_observed`로 표시한다. 각 요청은 5초 및 응답 128 KiB로 제한되며 리디렉션을 따라가지 않는다. 키, 주소, 응답 원문은 출력하지 않는다. 기본 출력은 표이며 `--json`은 기계 판독용으로 같은 결과를 출력한다. 확인 항목에 실패하면 종료 코드는 1, 설정 또는 명령 오류는 2다.
 
 ## 검증 범위
 
-`fixtures/providers/`의 JSON은 문서의 응답 형식을 본떠 만든 예시다. 테스트는 가짜 응답으로 단일·복수 도구 호출과 결과 연결, 스트리밍 조각과 캐시 사용량, 단계·형식의 전송 또는 생략, 오류 구분과 모델 목록을 확인한다. 실제 서버의 모델별 도구 품질, 추론 동작, 스트리밍 호환성과 인증 성공은 이 테스트로 확인하지 않는다. 실제 키를 쓰는 연결 확인은 아래 라이브 명령으로 분리한다.
+`fixtures/providers/`의 JSON은 문서의 응답 형식을 본떠 만든 예시다. 테스트는 가짜 응답으로 단일·복수 도구 호출과 결과 연결, 스트리밍 조각과 캐시 사용량, 단계·형식의 전송 또는 생략, 오류 구분과 모델 목록을 확인한다. 실제 서버의 모델별 도구 품질, 추론 동작, 스트리밍 호환성과 인증 성공은 이 테스트로 확인하지 않는다. 로컬 서빙 수동 확인 명령은 루프백 모의 서버로 검증하며, 실제 로컬 서버의 연결과 모델별 응답은 사용자가 직접 실행해 확인한다. 실제 키를 쓰는 원격 연결 확인은 아래 라이브 명령으로 분리한다.
 
 호환성 매트릭스는 15개 프리셋의 대표 모델로 어댑터를 직접 호출하고, 합성 HTTP 요청·응답으로 지원, 하향 변환, 미지원을 구분한다. 일반 OpenAI 호환, MLX, Z.AI Chat의 스키마 요청은 `json_object`로 내려간다. Z.AI Chat의 하향 처리에서는 시스템 지시문에 요청한 JSON Schema를 전달하되, 공급자에 엄격한 스키마 검증을 요청하지 않는다. 일반 OpenAI 호환, LM Studio, MLX, Z.AI Messages에서 지원하지 않는 추론 단계는 전송하지 않는다. Z.AI Messages, MiniMax의 두 프로토콜, StepFun Messages의 구조화 출력은 SDK가 거부한다. 미지원 항목을 테스트 코드에서 미리 차단하지 않으며, 대표 모델의 결과를 같은 공급자의 모든 모델로 일반화하지 않는다.
 

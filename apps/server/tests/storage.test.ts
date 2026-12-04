@@ -79,6 +79,85 @@ describe("database", () => {
     expect(() => migrate(sqlite)).not.toThrow();
   });
 
+  it("upgrades a populated board and model database without reapplying its migrations", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma("foreign_keys = ON");
+      const boardVersion = 4;
+      for (const sql of MIGRATIONS.slice(0, boardVersion)) sqlite.exec(sql);
+      sqlite.pragma(`user_version = ${boardVersion}`);
+      sqlite.exec(`
+        INSERT INTO actor (id, kind, handle, display_name, created_at)
+          VALUES ('owner', 'human', 'owner', 'Owner', 'created');
+        INSERT INTO project (id, key, name, owner_id, coordinator_id, created_at)
+          VALUES ('project', 'APP', 'Example', 'owner', 'owner', 'created');
+        INSERT INTO team (id, project_id, key, name, created_at)
+          VALUES ('team', 'project', 'APP', 'Delivery', 'created');
+        INSERT INTO status (project_id, id, name, type, position, team_id)
+          VALUES ('project', 'todo', 'Todo', 'unstarted', 1, 'team');
+        INSERT INTO issue
+          (id, project_id, number, title, status_id, team_id, created_by, created_at, updated_at)
+          VALUES ('issue', 'project', 1, 'Kept issue', 'todo', 'team', 'owner', 'created', 'created');
+        INSERT INTO label (id, team_id, name, color, created_at)
+          VALUES ('label', 'team', 'Kept label', '#123456', 'created');
+        INSERT INTO issue_label (issue_id, label_id) VALUES ('issue', 'label');
+        INSERT INTO provider_account (id, project_id, provider, balance_source, last_balance)
+          VALUES ('provider', 'project', 'example', 'counted', 7);
+      `);
+      expect(() => sqlite.prepare("SELECT * FROM worker_finish")).toThrow(/no such table/);
+
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+      expect(sqlite.prepare("SELECT title, team_id FROM issue").get()).toEqual({
+        title: "Kept issue",
+        team_id: "team",
+      });
+      expect(sqlite.prepare("SELECT issue_id, label_id FROM issue_label").get()).toEqual({
+        issue_id: "issue",
+        label_id: "label",
+      });
+      expect(sqlite.prepare("SELECT last_balance FROM provider_account").pluck().get()).toBe(7);
+      expect(sqlite.prepare("SELECT count(*) FROM worker_finish").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM external_effect").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM issue_pull").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM issue_unpushed").pluck().get()).toBe(0);
+      expect(sqlite.pragma("foreign_key_check")).toEqual([]);
+      expect(() => migrate(sqlite)).not.toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("backfills cleanup jobs for finalized feature databases without scheduling open sessions", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma("foreign_keys = OFF");
+      for (const sql of MIGRATIONS.slice(0, 5)) sqlite.exec(sql);
+      sqlite.pragma("user_version = 5");
+      sqlite.exec(`
+        INSERT INTO agent_session
+          (id, issue_id, worker_id, trigger, state, writes, created_at, updated_at, finalized_at)
+        VALUES
+          ('released', 'issue', 'worker', 'worker_call', 'complete', 1, 'created', 'changed', 'released'),
+          ('held', 'issue', 'worker', 'worker_call', 'active', 1, 'created', 'changed', NULL);
+        INSERT INTO worker_finish (session_id, outcome) VALUES ('released', 'done'), ('held', 'error');
+      `);
+      migrate(sqlite);
+      expect(
+        sqlite
+          .prepare(
+            "SELECT session_id, retain_only, checkpoints_pending FROM worker_finish ORDER BY session_id",
+          )
+          .all(),
+      ).toEqual([
+        { session_id: "held", retain_only: 0, checkpoints_pending: 0 },
+        { session_id: "released", retain_only: 0, checkpoints_pending: 1 },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   /** A database at schema version 1, before roles. */
   function versionOne() {
     const sqlite = new Database(":memory:");
@@ -166,7 +245,7 @@ describe("database", () => {
       )
       .run(createdAt, createdAt);
     migrate(sqlite);
-    expect(sqlite.pragma("user_version", { simple: true })).toBe(4);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     expect(sqlite.prepare("SELECT * FROM team").all()).toEqual([
       {
         id: "tem_prj_test",

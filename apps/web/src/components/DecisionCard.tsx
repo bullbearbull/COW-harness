@@ -62,11 +62,18 @@ export function DecisionCard({ decision, onChoose, onAccepted, stale }: Props) {
           </li>
         ))}
       </ol>
-      {execution && (
+      {execution?.ok && <p>Done</p>}
+      {execution && !execution.ok && (
         <p>
-          {execution.ok
-            ? "Done"
-            : `Failed: ${typeof execution.detail.message === "string" ? execution.detail.message : "Unknown error."}`}
+          {execution.outcome === "result_unknown"
+            ? "Result unknown"
+            : execution.outcome === "no_effect"
+              ? "No change applied"
+              : "Failed"}
+          {": "}
+          {typeof execution.detail.message === "string"
+            ? execution.detail.message
+            : "Unknown error."}
         </p>
       )}
       {error && <p role="alert">{error}</p>}
