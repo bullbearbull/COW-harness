@@ -548,6 +548,68 @@ describe("HTTP API", () => {
     await s.engine.idle();
   });
 
+  it("refuses decision answers before storing them when the Orchestrator model is unavailable", async () => {
+    const ready = scriptedModel([]);
+    const fakeFetch = vi.fn<typeof fetch>();
+    const s = setup({
+      models: {
+        ready: { model: ready.model },
+        ...modelCatalog(
+          { missing: ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" }) },
+          { env: {}, fetch: fakeFetch },
+        ),
+      },
+      defaults: { coordinator: "ready", orchestrator: "ready" },
+    });
+    try {
+      const app = api(s);
+      const { call, thread } = await openThread(s);
+      const card = await ok(s, call, "decision_request", {
+        question: "Which name?",
+        options: [
+          { label: "Export", consequence: "Keeps the old name." },
+          { label: "Save as", consequence: "Renames the button." },
+        ],
+        recommended: 0,
+      });
+      const cardId = card.decisionId as string;
+      s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model: "missing",
+      });
+      const post = (path: string, data: object) =>
+        app.request(path, { method: "POST", headers: headers(), body: JSON.stringify(data) });
+      const answer = () => post(`/api/decisions/${cardId}/answer`, { chosen: 1 });
+      const query = { projectId: s.projectId, threadId: thread.id };
+      const log = s.engine.log.list(query);
+      const before = s.engine.board.getDecision(cardId);
+      expect(before?.status).toBe("open");
+      const promptCount = ready.prompts.length;
+      const refused = await answer();
+      const message = await post(`/api/threads/${thread.id}/messages`, { text: "Continue." });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual(await message.json());
+      await s.engine.idle();
+      expect(s.engine.board.getDecision(cardId)).toEqual(before);
+      expect(s.engine.board.getThread(thread.id)?.status).toBe("blocked");
+      expect(s.engine.log.list(query)).toEqual(log);
+      expect(fakeFetch).not.toHaveBeenCalled();
+      expect(ready.prompts).toHaveLength(promptCount);
+      s.engine.changeModelAssignments(s.projectId, s.ownerId, {
+        scope: "one",
+        target: "orchestrator",
+        model: "ready",
+      });
+      expect((await answer()).status).toBe(201);
+      await s.engine.idle();
+      expect(s.engine.board.getDecision(cardId)?.chosen).toBe(1);
+      expect(s.engine.log.list({ ...query, types: ["message.decision.answer"] })).toHaveLength(1);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("streams project events and resumes after the last one seen", async () => {
     const s = setup();
     const app = api(s);

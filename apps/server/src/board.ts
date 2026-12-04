@@ -1,4 +1,4 @@
-import { isOpenSession } from "@cow-harness/policy";
+import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   type ActorKind,
   type ActorRef,
@@ -201,12 +201,51 @@ export class Board extends BoardData {
     this.#log.transaction(() => {
       const project = this.getProject(id);
       if (project === undefined) throw new ToolFailure("not_found", "The project was not found.");
+      if (
+        (project.settings.repo !== repository.repo ||
+          project.settings.baseBranch !== repository.baseBranch) &&
+        this.#hasRepositoryWork(id)
+      ) {
+        throw new ToolFailure(
+          "conflict",
+          "The repository or base branch cannot change while write sessions or unpushed refs remain.",
+        );
+      }
       this.#db
         .update(t.project)
         .set({ settings: { ...project.settings, ...repository } })
         .where(eq(t.project.id, id))
         .run();
     });
+  }
+
+  #hasRepositoryWork(projectId: string): boolean {
+    const session = this.#db
+      .select({ id: t.agentSession.id })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .leftJoin(t.workerFinish, eq(t.workerFinish.sessionId, t.agentSession.id))
+      .where(
+        and(
+          eq(t.issue.projectId, projectId),
+          eq(t.agentSession.writes, true),
+          or(
+            inArray(t.agentSession.state, [...OPEN_SESSION_STATES]),
+            isNull(t.agentSession.finalizedAt),
+            eq(t.workerFinish.checkpointsPending, true),
+          ),
+        ),
+      )
+      .get();
+    if (session !== undefined) return true;
+    return (
+      this.#db
+        .select({ ref: t.issueUnpushed.ref })
+        .from(t.issueUnpushed)
+        .innerJoin(t.issue, eq(t.issue.id, t.issueUnpushed.issueId))
+        .where(eq(t.issue.projectId, projectId))
+        .get() !== undefined
+    );
   }
 
   listProjects(): ProjectRow[] {

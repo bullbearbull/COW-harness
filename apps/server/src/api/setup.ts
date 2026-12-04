@@ -17,7 +17,6 @@ export interface SetupOptions {
 }
 
 const STEPS = ["owner", "repository", "providers", "assignments"] as const;
-const WORKSPACE_ROLES = ["coordinator", "orchestrator"] as const;
 const OwnerBody = z.strictObject({
   displayName: z
     .string()
@@ -106,13 +105,19 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       ({ target, model, registered }) =>
         target === "worker" && registered && engine.connector.isAvailable(model),
     );
+    const chatReady = {
+      coordinator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "coordinator").model,
+      ),
+      orchestrator: engine.connector.isAvailable(
+        engine.assignments.forTurn(project.id, "orchestrator").model,
+      ),
+    };
     const steps = {
       owner: displayName !== "",
       repository: repositoryDeferred || repo !== null,
       providers: engine.connector.list().some(({ available }) => available),
-      assignments: WORKSPACE_ROLES.every((role) =>
-        engine.connector.isAvailable(engine.assignments.forTurn(project.id, role).model),
-      ),
+      assignments: chatReady.coordinator && chatReady.orchestrator,
     };
     return c.json({
       steps,
@@ -121,6 +126,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       repository: repo,
       repositoryDeferred,
       providers,
+      chatReady,
       workerRoleConfigured,
       workerAssignmentReady,
     });

@@ -469,6 +469,7 @@ export class Engine {
       const thread = this.threadFor(card.threadId, personId);
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
+      this.#requireAvailableTurn(thread.projectId, "orchestrator");
       if (this.board.answerDecision(card.id, chosen, personId, "principal") === undefined) {
         throw new ToolFailure("conflict", "The decision card already has an answer.");
       }

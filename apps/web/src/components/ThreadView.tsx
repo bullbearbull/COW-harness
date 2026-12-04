@@ -11,6 +11,7 @@ interface Props {
   reload: () => void;
   stale: boolean;
   revision: number;
+  chatDisabled: boolean;
 }
 
 const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
@@ -39,7 +40,7 @@ function messageText(message: MessageEnvelope): string {
   }
 }
 
-export function ThreadView({ detail, api, reload, stale, revision }: Props) {
+export function ThreadView({ detail, api, reload, stale, revision, chatDisabled }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
 
@@ -88,6 +89,7 @@ export function ThreadView({ detail, api, reload, stale, revision }: Props) {
       </ol>
       <MessageForm
         label="Thread message"
+        disabled={chatDisabled}
         onSend={async (text) => {
           await api.postThreadMessage(thread.id, text);
           reload();
