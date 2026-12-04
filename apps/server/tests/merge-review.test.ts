@@ -1,0 +1,159 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { ToolFailure } from "../src/tools/errors.js";
+import { fakePullStatus, ok, openThread, setup } from "./helpers.js";
+
+const repo = "owner/repository";
+const approved = "a".repeat(40);
+const current = "b".repeat(40);
+const base = "c".repeat(40);
+
+async function fixture() {
+  const s = setup();
+  const thread = await openThread(s);
+  const other = s.engine.addPerson({ handle: "visitor", displayName: "Visitor" });
+  const ownerToken = randomUUID();
+  const visitorToken = randomUUID();
+  const api = createApi(s.engine, {
+    tokens: [
+      { personId: s.ownerId, token: ownerToken },
+      { personId: other.id, token: visitorToken },
+    ],
+  });
+  const options = [
+    { label: "Merge", consequence: "Merge this revision.", executes: true },
+    { label: "Wait", consequence: "Leave it open." },
+  ];
+  const card = await ok(s, thread.call, "decision_request", {
+    question: "Merge the reviewed revision?",
+    options,
+    recommended: 1,
+    action: { type: "pr.merge", repo, pr: 5, headSha: approved, method: "squash" },
+  });
+  const decisionId = card.decisionId as string;
+  const path = `/api/decisions/${decisionId}/merge-review`;
+  const get = (url = path, token = ownerToken) =>
+    api.request(url, { headers: { Authorization: `Bearer ${token}` } });
+  return { ...s, ...thread, api, get, path, decisionId, visitorToken, options };
+}
+
+describe("merge review API", () => {
+  it("returns bounded current files and normalized checks for the exact approved head, without changing state", async () => {
+    const s = await fixture();
+    const files = [
+      {
+        path: "notes.txt",
+        status: "modified" as const,
+        additions: 2,
+        deletions: 1,
+        patch: "@@ -1 +1,2 @@\\n+new",
+        patchTruncated: true,
+      },
+    ];
+    const diff = vi.spyOn(s.repo, "pullRequestDiff").mockResolvedValueOnce({
+      headSha: approved,
+      baseSha: base,
+      files,
+      truncated: true,
+    });
+    const status = vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValueOnce(
+      fakePullStatus("acme/app", 1, {
+        headSha: approved,
+        state: "open",
+        mergeable: true,
+        checks: [
+          { name: "Typecheck", status: "completed", conclusion: "success" },
+          { name: "Tests", status: "completed", conclusion: "failure" },
+          { name: "Review", status: "queued", conclusion: null },
+        ],
+      }),
+    );
+    const before = s.engine.log.list().length;
+    const response = await s.get();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({
+      decisionId: s.decisionId,
+      pinnedHeadSha: approved,
+      currentHeadSha: approved,
+      baseSha: base,
+      headChanged: false,
+      mergeable: true,
+      checks: [
+        { name: "Typecheck", state: "passed" },
+        { name: "Tests", state: "failed" },
+        { name: "Review", state: "pending" },
+      ],
+      files,
+      truncated: true,
+    });
+    expect(status).toHaveBeenCalledExactlyOnceWith(repo, 5);
+    expect(diff).toHaveBeenCalledExactlyOnceWith(repo, 5);
+    expect(s.repo.merged).toEqual([]);
+    expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
+  it("shows the current revision as stale when the card is pinned to an older head", async () => {
+    const s = await fixture();
+    s.repo.heads.set(`${repo}#5`, current);
+    const response = await s.get();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      pinnedHeadSha: approved,
+      currentHeadSha: current,
+      headChanged: true,
+      mergeable: false,
+      checks: [],
+    });
+    expect(s.repo.merged).toEqual([]);
+    expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+  });
+
+  it("reports an answered hold as ineligible even at the approved revision", async () => {
+    const s = await fixture();
+    s.repo.heads.set(`${repo}#5`, approved);
+    s.engine.answerDecision(s.decisionId, s.ownerId, 1);
+    await s.engine.idle();
+    const response = await s.get();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ headChanged: false, mergeable: false });
+    expect(s.repo.merged).toEqual([]);
+  });
+
+  it("returns no diff if the checks and file preview are from different revisions", async () => {
+    const s = await fixture();
+    s.repo.heads.set(`${repo}#5`, current);
+    vi.spyOn(s.repo, "pullRequestDiff").mockResolvedValueOnce({
+      headSha: approved,
+      baseSha: base,
+      files: [],
+      truncated: false,
+    });
+    const response = await s.get();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "conflict", retryable: true } });
+  });
+
+  it("requires the owner before making repository reads and reports missing records", async () => {
+    const s = await fixture();
+    const diff = vi.spyOn(s.repo, "pullRequestDiff");
+    expect((await s.api.request(s.path)).status).toBe(401);
+    expect((await s.get(s.path, s.visitorToken)).status).toBe(403);
+    expect((await s.get("/api/decisions/missing/merge-review")).status).toBe(404);
+    const card = await ok(s, s.call, "decision_request", {
+      question: "Choose a direction.",
+      recommended: 0,
+      options: [
+        { label: "Continue", consequence: "Continue drafting." },
+        { label: "Wait", consequence: "Do not proceed." },
+      ],
+    });
+    expect((await s.get(`/api/decisions/${card.decisionId}/merge-review`)).status).toBe(404);
+    expect(diff).not.toHaveBeenCalled();
+    s.repo.heads.set(`${repo}#5`, approved);
+    diff.mockRejectedValueOnce(new ToolFailure("not_found", "The pull request was not found."));
+    expect((await s.get()).status).toBe(404);
+  });
+});

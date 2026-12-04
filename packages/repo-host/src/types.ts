@@ -22,6 +22,25 @@ export interface BranchComparison {
   filesTruncated: boolean;
 }
 
+export interface PullRequestFile {
+  path: string;
+  previousPath?: string;
+  status: "added" | "modified" | "removed" | "renamed";
+  additions: number;
+  deletions: number;
+  /** Null for binary files or when a patch was unavailable. */
+  patch: string | null;
+  patchTruncated: boolean;
+}
+
+export interface PullRequestDiff {
+  headSha: string;
+  baseSha: string;
+  files: PullRequestFile[];
+  /** At least one file or patch was omitted or shortened by our limits. */
+  truncated: boolean;
+}
+
 export interface PullRequestStatus {
   number: number;
   url: string;
@@ -73,4 +92,5 @@ export interface RepoHost {
   deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
   compareBranches(repo: string, base: string, head: string): Promise<BranchComparison>;
   pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus>;
+  pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
 }

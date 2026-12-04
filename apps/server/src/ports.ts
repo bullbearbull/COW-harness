@@ -35,7 +35,15 @@ export interface WorkerGateway {
   prompt(sessionId: string, text: string): Promise<void>;
 }
 
-export type { PullRequestOpened, RepoHost } from "../../../packages/repo-host/src/types.js";
+export type {
+  PullRequestDiff,
+  PullRequestOpened,
+  RepoHost,
+} from "../../../packages/repo-host/src/types.js";
+export type PullRequestReviewStatus = Pick<
+  import("../../../packages/repo-host/src/types.js").PullRequestStatus,
+  "headSha" | "state" | "mergeable" | "checks"
+>;
 
 /** Sends a `message.external` action (03 §4). Optional: without it such cards cannot run. */
 export interface ExternalMessenger {
@@ -51,11 +59,12 @@ export const unconnectedWorkers: WorkerGateway = {
 export const unconnectedRepo: RepoHost = {
   openPullRequest: () => Promise.reject(notConnected("The repository host is")),
   pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestDiff: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
   branchHead: () => Promise.reject(notConnected("The repository host is")),
   deleteBranch: () => Promise.reject(notConnected("The repository host is")),
   compareBranches: () => Promise.reject(notConnected("The repository host is")),
-  pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
 };
 
 function notConnected(what: string): ToolFailure {

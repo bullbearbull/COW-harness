@@ -1,7 +1,10 @@
+import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
 import { RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
+  PullRequestDiff,
+  PullRequestFile,
   PullRequestOpened,
   PullRequestStatus,
   RepoHost,
@@ -54,6 +57,27 @@ function num(value: unknown): number {
     throw new RepoHostError("upstream", "GitHub returned an unexpected response.");
   }
   return value;
+}
+
+const DIFF_PAGE_SIZE = 100;
+// A bounded safeguard for proxies that return short or empty pages with a next link.
+const MAX_DIFF_PAGES = 20;
+
+function pullFile(value: unknown): Omit<PullRequestFile, "patchTruncated"> {
+  const row = obj(value);
+  const status =
+    row.status === "copied" ? "added" : row.status === "changed" ? "modified" : row.status;
+  if (status !== "added" && status !== "modified" && status !== "removed" && status !== "renamed") {
+    throw new RepoHostError("upstream", "GitHub returned an unexpected file status.");
+  }
+  return {
+    path: str(row.filename),
+    ...(status === "renamed" ? { previousPath: str(row.previous_filename) } : {}),
+    status,
+    additions: num(row.additions),
+    deletions: num(row.deletions),
+    patch: typeof row.patch === "string" ? row.patch : null,
+  };
 }
 
 function actor(value: unknown): { author: string; authorIsBot: boolean } {
@@ -403,6 +427,53 @@ export class GitHubRepoHost implements RepoHost {
       commitsTruncated: num(data.total_commits) > commits.length,
       files,
       filesTruncated: rawFiles.length >= 300,
+    };
+  }
+
+  async pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const readRevision = async () => {
+      const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+      return {
+        headSha: str(obj(data.head).sha),
+        baseSha: str(obj(data.base).sha),
+        changedFiles: typeof data.changed_files === "number" ? num(data.changed_files) : undefined,
+      };
+    };
+    const before = await readRevision();
+    const preview = new DiffPreview();
+    let more = false;
+    for (let page = 1; page <= MAX_DIFF_PAGES; page++) {
+      const response = await this.request(
+        `${this.apiUrl}${prefix}/pulls/${pr}/files?per_page=${DIFF_PAGE_SIZE}&page=${page}`,
+        "GET",
+      );
+      if (!response.ok) throw await this.httpError(response);
+      const entries = list(await tryJson(response));
+      const available = MAX_DIFF_FILES - preview.files.length;
+      for (const row of entries.slice(0, available)) preview.add(pullFile(row));
+      // Use the link as a continuation signal; never forward credentials to a returned URL.
+      more = /;\s*rel="next"(?:\s*[,;]|\s*$)/u.test(response.headers.get("link") ?? "");
+      preview.truncated ||= entries.length > available;
+      if (!more || preview.files.length === MAX_DIFF_FILES) break;
+    }
+    preview.truncated ||=
+      more || (before.changedFiles !== undefined && before.changedFiles > preview.files.length);
+
+    const after = await readRevision();
+    if (after.headSha !== before.headSha || after.baseSha !== before.baseSha) {
+      throw new RepoHostError(
+        "conflict",
+        "The pull request changed while its diff was being read.",
+        true,
+      );
+    }
+    return {
+      headSha: before.headSha,
+      baseSha: before.baseSha,
+      files: preview.files,
+      truncated: preview.truncated,
     };
   }
 

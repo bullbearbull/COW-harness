@@ -10,6 +10,8 @@ import {
   providerBaseURL,
 } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
+import { validatePaygoConfig } from "./paygo.js";
+import { paygoModel } from "./paygo-model.js";
 
 /** US dollars per million tokens (see `ModelPrice`). */
 const Price = z.strictObject({
@@ -77,6 +79,7 @@ function modelEntry(
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
   if (adapter === undefined) throw new Error(`Model "${name}" has an unknown adapter.`);
+  validatePaygoConfig(adapter, config.baseURL, config.apiKeyEnv);
   const modelId = "modelId" in config ? config.modelId : config.model;
   const legacyCompatible = "provider" in config && config.provider === "openai-compatible";
   const local = adapter.local || (legacyCompatible && config.apiKeyEnv === undefined);
@@ -98,15 +101,31 @@ function modelEntry(
   if (apiKey && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
 
   const baseURL = base.href.replace(/\/$/, "");
-  const providerFetch: typeof fetch | undefined = apiKey
-    ? (input, init) => {
-        const destination = URL.parse(input instanceof Request ? input.url : input);
-        if (destination === null || !permitsProviderKey(destination)) {
-          throw new Error(KEY_TRANSPORT_ERROR);
-        }
-        return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
-      }
-    : customFetch;
+  const providerFetchWithKey: typeof fetch = (input, init) => {
+    const destination = URL.parse(input instanceof Request ? input.url : input);
+    if (destination === null || !permitsProviderKey(destination)) {
+      throw new Error(KEY_TRANSPORT_ERROR);
+    }
+    return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
+  };
+  if (adapter.paygo !== undefined && apiKey !== undefined) {
+    return {
+      ...paygoModel({
+        adapter,
+        provider: adapter.paygo,
+        modelId,
+        baseURL,
+        apiKey,
+        enableEffort: config.effort !== false,
+        fetch: providerFetchWithKey,
+      }),
+      adapter: adapter.id,
+      local: false,
+      ...(config.price === undefined ? {} : { price: config.price }),
+      maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
+    };
+  }
+  const providerFetch = apiKey ? providerFetchWithKey : customFetch;
   const transport = {
     baseURL,
     ...(apiKey ? { apiKey } : {}),

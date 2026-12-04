@@ -4,6 +4,7 @@ import {
   type MessageEnvelope,
   type ModelAssignmentChange,
   RoleSpec,
+  ToolError,
 } from "@cow-harness/protocol";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
@@ -12,6 +13,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
+import { reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
   type AssignmentDefaults,
@@ -80,8 +82,10 @@ export class Engine {
   readonly #detach: () => void;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
+  readonly #repo: RepoHost;
 
   constructor(options: EngineOptions) {
+    this.#repo = options.repo;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
     this.ids = new IdGenerator({
@@ -328,6 +332,50 @@ export class Engine {
       if (waiting && !openCard) this.board.setThreadStatus(thread.id, "working");
       return envelope;
     });
+  }
+
+  /** Read the PR currently named by the owner's merge card without answering it. */
+  async mergeReview(decisionId: string, personId: string) {
+    const card = this.board.getDecision(decisionId);
+    if (card === undefined) throw notFound("The decision card");
+    this.threadFor(card.threadId, personId);
+    const record = decisionRecord(card);
+    const action = record.action;
+    if (action?.type !== "pr.merge") throw notFound("The merge review");
+    const [status, diff] = await Promise.all([
+      this.#repo.pullRequestStatus(action.repo, action.pr),
+      this.#repo.pullRequestDiff(action.repo, action.pr),
+    ]).catch((error: unknown) => {
+      const failure = ToolError.safeParse(
+        error instanceof Error && "error" in error ? error.error : undefined,
+      );
+      if (failure.success)
+        throw new ToolFailure(failure.data.code, failure.data.message, failure.data.retryable);
+      throw error;
+    });
+    if (status.headSha !== diff.headSha) {
+      throw new ToolFailure(
+        "conflict",
+        "The pull request changed while its review was being read.",
+        true,
+      );
+    }
+    const headChanged = action.headSha !== diff.headSha;
+    const declined =
+      record.answer !== undefined && record.options[record.answer.chosen]?.executes !== true;
+    const notEligible =
+      headChanged || record.closed || record.executed || declined || status.state !== "open";
+    return {
+      decisionId: card.id,
+      pinnedHeadSha: action.headSha,
+      currentHeadSha: diff.headSha,
+      baseSha: diff.baseSha,
+      headChanged,
+      mergeable: notEligible ? false : status.mergeable,
+      checks: reviewChecks(status.checks),
+      files: diff.files,
+      truncated: diff.truncated,
+    };
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */

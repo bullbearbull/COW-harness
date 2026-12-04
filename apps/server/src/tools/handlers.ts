@@ -12,12 +12,14 @@ import {
 import {
   type ActorRef,
   DecisionRequestShape,
+  GitSha,
   type GuardedAction,
   MessageKind,
   RoleId,
   type RoleListResult,
   type SessionState,
   type ThreadState,
+  ToolError,
   type Trust,
 } from "@cow-harness/protocol";
 import {
@@ -32,6 +34,7 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
+import { type MergeAction, replacementReview } from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
@@ -152,6 +155,63 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (thread === undefined) return;
     if (open && thread.status !== "blocked") board.setThreadStatus(threadId, "blocked");
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
+  }
+
+  async function pendReplacementMerge(
+    call: ToolCall,
+    thread: ThreadRow,
+    card: DecisionRow,
+    action: MergeAction,
+    liveHead: string,
+    message: string,
+  ): Promise<void> {
+    const actor: ActorRef = { kind: "system", id: deps.systemActorId };
+    const closed = log.transaction(() => {
+      const current = ownDecision(card.id, call);
+      if (current.status === "withdrawn" || current.executedAt !== null) return false;
+      board.withdrawDecision(card.id);
+      board.recordExecution(
+        card.id,
+        {
+          ok: false,
+          detail: {
+            code: "conflict",
+            reason: "head_changed",
+            message,
+            pinnedHeadSha: action.headSha,
+            currentHeadSha: liveHead,
+          },
+        },
+        { ...meta(call), actor, projectId: call.projectId },
+      );
+      messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: actor,
+        to: owner(project(call)),
+        kind: "decision.close",
+        body: { decisionId: card.id, reason: "The pull request head changed." },
+        replyTo: card.requestEventId,
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      settleThreadStatus(thread.id);
+      return true;
+    });
+    if (!closed) return;
+
+    // No fresh card or approval is created here. The existing message router wakes the Orchestrator.
+    const text = await replacementReview(deps.repo, action, card.id, liveHead);
+    messages.post({
+      projectId: call.projectId,
+      threadId: thread.id,
+      from: actor,
+      to: { kind: "orchestrator", id: thread.orchestratorId },
+      kind: "thread.message",
+      body: { text },
+      trust: "relay",
+      causedBy: call.callEventId,
+    });
   }
 
   /** 02 P5, P6. Text that leaves for the repository host. */
@@ -484,7 +544,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       }),
 
     decision_execute: async (input, call) => {
-      ownThread(call);
+      const thread = ownThread(call);
       const card = ownDecision(input.decisionId, call);
       const record = decisionRecord(card);
       const allowed = mergeMethods(projectSettings(project(call)));
@@ -509,7 +569,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const live = await hostCall(() => readLive(deps, action));
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
-        // 03 §4: a moved head is kept on the card for the person to see.
+        if (
+          action.type === "pr.merge" &&
+          live.type === "pr.merge" &&
+          live.headSha !== action.headSha
+        ) {
+          await pendReplacementMerge(call, thread, card, action, live.headSha, check.message);
+          throw ToolFailure.fromDenial(check);
+        }
         board.recordExecution(
           card.id,
           { ok: false, detail: { code: check.code, message: check.message } },
@@ -528,6 +595,24 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       try {
         detail = await perform(deps, action, card.id);
       } catch (error) {
+        const reported = ToolError.safeParse(
+          error instanceof Error && "error" in error ? error.error : undefined,
+        );
+        const staleHeadRefusal = "The pull request head changed; nothing was merged.";
+        if (
+          action.type === "pr.merge" &&
+          reported.data?.code === "conflict" &&
+          reported.data.message === staleHeadRefusal
+        ) {
+          // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
+          const head = GitSha.safeParse(
+            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+          );
+          if (head.success && head.data !== action.headSha) {
+            await pendReplacementMerge(call, thread, card, action, head.data, staleHeadRefusal);
+            throw new ToolFailure("conflict", staleHeadRefusal);
+          }
+        }
         const failure = safeHostError(error).error;
         board.recordExecution(
           card.id,
@@ -908,7 +993,10 @@ function mirrorOf(action: GuardedAction | undefined): LiveState {
 async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveState> {
   switch (action.type) {
     case "pr.merge":
-      return { type: "pr.merge", headSha: await deps.repo.pullRequestHead(action.repo, action.pr) };
+      return {
+        type: "pr.merge",
+        headSha: GitSha.parse(await deps.repo.pullRequestHead(action.repo, action.pr)),
+      };
     case "branch.delete":
       return { type: "branch.delete", sha: await deps.repo.branchHead(action.repo, action.branch) };
     case "message.external":
