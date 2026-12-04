@@ -1,0 +1,243 @@
+import { MockLanguageModelV4 } from "ai/test";
+import { ManualClock } from "../src/clock.js";
+import { Engine, type EngineOptions } from "../src/engine.js";
+import type { PullRequestOpened, RepoHost, WorkerGateway, WorkerStart } from "../src/ports.js";
+import type { ToolCall } from "../src/tools/runner.js";
+
+type GenerateResult = Awaited<ReturnType<MockLanguageModelV4["doGenerate"]>>;
+
+export interface ScriptedCall {
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** One model reply: tool calls, or a final text when there are none. */
+export type Step =
+  | { calls: ScriptedCall[]; text?: string }
+  | { text: string }
+  | ((prompt: string) => { calls: ScriptedCall[] } | { text: string });
+
+const USAGE = {
+  inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 5, text: 5, reasoning: undefined },
+};
+
+/**
+ * A model that answers from a script, step by step across moves, and keeps the
+ * prompts it saw. When the script runs out it answers with a short text.
+ */
+export function scriptedModel(steps: Step[], modelId = "scripted") {
+  const queue = [...steps];
+  const prompts: string[] = [];
+  let calls = 0;
+  const model = new MockLanguageModelV4({
+    provider: "test",
+    modelId,
+    doGenerate: async (options): Promise<GenerateResult> => {
+      const prompt = JSON.stringify(options.prompt);
+      prompts.push(prompt);
+      const next = queue.shift() ?? { text: "Nothing more to do." };
+      const step = typeof next === "function" ? next(prompt) : next;
+      if ("calls" in step && step.calls.length > 0) {
+        return {
+          content: step.calls.map((call) => {
+            calls += 1;
+            return {
+              type: "tool-call" as const,
+              toolCallId: `call_${modelId}_${calls}`,
+              toolName: call.name,
+              input: JSON.stringify(call.input),
+            };
+          }),
+          finishReason: { unified: "tool-calls", raw: undefined },
+          usage: USAGE,
+          warnings: [],
+        };
+      }
+      return {
+        content: [{ type: "text", text: "text" in step ? (step.text ?? "") : "" }],
+        finishReason: { unified: "stop", raw: undefined },
+        usage: USAGE,
+        warnings: [],
+      };
+    },
+  });
+  return { model, prompts, remaining: () => queue.length };
+}
+
+/** The first alias of a kind that the prompt shows next to a marker. */
+export function aliasNear(prompt: string, pattern: RegExp): string {
+  const match = pattern.exec(prompt);
+  if (match?.[1] === undefined) throw new Error(`no alias for ${pattern} in prompt`);
+  return match[1];
+}
+
+export class FakeWorkers implements WorkerGateway {
+  readonly started: WorkerStart[] = [];
+  readonly prompted: { sessionId: string; text: string }[] = [];
+  failNext = false;
+
+  async start(request: WorkerStart): Promise<void> {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error("runner unavailable");
+    }
+    this.started.push(request);
+  }
+
+  async prompt(sessionId: string, text: string): Promise<void> {
+    this.prompted.push({ sessionId, text });
+  }
+}
+
+export class FakeRepo implements RepoHost {
+  readonly opened: Parameters<RepoHost["openPullRequest"]>[0][] = [];
+  readonly merged: Parameters<RepoHost["mergePullRequest"]>[0][] = [];
+  readonly deleted: Parameters<RepoHost["deleteBranch"]>[0][] = [];
+  readonly heads = new Map<string, string>();
+  readonly branches = new Map<string, string>();
+
+  async openPullRequest(
+    input: Parameters<RepoHost["openPullRequest"]>[0],
+  ): Promise<PullRequestOpened> {
+    this.opened.push(input);
+    const number = this.opened.length;
+    const headSha = "a".repeat(40);
+    this.heads.set(`${input.repo}#${number}`, headSha);
+    return { number, url: `https://example.test/${input.repo}/pull/${number}`, headSha };
+  }
+
+  async pullRequestHead(repo: string, pr: number): Promise<string> {
+    const head = this.heads.get(`${repo}#${pr}`);
+    if (head === undefined) throw new Error("no such pull request");
+    return head;
+  }
+
+  async mergePullRequest(input: Parameters<RepoHost["mergePullRequest"]>[0]) {
+    this.merged.push(input);
+    return { sha: "b".repeat(40) };
+  }
+
+  async branchHead(repo: string, branch: string): Promise<string | null> {
+    return this.branches.get(`${repo}:${branch}`) ?? null;
+  }
+
+  async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
+    this.deleted.push(input);
+  }
+}
+
+/** A fixed random source so that ids are repeatable. */
+export function counterRandom() {
+  let n = 0;
+  return (bytes: number) => {
+    n += 1;
+    const out = new Uint8Array(bytes);
+    out[bytes - 1] = n & 0xff;
+    out[bytes - 2] = (n >> 8) & 0xff;
+    return out;
+  };
+}
+
+export interface Setup {
+  engine: Engine;
+  clock: ManualClock;
+  workers: FakeWorkers;
+  repo: FakeRepo;
+  ownerId: string;
+  projectId: string;
+  workerId: string;
+}
+
+export function setup(options: Partial<EngineOptions> = {}): Setup {
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const workers = new FakeWorkers();
+  const repo = new FakeRepo();
+  const quiet = scriptedModel([]).model;
+  const engine = new Engine({
+    databasePath: ":memory:",
+    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    workers,
+    repo,
+    clock,
+    random: counterRandom(),
+    ...options,
+  });
+  const owner = engine.addPerson({ handle: "jane", displayName: "Jane Roe" });
+  const project = engine.createProject({ key: "APP", name: "Example App", ownerId: owner.id });
+  const worker = engine.addWorker({
+    handle: "coder",
+    displayName: "Coder",
+    spec: { capabilities: ["code"], branchPrefix: "coder/", maxConcurrent: 2 },
+  });
+  return {
+    engine,
+    clock,
+    workers,
+    repo,
+    ownerId: owner.id,
+    projectId: project.id,
+    workerId: worker.id,
+  };
+}
+
+/** The Coordinator's call context in a project. */
+export function coordinatorCall(s: Setup, triggerEventId: string): Omit<ToolCall, "callEventId"> {
+  const project = s.engine.board.getProject(s.projectId);
+  if (project === undefined) throw new Error("no project");
+  return {
+    agent: { kind: "coordinator", id: project.coordinatorId },
+    layer: "coordinator",
+    projectId: s.projectId,
+    threadId: null,
+    triggerEventId,
+  };
+}
+
+/** Opens a thread through the Coordinator's tool and returns the Orchestrator's call context. */
+export async function openThread(s: Setup, text = "Please fix the export button.") {
+  const chat = s.engine.postChat(s.projectId, s.ownerId, text);
+  const result = await s.engine.tools.run(
+    coordinatorCall(s, chat.id),
+    "thread_open",
+    { title: "Fix export", goal: "Export works and has a test.", citeMessageIds: [chat.id] },
+    "call_open",
+  );
+  if (!result.ok) throw new Error(result.error.message);
+  const threadId = (result.data as { threadId: string }).threadId;
+  const thread = s.engine.board.getThread(threadId);
+  if (thread === undefined) throw new Error("no thread");
+  await s.engine.idle();
+  const call: Omit<ToolCall, "callEventId"> = {
+    agent: { kind: "orchestrator", id: thread.orchestratorId },
+    layer: "orchestrator",
+    projectId: s.projectId,
+    threadId,
+    triggerEventId: thread.openEventId,
+  };
+  return { chat, thread, call };
+}
+
+/** Runs a tool and returns its data, failing the test on an error result. */
+export async function ok(
+  s: Setup,
+  call: Omit<ToolCall, "callEventId">,
+  tool: string,
+  input: unknown,
+): Promise<Record<string, unknown>> {
+  const result = await s.engine.tools.run(call, tool, input, `call_${tool}`);
+  if (!result.ok) throw new Error(`${tool}: ${result.error.code} ${result.error.message}`);
+  return result.data as Record<string, unknown>;
+}
+
+/** Runs a tool and returns its error. */
+export async function fails(
+  s: Setup,
+  call: Omit<ToolCall, "callEventId">,
+  tool: string,
+  input: unknown,
+) {
+  const result = await s.engine.tools.run(call, tool, input, `call_${tool}`);
+  if (result.ok) throw new Error(`${tool} unexpectedly succeeded`);
+  return result.error;
+}

@@ -1,0 +1,715 @@
+import {
+  checkBoundary,
+  checkDecisionExecute,
+  checkSecrets,
+  type DecisionRecord,
+  decideWorkerCall,
+  type LiveState,
+  OPEN_SESSION_STATES,
+  type OutboundKind,
+} from "@cow-harness/policy";
+import {
+  type ActorRef,
+  DecisionRequestShape,
+  type GuardedAction,
+  MessageKind,
+  type SessionState,
+  type ThreadState,
+  type Trust,
+} from "@cow-harness/protocol";
+import {
+  type Board,
+  type ChangeMeta,
+  type DecisionRow,
+  type IssuePatch,
+  type IssueRow,
+  issueView,
+  type ProjectRow,
+  type ThreadRow,
+} from "../board.js";
+import type { EventLog } from "../events/log.js";
+import type { IdGenerator } from "../ids.js";
+import type { Messages } from "../messages.js";
+import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
+import { boundaryConfig, projectSettings, workerSpec, writesBranch } from "../settings.js";
+import { notFound, ToolFailure } from "./errors.js";
+import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
+
+export interface HandlerDeps {
+  log: EventLog;
+  board: Board;
+  messages: Messages;
+  ids: IdGenerator;
+  /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
+  systemActorId: string;
+  workers: WorkerGateway;
+  repo: RepoHost;
+  external?: ExternalMessenger | undefined;
+}
+
+/** 04 §5. A branch slug from `worker_call`: lowercase letters joined by `-`. */
+const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
+const THREAD_READ_PAGE = 50;
+const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
+
+/**
+ * The tools of the engine core (03 §5). Each handler checks what the layer
+ * table and the policies (02 §7) require, changes the board in one
+ * transaction, and returns the data part of the `ToolResult`.
+ */
+export function createHandlers(deps: HandlerDeps): ToolHandlers {
+  const { log, board, messages, ids } = deps;
+
+  function project(call: ToolCall): ProjectRow {
+    const row = board.getProject(call.projectId);
+    if (row === undefined) throw notFound("The project");
+    return row;
+  }
+
+  function owner(row: ProjectRow): ActorRef {
+    return { kind: "human", id: row.ownerId };
+  }
+
+  function meta(call: ToolCall): ChangeMeta {
+    return {
+      actor: call.agent,
+      trust: "relay",
+      threadId: call.threadId,
+      causedBy: call.callEventId,
+    };
+  }
+
+  function threadInProject(threadId: string, call: ToolCall): ThreadRow {
+    const row = board.getThread(threadId);
+    if (row === undefined || row.projectId !== call.projectId) throw notFound(`Thread ${threadId}`);
+    return row;
+  }
+
+  /** 02 §3. An Orchestrator works only in its own thread. */
+  function ownThread(call: ToolCall): ThreadRow {
+    if (call.threadId === null) throw new ToolFailure("forbidden", "This tool needs a thread.");
+    return threadInProject(call.threadId, call);
+  }
+
+  function issueInProject(issueId: string, call: ToolCall): IssueRow {
+    const row = board.getIssue(issueId);
+    if (row === undefined || row.projectId !== call.projectId) throw notFound(`Issue ${issueId}`);
+    return row;
+  }
+
+  function ownIssue(issueId: string, call: ToolCall): IssueRow {
+    const row = issueInProject(issueId, call);
+    if (row.threadId !== call.threadId) {
+      throw new ToolFailure(
+        "forbidden",
+        "An Orchestrator can only change its own thread's issues.",
+      );
+    }
+    return row;
+  }
+
+  function ownDecision(decisionId: string, call: ToolCall): DecisionRow {
+    const row = board.getDecision(decisionId);
+    if (row === undefined || row.threadId !== call.threadId) {
+      throw notFound(`Decision ${decisionId}`);
+    }
+    return row;
+  }
+
+  /** 02 §6. A thread waits on the person while one of its cards is open. */
+  function settleThreadStatus(threadId: string): void {
+    const open = board.listDecisions(threadId).some((card) => card.status === "open");
+    const thread = board.getThread(threadId);
+    if (thread === undefined) return;
+    if (open && thread.status !== "blocked") board.setThreadStatus(threadId, "blocked");
+    if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
+  }
+
+  /** 02 P5, P6. Text that leaves for the repository host. */
+  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind): void {
+    const secrets = checkSecrets(text);
+    if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
+    const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
+    if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
+  }
+
+  function randomSlug(): string {
+    return `task-${ids.ulid().slice(-6).toLowerCase()}`;
+  }
+
+  return {
+    // Coordinator (03 §5)
+
+    thread_open: (input, call) =>
+      log.transaction(() => {
+        const row = project(call);
+        const threadId = ids.next("thr");
+        const orchestrator = board.createActor({
+          kind: "orchestrator",
+          handle: `orchestrator-${threadId.slice(4).toLowerCase()}`,
+          displayName: "Orchestrator",
+        });
+        const envelope = messages.post({
+          projectId: row.id,
+          threadId,
+          from: call.agent,
+          to: { kind: "system", id: deps.systemActorId },
+          kind: "thread.open",
+          body: {
+            title: input.title,
+            goal: input.goal,
+            ...(input.constraints === undefined ? {} : { constraints: input.constraints }),
+          },
+          trust: "relay",
+          citeMessageIds: input.citeMessageIds,
+          causedBy: call.callEventId,
+        });
+        board.createThread({
+          id: threadId,
+          projectId: row.id,
+          title: input.title,
+          goal: input.goal,
+          orchestratorId: orchestrator.id,
+          openEventId: envelope.id,
+        });
+        return { threadId };
+      }),
+
+    thread_note: (input, call) => {
+      const thread = threadInProject(input.threadId, call);
+      const envelope = messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: call.agent,
+        to: { kind: "orchestrator", id: thread.orchestratorId },
+        kind: "thread.note",
+        body: { text: input.text },
+        trust: "relay",
+        citeMessageIds: input.citeMessageIds,
+        causedBy: call.callEventId,
+      });
+      return { messageId: envelope.id };
+    },
+
+    thread_list: (input, call) => ({
+      threads: board.listThreads(call.projectId, input.state).map((thread) => ({
+        threadId: thread.id,
+        title: thread.title,
+        status: thread.status,
+        updatedAt: thread.updatedAt,
+      })),
+    }),
+
+    thread_read: (input, call) => {
+      const thread = threadInProject(input.threadId, call);
+      let afterSeq: number | undefined;
+      if (input.cursor !== undefined) {
+        const cursor = log.get(input.cursor);
+        if (cursor === undefined || cursor.line.thread !== thread.id) {
+          throw new ToolFailure("invalid_input", "The cursor is not a message of this thread.");
+        }
+        afterSeq = cursor.seq;
+      }
+      const page = log.list({
+        threadId: thread.id,
+        types: MESSAGE_TYPES,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+        limit: THREAD_READ_PAGE + 1,
+      });
+      const shown = page.slice(0, THREAD_READ_PAGE);
+      return {
+        title: thread.title,
+        status: thread.status,
+        messages: shown.map(({ line }) => {
+          const payload = line.payload as { kind: string; body: unknown; cites?: unknown[] };
+          return {
+            messageId: line.id,
+            ts: line.ts,
+            kind: payload.kind,
+            from: line.actor,
+            body: payload.body,
+            ...(payload.cites === undefined ? {} : { cites: payload.cites }),
+          };
+        }),
+        ...(page.length > THREAD_READ_PAGE ? { nextCursor: shown.at(-1)?.line.id } : {}),
+      };
+    },
+
+    chat_reply: (input, call) => {
+      const envelope = messages.post({
+        projectId: call.projectId,
+        from: call.agent,
+        to: owner(project(call)),
+        kind: "chat.message",
+        body: {
+          text: input.text,
+          ...(input.outputs === undefined ? {} : { outputs: input.outputs }),
+        },
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      return { messageId: envelope.id };
+    },
+
+    // Orchestrator (03 §5)
+
+    thread_reply: (input, call) => {
+      const thread = ownThread(call);
+      const envelope = messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: call.agent,
+        to: owner(project(call)),
+        kind: "thread.message",
+        body: {
+          text: input.text,
+          ...(input.outputs === undefined ? {} : { outputs: input.outputs }),
+        },
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      return { messageId: envelope.id };
+    },
+
+    checklist_update: (input, call) =>
+      log.transaction(() => {
+        const thread = ownThread(call);
+        const envelope = messages.post({
+          projectId: call.projectId,
+          threadId: thread.id,
+          from: call.agent,
+          to: owner(project(call)),
+          kind: "checklist.update",
+          body: { title: input.title, steps: input.steps },
+          trust: "relay",
+          causedBy: call.callEventId,
+        });
+        board.setChecklist(thread.id, { title: input.title, steps: input.steps });
+        return { messageId: envelope.id };
+      }),
+
+    report: (input, call) =>
+      log.transaction(() => {
+        const thread = ownThread(call);
+        const row = project(call);
+        const envelope = messages.post({
+          projectId: row.id,
+          threadId: thread.id,
+          from: call.agent,
+          to: { kind: "coordinator", id: row.coordinatorId },
+          kind: "thread.report",
+          body: { outcome: input.outcome, summary: input.summary, outputs: input.outputs },
+          trust: "relay",
+          causedBy: call.callEventId,
+        });
+        // 02 §6: a result is ready for the person; a block or question waits on
+        // them, and so does a result while a decision card is still open.
+        const openCard = board.listDecisions(thread.id).some((card) => card.status === "open");
+        const status: ThreadState =
+          input.outcome === "result" && !openCard ? "review_ready" : "blocked";
+        board.setThreadStatus(thread.id, status);
+        return { messageId: envelope.id };
+      }),
+
+    issue_save: (input, call) =>
+      log.transaction(() => {
+        const thread = ownThread(call);
+        const row = project(call);
+        if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
+          throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
+        }
+        if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
+          throw notFound(`Person ${input.assigneeId}`);
+        }
+        if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
+          throw notFound(`Worker ${input.delegateId}`);
+        }
+        if (input.parentId !== undefined) issueInProject(input.parentId, call);
+
+        if (input.id === undefined) {
+          const created = board.createIssue(
+            {
+              projectId: row.id,
+              title: input.title ?? "",
+              description: input.description,
+              statusId: input.statusId,
+              priority: input.priority,
+              assigneeId: input.assigneeId,
+              delegateId: input.delegateId,
+              parentId: input.parentId,
+              threadId: thread.id,
+              spec: input.spec,
+            },
+            meta(call),
+          );
+          return issueView(created, row.key);
+        }
+
+        const existing = ownIssue(input.id, call);
+        if (input.parentId === existing.id) {
+          throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
+        }
+        const patch: IssuePatch = {
+          title: input.title,
+          description: input.description,
+          statusId: input.statusId,
+          priority: input.priority,
+          assigneeId: input.assigneeId,
+          delegateId: input.delegateId,
+          parentId: input.parentId,
+          ...(input.spec === undefined ? {} : { spec: { ...input.spec } }),
+        };
+        return issueView(board.updateIssue(existing.id, patch, meta(call)), row.key);
+      }),
+
+    comment_save: (input, call) =>
+      log.transaction(() => {
+        ownThread(call);
+        const issue = ownIssue(input.issueId, call);
+        if (
+          input.parentId !== undefined &&
+          board.getComment(input.parentId)?.issueId !== issue.id
+        ) {
+          throw notFound(`Comment ${input.parentId}`);
+        }
+        const comment = board.addComment(
+          { issueId: issue.id, body: input.body, parentId: input.parentId },
+          meta(call),
+        );
+        return { commentId: comment.id };
+      }),
+
+    decision_request: (input, call) =>
+      log.transaction(() => {
+        const thread = ownThread(call);
+        const { idempotencyKey: _key, ...request } = input;
+        // 02 P6: an external message leaves the project, so its text is checked
+        // before the person is asked to approve it.
+        if (request.action?.type === "message.external") {
+          const secrets = checkSecrets(request.action.body);
+          if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
+        }
+        const decisionId = ids.next("dec");
+        const envelope = messages.post({
+          projectId: call.projectId,
+          threadId: thread.id,
+          from: call.agent,
+          to: owner(project(call)),
+          kind: "decision.request",
+          body: request,
+          trust: "relay",
+          causedBy: call.callEventId,
+        });
+        board.createDecision({
+          id: decisionId,
+          threadId: thread.id,
+          issueId: null,
+          request,
+          requestEventId: envelope.id,
+        });
+        settleThreadStatus(thread.id);
+        return { decisionId };
+      }),
+
+    decision_close: (input, call) =>
+      log.transaction(() => {
+        const thread = ownThread(call);
+        const card = ownDecision(input.decisionId, call);
+        if (card.status !== "open") {
+          throw new ToolFailure("conflict", `The decision card is already ${card.status}.`);
+        }
+        board.withdrawDecision(card.id);
+        const envelope = messages.post({
+          projectId: call.projectId,
+          threadId: thread.id,
+          from: call.agent,
+          to: owner(project(call)),
+          kind: "decision.close",
+          body: { decisionId: card.id, reason: input.reason },
+          trust: "relay",
+          causedBy: call.callEventId,
+        });
+        settleThreadStatus(thread.id);
+        return { messageId: envelope.id };
+      }),
+
+    decision_execute: async (input, call) => {
+      ownThread(call);
+      const card = ownDecision(input.decisionId, call);
+      const record = decisionRecord(card);
+      // First the checks that need no live state, so that an unanswered card
+      // never reaches the repository host (02 P1).
+      const precheck = checkDecisionExecute(record, mirrorOf(record.action));
+      if (!precheck.ok) throw ToolFailure.fromDenial(precheck);
+      const action = precheck.value;
+      const changeMeta = { ...meta(call), projectId: call.projectId };
+
+      const live = await readLive(deps, action);
+      const check = checkDecisionExecute(record, live);
+      if (!check.ok) {
+        // 03 §4: a moved head is kept on the card for the person to see.
+        board.recordExecution(
+          card.id,
+          { ok: false, detail: { code: check.code, message: check.message } },
+          changeMeta,
+        );
+        throw ToolFailure.fromDenial(check);
+      }
+
+      let detail: Record<string, unknown>;
+      try {
+        detail = await perform(deps, action);
+      } catch (error) {
+        const failure = toToolError(error);
+        board.recordExecution(
+          card.id,
+          { ok: false, detail: { code: failure.code, message: failure.message } },
+          changeMeta,
+        );
+        throw error instanceof ToolFailure ? error : new ToolFailure(failure.code, failure.message);
+      }
+      board.recordExecution(
+        card.id,
+        { ok: true, detail: { type: action.type, ...detail } },
+        changeMeta,
+      );
+      return { decisionId: card.id, executed: true, type: action.type, ...detail };
+    },
+
+    worker_call: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const issue = ownIssue(input.issueId, call);
+      const worker = board.getActor(input.workerId);
+      if (worker === undefined || worker.kind !== "worker")
+        throw notFound(`Worker ${input.workerId}`);
+      if (worker.disabled) throw new ToolFailure("forbidden", "The Worker is disabled.");
+      const spec = workerSpec(worker);
+      if (spec === undefined)
+        throw new ToolFailure("forbidden", "The Worker has no usable settings.");
+      const writes = writesBranch(spec);
+
+      let requested: string | undefined;
+      if (input.branchSlug !== undefined) {
+        if (!SLUG.test(input.branchSlug)) {
+          throw new ToolFailure(
+            "invalid_input",
+            "branchSlug must be lowercase English letters joined by '-'.",
+          );
+        }
+        requested = spec.branchPrefix + input.branchSlug;
+        checkOutbound(row, requested, "branch_name");
+      }
+
+      const owners = new Map<string, string>();
+      if (requested !== undefined) {
+        const holder = board.issueOfBranch(requested);
+        if (holder !== undefined) owners.set(requested, holder.id);
+      }
+      const decided = decideWorkerCall(
+        {
+          issueId: issue.id,
+          branch: issue.branch,
+          branchWorkerId: issue.branchWorkerId,
+          sessions: board.listSessions(issue.id).map((session) => ({
+            sessionId: session.id,
+            workerId: session.workerId,
+            state: session.state as SessionState,
+            writes: session.writes,
+          })),
+        },
+        {
+          caller: call.agent.kind,
+          workerId: worker.id,
+          writes,
+          ...(requested === undefined ? {} : { branch: requested }),
+        },
+        owners,
+        {
+          openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),
+          maxConcurrent: spec.maxConcurrent,
+        },
+      );
+      if (!decided.ok) throw ToolFailure.fromDenial(decided);
+      const plan = decided.value;
+      const changeMeta = meta(call);
+
+      if (plan.kind === "prompt") {
+        log.transaction(() =>
+          board.addComment({ issueId: issue.id, body: input.directive }, changeMeta),
+        );
+        await deps.workers.prompt(plan.sessionId, input.directive);
+        return { sessionId: plan.sessionId, kind: "prompt" };
+      }
+
+      let branch: string | null = null;
+      let handoffFrom: { workerId: string; branch: string } | undefined;
+      if (writes && plan.kind === "handoff") {
+        handoffFrom = { workerId: plan.fromWorkerId, branch: plan.fromBranch };
+        branch = handoffBranch(
+          board,
+          spec.branchPrefix,
+          plan.fromWorkerId,
+          plan.fromBranch,
+          randomSlug,
+        );
+      } else if (writes && plan.kind === "open") {
+        branch = plan.branch ?? spec.branchPrefix + randomSlug();
+      }
+      // 04 §5: a branch name is checked before it is bound to the issue.
+      if (branch !== null && branch !== issue.branch && branch !== requested) {
+        checkOutbound(row, branch, "branch_name");
+      }
+
+      const session = log.transaction(() => {
+        const comment = board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
+        const patch: IssuePatch = { delegateId: worker.id };
+        if (branch !== null) {
+          patch.branch = branch;
+          patch.branchWorkerId = worker.id;
+        }
+        // 05 §5: starting a session moves a waiting issue to In Progress.
+        const status = board.getStatus(row.id, issue.statusId);
+        if (status?.type === "backlog" || status?.type === "unstarted") {
+          const started = board.statusOfType(row.id, "started");
+          if (started !== undefined) patch.statusId = started.id;
+        }
+        board.updateIssue(issue.id, patch, changeMeta);
+        return board.createSession(
+          {
+            issueId: issue.id,
+            workerId: worker.id,
+            trigger: "worker_call",
+            directiveCommentId: comment.id,
+            writes,
+            branch,
+            state: "pending",
+          },
+          changeMeta,
+        );
+      });
+
+      // 04 §6: over the Worker's limit the session waits as pending.
+      if (!plan.queued) {
+        try {
+          await deps.workers.start({
+            sessionId: session.id,
+            issueId: issue.id,
+            workerId: worker.id,
+            directive: input.directive,
+            branch,
+            baseRef: projectSettings(row).baseBranch ?? "main",
+            ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
+            ...(handoffFrom === undefined ? {} : { handoffFrom }),
+          });
+        } catch (error) {
+          board.setSessionState(session.id, "error", { ...changeMeta, projectId: row.id });
+          throw error;
+        }
+      }
+      return {
+        sessionId: session.id,
+        kind: plan.kind,
+        branch,
+        queued: plan.queued,
+      };
+    },
+
+    pr_open: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      checkOutbound(row, input.title, "pr_title");
+      checkOutbound(row, input.body, "pr_body");
+      const opened = await deps.repo.openPullRequest({
+        repo: input.repo,
+        head: input.head,
+        base: input.base,
+        title: input.title,
+        body: input.body,
+      });
+      return { number: opened.number, url: opened.url, headSha: opened.headSha };
+    },
+  };
+}
+
+/** The P1 view of a stored card. */
+export function decisionRecord(card: DecisionRow): DecisionRecord {
+  const request = DecisionRequestShape.parse(card.request);
+  return {
+    id: card.id,
+    options: request.options,
+    ...(request.action === undefined ? {} : { action: request.action }),
+    ...(card.chosen === null || card.answerTrust === null
+      ? {}
+      : { answer: { chosen: card.chosen, trust: card.answerTrust as Trust } }),
+    closed: card.status === "withdrawn",
+    executed: card.executedAt !== null,
+  };
+}
+
+/** A live state that matches the action, for the checks that come before the live read. */
+function mirrorOf(action: GuardedAction | undefined): LiveState {
+  if (action?.type === "pr.merge") return { type: "pr.merge", headSha: action.headSha };
+  if (action?.type === "branch.delete") return { type: "branch.delete", sha: action.sha };
+  return { type: "message.external" };
+}
+
+async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveState> {
+  switch (action.type) {
+    case "pr.merge":
+      return { type: "pr.merge", headSha: await deps.repo.pullRequestHead(action.repo, action.pr) };
+    case "branch.delete":
+      return { type: "branch.delete", sha: await deps.repo.branchHead(action.repo, action.branch) };
+    case "message.external":
+      return { type: "message.external" };
+  }
+}
+
+async function perform(deps: HandlerDeps, action: GuardedAction): Promise<Record<string, unknown>> {
+  switch (action.type) {
+    case "pr.merge": {
+      const merged = await deps.repo.mergePullRequest({
+        repo: action.repo,
+        pr: action.pr,
+        headSha: action.headSha,
+        method: action.method,
+      });
+      return { mergeSha: merged.sha };
+    }
+    case "branch.delete":
+      await deps.repo.deleteBranch({ repo: action.repo, branch: action.branch, sha: action.sha });
+      return {};
+    case "message.external": {
+      if (deps.external === undefined) {
+        throw new ToolFailure("upstream", "No external message channel is configured.");
+      }
+      // 02 P6, once more right before the text leaves.
+      const secrets = checkSecrets(action.body);
+      if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
+      await deps.external.send({ channel: action.channel, to: action.to, body: action.body });
+      return {};
+    }
+  }
+}
+
+/**
+ * 04 §5. A handoff branch is the new Worker's prefix plus the previous slug,
+ * with a short random tail if that name is taken.
+ */
+function handoffBranch(
+  board: Board,
+  prefix: string,
+  fromWorkerId: string,
+  fromBranch: string,
+  randomSlug: () => string,
+): string {
+  const fromActor = board.getActor(fromWorkerId);
+  const fromPrefix = fromActor === undefined ? undefined : workerSpec(fromActor)?.branchPrefix;
+  const slug =
+    fromPrefix !== undefined && fromBranch.startsWith(fromPrefix)
+      ? fromBranch.slice(fromPrefix.length)
+      : (fromBranch.split("/").at(-1) ?? fromBranch);
+  const name = prefix + slug;
+  if (name !== fromBranch && board.issueOfBranch(name) === undefined) return name;
+  return `${name}-${randomSlug().slice("task-".length)}`;
+}

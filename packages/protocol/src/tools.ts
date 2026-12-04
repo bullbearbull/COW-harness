@@ -38,6 +38,7 @@ export const ThreadOpenInput = z.strictObject({
   goal: Text,
   citeMessageIds: z.array(EventId).min(1),
   constraints: z.array(Text).optional(),
+  idempotencyKey: IdempotencyKey.optional(),
 });
 export type ThreadOpenInput = z.infer<typeof ThreadOpenInput>;
 
@@ -144,6 +145,7 @@ export const IssueSaveInput = z
     delegateId: ActorId.optional(),
     parentId: IssueId.optional(),
     spec: IssueSpec.optional(),
+    idempotencyKey: IdempotencyKey.optional(), // used when creating
   })
   .superRefine((value, ctx) => {
     if (value.id === undefined && value.title === undefined) {
@@ -172,6 +174,7 @@ export const WorkerCallInput = z.strictObject({
   directive: Text,
   branchSlug: Text.optional(), // lowercase letters and `-`; the policy issue enforces it
   reason: Text, // why this Worker was chosen; recorded in the event log
+  idempotencyKey: IdempotencyKey.optional(),
 });
 export type WorkerCallInput = z.infer<typeof WorkerCallInput>;
 
@@ -208,6 +211,7 @@ export const PrOpenInput = z.strictObject({
   base: Text,
   title: Text,
   body: Text,
+  idempotencyKey: IdempotencyKey.optional(),
 });
 export type PrOpenInput = z.infer<typeof PrOpenInput>;
 
@@ -271,12 +275,13 @@ export type OrchestratorToolName = z.infer<typeof OrchestratorToolName>;
 /**
  * 03 §5-6. Tool inputs keyed by tool name. Tools that create something
  * (`thread_open`, a new `issue_save`, `worker_call`, `pr_open`,
- * `decision_request`) also take an `idempotencyKey` so that a retry returns the
- * first result instead of creating a second PR, session or issue.
+ * `decision_request`) take an `idempotencyKey` in their own schema so that a
+ * retry returns the first result instead of creating a second PR, session or
+ * issue.
  */
 export const ToolInputs = z.strictObject({
   // Coordinator
-  thread_open: ThreadOpenInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
+  thread_open: ThreadOpenInput,
   thread_note: ThreadNoteInput,
   thread_list: ThreadListInput,
   thread_read: ThreadReadInput,
@@ -291,15 +296,15 @@ export const ToolInputs = z.strictObject({
   decision_close: DecisionCloseInput,
   report: ReportInput,
   request_thread: RequestThreadInput,
-  issue_save: IssueSaveInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
+  issue_save: IssueSaveInput,
   comment_save: CommentSaveInput,
   worker_list: WorkerListInput,
-  worker_call: WorkerCallInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
+  worker_call: WorkerCallInput,
   worker_prompt: WorkerPromptInput,
   worker_cancel: WorkerCancelInput,
   repo_branch_verify: RepoBranchVerifyInput,
   checks_run: ChecksRunInput,
-  pr_open: PrOpenInput.extend({ idempotencyKey: IdempotencyKey.optional() }),
+  pr_open: PrOpenInput,
   pr_link_issue: PrLinkIssueInput,
   pr_status: PrStatusInput,
   decision_execute: DecisionExecuteInput,

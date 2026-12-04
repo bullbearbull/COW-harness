@@ -7,6 +7,7 @@
  */
 export const PROTOCOL_SCHEMA_VERSION = 1;
 
+export { ALIAS_LETTERS, ALIAS_PATTERN, AliasTable, aliasIdPatterns } from "./aliases.js";
 export {
   ActorKind,
   ActorRef,

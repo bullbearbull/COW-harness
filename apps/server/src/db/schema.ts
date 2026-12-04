@@ -1,0 +1,141 @@
+import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+/**
+ * 05 §1. The tables the engine core needs. `migrations.ts` creates them; this
+ * file only describes them for queries, and a test checks that the two agree.
+ */
+
+export const project = sqliteTable("project", {
+  id: text("id").primaryKey(),
+  key: text("key").notNull(),
+  name: text("name").notNull(),
+  settings: text("settings", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
+  ownerId: text("owner_id").notNull(),
+  coordinatorId: text("coordinator_id").notNull(),
+  nextIssueNumber: integer("next_issue_number").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const actor = sqliteTable("actor", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(),
+  handle: text("handle").notNull(),
+  displayName: text("display_name").notNull(),
+  workerSpec: text("worker_spec", { mode: "json" }).$type<Record<string, unknown>>(),
+  disabled: integer("disabled", { mode: "boolean" }).notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const status = sqliteTable(
+  "status",
+  {
+    projectId: text("project_id").notNull(),
+    id: text("id").notNull(),
+    name: text("name").notNull(),
+    type: text("type").notNull(),
+    position: integer("position").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.id] })],
+);
+
+export const thread = sqliteTable("thread", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  title: text("title").notNull(),
+  goal: text("goal").notNull(),
+  status: text("status").notNull(),
+  orchestratorId: text("orchestrator_id").notNull(),
+  openEventId: text("open_event_id").notNull(),
+  checklist: text("checklist", { mode: "json" }).$type<Record<string, unknown>>(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const issue = sqliteTable("issue", {
+  id: text("id").primaryKey(),
+  projectId: text("project_id").notNull(),
+  number: integer("number").notNull(),
+  title: text("title").notNull(),
+  description: text("description").notNull(),
+  statusId: text("status_id").notNull(),
+  priority: integer("priority").notNull(),
+  assigneeId: text("assignee_id"),
+  delegateId: text("delegate_id"),
+  parentId: text("parent_id"),
+  threadId: text("thread_id"),
+  spec: text("spec", { mode: "json" }).$type<Record<string, unknown>>(),
+  branch: text("branch"),
+  branchWorkerId: text("branch_worker_id"),
+  createdBy: text("created_by").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const comment = sqliteTable("comment", {
+  id: text("id").primaryKey(),
+  issueId: text("issue_id").notNull(),
+  parentId: text("parent_id"),
+  authorId: text("author_id").notNull(),
+  body: text("body").notNull(),
+  createdAt: text("created_at").notNull(),
+  editedAt: text("edited_at"),
+});
+
+export const agentSession = sqliteTable("agent_session", {
+  id: text("id").primaryKey(),
+  issueId: text("issue_id").notNull(),
+  workerId: text("worker_id").notNull(),
+  trigger: text("trigger").notNull(),
+  directiveCommentId: text("directive_comment_id"),
+  state: text("state").notNull(),
+  writes: integer("writes", { mode: "boolean" }).notNull(),
+  branch: text("branch"),
+  headSha: text("head_sha"),
+  result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const decision = sqliteTable("decision", {
+  id: text("id").primaryKey(),
+  threadId: text("thread_id").notNull(),
+  issueId: text("issue_id"),
+  request: text("request", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
+  requestEventId: text("request_event_id").notNull(),
+  status: text("status").notNull(),
+  chosen: integer("chosen"),
+  answerTrust: text("answer_trust"),
+  answeredBy: text("answered_by"),
+  answeredAt: text("answered_at"),
+  executedAt: text("executed_at"),
+  execution: text("execution", { mode: "json" }).$type<Record<string, unknown>>(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const idempotency = sqliteTable(
+  "idempotency",
+  {
+    actorId: text("actor_id").notNull(),
+    tool: text("tool").notNull(),
+    key: text("key").notNull(),
+    inputHash: text("input_hash").notNull(),
+    result: text("result", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.actorId, table.tool, table.key] })],
+);
+
+export const event = sqliteTable("event", {
+  seq: integer("seq").primaryKey({ autoIncrement: true }),
+  id: text("id").notNull(),
+  projectId: text("project_id").notNull(),
+  threadId: text("thread_id"),
+  ts: text("ts").notNull(),
+  type: text("type").notNull(),
+  schemaVersion: integer("schema_version").notNull(),
+  actorKind: text("actor_kind").notNull(),
+  actorId: text("actor_id").notNull(),
+  trust: text("trust").notNull(),
+  payload: text("payload", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
+  causedBy: text("caused_by"),
+});

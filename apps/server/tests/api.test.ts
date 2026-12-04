@@ -1,0 +1,196 @@
+import { describe, expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { ok, openThread, type Setup, setup } from "./helpers.js";
+
+const TOKEN = "owner-token-0123456789abcdef";
+const OTHER_TOKEN = "other-token-0123456789abcdef";
+
+function api(s: Setup) {
+  const other = s.engine.addPerson({ handle: "sam", displayName: "Sam Poe" });
+  return createApi(s.engine, {
+    tokens: [
+      { token: TOKEN, personId: s.ownerId },
+      { token: OTHER_TOKEN, personId: other.id },
+    ],
+    keepAliveMs: 20,
+  });
+}
+
+function headers(token = TOKEN): Record<string, string> {
+  return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+}
+
+interface SseEvent {
+  id?: string;
+  event?: string;
+  data?: string;
+}
+
+/** Reads Server-Sent Events from a response body, a few at a time. */
+function sseReader(response: Response) {
+  const body = response.body;
+  if (body === null) throw new Error("no body");
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const ready: SseEvent[] = [];
+
+  async function next(count: number, timeoutMs = 2000): Promise<SseEvent[]> {
+    const deadline = Date.now() + timeoutMs;
+    while (ready.length < count) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`timed out with ${ready.length} of ${count} events`);
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("read timed out")), left),
+        ),
+      ]);
+      if (chunk.done) throw new Error("stream ended");
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let end = buffer.indexOf("\n\n");
+      while (end !== -1) {
+        const block = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        end = buffer.indexOf("\n\n");
+        if (block.startsWith(":")) continue; // keep-alive
+        const event: SseEvent = {};
+        for (const line of block.split("\n")) {
+          const colon = line.indexOf(": ");
+          const field = line.slice(0, colon);
+          const value = line.slice(colon + 2);
+          if (field === "id" || field === "event" || field === "data") event[field] = value;
+        }
+        ready.push(event);
+      }
+    }
+    return ready.splice(0, count);
+  }
+
+  return { next, close: () => reader.cancel() };
+}
+
+describe("HTTP API", () => {
+  it("needs a person's token", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}/threads`;
+    expect((await app.request(path)).status).toBe(401);
+    expect(
+      (await app.request(path, { headers: headers("wrong-token-0123456789abcdef") })).status,
+    ).toBe(401);
+    expect((await app.request(path, { headers: headers() })).status).toBe(200);
+  });
+
+  it("lets only the project's owner act in it", async () => {
+    const s = setup();
+    const app = api(s);
+    const response = await app.request(`/api/projects/${s.projectId}/chat`, {
+      method: "POST",
+      headers: headers(OTHER_TOKEN),
+      body: JSON.stringify({ text: "Hello." }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "forbidden" } });
+  });
+
+  it("checks request bodies", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}/chat`;
+    const notJson = await app.request(path, { method: "POST", headers: headers(), body: "{" });
+    expect(notJson.status).toBe(400);
+    const extra = await app.request(path, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ text: "Hi.", trust: "principal" }),
+    });
+    expect(extra.status).toBe(400);
+  });
+
+  it("posts to the project chat and shows threads with their messages", async () => {
+    const s = setup();
+    const app = api(s);
+    const posted = await app.request(`/api/projects/${s.projectId}/chat`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ text: "Hello." }),
+    });
+    expect(posted.status).toBe(201);
+    const { messageId } = (await posted.json()) as { messageId: string };
+    expect(s.engine.log.get(messageId)?.line).toMatchObject({
+      type: "message.chat.message",
+      trust: "principal",
+    });
+
+    const { thread } = await openThread(s);
+    const list = (await (
+      await app.request(`/api/projects/${s.projectId}/threads`, { headers: headers() })
+    ).json()) as { threads: { id: string; title: string }[] };
+    expect(list.threads.map((row) => row.id)).toEqual([thread.id]);
+
+    const view = (await (
+      await app.request(`/api/threads/${thread.id}`, { headers: headers() })
+    ).json()) as { thread: { id: string }; messages: { kind: string }[] };
+    expect(view.thread.id).toBe(thread.id);
+    expect(view.messages.map((message) => message.kind)).toContain("thread.open");
+  });
+
+  it("takes one answer per decision card", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call } = await openThread(s);
+    const card = await ok(s, call, "decision_request", {
+      question: "Which name?",
+      options: [
+        { label: "Export", consequence: "Keeps the old name." },
+        { label: "Save as", consequence: "Renames the button." },
+      ],
+      recommended: 0,
+    });
+    const path = `/api/decisions/${card.decisionId as string}/answer`;
+    const answer = (chosen: unknown) =>
+      app.request(path, { method: "POST", headers: headers(), body: JSON.stringify({ chosen }) });
+
+    expect((await answer(-1)).status).toBe(400);
+    expect((await answer(1)).status).toBe(201);
+    const again = await answer(0);
+    expect(again.status).toBe(409);
+    expect(s.engine.board.getDecision(card.decisionId as string)?.chosen).toBe(1);
+    await s.engine.idle();
+  });
+
+  it("streams project events and resumes after the last one seen", async () => {
+    const s = setup();
+    const app = api(s);
+    s.engine.postChat(s.projectId, s.ownerId, "First.");
+    s.engine.postChat(s.projectId, s.ownerId, "Second.");
+    await s.engine.idle();
+    const backlog = s.engine.log.list({ projectId: s.projectId });
+    const resumeFrom = backlog[1];
+    if (resumeFrom === undefined) throw new Error("not enough events");
+
+    const bad = await app.request(`/api/projects/${s.projectId}/events?since=evt_nope`, {
+      headers: headers(),
+    });
+    expect(bad.status).toBe(400);
+
+    const response = await app.request(`/api/projects/${s.projectId}/events`, {
+      headers: { ...headers(), "Last-Event-ID": resumeFrom.line.id },
+    });
+    expect(response.status).toBe(200);
+    const stream = sseReader(response);
+    try {
+      const rest = await stream.next(backlog.length - 2);
+      expect(rest.map((event) => event.id)).toEqual(backlog.slice(2).map((e) => e.line.id));
+
+      const live = s.engine.postChat(s.projectId, s.ownerId, "Third.");
+      const [arrived] = await stream.next(1);
+      expect(arrived).toMatchObject({ id: live.id, event: "message.chat.message" });
+      expect(JSON.parse(arrived?.data ?? "{}")).toMatchObject({ id: live.id, trust: "principal" });
+    } finally {
+      await stream.close();
+      await s.engine.idle();
+    }
+  });
+});

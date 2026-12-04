@@ -1,0 +1,176 @@
+import type Database from "better-sqlite3";
+
+/**
+ * SQL migrations kept in code (07 §1): each entry runs once, in order, and
+ * `PRAGMA user_version` records how many have run. Never edit an entry that
+ * has shipped; add a new one.
+ */
+export const MIGRATIONS: readonly string[] = [
+  `
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  settings TEXT NOT NULL DEFAULT '{}',
+  owner_id TEXT NOT NULL REFERENCES actor(id),
+  coordinator_id TEXT NOT NULL REFERENCES actor(id),
+  next_issue_number INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE actor (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('human', 'coordinator', 'orchestrator', 'worker', 'system')),
+  handle TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  worker_spec TEXT,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE status (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL
+    CHECK (type IN ('backlog', 'unstarted', 'started', 'review', 'completed', 'canceled')),
+  position INTEGER NOT NULL,
+  PRIMARY KEY (project_id, id)
+);
+
+CREATE TABLE thread (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  status TEXT NOT NULL
+    CHECK (status IN ('working', 'blocked', 'review_ready', 'done', 'failed', 'stopped')),
+  orchestrator_id TEXT NOT NULL REFERENCES actor(id),
+  open_event_id TEXT NOT NULL,
+  checklist TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE issue (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status_id TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0,
+  assignee_id TEXT REFERENCES actor(id),
+  delegate_id TEXT REFERENCES actor(id),
+  parent_id TEXT REFERENCES issue(id),
+  thread_id TEXT REFERENCES thread(id),
+  spec TEXT,
+  branch TEXT UNIQUE,
+  branch_worker_id TEXT REFERENCES actor(id),
+  created_by TEXT NOT NULL REFERENCES actor(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, number),
+  FOREIGN KEY (project_id, status_id) REFERENCES status(project_id, id)
+);
+
+CREATE TABLE comment (
+  id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  parent_id TEXT REFERENCES comment(id),
+  author_id TEXT NOT NULL REFERENCES actor(id),
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  edited_at TEXT
+);
+
+CREATE TABLE agent_session (
+  id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  worker_id TEXT NOT NULL REFERENCES actor(id),
+  trigger TEXT NOT NULL,
+  directive_comment_id TEXT REFERENCES comment(id),
+  state TEXT NOT NULL CHECK (
+    state IN ('pending', 'active', 'awaitingInput', 'complete', 'error', 'stale', 'canceled')
+  ),
+  writes INTEGER NOT NULL,
+  branch TEXT,
+  head_sha TEXT,
+  result TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX agent_session_issue ON agent_session(issue_id);
+CREATE INDEX agent_session_worker ON agent_session(worker_id, state);
+
+CREATE TABLE decision (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES thread(id),
+  issue_id TEXT REFERENCES issue(id),
+  request TEXT NOT NULL,
+  request_event_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'withdrawn')),
+  chosen INTEGER,
+  answer_trust TEXT,
+  answered_by TEXT REFERENCES actor(id),
+  answered_at TEXT,
+  executed_at TEXT,
+  execution TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE idempotency (
+  actor_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (actor_id, tool, key)
+);
+
+CREATE TABLE event (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  thread_id TEXT,
+  ts TEXT NOT NULL,
+  type TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  actor_kind TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  trust TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  caused_by TEXT
+);
+CREATE INDEX event_project_seq ON event(project_id, seq);
+CREATE INDEX event_thread_seq ON event(thread_id, seq);
+
+-- 06 §1: the event log is never changed or deleted.
+CREATE TRIGGER event_no_update BEFORE UPDATE ON event
+BEGIN
+  SELECT RAISE(ABORT, 'event log is append-only');
+END;
+CREATE TRIGGER event_no_delete BEFORE DELETE ON event
+BEGIN
+  SELECT RAISE(ABORT, 'event log is append-only');
+END;
+`,
+];
+
+/** Runs the migrations that have not run yet, each in its own transaction. */
+export function migrate(sqlite: Database.Database): void {
+  const current = sqlite.pragma("user_version", { simple: true }) as number;
+  if (current > MIGRATIONS.length) {
+    throw new Error(
+      `database schema version ${current} is newer than this engine (${MIGRATIONS.length})`,
+    );
+  }
+  for (let version = current; version < MIGRATIONS.length; version++) {
+    const sql = MIGRATIONS[version] ?? "";
+    sqlite.transaction(() => {
+      sqlite.exec(sql);
+      sqlite.pragma(`user_version = ${version + 1}`);
+    })();
+  }
+}

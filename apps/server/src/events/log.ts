@@ -1,0 +1,188 @@
+import {
+  type ActorRef,
+  EventLogLine,
+  PROTOCOL_SCHEMA_VERSION,
+  type ProjectId,
+  type ThreadId,
+  type Trust,
+} from "@cow-harness/protocol";
+import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
+import type { Clock } from "../clock.js";
+import type { OpenedDatabase } from "../db/open.js";
+import { event } from "../db/schema.js";
+import type { IdGenerator } from "../ids.js";
+
+export interface AppendInput {
+  projectId: ProjectId;
+  threadId: ThreadId | null;
+  type: string;
+  actor: ActorRef;
+  trust: Trust;
+  payload: Record<string, unknown>;
+  causedBy?: string | undefined;
+  /** Message events reuse the envelope's id and time (03 §2). */
+  id?: string;
+  ts?: string;
+}
+
+/** An event with its position in the log, used for `since` and `Last-Event-ID`. */
+export interface StoredEvent {
+  seq: number;
+  line: EventLogLine;
+}
+
+export interface EventQuery {
+  projectId?: string;
+  threadId?: string;
+  types?: string[];
+  afterSeq?: number;
+  /** Only events before this position, for history up to a triggering event. */
+  beforeSeq?: number;
+  /** At most this many, from the start (or after `afterSeq`). */
+  limit?: number;
+  /** Only the newest this many, still returned oldest first. Overrides `limit`. */
+  latest?: number;
+}
+
+export type EventListener = (stored: StoredEvent) => void;
+
+/**
+ * 06 §1. The append-only event log. Every line is checked against
+ * `EventLogLine` before it is written, and the table refuses updates and
+ * deletes. Listeners hear about a line only after its transaction commits.
+ */
+export class EventLog {
+  readonly #database: OpenedDatabase;
+  readonly #ids: IdGenerator;
+  readonly #clock: Clock;
+  readonly #listeners = new Set<EventListener>();
+  #pending: StoredEvent[] | null = null;
+
+  constructor(database: OpenedDatabase, ids: IdGenerator, clock: Clock) {
+    this.#database = database;
+    this.#ids = ids;
+    this.#clock = clock;
+  }
+
+  /**
+   * Runs `fn` in one SQLite transaction. Nested calls join the outer one.
+   * Events appended inside are announced once the outer transaction commits,
+   * and dropped if it rolls back.
+   */
+  transaction<T>(fn: () => T): T {
+    if (this.#pending !== null) return fn();
+    const pending: StoredEvent[] = [];
+    this.#pending = pending;
+    let result: T;
+    try {
+      result = this.#database.sqlite.transaction(fn)();
+    } finally {
+      this.#pending = null;
+    }
+    for (const stored of pending) this.#announce(stored);
+    return result;
+  }
+
+  append(input: AppendInput): EventLogLine {
+    const line = EventLogLine.parse({
+      id: input.id ?? this.#ids.next("evt"),
+      ts: input.ts ?? this.#clock.iso(),
+      project: input.projectId,
+      thread: input.threadId,
+      type: input.type,
+      schema: PROTOCOL_SCHEMA_VERSION,
+      actor: input.actor,
+      trust: input.trust,
+      payload: input.payload,
+      ...(input.causedBy === undefined ? {} : { causedBy: input.causedBy }),
+    });
+    const inserted = this.#database.db
+      .insert(event)
+      .values({
+        id: line.id,
+        projectId: line.project,
+        threadId: line.thread,
+        ts: line.ts,
+        type: line.type,
+        schemaVersion: line.schema,
+        actorKind: line.actor.kind,
+        actorId: line.actor.id,
+        trust: line.trust,
+        payload: line.payload,
+        causedBy: line.causedBy ?? null,
+      })
+      .returning({ seq: event.seq })
+      .get();
+    const stored = { seq: inserted.seq, line };
+    if (this.#pending !== null) this.#pending.push(stored);
+    else this.#announce(stored);
+    return line;
+  }
+
+  get(id: string): StoredEvent | undefined {
+    const row = this.#database.db.select().from(event).where(eq(event.id, id)).get();
+    return row === undefined ? undefined : toStored(row);
+  }
+
+  list(query: EventQuery = {}): StoredEvent[] {
+    const conditions: SQL[] = [];
+    if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
+    if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
+    if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
+    if (query.beforeSeq !== undefined) conditions.push(lt(event.seq, query.beforeSeq));
+    const where = and(...conditions);
+    if (query.latest !== undefined) {
+      const rows = this.#database.db
+        .select()
+        .from(event)
+        .where(where)
+        .orderBy(desc(event.seq))
+        .limit(query.latest)
+        .all();
+      return rows.reverse().map(toStored);
+    }
+    const rows = this.#database.db
+      .select()
+      .from(event)
+      .where(where)
+      .orderBy(asc(event.seq))
+      .limit(query.limit ?? 1000)
+      .all();
+    return rows.map(toStored);
+  }
+
+  subscribe(listener: EventListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #announce(stored: StoredEvent): void {
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(stored);
+      } catch (error) {
+        // A failing listener must not undo a committed event or stop the others.
+        console.error("event listener failed", error);
+      }
+    }
+  }
+}
+
+function toStored(row: typeof event.$inferSelect): StoredEvent {
+  const line: EventLogLine = {
+    id: row.id,
+    ts: row.ts,
+    project: row.projectId,
+    thread: row.threadId,
+    type: row.type,
+    schema: row.schemaVersion,
+    actor: { kind: row.actorKind as EventLogLine["actor"]["kind"], id: row.actorId },
+    trust: row.trust as EventLogLine["trust"],
+    payload: row.payload,
+    ...(row.causedBy === null ? {} : { causedBy: row.causedBy }),
+  };
+  return { seq: row.seq, line };
+}

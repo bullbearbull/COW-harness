@@ -1,0 +1,656 @@
+import type {
+  ActorKind,
+  ActorRef,
+  ChecklistUpdate,
+  DecisionRequest,
+  IssueSpec,
+  ProjectId,
+  SessionState,
+  ThreadId,
+  ThreadState,
+  Trust,
+} from "@cow-harness/protocol";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import type { Clock } from "./clock.js";
+import type { Db } from "./db/open.js";
+import * as t from "./db/schema.js";
+import type { EventLog } from "./events/log.js";
+import type { IdGenerator } from "./ids.js";
+
+export type ProjectRow = typeof t.project.$inferSelect;
+export type ActorRow = typeof t.actor.$inferSelect;
+export type StatusRow = typeof t.status.$inferSelect;
+export type ThreadRow = typeof t.thread.$inferSelect;
+export type IssueRow = typeof t.issue.$inferSelect;
+export type CommentRow = typeof t.comment.$inferSelect;
+export type SessionRow = typeof t.agentSession.$inferSelect;
+export type DecisionRow = typeof t.decision.$inferSelect;
+
+/** 04 §1. The part of a Worker's settings the engine core reads. */
+export interface WorkerSpec {
+  capabilities: string[]; // "code" means the Worker writes to a branch (02 P2)
+  branchPrefix: string;
+  maxConcurrent: number;
+}
+
+/** 05 §1. The default statuses; `id` is what `issue_save.statusId` takes. */
+export const DEFAULT_STATUSES = [
+  { id: "backlog", name: "Backlog", type: "backlog" },
+  { id: "todo", name: "Todo", type: "unstarted" },
+  { id: "in_progress", name: "In Progress", type: "started" },
+  { id: "in_review", name: "In Review", type: "review" },
+  { id: "done", name: "Done", type: "completed" },
+  { id: "canceled", name: "Canceled", type: "canceled" },
+  { id: "duplicate", name: "Duplicate", type: "canceled" },
+] as const;
+
+/** Who caused a board change, for its event (06 §1). */
+export interface ChangeMeta {
+  actor: ActorRef;
+  trust: Trust;
+  threadId: ThreadId | null;
+  causedBy?: string | undefined;
+}
+
+export interface NewIssue {
+  projectId: ProjectId;
+  title: string;
+  description?: string | undefined;
+  statusId?: string | undefined;
+  priority?: number | undefined;
+  assigneeId?: string | undefined;
+  delegateId?: string | undefined;
+  parentId?: string | undefined;
+  threadId: string | null;
+  spec?: IssueSpec | undefined;
+}
+
+export type IssuePatch = Partial<
+  Pick<
+    IssueRow,
+    | "title"
+    | "description"
+    | "statusId"
+    | "priority"
+    | "assigneeId"
+    | "delegateId"
+    | "parentId"
+    | "spec"
+    | "branch"
+    | "branchWorkerId"
+  >
+>;
+
+/**
+ * The board and thread tables (05 §1). Every change that 06 §1 lists
+ * (`issue.*`, `comment.*`, `session.*`, `decision.*`) writes its event in the
+ * same transaction. Callers check permissions and policies first.
+ */
+export class Board {
+  readonly #db: Db;
+  readonly #log: EventLog;
+  readonly #ids: IdGenerator;
+  readonly #clock: Clock;
+
+  constructor(db: Db, log: EventLog, ids: IdGenerator, clock: Clock) {
+    this.#db = db;
+    this.#log = log;
+    this.#ids = ids;
+    this.#clock = clock;
+  }
+
+  // Actors and projects
+
+  createActor(input: {
+    kind: ActorKind;
+    handle: string;
+    displayName: string;
+    workerSpec?: WorkerSpec;
+  }): ActorRow {
+    return this.#db
+      .insert(t.actor)
+      .values({
+        id: this.#ids.next("act"),
+        kind: input.kind,
+        handle: input.handle,
+        displayName: input.displayName,
+        workerSpec: input.workerSpec === undefined ? null : { ...input.workerSpec },
+        disabled: false,
+        createdAt: this.#clock.iso(),
+      })
+      .returning()
+      .get();
+  }
+
+  getActor(id: string): ActorRow | undefined {
+    return this.#db.select().from(t.actor).where(eq(t.actor.id, id)).get();
+  }
+
+  listActors(kind?: ActorKind): ActorRow[] {
+    const query = this.#db.select().from(t.actor);
+    return (kind === undefined ? query : query.where(eq(t.actor.kind, kind)))
+      .orderBy(asc(t.actor.createdAt), asc(t.actor.id))
+      .all();
+  }
+
+  createProject(input: {
+    key: string;
+    name: string;
+    ownerId: string;
+    coordinatorId: string;
+    settings?: Record<string, unknown>;
+  }): ProjectRow {
+    return this.#log.transaction(() => {
+      const row = this.#db
+        .insert(t.project)
+        .values({
+          id: this.#ids.next("prj"),
+          key: input.key,
+          name: input.name,
+          settings: input.settings ?? {},
+          ownerId: input.ownerId,
+          coordinatorId: input.coordinatorId,
+          nextIssueNumber: 1,
+          createdAt: this.#clock.iso(),
+        })
+        .returning()
+        .get();
+      DEFAULT_STATUSES.forEach((status, position) => {
+        this.#db
+          .insert(t.status)
+          .values({ projectId: row.id, ...status, position })
+          .run();
+      });
+      return row;
+    });
+  }
+
+  getProject(id: string): ProjectRow | undefined {
+    return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
+  }
+
+  listProjects(): ProjectRow[] {
+    return this.#db.select().from(t.project).orderBy(asc(t.project.createdAt)).all();
+  }
+
+  getStatus(projectId: string, statusId: string): StatusRow | undefined {
+    return this.#db
+      .select()
+      .from(t.status)
+      .where(and(eq(t.status.projectId, projectId), eq(t.status.id, statusId)))
+      .get();
+  }
+
+  /** The first status of a type, by position (05 §5 moves issues by type). */
+  statusOfType(projectId: string, type: string): StatusRow | undefined {
+    return this.#db
+      .select()
+      .from(t.status)
+      .where(and(eq(t.status.projectId, projectId), eq(t.status.type, type)))
+      .orderBy(asc(t.status.position))
+      .get();
+  }
+
+  // Threads
+
+  createThread(input: {
+    projectId: string;
+    title: string;
+    goal: string;
+    orchestratorId: string;
+    openEventId: string;
+    id?: string;
+  }): ThreadRow {
+    const now = this.#clock.iso();
+    return this.#db
+      .insert(t.thread)
+      .values({
+        id: input.id ?? this.#ids.next("thr"),
+        projectId: input.projectId,
+        title: input.title,
+        goal: input.goal,
+        status: "working",
+        orchestratorId: input.orchestratorId,
+        openEventId: input.openEventId,
+        checklist: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+  }
+
+  getThread(id: string): ThreadRow | undefined {
+    return this.#db.select().from(t.thread).where(eq(t.thread.id, id)).get();
+  }
+
+  threadOfOrchestrator(orchestratorId: string): ThreadRow | undefined {
+    return this.#db
+      .select()
+      .from(t.thread)
+      .where(eq(t.thread.orchestratorId, orchestratorId))
+      .get();
+  }
+
+  listThreads(projectId: string, status?: ThreadState): ThreadRow[] {
+    const where =
+      status === undefined
+        ? eq(t.thread.projectId, projectId)
+        : and(eq(t.thread.projectId, projectId), eq(t.thread.status, status));
+    return this.#db
+      .select()
+      .from(t.thread)
+      .where(where)
+      .orderBy(asc(t.thread.createdAt), asc(t.thread.id))
+      .all();
+  }
+
+  setThreadStatus(id: string, status: ThreadState): void {
+    this.#db
+      .update(t.thread)
+      .set({ status, updatedAt: this.#clock.iso() })
+      .where(eq(t.thread.id, id))
+      .run();
+  }
+
+  setChecklist(id: string, checklist: ChecklistUpdate): void {
+    this.#db
+      .update(t.thread)
+      .set({ checklist: { ...checklist }, updatedAt: this.#clock.iso() })
+      .where(eq(t.thread.id, id))
+      .run();
+  }
+
+  // Issues and comments
+
+  createIssue(input: NewIssue, meta: ChangeMeta): IssueRow {
+    return this.#log.transaction(() => {
+      const project = this.getProject(input.projectId);
+      if (project === undefined) throw new Error("project disappeared");
+      this.#db
+        .update(t.project)
+        .set({ nextIssueNumber: project.nextIssueNumber + 1 })
+        .where(eq(t.project.id, project.id))
+        .run();
+      const now = this.#clock.iso();
+      const row = this.#db
+        .insert(t.issue)
+        .values({
+          id: this.#ids.next("iss"),
+          projectId: project.id,
+          number: project.nextIssueNumber,
+          title: input.title,
+          description: input.description ?? "",
+          statusId: input.statusId ?? "backlog",
+          priority: input.priority ?? 0,
+          assigneeId: input.assigneeId ?? null,
+          delegateId: input.delegateId ?? null,
+          parentId: input.parentId ?? null,
+          threadId: input.threadId,
+          spec: input.spec === undefined ? null : { ...input.spec },
+          branch: null,
+          branchWorkerId: null,
+          createdBy: meta.actor.id,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get();
+      this.#event("issue.created", project.id, meta, { issue: issueView(row, project.key) });
+      return row;
+    });
+  }
+
+  listIssuesOfThread(threadId: string): IssueRow[] {
+    return this.#db
+      .select()
+      .from(t.issue)
+      .where(eq(t.issue.threadId, threadId))
+      .orderBy(asc(t.issue.number))
+      .all();
+  }
+
+  getIssue(id: string): IssueRow | undefined {
+    return this.#db.select().from(t.issue).where(eq(t.issue.id, id)).get();
+  }
+
+  issueKey(row: IssueRow): string {
+    const project = this.getProject(row.projectId);
+    return `${project?.key ?? "?"}-${row.number}`;
+  }
+
+  /**
+   * The issue that owns a branch, if any (02 P2). A branch stays with its issue
+   * after a handoff, so the branches of earlier sessions count too.
+   */
+  issueOfBranch(branch: string): IssueRow | undefined {
+    const current = this.#db.select().from(t.issue).where(eq(t.issue.branch, branch)).get();
+    if (current !== undefined) return current;
+    const session = this.#db
+      .select({ issueId: t.agentSession.issueId })
+      .from(t.agentSession)
+      .where(eq(t.agentSession.branch, branch))
+      .get();
+    return session === undefined ? undefined : this.getIssue(session.issueId);
+  }
+
+  updateIssue(id: string, patch: IssuePatch, meta: ChangeMeta): IssueRow {
+    return this.#log.transaction(() => {
+      const before = this.getIssue(id);
+      if (before === undefined) throw new Error("issue disappeared");
+      const changes: Record<string, { from: unknown; to: unknown }> = {};
+      for (const [key, value] of Object.entries(patch) as [keyof IssuePatch, unknown][]) {
+        if (value === undefined) continue;
+        const from = before[key];
+        if (JSON.stringify(from) !== JSON.stringify(value)) changes[key] = { from, to: value };
+      }
+      if (Object.keys(changes).length === 0) return before;
+      const row = this.#db
+        .update(t.issue)
+        .set({ ...patch, updatedAt: this.#clock.iso() })
+        .where(eq(t.issue.id, id))
+        .returning()
+        .get();
+      this.#event("issue.updated", row.projectId, meta, { issueId: id, changes });
+      return row;
+    });
+  }
+
+  addComment(
+    input: { issueId: string; body: string; parentId?: string | undefined },
+    meta: ChangeMeta,
+  ): CommentRow {
+    return this.#log.transaction(() => {
+      const issue = this.getIssue(input.issueId);
+      if (issue === undefined) throw new Error("issue disappeared");
+      const row = this.#db
+        .insert(t.comment)
+        .values({
+          id: this.#ids.next("cmt"),
+          issueId: input.issueId,
+          parentId: input.parentId ?? null,
+          authorId: meta.actor.id,
+          body: input.body,
+          createdAt: this.#clock.iso(),
+          editedAt: null,
+        })
+        .returning()
+        .get();
+      this.#event("comment.created", issue.projectId, meta, {
+        commentId: row.id,
+        issueId: row.issueId,
+        ...(row.parentId === null ? {} : { parentId: row.parentId }),
+        body: row.body,
+      });
+      return row;
+    });
+  }
+
+  getComment(id: string): CommentRow | undefined {
+    return this.#db.select().from(t.comment).where(eq(t.comment.id, id)).get();
+  }
+
+  listComments(issueId: string): CommentRow[] {
+    return this.#db
+      .select()
+      .from(t.comment)
+      .where(eq(t.comment.issueId, issueId))
+      .orderBy(asc(t.comment.createdAt), asc(t.comment.id))
+      .all();
+  }
+
+  // Agent sessions
+
+  createSession(
+    input: {
+      issueId: string;
+      workerId: string;
+      trigger: string;
+      directiveCommentId: string;
+      writes: boolean;
+      branch: string | null;
+      state: SessionState;
+    },
+    meta: ChangeMeta,
+  ): SessionRow {
+    return this.#log.transaction(() => {
+      const issue = this.getIssue(input.issueId);
+      if (issue === undefined) throw new Error("issue disappeared");
+      const now = this.#clock.iso();
+      const row = this.#db
+        .insert(t.agentSession)
+        .values({
+          id: this.#ids.next("ses"),
+          issueId: input.issueId,
+          workerId: input.workerId,
+          trigger: input.trigger,
+          directiveCommentId: input.directiveCommentId,
+          state: input.state,
+          writes: input.writes,
+          branch: input.branch,
+          headSha: null,
+          result: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get();
+      this.#event("session.created", issue.projectId, meta, {
+        sessionId: row.id,
+        issueId: row.issueId,
+        workerId: row.workerId,
+        state: row.state,
+        writes: row.writes,
+        branch: row.branch,
+      });
+      return row;
+    });
+  }
+
+  getSession(id: string): SessionRow | undefined {
+    return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
+  }
+
+  /** Oldest first, as `decideWorkerCall` expects (02 P2). */
+  listSessions(issueId: string): SessionRow[] {
+    return this.#db
+      .select()
+      .from(t.agentSession)
+      .where(eq(t.agentSession.issueId, issueId))
+      .orderBy(asc(t.agentSession.createdAt), asc(t.agentSession.id))
+      .all();
+  }
+
+  setSessionState(id: string, state: SessionState, meta: ChangeMeta & { projectId: string }) {
+    this.#log.transaction(() => {
+      const before = this.getSession(id);
+      if (before === undefined) throw new Error("session disappeared");
+      if (before.state === state) return;
+      this.#db
+        .update(t.agentSession)
+        .set({ state, updatedAt: this.#clock.iso() })
+        .where(eq(t.agentSession.id, id))
+        .run();
+      this.#event("session.updated", meta.projectId, meta, {
+        sessionId: id,
+        issueId: before.issueId,
+        state: { from: before.state, to: state },
+      });
+    });
+  }
+
+  countSessions(workerId: string, states: readonly SessionState[]): number {
+    return this.#db
+      .select()
+      .from(t.agentSession)
+      .where(and(eq(t.agentSession.workerId, workerId), inArray(t.agentSession.state, [...states])))
+      .all().length;
+  }
+
+  // Decisions
+
+  /** The card itself is logged as its `message.decision.request` (03 §3). */
+  createDecision(input: {
+    id: string;
+    threadId: string;
+    issueId: string | null;
+    request: DecisionRequest;
+    requestEventId: string;
+  }): DecisionRow {
+    return this.#db
+      .insert(t.decision)
+      .values({
+        id: input.id,
+        threadId: input.threadId,
+        issueId: input.issueId,
+        request: { ...input.request },
+        requestEventId: input.requestEventId,
+        status: "open",
+        chosen: null,
+        answerTrust: null,
+        answeredBy: null,
+        answeredAt: null,
+        executedAt: null,
+        execution: null,
+        createdAt: this.#clock.iso(),
+      })
+      .returning()
+      .get();
+  }
+
+  getDecision(id: string): DecisionRow | undefined {
+    return this.#db.select().from(t.decision).where(eq(t.decision.id, id)).get();
+  }
+
+  listDecisions(threadId: string): DecisionRow[] {
+    return this.#db
+      .select()
+      .from(t.decision)
+      .where(eq(t.decision.threadId, threadId))
+      .orderBy(asc(t.decision.createdAt), asc(t.decision.id))
+      .all();
+  }
+
+  /**
+   * Answers an open card. The update only touches a card that is still open,
+   * so a second answer can never replace the first; it returns undefined then.
+   */
+  answerDecision(
+    id: string,
+    chosen: number,
+    answeredBy: string,
+    trust: Trust,
+  ): DecisionRow | undefined {
+    return this.#db
+      .update(t.decision)
+      .set({
+        status: "answered",
+        chosen,
+        answerTrust: trust,
+        answeredBy,
+        answeredAt: this.#clock.iso(),
+      })
+      .where(and(eq(t.decision.id, id), eq(t.decision.status, "open")))
+      .returning()
+      .get();
+  }
+
+  withdrawDecision(id: string): DecisionRow {
+    return this.#db
+      .update(t.decision)
+      .set({ status: "withdrawn" })
+      .where(eq(t.decision.id, id))
+      .returning()
+      .get();
+  }
+
+  /**
+   * Records an execution attempt on the card (03 §4): a run marks it executed,
+   * a refusal (for example a moved head) is kept for the person to see.
+   */
+  recordExecution(
+    id: string,
+    execution: { ok: boolean; detail: Record<string, unknown> },
+    meta: ChangeMeta & { projectId: string },
+  ): DecisionRow {
+    return this.#log.transaction(() => {
+      const row = this.#db
+        .update(t.decision)
+        .set({
+          execution: { ...execution },
+          ...(execution.ok ? { executedAt: this.#clock.iso() } : {}),
+        })
+        .where(eq(t.decision.id, id))
+        .returning()
+        .get();
+      this.#event(execution.ok ? "decision.executed" : "decision.refused", meta.projectId, meta, {
+        decisionId: id,
+        ...execution.detail,
+      });
+      return row;
+    });
+  }
+
+  // Idempotency (03 §6)
+
+  findIdempotent(
+    actorId: string,
+    tool: string,
+    key: string,
+  ): { inputHash: string; result: Record<string, unknown> } | undefined {
+    return this.#db
+      .select({ inputHash: t.idempotency.inputHash, result: t.idempotency.result })
+      .from(t.idempotency)
+      .where(
+        and(
+          eq(t.idempotency.actorId, actorId),
+          eq(t.idempotency.tool, tool),
+          eq(t.idempotency.key, key),
+        ),
+      )
+      .get();
+  }
+
+  saveIdempotent(
+    actorId: string,
+    tool: string,
+    key: string,
+    inputHash: string,
+    result: Record<string, unknown>,
+  ): void {
+    this.#db
+      .insert(t.idempotency)
+      .values({ actorId, tool, key, inputHash, result, createdAt: this.#clock.iso() })
+      .run();
+  }
+
+  #event(type: string, projectId: string, meta: ChangeMeta, payload: Record<string, unknown>) {
+    this.#log.append({
+      projectId,
+      threadId: meta.threadId,
+      type,
+      actor: meta.actor,
+      trust: meta.trust,
+      payload,
+      causedBy: meta.causedBy,
+    });
+  }
+}
+
+/** The issue as agents and events show it. */
+export function issueView(row: IssueRow, projectKey: string) {
+  return {
+    id: row.id,
+    key: `${projectKey}-${row.number}`,
+    title: row.title,
+    description: row.description,
+    statusId: row.statusId,
+    priority: row.priority,
+    assigneeId: row.assigneeId,
+    delegateId: row.delegateId,
+    parentId: row.parentId,
+    threadId: row.threadId,
+    spec: row.spec,
+    branch: row.branch,
+  };
+}

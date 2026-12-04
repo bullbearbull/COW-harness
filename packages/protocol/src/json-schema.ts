@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { aliasIdPatterns } from "./aliases.js";
 import { CoordinatorToolName, OrchestratorToolName, ToolInputs } from "./tools.js";
 
 /**
@@ -13,8 +14,10 @@ export function toJsonSchema(schema: z.ZodType): Record<string, unknown> {
 }
 
 /**
- * 03 §5, 07 §1. The tool definitions for a layer, in its enum order, as training
- * samples and documentation consume them (06 §2).
+ * 03 §5, 07 §1. The tool definitions for a layer, in its enum order, as models,
+ * training samples and documentation consume them (06 §2). Models see id
+ * aliases (`m_1`), not ids, so id fields carry the alias pattern; the engine
+ * resolves aliases and then validates the input with `ToolInputs`.
  */
 export function toolDefinitions(
   layer: "coordinator" | "orchestrator",
@@ -23,6 +26,6 @@ export function toolDefinitions(
     layer === "coordinator" ? CoordinatorToolName.options : OrchestratorToolName.options;
   return names.map((name) => ({
     name,
-    parameters: toJsonSchema(ToolInputs.shape[name]),
+    parameters: aliasIdPatterns(toJsonSchema(ToolInputs.shape[name])),
   }));
 }
