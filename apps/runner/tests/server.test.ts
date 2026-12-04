@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, request, type Server } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SEARCH_TIMEOUT_MS } from "../src/files.js";
 import {
   createRunnerHandler,
   loadRunnerConfig,
@@ -1748,4 +1749,42 @@ describe("runner HTTP client", () => {
       }
     }
   });
+});
+
+it("returns a typed search timeout while the workspace read is still pending", async () => {
+  const f = await setup();
+  const { path: work } = await prepare(f);
+  const entered = latch();
+  const blocked = latch();
+  const actualRequire = f.workspaces.requireWorktree.bind(f.workspaces);
+  const requireWorktree = vi
+    .spyOn(f.workspaces, "requireWorktree")
+    .mockImplementationOnce(async () => {
+      entered.resolve();
+      await blocked.promise;
+      return work;
+    });
+  const requestSearch = (query: string) =>
+    postBytes(
+      `${f.baseUrl}/v1/tools/search_code`,
+      f.token,
+      {},
+      Buffer.from(JSON.stringify({ issueId, sessionId, input: { query } })),
+    );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const timed = requestSearch("initial");
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(SEARCH_TIMEOUT_MS);
+    await expect(timed).resolves.toMatchObject({
+      status: 504,
+      body: { error: { code: "timeout" } },
+    });
+    expect(requireWorktree).toHaveBeenCalledTimes(1);
+  } finally {
+    blocked.resolve();
+    vi.useRealTimers();
+  }
+  requireWorktree.mockImplementation(actualRequire);
+  await expect(requestSearch("Initial")).resolves.toMatchObject({ status: 200 });
 });

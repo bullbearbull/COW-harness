@@ -6,7 +6,15 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
 import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
-import { deleteFile, editFile, listDir, readFile, searchCode, writeFile } from "./files.js";
+import {
+  deleteFile,
+  editFile,
+  listDir,
+  readFile,
+  searchCode,
+  withinSearchDeadline,
+  writeFile,
+} from "./files.js";
 import { GUARDED_PREPARE, GUARDED_REMOVE, isRunnerSessionId } from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
@@ -237,8 +245,10 @@ export function createRunnerHandler({
       });
       return { result: await completion };
     }
-    const perform = async () => {
+    const perform = async (checkTime?: () => number) => {
+      checkTime?.();
       const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
+      checkTime?.();
       switch (tool) {
         case "read_file":
           return readFile(work, {
@@ -263,13 +273,17 @@ export function createRunnerHandler({
         case "list_dir":
           return listDir(work, { path: optionalString(input.path) });
         case "search_code":
-          return searchCode(work, {
-            query: requiredString(input.query),
-            regex: optionalBoolean(input.regex),
-            caseSensitive: optionalBoolean(input.caseSensitive),
-            path: optionalString(input.path),
-            maxResults: optionalNumber(input.maxResults),
-          });
+          return searchCode(
+            work,
+            {
+              query: requiredString(input.query),
+              regex: optionalBoolean(input.regex),
+              caseSensitive: optionalBoolean(input.caseSensitive),
+              path: optionalString(input.path),
+              maxResults: optionalNumber(input.maxResults),
+            },
+            checkTime,
+          );
         case "git_status":
           return gitStatus(workspaces, issueId, expected !== undefined);
         case "git_diff":
@@ -297,23 +311,32 @@ export function createRunnerHandler({
       }
     };
     // Admitted file and Git operations finish before removal can enter this queue.
-    return queue(issueId, async () => {
-      if (expected !== undefined) {
-        if (runningChildren.has(issueId)) {
-          throw new RunnerError("conflict", "A workspace command is still running.");
+    const queued = (checkTime?: () => number) =>
+      queue(issueId, async () => {
+        checkTime?.();
+        if (expected !== undefined) {
+          if (runningChildren.has(issueId)) {
+            throw new RunnerError("conflict", "A workspace command is still running.");
+          }
+          // The check and read share admission with workspace mutations. The only
+          // supported provisioner is a trusted operator who does not edit live
+          // worktrees outside the runner's queue.
+          await tracker.requireStoppedWorkspaceGroups(workspaces.worktreePath(issueId));
+          checkTime?.();
+          const checkout = await workspaces.status(issueId, true);
+          if (checkout.branch !== null || checkout.head !== expected || !checkout.clean) {
+            throw new RunnerError(
+              "conflict",
+              "The exact clean detached checkout is not available.",
+            );
+          }
         }
-        // The check and read share admission with workspace mutations. The only
-        // supported provisioner is a trusted operator who does not edit live
-        // worktrees outside the runner's queue.
-        await tracker.requireStoppedWorkspaceGroups(workspaces.worktreePath(issueId));
-        const checkout = await workspaces.status(issueId, true);
-        if (checkout.branch !== null || checkout.head !== expected || !checkout.clean) {
-          throw new RunnerError("conflict", "The exact clean detached checkout is not available.");
-        }
-      }
-      const result = await perform();
-      return expected === undefined ? { result } : { result, detachedHead: expected };
-    });
+        const result = await perform(checkTime);
+        return expected === undefined ? { result } : { result, detachedHead: expected };
+      });
+    // The response deadline is outside the queue. An already pending filesystem
+    // operation still drains before another operation may mutate the workspace.
+    return tool === "search_code" ? withinSearchDeadline(queued) : queued();
   }
 
   async function dispatch(path: string, data: Fields, tool?: RunnerTool): Promise<unknown> {
