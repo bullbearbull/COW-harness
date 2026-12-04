@@ -108,6 +108,7 @@ export const agentSession = sqliteTable("agent_session", {
   finalizedAt: text("finalized_at"),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),
+  lastActivityAt: text("last_activity_at"),
   updatedAt: text("updated_at").notNull(),
 });
 

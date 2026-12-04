@@ -60,8 +60,10 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   decision_close: "Withdraw a decision card that is no longer needed.",
   report: "Report a result, a blocker or a question to the Coordinator.",
   request_thread: "Ask the Coordinator for a new thread.",
-  issue_save: "Create an issue (no id) or change one of this thread's issues.",
-  comment_save: "Comment on one of this thread's issues.",
+  issue_save:
+    "Create an issue or change one of this thread's issues. A new description can call a Worker with @role. Reuse the same idempotency key only when retrying the same create.",
+  comment_save:
+    "Comment on one of this thread's issues. @role calls a Worker. Reuse the same idempotency key only when retrying the same comment.",
   role_list: "List the Worker roles with their models, effort and limits.",
   worker_call:
     "Call a Worker role on an issue with a directive. Leave model and effort empty to use the role's assignment. Calling a role that has an open session on the issue adds to that session.",

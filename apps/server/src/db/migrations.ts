@@ -314,6 +314,20 @@ INSERT INTO team (id, project_id, key, name, created_at)
 UPDATE issue SET team_id = 'tem_' || project_id;
 UPDATE status SET team_id = 'tem_' || project_id;
 `,
+  `
+ALTER TABLE agent_session ADD COLUMN last_activity_at TEXT;
+
+WITH activity_times AS (
+  SELECT session_id, created_at AS at FROM agent_activity
+  UNION ALL
+  SELECT coalesce(json_extract(payload, '$.activity.sessionId'), json_extract(payload, '$.sessionId')), ts
+    FROM event WHERE type IN ('activity.created', 'session.action_completed')
+), latest AS (
+  SELECT session_id, max(strftime('%Y-%m-%dT%H:%M:%fZ', at)) AS at
+    FROM activity_times GROUP BY session_id
+)
+UPDATE agent_session SET last_activity_at = (SELECT at FROM latest WHERE session_id = agent_session.id);
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

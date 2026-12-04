@@ -186,6 +186,7 @@ describe("board HTTP API", () => {
         "issue.updated",
         "session.created",
         "activity.created",
+        "issue.updated",
       ],
       {
         title: "Add filters",
@@ -336,11 +337,12 @@ describe("board HTTP API", () => {
     s.board.recordMentions(outsiderIssue.id, null, [s.ownerId]);
 
     const path = `/sessions/${session.id}`;
+    const current = { ...session, lastActivityAt: s.clock.iso() };
     expect(await (await checked(s.request, `/issues/${issue.id}/sessions`)).json()).toEqual({
-      sessions: [session],
+      sessions: [current],
       nextCursor: null,
     });
-    expect(await (await checked(s.request, path)).json()).toEqual({ session });
+    expect(await (await checked(s.request, path)).json()).toEqual({ session: current });
     expect(await (await checked(s.request, `${path}/activities`)).json()).toEqual({
       activities: [normal],
       nextCursor: null,

@@ -35,6 +35,7 @@ import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import { preparePostMentions, runBoardPost } from "./board-post.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
@@ -363,73 +364,142 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         return { messageId: envelope.id };
       }),
 
-    issue_save: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
-        const row = project(call);
-        if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
-          throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
-        }
-        if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
-          throw notFound(`Person ${input.assigneeId}`);
-        }
-        if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
-          throw notFound(`Worker ${input.delegateId}`);
-        }
-        if (input.parentId !== undefined) issueInProject(input.parentId, call);
+    issue_save: async (input, call) => {
+      const thread = ownThread(call);
+      const row = project(call);
+      if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
+        throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
+      }
+      if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
+        throw notFound(`Person ${input.assigneeId}`);
+      }
+      if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
+        throw notFound(`Worker ${input.delegateId}`);
+      }
+      if (input.parentId !== undefined) issueInProject(input.parentId, call);
 
-        if (input.id === undefined) {
-          const created = board.createIssue(
-            {
-              projectId: row.id,
-              title: input.title ?? "",
-              description: input.description,
-              statusId: input.statusId,
-              priority: input.priority,
-              assigneeId: input.assigneeId,
-              delegateId: input.delegateId,
-              parentId: input.parentId,
-              threadId: thread.id,
-              spec: input.spec,
-            },
-            meta(call),
-          );
-          return issueView(created, row.key);
-        }
-
-        const existing = ownIssue(input.id, call);
-        if (input.parentId === existing.id) {
-          throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
-        }
-        const patch: IssuePatch = {
-          title: input.title,
-          description: input.description,
-          statusId: input.statusId,
-          priority: input.priority,
-          assigneeId: input.assigneeId,
-          delegateId: input.delegateId,
-          parentId: input.parentId,
-          ...(input.spec === undefined ? {} : { spec: { ...input.spec } }),
-        };
-        return issueView(board.updateIssue(existing.id, patch, meta(call)), row.key);
-      }),
-
-    comment_save: (input, call) =>
-      log.transaction(() => {
-        ownThread(call);
-        const issue = ownIssue(input.issueId, call);
-        if (
-          input.parentId !== undefined &&
-          board.getComment(input.parentId)?.issueId !== issue.id
-        ) {
-          throw notFound(`Comment ${input.parentId}`);
-        }
-        const comment = board.addComment(
-          { issueId: issue.id, body: input.body, parentId: input.parentId },
-          meta(call),
+      if (input.id === undefined) {
+        const changeMeta = meta(call);
+        const { idempotencyKey, ...payload } = input;
+        return runBoardPost(
+          deps,
+          {
+            actorId: call.agent.id,
+            scope: `tool.issue.create:${row.id}:${thread.id}`,
+            key: idempotencyKey,
+            input: payload,
+          },
+          () => {
+            const created = board.createIssue(
+              {
+                projectId: row.id,
+                title: input.title ?? "",
+                description: input.description,
+                statusId: input.statusId,
+                priority: input.priority,
+                assigneeId: input.assigneeId,
+                delegateId: input.delegateId,
+                parentId: input.parentId,
+                threadId: thread.id,
+                spec: input.spec,
+              },
+              changeMeta,
+            );
+            const mentions = preparePostMentions(
+              deps,
+              row,
+              created,
+              created.description,
+              null,
+              changeMeta,
+            );
+            return {
+              provisional: {
+                ...issueView(board.getIssue(created.id) ?? created, row.key),
+                ...(mentions.provisional.length === 0
+                  ? {}
+                  : { mentionDispatches: mentions.provisional }),
+              },
+              async finish() {
+                const mentionDispatches = await mentions.finish();
+                return {
+                  ...issueView(board.getIssue(created.id) ?? created, row.key),
+                  ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }),
+                };
+              },
+            };
+          },
         );
-        return { commentId: comment.id };
-      }),
+      }
+
+      const existing = ownIssue(input.id, call);
+      if (input.parentId === existing.id) {
+        throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
+      }
+      const patch: IssuePatch = {
+        title: input.title,
+        description: input.description,
+        statusId: input.statusId,
+        priority: input.priority,
+        assigneeId: input.assigneeId,
+        delegateId: input.delegateId,
+        parentId: input.parentId,
+        ...(input.spec === undefined ? {} : { spec: { ...input.spec } }),
+      };
+      return issueView(board.updateIssue(existing.id, patch, meta(call)), row.key);
+    },
+
+    comment_save: async (input, call) => {
+      ownThread(call);
+      const issue = ownIssue(input.issueId, call);
+      const row = project(call);
+      const changeMeta = meta(call);
+      const { idempotencyKey, ...payload } = input;
+      return runBoardPost(
+        deps,
+        {
+          actorId: call.agent.id,
+          scope: `tool.comment.create:${issue.id}`,
+          key: idempotencyKey,
+          input: payload,
+        },
+        () => {
+          if (
+            input.parentId !== undefined &&
+            board.getComment(input.parentId)?.issueId !== issue.id
+          ) {
+            throw notFound(`Comment ${input.parentId}`);
+          }
+          const comment = board.addComment(
+            { issueId: issue.id, body: input.body, parentId: input.parentId },
+            changeMeta,
+          );
+          const mentions = preparePostMentions(
+            deps,
+            row,
+            issue,
+            comment.body,
+            comment.id,
+            changeMeta,
+          );
+          return {
+            provisional: {
+              commentId: comment.id,
+              ...(mentions.provisional.length === 0
+                ? {}
+                : { mentionDispatches: mentions.provisional }),
+            },
+            async finish() {
+              const mentionDispatches = await mentions.finish();
+              return {
+                commentId: comment.id,
+                ...(mentionDispatches.length === 0 ? {} : { mentionDispatches }),
+              };
+            },
+          };
+        },
+      );
+    },
 
     decision_request: (input, call) =>
       log.transaction(() => {
@@ -602,7 +672,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         input,
         meta(call),
         "worker_call",
-      )();
+      ).run();
     },
 
     pr_open: async (input, call) => {

@@ -102,11 +102,11 @@ interface IssueSpec {
 
 ## 3. @호출 규칙
 
-- `@이름`은 이슈 본문과 댓글에서 찾는다. 이름이 Worker 역할이면 세션을 연다. 사람이면 알림만 보낸다. @호출로 연 세션의 모델과 effort는 역할의 배정값이다.
+- `@이름`은 새 이슈의 본문과 새 댓글에서 찾는다. 이름은 ASCII 대소문자를 구분하지 않으며 코드 블록·코드 스팬·이메일 안의 표기는 무시한다. 한 글에서 같은 역할은 한 번만 처리한다. 이름이 Worker 역할이면 세션을 열고, 프로젝트 멤버이면 알림만 남긴다. @호출로 연 세션의 모델과 effort는 역할의 배정값이다.
 - Worker를 부를 수 있는 것은 사람과 Orchestrator뿐이다. Worker가 쓴 글의 `@이름`은 화면에 표시만 하고 세션을 열지 않는다. Worker끼리 서로 부르지 않게 하려는 것이다.
 - 같은 역할의 세션이 열려 있으면 새 호출은 그 세션의 `prompt`가 된다. @호출과 `delegate` 지정은 모델과 effort를 고르지 않으므로 그 세션의 모델과 effort를 그대로 쓰고, 그사이 배정이 바뀌었어도 `conflict`가 아니다(02의 R17). 한 이슈에서 브랜치에 쓰는 열린 세션(worker)은 하나다(P2). 브랜치에 쓰지 않는 역할(explore, search, demo tester)은 다른 역할의 세션이 열려 있어도 새 세션을 연다. 짝 브랜치가 한 번도 푸시되지 않았을 때 explore와 demo tester가 기다리는 예외는 02의 R9를 따른다. 끝난 세션 뒤에 worker를 부르면 새 세션을 열고, 앞 세션의 마무리가 끝난 뒤 이슈 브랜치의 원격 head를 `resumeFrom`으로 넘긴다. 앞 세션과 다른 모델이어도(넘기기) 같은 브랜치를 이어 쓴다(P2, 04의 5절).
 - 이슈의 `delegate`를 Worker로 정해도 세션이 열린다. 부른 댓글이 없으므로 이슈 본문이 지시가 된다(4절). 세션 잠금도 @호출과 같이 적용된다.
-- 세션이 시작될 때 이슈가 `backlog`나 `unstarted` 상태면 첫 `started` 상태(In Progress)로 옮긴다.
+- Worker가 실행 시작을 수락하거나 대기 중이던 세션의 첫 활동이 기록될 때, 이슈가 `backlog`나 `unstarted`이면 팀의 첫 `started` 상태로 옮긴다. 시작 대기·거절·미확인만으로는 상태를 옮기지 않는다.
 
 ## 4. Worker에게 주는 문맥
 
@@ -162,7 +162,7 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
 | `GET /api/teams/:teamId/labels` | 200 | `labels`, `nextCursor` |
 | `POST /api/teams/:teamId/labels` | 201 | `label` |
 | `GET /api/projects/:projectId/issues` | 200 | `issues`, `nextCursor` |
-| `POST /api/projects/:projectId/issues` | 201 | `issue`, 위임을 처리했으면 `dispatch` |
+| `POST /api/projects/:projectId/issues` | 201 | `issue`, 위임을 처리했으면 `dispatch`, Worker 멘션을 처리했으면 `mentionDispatches` |
 | `GET /api/issues/:issueId` | 200 | `issue` |
 | `PATCH /api/issues/:issueId` | 200 | `issue`, 위임을 처리했으면 `dispatch` |
 | `PATCH /api/issues/:issueId/status` | 200 | `issue` |
@@ -172,7 +172,7 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
 | `POST /api/issues/:issueId/relations` | 201 | `relation` |
 | `DELETE /api/issues/:issueId/relations/:relatedId/:type` | 204 | 없음 |
 | `GET /api/issues/:issueId/comments` | 200 | `comments`, `nextCursor` |
-| `POST /api/issues/:issueId/comments` | 201 | `comment` |
+| `POST /api/issues/:issueId/comments` | 201 | `comment`, Worker 멘션을 처리했으면 `mentionDispatches` |
 | `PATCH /api/comments/:commentId` | 200 | `comment` |
 | `GET /api/issues/:issueId/sessions` | 200 | `sessions`, `nextCursor` |
 | `GET /api/sessions/:sessionId` | 200 | `session` |
@@ -196,7 +196,7 @@ Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 �
 | `issue` | `id`, `projectId`, `teamId`, `number`, `key`, `title`, `description`, `statusId`, `priority`, `assigneeId`, `delegateId`, `parentId`, `threadId`, `spec`, `branch`, `createdBy`, `createdAt`, `updatedAt` |
 | `relation` | `issueId`, `relatedId`, `type`, `createdAt` |
 | `comment` | `id`, `issueId`, `parentId`, `authorId`, `body`, `createdAt`, `editedAt` |
-| `session` | `id`, `issueId`, `workerId`, `roleId`, `model`, `effort`, `trigger`, `directiveCommentId`, `state`, `writes`, `branch`, `headSha`, `finalizedAt`, `result`, `createdAt`, `updatedAt` |
+| `session` | `id`, `issueId`, `workerId`, `roleId`, `model`, `effort`, `trigger`, `directiveCommentId`, `state`, `writes`, `branch`, `headSha`, `finalizedAt`, `result`, `createdAt`, `lastActivityAt`, `updatedAt` |
 | `activity` | `id`, `sessionId`, `authorId`, `type`; 종류에 따라 `body` 또는 `action`, 선택 필드 `parameter`, `result`, `ephemeral` |
 | `dispatch` | `status`(`started`, `prompted`, `pending`, `failed`, `unknown`), `sessionId`; `failed` 또는 `unknown`이면 `error: { code, message }` |
 | `link` | `id`, `issueId`, `kind`, `url`, `relation`, `externalState`, `createdAt`, `updatedAt` |
@@ -211,7 +211,11 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 
 댓글과 링크는 생성 시각과 ID 순으로 페이지를 나눈다. 링크의 `nextCursor`는 위치를 담은 불투명한 값이며, 마지막으로 읽은 링크가 삭제되어도 다음 페이지에 사용할 수 있다.
 
-받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 댓글 쓰기는 멘션을 자동 생성하거나 Worker를 호출하지 않는다.
+받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 세션 조회와 프로젝트 이벤트의 `payload.sessionState`는 같은 시계와 마지막 활동 시각으로 현재 상태를 계산한다. 이벤트의 원래 기록은 그대로 두며, 활동이 없다고 새 이벤트를 만들지는 않는다.
+
+이슈·댓글 생성의 같은 요청을 재시도할 때는 처음 보낸 `Idempotency-Key` 헤더를 그대로 보낸다. Orchestrator 도구는 `idempotencyKey`를 사용한다. 동일 작성자와 경로에서 같은 키·입력이면 같은 글과 처리 결과를 돌려주며, 입력이 다르면 409로 거부한다. 키가 없는 별개의 글은 본문이 같아도 합치지 않는다. Worker 응답을 기다리다가 재시도했으면 확인 전 결과는 `unknown`이다. 이 경우에도 같은 글의 세션이나 프롬프트를 다시 보내지 않는다.
+
+`mentionDispatches`는 역할 및 멘션 ID와 `dispatch` 결과를 담는다. 호출을 준비할 수 없으면 `denied`와 오류 코드가 들어간다. 결과는 `issue.mention_dispatched` 이벤트에도 기록하며 내부 오류 원문은 보내지 않는다. 호출이 실패해도 작성한 글은 유지된다. 글 수정은 Worker를 호출하지 않는다. 이슈를 만들 때 `delegateId`와 본문의 멘션이 같은 역할을 가리키면 한 번만 호출한다.
 
 ### 병합 결정 검토
 

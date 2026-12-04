@@ -12,7 +12,7 @@ import { checkOutbound } from "./outbound.js";
 
 const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
 
-interface WorkerCallDeps {
+export interface WorkerCallDeps {
   board: Board;
   log: EventLog;
   assignments: ModelAssignments;
@@ -49,13 +49,26 @@ class DelegateDispatchFailure extends Error {
   }
 }
 
-type PreparedDispatch = ReturnType<typeof prepareWorkerCall>;
+export type PreparedDispatch = ReturnType<typeof prepareWorkerCall>;
+
+export function unconfirmedDispatch(sessionId: string) {
+  return {
+    status: "unknown" as const,
+    sessionId,
+    error: {
+      code: "upstream" as const,
+      message: "The engine has not confirmed the Worker dispatch.",
+    },
+  };
+}
+
+export type DispatchOutcome = NonNullable<Awaited<ReturnType<typeof dispatchIssueDelegate>>>;
 
 /** Bridge actual gateway outcomes to the issue API after the issue has committed. */
 export async function dispatchIssueDelegate(dispatch: PreparedDispatch | undefined) {
   if (dispatch === undefined) return undefined;
   try {
-    const result = await dispatch();
+    const result = await dispatch.run();
     const status = result.kind === "prompt" ? "prompted" : result.queued ? "pending" : "started";
     return { status, sessionId: result.sessionId };
   } catch (error) {
@@ -71,8 +84,9 @@ export function prepareWorkerCall(
   issue: IssueRow,
   input: Pick<WorkerCallInput, "role" | "directive" | "model" | "effort" | "branchSlug">,
   changeMeta: ChangeMeta,
-  source: "worker_call" | "delegate",
+  source: "worker_call" | "delegate" | "mention",
   expectedWorkerId?: string,
+  directiveCommentId: string | null = null,
 ) {
   const { log, board, ids } = deps;
   const worker = board.getWorkerByRole(input.role);
@@ -82,6 +96,13 @@ export function prepareWorkerCall(
   if (worker.disabled) throw new ToolFailure("forbidden", "The role is disabled.");
   const spec = roleSpec(worker);
   if (spec === undefined) throw new ToolFailure("forbidden", "The role has no usable settings.");
+  if (
+    source === "mention" &&
+    spec.limits.maxDirectiveChars !== undefined &&
+    input.directive.length > spec.limits.maxDirectiveChars
+  ) {
+    throw new ToolFailure("limit", "The directive exceeds the role's configured length limit.");
+  }
   const settings = projectSettings(row);
 
   let requested: string | undefined;
@@ -159,36 +180,39 @@ export function prepareWorkerCall(
       // PATCHes cannot both spend the same rejected attempt.
       return log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
     });
-    return async () => {
-      try {
-        await deps.workers.prompt(plan.sessionId, input.directive);
-      } catch (error) {
-        const rejected = error instanceof WorkerPromptRejected;
-        const failure = new DelegateDispatchFailure(
-          plan.sessionId,
-          rejected ? "prompt" : "prompt-unknown",
-          error,
-        );
-        if (source !== "delegate") {
-          if (rejected) throw error;
-          throw new ToolFailure(failure.outcome.error.code, failure.message);
-        }
-        if (rejected) {
-          try {
-            log.append({
-              ...promptMeta,
-              type: "session.prompt_rejected",
-              payload,
-              causedBy: attempt.id,
-            });
-          } catch {
-            // No retry unless the rejection was durably recorded.
-            console.error("The engine could not record the Worker prompt refusal.");
+    return {
+      sessionId: plan.sessionId,
+      run: async () => {
+        try {
+          await deps.workers.prompt(plan.sessionId, input.directive);
+        } catch (error) {
+          const rejected = error instanceof WorkerPromptRejected;
+          const failure = new DelegateDispatchFailure(
+            plan.sessionId,
+            rejected ? "prompt" : "prompt-unknown",
+            error,
+          );
+          if (source === "worker_call") {
+            if (rejected) throw error;
+            throw new ToolFailure(failure.outcome.error.code, failure.message);
           }
+          if (rejected && source === "delegate") {
+            try {
+              log.append({
+                ...promptMeta,
+                type: "session.prompt_rejected",
+                payload,
+                causedBy: attempt.id,
+              });
+            } catch {
+              // No retry unless the rejection was durably recorded.
+              console.error("The engine could not record the Worker prompt refusal.");
+            }
+          }
+          throw failure;
         }
-        throw failure;
-      }
-      return { sessionId: plan.sessionId, kind: "prompt" as const };
+        return { sessionId: plan.sessionId, kind: "prompt" as const };
+      },
     };
   }
 
@@ -207,15 +231,9 @@ export function prepareWorkerCall(
       source === "worker_call"
         ? board.addComment({ issueId: issue.id, body: input.directive }, changeMeta)
         : undefined;
-    const patch: IssuePatch = { delegateId: worker.id };
+    const patch: IssuePatch = source === "mention" ? {} : { delegateId: worker.id };
     if (branch !== null) patch.branch = branch;
-    // 05 §5: starting a session moves a waiting issue to In Progress.
-    const status = board.getStatus(row.id, issue.statusId);
-    if (status?.type === "backlog" || status?.type === "unstarted") {
-      const started = board.statusOfType(row.id, "started", issue.teamId ?? undefined);
-      if (started !== undefined) patch.statusId = started.id;
-    }
-    board.updateIssue(issue.id, patch, changeMeta);
+    if (Object.keys(patch).length > 0) board.updateIssue(issue.id, patch, changeMeta);
     const opened = board.createSession(
       {
         issueId: issue.id,
@@ -224,7 +242,7 @@ export function prepareWorkerCall(
         model: plan.model,
         effort: plan.effort,
         trigger: source,
-        directiveCommentId: comment?.id ?? null,
+        directiveCommentId: comment?.id ?? directiveCommentId,
         writes,
         branch,
         state: "pending",
@@ -243,64 +261,75 @@ export function prepareWorkerCall(
     return opened;
   });
 
-  return async () => {
-    // 04 §6, 02 P2: a session that has to wait stays pending.
-    if (plan.wait === null) {
-      try {
-        await deps.workers.start({
-          sessionId: session.id,
-          issueId: issue.id,
-          workerId: worker.id,
-          role: spec.id,
-          model: plan.model,
-          effort: plan.effort,
-          directive: input.directive,
-          branch,
-          baseRef: settings.baseBranch ?? "main",
-          ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
-        });
-      } catch (error) {
-        const sessionMeta = { ...changeMeta, projectId: row.id };
-        const rejected = error instanceof WorkerStartRejected;
-        const payload = { issueId: issue.id, sessionId: session.id };
+  return {
+    sessionId: session.id,
+    run: async () => {
+      // 04 §6, 02 P2: a session that has to wait stays pending.
+      if (plan.wait === null) {
         try {
-          if (rejected) {
-            log.transaction(() => {
-              board.setSessionState(session.id, "error", sessionMeta);
-              if (writes) board.finalizeSession(session.id, sessionMeta);
-            });
-            // A failed retry marker must not reopen the session or its lease.
-            if (source === "delegate") {
-              log.append({ ...sessionMeta, type: "session.start_rejected", payload });
+          await deps.workers.start({
+            sessionId: session.id,
+            issueId: issue.id,
+            workerId: worker.id,
+            role: spec.id,
+            model: plan.model,
+            effort: plan.effort,
+            directive: input.directive,
+            branch,
+            baseRef: settings.baseBranch ?? "main",
+            ...(branch === null && issue.branch !== null ? { readBranch: issue.branch } : {}),
+          });
+        } catch (error) {
+          const sessionMeta = { ...changeMeta, projectId: row.id };
+          const rejected = error instanceof WorkerStartRejected;
+          const payload = { issueId: issue.id, sessionId: session.id };
+          try {
+            if (rejected) {
+              log.transaction(() => {
+                board.setSessionState(session.id, "error", sessionMeta);
+                if (writes) board.finalizeSession(session.id, sessionMeta);
+              });
+              // A failed retry marker must not reopen the session or its lease.
+              if (source === "delegate") {
+                log.append({ ...sessionMeta, type: "session.start_rejected", payload });
+              }
+            } else {
+              // Nothing confirms that the Worker did not start. Retain its
+              // current state and lease until the usual terminal path closes it.
+              log.append({ ...sessionMeta, type: "session.start_unknown", payload });
             }
-          } else {
-            // Nothing confirms that the Worker did not start. Retain its
-            // current state and lease until the usual terminal path closes it.
-            log.append({ ...sessionMeta, type: "session.start_unknown", payload });
+          } catch (recordingError) {
+            if (source === "worker_call" && rejected) throw recordingError;
+            console.error("The engine could not record the Worker start outcome.");
           }
-        } catch (recordingError) {
-          if (source !== "delegate" && rejected) throw recordingError;
-          console.error("The engine could not record the Worker start outcome.");
+          const failure = new DelegateDispatchFailure(
+            session.id,
+            rejected ? "start" : "start-unknown",
+            error,
+          );
+          if (source !== "worker_call") throw failure;
+          if (!rejected) throw new ToolFailure(failure.outcome.error.code, failure.message);
+          throw error;
         }
-        const failure = new DelegateDispatchFailure(
-          session.id,
-          rejected ? "start" : "start-unknown",
-          error,
-        );
-        if (source === "delegate") throw failure;
-        if (!rejected) throw new ToolFailure(failure.outcome.error.code, failure.message);
-        throw error;
       }
-    }
-    return {
-      sessionId: session.id,
-      kind: plan.kind,
-      branch,
-      model: plan.model,
-      effort: plan.effort,
-      handoff: plan.handoff,
-      queued: plan.wait !== null,
-      ...(plan.wait === null ? {} : { wait: plan.wait }),
-    };
+      if (plan.wait === null) {
+        try {
+          board.advanceIssueForSession(session.id, changeMeta);
+        } catch {
+          // The gateway accepted the run. Never report it as a failed start.
+          console.error("The engine could not advance an issue after Worker start.");
+        }
+      }
+      return {
+        sessionId: session.id,
+        kind: plan.kind,
+        branch,
+        model: plan.model,
+        effort: plan.effort,
+        handoff: plan.handoff,
+        queued: plan.wait !== null,
+        ...(plan.wait === null ? {} : { wait: plan.wait }),
+      };
+    },
   };
 }

@@ -1,5 +1,5 @@
 import {
-  Activity,
+  type Activity,
   ActorKind,
   type RoleSpec,
   type SessionState,
@@ -820,25 +820,21 @@ export class BuiltinWorkers implements WorkerGateway {
     body: ActivityBody,
     state?: SessionState,
   ): void {
-    const { board, log, ids } = this.#deps;
+    const { board, log } = this.#deps;
     const meta = this.#meta(session);
     const authorId = body.type === "prompt" ? session.callerId : session.row.workerId;
-    const activity = Activity.parse({
-      id: ids.next("acv"),
-      sessionId: session.row.id,
-      authorId,
-      ...body,
-    });
     const authorKind = ActorKind.safeParse(board.getActor(authorId)?.kind);
     const kind = body.type === "prompt" ? (authorKind.data ?? "orchestrator") : "worker";
     log.transaction(() => {
-      log.append({
-        ...meta,
-        actor: { kind, id: authorId },
-        trust: body.type === "response" ? "external" : "relay",
-        type: "activity.created",
-        payload: { ...activity },
-      });
+      board.addActivity(
+        { sessionId: session.row.id, authorId, ...body },
+        {
+          ...meta,
+          actor: { kind, id: authorId },
+          trust: body.type === "response" ? "external" : "relay",
+        },
+        "flat",
+      );
       if (state !== undefined) board.setSessionState(session.row.id, state, meta);
     });
   }

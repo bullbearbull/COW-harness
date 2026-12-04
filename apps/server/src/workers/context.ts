@@ -60,7 +60,11 @@ export function workerPrompt(
     attr("report-items", parsed?.reportItems?.join("\n"));
   const status = board.getStatus(issue.projectId, issue.statusId)?.name ?? issue.statusId;
   const source =
-    session.trigger === "delegate" || session.trigger === "issue" ? "issue" : "comment";
+    session.trigger === "delegate" ||
+    session.trigger === "issue" ||
+    (session.trigger === "mention" && session.directiveCommentId === null)
+      ? "issue"
+      : "comment";
   const comment =
     session.directiveCommentId === null ? undefined : board.getComment(session.directiveCommentId);
   const author = comment === undefined ? undefined : board.getActor(comment.authorId)?.kind;

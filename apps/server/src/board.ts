@@ -16,6 +16,7 @@ import {
 } from "@cow-harness/protocol";
 import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
+import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
@@ -337,6 +338,7 @@ export class Board extends BoardData {
         .returning()
         .get();
       this.#event("issue.created", project.id, meta, { issue: issueView(row, project.key) });
+      if (meta.actor.kind === "worker") this.recordWorkerMentions(row, null, row.description, meta);
       return row;
     });
   }
@@ -468,8 +470,26 @@ export class Board extends BoardData {
         ...(row.parentId === null ? {} : { parentId: row.parentId }),
         body: row.body,
       });
+      if (meta.actor.kind === "worker") this.recordWorkerMentions(issue, row.id, row.body, meta);
       return row;
     });
+  }
+
+  private recordWorkerMentions(
+    issue: IssueRow,
+    commentId: string | null,
+    body: string,
+    meta: ChangeMeta,
+  ) {
+    const project = this.getProject(issue.projectId);
+    if (project === undefined || this.getActor(meta.actor.id)?.kind !== "worker") return;
+    const actors = mentionedActors(this, project, body);
+    this.recordMentions(
+      issue.id,
+      commentId,
+      actors.map(({ id }) => id),
+      meta,
+    );
   }
 
   getComment(id: string): CommentRow | undefined {
@@ -603,6 +623,29 @@ export class Board extends BoardData {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
   }
 
+  /** A read projection, not a terminal transition or a lease release. */
+  sessionView(row: SessionRow): SessionRow {
+    const lastActivity = Date.parse(row.lastActivityAt ?? row.updatedAt);
+    return row.state === "active" && this.#clock.now() - lastActivity >= 30 * 60_000
+      ? { ...row, state: "stale" }
+      : row;
+  }
+
+  /** Dispatch success and a first real Worker activity can both establish that work started. */
+  advanceIssueForSession(sessionId: string, meta: ChangeMeta): void {
+    this.#log.transaction(() => {
+      const session = this.getSession(sessionId);
+      if (session === undefined || session.state === "canceled" || session.state === "error")
+        return;
+      const issue = this.getIssue(session.issueId);
+      if (issue === undefined) return;
+      const status = this.getStatus(issue.projectId, issue.statusId);
+      if (status?.type !== "backlog" && status?.type !== "unstarted") return;
+      const started = this.statusOfType(issue.projectId, "started", issue.teamId ?? undefined);
+      if (started !== undefined) this.updateIssue(issue.id, { statusId: started.id }, meta);
+    });
+  }
+
   /** Retry only a confirmed start refusal or the latest prompt's confirmed refusal. */
   canRetryIssueDelegate(issue: IssueRow, workerId: string): boolean {
     const latest = this.#db
@@ -675,6 +718,7 @@ export class Board extends BoardData {
         .set({ state, updatedAt: this.#clock.iso() })
         .where(eq(t.agentSession.id, id))
         .run();
+      if (before.state === "pending" && state === "active") this.advanceIssueForSession(id, meta);
       this.#event("session.updated", meta.projectId, meta, {
         sessionId: id,
         issueId: before.issueId,
@@ -848,6 +892,25 @@ export class Board extends BoardData {
     this.#db
       .insert(t.idempotency)
       .values({ actorId, tool, key, inputHash, result, createdAt: this.#clock.iso() })
+      .run();
+  }
+
+  completeIdempotent(
+    actorId: string,
+    tool: string,
+    key: string,
+    result: Record<string, unknown>,
+  ): void {
+    this.#db
+      .update(t.idempotency)
+      .set({ result })
+      .where(
+        and(
+          eq(t.idempotency.actorId, actorId),
+          eq(t.idempotency.tool, tool),
+          eq(t.idempotency.key, key),
+        ),
+      )
       .run();
   }
 
