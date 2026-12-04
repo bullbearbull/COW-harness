@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { generateText, jsonSchema, type ToolSet, tool } from "ai";
+import { generateText, jsonSchema, streamText, type ToolSet, tool } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { ADAPTERS } from "../src/models/adapters.js";
@@ -246,22 +246,83 @@ describe("model configuration", () => {
     expect(String(startupError)).not.toContain(FIXTURE_AUTH);
   });
 
-  it("reports only the missing environment variable name at startup", async () => {
+  it.each([
+    "not a JSON object",
+    JSON.stringify({
+      fixture: { adapter: "anthropic", modelId: "fixture", apiKeyEnv: "bad/name" },
+    }),
+    JSON.stringify({
+      fixture: { adapter: "anthropic", modelId: "fixture", apiKeyEnv: "COW_OWNER_TOKEN" },
+    }),
+  ])("still rejects invalid catalog configuration before startup: %s", async (value) => {
     vi.resetModules();
     vi.stubEnv("COW_DATABASE", ":memory:");
     vi.stubEnv("COW_OWNER_TOKEN", randomUUID());
     vi.stubEnv("COW_COORDINATOR_MODEL", "fixture");
-    vi.stubEnv(AUTH_ENV, undefined);
-    vi.stubEnv(
-      "COW_MODELS",
-      JSON.stringify({
-        fixture: { adapter: "anthropic", modelId: "fixture", apiKeyEnv: AUTH_ENV },
-      }),
-    );
+    vi.stubEnv("COW_MODELS", value);
     await expect(import("../src/main.js")).rejects.toThrow(
-      `Model "fixture" needs the environment variable ${AUTH_ENV}.`,
+      "COW_MODELS must be a valid JSON object",
     );
   });
+
+  it.each([
+    { adapter: "anthropic", modelId: "fixture" },
+    { adapter: "llamacpp", modelId: "fixture", apiKeyEnv: AUTH_ENV },
+    {
+      adapter: "openai-compatible",
+      modelId: "fixture",
+      apiKeyEnv: AUTH_ENV,
+      baseURL: "https://models.example.test/v1",
+    },
+  ])(
+    "marks missing credentials unavailable and refuses model calls without a fetch: $adapter",
+    async (input) => {
+      const request = vi.fn<typeof fetch>();
+      const models = modelCatalog(
+        { fixture: ModelConfig.parse(input) },
+        { env: { [AUTH_ENV]: "  " }, fetch: request },
+      );
+      const connector = new ModelConnector(models, new ManualClock("2000-01-01T00:00:00Z"));
+      expect(connector.isAvailable("fixture")).toBe(false);
+      expect(connector.list()).toMatchObject([
+        { available: false, unavailableReason: "missing_api_key" },
+      ]);
+      const generate = vi.fn<typeof generateText<ToolSet>>();
+      const record = vi.fn();
+      const message = "The model provider key is not configured.";
+      await expect(
+        connector.run({
+          role: "worker",
+          model: "fixture",
+          effort: null,
+          system: "Test.",
+          prompt: "Reply.",
+          tools: {},
+          maxSteps: 1,
+          workerGenerate: generate,
+          record,
+        }),
+      ).rejects.toThrow(message);
+      expect(generate).not.toHaveBeenCalled();
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({ errorKind: "auth", error: expect.stringContaining(message) }),
+      );
+      const model = models.fixture?.model;
+      if (model === undefined) throw new Error("Missing test model.");
+      await expect(generateText({ model, prompt: "Reply." })).rejects.toThrow(message);
+      const onError = vi.fn();
+      const stream = streamText({ model, prompt: "Reply.", onError });
+      // The AI SDK delivers the original stream failure via onError; the text
+      // promise only signals that no output was produced.
+      await expect(stream.text).rejects.toThrow("No output generated");
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          error: expect.objectContaining({ message: expect.stringContaining(message) }),
+        }),
+      );
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["COW_OWNER_TOKEN", "COW_RUNNER_TOKEN", "cow_owner_token"])(
     "rejects internal credential variable %s before reading it",
@@ -401,6 +462,84 @@ describe("credential transport", () => {
 });
 
 describe("model discovery failure", () => {
+  it("keeps the inherited Anthropic credential on its normalized official origin", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(new URL(request.url).origin).toBe("https://api.anthropic.com");
+      expect(request.headers.get("authorization")).toBe(`Bearer ${FIXTURE_AUTH}`);
+      expect(request.redirect).toBe("error");
+      return Response.json({ data: [{ id: "fixture-discovered" }] });
+    });
+    for (const base of [undefined, "https://API.ANTHROPIC.COM:443/v1"]) {
+      await expect(
+        discoverModels("anthropic", base, { fetch, env: { ANTHROPIC_API_KEY: FIXTURE_AUTH } }),
+      ).resolves.toEqual(["fixture-discovered"]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    "https://models.example.test/v1",
+    "https://api.anthropic.com:8443/v1",
+    "https://api.anthropic.com.example.test/v1",
+    "http://127.0.0.1:19999/v1",
+  ])("never passes the default Anthropic key to %s", async (base) => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(
+      discoverModels("anthropic", base, { fetch, env: { ANTHROPIC_API_KEY: FIXTURE_AUTH } }),
+    ).rejects.toMatchObject({ error: { code: "forbidden", message: /explicit provider key/ } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("uses only explicit credentials for a custom Anthropic discovery origin", async () => {
+    const base = "https://models.example.test/v1";
+    const explicit = randomUUID();
+    const env = { ANTHROPIC_API_KEY: FIXTURE_AUTH, [AUTH_ENV]: explicit };
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(new URL(request.url).origin).toBe(new URL(base).origin);
+      expect(request.headers.get("authorization")).toBe(`Bearer ${explicit}`);
+      expect(request.redirect).toBe("error");
+      return Response.json({ data: [{ id: "fixture-discovered" }] });
+    });
+    for (const options of [{ apiKey: explicit }, { apiKeyEnv: AUTH_ENV }]) {
+      await expect(discoverModels("anthropic", base, { ...options, fetch, env })).resolves.toEqual([
+        "fixture-discovered",
+      ]);
+    }
+    await expect(
+      discoverModels("anthropic", base, { apiKeyEnv: "UNSET_FIXTURE_KEY", fetch, env }),
+    ).rejects.toMatchObject({ error: { code: "forbidden" } });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects missing configured keys before discovery without transport fallback", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const error = {
+      code: "forbidden",
+      message: expect.stringContaining("provider key is not configured"),
+    };
+    await expect(discoverModels("anthropic", undefined, { fetch, env: {} })).rejects.toMatchObject({
+      error,
+    });
+    await expect(
+      discoverModels("llamacpp", undefined, {
+        fetch,
+        apiKeyEnv: AUTH_ENV,
+        env: { [AUTH_ENV]: "  " },
+      }),
+    ).rejects.toMatchObject({ error });
+    await expect(
+      discoverModels("llamacpp", undefined, {
+        fetch,
+        apiKeyEnv: AUTH_ENV,
+        env: {},
+        apiKey: FIXTURE_AUTH,
+      }),
+    ).rejects.toMatchObject({ error });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("reports only the host for upstream errors and invalid data", async () => {
     const url = "https://models.example.test:8080/proxy/v1";
     const error = {

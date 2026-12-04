@@ -59,9 +59,14 @@ export function effectKey(scope: string, ...parts: string[]): string {
   return `${scope}:${createHash("sha256").update(canonicalJson(parts)).digest("hex")}`;
 }
 
-export function effectClaim(board: Board, key: string, details: unknown) {
+export function effectClaim(
+  board: Board,
+  key: string,
+  details: unknown,
+  repository?: Parameters<Board["claimExternal"]>[2],
+) {
   const hash = createHash("sha256").update(canonicalJson(details)).digest("hex");
-  const result = board.claimExternal(key, hash);
+  const result = board.claimExternal(key, hash, repository);
   if (result.fresh) return null;
   if (result.inputHash !== hash)
     throw new ToolFailure("conflict", "The operation was already requested with different data.");

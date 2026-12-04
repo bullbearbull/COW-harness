@@ -356,6 +356,10 @@ UPDATE worker_finish SET checkpoints_pending = 1
   WHERE session_id IN (SELECT id FROM agent_session WHERE finalized_at IS NOT NULL);
 `,
   `
+ALTER TABLE external_effect ADD COLUMN project_id TEXT REFERENCES project(id);
+CREATE INDEX external_effect_pending_project ON external_effect(project_id) WHERE result IS NULL;
+`,
+  `
 ALTER TABLE agent_session ADD COLUMN last_activity_at TEXT;
 
 WITH activity_times AS (

@@ -5,9 +5,10 @@ import {
   MergeNoEffectError,
 } from "../../../packages/repo-host/src/errors.js";
 import type { ExternalMessenger } from "../src/ports.js";
-import { effectKey } from "../src/repositories/tools.js";
+import { effectClaim, effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import type { ToolCall } from "../src/tools/runner.js";
+import { createHandlers } from "../src/tools/handlers.js";
+import { type ToolCall, ToolRunner } from "../src/tools/runner.js";
 import {
   coordinatorCall,
   fails,
@@ -207,6 +208,36 @@ describe("decision cards", () => {
     });
     expect(mutation).not.toHaveBeenCalled();
     expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+  });
+
+  it("does not claim or dispatch an approved action if the repository changed during live checks", async () => {
+    const s = setup();
+    try {
+      const { call } = await openThread(s);
+      const decisionId = await mergeCard(s, call);
+      s.engine.answerDecision(decisionId, s.ownerId, 0);
+      const mutation = vi.spyOn(s.repo, "mergePullRequest");
+      const { board } = s.engine;
+      const old = board.getProject(s.projectId);
+      if (old === undefined) throw new Error("project missing");
+      vi.spyOn(s.repo, "pullRequestHead").mockImplementationOnce(async () => {
+        // Simulate an already-stale connection at claim time. The real settings
+        // endpoint itself rejects changes during this approved decision.
+        vi.spyOn(board, "getProject").mockReturnValue({
+          ...old,
+          settings: { ...old.settings, repo: "acme/new" },
+        });
+        return "a".repeat(40);
+      });
+      expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+        code: "forbidden",
+        message: expect.stringContaining("current repository connection"),
+      });
+      expect(mutation).not.toHaveBeenCalled();
+      expect(board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+    } finally {
+      s.engine.close();
+    }
   });
 
   it("releases only a pre-send branch-deletion refusal and can retry the same card", async () => {
@@ -462,14 +493,104 @@ describe("decision cards", () => {
     expect(message?.body?.text).toContain("Check results are unavailable");
   });
 
+  it("retries the same approved revision after a definite pre-write conflict clears", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    await s.engine.idle();
+
+    const merge = vi
+      .spyOn(s.repo, "mergePullRequest")
+      .mockRejectedValueOnce(
+        new MergeNoEffectError("conflict", "The pull request has merge conflicts.", true),
+      );
+    const reconcile = vi.spyOn(s.repo, "pullRequestMergeResult");
+    const refused = await fails(s, call, "decision_execute", { decisionId });
+    expect(refused).toMatchObject({ code: "conflict", retryable: true });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      executedAt: null,
+      execution: { ok: false, outcome: "no_effect" },
+    });
+    expect(s.engine.log.list({ types: ["decision.no_effect"] })[0]?.line.payload).toMatchObject({
+      outcome: "no_effect",
+    });
+
+    expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject({
+      executed: true,
+      mergeSha: "b".repeat(40),
+    });
+    expect(s.repo.merged).toEqual([
+      { repo: REPO, pr: 1, headSha: "a".repeat(40), method: "squash" },
+    ]);
+    expect(merge).toHaveBeenCalledTimes(2);
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(0);
+  });
+
+  it("uses replacement review if the head moves after a confirmed pre-write refusal", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    await s.engine.idle();
+    const merge = vi
+      .spyOn(s.repo, "mergePullRequest")
+      .mockRejectedValueOnce(
+        new MergeNoEffectError("conflict", "The pull request has merge conflicts.", true),
+      );
+    const reconcile = vi.spyOn(s.repo, "pullRequestMergeResult");
+
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
+    const moved = "c".repeat(40);
+    s.repo.heads.set(`${REPO}#1`, moved);
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "withdrawn",
+      execution: {
+        ok: false,
+        outcome: "no_effect",
+        detail: { reason: "head_changed", currentHeadSha: moved },
+      },
+    });
+    expect(merge).toHaveBeenCalledOnce();
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(1);
+    await s.engine.idle();
+  });
+
+  it("does not trust stale-head wording without an adapter no-effect outcome", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    await s.engine.idle();
+    const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+      s.repo.heads.set(`${REPO}#1`, "c".repeat(40));
+      throw new ToolFailure("conflict", "The pull request head changed; nothing was merged.");
+    });
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      executedAt: null,
+      execution: { ok: false, outcome: "result_unknown" },
+    });
+    expect(merge).toHaveBeenCalledOnce();
+    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(0);
+  });
+
   it("preserves an ambiguous merge record instead of asking to repeat a potentially landed action", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const decisionId = await mergeCard(s, call);
     s.engine.answerDecision(decisionId, s.ownerId, 0);
     await s.engine.idle();
-    vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
-      s.repo.heads.set(`${REPO}#1`, "c".repeat(40));
+    const moved = "c".repeat(40);
+    const mergeSha = "d".repeat(40);
+    const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+      s.repo.heads.set(`${REPO}#1`, moved);
       throw new ToolFailure("conflict", "The merge landed, but its record could not be finalized.");
     });
     expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("conflict");
@@ -481,11 +602,200 @@ describe("decision cards", () => {
         detail: {
           message: expect.stringContaining("Reconcile"),
           adapterMessage: "The merge landed, but its record could not be finalized.",
+          reason: "merge_outcome_unknown",
         },
       },
     });
-    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(0);
+
+    const status = vi.spyOn(s.repo, "pullRequestMergeResult");
+    const diff = vi.spyOn(s.repo, "pullRequestDiff");
+    const unknown = await fails(s, call, "decision_execute", { decisionId });
+    expect(unknown).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("requires confirmation"),
+    });
+    expect(status).toHaveBeenCalledExactlyOnceWith(REPO, 1);
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      executedAt: null,
+    });
+
+    status.mockResolvedValueOnce({ mergedHeadSha: null, mergeSha });
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("could not be verified"),
+    });
+    status.mockResolvedValueOnce({ mergedHeadSha: moved, mergeSha });
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("different revision"),
+    });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      executedAt: null,
+      execution: { ok: false, outcome: "result_unknown" },
+    });
+    expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(0);
+    expect(
+      s.engine.log.list({ types: ["message.thread.message", "message.decision.close"] }),
+    ).toHaveLength(0);
+
+    const approved = "a".repeat(40);
+    status.mockResolvedValueOnce({ mergedHeadSha: approved, mergeSha });
+    expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject({
+      executed: true,
+      type: "pr.merge",
+      mergeSha,
+      reconciled: true,
+      mergedHeadSha: approved,
+    });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { ok: true, detail: { mergeSha, reconciled: true } },
+    });
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(diff).not.toHaveBeenCalled();
+    expect(
+      s.engine.log.list({ types: ["message.thread.message", "message.decision.close"] }),
+    ).toHaveLength(0);
+    expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+    await s.engine.idle();
   });
+
+  it("reconciles a durable merge claim without redispatching when execution was not recorded", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const key = effectKey("decision", decisionId);
+    const headSha = "a".repeat(40);
+    const mergeSha = "d".repeat(40);
+    const action = { type: "pr.merge", repo: REPO, pr: 1, headSha, method: "squash" };
+    expect(effectClaim(s.engine.board, key, action)).toBeNull();
+
+    const merge = vi.spyOn(s.repo, "mergePullRequest");
+    const movedHead = vi.spyOn(s.repo, "pullRequestHead");
+    const evidence = vi.spyOn(s.repo, "pullRequestMergeResult");
+    const review = await s.engine.mergeReview(decisionId, s.ownerId);
+    expect(review).toMatchObject({ reconciliationRequired: true, mergeable: false });
+    movedHead.mockClear();
+
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    expect(s.engine.board.getDecision(decisionId)?.execution).toBeNull();
+    expect(s.engine.board.getExternal(key)?.result).toBeNull();
+
+    evidence.mockResolvedValueOnce({ mergeSha, mergedHeadSha: headSha });
+    const result = { mergeSha, reconciled: true, mergedHeadSha: headSha };
+    expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject(result);
+    expect(s.engine.board.getExternal(key)?.result).toEqual(result);
+    expect(s.engine.board.getDecision(decisionId)?.execution).toMatchObject({
+      ok: true,
+      detail: result,
+    });
+    expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+    expect(merge).not.toHaveBeenCalled();
+    expect(movedHead).not.toHaveBeenCalled();
+  });
+
+  it.each(["ambiguous", "no_effect", "success"] as const)(
+    "preserves reconciled success and the claim after a late %s merge response",
+    async (outcome) => {
+      const s = setup();
+      const { call } = await openThread(s);
+      const decisionId = await mergeCard(s, call);
+      s.engine.answerDecision(decisionId, s.ownerId, 0);
+      await s.engine.idle();
+
+      let refuseOriginal: (error: Error) => void = () => {};
+      let resolveOriginal: (result: { sha: string }) => void = () => {};
+      const response = new Promise<{ sha: string }>((resolve, reject) => {
+        resolveOriginal = resolve;
+        refuseOriginal = reject;
+      });
+      let markStarted = () => {};
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+        markStarted();
+        return response;
+      });
+      const queriedHead = vi.spyOn(s.repo, "pullRequestHead");
+      const mergeSha = "d".repeat(40);
+      const mergedHeadSha = "a".repeat(40);
+      const result = { mergeSha, reconciled: true, mergedHeadSha };
+      vi.spyOn(s.repo, "pullRequestMergeResult").mockResolvedValueOnce({ mergeSha, mergedHeadSha });
+
+      // Independent runners do not share their in-memory per-agent queue,
+      // but reconcile and write the same durable decision and outside effect.
+      const concurrent = new ToolRunner(
+        s.engine.log,
+        s.engine.board,
+        createHandlers({
+          log: s.engine.log,
+          board: s.engine.board,
+          messages: s.engine.messages,
+          assignments: s.engine.assignments,
+          ids: s.engine.ids,
+          systemActorId: s.engine.system.id,
+          workers: s.workers,
+          repo: s.repo,
+        }),
+      );
+      const original = s.engine.tools.run(
+        call,
+        "decision_execute",
+        { decisionId },
+        "tool_original",
+      );
+      const key = effectKey("decision", decisionId);
+      const late =
+        outcome === "no_effect"
+          ? new MergeNoEffectError("conflict", "The branch changed.", false, "head_changed")
+          : new ToolFailure("timeout", "The merge response was lost.");
+      try {
+        await started;
+        expect(s.engine.board.getExternal(key)?.result).toBeNull();
+        const reconciled = await concurrent.run(
+          call,
+          "decision_execute",
+          { decisionId },
+          "tool_reconcile",
+        );
+        expect(reconciled).toMatchObject({ ok: true, data: result });
+        const decision = s.engine.board.getDecision(decisionId);
+        const claim = s.engine.board.getExternal(key);
+        expect(decision).toMatchObject({
+          executedAt: expect.any(String),
+          execution: { ok: true, detail: result },
+        });
+        expect(claim?.result).toEqual(result);
+
+        s.clock.advance(1_000);
+        if (outcome === "success") resolveOriginal({ sha: mergeSha });
+        else refuseOriginal(late);
+        const settled = await original;
+        expect(s.engine.board.getDecision(decisionId)).toEqual(decision);
+        expect(s.engine.board.getExternal(key)).toEqual(claim);
+        expect(settled).toEqual(reconciled);
+        expect(s.engine.log.list({ types: ["decision.executed"] })).toHaveLength(1);
+        expect(
+          s.engine.log.list({
+            types: ["decision.no_effect", "decision.result_unknown", "message.decision.close"],
+          }),
+        ).toHaveLength(0);
+        expect(merge).toHaveBeenCalledOnce();
+        expect(queriedHead).toHaveBeenCalledOnce();
+      } finally {
+        refuseOriginal(late);
+        await original;
+        s.engine.close();
+      }
+    },
+  );
 
   it("retries the same approved card only when the host certifies no change occurred", async () => {
     const s = setup();

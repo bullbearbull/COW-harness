@@ -6,7 +6,7 @@ import { ManualClock } from "../src/clock.js";
 import { ADAPTERS } from "../src/models/adapters.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { discoverModels } from "../src/models/discover.js";
-import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { ModelConfig, modelCatalog, providerCredentialStatus } from "../src/models/providers.js";
 import { setup } from "./helpers.js";
 
 const MODEL = "fixture-sglang";
@@ -262,6 +262,45 @@ describe("optional local serving credentials", () => {
       expect(await result.json()).toMatchObject({
         models: [
           { name: "active", local: true, available: false, unavailableReason: "missing_api_key" },
+        ],
+      });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("reports first-run readiness from keyless SGLang without making missing-key models available", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const configs = {
+      keyless: ModelConfig.parse({ adapter: "sglang", modelId: MODEL }),
+      keyed: ModelConfig.parse({ adapter: "sglang", modelId: MODEL, apiKeyEnv: KEY_ENV }),
+    };
+    const s = setup({
+      models: modelCatalog(configs, { env: {}, fetch }),
+      defaults: { coordinator: "keyless", orchestrator: "keyed" },
+    });
+    try {
+      const api = createApi(s.engine, {
+        tokens: [{ token: FIXTURE_KEY, personId: s.ownerId }],
+        setup: { credentialStatus: () => providerCredentialStatus(configs, {}) },
+      });
+      const headers = { Authorization: `Bearer ${FIXTURE_KEY}` };
+      const status = await api.request(`/api/setup/status?projectId=${s.projectId}`, { headers });
+      expect(status.status).toBe(200);
+      expect(await status.json()).toMatchObject({
+        steps: { repository: true, providers: true, assignments: false },
+        repositoryDeferred: true,
+        nextStep: "assignments",
+        providers: [{ envName: KEY_ENV, present: false }],
+      });
+
+      const result = await api.request(`/api/projects/${s.projectId}/models`, { headers });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        models: [
+          { name: "keyed", adapter: "sglang", local: true, available: false },
+          { name: "keyless", adapter: "sglang", local: true, available: true },
         ],
       });
       expect(fetch).not.toHaveBeenCalled();

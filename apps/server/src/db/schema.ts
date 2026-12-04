@@ -303,6 +303,7 @@ export const memory = sqliteTable("memory", {
 
 /** Durable dispatch claim: an uncertain outside result is never sent again. */
 export const externalEffect = sqliteTable("external_effect", {
+  projectId: text("project_id").references(() => project.id),
   key: text("key").primaryKey(),
   inputHash: text("input_hash").notNull(),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),

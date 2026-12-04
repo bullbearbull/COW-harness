@@ -17,6 +17,7 @@ import type { StoredEvent } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
 import { registerBoardApi } from "./board.js";
 import { parse, readJson } from "./input.js";
+import { registerSetupRoutes, type SetupOptions } from "./setup.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -28,6 +29,7 @@ export interface ApiOptions {
   tokens: ApiToken[];
   /** How often an idle event stream sends a keep-alive comment. */
   keepAliveMs?: number;
+  setup?: SetupOptions;
 }
 
 const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
@@ -100,6 +102,8 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     c.set("personId", personId);
     await next();
   });
+
+  registerSetupRoutes(app, engine, options.setup ?? {});
 
   app.post("/api/projects/:projectId/chat", async (c) => {
     const body = parse(TextBody, await readJson(c.req.raw));

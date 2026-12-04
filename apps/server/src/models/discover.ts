@@ -4,6 +4,7 @@ import { ToolFailure } from "../tools/errors.js";
 import {
   getAdapter,
   KEY_TRANSPORT_ERROR,
+  type ProviderAdapter,
   permitsProviderKey,
   providerBaseURL,
 } from "./adapters.js";
@@ -26,25 +27,64 @@ const MAX_PAGES = 20;
 interface DiscoverOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
-  /** Only for generic adapters. Named credentials come from the fixed environment variable. */
+  /** Only for generic adapters. Named presets use their fixed environment variable. */
   apiKey?: string;
   /** An explicitly configured key name is required even for a local preset. */
   apiKeyEnv?: string;
   env?: CredentialEnvironment;
 }
 
+function discoveryKey(
+  adapter: ProviderAdapter,
+  baseURL: string | undefined,
+  base: URL,
+  { apiKey, apiKeyEnv, env = process.env }: DiscoverOptions,
+): string | undefined {
+  if (adapter.paygo !== undefined) {
+    try {
+      validatePaygoConfig(adapter, baseURL, apiKeyEnv);
+      if (apiKey !== undefined) throw new Error();
+    } catch {
+      throw new ToolFailure(
+        "invalid_input",
+        `The ${adapter.id} preset requires its fixed API address and ${adapter.apiKeyEnv}.`,
+      );
+    }
+  }
+  // A server-wide default credential belongs to the preset's official origin.
+  // A caller that deliberately chooses another origin must supply its own key.
+  if (
+    apiKey === undefined &&
+    apiKeyEnv === undefined &&
+    adapter.apiKeyEnv !== undefined &&
+    base.origin !== providerBaseURL(adapter.defaultBaseURL)?.origin
+  ) {
+    throw new ToolFailure("forbidden", "An explicit provider key is required for this API origin.");
+  }
+  const keyEnv = apiKeyEnv ?? adapter.apiKeyEnv;
+  if (keyEnv !== undefined) {
+    const error = credentialEnvError(keyEnv);
+    if (error !== undefined) throw new ToolFailure("invalid_input", error);
+  }
+  // Explicit environment credentials cannot silently fall back to a supplied
+  // raw key or to unauthenticated discovery.
+  const key =
+    apiKeyEnv !== undefined || apiKey === undefined
+      ? readModelKey(keyEnv, env)
+      : apiKey.trim() || undefined;
+  if ((!adapter.local || keyEnv !== undefined || apiKey !== undefined) && key === undefined) {
+    throw new ToolFailure("forbidden", MISSING_PROVIDER_KEY);
+  }
+  return key;
+}
+
 /** List model IDs from documented discovery endpoints; never infer an API URL. */
 export async function discoverModels(
   adapterId: string,
   baseURL: string | undefined,
-  {
-    fetch: request = fetch,
-    timeoutMs = 5000,
-    apiKey,
-    apiKeyEnv,
-    env = process.env,
-  }: DiscoverOptions = {},
+  options: DiscoverOptions = {},
 ): Promise<string[]> {
+  const { fetch: request = fetch, timeoutMs = 5000 } = options;
   const adapter = getAdapter(adapterId);
   const base = providerBaseURL(baseURL ?? adapter?.defaultBaseURL);
   const unavailable = () =>
@@ -53,30 +93,7 @@ export async function discoverModels(
   if (adapter.modelsPath === null)
     throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
 
-  let key = apiKey;
-  if (adapter.paygo !== undefined) {
-    try {
-      validatePaygoConfig(adapter, baseURL, apiKeyEnv);
-      if (key !== undefined) throw new Error();
-    } catch {
-      throw new ToolFailure(
-        "invalid_input",
-        `The ${adapter.id} preset requires its fixed API address and ${adapter.apiKeyEnv}.`,
-      );
-    }
-    const keyEnv = adapter.apiKeyEnv;
-    key = readModelKey(keyEnv, env);
-    if (!key)
-      throw new ToolFailure(
-        "invalid_input",
-        `The ${adapter.id} preset needs the environment variable ${keyEnv}.`,
-      );
-  } else if (apiKeyEnv !== undefined) {
-    const error = credentialEnvError(apiKeyEnv);
-    if (error !== undefined) throw new ToolFailure("invalid_input", error);
-    key = readModelKey(apiKeyEnv, env);
-    if (key === undefined) throw new ToolFailure("forbidden", MISSING_PROVIDER_KEY);
-  }
+  const key = discoveryKey(adapter, baseURL, base, options);
   const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
   if (endpoint === null) throw unavailable();
   if (key !== undefined && !permitsProviderKey(endpoint))

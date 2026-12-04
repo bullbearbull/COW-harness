@@ -1,8 +1,9 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
+import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
 import { isLoopbackHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
-import type { WorktreeStatus } from "./workspaces.js";
+import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
 
 export interface RunnerClientOptions {
   baseUrl: string;
@@ -10,6 +11,13 @@ export interface RunnerClientOptions {
   timeoutMs?: number;
   allowPrivateNetwork?: boolean;
   fetch?: typeof globalThis.fetch;
+}
+
+export interface WorkspaceRemoval {
+  generationChecked?: true;
+  issueDirectoryMissing?: true;
+  /** Omitted if no candidates were skipped. */
+  skippedOutsideWorkspace?: number;
 }
 
 export interface RunnerToolCall {
@@ -41,6 +49,60 @@ const errorCodes = new Set<string>([
   "timeout",
   "upstream",
 ]);
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function populated(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function commitId(value: unknown): boolean {
+  return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value);
+}
+
+function pathBody(body: unknown): boolean {
+  return record(body) && populated(body.path);
+}
+
+function preparedBody(body: unknown): boolean {
+  return (
+    record(body) &&
+    populated(body.path) &&
+    commitId(body.head) &&
+    typeof body.created === "boolean" &&
+    isGeneration(body.generation)
+  );
+}
+
+const changeKinds = new Set(["modified", "added", "deleted", "renamed", "untracked", "conflicted"]);
+
+function statusBody(body: unknown): boolean {
+  return (
+    record(body) &&
+    (body.branch === null || populated(body.branch)) &&
+    commitId(body.head) &&
+    typeof body.clean === "boolean" &&
+    (!Object.hasOwn(body, "generation") || isGeneration(body.generation)) &&
+    (!Object.hasOwn(body, "sessionId") ||
+      (isGeneration(body.generation) && isRunnerSessionId(body.sessionId))) &&
+    (!Object.hasOwn(body, "prepareComplete") ||
+      (isGeneration(body.generation) && typeof body.prepareComplete === "boolean")) &&
+    Array.isArray(body.changed) &&
+    body.changed.every(
+      (item) =>
+        record(item) &&
+        populated(item.path) &&
+        typeof item.kind === "string" &&
+        changeKinds.has(item.kind),
+    )
+  );
+}
+
+function emptyBody(body: unknown): boolean {
+  return record(body) && Object.keys(body).length === 0;
+}
 
 function errorFrom(body: unknown): RunnerError | undefined {
   if (typeof body !== "object" || body === null || !("error" in body)) return undefined;
@@ -117,8 +179,8 @@ export class RunnerClient {
   private async request<T>(
     route: string,
     access: Access,
-    input?: object,
-    validResult?: (body: unknown) => boolean,
+    input: object | undefined,
+    validResult: (body: unknown) => boolean,
   ): Promise<T> {
     const signal = AbortSignal.timeout(this.timeoutMs);
     const options: RequestInit = { signal, redirect: "error" };
@@ -179,39 +241,79 @@ export class RunnerClient {
     }
     if (!response.ok) {
       const failure = errorFrom(body);
+      if (
+        (route === GUARDED_PREPARE || route === GUARDED_REMOVE) &&
+        response.status === 404 &&
+        failure?.error.code === "not_found" &&
+        failure.error.message === "The route does not exist."
+      )
+        throw new RunnerError(
+          "upstream",
+          "The runner does not support this workspace operation; no mutation was made.",
+        );
       if (failure?.error.code === "timeout") throw timeout();
       throw failure ?? invalidResponse();
     }
-    if (validResult !== undefined && !validResult(body)) throw invalidResponse();
+    if (!validResult(body)) throw invalidResponse();
     return body as T;
   }
 
   health() {
-    return this.request<{ ok: true }>("/v1/health", "read");
-  }
-
-  ensureRepo(issueId: string, objectFormat: "sha1" | "sha256") {
-    return this.request<{ path: string }>("/v1/repos/ensure", "write", { issueId, objectFormat });
-  }
-
-  prepare(input: { issueId: string; branch: string; start: string }) {
-    return this.request<{ path: string; head: string; created: boolean }>(
-      "/v1/workspaces/prepare",
-      "write",
-      input,
+    return this.request<{ ok: true; workspaceGenerations?: boolean }>(
+      "/v1/health",
+      "read",
+      undefined,
+      (body) =>
+        record(body) &&
+        body.ok === true &&
+        (!Object.hasOwn(body, "workspaceGenerations") ||
+          typeof body.workspaceGenerations === "boolean"),
     );
   }
 
+  private async requireGenerationSupport(): Promise<void> {
+    if ((await this.health()).workspaceGenerations !== true) {
+      throw new RunnerError(
+        "upstream",
+        "The runner does not advertise workspace generation support; no mutation was sent.",
+      );
+    }
+  }
+
+  ensureRepo(issueId: string, objectFormat: "sha1" | "sha256") {
+    return this.request<{ path: string }>(
+      "/v1/repos/ensure",
+      "write",
+      { issueId, objectFormat },
+      pathBody,
+    );
+  }
+
+  async prepare(input: { issueId: string; sessionId: string; branch: string; start: string }) {
+    await this.requireGenerationSupport();
+    return this.request<PreparedWorktree>(GUARDED_PREPARE, "write", input, preparedBody);
+  }
+
   status(issueId: string) {
-    return this.request<WorktreeStatus>("/v1/workspaces/status", "read", { issueId });
+    return this.request<WorkspaceStatus>("/v1/workspaces/status", "read", { issueId }, statusBody);
   }
 
   discard(issueId: string) {
-    return this.request<{ paths: string[] }>("/v1/workspaces/discard", "write", { issueId });
+    return this.request<{ paths: string[] }>(
+      "/v1/workspaces/discard",
+      "write",
+      { issueId },
+      (body) => record(body) && Array.isArray(body.paths) && body.paths.every(populated),
+    );
   }
 
   reset(issueId: string, sha: string) {
-    return this.request<Record<string, never>>("/v1/workspaces/reset", "write", { issueId, sha });
+    return this.request<Record<string, never>>(
+      "/v1/workspaces/reset",
+      "write",
+      { issueId, sha },
+      emptyBody,
+    );
   }
 
   commitsSince(issueId: string, base: string) {
@@ -222,15 +324,62 @@ export class RunnerClient {
         issueId,
         base,
       },
+      (body) =>
+        record(body) &&
+        Array.isArray(body.commits) &&
+        body.commits.every(
+          (item) => record(item) && commitId(item.sha) && typeof item.subject === "string",
+        ),
     );
   }
 
-  remove(issueId: string) {
-    return this.request<Record<string, never>>("/v1/workspaces/remove", "write", { issueId });
+  async remove(
+    issueId: string,
+    generation?: string,
+    sessionId?: string,
+  ): Promise<WorkspaceRemoval> {
+    await this.requireGenerationSupport();
+    const result = await this.request<WorkspaceRemoval>(
+      generation === undefined ? "/v1/workspaces/remove" : GUARDED_REMOVE,
+      "write",
+      { issueId, generation, sessionId },
+      (body) => {
+        if (!record(body)) return false;
+        if (
+          body.skippedOutsideWorkspace !== undefined &&
+          (typeof body.skippedOutsideWorkspace !== "number" ||
+            !Number.isSafeInteger(body.skippedOutsideWorkspace) ||
+            body.skippedOutsideWorkspace < 0)
+        )
+          return false;
+        if (generation === undefined) {
+          return Object.keys(body).every((key) => key === "skippedOutsideWorkspace");
+        }
+        return (
+          (body.generationChecked === true && body.issueDirectoryMissing === undefined) ||
+          (body.issueDirectoryMissing === true && body.generationChecked === undefined)
+        );
+      },
+    );
+    if (result.skippedOutsideWorkspace !== undefined && result.skippedOutsideWorkspace > 0) {
+      console.warn(
+        `Workspace removal skipped ${result.skippedOutsideWorkspace} outside-workspace process candidate(s) without verifying their environment.`,
+      );
+    }
+    return result;
   }
 
   stopAll(sessionId: string, issueId: string) {
-    return this.request<{ stopped: number }>("/v1/sessions/stop", "write", { sessionId, issueId });
+    return this.request<{ stopped: number }>(
+      "/v1/sessions/stop",
+      "write",
+      { sessionId, issueId },
+      (body) =>
+        record(body) &&
+        typeof body.stopped === "number" &&
+        Number.isSafeInteger(body.stopped) &&
+        body.stopped >= 0,
+    );
   }
 
   call<T = unknown>({ tool, ...input }: RunnerToolCall) {
@@ -238,12 +387,7 @@ export class RunnerClient {
       `/v1/tools/${encodeURIComponent(tool)}`,
       readOnlyTools.has(tool) ? "read" : "write",
       input,
-      (body) =>
-        typeof body === "object" &&
-        body !== null &&
-        !Array.isArray(body) &&
-        Object.hasOwn(body, "result") &&
-        Object.keys(body).length === 1,
+      (body) => record(body) && Object.hasOwn(body, "result") && Object.keys(body).length === 1,
     );
   }
 }

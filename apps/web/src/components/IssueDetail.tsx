@@ -1,8 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { BoardClient, BoardLink, BoardSession } from "../api/board";
+import type { BoardRevision } from "../api/board-events";
 import { useBoardPages, useBoardRead } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
-import { DecisionCard } from "./DecisionCard";
+import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 
 interface IssueProps {
@@ -11,14 +12,16 @@ interface IssueProps {
   id: string;
 }
 
-export function IssueDetail({
-  api,
-  revision,
-  id,
-  commentId,
-}: IssueProps & { commentId?: string | undefined }) {
+interface IssueDetailProps {
+  api: BoardClient;
+  revisionFor: BoardRevision;
+  id: string;
+  commentId?: string | undefined;
+}
+
+export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProps) {
   const load = useCallback((signal: AbortSignal) => api.getIssue(id, signal), [api, id]);
-  const read = useBoardRead(load, revision);
+  const read = useBoardRead(load, revisionFor(`issue:${id}`));
   const issue = read.data;
 
   return (
@@ -33,9 +36,19 @@ export function IssueDetail({
             <h3>Description</h3>
             <p className="board-content">{issue.description || "No description."}</p>
           </section>
-          <IssueComments api={api} revision={revision} id={id} commentId={commentId} />
-          <IssueSessions api={api} revision={revision} id={id} />
-          <IssueLinks api={api} revision={revision} id={id} />
+          <IssueComments
+            api={api}
+            revision={revisionFor(`comments:${id}`)}
+            id={id}
+            commentId={commentId}
+          />
+          <IssueSessions
+            api={api}
+            revision={revisionFor(`sessions:${id}`)}
+            id={id}
+            revisionFor={revisionFor}
+          />
+          <IssueLinks api={api} revision={revisionFor(`links:${id}`)} id={id} />
           <section aria-label="Decisions in this issue’s thread">
             <h3>Decisions in this issue’s thread</h3>
             {issue.threadId === null ? (
@@ -44,7 +57,7 @@ export function IssueDetail({
               <ThreadDecisions
                 key={issue.threadId}
                 api={api}
-                revision={revision}
+                revision={revisionFor(`decisions:${issue.threadId}`)}
                 id={issue.threadId}
               />
             )}
@@ -65,25 +78,39 @@ function IssueComments({
     (cursor: string | undefined, signal: AbortSignal) => api.listComments(id, cursor, signal),
     [api, id],
   );
-  const comments = useBoardPages(
-    load,
-    revision,
-    commentId === undefined ? {} : { seek: commentId },
-  );
+  const [savedId, setSavedId] = useState<string>();
+  const targetId = savedId ?? commentId;
+  const target = useRef<HTMLLIElement | null>(null);
+  const focused = useRef<string | undefined>(undefined);
+  const comments = useBoardPages(load, revision, targetId === undefined ? {} : { seek: targetId });
+  const found = targetId !== undefined && comments.data?.rows.some(({ id }) => id === targetId);
+  useEffect(() => {
+    if (!found || focused.current === targetId || target.current === null) return;
+    focused.current = targetId;
+    target.current.scrollIntoView?.({ block: "nearest" });
+    target.current.focus({ preventScroll: true });
+  }, [found, targetId]);
   return (
     <section aria-label="Comments">
       <h3>Comments</h3>
       <BoardReadStatus read={comments} label="comments" />
       {comments.data?.rows.length === 0 && <p>No comments yet.</p>}
-      {commentId !== undefined &&
-        comments.data &&
-        !comments.data.rows.some((entry) => entry.id === commentId) && (
-          <p>The mentioned comment is no longer available.</p>
-        )}
+      {targetId !== undefined && !comments.loading && comments.data && !found && (
+        <p>
+          {savedId === undefined
+            ? "The mentioned comment is no longer available."
+            : "The saved comment is not in the current list."}
+        </p>
+      )}
       <ol className="messages">
         {comments.data?.rows.map((comment) => (
-          <li key={comment.id}>
+          <li
+            key={comment.id}
+            ref={comment.id === targetId ? target : undefined}
+            tabIndex={comment.id === targetId ? -1 : undefined}
+          >
             {comment.id === commentId && <strong>Mentioned comment. </strong>}
+            {comment.id === savedId && <strong>Saved comment. </strong>}
             <time dateTime={comment.createdAt}>{comment.createdAt}</time>
             {comment.parentId !== null && <span> (Reply)</span>}
             {comment.editedAt !== null && <span> (Edited)</span>}
@@ -94,16 +121,29 @@ function IssueComments({
       <LoadMore read={comments} label="comments" />
       <MessageForm
         label="Issue comment"
-        onSend={async (text) => {
-          await api.postComment(id, text);
-          comments.reload();
+        useSubmissionKey
+        onSend={async (text, key) => {
+          const { comment } = await api.postComment(id, text, key);
+          if (typeof comment.id !== "string" || comment.id === "")
+            throw new Error("Missing receipt.");
+          if (comment.id === targetId) {
+            setSavedId(comment.id);
+            comments.reload();
+          } else {
+            setSavedId(comment.id);
+          }
         }}
       />
     </section>
   );
 }
 
-function IssueSessions({ api, revision, id }: IssueProps) {
+function IssueSessions({
+  api,
+  revision,
+  id,
+  revisionFor,
+}: IssueProps & { revisionFor: BoardRevision }) {
   const load = useCallback(
     (cursor: string | undefined, signal: AbortSignal) => api.listSessions(id, cursor, signal),
     [api, id],
@@ -117,7 +157,11 @@ function IssueSessions({ api, revision, id }: IssueProps) {
       <ol className="board-issues">
         {sessions.data?.rows.map((session) => (
           <li key={session.id}>
-            <SessionActivity api={api} revision={revision} session={session} />
+            <SessionActivity
+              api={api}
+              revision={revisionFor(`activities:${session.id}`)}
+              session={session}
+            />
           </li>
         ))}
       </ol>
@@ -243,11 +287,13 @@ function ThreadDecisions({ api, revision, id }: IssueProps) {
       <BoardReadStatus read={thread} label="decisions" />
       {thread.data?.decisions.length === 0 && <p>No decisions in this thread.</p>}
       {thread.data?.decisions.map((decision) => (
-        <DecisionCard
+        <WorkspaceDecisionCard
           key={decision.id}
+          api={api}
           decision={decision}
+          threadId={id}
+          revision={revision}
           stale={thread.error !== undefined}
-          onChoose={(index) => api.answerDecision(decision.id, index)}
           onAccepted={thread.reload}
         />
       ))}
