@@ -1,0 +1,427 @@
+import { readFileSync } from "node:fs";
+import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { errorCode, RunnerError } from "./errors.js";
+import { isInside } from "./paths.js";
+
+export interface LinuxProcess {
+  pid: number;
+  ppid: number;
+  pgrp: number;
+  state: string;
+  start: string;
+}
+
+function fromStat(pid: number, line: string): LinuxProcess | undefined {
+  // comm is parenthesised and may itself contain spaces and parentheses.
+  const end = line.lastIndexOf(")");
+  if (end === -1) return undefined;
+  const fields = line.slice(end + 2).split(" ");
+  const [state, ppid, pgrp] = fields;
+  const start = fields[19];
+  if (!state || !start || !ppid || !pgrp) return undefined;
+  return { pid, ppid: Number(ppid), pgrp: Number(pgrp), state, start };
+}
+
+export function currentStat(pid: number): LinuxProcess | undefined {
+  try {
+    return fromStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+async function processTable(): Promise<Map<number, LinuxProcess>> {
+  const table = new Map<number, LinuxProcess>();
+  for (const name of await readdir("/proc")) {
+    if (!/^\d+$/u.test(name)) continue;
+    const pid = Number(name);
+    try {
+      const item = fromStat(pid, await readFile(`/proc/${pid}/stat`, "utf8"));
+      if (item) table.set(pid, item);
+    } catch {
+      // A process can exit or become inaccessible while walking /proc.
+    }
+  }
+  return table;
+}
+
+export function stillRunning(item: LinuxProcess) {
+  return item.state !== "Z" && item.state !== "X";
+}
+
+function protectedPids(table: Map<number, LinuxProcess>) {
+  const ids = new Set([1, process.pid]);
+  let next = table.get(process.pid)?.ppid ?? process.ppid;
+  while (next > 0 && !ids.has(next)) {
+    ids.add(next);
+    next = table.get(next)?.ppid ?? 0;
+  }
+  return ids;
+}
+
+function signal(target: number, value: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(target, value);
+    return true;
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ESRCH") return false;
+    if (value === 0 && code === "EPERM") return true;
+    throw new RunnerError("upstream", "A process of the session could not be stopped.");
+  }
+}
+
+async function sessionMarker(pid: number): Promise<string | undefined> {
+  try {
+    const env = await readFile(`/proc/${pid}/environ`, "utf8");
+    return env
+      .split("\0")
+      .find((part) => part.startsWith("COW_SESSION="))
+      ?.slice(12);
+  } catch {
+    return undefined;
+  }
+}
+
+type DirectoryIdentity = { dev: bigint; ino: bigint };
+
+function sameDirectory(a: DirectoryIdentity, b: DirectoryIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** An ambiguous procfs suffix is only meaningful after checking the inode. */
+export async function matchesWorkspaceDirectory(
+  worktree: string,
+  observed: string,
+  identity: DirectoryIdentity,
+  lookup: (candidate: string) => Promise<DirectoryIdentity>,
+): Promise<boolean> {
+  if (!path.isAbsolute(observed)) return false;
+  const suffix = " (deleted)";
+  const candidates = observed.endsWith(suffix)
+    ? [observed, observed.slice(0, -suffix.length)]
+    : [observed];
+  for (const candidate of candidates) {
+    if (!isInside(worktree, candidate)) continue;
+    try {
+      if (sameDirectory(await lookup(candidate), identity)) return true;
+    } catch {
+      // No live entry by this name; do not infer identity from the suffix.
+    }
+  }
+  return false;
+}
+
+async function cwdInside(pid: number, worktree: string | undefined) {
+  if (!worktree) return false;
+  const procCwd = `/proc/${pid}/cwd`;
+  try {
+    const cwd = await readlink(procCwd);
+    const identity = await stat(procCwd, { bigint: true });
+    return await matchesWorkspaceDirectory(worktree, cwd, identity, (candidate) =>
+      stat(candidate, { bigint: true }),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function matchesSessionOrCwd(
+  sessionId: string,
+  marker: string | undefined,
+  cwdMatches: () => Promise<boolean>,
+): Promise<boolean> {
+  return marker === undefined ? cwdMatches() : marker === sessionId;
+}
+
+interface Selection {
+  pids: number[];
+  groups: number[];
+  starts: Map<number, string>;
+}
+
+export function retainProcessIdentities(
+  confirmed: Map<number, string>,
+  discovered: ReadonlyMap<number, string>,
+  read: (pid: number) => LinuxProcess | undefined,
+): LinuxProcess[] {
+  for (const [pid, start] of discovered) confirmed.set(pid, start);
+  const live: LinuxProcess[] = [];
+  for (const [pid, start] of confirmed) {
+    const item = read(pid);
+    if (item !== undefined && item.start === start && stillRunning(item)) live.push(item);
+    else confirmed.delete(pid);
+  }
+  return live;
+}
+
+/** Once a process group is signaled, skips same-group PIDs in this delivery. */
+export function sendLinuxSelection(
+  selected: readonly LinuxProcess[],
+  groups: ReadonlySet<number>,
+  read: (pid: number) => LinuxProcess | undefined,
+  deliver: (target: number) => boolean,
+): number[] {
+  const sentGroups = new Set<number>();
+  for (const group of groups) {
+    if (
+      selected.some((entry) => {
+        const current = read(entry.pid);
+        return current?.start === entry.start && current.pgrp === group && stillRunning(current);
+      }) &&
+      deliver(-group)
+    )
+      sentGroups.add(group);
+  }
+  const stopped: number[] = [];
+  for (const entry of selected) {
+    const current = read(entry.pid);
+    if (current?.start !== entry.start || !stillRunning(current)) continue;
+    if (sentGroups.has(current.pgrp) || deliver(entry.pid)) stopped.push(entry.pid);
+  }
+  return stopped;
+}
+
+/** An unreadable original leader never authorizes group-wide delivery. */
+export function hasVerifiedGroupLeader(
+  start: string | undefined,
+  leader: LinuxProcess | undefined,
+) {
+  return start !== undefined && (leader === undefined || leader.start === start);
+}
+
+interface Admission {
+  closed: boolean;
+  cleaning: Promise<{ stopped: number }> | undefined;
+}
+
+export function checkSessionId(sessionId: string): void {
+  if (!sessionId.trim() || sessionId.includes("\0")) {
+    throw new RunnerError("invalid_input", "The session ID is invalid.");
+  }
+}
+
+export class ProcessTracker {
+  private readonly tracked = new Map<string, Map<number, string | undefined>>();
+  private readonly admissions = new Map<string, Admission>();
+
+  /** Validate again immediately before synchronous spawn/track. */
+  commandAdmission(sessionId: string): () => void {
+    checkSessionId(sessionId);
+    const admission = this.admissions.get(sessionId) ?? { closed: false, cleaning: undefined };
+    this.admissions.set(sessionId, admission);
+    const check = () => {
+      if (admission.closed || this.admissions.get(sessionId) !== admission) {
+        throw new RunnerError("conflict", "The session is stopping its commands.");
+      }
+    };
+    check();
+    return check;
+  }
+
+  track(sessionId: string, pgid: number): void {
+    checkSessionId(sessionId);
+    if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) {
+      throw new RunnerError("invalid_input", "The session process group is invalid.");
+    }
+    const groups = this.tracked.get(sessionId) ?? new Map<number, string | undefined>();
+    groups.set(pgid, process.platform === "linux" ? currentStat(pgid)?.start : undefined);
+    this.tracked.set(sessionId, groups);
+  }
+
+  async signalTrackedGroup(sessionId: string, pgid: number, value: NodeJS.Signals | 0) {
+    const original = this.tracked.get(sessionId);
+    if (!original?.has(pgid)) return false;
+    if (process.platform !== "linux") {
+      return signal(process.platform === "win32" ? pgid : -pgid, value);
+    }
+
+    const table = await processTable();
+    const start = original.get(pgid);
+    const leader = table.get(pgid);
+    if (leader && start !== undefined && !hasVerifiedGroupLeader(start, leader)) return false;
+    const protectedIds = protectedPids(table);
+    if ([...protectedIds].some((pid) => table.get(pid)?.pgrp === pgid)) return false;
+    const live = [...table.values()].filter((item) => item.pgrp === pgid && stillRunning(item));
+    if (hasVerifiedGroupLeader(start, leader)) return live.length > 0 && signal(-pgid, value);
+
+    // With no original leader identity, require individual session evidence
+    // and recheck each PID before delivery instead of signaling the group.
+    const selected: LinuxProcess[] = [];
+    for (const item of live) {
+      if (!protectedIds.has(item.pid) && (await sessionMarker(item.pid)) === sessionId)
+        selected.push(item);
+    }
+    return (
+      sendLinuxSelection(selected, new Set(), currentStat, (pid) => signal(pid, value)).length > 0
+    );
+  }
+
+  private async find(sessionId: string, worktree: string): Promise<Selection> {
+    const tracked = this.tracked.get(sessionId) ?? new Map<number, string | undefined>();
+    if (process.platform !== "linux") {
+      // Other platforms have no /proc fallback; only tracked groups are observable.
+      const groups = [...tracked.keys()].filter((gid) =>
+        signal(process.platform === "win32" ? gid : -gid, 0),
+      );
+      return { pids: groups, groups, starts: new Map() };
+    }
+
+    if (!path.isAbsolute(worktree) || path.parse(worktree).root === worktree) {
+      throw new RunnerError("invalid_input", "An isolated workspace path is required.");
+    }
+    let resolved: string | undefined;
+    try {
+      resolved = await realpath(worktree);
+      if (path.parse(resolved).root === resolved) {
+        throw new RunnerError("forbidden", "A filesystem root is not a workspace.");
+      }
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
+    const table = await processTable();
+    const protect = protectedPids(table);
+    const forbiddenGroups = new Set(
+      [...protect].map((pid) => table.get(pid)?.pgrp).filter((gid) => gid !== undefined),
+    );
+    const candidateGroups = new Set<number>();
+    for (const [gid, original] of tracked) {
+      const leader = table.get(gid);
+      if (!forbiddenGroups.has(gid) && hasVerifiedGroupLeader(original, leader)) {
+        candidateGroups.add(gid);
+      }
+    }
+
+    const otherGroups = new Set<number>();
+    for (const [session, identities] of this.tracked) {
+      if (session === sessionId) continue;
+      for (const [group, original] of identities) {
+        const leader = table.get(group);
+        if (!leader || original === undefined || leader.start === original) otherGroups.add(group);
+      }
+    }
+    const pids: number[] = [];
+    const groups = new Set<number>();
+    const starts = new Map<number, string>();
+    for (const item of table.values()) {
+      if (protect.has(item.pid) || otherGroups.has(item.pgrp) || !stillRunning(item)) continue;
+      if (candidateGroups.has(item.pgrp)) {
+        groups.add(item.pgrp);
+      } else {
+        const marker = await sessionMarker(item.pid);
+        // The fallback for unmarked children is only safe in the issue's
+        // isolated, exclusively owned worktree. A known different owner wins.
+        if (!(await matchesSessionOrCwd(sessionId, marker, () => cwdInside(item.pid, resolved))))
+          continue;
+      }
+      // Do not select a different process that reused this PID during the scan.
+      if (currentStat(item.pid)?.start !== item.start) continue;
+      pids.push(item.pid);
+      starts.set(item.pid, item.start);
+    }
+    return { pids: pids.sort((a, b) => a - b), groups: [...groups], starts };
+  }
+
+  async alive(sessionId: string, worktree: string): Promise<number[]> {
+    return (await this.find(sessionId, worktree)).pids;
+  }
+
+  async stopAll(
+    sessionId: string,
+    worktree: string,
+    options: { graceMs?: number } = {},
+  ): Promise<{ stopped: number }> {
+    checkSessionId(sessionId);
+    const grace = options.graceMs ?? 5000;
+    if (!Number.isSafeInteger(grace) || grace < 0) {
+      throw new RunnerError("invalid_input", "The process grace period is invalid.");
+    }
+    const admission = this.admissions.get(sessionId) ?? { closed: false, cleaning: undefined };
+    if (admission.cleaning !== undefined) return admission.cleaning;
+    this.admissions.set(sessionId, admission);
+    admission.closed = true;
+    admission.cleaning = this.stopProcesses(sessionId, worktree, grace);
+    try {
+      const result = await admission.cleaning;
+      // Old admissions stay closed. An explicitly new command after successful
+      // cleanup gets a new generation; workspace reuse must prevent those calls.
+      this.admissions.delete(sessionId);
+      return result;
+    } finally {
+      admission.cleaning = undefined;
+    }
+  }
+
+  private async stopProcesses(
+    sessionId: string,
+    worktree: string,
+    grace: number,
+  ): Promise<{ stopped: number }> {
+    const stopped = new Set<number>();
+    const terms = new Set<string>();
+    const signaledGroups = new Set<number>();
+    const confirmed = new Map<number, string>();
+    const observe = async () => {
+      const found = await this.find(sessionId, worktree);
+      const live = retainProcessIdentities(confirmed, found.starts, currentStat);
+      return {
+        ...found,
+        live,
+        count: process.platform === "linux" ? live.length : found.pids.length,
+      };
+    };
+    const send = (found: Awaited<ReturnType<typeof observe>>, value: NodeJS.Signals) => {
+      if (process.platform !== "linux") {
+        for (const gid of found.groups) {
+          if (value === "SIGTERM" && signaledGroups.has(gid)) continue;
+          if (signal(process.platform === "win32" ? gid : -gid, value)) {
+            if (value === "SIGTERM") signaledGroups.add(gid);
+            stopped.add(gid);
+          }
+        }
+        return;
+      }
+      const identity = (item: LinuxProcess) => `${item.pid}:${item.start}`;
+      const selected = found.live.filter(
+        (item) => value !== "SIGTERM" || !terms.has(identity(item)),
+      );
+      const groups = new Set(
+        found.groups.filter((gid) => value !== "SIGTERM" || !signaledGroups.has(gid)),
+      );
+      const sent = sendLinuxSelection(selected, groups, currentStat, (target) => {
+        const delivered = signal(target, value);
+        if (delivered && target < 0 && value === "SIGTERM") signaledGroups.add(-target);
+        return delivered;
+      });
+      for (const item of selected) {
+        if (sent.includes(item.pid)) {
+          stopped.add(item.pid);
+          if (value === "SIGTERM") terms.add(identity(item));
+        }
+      }
+    };
+
+    let found = await observe();
+    const deadline = Date.now() + grace;
+    while (found.count > 0) {
+      send(found, "SIGTERM");
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(100, remaining));
+      found = await observe();
+    }
+    if (found.count > 0) {
+      send(found, "SIGKILL");
+      // Recheck retained identities as well as newly discovered processes.
+      await delay(100);
+      found = await observe();
+      if (found.count > 0) {
+        throw new RunnerError("upstream", "Some processes of the session did not stop.");
+      }
+    }
+    this.tracked.delete(sessionId);
+    return { stopped: stopped.size };
+  }
+}
