@@ -47,7 +47,7 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
-import { recoverInterruptedDispatches } from "./workers/unstarted.js";
+import { recoverInterruptedDispatches, recoverLostReadRuntimes } from "./workers/unstarted.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -147,6 +147,7 @@ export class Engine {
             systemActorId: this.system.id,
             git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
           });
+    recoverLostReadRuntimes(this.board, this.log, this.system.id);
     recoverInterruptedDispatches(this.board, this.log, this.system.id);
     this.#recovery =
       finish?.recover().catch(() => {

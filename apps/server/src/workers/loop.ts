@@ -175,6 +175,11 @@ export class BuiltinWorkers implements WorkerGateway {
       acceptingPrompts: true,
       repairing: false,
     };
+    if (!row.writes) {
+      // This evidence belongs to the in-process Worker, even if a gateway
+      // wrapper (for example the read-only runner binding) delegates to it.
+      this.#event(session, "session.read_runtime_owned", {});
+    }
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
     this.#startTurn(session, true);

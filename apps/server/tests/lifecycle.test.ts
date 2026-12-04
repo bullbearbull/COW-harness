@@ -1,9 +1,10 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
-import { Engine, type EngineOptions } from "../src/engine.js";
+import { BuiltinWorkers, Engine, type EngineOptions } from "../src/engine.js";
 import { effectKey } from "../src/repositories/tools.js";
 import { prepareWorkerCall } from "../src/tools/worker-dispatch.js";
 import {
@@ -15,6 +16,7 @@ import {
   openThread,
   scriptedModel,
   setup,
+  testRole,
 } from "./helpers.js";
 
 const dirs: string[] = [];
@@ -23,6 +25,7 @@ const open: Engine[] = [];
 afterEach(async () => {
   for (const engine of open.splice(0)) engine.close();
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -31,7 +34,7 @@ function close(engine: Engine) {
   engine.close();
 }
 
-async function durable() {
+async function durable(readModel?: MockLanguageModelV4) {
   const dir = await mkdtemp(join(tmpdir(), "cow-lifecycle-"));
   dirs.push(dir);
   const model = scriptedModel([]).model;
@@ -40,7 +43,12 @@ async function durable() {
   const clock = new ManualClock("2026-12-04T06:00:00Z");
   const options: EngineOptions = {
     databasePath: join(dir, "cow.sqlite"),
-    models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+    models: {
+      coordinator: { model },
+      orchestrator: { model },
+      "test-model": { model },
+      ...(readModel === undefined ? {} : { "read-model": { model: readModel } }),
+    },
     defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
     workers: worker,
     repo,
@@ -49,7 +57,7 @@ async function durable() {
   };
   const state = setup(options);
   open.push(state.engine);
-  return { ...state, options, worker, repo, model };
+  return { ...state, options, worker, repo, model, clock };
 }
 
 describe("worker lifecycle recovery", () => {
@@ -105,6 +113,119 @@ describe("worker lifecycle recovery", () => {
     open.push(later);
     await later.idle();
     expect(later.log.list({ types: ["session.unstarted_released"] })).toHaveLength(1);
+  });
+
+  it("recovers only builtin-owned pending and active read Workers, then reserves fresh sessions", async () => {
+    vi.useFakeTimers();
+    const waiting = new Promise<never>(() => {});
+    const readScript = scriptedModel([
+      {
+        text: JSON.stringify({
+          status: "needs_input",
+          summary: "Need a choice.",
+          questions: ["Which tab?"],
+        }),
+      },
+    ]).model;
+    let turns = 0;
+    const model = new MockLanguageModelV4({
+      provider: "test",
+      modelId: "read-test",
+      doGenerate: (input) => (++turns === 1 ? readScript.doGenerate(input) : waiting),
+    });
+    const f = await durable(model);
+    const { call } = await openThread(f);
+    await f.engine.idle();
+    const role = f.engine.addWorker(
+      testRole("explore", {
+        defaultModel: "read-model",
+        limits: { ...testRole("explore").limits, maxConcurrent: 5 },
+      }),
+    );
+    const issue = () => ok(f, call, "issue_save", { title: "Read-only fixture" });
+    const addSession = async (state: "pending" | "active") => {
+      const parent = await issue();
+      return f.engine.board.createSession(
+        {
+          issueId: String(parent.id),
+          workerId: role.id,
+          roleId: "explore",
+          model: "read-model",
+          effort: "medium",
+          writes: false,
+          branch: null,
+          state,
+          trigger: "worker_call",
+          directiveCommentId: null,
+        },
+        { actor: call.agent, threadId: call.threadId, trust: "relay" },
+      );
+    };
+    const pending = await addSession("pending");
+    const active = await addSession("pending");
+    const realQueue = await addSession("pending");
+    const external = await addSession("active");
+    const workspace = {
+      prepare: vi.fn(async (input: { sessionId: string }) =>
+        input.sessionId === pending.id ? waiting : { head: "a".repeat(40) },
+      ),
+      discardPreparation: vi.fn(async () => {}),
+      call: vi.fn(async () => {}),
+      stopAll: vi.fn(async () => ({ stopped: 0 })),
+    };
+    const builtin = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace,
+    });
+    for (const row of [pending, active])
+      await builtin.start({
+        sessionId: row.id,
+        issueId: row.issueId,
+        workerId: role.id,
+        role: "explore",
+        model: "read-model",
+        effort: "medium",
+        directive: "Read a fixture.",
+        branch: null,
+        baseRef: "main",
+      });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.engine.board.getSession(pending.id)?.state).toBe("pending");
+    expect(f.engine.board.getSession(active.id)?.state).toBe("awaitingInput");
+    await builtin.prompt(active.id, "Use the first tab.");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.engine.board.getSession(active.id)?.state).toBe("active");
+    close(f.engine);
+    f.clock.advance(1_000);
+    const next = new Engine(f.options);
+    open.push(next);
+    await next.idle();
+    expect(next.board.getSession(pending.id)?.state).toBe("error");
+    expect(next.board.getSession(active.id)?.state).toBe("error");
+    expect(next.board.getSession(realQueue.id)?.state).toBe("pending");
+    expect(next.board.getSession(external.id)?.state).toBe("active");
+    expect(
+      next.log.list({ types: ["session.read_runtime_lost"] }).map(({ line }) => line.payload),
+    ).toEqual([
+      expect.objectContaining({ sessionId: pending.id, previousState: "pending" }),
+      expect.objectContaining({ sessionId: active.id, previousState: "active" }),
+    ]);
+    expect(workspace.stopAll).not.toHaveBeenCalled();
+    for (const row of [pending, active]) {
+      const fresh = await ok({ ...f, engine: next }, call, "worker_call", {
+        issueId: row.issueId,
+        role: "explore",
+        directive: "Try the read again.",
+        reason: "Resume work.",
+      });
+      expect(fresh).toMatchObject({ sessionId: expect.not.stringMatching(row.id), kind: "open" });
+    }
+    expect(f.worker.started).toHaveLength(2);
+    expect(f.worker.prompted).toHaveLength(0);
   });
 
   it("keeps an ambiguous dispatch lease after crash and refuses an unverified cancellation", async () => {

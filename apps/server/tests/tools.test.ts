@@ -712,6 +712,7 @@ describe("decision cards", () => {
           board: s.engine.board,
           messages: s.engine.messages,
           assignments: s.engine.assignments,
+          modelAvailable: (name) => s.engine.connector.available(name),
           ids: s.engine.ids,
           systemActorId: s.engine.system.id,
           workers: s.workers,
