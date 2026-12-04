@@ -1,0 +1,206 @@
+import type { Activity } from "@cow-harness/protocol";
+import { ApiClient, projectPath } from "./client";
+
+/** An opaque server token; current issue lists may still return a JSON number. */
+export type Cursor = string | number;
+export interface BoardPage<Row, C extends Cursor> {
+  rows: Row[];
+  nextCursor: C | null;
+}
+
+export interface BoardStatus {
+  id: string;
+  teamId: string;
+  name: string;
+  type: string;
+  position: number;
+}
+
+export interface BoardTeam {
+  id: string;
+  key: string;
+  name: string;
+  statuses: BoardStatus[];
+}
+
+export interface BoardLabel {
+  id: string;
+  teamId: string;
+  name: string;
+  color: string;
+}
+
+export interface BoardIssue {
+  id: string;
+  teamId: string | null;
+  key: string;
+  title: string;
+  description: string;
+  statusId: string;
+  threadId: string | null;
+}
+
+interface BoardIssueResponse {
+  issue: BoardIssue;
+}
+
+interface DispatchError {
+  code: "upstream" | "timeout" | "not_found";
+  message: string;
+}
+
+export type BoardDispatch =
+  | { status: "started" | "prompted" | "pending"; sessionId: string }
+  /** The gateway confirmed it rejected the operation. */
+  | { status: "failed"; sessionId: string; error: DispatchError }
+  /** Delivery was inconclusive. It must not be treated as a rejection or retried automatically. */
+  | { status: "unknown"; sessionId: string; error: DispatchError };
+
+/** Issue create/update only. Reading the issue or writing comments never returns dispatch. */
+export interface BoardIssueWriteResponse extends BoardIssueResponse {
+  dispatch?: BoardDispatch;
+}
+
+export interface BoardComment {
+  id: string;
+  parentId: string | null;
+  authorId: string;
+  body: string;
+  createdAt: string;
+  editedAt: string | null;
+}
+
+export interface BoardSession {
+  id: string;
+  roleId: string;
+  model: string | null;
+  effort: string | null;
+  state: string;
+  createdAt: string;
+}
+
+export type BoardActivity = Activity;
+
+export interface BoardLink {
+  id: string;
+  kind: "pull_request" | "url";
+  url: string;
+  relation: "closes" | "contributes" | "links";
+  externalState: Record<string, unknown> | null;
+}
+
+export interface BoardMention {
+  id: string;
+  issueId: string;
+  commentId: string | null;
+  createdAt: string;
+}
+
+interface IssueFilters {
+  teamId?: string;
+  labelIds?: readonly string[];
+}
+
+function issuePath(id: string) {
+  return `/api/issues/${encodeURIComponent(id)}`;
+}
+
+/** The project board API uses the same authenticated transport as chat and threads. */
+export class BoardClient extends ApiClient {
+  listTeams(cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardTeam, string, "teams">(
+      `${projectPath(this.connection)}/teams`,
+      "teams",
+      cursor,
+      signal,
+    );
+  }
+
+  listLabels(teamId: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardLabel, string, "labels">(
+      `/api/teams/${encodeURIComponent(teamId)}/labels`,
+      "labels",
+      cursor,
+      signal,
+    );
+  }
+
+  listIssues({ teamId, labelIds }: IssueFilters, cursor?: Cursor, signal?: AbortSignal) {
+    const query = new URLSearchParams();
+    if (teamId !== undefined) query.set("teamId", teamId);
+    for (const labelId of labelIds ?? []) query.append("labelIds", labelId);
+    return this.page<BoardIssue, Cursor, "issues">(
+      `${projectPath(this.connection)}/issues`,
+      "issues",
+      cursor,
+      signal,
+      query,
+    );
+  }
+
+  async getIssue(id: string, signal?: AbortSignal) {
+    const result = await this.request<BoardIssueResponse>(issuePath(id), undefined, signal);
+    return result.issue;
+  }
+
+  listComments(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardComment, string, "comments">(
+      `${issuePath(id)}/comments`,
+      "comments",
+      cursor,
+      signal,
+    );
+  }
+
+  postComment(id: string, body: string) {
+    return this.request<{ comment: BoardComment }>(`${issuePath(id)}/comments`, { body });
+  }
+
+  listSessions(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardSession, string, "sessions">(
+      `${issuePath(id)}/sessions`,
+      "sessions",
+      cursor,
+      signal,
+    );
+  }
+
+  listActivities(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardActivity, string, "activities">(
+      `/api/sessions/${encodeURIComponent(id)}/activities`,
+      "activities",
+      cursor,
+      signal,
+    );
+  }
+
+  listLinks(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardLink, string, "links">(`${issuePath(id)}/links`, "links", cursor, signal);
+  }
+
+  listInbox(cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardMention, string, "mentions">(
+      `${projectPath(this.connection)}/inbox`,
+      "mentions",
+      cursor,
+      signal,
+    );
+  }
+
+  private async page<Row, C extends Cursor, Key extends string>(
+    path: string,
+    key: Key,
+    cursor?: C,
+    signal?: AbortSignal,
+    query = new URLSearchParams(),
+  ): Promise<BoardPage<Row, C>> {
+    if (cursor !== undefined) query.set("cursor", String(cursor));
+    const qs = query.toString();
+    const result = await this.request<Record<Key, Row[]> & { nextCursor: C | null }>(
+      qs === "" ? path : `${path}?${qs}`,
+      undefined,
+      signal,
+    );
+    return { rows: result[key], nextCursor: result.nextCursor };
+  }
+}
