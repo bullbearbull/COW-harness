@@ -98,3 +98,55 @@ textarea {
     border-right: 0;
   }
 }
+
+.board-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+
+.board-actions label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.board-actions [aria-pressed="true"] {
+  font-weight: bold;
+}
+
+.board-columns {
+  display: grid;
+  gap: 0.5rem;
+  grid-auto-columns: minmax(9rem, 1fr);
+  grid-auto-flow: column;
+  overflow-x: auto;
+  padding-bottom: 0.5rem;
+}
+
+.board-column {
+  border: 1px solid #b9b9b9;
+  min-width: 0;
+  padding: 0 0.5rem;
+}
+
+.board-issues {
+  list-style: none;
+  overflow-wrap: anywhere;
+  padding: 0;
+}
+
+.board-issues li {
+  margin: 0.5rem 0;
+}
+
+.board-issues button {
+  max-width: 100%;
+  text-align: start;
+}
+
+.board-content {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
