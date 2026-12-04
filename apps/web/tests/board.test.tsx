@@ -11,6 +11,7 @@ import type {
   BoardSession,
   BoardTeam,
 } from "../src/api/board";
+import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
@@ -100,6 +101,20 @@ const firstPrompt: BoardActivity = {
   body: "Use the configured credential <SECRET> for the draft.",
 };
 
+const approvedHead = "a".repeat(40);
+const baseHead = "b".repeat(40);
+const movedHead = "c".repeat(40);
+const secret = ["sk", "proj", "fake-test-only-key-123456789012"].join("-");
+const unlabelled = ["ghp", "TEST1234".repeat(5)].join("_");
+
+function deferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((release) => {
+    resolve = release;
+  });
+  return { promise, resolve: () => resolve() };
+}
+
 function withPage<T, C = null>(name: string, rows: T[], nextCursor: C | null = null) {
   return Response.json({ [name]: rows, nextCursor });
 }
@@ -118,6 +133,31 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     { ...firstComment, id: "comment-final", body: "A third comment." },
   ];
   let decision = { ...DECISION };
+  let review: MergeReview = {
+    decisionId: CARD,
+    pinnedHeadSha: approvedHead,
+    currentHeadSha: approvedHead,
+    baseSha: baseHead,
+    headChanged: false,
+    mergeable: true,
+    checks: [{ name: "Test suite", state: "passed" }],
+    files: [
+      {
+        path: "notes.txt",
+        status: "modified",
+        additions: 2,
+        deletions: 1,
+        patch: `@@ -1,1 +1,2 @@\n+Review the change.\n+API_KEY="${secret}"\n+Bearer ${token}\n+value("${unlabelled}")`,
+        patchTruncated: true,
+      },
+    ],
+    truncated: true,
+  };
+  let appendComment = false;
+  let loseComment = false;
+  let loseAnswer = false;
+  let holdAnswer: Promise<void> | undefined;
+  const submissions = new Map<string, BoardComment>();
   let serial = 10;
   let issueFailure = false;
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
@@ -181,8 +221,19 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     if (path === `/api/issues/${issue.id}/comments`) {
       if (init?.method === "POST") {
         const { body } = JSON.parse(String(init.body)) as { body: string };
-        const saved = { ...firstComment, id: "comment-posted", body };
-        comments.splice(0, 0, saved);
+        const key = new Headers(init.headers).get("Idempotency-Key");
+        if (!key) return new Response(null, { status: 400 });
+        let saved = submissions.get(key);
+        if (!saved) {
+          saved = { ...firstComment, id: `comment-saved-${comments.length}`, body };
+          submissions.set(key, saved);
+          if (appendComment) comments.push(saved);
+          else comments.unshift(saved);
+        }
+        if (loseComment) {
+          loseComment = false;
+          throw new TypeError("Response lost.");
+        }
         return Response.json({ comment: saved }, { status: 201 });
       }
       const cursor = query.get("cursor");
@@ -230,7 +281,13 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         "thread"
       >);
     }
+    if (path === `/api/decisions/${CARD}/merge-review`) return Response.json(review);
     if (path === `/api/decisions/${CARD}/answer` && init?.method === "POST") {
+      if (holdAnswer !== undefined) await holdAnswer;
+      if (loseAnswer) {
+        loseAnswer = false;
+        throw new TypeError("Response lost.");
+      }
       const { chosen } = JSON.parse(String(init.body)) as { chosen: number };
       decision = { ...decision, status: "answered", chosen };
       return Response.json({ messageId: eventId(9) }, { status: 201 });
@@ -250,6 +307,41 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       setup = COMPLETE_SETUP;
     },
     commentCursor,
+    appendComment() {
+      appendComment = true;
+    },
+    loseComment() {
+      loseComment = true;
+    },
+    loseAnswer() {
+      loseAnswer = true;
+    },
+    holdAnswer(answer: Promise<void>) {
+      holdAnswer = answer;
+    },
+    updateReview(patch: Partial<MergeReview>) {
+      review = { ...review, ...patch };
+    },
+    configureMergeDecision() {
+      decision = {
+        ...DECISION,
+        request: {
+          ...DECISION.request,
+          question: "Merge the reviewed change?",
+          options: [
+            { label: "Merge", consequence: "Approve this pinned revision.", executes: true },
+            { label: "Wait", consequence: "Do not merge now." },
+          ],
+          action: {
+            type: "pr.merge",
+            repo: "owner/example",
+            pr: 1,
+            headSha: approvedHead,
+            method: "squash",
+          },
+        },
+      };
+    },
     setIssueCursor(cursor: number | string) {
       issueCursor = cursor;
     },
@@ -273,7 +365,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     failIssues(fail: boolean) {
       issueFailure = fail;
     },
-    emit(type: string) {
+    emit(type: string, payload: Record<string, unknown> = { issueId: issue.id }) {
       const line: EventLogLine = {
         id: `evt_01JF3Q2A4B5C6D7E8F9G0H1J${serial++}`,
         ts: TS,
@@ -283,7 +375,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         schema: 2,
         actor: { kind: "human", id: ACTOR },
         trust: "principal",
-        payload: { issueId: issue.id },
+        payload,
       };
       stream?.enqueue(new TextEncoder().encode(streamEntry(line)));
     },
@@ -518,5 +610,210 @@ describe("web project board", () => {
     expect(chat.getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByRole("region", { name: "Project board" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Assignments" })).toBeNull();
+  });
+});
+
+describe("focused board queries and comment submission", () => {
+  async function openIssue(server: ReturnType<typeof fakeBoardServer>) {
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    await screen.findByText(firstComment.body);
+    return user;
+  }
+
+  it("seeks past the visible pages and focuses the returned saved comment", async () => {
+    const server = fakeBoardServer();
+    server.appendComment();
+    const user = await openIssue(server);
+    expect(screen.queryByText("A third comment.")).toBeNull();
+    await user.type(screen.getByLabelText("Issue comment"), "Added after the visible pages.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    const saved = await screen.findByText("Added after the visible pages.");
+    expect(saved.closest("li")).toBe(document.activeElement);
+    expect(screen.getByText("Saved comment.")).toBeTruthy();
+    expect(screen.getByText("A third comment.")).toBeTruthy();
+    const cursor = new URLSearchParams({ cursor: server.commentCursor("comment-final") });
+    expect(server.requests()).toContain(`/api/issues/${issue.id}/comments?${cursor}`);
+  });
+
+  it("reuses a comment key after losing the reply and uses a new key for a new submission", async () => {
+    const server = fakeBoardServer();
+    server.loseComment();
+    const user = await openIssue(server);
+    const compose = screen.getByLabelText("Issue comment");
+    await user.type(compose, "An idempotent comment.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText(/Delivery could not be confirmed/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Send again" }));
+    expect(await screen.findByText("An idempotent comment.")).toBeTruthy();
+    expect(screen.getAllByText("An idempotent comment.")).toHaveLength(1);
+    await user.type(compose, "A separate comment.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("A separate comment.")).toBeTruthy();
+    const keys = server.fetchImpl.mock.calls
+      .filter(([url, init]) => String(url).endsWith("/comments") && init?.method === "POST")
+      .map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(keys).toHaveLength(3);
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("refreshes only the issue's links and ignores comment changes to another issue", async () => {
+    const server = fakeBoardServer();
+    await openIssue(server);
+    await screen.findByText(/Stored PR state: open/);
+    await screen.findByText(/worker: active/);
+    await screen.findByText("Which outline should we use?");
+    const baseline = server.requests().length;
+    await act(async () => {
+      server.editLink("merged", "revised-tip");
+      server.emit("comment.edited", { issueId: second.id });
+      server.emit("link.state_updated", { issueId: issue.id });
+    });
+    expect(await screen.findByText(/Stored head: revised-tip/)).toBeTruthy();
+    expect(server.requests().slice(baseline)).toEqual([`/api/issues/${issue.id}/links`]);
+  });
+
+  it("refreshes issue rows without refetching the board's teams", async () => {
+    const server = fakeBoardServer();
+    await openBoard(server);
+    await screen.findByRole("button", { name: /Write the first draft/ });
+    await screen.findByRole("option", { name: "Studio team" });
+    const baseline = server.requests().length;
+    await act(async () => {
+      server.editIssue({ title: "Revised issue title" });
+      server.emit("issue.updated");
+      server.emit("comment.edited");
+    });
+    expect(await screen.findByRole("button", { name: /Revised issue title/ })).toBeTruthy();
+    expect(server.requests().slice(baseline)).toEqual([`/api/projects/${PROJECT}/issues`]);
+  });
+  it("keeps a team-filtered issue list out of a known different team's creation", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await screen.findByRole("option", { name: "Design team" });
+    await user.selectOptions(screen.getByLabelText("Team"), "team-design");
+    await screen.findByRole("option", { name: "Research" });
+    await screen.findByRole("button", { name: /Write the first draft/ });
+    const baseline = server.requests().length;
+    await act(async () => {
+      server.emit("issue.created", { issue: { id: second.id, teamId: "team-studio" } });
+      server.emit("issue.label_created", { teamId: "team-design" });
+    });
+    await waitFor(() => expect(server.requests().length).toBeGreaterThan(baseline));
+    expect(server.requests().slice(baseline)).toEqual(["/api/teams/team-design/labels"]);
+  });
+});
+
+describe("merge review from an issue", () => {
+  async function openReview(server: ReturnType<typeof fakeBoardServer>) {
+    server.configureMergeDecision();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    await user.click(await screen.findByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    await within(panel).findByText("Test suite: passed");
+    return { user, panel };
+  }
+
+  it("shows expandable pinned evidence while redacting keys and tokens", async () => {
+    const { user, panel } = await openReview(fakeBoardServer());
+    expect(within(panel).getByText(baseHead)).toBeTruthy();
+    expect(within(panel).getAllByText(approvedHead)).toHaveLength(2);
+    expect(within(panel).getByText("Card status: open")).toBeTruthy();
+    const summary = within(panel).getByText(/notes.txt/);
+    expect(summary.closest("details")?.open).toBe(false);
+    await user.click(summary);
+    expect(summary.closest("details")?.open).toBe(true);
+    expect(within(panel).getByText(/Review the change/)).toBeTruthy();
+    expect(within(panel).getByText(/Patch truncated/)).toBeTruthy();
+    expect(panel.textContent).toContain("<SECRET>");
+    expect(panel.textContent).not.toContain(secret);
+    expect(panel.textContent).not.toContain(token);
+    expect(panel.textContent).not.toContain(unlabelled);
+  });
+
+  it("locks the controls during approval and only posts the recorded card choice", async () => {
+    const server = fakeBoardServer();
+    const hold = deferred();
+    server.holdAnswer(hold.promise);
+    const { user, panel } = await openReview(server);
+    const merge = within(panel).getByRole("button", { name: "Merge" }) as HTMLButtonElement;
+    const wait = within(panel).getByRole("button", { name: "Wait" }) as HTMLButtonElement;
+    const close = within(panel).getByRole("button", { name: "Close" }) as HTMLButtonElement;
+    await user.click(merge);
+    try {
+      await waitFor(() =>
+        expect(server.requests().filter((url) => url.endsWith("/answer"))).toHaveLength(1),
+      );
+      expect(merge.disabled && wait.disabled && close.disabled).toBe(true);
+      await user.click(merge);
+      await user.click(wait);
+    } finally {
+      hold.resolve();
+    }
+    expect(
+      await within(panel).findByText(/Decision received. No merge is confirmed yet/),
+    ).toBeTruthy();
+    const writes = server.fetchImpl.mock.calls.filter(
+      ([url, init]) => String(url).includes("/decisions/") && init?.method === "POST",
+    );
+    expect(writes).toEqual([
+      [`/api/decisions/${CARD}/answer`, expect.objectContaining({ body: '{"chosen":0}' })],
+    ]);
+  });
+
+  it("stops before posting when head changed and shows the newly read revision", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    server.updateReview({ currentHeadSha: movedHead, headChanged: true, mergeable: false });
+    const merge = within(panel).getByRole("button", { name: "Merge" }) as HTMLButtonElement;
+    await user.click(merge);
+    expect(await within(panel).findByText(/Read the review again/)).toBeTruthy();
+    expect(server.requests().some((url) => url.endsWith("/answer"))).toBe(false);
+    await user.click(within(panel).getByRole("button", { name: "Refresh review" }));
+    expect(await within(panel).findByText(movedHead)).toBeTruthy();
+    expect(merge.disabled).toBe(true);
+  });
+
+  it("locks an unconfirmed choice after closing, reopening, and rereading", async () => {
+    const server = fakeBoardServer();
+    server.loseAnswer();
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByRole("button", { name: "Merge" }));
+    expect(await within(panel).findByText(/Confirmation needed/)).toBeTruthy();
+    await user.click(within(panel).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("region", { name: "Merge review" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Review merge" }));
+    const reopened = screen.getByRole("region", { name: "Merge review" });
+    expect(await within(reopened).findByText(/Confirmation needed/)).toBeTruthy();
+    await within(reopened).findByText("Test suite: passed");
+    await user.click(within(reopened).getByRole("button", { name: "Refresh review" }));
+    await user.click(within(reopened).getByRole("button", { name: "Merge" }));
+    expect(server.requests().filter((url) => url.endsWith("/answer"))).toHaveLength(1);
+  });
+
+  it("keeps a server reconciliation flag locked", async () => {
+    const server = fakeBoardServer();
+    server.updateReview({ reconciliationRequired: true, mergeable: false });
+    const { user, panel } = await openReview(server);
+    expect(await within(panel).findByText(/Confirmation needed/)).toBeTruthy();
+    await user.click(within(panel).getByRole("button", { name: "Merge" }));
+    expect(server.requests().some((url) => url.endsWith("/answer"))).toBe(false);
+  });
+
+  it("closes only the panel and sends the nonexecuting choice for Wait", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByRole("button", { name: "Close" }));
+    expect(server.requests().some((url) => url.endsWith("/answer"))).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Review merge" }));
+    const reopened = screen.getByRole("region", { name: "Merge review" });
+    await user.click(within(reopened).getByRole("button", { name: "Wait" }));
+    expect(server.fetchImpl).toHaveBeenCalledWith(
+      `/api/decisions/${CARD}/answer`,
+      expect.objectContaining({ method: "POST", body: '{"chosen":1}' }),
+    );
   });
 });

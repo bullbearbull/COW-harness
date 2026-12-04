@@ -1,5 +1,6 @@
 import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
+import { type MergeAnswerState, type MergeReview, reviewDisplayText } from "./merge-review";
 import type {
   AssignmentChangeResult,
   AssignmentRow,
@@ -42,6 +43,8 @@ type MessageReceipt = { messageId: string };
 type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: unknown } };
 
 export class ApiClient {
+  private readonly mergeAnswers = new Map<string, MergeAnswerState>();
+
   constructor(
     protected readonly connection: Connection,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
@@ -87,6 +90,50 @@ export class ApiClient {
 
   answerDecision(decisionId: string, chosen: number): Promise<MessageReceipt> {
     return this.request(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, { chosen });
+  }
+
+  getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,
+      undefined,
+      signal,
+    );
+  }
+
+  /** Persist only a delivery flag, not a credential or request, across panel changes/reloads. */
+  private mergeAnswerKey(decisionId: string): string {
+    const { baseUrl, projectId } = this.connection;
+    return `cow.merge-answer:${JSON.stringify([baseUrl, projectId, decisionId])}`;
+  }
+
+  mergeAnswerState(decisionId: string): MergeAnswerState | undefined {
+    const current = this.mergeAnswers.get(decisionId);
+    if (current !== undefined) return current;
+    try {
+      const saved = sessionStorage.getItem(this.mergeAnswerKey(decisionId));
+      if (saved === "submitted") return saved;
+      if (saved === "pending" || saved === "unconfirmed") return "unconfirmed";
+    } catch {
+      // An unavailable session store cannot remove the in-memory guard.
+    }
+    return undefined;
+  }
+
+  setMergeAnswerState(decisionId: string, state?: MergeAnswerState): void {
+    if (state === undefined) this.mergeAnswers.delete(decisionId);
+    else this.mergeAnswers.set(decisionId, state);
+    try {
+      const key = this.mergeAnswerKey(decisionId);
+      if (state === undefined) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, state);
+    } catch {
+      // Still retain the flag for the lifetime of this connection.
+    }
+  }
+
+  /** Merge evidence may contain source code or untrusted provider text. */
+  reviewText(value: string): string {
+    return reviewDisplayText(value, this.connection.token);
   }
 
   async listModels(): Promise<CatalogModel[]> {
@@ -165,10 +212,12 @@ export class ApiClient {
     body?: object,
     signal?: AbortSignal,
     method = body === undefined ? "GET" : "POST",
+    idempotencyKey?: string,
   ): Promise<T> {
     const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
     if (body !== undefined) headers.set("Content-Type", "application/json");
+    if (idempotencyKey !== undefined) headers.set("Idempotency-Key", idempotencyKey);
     const fetchImpl = this.fetchImpl;
     const response = await fetchImpl(url, {
       method,
