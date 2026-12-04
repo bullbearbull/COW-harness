@@ -11,7 +11,7 @@ interface WorkerSpec {
   id: string;                       // 예: "claude-code"
   displayName: string;
   connection: "process" | "remote" | "manual";
-  capabilities: ("code" | "review" | "research" | "docs" | "ui")[];
+  capabilities: ("code" | "review" | "research" | "docs" | "ui")[]; // "code"가 있으면 브랜치에 쓰는 Worker(02의 P2)
   branchPrefix?: string;            // 코드를 바꾸는 Worker는 필수(검토 필요, 02의 P3). 예: "claude-code/"
   limits: {
     maxRunMinutes: number;          // 한 번 실행 한도
@@ -172,7 +172,7 @@ interface ManualConfig {
 
 ## 5. 작업 공간과 브랜치
 
-- 프로세스 Worker의 브랜치마다 git worktree 하나를 둔다. git은 한 브랜치를 두 worktree에서 함께 체크아웃하지 못하므로, 같은 브랜치를 고치는 다음 세션은 새 worktree를 만들지 않고 이 worktree를 다시 쓴다. 한 이슈에서 열린 세션은 하나이고 브랜치는 이슈 하나에만 속하므로(P2), 두 세션이 한 worktree를 함께 쓰는 일은 없다.
+- 프로세스 Worker의 브랜치마다 git worktree 하나를 둔다. git은 한 브랜치를 두 worktree에서 함께 체크아웃하지 못하므로, 같은 브랜치를 고치는 다음 세션은 새 worktree를 만들지 않고 이 worktree를 다시 쓴다. 한 이슈에서 브랜치에 쓰는 열린 세션은 하나이고 브랜치는 이슈 하나에만 속하므로(P2), 두 세션이 한 worktree에 함께 쓰는 일은 없다. 브랜치에 쓰지 않는 세션(조사, 리뷰)이 그 브랜치의 코드를 봐야 하면, 엔진이 원격 head에서 분리된(detached) worktree를 따로 만들어 주고 세션이 끝나면 지운다.
 - worktree는 PR이 병합되거나 닫힐 때 지운다. PR 없이 이슈가 Done이나 Canceled로 가도 지운다.
 - 브랜치 이름은 `<branchPrefix><slug>`다. `slug`는 Orchestrator가 `worker_call`에 영어 소문자와 `-`로 넘기고, 없으면 엔진이 짧은 무작위 이름을 만든다. 게시판 이슈 키나 제목을 넣지 않는다. 엔진은 브랜치 이름을 이슈에 묶기 전에 경계 검사(P5)를 한다. 걸리면 `worker_call`을 `invalid_input`으로 거부하고 묶지 않으므로, Orchestrator는 다른 `branchSlug`로 다시 부른다. 이슈와 브랜치는 하나씩 짝을 이룬다. 이슈의 다음 호출은 같은 브랜치를 쓰고, 다른 이름을 넘기거나 다른 이슈가 쓰는 이름이면 엔진이 `conflict`로 거부한다(P2).
 - 고칠 때는 같은 Worker를 같은 브랜치로 다시 부른다. `resumeFrom`에 원격 head를 넘기고, 강제 푸시 없이 그 위에 커밋한다. 그러면 열린 PR이 그대로 갱신된다.
