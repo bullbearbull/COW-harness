@@ -1,5 +1,12 @@
 import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
+import {
+  type MergeAnswerState,
+  type MergeReview,
+  newMergeAnswerKey,
+  reviewDisplayText,
+  storedMergeAnswer,
+} from "./merge-review";
 import type {
   AssignmentChangeResult,
   AssignmentRow,
@@ -9,6 +16,7 @@ import type {
   ModelGroup,
   ProviderAccount,
 } from "./models";
+import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
 
 export interface Connection {
@@ -41,10 +49,29 @@ type MessageReceipt = { messageId: string };
 type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: unknown } };
 
 export class ApiClient {
+  private readonly mergeAnswers = new Map<string, MergeAnswerState>();
+  private readonly activeMergeAnswers = new Set<string>();
+
   constructor(
     protected readonly connection: Connection,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
+
+  setupStatus(signal?: AbortSignal): Promise<SetupStatus> {
+    return this.request(
+      `/api/setup/status?projectId=${encodeURIComponent(this.connection.projectId)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  saveOwnerName(displayName: string): Promise<{ displayName: string }> {
+    return this.request(this.projectEndpoint("/setup/owner"), { displayName }, undefined, "PUT");
+  }
+
+  saveRepository(settings: RepositorySettings): Promise<RepositorySettings> {
+    return this.request(this.projectEndpoint("/setup/repository"), settings, undefined, "PUT");
+  }
 
   postChat(text: string): Promise<MessageReceipt> {
     return this.request(`${projectPath(this.connection)}/chat`, { text });
@@ -60,16 +87,122 @@ export class ApiClient {
     return result.threads;
   }
 
-  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
-    return this.request(`/api/threads/${encodeURIComponent(threadId)}`, undefined, signal);
+  getThread(threadId: string, signal?: AbortSignal, cache?: RequestCache): Promise<ThreadDetail> {
+    return this.request(
+      `/api/threads/${encodeURIComponent(threadId)}`,
+      undefined,
+      signal,
+      "GET",
+      undefined,
+      cache,
+    );
   }
 
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, { text });
   }
 
-  answerDecision(decisionId: string, chosen: number): Promise<MessageReceipt> {
-    return this.request(`/api/decisions/${encodeURIComponent(decisionId)}/answer`, { chosen });
+  answerDecision(
+    decisionId: string,
+    chosen: number,
+    idempotencyKey?: string,
+  ): Promise<MessageReceipt> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/answer`,
+      { chosen },
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
+  }
+
+  getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,
+      undefined,
+      signal,
+    );
+  }
+
+  /** Persist attempt metadata but never credentials, review text, or an answer body. */
+  private mergeAnswerKey(decisionId: string): string {
+    const { baseUrl, projectId } = this.connection;
+    return `cow.merge-answer:${JSON.stringify([baseUrl, projectId, decisionId])}`;
+  }
+
+  mergeAnswerState(decisionId: string): MergeAnswerState | undefined {
+    const current = this.mergeAnswers.get(decisionId);
+    if (current !== undefined) return current;
+    try {
+      return storedMergeAnswer(sessionStorage.getItem(this.mergeAnswerKey(decisionId)));
+    } catch {
+      // An unavailable session store cannot remove the in-memory guard.
+      return undefined;
+    }
+  }
+
+  mergeAnswerInFlight(decisionId: string): boolean {
+    return this.activeMergeAnswers.has(decisionId);
+  }
+
+  private setMergeAnswerState(decisionId: string, state: MergeAnswerState): void {
+    this.mergeAnswers.set(decisionId, state);
+    try {
+      sessionStorage.setItem(this.mergeAnswerKey(decisionId), JSON.stringify(state));
+    } catch {
+      // Still retain the flag for the lifetime of this connection.
+    }
+  }
+
+  /** Only a freshly observed open, unanswered card can unlock a lost reply. */
+  async recoverMergeAnswer(
+    threadId: string,
+    decisionId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.mergeAnswerInFlight(decisionId)) return;
+    const detail = await this.getThread(threadId, signal, "no-store");
+    const card = detail.decisions.find(({ id }) => id === decisionId);
+    const saved = this.mergeAnswerState(decisionId);
+    if (
+      !signal.aborted &&
+      saved?.status === "unconfirmed" &&
+      !this.mergeAnswerInFlight(decisionId) &&
+      card?.id === decisionId &&
+      card.status === "open" &&
+      card.chosen === null &&
+      card.answeredAt === null &&
+      card.executedAt === null &&
+      card.execution === null
+    ) {
+      this.setMergeAnswerState(decisionId, { ...saved, status: "retryable" });
+    }
+  }
+
+  async sendMergeAnswer(decisionId: string, chosen: number): Promise<void> {
+    const saved = this.mergeAnswerState(decisionId);
+    if (
+      this.mergeAnswerInFlight(decisionId) ||
+      (saved !== undefined && saved.status !== "retryable")
+    )
+      return;
+    const attempt =
+      saved?.attempt?.chosen === chosen ? saved.attempt : { chosen, key: newMergeAnswerKey() };
+    this.activeMergeAnswers.add(decisionId);
+    try {
+      // There is no persistent lock during preflight. Write it immediately
+      // before sending because a lost response cannot establish the outcome.
+      this.setMergeAnswerState(decisionId, { status: "unconfirmed", attempt });
+      await this.answerDecision(decisionId, chosen, attempt.key);
+      this.setMergeAnswerState(decisionId, { status: "submitted", attempt });
+    } finally {
+      this.activeMergeAnswers.delete(decisionId);
+    }
+  }
+
+  /** Merge evidence may contain source code or untrusted provider text. */
+  reviewText(value: string): string {
+    return reviewDisplayText(value, this.connection.token);
   }
 
   async listModels(): Promise<CatalogModel[]> {
@@ -148,15 +281,19 @@ export class ApiClient {
     body?: object,
     signal?: AbortSignal,
     method = body === undefined ? "GET" : "POST",
+    idempotencyKey?: string,
+    cache?: RequestCache,
   ): Promise<T> {
     const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
     if (body !== undefined) headers.set("Content-Type", "application/json");
+    if (idempotencyKey !== undefined) headers.set("Idempotency-Key", idempotencyKey);
     const fetchImpl = this.fetchImpl;
     const response = await fetchImpl(url, {
       method,
       headers,
       signal,
+      ...(cache === undefined ? {} : { cache }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.ok) {

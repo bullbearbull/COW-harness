@@ -1,0 +1,21 @@
+import { RunnerError } from "./errors.js";
+
+const generationPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export function isGeneration(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && generationPattern.test(value);
+}
+
+export function validateGeneration(value: string): void {
+  if (!isGeneration(value))
+    throw new RunnerError("invalid_input", "The workspace generation is invalid.");
+}
+
+export function isRunnerSessionId(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.trim() === value && /^ses_[0-9A-Za-z]{1,64}$/u.test(value)
+  );
+}
+
+export const GUARDED_PREPARE = "/v1/workspaces/prepare-guarded";
+export const GUARDED_REMOVE = "/v1/workspaces/remove-guarded";

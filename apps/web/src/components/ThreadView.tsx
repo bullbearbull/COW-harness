@@ -1,7 +1,7 @@
 import type { MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
-import { DecisionCard } from "./DecisionCard";
+import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 import { ACTOR_LABELS } from "./ProjectChat";
 
@@ -10,6 +10,8 @@ interface Props {
   api: ApiClient;
   reload: () => void;
   stale: boolean;
+  revision: number;
+  chatDisabled: boolean;
 }
 
 const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
@@ -38,7 +40,7 @@ function messageText(message: MessageEnvelope): string {
   }
 }
 
-export function ThreadView({ detail, api, reload, stale }: Props) {
+export function ThreadView({ detail, api, reload, stale, revision, chatDisabled }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
 
@@ -71,10 +73,12 @@ export function ThreadView({ detail, api, reload, stale }: Props) {
               <strong>{ACTOR_LABELS[message.from.kind]}</strong>{" "}
               <time dateTime={message.ts}>{message.ts}</time>
               {decision ? (
-                <DecisionCard
+                <WorkspaceDecisionCard
+                  api={api}
                   decision={decision}
+                  threadId={thread.id}
+                  revision={revision}
                   stale={stale}
-                  onChoose={(index) => api.answerDecision(decision.id, index)}
                   onAccepted={reload}
                 />
               ) : (
@@ -86,6 +90,7 @@ export function ThreadView({ detail, api, reload, stale }: Props) {
       </ol>
       <MessageForm
         label="Thread message"
+        disabled={chatDisabled}
         onSend={async (text) => {
           await api.postThreadMessage(thread.id, text);
           reload();

@@ -152,8 +152,14 @@ export class BoardClient extends ApiClient {
     );
   }
 
-  postComment(id: string, body: string) {
-    return this.request<{ comment: BoardComment }>(`${issuePath(id)}/comments`, { body });
+  postComment(id: string, body: string, idempotencyKey: string) {
+    return this.request<{ comment: BoardComment }>(
+      `${issuePath(id)}/comments`,
+      { body },
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
   }
 
   listSessions(id: string, cursor?: string, signal?: AbortSignal) {

@@ -2,10 +2,11 @@ import { MessageEnvelope } from "@cow-harness/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { normalizeApiAddress } from "./api/address";
 import { BoardClient } from "./api/board";
-import { isBoardEvent } from "./api/board-read";
+import { type BoardScope, boardScopes } from "./api/board-events";
 import type { ApiClient, Connection } from "./api/client";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
+import type { SetupStatus } from "./api/setup";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { BoardView } from "./components/BoardView";
@@ -13,9 +14,11 @@ import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
+import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const CONNECTION_KEY = "cow.connection";
+const MODEL_SETTINGS_FRAGMENT = "#model-settings";
 
 interface ConnectionState {
   connection: Connection | null;
@@ -76,7 +79,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   }
 
   return connection ? (
-    <Workspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
+    <ConnectedWorkspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
     <ConnectForm onConnect={connect} initialError={error} />
   );
@@ -88,19 +91,50 @@ interface WorkspaceProps {
   onDisconnect: () => void;
 }
 
-function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
+function ConnectedWorkspace(props: WorkspaceProps) {
+  const { connection, fetchImpl, onDisconnect } = props;
   const api = useMemo(() => new BoardClient(connection, fetchImpl), [connection, fetchImpl]);
+  return (
+    <SetupGate api={api} onDisconnect={onDisconnect}>
+      {(setup) => <Workspace {...props} api={api} initialSetup={setup} />}
+    </SetupGate>
+  );
+}
+
+function readChatReady(setup: SetupStatus | null) {
+  const assignments = setup?.steps.assignments === true;
+  return setup?.chatReady ?? { coordinator: assignments, orchestrator: assignments };
+}
+
+function Workspace({
+  connection,
+  fetchImpl,
+  onDisconnect,
+  api,
+  initialSetup,
+}: WorkspaceProps & {
+  api: BoardClient;
+  initialSetup: SetupStatus | null;
+}) {
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [showModels, setShowModels] = useState(false);
+  const [showModels, setShowModels] = useState(
+    () => window.location.hash === MODEL_SETTINGS_FRAGMENT,
+  );
   const [assignmentRevision, setAssignmentRevision] = useState(0);
+  const [setup, setSetup] = useState(initialSetup);
+  const [setupRevision, setSetupRevision] = useState(0);
+  useEffect(() => {
+    setSetup(initialSetup);
+  }, [initialSetup]);
+  const chatReady = readChatReady(setup);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
-  const [boardRevision, setBoardRevision] = useState(0);
+  const [boardRevisions, setBoardRevisions] = useState<Partial<Record<BoardScope, number>>>({});
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
 
@@ -144,12 +178,25 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
         opened = true;
       },
       onEvent: (line) => {
-        if (isBoardEvent(line.type)) setBoardRevision((revision) => revision + 1);
+        const scopes = line.project === connection.projectId ? boardScopes(line) : [];
+        if (scopes.length > 0) {
+          setBoardRevisions((previous) => {
+            const revised = { ...previous };
+            for (const scope of scopes) revised[scope] = (revised[scope] ?? 0) + 1;
+            return revised;
+          });
+        }
         if (line.type === "model.assignment") assignments.schedule();
         if (line.type === "model.turn" && acceptTurn(line.id)) {
           setUsage((previous) => addTurn(previous, line.payload));
         }
-        if (line.thread !== null || line.type === "message.thread.open") list.schedule();
+        if (
+          line.type.startsWith("message.thread.") ||
+          line.type.startsWith("message.decision.") ||
+          line.type === "message.checklist.update" ||
+          line.type.startsWith("thread.")
+        )
+          list.schedule();
         const thread = line.thread;
         if (thread !== null) {
           setThreadRevisions((previous) => ({
@@ -174,6 +221,35 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
     };
   }, [api, connection, fetchImpl]);
 
+  useEffect(() => {
+    const handleFragment = () => setShowModels(window.location.hash === MODEL_SETTINGS_FRAGMENT);
+    window.addEventListener("hashchange", handleFragment);
+    return () => window.removeEventListener("hashchange", handleFragment);
+  }, []);
+
+  function selectWorkspaceView(view: string | null) {
+    setShowModels(false);
+    setSelected(view);
+    if (window.location.hash === MODEL_SETTINGS_FRAGMENT) {
+      const { pathname, search } = window.location;
+      window.history.replaceState(window.history.state, "", pathname + search);
+    }
+  }
+
+  useEffect(() => {
+    if (assignmentRevision === 0 && setupRevision === 0) return;
+    const controller = new AbortController();
+    void api
+      .setupStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) setSetup(status);
+      })
+      .catch(() => {
+        // A refresh failure does not close the workspace or erase the last known status.
+      });
+    return () => controller.abort();
+  }, [api, assignmentRevision, setupRevision]);
+
   return (
     <>
       <header>
@@ -186,25 +262,35 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
           Disconnect
         </button>
       </header>
+      {setup?.repositoryDeferred && <RepositoryDeferredNotice />}
+      {(!chatReady.coordinator || !chatReady.orchestrator) && (
+        <p role="note" lang="ko">
+          모델이 준비되지 않은 채팅은 사용할 수 없습니다.{" "}
+          <a href={MODEL_SETTINGS_FRAGMENT}>모델 배정 확인</a>{" "}
+          <button type="button" onClick={() => setSetupRevision((revision) => revision + 1)}>
+            모델 상태 다시 확인
+          </button>
+        </p>
+      )}
+      {setup?.workerAssignmentReady === false && (
+        <p role="note" lang="ko">
+          사용 가능한 Worker 모델이 배정되지 않았습니다.{" "}
+          <a href={MODEL_SETTINGS_FRAGMENT}>Models 설정으로 이동</a>
+        </p>
+      )}
       <div className="workspace">
         <nav aria-label="Threads">
           <button
             type="button"
             aria-pressed={!showModels && selected === null}
-            onClick={() => {
-              setShowModels(false);
-              setSelected(null);
-            }}
+            onClick={() => selectWorkspaceView(null)}
           >
             Project chat
           </button>
           <button
             type="button"
             aria-pressed={!showModels && selected === "board"}
-            onClick={() => {
-              setShowModels(false);
-              setSelected("board");
-            }}
+            onClick={() => selectWorkspaceView("board")}
           >
             Board
           </button>
@@ -219,10 +305,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
                 <button
                   type="button"
                   aria-pressed={!showModels && selected === thread.id}
-                  onClick={() => {
-                    setShowModels(false);
-                    setSelected(thread.id);
-                  }}
+                  onClick={() => selectWorkspaceView(thread.id)}
                 >
                   {thread.title} ({thread.status})
                 </button>
@@ -230,13 +313,16 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
             ))}
           </ul>
         </nav>
-        <main>
+        <main id="model-settings">
           {showModels ? (
             <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
           ) : selected === null ? (
-            <ProjectChat api={api} messages={chat} />
+            <ProjectChat api={api} messages={chat} chatDisabled={!chatReady.coordinator} />
           ) : selected === "board" ? (
-            <BoardView api={api} revision={boardRevision + streamRevision} />
+            <BoardView
+              api={api}
+              revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
+            />
           ) : (
             <ThreadPanel
               key={selected}
@@ -244,6 +330,7 @@ function Workspace({ connection, fetchImpl, onDisconnect }: WorkspaceProps) {
               id={selected}
               revision={threadRevisions[selected] ?? 0}
               streamRevision={streamRevision}
+              chatDisabled={!chatReady.orchestrator}
             />
           )}
         </main>
@@ -257,11 +344,13 @@ function ThreadPanel({
   id,
   revision,
   streamRevision,
+  chatDisabled,
 }: {
   api: ApiClient;
   id: string;
   revision: number;
   streamRevision: number;
+  chatDisabled: boolean;
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [error, setError] = useState("");
@@ -325,6 +414,8 @@ function ThreadPanel({
           api={api}
           detail={detail}
           stale={error !== ""}
+          chatDisabled={chatDisabled}
+          revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
         />
       ) : (

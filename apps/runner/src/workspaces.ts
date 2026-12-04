@@ -1,13 +1,23 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
+import { isGeneration, isRunnerSessionId, validateGeneration } from "./generation.js";
 
 export interface WorkspacesOptions {
   root: string;
   git?: string;
   identity?: { name: string; email: string };
+}
+
+export interface PreparedWorktree {
+  path: string;
+  head: string;
+  created: boolean;
+  generation: string;
 }
 
 export interface WorktreeStatus {
@@ -18,6 +28,81 @@ export interface WorktreeStatus {
     path: string;
     kind: "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
   }[];
+}
+
+interface GenerationRecord {
+  generation: string;
+  sessionId?: string;
+  prepareComplete?: boolean;
+  issueIdentity?: string;
+  worktreeIdentity?: string;
+}
+
+interface StoredGeneration {
+  record: GenerationRecord;
+  source: "state" | "legacy";
+}
+
+export interface WorkspaceStatus extends WorktreeStatus {
+  generation?: string;
+  sessionId?: string;
+  prepareComplete?: boolean;
+}
+
+const MAX_GENERATION_BYTES = 384;
+const fileIdentityPattern = /^[0-9]{1,20}:[0-9]{1,20}:-?[0-9]{1,25}$/u;
+
+function isFileIdentity(value: unknown): value is string {
+  return typeof value === "string" && fileIdentityPattern.test(value);
+}
+
+async function directoryIdentity(directory: string): Promise<string | undefined> {
+  try {
+    const info = await lstat(directory, { bigint: true });
+    if (!info.isDirectory()) {
+      throw new RunnerError("forbidden", "A workspace directory is not a real directory.");
+    }
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function staleGeneration() {
+  return new RunnerError("conflict", "The workspace generation has changed; nothing was removed.");
+}
+
+function parseGenerationRecord(raw: string): GenerationRecord {
+  if (!raw.endsWith("\n")) throw new Error("Incomplete generation record.");
+  const line = raw.slice(0, -1);
+  // Preserve guarded removals using an original token written by an older runner.
+  if (isGeneration(line)) return { generation: line };
+  const data: unknown = JSON.parse(line);
+  if (
+    typeof data !== "object" ||
+    data === null ||
+    !("generation" in data) ||
+    !isGeneration(data.generation) ||
+    ("sessionId" in data && !isRunnerSessionId(data.sessionId)) ||
+    ("issueIdentity" in data && !isFileIdentity(data.issueIdentity)) ||
+    ("worktreeIdentity" in data &&
+      (!isFileIdentity(data.worktreeIdentity) || !("issueIdentity" in data))) ||
+    ("prepareComplete" in data &&
+      (typeof data.prepareComplete !== "boolean" ||
+        !("sessionId" in data) ||
+        !isRunnerSessionId(data.sessionId)))
+  )
+    throw new Error("Invalid generation record.");
+  const record: GenerationRecord = { generation: data.generation };
+  if ("sessionId" in data && isRunnerSessionId(data.sessionId)) record.sessionId = data.sessionId;
+  if ("prepareComplete" in data && typeof data.prepareComplete === "boolean")
+    record.prepareComplete = data.prepareComplete;
+  if ("issueIdentity" in data && isFileIdentity(data.issueIdentity))
+    record.issueIdentity = data.issueIdentity;
+  if ("worktreeIdentity" in data && isFileIdentity(data.worktreeIdentity))
+    record.worktreeIdentity = data.worktreeIdentity;
+  return record;
 }
 
 export interface GitExecution {
@@ -275,12 +360,162 @@ export class Workspaces {
     throw new RunnerError("not_found", message);
   }
 
-  async prepareBranch(input: { issueId: string; branch: string; start: string }): Promise<{
-    path: string;
-    head: string;
-    created: boolean;
-  }> {
-    const { issueId, branch, start } = input;
+  private legacyGenerationMarker(issueId: string): string {
+    return path.join(this.issuePath(issueId), ".workspace-generation");
+  }
+
+  private async generationStatePath(issueId: string, create = false): Promise<string | undefined> {
+    this.issuePath(issueId); // Validate the issue ID before using it in a filename.
+    if (!(await exists(this.root))) return undefined;
+    const directory = path.join(this.root, ".runner-generations");
+    if (!(await exists(directory)) && create) {
+      try {
+        await mkdir(directory, { mode: 0o700 });
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+      }
+    }
+    if (!(await exists(directory))) return undefined;
+    const info = await lstat(directory);
+    const uid = process.geteuid?.();
+    if (!info.isDirectory() || (info.mode & 0o022) !== 0 || (uid !== undefined && info.uid !== uid))
+      throw new Error("Unsafe generation state directory.");
+    return path.join(directory, `${issueId}.json`);
+  }
+
+  private async readGenerationFile(file: string): Promise<GenerationRecord | undefined> {
+    try {
+      const marker = await open(
+        file,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const info = await marker.stat();
+        if (!info.isFile() || info.size <= 0 || info.size > MAX_GENERATION_BYTES)
+          throw new Error("Invalid generation record size.");
+        const data = Buffer.alloc(MAX_GENERATION_BYTES + 1);
+        const { bytesRead } = await marker.read(data, 0, data.length, 0);
+        if (bytesRead !== info.size) throw new Error("Generation record size changed.");
+        return parseGenerationRecord(data.subarray(0, bytesRead).toString("utf8"));
+      } finally {
+        await marker.close();
+      }
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  private async readGeneration(issueId: string): Promise<StoredGeneration | undefined> {
+    try {
+      const state = await this.generationStatePath(issueId);
+      const record = state === undefined ? undefined : await this.readGenerationFile(state);
+      if (record !== undefined) return { record, source: "state" };
+      const legacy = await this.readGenerationFile(this.legacyGenerationMarker(issueId));
+      return legacy === undefined ? undefined : { record: legacy, source: "legacy" };
+    } catch {
+      throw new RunnerError("conflict", "The workspace generation could not be verified.");
+    }
+  }
+
+  private async saveGeneration(issueId: string, record: GenerationRecord): Promise<void> {
+    let pending: string | undefined;
+    try {
+      const target = await this.generationStatePath(issueId, true);
+      if (target === undefined) throw new Error("Missing generation state directory.");
+      const temporary = `${target}.${randomUUID()}.tmp`;
+      const file = await open(temporary, "wx", 0o600);
+      pending = temporary;
+      try {
+        await file.writeFile(`${JSON.stringify(record)}\n`);
+      } finally {
+        await file.close();
+      }
+      await rename(pending, target);
+      pending = undefined;
+    } catch {
+      throw new RunnerError("upstream", "The workspace generation could not be saved.");
+    } finally {
+      if (pending !== undefined) await rm(pending, { force: true }).catch(() => {});
+    }
+  }
+
+  private async beginGeneration(issueId: string, sessionId: string): Promise<GenerationRecord> {
+    const issueIdentity = await directoryIdentity(this.issuePath(issueId));
+    if (issueIdentity === undefined) throw staleGeneration();
+    const worktreeIdentity = await directoryIdentity(this.worktreePath(issueId));
+    const record = {
+      generation: randomUUID(),
+      sessionId,
+      prepareComplete: false,
+      issueIdentity,
+      ...(worktreeIdentity === undefined ? {} : { worktreeIdentity }),
+    };
+    await this.saveGeneration(issueId, record);
+    // Remove any predecessor so it cannot become a fallback for a new generation.
+    await rm(this.legacyGenerationMarker(issueId), { force: true }).catch(() => {
+      throw new RunnerError("upstream", "The previous workspace generation could not be retired.");
+    });
+    return record;
+  }
+
+  private async finishGeneration(issueId: string, record: GenerationRecord): Promise<void> {
+    const issueIdentity = await directoryIdentity(this.issuePath(issueId));
+    const worktreeIdentity = await directoryIdentity(this.worktreePath(issueId));
+    if (issueIdentity !== record.issueIdentity || worktreeIdentity === undefined) {
+      throw staleGeneration();
+    }
+    await this.saveGeneration(issueId, { ...record, prepareComplete: true, worktreeIdentity });
+  }
+
+  private async matchesGenerationDirectory(
+    issueId: string,
+    { record, source }: StoredGeneration,
+  ): Promise<boolean> {
+    // An older external record cannot prove it belongs to the current directory.
+    // An in-issue marker, unlike an external record, is lost with that directory.
+    if (record.issueIdentity === undefined) return source === "legacy";
+    if (record.issueIdentity !== (await directoryIdentity(this.issuePath(issueId)))) return false;
+    if (record.worktreeIdentity !== undefined) {
+      const worktree = await directoryIdentity(this.worktreePath(issueId));
+      // After an interrupted removal the worktree may already be absent.
+      if (worktree !== undefined && worktree !== record.worktreeIdentity) return false;
+    }
+    return true;
+  }
+
+  private async verifyGeneration(
+    issueId: string,
+    expected: string,
+    sessionId?: string,
+  ): Promise<StoredGeneration> {
+    const stored = await this.readGeneration(issueId);
+    if (
+      stored?.record.generation !== expected ||
+      !(await this.matchesGenerationDirectory(issueId, stored))
+    )
+      throw staleGeneration();
+    const { record } = stored;
+    if (record.prepareComplete === false && record.sessionId !== sessionId) {
+      throw new RunnerError("conflict", "Only the pending preparation's session can remove it.");
+    }
+    return stored;
+  }
+
+  private async discardGeneration(issueId: string): Promise<void> {
+    const state = await this.generationStatePath(issueId);
+    if (state !== undefined) await rm(state, { force: true });
+  }
+
+  async prepareBranch(input: {
+    issueId: string;
+    sessionId: string;
+    branch: string;
+    start: string;
+  }): Promise<PreparedWorktree> {
+    const { issueId, sessionId, branch, start } = input;
+    if (!isRunnerSessionId(sessionId))
+      throw new RunnerError("invalid_input", "The session ID is invalid.");
     validateBranch(branch);
     await this.requireCommit(
       issueId,
@@ -300,10 +535,14 @@ export class Workspaces {
       if (!current.clean) {
         throw new RunnerError("conflict", "The worktree has uncommitted changes.");
       }
+      // Invalidate stale removals before any Git mutation, even if that
+      // mutation later fails or its response is lost.
+      const record = await this.beginGeneration(issueId, sessionId);
       if (current.head !== start) {
         await this.runWorktreeGit(issueId, ["reset", "--hard", start]);
       }
-      return { path: work, head: start, created: false };
+      await this.finishGeneration(issueId, record);
+      return { path: work, head: start, created: false, generation: record.generation };
     }
 
     const ref = `refs/heads/${branch}`;
@@ -312,13 +551,15 @@ export class Workspaces {
       "--format=%(refname)",
       ref,
     ]);
+    const record = await this.beginGeneration(issueId, sessionId);
     if (refs.toString().split("\n").includes(ref)) {
       await this.git(issueId, repo, ["branch", "-f", branch, start]);
       await this.git(issueId, repo, ["worktree", "add", work, branch]);
     } else {
       await this.git(issueId, repo, ["worktree", "add", "-b", branch, work, start]);
     }
-    return { path: work, head: start, created: true };
+    await this.finishGeneration(issueId, record);
+    return { path: work, head: start, created: true, generation: record.generation };
   }
 
   async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
@@ -332,6 +573,24 @@ export class Workspaces {
       "--branch",
     ]);
     return parseStatus(stdout);
+  }
+
+  async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
+    const status = await this.status(issueId);
+    const stored = await this.readGeneration(issueId).catch((error: unknown) => {
+      if (error instanceof RunnerError && error.error.code === "conflict") return undefined;
+      throw error;
+    });
+    if (stored === undefined || !(await this.matchesGenerationDirectory(issueId, stored))) {
+      return status;
+    }
+    const { generation, sessionId, prepareComplete } = stored.record;
+    return {
+      ...status,
+      generation,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      prepareComplete: prepareComplete === true,
+    };
   }
 
   async discardChanges(issueId: string): Promise<string[]> {
@@ -358,16 +617,46 @@ export class Workspaces {
     return parseLog(stdout);
   }
 
-  async workspaceForRemoval(issueId: string): Promise<string> {
+  async workspaceForRemoval(
+    issueId: string,
+    generation?: string,
+    sessionId?: string,
+  ): Promise<string> {
     const worktree = this.worktreePath(issueId);
+    if (generation !== undefined) validateGeneration(generation);
     // Refuse linked issue paths before any process discovery follows a cwd.
-    if (await this.checkedIssue(issueId)) await exists(worktree);
+    if (await this.checkedIssue(issueId)) {
+      if (generation !== undefined) await this.verifyGeneration(issueId, generation, sessionId);
+      await exists(worktree);
+    }
     return worktree;
   }
 
-  async remove(issueId: string): Promise<void> {
+  async remove(
+    issueId: string,
+    generation?: string,
+    sessionId?: string,
+  ): Promise<"checked" | "missing" | "unguarded"> {
     const target = this.issuePath(issueId);
-    if (!(await this.checkedIssue(issueId))) return;
+    if (generation !== undefined) validateGeneration(generation);
+    if (!(await this.checkedIssue(issueId))) {
+      await this.discardGeneration(issueId).catch(() => {});
+      return "missing";
+    }
+    if (generation !== undefined) {
+      const { record, source } = await this.verifyGeneration(issueId, generation, sessionId);
+      // Only an in-issue marker needs moving before a partial deletion.
+      if (source === "legacy") {
+        const issueIdentity = await directoryIdentity(target);
+        if (issueIdentity === undefined) throw staleGeneration();
+        const worktreeIdentity = await directoryIdentity(this.worktreePath(issueId));
+        await this.saveGeneration(issueId, {
+          ...record,
+          issueIdentity,
+          ...(worktreeIdentity === undefined ? {} : { worktreeIdentity }),
+        });
+      }
+    }
     const repo = this.repoPath(issueId);
     if (await exists(repo)) {
       try {
@@ -382,6 +671,10 @@ export class Workspaces {
       }
     }
     await rm(target, { force: true, recursive: true });
+    // The workspace is gone. A leftover state record is harmless and a
+    // subsequent prepare will always write a fresh fence.
+    await this.discardGeneration(issueId).catch(() => {});
+    return generation === undefined ? "unguarded" : "checked";
   }
 }
 

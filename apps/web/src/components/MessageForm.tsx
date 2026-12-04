@@ -1,28 +1,37 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 
 interface Props {
   label: string;
-  onSend: (text: string) => Promise<unknown>;
+  onSend: (text: string, submissionKey: string) => Promise<unknown>;
+  useSubmissionKey?: boolean;
+  disabled?: boolean;
 }
 
 export function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : "The request could not be completed.";
 }
 
-export function MessageForm({ label, onSend }: Props) {
+export function MessageForm({ label, onSend, useSubmissionKey = false, disabled = false }: Props) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const active = useRef(false);
+  const attempt = useRef<{ text: string; key: string } | undefined>(undefined);
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending || !text.trim()) return;
+    if (disabled || active.current || !text.trim()) return;
+    active.current = true;
     setSending(true);
     setError("");
     try {
-      await onSend(text);
+      if (useSubmissionKey && attempt.current?.text !== text) {
+        attempt.current = { text, key: globalThis.crypto.randomUUID() };
+      }
+      await onSend(text, attempt.current?.key ?? "");
+      attempt.current = undefined;
       setOutcomeUnknown(false);
       setText((current) => (current === text ? "" : current));
     } catch (failure) {
@@ -32,11 +41,14 @@ export function MessageForm({ label, onSend }: Props) {
         failure.status < 500 &&
         failure.status !== 408;
       if (rejected) {
+        attempt.current = undefined;
+        setOutcomeUnknown(false);
         setError(errorMessage(failure));
       } else {
         setOutcomeUnknown(true);
       }
     } finally {
+      active.current = false;
       setSending(false);
     }
   }
@@ -48,10 +60,17 @@ export function MessageForm({ label, onSend }: Props) {
         <textarea
           value={text}
           maxLength={20_000}
-          onChange={(event) => setText(event.target.value)}
+          disabled={disabled || (useSubmissionKey && sending)}
+          onChange={(event) => {
+            if (useSubmissionKey) {
+              attempt.current = undefined;
+              setOutcomeUnknown(false);
+            }
+            setText(event.target.value);
+          }}
         />
       </label>
-      <button type="submit" disabled={sending || !text.trim()}>
+      <button type="submit" disabled={disabled || sending || !text.trim()}>
         {outcomeUnknown ? "Send again" : "Send"}
       </button>
       {outcomeUnknown && (

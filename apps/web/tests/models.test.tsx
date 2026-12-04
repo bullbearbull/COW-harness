@@ -11,13 +11,21 @@ import type {
   ModelGroup,
   ProviderAccount,
 } from "../src/api/models";
-import { chatEvent, eventId, PROJECT, streamEntry, TS } from "./fixtures";
+import { COMPLETE_SETUP, chatEvent, eventId, PROJECT, streamEntry, TS } from "./fixtures";
 
 const ACTOR = "act_01JF3Q2A4B5C6D7E8F9G0H1J2K";
 const API = `/api/projects/${PROJECT}`;
 const CATALOG: CatalogModel[] = [
   { name: "Plain", provider: "example.test", modelId: "shared-id", effort: false },
   { name: "Think", provider: "example.test", modelId: "shared-id", effort: true },
+  {
+    name: "Waiting for key",
+    provider: "example.test",
+    modelId: "unavailable-id",
+    effort: false,
+    available: false,
+    unavailableReason: "missing_api_key",
+  },
 ];
 const INITIAL: AssignmentRow[] = [
   {
@@ -69,9 +77,12 @@ function fakeServer() {
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let conflictOnConfirm = false;
   let loseCreateResponse = false;
+  let changedCreateTargets: AssignmentTarget[] | undefined;
   let failedGroupReads = 0;
+  const assignmentReads: Promise<Response>[] = [];
 
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input).startsWith("/api/setup/status?")) return Response.json(COMPLETE_SETUP);
     const path = String(input).slice(API.length);
     if (path === "/events") {
       return new Response(
@@ -85,7 +96,10 @@ function fakeServer() {
     if (path === "/threads") return Response.json({ threads: [] });
     if (path === "/models") return Response.json({ models: CATALOG });
     if (path === "/model-assignments") {
-      if (init?.method !== "POST") return Response.json({ assignments });
+      if (init?.method !== "POST") {
+        const override = assignmentReads.shift();
+        return override === undefined ? Response.json({ assignments }) : override;
+      }
       const { change, confirm } = JSON.parse(String(init.body)) as {
         change: ModelAssignmentChange;
         confirm?: AssignmentTarget[];
@@ -117,8 +131,8 @@ function fakeServer() {
       if (
         confirm !== undefined &&
         (conflictOnConfirm ||
-          confirm.some((target) => !targets.includes(target)) ||
-          confirm.length !== targets.length)
+          new Set(confirm).size !== changes.length ||
+          changes.some(({ target }) => !confirm.includes(target)))
       ) {
         conflictOnConfirm = false;
         return Response.json({ error: { code: "conflict", message: "Conflict" } }, { status: 409 });
@@ -147,7 +161,12 @@ function fakeServer() {
     }
     if (path === "/model-groups" && init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as GroupInput;
-      const group = { ...body, id: "grp_test", builtIn: false };
+      const group = {
+        ...body,
+        targets: changedCreateTargets ?? body.targets,
+        id: "grp_test",
+        builtIn: false,
+      };
       groups = [...groups, group];
       if (loseCreateResponse) {
         loseCreateResponse = false;
@@ -157,7 +176,12 @@ function fakeServer() {
     }
     if (path === "/model-groups/grp_test" && init?.method === "PUT") {
       const body = JSON.parse(String(init.body)) as GroupInput;
-      const group = { ...body, id: "grp_test", builtIn: false };
+      const group = {
+        ...body,
+        targets: changedCreateTargets ?? body.targets,
+        id: "grp_test",
+        builtIn: false,
+      };
       groups = groups.map((old) => (old.id === group.id ? group : old));
       return Response.json({ group });
     }
@@ -185,9 +209,13 @@ function fakeServer() {
     workerTargets: (targets: AssignmentTarget[]) => {
       groups = groups.map((group) => (group.id === "workers" ? { ...group, targets } : group));
     },
-    loseCreate: (failReads = 0) => {
+    loseCreate: (failReads = 0, storedTargets?: AssignmentTarget[]) => {
       loseCreateResponse = true;
       failedGroupReads = failReads;
+      changedCreateTargets = storedTargets;
+    },
+    delayAssignmentRead: (response: Promise<Response>) => {
+      assignmentReads.push(response);
     },
     conflict: () => {
       conflictOnConfirm = true;
@@ -205,7 +233,7 @@ function fakeServer() {
 
 async function openModels() {
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "Models" }));
+  await user.click(await screen.findByRole("button", { name: "Models" }));
   await screen.findByRole("heading", { name: "Assignments" });
   return user;
 }
@@ -270,6 +298,19 @@ describe("models", () => {
     );
   });
 
+  it("shows unassigned models with missing credentials as unavailable and keeps them out of choices", async () => {
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    await openModels();
+    const unavailable = within(screen.getByRole("region", { name: "Unavailable models" }));
+    expect(unavailable.getByText("Waiting for key: Provider key missing")).toBeTruthy();
+    expect(
+      within(screen.getByLabelText("Model for worker")).queryByRole("option", {
+        name: "Waiting for key",
+      }),
+    ).toBeNull();
+  });
+
   it("distinguishes unset, unchanged, and unsupported effort without clearing effort", async () => {
     const { fetchImpl } = fakeServer();
     render(<App fetchImpl={fetchImpl} />);
@@ -322,6 +363,11 @@ describe("models", () => {
         }),
       }),
     );
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLSelectElement>("Model for worker").value).toBe("Think");
+      expect(screen.getByLabelText<HTMLSelectElement>("Effort for worker").value).toBe("max");
+      expect(screen.getByLabelText<HTMLSelectElement>("Effort for coordinator").value).toBe("");
+    });
     await user.selectOptions(screen.getByLabelText("Group", { exact: true }), "workers");
     await user.selectOptions(screen.getByLabelText("Bulk effort"), "medium");
     await user.click(screen.getByRole("button", { name: "Preview bulk change" }));
@@ -337,6 +383,10 @@ describe("models", () => {
         }),
       }),
     );
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLSelectElement>("Effort for worker").value).toBe("medium");
+      expect(screen.getByLabelText<HTMLSelectElement>("Effort for orchestrator").value).toBe("max");
+    });
   });
 
   it("disables a no-op bulk change and discards preview when the input is edited", async () => {
@@ -382,6 +432,38 @@ describe("models", () => {
     expect(JSON.parse(String(assignmentWrites(server.fetchImpl)[1]?.[1]?.body)).confirm).toEqual([
       "search",
     ]);
+  });
+
+  it("does not report a superseded assignment reload as a successful conflict refresh", async () => {
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await openModels();
+    await user.selectOptions(screen.getByLabelText("Group", { exact: true }), "workers");
+    await user.selectOptions(screen.getByLabelText("Bulk model"), "Think");
+    await user.click(screen.getByRole("button", { name: "Preview bulk change" }));
+    server.workerTargets(["search"]);
+    let release: (response: Response) => void = () => {};
+    server.delayAssignmentRead(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Confirm bulk change" }));
+    await waitFor(() => expect(reads(server.fetchImpl, "/model-assignments")).toHaveLength(2));
+    await act(async () => server.assignment(1, "newer assignment read"));
+    expect(await screen.findByText("newer assignment read")).toBeTruthy();
+    await act(async () => release(Response.json({ assignments: INITIAL })));
+    expect(screen.getByText("newer assignment read")).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toContain("Refresh the lists");
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Preview bulk change" }).disabled,
+    ).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Refresh assignment and group lists" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name: "Preview bulk change" }).disabled,
+      ).toBe(false),
+    );
   });
 
   it("shows model replacement preview targets and confirms exactly those targets", async () => {
@@ -527,6 +609,66 @@ describe("models", () => {
       ([url, init]) => url === `${API}/model-groups` && init?.method === "POST",
     );
     expect(posts).toHaveLength(1);
+  });
+
+  it("keeps a lost-create draft when the server's same-name group has different targets", async () => {
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await openModels();
+    const name = screen.getByLabelText<HTMLInputElement>("Group name");
+    await user.type(name, "Target conflict");
+    const worker = screen.getByRole<HTMLInputElement>("checkbox", { name: "worker" });
+    await user.click(worker);
+    server.loseCreate(0, ["search"]);
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("different targets");
+    expect(screen.getByRole("button", { name: "Edit Target conflict" })).toBeTruthy();
+    expect(name.value).toBe("Target conflict");
+    expect(worker.checked).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("different targets");
+    expect(name.value).toBe("Target conflict");
+    // Editing to match the discovered row cannot make that row the result
+    // of the original submission, which requested a different target.
+    await user.click(worker);
+    await user.click(screen.getByRole("checkbox", { name: "search" }));
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("different targets");
+    expect(name.value).toBe("Target conflict");
+    expect(
+      server.fetchImpl.mock.calls.filter(
+        ([url, init]) => url === `${API}/model-groups` && init?.method === "POST",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not clear an edited draft on recovery until the current targets match the original create", async () => {
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await openModels();
+    const name = screen.getByLabelText<HTMLInputElement>("Group name");
+    const worker = screen.getByRole<HTMLInputElement>("checkbox", { name: "worker" });
+    const search = screen.getByRole<HTMLInputElement>("checkbox", { name: "search" });
+    await user.type(name, "Edited target list");
+    await user.click(worker);
+    server.loseCreate(1);
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("could not be verified");
+    await user.click(worker);
+    await user.click(search);
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("different targets");
+    expect(name.value).toBe("Edited target list");
+    expect(search.checked).toBe(true);
+    await user.click(search);
+    await user.click(worker);
+    await user.click(screen.getByRole("button", { name: "Create group" }));
+    await waitFor(() => expect(name.value).toBe(""));
+    expect(
+      server.fetchImpl.mock.calls.filter(
+        ([url, init]) => url === `${API}/model-groups` && init?.method === "POST",
+      ),
+    ).toHaveLength(1);
   });
 
   it("keeps exact totals for nearby replays and accepts lower-looking IDs after resuming", async () => {

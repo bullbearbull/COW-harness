@@ -53,10 +53,9 @@ export function ModelsPanel({
     const version = ++latest.current;
     try {
       const next = await api.listAssignments();
-      if (version === latest.current) {
-        setAssignments(next);
-        setAssignmentsError("");
-      }
+      if (version !== latest.current) return false;
+      setAssignments(next);
+      setAssignmentsError("");
       return true;
     } catch (failure) {
       if (version === latest.current) setAssignmentsError(errorMessage(failure));
@@ -130,6 +129,7 @@ export function ModelsPanel({
         !error && <p>Loading models…</p>
       ) : (
         <>
+          <UnavailableModels models={data.models} />
           {assignments === null ? (
             !assignmentsError && <p>Loading assignments…</p>
           ) : (
@@ -157,5 +157,23 @@ export function ModelsPanel({
       )}
       <Usage models={usage} />
     </>
+  );
+}
+
+function UnavailableModels({ models }: { models: readonly CatalogModel[] }) {
+  const unavailable = models.filter(({ available }) => available === false);
+  if (unavailable.length === 0) return null;
+  return (
+    <section aria-labelledby="unavailable-models-title">
+      <h2 id="unavailable-models-title">Unavailable models</h2>
+      <ul>
+        {unavailable.map(({ name, unavailableReason }) => (
+          <li key={name}>
+            {name}:{" "}
+            {unavailableReason === "missing_api_key" ? "Provider key missing" : "Unavailable"}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

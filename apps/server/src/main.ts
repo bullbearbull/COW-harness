@@ -7,7 +7,7 @@ import { serve } from "@hono/node-server";
 import { z } from "zod";
 import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
-import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
+import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
 import { configuredRepoHost } from "./repositories/configured-host.js";
 import { type WebUiHealth, withWebUi } from "./web-static.js";
 import {
@@ -65,14 +65,15 @@ function parseModels(json: string) {
   }
   const parsed = ModelCatalogConfig.safeParse(input);
   if (!parsed.success) throw new Error(invalid);
-  return modelCatalog(parsed.data);
+  return parsed.data;
 }
 
 const env = Env.parse(process.env);
 const { repo, repository } = configuredRepoHost(process.env);
 const { client, probe, writes } = configureRunner(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
-const models = parseModels(env.COW_MODELS);
+const configs = parseModels(env.COW_MODELS);
+const models = modelCatalog(configs);
 const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,
@@ -129,6 +130,7 @@ if (runner.status === "unavailable") {
 let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
+  setup: { credentialStatus: () => providerCredentialStatus(configs) },
   serviceHealth: () => ({ runner, web: webHealth }),
 });
 const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {
