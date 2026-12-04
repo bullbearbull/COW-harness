@@ -525,3 +525,45 @@ it("shows Korean Coordinator setup guidance for a refused chat and keeps the una
   expect(draft.value).toBe("Draft to keep");
   expect(count(server, CHAT_PATH)).toBe(1);
 });
+
+it("shows Korean Orchestrator setup guidance and retains a refused thread draft until accepted", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const path = `/api/threads/${THREAD}/messages`;
+  server.reply(path, async () =>
+    Response.json(
+      {
+        error: {
+          code: "conflict",
+          message:
+            "Orchestrator 모델 사용 불가(키 설정 필요). 서버 환경 변수에 키를 설정하고 재시작하거나 Models에서 사용 가능한 모델을 선택하세요.",
+        },
+      },
+      { status: 409 },
+    ),
+  );
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const draft = await screen.findByLabelText<HTMLTextAreaElement>("Thread message");
+  await user.type(draft, "Thread draft to keep");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Orchestrator 모델 사용 불가(키 설정 필요)",
+  );
+  expect(draft.value).toBe("Thread draft to keep");
+  expect(count(server, path)).toBe(1);
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(draft.value).toBe(""));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(count(server, path)).toBe(2);
+  expect(
+    server.fetchImpl.mock.calls
+      .filter(([target]) => target === path)
+      .map(([, options]) => options?.body),
+  ).toEqual([
+    JSON.stringify({ text: "Thread draft to keep" }),
+    JSON.stringify({ text: "Thread draft to keep" }),
+  ]);
+});
