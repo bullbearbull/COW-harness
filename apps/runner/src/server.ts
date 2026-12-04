@@ -247,7 +247,8 @@ export function createRunnerHandler({
           return gitLog(workspaces, issueId, { max: optionalNumber(input.max) });
       }
     };
-    const result = await (tool.startsWith("git_") ? queue(issueId, perform) : perform());
+    // Admitted file and Git operations finish before removal can enter this queue.
+    const result = await queue(issueId, perform);
     return { result };
   }
 

@@ -134,28 +134,48 @@ export class RunnerClient {
       access === "read"
         ? new RunnerError("timeout", "The runner request timed out.", true)
         : new RunnerError("timeout", "The runner request timed out; its outcome is unknown.");
+    const transportFailure = (readMessage: string, writeMessage: string) =>
+      new RunnerError(
+        "upstream",
+        access === "read" ? readMessage : writeMessage,
+        access === "read",
+      );
+    const invalidResponse = () =>
+      transportFailure(
+        "The runner returned an invalid response.",
+        "The runner response could not be read; the request outcome is unknown.",
+      );
     let response: Response;
     try {
       response = await this.fetch(`${this.baseUrl}${route}`, options);
     } catch (error) {
       if (timedOut(error, signal)) throw timeout();
-      throw new RunnerError("upstream", "The runner is not reachable.", true);
+      throw transportFailure(
+        "The runner is not reachable.",
+        "The runner connection failed; the request outcome is unknown.",
+      );
     }
-    if (timeoutStatuses.has(response.status)) throw timeout();
+    if (timeoutStatuses.has(response.status)) {
+      try {
+        // Initiate cancellation without letting a broken stream delay the timeout.
+        void response.body?.cancel().catch(() => {});
+      } catch {
+        // Preserve the timeout even if the body cannot be canceled.
+      }
+      throw timeout();
+    }
 
     let body: unknown;
     try {
       body = await response.json();
     } catch (error) {
       if (timedOut(error, signal)) throw timeout();
-      throw new RunnerError("upstream", "The runner returned an invalid response.", true);
+      throw invalidResponse();
     }
     if (!response.ok) {
       const failure = errorFrom(body);
       if (failure?.error.code === "timeout") throw timeout();
-      throw (
-        failure ?? new RunnerError("upstream", "The runner returned an invalid response.", true)
-      );
+      throw failure ?? invalidResponse();
     }
     return body as T;
   }

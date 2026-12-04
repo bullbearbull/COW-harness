@@ -78,17 +78,25 @@ function signal(target: number, value: NodeJS.Signals | 0): boolean {
   }
 }
 
-async function processMarkers(pid: number): Promise<{ session?: string; workspace?: string }> {
+function parseMarkers(environment: string): { session?: string; workspace?: string } {
+  const variables = environment.split("\0");
+  return {
+    session: variables
+      .find((part) => part.startsWith("COW_SESSION="))
+      ?.slice("COW_SESSION=".length),
+    workspace: variables
+      .find((part) => part.startsWith("COW_WORKSPACE="))
+      ?.slice("COW_WORKSPACE=".length),
+  };
+}
+
+function readEnvironment(pid: number): Promise<string> {
+  return readFile(`/proc/${pid}/environ`, "utf8");
+}
+
+async function processMarkers(pid: number) {
   try {
-    const variables = (await readFile(`/proc/${pid}/environ`, "utf8")).split("\0");
-    return {
-      session: variables
-        .find((part) => part.startsWith("COW_SESSION="))
-        ?.slice("COW_SESSION=".length),
-      workspace: variables
-        .find((part) => part.startsWith("COW_WORKSPACE="))
-        ?.slice("COW_WORKSPACE=".length),
-    };
+    return parseMarkers(await readEnvironment(pid));
   } catch {
     return {};
   }
@@ -100,6 +108,30 @@ export function workspaceKey(worktree: string): string {
 
 type DirectoryIdentity = { dev: bigint; ino: bigint };
 
+interface ObservedCwd {
+  directory: string;
+  identity: DirectoryIdentity;
+}
+
+interface WorkspaceInspection {
+  table(): Promise<Map<number, LinuxProcess>>;
+  readEnvironment(pid: number): Promise<string>;
+  readCwd(pid: number): Promise<ObservedCwd>;
+  readIdentity(pid: number): Promise<LinuxProcess | undefined>;
+}
+
+async function readCwd(pid: number): Promise<ObservedCwd> {
+  const procCwd = `/proc/${pid}/cwd`;
+  return { directory: await readlink(procCwd), identity: await stat(procCwd, { bigint: true }) };
+}
+
+const workspaceInspection: WorkspaceInspection = {
+  table: () => processTable(true),
+  readEnvironment,
+  readCwd,
+  readIdentity: async (pid) => fromStat(pid, await readFile(`/proc/${pid}/stat`, "utf8")),
+};
+
 function sameDirectory(a: DirectoryIdentity, b: DirectoryIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
@@ -110,6 +142,7 @@ export async function matchesWorkspaceDirectory(
   observed: string,
   identity: DirectoryIdentity,
   lookup: (candidate: string) => Promise<DirectoryIdentity>,
+  verifyLookup = false,
 ): Promise<boolean> {
   if (!path.isAbsolute(observed)) return false;
   const suffix = " (deleted)";
@@ -120,22 +153,35 @@ export async function matchesWorkspaceDirectory(
     if (!isInside(worktree, candidate)) continue;
     try {
       if (sameDirectory(await lookup(candidate), identity)) return true;
-    } catch {
-      // No live entry by this name; do not infer identity from the suffix.
+    } catch (error) {
+      // A vanished directory name does not establish identity from the suffix.
+      if (verifyLookup && errorCode(error) !== "ENOENT" && errorCode(error) !== "ENOTDIR") {
+        throw error;
+      }
     }
   }
   return false;
 }
 
+async function observedCwdInside(
+  worktree: string | undefined,
+  observed: ObservedCwd,
+  verifyLookup = false,
+): Promise<boolean> {
+  if (!worktree) return false;
+  return matchesWorkspaceDirectory(
+    worktree,
+    observed.directory,
+    observed.identity,
+    (candidate) => stat(candidate, { bigint: true }),
+    verifyLookup,
+  );
+}
+
 async function cwdInside(pid: number, worktree: string | undefined) {
   if (!worktree) return false;
-  const procCwd = `/proc/${pid}/cwd`;
   try {
-    const cwd = await readlink(procCwd);
-    const identity = await stat(procCwd, { bigint: true });
-    return await matchesWorkspaceDirectory(worktree, cwd, identity, (candidate) =>
-      stat(candidate, { bigint: true }),
-    );
+    return await observedCwdInside(worktree, await readCwd(pid));
   } catch {
     return false;
   }
@@ -220,6 +266,23 @@ export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
   private readonly workspaceOwners = new Map<string, string>();
   private readonly admissions = new Map<string, Admission>();
+
+  constructor(private readonly inspection: WorkspaceInspection = workspaceInspection) {}
+
+  private async inspectLive<T>(item: LinuxProcess, read: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await read();
+    } catch {
+      // Missing proc data is not proof of exit: check the process identity again.
+      try {
+        const current = await this.inspection.readIdentity(item.pid);
+        if (current && (current.start !== item.start || !stillRunning(current))) return undefined;
+      } catch (error) {
+        if (errorCode(error) === "ENOENT" || errorCode(error) === "ESRCH") return undefined;
+      }
+      throw new RunnerError("upstream", "Workspace processes could not be verified.");
+    }
+  }
 
   /** Validate again immediately before synchronous spawn/track. */
   commandAdmission(sessionId: string): () => void {
@@ -338,7 +401,7 @@ export class ProcessTracker {
         throw new RunnerError("upstream", "The workspace process directory could not be verified.");
       }
     }
-    const table = await processTable(workspaceWide);
+    const table = workspaceWide ? await this.inspection.table() : await processTable();
     const protect = protectedPids(table);
     const forbiddenGroups = new Set(
       [...protect].map((pid) => table.get(pid)?.pgrp).filter((gid) => gid !== undefined),
@@ -366,23 +429,31 @@ export class ProcessTracker {
       if (protect.has(item.pid) || otherGroups.has(item.pgrp) || !stillRunning(item)) continue;
       if (candidateGroups.has(item.pgrp)) {
         groups.add(item.pgrp);
+      } else if (workspaceWide) {
+        const environment = await this.inspectLive(item, () =>
+          this.inspection.readEnvironment(item.pid),
+        );
+        if (environment === undefined) continue;
+        const marker = parseMarkers(environment);
+        if (marker.workspace !== undefined) {
+          if (marker.workspace !== workspace) continue;
+        } else if (marker.session !== undefined) {
+          if (!owns(marker.session)) continue;
+        } else {
+          const matches = await this.inspectLive(item, async () =>
+            observedCwdInside(resolved, await this.inspection.readCwd(item.pid), true),
+          );
+          if (matches !== true) continue;
+        }
       } else {
         const marker = await processMarkers(item.pid);
-        const inWorktree = () => cwdInside(item.pid, resolved);
-        // The fallback for unmarked children is only safe in the issue's
-        // isolated, exclusively owned worktree. A known different owner wins.
-        if (workspaceWide) {
-          if (
-            marker.workspace !== undefined
-              ? marker.workspace !== workspace
-              : marker.session !== undefined
-                ? !owns(marker.session)
-                : !(await inWorktree())
-          )
-            continue;
-        } else if (!(await matchesSessionOrCwd(sessionId, marker.session, inWorktree))) {
+        // Only unmarked children may be matched by their isolated worktree.
+        if (
+          !(await matchesSessionOrCwd(sessionId, marker.session, () =>
+            cwdInside(item.pid, resolved),
+          ))
+        )
           continue;
-        }
       }
       // Do not select a different process that reused this PID during the scan.
       if (currentStat(item.pid)?.start !== item.start) continue;

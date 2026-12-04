@@ -13,7 +13,7 @@ import {
   startRunner,
   Workspaces,
 } from "../src/index.js";
-import { currentStat, stillRunning } from "../src/processes.js";
+import { currentStat, type LinuxProcess, stillRunning } from "../src/processes.js";
 import { git, temp } from "./fixture.js";
 
 const servers = new Set<Server>();
@@ -55,12 +55,17 @@ function latch() {
   return { promise, resolve };
 }
 
-async function setup(options: { commandPath?: string } = {}) {
+async function setup({
+  commandPath,
+  tracker = new ProcessTracker(),
+}: {
+  commandPath?: string;
+  tracker?: ProcessTracker;
+} = {}) {
   const { root } = await temp();
   const token = randomToken();
   const workspaces = new Workspaces({ root });
-  const tracker = new ProcessTracker();
-  const server = createServer(createRunnerHandler({ workspaces, tracker, token, ...options }));
+  const server = createServer(createRunnerHandler({ workspaces, tracker, token, commandPath }));
   const baseUrl = await opened(server.listen(0, "127.0.0.1"));
   const client = new RunnerClient({ baseUrl, token });
   return { root, token, server, baseUrl, client, workspaces, tracker };
@@ -116,6 +121,43 @@ function postBytes(url: string, token: string, headers: IncomingHttpHeaders, bod
     req.once("error", reject);
     req.end(body);
   });
+}
+
+function inspectFixture(which: "environment" | "cwd", onScan: number, gone = false) {
+  const observed: LinuxProcess = {
+    pid: 2_100_001,
+    ppid: 0,
+    pgrp: 2_100_001,
+    state: "S",
+    start: "17",
+  };
+  let scans = 0;
+  const table = vi.fn(async () => {
+    scans++;
+    return new Map([[observed.pid, observed]]);
+  });
+  const readIdentity = vi.fn(async () => {
+    if (gone) throw Object.assign(new Error("Process exited"), { code: "ENOENT" });
+    return observed;
+  });
+  const tracker = new ProcessTracker({
+    table,
+    readIdentity,
+    async readEnvironment() {
+      if (which === "environment" && scans === onScan) {
+        throw Object.assign(new Error("Fixture access denied"), { code: "EACCES" });
+      }
+      return "";
+    },
+    async readCwd() {
+      if (which === "cwd" && scans === onScan) {
+        // Missing cwd data alone is not proof that the process exited.
+        throw Object.assign(new Error("Fixture cwd unavailable"), { code: "ENOENT" });
+      }
+      return { directory: process.cwd(), identity: { dev: 1n, ino: 1n } };
+    },
+  });
+  return { tracker, table, readIdentity };
 }
 
 describe("runner configuration", () => {
@@ -419,6 +461,104 @@ describe("runner HTTP service", () => {
     await expect(client.status(issueId)).resolves.toMatchObject({ head: start });
   });
 
+  it.each([
+    ["environment", 1],
+    ["environment", 2],
+    ["cwd", 1],
+    ["cwd", 2],
+  ] as const)(
+    "preserves the workspace when %s is unreadable on inspection %i",
+    async (which, scan) => {
+      const { tracker, table, readIdentity } = inspectFixture(which, scan);
+      const fixture = await setup({ tracker });
+      const { start } = await prepare(fixture);
+      const remove = vi.spyOn(fixture.workspaces, "remove");
+      const removal = fixture.client.remove(issueId);
+      if (process.platform !== "linux") {
+        await expect(removal).rejects.toMatchObject({ error: { code: "upstream" } });
+        expect(table).not.toHaveBeenCalled();
+      } else {
+        await expect(removal).rejects.toMatchObject({
+          error: { code: "upstream", message: "Workspace processes could not be verified." },
+        });
+        expect(table).toHaveBeenCalledTimes(scan);
+        expect(readIdentity).toHaveBeenCalledOnce();
+      }
+      expect(remove).not.toHaveBeenCalled();
+      await expect(fixture.client.status(issueId)).resolves.toMatchObject({ head: start });
+    },
+  );
+
+  it("ignores unreadable proc data only after the process has actually vanished", async () => {
+    const { tracker, table, readIdentity } = inspectFixture("environment", 1, true);
+    const fixture = await setup({ tracker });
+    await prepare(fixture);
+    if (process.platform === "linux") {
+      await expect(fixture.client.remove(issueId)).resolves.toEqual({});
+      expect(table).toHaveBeenCalledTimes(2);
+      expect(readIdentity).toHaveBeenCalledOnce();
+      await expect(fixture.client.status(issueId)).rejects.toMatchObject({
+        error: { code: "not_found" },
+      });
+    } else {
+      await expect(fixture.client.remove(issueId)).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+    }
+  });
+
+  it("drains admitted file work before removing the workspace and rejects new file work", async () => {
+    const fixture = await setup();
+    const { client, tracker, workspaces } = fixture;
+    await prepare(fixture);
+    const started = latch();
+    const release = latch();
+    const stop = vi.spyOn(tracker, "stopWorkspace").mockResolvedValueOnce(undefined);
+    const remove = vi.spyOn(workspaces, "remove");
+    const requireWorktree = workspaces.requireWorktree.bind(workspaces);
+    vi.spyOn(workspaces, "requireWorktree").mockImplementationOnce(async (...args) => {
+      started.resolve();
+      await release.promise;
+      return requireWorktree(...args);
+    });
+    const file = client.call({
+      issueId,
+      sessionId,
+      tool: "write_file",
+      input: { path: "notes.txt", content: "Accepted earlier." },
+    });
+    await started.promise;
+
+    const admittedRemoval = latch();
+    const worktree = workspaces.worktreePath.bind(workspaces);
+    vi.spyOn(workspaces, "worktreePath").mockImplementationOnce((id) => {
+      admittedRemoval.resolve();
+      return worktree(id);
+    });
+    const removing = client.remove(issueId);
+    await admittedRemoval.promise;
+    try {
+      await expect(
+        client.call({
+          issueId,
+          sessionId,
+          tool: "read_file",
+          input: { path: "tracked.txt" },
+        }),
+      ).rejects.toMatchObject({
+        error: { code: "conflict", message: "The workspace is being removed." },
+      });
+      expect(stop).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    await expect(file).resolves.toMatchObject({ result: { path: "notes.txt" } });
+    await expect(removing).resolves.toEqual({});
+    expect(stop).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it("keeps command admission closed until filesystem removal finishes", async () => {
     const fixture = await setup({ commandPath: path.dirname(process.execPath) });
     const { client, tracker, workspaces } = fixture;
@@ -514,45 +654,41 @@ describe("runner HTTP service", () => {
     }
   });
 
-  it("serializes Git and workspace requests by issue during a fault without delaying file tools", async () => {
+  it("serializes same-issue file, Git, and workspace requests during a fault without delaying other issues", async () => {
     const fixture = await setup();
     const { client, workspaces } = fixture;
     await prepare(fixture);
-    let release = () => {};
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let started = () => {};
-    const entered = new Promise<void>((resolve) => {
-      started = resolve;
-    });
+    const release = latch();
+    const entered = latch();
     vi.spyOn(workspaces, "status").mockImplementationOnce(async () => {
-      started();
-      await hold;
+      entered.resolve();
+      await release.promise;
       throw new Error("Fixture failure");
     });
     const first = expect(client.status(issueId)).rejects.toMatchObject({
       error: { code: "upstream", message: "Internal runner error.", retryable: false },
     });
-    await entered;
+    await entered.promise;
     const gitOperation = vi.spyOn(workspaces, "runWorktreeGit");
+    const workspaceRead = vi.spyOn(workspaces, "requireWorktree");
     const second = client.call({ issueId, sessionId, tool: "git_log", input: {} });
+    const read = client.call({
+      issueId,
+      sessionId,
+      tool: "read_file",
+      input: { path: "tracked.txt" },
+    });
     try {
-      const read = await client.call({
-        issueId,
-        sessionId,
-        tool: "read_file",
-        input: { path: "tracked.txt" },
-      });
-      expect(read).toMatchObject({ result: { content: "Initial content\n" } });
       const other = await client.ensureRepo("iss_independent", "sha1");
       expect(other.path).toBe(workspaces.repoPath("iss_independent"));
       expect(gitOperation).not.toHaveBeenCalled();
+      expect(workspaceRead).not.toHaveBeenCalled();
     } finally {
-      release();
+      release.resolve();
     }
     await first;
     await expect(second).resolves.toMatchObject({ result: [{ subject: "Initial fixture" }] });
+    await expect(read).resolves.toMatchObject({ result: { content: "Initial content\n" } });
   });
 });
 
@@ -635,6 +771,81 @@ describe("runner HTTP client", () => {
     }
     expect(mock).toHaveBeenCalledTimes(14);
   });
+
+  it.each([
+    [
+      "connection",
+      async () => {
+        throw new TypeError("Fixture connection closed");
+      },
+      "The runner is not reachable.",
+    ],
+    [
+      "response body",
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("Fixture body failed"));
+            },
+          }),
+        ),
+      "The runner returned an invalid response.",
+    ],
+    [
+      "unrecognized error response",
+      async () => Response.json({}, { status: 502 }),
+      "The runner returned an invalid response.",
+    ],
+  ] as const)(
+    "keeps an ambiguous %s failure retryable only for reads",
+    async (_, fetcher, message) => {
+      const client = new RunnerClient({
+        baseUrl: "http://127.0.0.1",
+        token: randomToken(),
+        fetch: fetcher,
+      });
+      await expect(client.status(issueId)).rejects.toMatchObject({
+        error: { code: "upstream", message, retryable: true },
+      });
+      for (const write of [
+        () => client.remove(issueId),
+        () => client.call({ issueId, sessionId, tool: "git_commit", input: {} }),
+        () => client.call({ issueId, sessionId, tool: "write_file", input: {} }),
+      ]) {
+        await expect(write()).rejects.toMatchObject({
+          error: {
+            code: "upstream",
+            message: expect.stringContaining("outcome is unknown"),
+            retryable: false,
+          },
+        });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "cancels the timed-out gateway response body (cancel failure: %s)",
+    async (fails) => {
+      const cancel = vi.fn(() => {
+        if (fails) throw new Error("Fixture cancel failed");
+      });
+      const response = new Response(new ReadableStream({ cancel }), { status: 504 });
+      const client = new RunnerClient({
+        baseUrl: "http://127.0.0.1",
+        token: randomToken(),
+        fetch: async () => response,
+      });
+      await expect(client.remove(issueId)).rejects.toMatchObject({
+        error: {
+          code: "timeout",
+          message: expect.stringContaining("outcome is unknown"),
+          retryable: false,
+        },
+      });
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
 
   it("times out when a connected server does not send headers or complete the body", async () => {
     for (const sendHeaders of [false, true]) {
