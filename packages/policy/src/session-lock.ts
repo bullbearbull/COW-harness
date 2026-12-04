@@ -81,6 +81,9 @@ export function decideWorkerCall(
     if (latest === undefined) {
       return denial("conflict", "The issue lock state is inconsistent.");
     }
+    if (latest.writes !== req.writes) {
+      return denial("conflict", "The open session of this Worker has a different write mode.");
+    }
     if (req.branch !== undefined && req.branch !== issue.branch) {
       return denial("conflict", "The issue is already paired with another branch.");
     }

@@ -26,7 +26,7 @@ export interface BoundaryConfig {
   allowedSnippets: string[];
 }
 
-/** 02 §7 R2. Only names and mentions are on by default. */
+/** 02 §1 R2. Only names and mentions are on by default. */
 export const DEFAULT_BOUNDARY_ENABLED: Record<ToggleCategory, boolean> = {
   person_name: true,
   mention: true,
@@ -57,6 +57,8 @@ export const SCHEDULE_PATTERNS: readonly RegExp[] = [
 ];
 
 const MENTION = /@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g;
+// An email address: its local part and domain. The `@` inside is not a mention.
+const EMAIL = /[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const CODE_FENCE_LINE = /^\s*```/;
 const INLINE_CODE = /`[^`]*`/g;
 const ASCII_NAME = /^[A-Za-z0-9 .-]+$/;
@@ -72,10 +74,6 @@ const SIGNATURE_LINE_PATTERNS: readonly RegExp[] = [
 ];
 
 type Range = { start: number; end: number };
-
-function overlaps(a: Range, b: Range): boolean {
-  return a.start < b.end && b.start < a.end;
-}
 
 /** Line numbers of the lines that sit between ``` fences. */
 function codeFenceLines(text: string): number[] {
@@ -113,23 +111,29 @@ function lineAt(starts: number[], position: number): number {
   return low + 1;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Finds a listed name in the original text, case-insensitively. Searching the
+ * original text keeps offsets valid: lowercasing can change the length of a
+ * character (for example U+0130), so offsets into a lowercased copy drift.
+ */
 function findNames(
   text: string,
   names: string[],
   category: "internal_name" | "person_name",
 ): BoundaryFinding[] {
   const findings: BoundaryFinding[] = [];
-  const lower = text.toLowerCase();
   for (const raw of names) {
-    const name = raw.normalize("NFC").toLowerCase();
+    const name = raw.normalize("NFC");
     if (name.length === 0) continue;
     const asciiOnly = ASCII_NAME.test(name);
-    let from = 0;
-    for (;;) {
-      const start = lower.indexOf(name, from);
-      if (start === -1) break;
-      from = start + 1;
-      const end = start + name.length;
+    const pattern = new RegExp(escapeRegExp(name), "giu");
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
       if (asciiOnly) {
         const before = start === 0 ? "" : (text[start - 1] ?? "");
         const after = end >= text.length ? "" : (text[end] ?? "");
@@ -153,13 +157,19 @@ function findMentions(text: string): Range[] {
     const from = match.index ?? 0;
     for (let index = from; index < from + match[0].length; index += 1) inCode.add(index);
   }
+  // The `@` of an email address is not a mention.
+  const inEmail = new Set<number>();
+  for (const match of text.matchAll(EMAIL)) {
+    const from = match.index ?? 0;
+    for (let index = from; index < from + match[0].length; index += 1) inEmail.add(index);
+  }
 
   const ranges: Range[] = [];
   for (const match of text.matchAll(MENTION)) {
     const at = match.index ?? 0;
     const before = at === 0 ? "" : (text[at - 1] ?? "");
     if (before !== "" && /[A-Za-z0-9_.@/-]/.test(before)) continue;
-    if (inCode.has(at)) continue;
+    if (inCode.has(at) || inEmail.has(at)) continue;
     ranges.push({ start: at, end: at + match[0].length });
   }
   return ranges;
@@ -170,8 +180,7 @@ function findBoardRefs(text: string, config: BoundaryConfig): Range[] {
   for (const prefix of config.issueKeyPrefixes) {
     const key = prefix.trim();
     if (key.length === 0) continue;
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(`(?<![A-Za-z0-9])${escaped}-\\d+(?![0-9])`, "gi");
+    const pattern = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(key)}-\\d+(?![0-9])`, "gi");
     for (const match of text.matchAll(pattern)) {
       const at = match.index ?? 0;
       ranges.push({ start: at, end: at + match[0].length });
@@ -248,7 +257,7 @@ export function checkBoundary(
   const findings: BoundaryFinding[] = [];
 
   // Name ranges are always located, whatever the category settings: a disabled
-  // category still suppresses the same name as `unknown_name` (02 §3).
+  // category still suppresses the same name as `unknown_name` (02 §7 P5).
   const listedNames = findListedNames(transformed, config);
 
   if (enabled.internal_name) {
@@ -284,7 +293,10 @@ export function checkBoundary(
       const end = Math.max(start, Math.min(candidate.end, transformed.length));
       if (end <= start) continue;
       const range = { start, end };
-      if (listedNames.some((finding) => overlaps(range, finding))) continue;
+      // Only a listed name that fully contains the candidate exempts it: a
+      // candidate that merely overlaps a shorter listed name is still unknown.
+      const listed = listedNames.some((finding) => finding.start <= start && end <= finding.end);
+      if (listed) continue;
       findings.push({ category: "unknown_name", ...range, line: 1 });
     }
   }

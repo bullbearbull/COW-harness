@@ -158,7 +158,7 @@ describe("scanSecrets high entropy exclusions", () => {
 });
 
 describe("scanSecrets ordering and redaction", () => {
-  it("sorts by start and drops later overlaps", () => {
+  it("sorts findings by start", () => {
     const text = `${GITHUB_TOKEN} and ${ANTHROPIC_KEY}`;
     const findings = scanSecrets(text);
     expect(findings).toHaveLength(2);
@@ -177,6 +177,38 @@ describe("scanSecrets ordering and redaction", () => {
     for (const value of [GITHUB_TOKEN, AWS_KEY, HIGH_ENTROPY]) {
       expect(result.text).not.toContain(value);
     }
+  });
+
+  it("redacts the password, not an identical username, in a URL", () => {
+    const value = "same" + "Cred" + "99";
+    const text = "https://" + value + ":" + value + "@example.test/repo";
+    const result = redactSecrets(text);
+    expect(result.text).toBe("https://" + value + ":<SECRET>@example.test/repo");
+    expect(result.text).not.toContain(":" + value + "@");
+    const finding = result.findings[0];
+    expect(finding?.kind).toBe("url_credentials");
+    expect(text.slice(finding?.start, finding?.end)).toBe(value);
+  });
+
+  it("masks the whole password when a known format overlaps its start", () => {
+    const start = "AKIA" + "ABCDEFGHIJKLMNOP";
+    const tail = "Tq6wE9rT3yU7iO1pA5sD";
+    const text = "https://user:" + start + tail + "@example.test/repo";
+    const result = redactSecrets(text);
+    expect(result.text).toBe("https://user:<SECRET>@example.test/repo");
+    expect(result.text).not.toContain(tail);
+    expect(result.text).not.toContain(start);
+  });
+
+  it("keeps findings that only touch separate", () => {
+    // Two known tokens that touch are two spans, not one merged span.
+    const text = `${AWS_KEY}${GITHUB_TOKEN}`;
+    const findings = scanSecrets(text);
+    expect(findings.map((finding) => finding.kind)).toEqual(["aws_access_key", "github_token"]);
+    const [first, second] = findings;
+    expect(first?.end).toBe((first?.start ?? 0) + AWS_KEY.length);
+    expect(first?.end).toBe(second?.start);
+    expect(redactSecrets(text).text).toBe("<SECRET><SECRET>");
   });
 
   it("keeps findings free of values", () => {

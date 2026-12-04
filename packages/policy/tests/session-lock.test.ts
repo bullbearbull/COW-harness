@@ -70,6 +70,24 @@ describe("decideWorkerCall", () => {
     expect(result).toEqual({ ok: true, value: { kind: "prompt", sessionId: latest } });
   });
 
+  it("denies a same-Worker call whose write mode differs from its open session", () => {
+    const result = decideWorkerCall(
+      issue({ sessions: [session("active", { writes: true })] }),
+      request({ writes: false }),
+      NO_OWNERS,
+      LIGHT_LOAD,
+    );
+    expect(result).toMatchObject({ ok: false, rule: "P2", code: "conflict" });
+    expect(
+      decideWorkerCall(
+        issue({ sessions: [session("active", { writes: false })] }),
+        request({ writes: true }),
+        NO_OWNERS,
+        LIGHT_LOAD,
+      ),
+    ).toMatchObject({ ok: false, rule: "P2", code: "conflict" });
+  });
+
   it("counts a stale session as open", () => {
     expect(
       decideWorkerCall(issue({ sessions: [session("stale")] }), request(), NO_OWNERS, LIGHT_LOAD),

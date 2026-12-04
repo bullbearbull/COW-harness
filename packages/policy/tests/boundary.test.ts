@@ -80,6 +80,16 @@ describe("person_name", () => {
     expect(categories("홍길동님이 고쳤다", config())).toEqual(["person_name"]);
   });
 
+  it("keeps offsets valid when an earlier character lowercases to two characters", () => {
+    // U+0130 lowercases to two code units; positions must still be original ones.
+    expect(categories(`\u0130 Jane Roe`, config())).toEqual(["person_name"]);
+    expect(categories("I Jane Roe", config())).toEqual(["person_name"]);
+    const result = checkBoundary(`\u0130 Jane Roe`, "pr_body", config());
+    if (result.ok) throw new Error("expected a denial");
+    const finding = result.findings[0];
+    expect([finding?.start, finding?.end]).toEqual([2, 10]);
+  });
+
   it("ignores empty list entries", () => {
     expect(
       categories("anything at all", config({ personNames: [""], internalNames: [""] })),
@@ -116,6 +126,14 @@ describe("mention", () => {
 
   it("passes an email address", () => {
     expect(checkBoundary("mail user@example.com", "pr_body", config())).toEqual({ ok: true });
+  });
+
+  it("passes a plus-address email whose domain looks like a mention", () => {
+    expect(checkBoundary("mail dev+@example.com", "pr_body", config())).toEqual({ ok: true });
+  });
+
+  it("still denies a standalone @example", () => {
+    expect(categories("ping @example now", config())).toEqual(["mention"]);
   });
 
   it("passes inline code", () => {
@@ -252,11 +270,36 @@ describe("detector", () => {
   });
 
   it("does not report unknown_name over a listed name of a disabled category", () => {
-    const detector: NameDetector = () => [{ start: 0, end: 13 }];
+    const detector: NameDetector = (text) => {
+      const at = text.indexOf("Bob");
+      return at === -1 ? [{ start: 0, end: 13 }] : [{ start: at, end: at + 3 }];
+    };
     const off = config({
-      enabled: { ...DEFAULT_BOUNDARY_ENABLED, person_name: false, internal_name: false },
+      enabled: { ...DEFAULT_BOUNDARY_ENABLED, internal_name: false },
     });
+    // person_name stays on so the detector runs; the listed internal name is
+    // suppressed even though its own category is off.
     expect(categories("Acme Internal repo", off, detector)).toEqual([]);
+    expect(categories("Bob reviewed it", off, detector)).toEqual(["unknown_name"]);
+  });
+
+  it("does not exempt a candidate that only overlaps a listed name", () => {
+    // The candidate spans [0, 8) and the listed name only covers its start.
+    const detector: NameDetector = () => [{ start: 0, end: 8 }];
+    const cfg = config({
+      internalNames: ["Al"],
+      personNames: [],
+      enabled: { ...DEFAULT_BOUNDARY_ENABLED, internal_name: false },
+    });
+    expect(categories("Al Smith waves", cfg, detector)).toEqual(["unknown_name"]);
+  });
+
+  it("exempts a candidate that returns a listed name", () => {
+    const text = "the Al robot";
+    const at = text.indexOf("Al");
+    const detector: NameDetector = () => [{ start: at, end: at + 2 }];
+    const cfg = config({ internalNames: ["Al"], personNames: [] });
+    expect(categories(text, cfg, detector)).toEqual(["internal_name"]);
   });
 
   it("is not called when person_name is disabled", () => {

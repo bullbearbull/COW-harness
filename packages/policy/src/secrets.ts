@@ -107,24 +107,39 @@ function shannonEntropy(value: string): number {
   return entropy;
 }
 
+/**
+ * Position of the value in the text. The `d` flag is added so that the real
+ * capture position is used: `indexOf` would find the first occurrence of the
+ * same characters, which is not the captured one when a URL has equal
+ * username and password.
+ */
+function captureRange(match: RegExpExecArray, valueGroup: number): Range {
+  const base = match.index ?? 0;
+  const indices = match.indices?.[valueGroup];
+  if (indices !== undefined) return { start: indices[0], end: indices[1] };
+  const value = match[valueGroup];
+  if (value === undefined) return { start: base, end: base + match[0].length };
+  const offset = match[0].indexOf(value);
+  return { start: base + Math.max(0, offset), end: base + Math.max(0, offset) + value.length };
+}
+
 function collectKnown(text: string): SecretFinding[] {
   const findings: SecretFinding[] = [];
   for (const format of KNOWN_FORMATS) {
-    for (const match of text.matchAll(format.pattern)) {
+    const pattern = new RegExp(format.pattern.source, `${format.pattern.flags}d`);
+    for (const match of text.matchAll(pattern)) {
       const value = match[format.valueGroup];
       if (format.kind === "assignment") {
         if (value === undefined) continue;
         if (!/[A-Za-z]/.test(value) || !/[0-9]/.test(value)) continue;
         if (value.startsWith("$") || value.startsWith("<") || value.startsWith("process")) continue;
       }
+      if (value === undefined) continue;
+      const range = captureRange(match, format.valueGroup);
       if (format.kind === "openai_key") {
-        const range = { start: match.index ?? 0, end: (match.index ?? 0) + match[0].length };
         if (findings.some((finding) => overlaps(range, finding))) continue;
       }
-      if (value === undefined) continue;
-      const offset = match[0].indexOf(value);
-      const start = (match.index ?? 0) + Math.max(0, offset);
-      findings.push({ kind: format.kind, start, end: start + value.length, line: 1 });
+      findings.push({ kind: format.kind, ...range, line: 1 });
     }
   }
   return findings;
@@ -157,8 +172,8 @@ function urlPieces(text: string): Range[] {
 }
 
 /** One value to judge: the chunk itself, or one piece of a URL path. */
-function entropyCandidates(text: string, start: number, end: number): Range[] {
-  const pieces = urlPieces(text).filter(
+function entropyCandidates(start: number, end: number, urlPaths: readonly Range[]): Range[] {
+  const pieces = urlPaths.filter(
     (piece) => piece.end > piece.start && piece.start >= start && piece.end <= end,
   );
   if (pieces.length === 0) return [{ start, end }];
@@ -187,12 +202,13 @@ function isHighEntropy(value: string): boolean {
 
 function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[] {
   const findings: SecretFinding[] = [];
+  const urlPaths = urlPieces(text);
 
   for (const match of text.matchAll(ENTROPY_CHUNK)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
 
-    for (const candidate of entropyCandidates(text, start, end)) {
+    for (const candidate of entropyCandidates(start, end, urlPaths)) {
       if (claimed.some((finding) => overlaps(candidate, finding))) continue;
       if (findings.some((finding) => overlaps(candidate, finding))) continue;
       const value = text.slice(candidate.start, candidate.end);
@@ -213,11 +229,26 @@ export function scanSecrets(text: string): SecretFinding[] {
   const findings = [...known, ...collectEntropy(text, known)];
   findings.sort((a, b) => a.start - b.start || a.end - b.end);
 
+  // Overlapping findings become one span that covers both, so no tail of an
+  // overlapping value stays visible. Findings that only touch stay separate.
   const kept: SecretFinding[] = [];
   for (const finding of findings) {
-    if (kept.some((other) => overlaps(finding, other))) continue;
-    kept.push(finding);
+    let merged: SecretFinding = { ...finding };
+    for (let index = 0; index < kept.length; index += 1) {
+      const other = kept[index];
+      if (other === undefined || !overlaps(merged, other)) continue;
+      merged = {
+        kind: other.start <= merged.start ? other.kind : merged.kind,
+        start: Math.min(merged.start, other.start),
+        end: Math.max(merged.end, other.end),
+        line: 1,
+      };
+      kept.splice(index, 1);
+      index = -1;
+    }
+    kept.push(merged);
   }
+  kept.sort((a, b) => a.start - b.start || a.end - b.end);
 
   const starts = lineStarts(text);
   for (const finding of kept) finding.line = lineAt(starts, finding.start);
