@@ -1,12 +1,10 @@
 import {
-  checkBoundary,
   checkDecisionExecute,
   checkMergeMethod,
   checkSecrets,
   type DecisionRecord,
   type LiveState,
   OPEN_SESSION_STATES,
-  type OutboundKind,
 } from "@cow-harness/policy";
 import {
   type ActorRef,
@@ -33,8 +31,10 @@ import type { IdGenerator } from "../ids.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
-import { boundaryConfig, mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { checkOutbound } from "./outbound.js";
+import { createProjectHandlers } from "./project.js";
 import { type ToolCall, type ToolHandlers, toToolError } from "./runner.js";
 import { prepareWorkerCall } from "./worker-dispatch.js";
 
@@ -127,15 +127,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
   }
 
-  /** 02 P5, P6. Text that leaves for the repository host. */
-  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind): void {
-    const secrets = checkSecrets(text);
-    if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
-    const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
-    if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
-  }
-
   return {
+    ...createProjectHandlers(board, messages),
+
     // Coordinator (03 §5)
 
     thread_open: (input, call) =>
@@ -529,8 +523,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     pr_open: async (input, call) => {
       ownThread(call);
       const row = project(call);
-      checkOutbound(row, input.title, "pr_title");
-      checkOutbound(row, input.body, "pr_body");
+      const changeMeta = meta(call);
+      checkOutbound(board, log, row, input.title, "pr_title", changeMeta);
+      checkOutbound(board, log, row, input.body, "pr_body", changeMeta);
       const opened = await deps.repo.openPullRequest({
         repo: input.repo,
         head: input.head,

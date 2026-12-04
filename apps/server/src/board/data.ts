@@ -29,6 +29,7 @@ export type NewActivity = WithoutId<Activity>;
 export interface IssueFilter {
   teamId?: string;
   statusIds?: readonly string[];
+  statusTypes?: readonly string[];
   labelIds?: readonly string[];
   assigneeId?: string;
   delegateId?: string;
@@ -848,10 +849,31 @@ export abstract class BoardData {
       .map(({ subject }) => subject);
   }
 
+  getIssueByNumber(projectId: string, number: number): IssueRow | undefined {
+    return this.dataDb
+      .select()
+      .from(t.issue)
+      .where(and(eq(t.issue.projectId, projectId), eq(t.issue.number, number)))
+      .get();
+  }
+
   listIssues(projectId: string, filter: IssueFilter = {}): IssueRow[] {
     const where: (SQL | undefined)[] = [eq(t.issue.projectId, projectId)];
     if (filter.teamId !== undefined) where.push(eq(t.issue.teamId, filter.teamId));
     if (filter.statusIds !== undefined) where.push(inArray(t.issue.statusId, filter.statusIds));
+    if (filter.statusTypes !== undefined) {
+      where.push(
+        inArray(
+          t.issue.statusId,
+          this.dataDb
+            .select({ id: t.status.id })
+            .from(t.status)
+            .where(
+              and(eq(t.status.projectId, projectId), inArray(t.status.type, filter.statusTypes)),
+            ),
+        ),
+      );
+    }
     if (filter.labelIds !== undefined) {
       where.push(
         inArray(

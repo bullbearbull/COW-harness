@@ -221,7 +221,7 @@ describe("scanSecrets ordering and redaction", () => {
 });
 
 describe("scanSecrets partial overlap with a known format", () => {
-  // biome-ignore-start lint/style/useTemplate: concatenation keeps each fake value out of plain text.
+  // biome-ignore-start lint/style/useTemplate: keep the synthetic overlap fixtures split into fragments.
   const tail = "Tq6wE9rT3yU7iO" + "1pA5sDgH8jK0mN2";
   const head = "Zx7Lm2Np8Qr4St6" + "Uv0WaYb3Cd5Ef7G";
   // biome-ignore-end lint/style/useTemplate: end of fake values.

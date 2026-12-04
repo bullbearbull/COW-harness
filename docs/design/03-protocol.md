@@ -163,6 +163,43 @@ type MergeMethod = "squash" | "merge" | "rebase";
 
 `worker_call`의 `reason`에는 일의 난이도 판단과, 그 역할·모델·effort를 고른 이유를 적는다(02의 R16). 이벤트 기록에 남아서, 나중에 배분을 돌아볼 때 쓴다.
 
+### 게시판 조회, 프로젝트 기억과 스레드 부탁
+
+`board_query({ filter })`의 조회 범위는 호출한 쪽의 프로젝트다. 프로젝트를
+입력으로 지정하거나 다른 프로젝트의 이슈·팀·태그를 조회할 수 없다.
+다른 프로젝트의 식별자나 없는 식별자는 `not_found`, 잘못된 입력은
+`invalid_input`으로 응답한다.
+
+| 필터 | 응답 |
+| --- | --- |
+| `{ kind: "issues", team?, statusTypes?, labels?, assignee?, delegate?, text?, limit?, cursor? }` | `{ issues, nextCursor }`. 이슈마다 키·제목·상태·팀·태그·담당자·위임받은 Worker·갱신 시각만 주고 본문은 주지 않는다. |
+| `{ kind: "issue", issue }` | `{ issue }`. 이슈 id 또는 키로 찾는다. 목록 항목에 이슈 id, 본문, 최근 댓글 최대 20개(오래된 순), 링크, 관계 및 열린 세션 요약을 더한다. |
+| `{ kind: "teams" }` | `{ teams }`. 프로젝트의 팀 id·키·이름을 준다. |
+| `{ kind: "labels", team }` | `{ labels }`. 지정한 팀의 태그 id·이름·색을 준다. |
+
+`team`은 팀 id 또는 팀 키, `labels`는 태그 id 배열, `assignee`와
+`delegate`는 행위자 id다. 상태 유형은 `backlog`, `unstarted`,
+`started`, `review`, `completed`, `canceled`다. 상태 유형과 태그는
+각 배열 안에서 하나라도 일치하면 되고, 다른 필터끼리는 모두 일치해야 한다.
+`text`는 제목과 본문에서 문자를 그대로 찾는다. 이슈 번호 내림차순으로
+보여 주고, 페이지 크기는 기본 20개, 최대 50개다. 다음 페이지에는
+응답의 숫자형 `nextCursor`를 `cursor`로 넘긴다. 계속 읽을 항목이 없으면
+`nextCursor`는 `null`이다.
+
+`memory_read()`는 `{ subjects }`, `memory_read(subject)`는
+`{ subject, content }`를 준다. 같은 프로젝트에 해당 주제가 없으면
+`not_found`다. `memory_write(subject, content)`는 `{ subject }`를
+반환한다. 주제는 영문 소문자와 숫자를 하이픈으로 이은 최대 64자이며,
+본문은 UTF-8 기준 최대 16 KiB다. 같은 주제를 저장하면 덮어쓰고
+`memory.updated`를 남긴다. 비밀값이 있으면 입력·오류에서 그 값을 드러내지
+않고 `invalid_input`으로 거부한다.
+
+`request_thread(text, citeMessageIds?)`는 경계 검사를 통과한 글을
+`thread.request`로 기록하고, Coordinator의 다음 움직임에 글과 인용을
+전한다. 결과에는 `{ messageId }`가 들어가며, 이 도구가 스레드를 직접
+열지는 않는다. 인용은 같은 프로젝트에서 사람이 직접 쓴 메시지만 가능하며,
+그 외에는 `invalid_input`이다.
+
 ### Worker
 
 Worker는 위의 하네스 도구를 부르지 않는다. 역할별 도구 묶음(04의 1절)만 쓰고, 도구 호출마다 엔진 정책을 거친 뒤 러너에서 실행된다(search의 웹 검색은 엔진이 부른다). 활동과 결과는 엔진이 게시판에 남긴다. 자세한 내용은 04의 4절에 있고, 다음 버전의 바깥 에이전트는 04의 8절을 따른다.

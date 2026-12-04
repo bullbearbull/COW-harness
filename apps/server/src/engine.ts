@@ -34,6 +34,8 @@ import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
 import { prepareWorkerCall } from "./tools/worker-dispatch.js";
 
+export { BuiltinWorkers } from "./workers/loop.js";
+
 export interface EngineOptions {
   /** SQLite file, or ":memory:". */
   databasePath: string;

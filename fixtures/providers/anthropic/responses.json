@@ -1,0 +1,77 @@
+{
+  "text": {
+    "id": "msg_fixture_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-4-6",
+    "content": [
+      {
+        "type": "text",
+        "text": "A short reply."
+      }
+    ],
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 4
+    }
+  },
+  "toolCall": {
+    "id": "msg_fixture_2",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-4-6",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_fixture_1",
+        "name": "echo",
+        "input": {
+          "text": "ping"
+        }
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 4
+    }
+  },
+  "afterTool": {
+    "id": "msg_fixture_3",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-4-6",
+    "content": [
+      {
+        "type": "text",
+        "text": "The tool returned pong."
+      }
+    ],
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 4
+    }
+  },
+  "rateLimit": {
+    "type": "error",
+    "error": {
+      "type": "rate_limit_error",
+      "message": "Too many fixture requests."
+    }
+  },
+  "models": {
+    "data": [
+      {
+        "type": "model",
+        "id": "claude-opus-4-6",
+        "display_name": "Fixture model"
+      }
+    ],
+    "has_more": false
+  }
+}

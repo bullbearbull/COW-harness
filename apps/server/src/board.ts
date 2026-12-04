@@ -13,7 +13,7 @@ import type {
   ThreadState,
   Trust,
 } from "@cow-harness/protocol";
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
@@ -475,7 +475,18 @@ export class Board extends BoardData {
     return this.#db.select().from(t.comment).where(eq(t.comment.id, id)).get();
   }
 
-  listComments(issueId: string): CommentRow[] {
+  /** Oldest first; when requested, limit the read to the most recent comments. */
+  listComments(issueId: string, latest?: number): CommentRow[] {
+    if (latest !== undefined) {
+      return this.#db
+        .select()
+        .from(t.comment)
+        .where(eq(t.comment.issueId, issueId))
+        .orderBy(desc(t.comment.createdAt), desc(t.comment.id))
+        .limit(latest)
+        .all()
+        .reverse();
+    }
     return this.#db
       .select()
       .from(t.comment)
@@ -544,6 +555,25 @@ export class Board extends BoardData {
 
   getSession(id: string): SessionRow | undefined {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
+  }
+
+  /** Only an explicitly rejected latest delegate attempt permits the same assignment to retry. */
+  canRetryIssueDelegate(issue: IssueRow, workerId: string): boolean {
+    const latest = this.listSessions(issue.id).findLast((session) => session.workerId === workerId);
+    if (latest?.trigger !== "delegate" || latest.state !== "error") return false;
+    return (
+      this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            eq(t.event.type, "session.start_rejected"),
+            sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   /** Oldest first, as `decideWorkerCall` expects (02 P2). */

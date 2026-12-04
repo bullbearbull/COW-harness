@@ -1,18 +1,13 @@
-import {
-  checkBoundary,
-  checkSecrets,
-  decideWorkerCall,
-  OPEN_SESSION_STATES,
-  type OutboundKind,
-} from "@cow-harness/policy";
+import { decideWorkerCall, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { SessionState, WorkerCallInput } from "@cow-harness/protocol";
 import type { Board, ChangeMeta, IssuePatch, IssueRow, ProjectRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelAssignments } from "../models/assignments.js";
-import type { WorkerGateway } from "../ports.js";
-import { boundaryConfig, branchName, projectSettings, roleSpec } from "../settings.js";
+import { type WorkerGateway, WorkerStartRejected } from "../ports.js";
+import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { checkOutbound } from "./outbound.js";
 
 const SLUG = /^[a-z]+(?:-[a-z]+)*$/;
 
@@ -24,17 +19,39 @@ interface WorkerCallDeps {
   workers: WorkerGateway;
 }
 
-/** 02 P5, P6. Text that leaves for the repository host. */
-function checkWorkerOutbound(
-  board: Board,
-  row: ProjectRow,
-  text: string,
-  kind: OutboundKind,
-): void {
-  const secrets = checkSecrets(text);
-  if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
-  const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
-  if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
+class DelegateDispatchFailure extends Error {
+  readonly outcome: {
+    status: "failed";
+    sessionId: string;
+    error: { code: "upstream" | "timeout" | "not_found"; message: string };
+  };
+
+  constructor(sessionId: string, kind: "start" | "prompt", error: unknown) {
+    const message =
+      kind === "start" ? "The Worker could not start." : "The Worker did not accept the prompt.";
+    super(message);
+    const code = error instanceof ToolFailure ? error.error.code : undefined;
+    this.outcome = {
+      status: "failed",
+      sessionId,
+      error: { code: code === "timeout" || code === "not_found" ? code : "upstream", message },
+    };
+  }
+}
+
+type PreparedDispatch = ReturnType<typeof prepareWorkerCall>;
+
+/** Bridge actual gateway outcomes to the issue API after the issue has committed. */
+export async function dispatchIssueDelegate(dispatch: PreparedDispatch | undefined) {
+  if (dispatch === undefined) return undefined;
+  try {
+    const result = await dispatch();
+    const status = result.kind === "prompt" ? "prompted" : result.queued ? "pending" : "started";
+    return { status, sessionId: result.sessionId };
+  } catch (error) {
+    if (error instanceof DelegateDispatchFailure) return error.outcome;
+    throw error;
+  }
 }
 
 /** Reserve the session synchronously in the caller's transaction; dispatch after commit. */
@@ -66,7 +83,7 @@ export function prepareWorkerCall(
       );
     }
     requested = branchName(settings, input.branchSlug);
-    checkWorkerOutbound(board, row, requested, "branch_name");
+    checkOutbound(board, log, row, requested, "branch_name", changeMeta);
   }
 
   const owners = new Map<string, string>();
@@ -123,7 +140,13 @@ export function prepareWorkerCall(
       board.addComment({ issueId: issue.id, body: input.directive }, changeMeta);
     }
     return async () => {
-      await deps.workers.prompt(plan.sessionId, input.directive);
+      try {
+        await deps.workers.prompt(plan.sessionId, input.directive);
+      } catch (error) {
+        if (source === "delegate")
+          throw new DelegateDispatchFailure(plan.sessionId, "prompt", error);
+        throw error;
+      }
       return { sessionId: plan.sessionId, kind: "prompt" as const };
     };
   }
@@ -135,7 +158,7 @@ export function prepareWorkerCall(
     : null;
   // 04 §5: a branch name is checked before it is bound to the issue.
   if (branch !== null && branch !== issue.branch && branch !== requested) {
-    checkWorkerOutbound(board, row, branch, "branch_name");
+    checkOutbound(board, log, row, branch, "branch_name", changeMeta);
   }
 
   const session = log.transaction(() => {
@@ -152,7 +175,7 @@ export function prepareWorkerCall(
       if (started !== undefined) patch.statusId = started.id;
     }
     board.updateIssue(issue.id, patch, changeMeta);
-    return board.createSession(
+    const opened = board.createSession(
       {
         issueId: issue.id,
         workerId: worker.id,
@@ -167,6 +190,16 @@ export function prepareWorkerCall(
       },
       changeMeta,
     );
+    board.addActivity(
+      {
+        sessionId: opened.id,
+        authorId: changeMeta.actor.id,
+        type: "prompt",
+        body: input.directive,
+      },
+      changeMeta,
+    );
+    return opened;
   });
 
   return async () => {
@@ -187,12 +220,34 @@ export function prepareWorkerCall(
         });
       } catch (error) {
         const sessionMeta = { ...changeMeta, projectId: row.id };
-        log.transaction(() => {
-          board.setSessionState(session.id, "error", sessionMeta);
-          // 04 §4 step 5: a Worker that never started has nothing to push,
-          // so its finalization record is written now and frees the branch.
-          if (writes) board.finalizeSession(session.id, sessionMeta);
-        });
+        const rejected = error instanceof WorkerStartRejected;
+        try {
+          log.transaction(() => {
+            board.setSessionState(session.id, "error", sessionMeta);
+            // A confirmed rejection has nothing to finalize. Do not release a
+            // delegate lease when the gateway did not confirm that start failed.
+            if (writes && (rejected || source === "worker_call")) {
+              board.finalizeSession(session.id, sessionMeta);
+            }
+            if (source === "delegate" && rejected) {
+              log.append({
+                projectId: row.id,
+                threadId: changeMeta.threadId,
+                type: "session.start_rejected",
+                actor: changeMeta.actor,
+                trust: changeMeta.trust,
+                payload: { issueId: issue.id, sessionId: session.id },
+                causedBy: changeMeta.causedBy,
+              });
+            }
+          });
+        } catch (recordingError) {
+          if (source !== "delegate") throw recordingError;
+          // The issue is already committed. Keep the failed dispatch reply,
+          // and do not grant a retry if recording the rejection rolled back.
+          console.error("The engine could not record the Worker start outcome.");
+        }
+        if (source === "delegate") throw new DelegateDispatchFailure(session.id, "start", error);
         throw error;
       }
     }

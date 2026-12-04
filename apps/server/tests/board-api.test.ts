@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
+import { unconnectedWorkers } from "../src/ports.js";
+import { ToolFailure } from "../src/tools/errors.js";
 import { setup } from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const engine of engines.splice(0)) engine.close();
 });
 
@@ -176,7 +179,13 @@ describe("board HTTP API", () => {
       `/projects/${s.projectId}/issues`,
       "POST",
       201,
-      ["issue.created", "issue.updated", "session.created"],
+      [
+        "issue.created",
+        "policy.boundary_checked",
+        "issue.updated",
+        "session.created",
+        "activity.created",
+      ],
       {
         title: "Add filters",
         description: "Search issues",
@@ -356,9 +365,14 @@ describe("board HTTP API", () => {
       description: "Use this issue body as the directive.",
       delegateId: s.workerId,
     });
-    const { issue } = (await response.json()) as { issue: { id: string } };
+    const { issue, dispatch } = (await response.json()) as {
+      issue: { id: string };
+      dispatch: { status: string; sessionId: string };
+    };
     const path = `/issues/${issue.id}`;
     const session = s.board.listSessions(issue.id)[0];
+    if (session === undefined) throw new Error("Missing delegated session.");
+    expect(dispatch).toEqual({ status: "started", sessionId: session.id });
     expect(session).toMatchObject({
       workerId: s.workerId,
       trigger: "delegate",
@@ -371,13 +385,20 @@ describe("board HTTP API", () => {
       }),
     ]);
     expect(s.board.listComments(issue.id)).toEqual([]);
-    await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    const noChange = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    expect(await noChange.json()).not.toHaveProperty("dispatch");
     await checked(s.request, path, "PATCH", 200, { delegateId: null });
     expect(s.workers.prompted).toEqual([]);
-    await checked(s.request, path, "PATCH", 200, {
+    const prompted = await checked(s.request, path, "PATCH", 200, {
       delegateId: s.workerId,
       description: "Use the updated issue body.",
     });
+    expect(await prompted.json()).toMatchObject({
+      dispatch: { status: "prompted", sessionId: session.id },
+    });
+    expect(s.board.listActivities(session.id)).toMatchObject([
+      { type: "prompt", authorId: s.ownerId, body: "Use this issue body as the directive." },
+    ]);
     expect(s.workers.started).toHaveLength(1);
     expect(s.workers.prompted).toEqual([
       { sessionId: session?.id, text: "Use the updated issue body." },
@@ -387,6 +408,198 @@ describe("board HTTP API", () => {
     const another = s.issue({ description: "Start on this issue." });
     await checked(s.request, `/issues/${another.id}`, "PATCH", 200, { delegateId: s.workerId });
     expect(s.board.listSessions(another.id)).toHaveLength(1);
+  });
+
+  it.each(["POST", "PATCH"])(
+    "%s returns the committed issue when the unconnected gateway confirms a rejected start",
+    async (method) => {
+      const s = fixture();
+      const before = method === "PATCH" ? s.issue({ description: "Earlier body." }) : undefined;
+      const path =
+        before === undefined ? `/projects/${s.projectId}/issues` : `/issues/${before.id}`;
+      const gateway = vi.spyOn(s.workers, "start").mockImplementationOnce(unconnectedWorkers.start);
+      const directive = "Keep the initial directive.";
+      const response = await checked(s.request, path, method, method === "POST" ? 201 : 200, {
+        ...(method === "POST" ? { title: "Delegated issue" } : {}),
+        description: directive,
+        delegateId: s.workerId,
+      });
+      const { issue, dispatch } = (await response.json()) as {
+        issue: { id: string; delegateId: string; description: string };
+        dispatch: unknown;
+      };
+      expect(issue).toMatchObject({ delegateId: s.workerId, description: directive });
+      const issuePath = `/issues/${issue.id}`;
+      expect(await (await checked(s.request, issuePath)).json()).toEqual({ issue });
+      const failed = s.board.listSessions(issue.id)[0];
+      if (failed === undefined) throw new Error("Missing recorded failed start.");
+      expect(dispatch).toEqual({
+        status: "failed",
+        sessionId: failed.id,
+        error: { code: "upstream", message: "The Worker could not start." },
+      });
+      expect(failed.state).toBe("error");
+      expect(failed.finalizedAt).not.toBeNull();
+      expect(s.board.listActivities(failed.id)).toMatchObject([
+        { type: "prompt", body: directive, authorId: s.ownerId },
+      ]);
+      expect(
+        s.engine.log.list({ types: ["session.start_rejected"] }).map(({ line }) => line.payload),
+      ).toEqual([{ issueId: issue.id, sessionId: failed.id }]);
+
+      const retry = await checked(s.request, issuePath, "PATCH", 200, {
+        delegateId: s.workerId,
+        description: "Updated directive.",
+      });
+      const next = s.board.listSessions(issue.id)[1];
+      if (next === undefined) throw new Error("Missing retry session.");
+      expect(await retry.json()).toMatchObject({
+        dispatch: { status: "started", sessionId: next.id },
+      });
+      expect(s.board.listActivities(failed.id)).toMatchObject([{ body: directive }]);
+      expect(s.board.listActivities(next.id)).toMatchObject([
+        { type: "prompt", body: "Updated directive.", authorId: s.ownerId },
+      ]);
+
+      s.board.setSessionState(next.id, "complete", { ...s.meta, projectId: s.projectId });
+      s.board.finalizeSession(next.id, { ...s.meta, projectId: s.projectId });
+      const again = await checked(s.request, issuePath, "PATCH", 200, { delegateId: s.workerId });
+      expect(await again.json()).not.toHaveProperty("dispatch");
+      expect(gateway).toHaveBeenCalledTimes(2);
+      expect(s.board.listSessions(issue.id)).toHaveLength(2);
+    },
+  );
+
+  it("does not retry an unconfirmed start or expose gateway error detail", async () => {
+    const s = fixture();
+    const before = s.issue({ description: "Work from the description." });
+    const path = `/issues/${before.id}`;
+    const detail = "Private gateway diagnostics must not leave the engine.";
+    const gateway = vi
+      .spyOn(s.workers, "start")
+      .mockRejectedValueOnce(new ToolFailure("timeout", detail));
+
+    const response = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    const body = await response.json();
+    const failed = s.board.listSessions(before.id)[0];
+    expect(body).toMatchObject({
+      issue: { id: before.id, delegateId: s.workerId },
+      dispatch: {
+        status: "failed",
+        sessionId: failed?.id,
+        error: { code: "timeout", message: "The Worker could not start." },
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain(detail);
+    expect(s.engine.log.list({ types: ["session.start_rejected"] })).toEqual([]);
+    expect(failed).toMatchObject({ state: "error", finalizedAt: null });
+    const retry = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    expect(await retry.json()).not.toHaveProperty("dispatch");
+    expect(gateway).toHaveBeenCalledOnce();
+    expect(s.board.listSessions(before.id)).toHaveLength(1);
+  });
+
+  it("returns the committed issue even if recording the confirmed rejection fails", async () => {
+    const s = fixture();
+    const gateway = vi.spyOn(s.workers, "start").mockImplementationOnce(unconnectedWorkers.start);
+    const append = s.engine.log.append.bind(s.engine.log);
+    vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+      if (event.type === "session.start_rejected") throw new Error("Fixture persistence failure");
+      return append(event);
+    });
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await checked(s.request, `/projects/${s.projectId}/issues`, "POST", 201, {
+      title: "Committed before dispatch",
+      delegateId: s.workerId,
+    });
+    const { issue, dispatch } = (await response.json()) as {
+      issue: { id: string };
+      dispatch: unknown;
+    };
+    const session = s.board.listSessions(issue.id)[0];
+    expect(s.board.getIssue(issue.id)).toBeDefined();
+    expect(session?.state).toBe("pending");
+    expect(dispatch).toEqual({
+      status: "failed",
+      sessionId: session?.id,
+      error: { code: "upstream", message: "The Worker could not start." },
+    });
+    expect(s.engine.log.list({ types: ["session.start_rejected"] })).toEqual([]);
+    expect(diagnostic).toHaveBeenCalledExactlyOnceWith(
+      "The engine could not record the Worker start outcome.",
+    );
+
+    const retry = await checked(s.request, `/issues/${issue.id}`, "PATCH", 200, {
+      delegateId: s.workerId,
+    });
+    expect(await retry.json()).not.toHaveProperty("dispatch");
+    expect(gateway).toHaveBeenCalledOnce();
+    expect(s.board.listIssues(s.projectId)).toHaveLength(1);
+    expect(s.board.listSessions(issue.id)).toHaveLength(1);
+  });
+
+  it("persists an empty initial directive before dispatch and does not retry an in-flight start", async () => {
+    const s = fixture();
+    const before = s.issue();
+    const path = `/issues/${before.id}`;
+    let signal = () => {};
+    const started = new Promise<void>((resolve) => {
+      signal = resolve;
+    });
+    let release = () => {};
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const gateway = vi.spyOn(s.workers, "start").mockImplementationOnce(async () => {
+      signal();
+      await wait;
+    });
+    const pending = checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    try {
+      await started;
+      const session = s.board.listSessions(before.id)[0];
+      if (session === undefined) throw new Error("Missing pending session.");
+      expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ directive: "" }));
+      expect(s.board.listActivities(session.id)).toMatchObject([
+        { type: "prompt", body: "", authorId: s.ownerId },
+      ]);
+      expect(session.state).toBe("pending");
+
+      const repeated = await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+      expect(await repeated.json()).not.toHaveProperty("dispatch");
+      expect(gateway).toHaveBeenCalledOnce();
+      expect(s.board.listSessions(before.id)).toHaveLength(1);
+    } finally {
+      release();
+      await pending;
+    }
+    expect(await (await pending).json()).toMatchObject({ dispatch: { status: "started" } });
+  });
+
+  it("rolls back the issue and session and never starts a Worker if its first prompt cannot be saved", async () => {
+    const s = fixture();
+    const path = `/projects/${s.projectId}/issues`;
+    const first = vi.spyOn(s.board, "addActivity").mockImplementationOnce(() => {
+      throw new ToolFailure("upstream", "The first activity could not be saved.");
+    });
+    const start = vi.spyOn(s.workers, "start");
+    await error(
+      await s.request(path, "POST", {
+        title: "Atomic delegated issue",
+        description: "Plan first.",
+        delegateId: s.workerId,
+      }),
+      502,
+      "upstream",
+      path,
+    );
+    expect(first).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(s.board.listIssues(s.projectId)).toEqual([]);
+    expect(
+      s.engine.log.list({ types: ["issue.created", "session.created", "activity.created"] }),
+    ).toEqual([]);
   });
 
   it("blocks canceled and duplicate status types while a pull request link remains", async () => {

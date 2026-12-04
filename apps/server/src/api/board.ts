@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { ChangeMeta, IssueRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { dispatchIssueDelegate } from "../tools/worker-dispatch.js";
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
 import { pageIssues, pageLimit, pageRows } from "./pagination.js";
@@ -229,7 +230,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     });
     const changeMeta = meta(c, threadId);
     const { issue, dispatch } = engine.log.transaction(() => {
-      const issue = board.createIssue(
+      const created = board.createIssue(
         {
           ...input,
           projectId: project.id,
@@ -240,15 +241,19 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
         },
         changeMeta,
       );
-      return {
-        issue,
-        dispatch: delegateId
-          ? engine.prepareIssueDelegate(issue, delegateId, changeMeta)
-          : undefined,
-      };
+      const dispatch = delegateId
+        ? engine.prepareIssueDelegate(created, delegateId, changeMeta)
+        : undefined;
+      return { issue: board.getIssue(created.id) ?? created, dispatch };
     });
-    await dispatch?.();
-    return c.json({ issue: issueView(board.getIssue(issue.id) ?? issue, project.key) }, 201);
+    const outcome = await dispatchIssueDelegate(dispatch);
+    return c.json(
+      {
+        issue: issueView(issue, project.key),
+        ...(outcome === undefined ? {} : { dispatch: outcome }),
+      },
+      201,
+    );
   });
 
   app.get("/api/issues/:issueId", (c) => {
@@ -265,16 +270,18 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       const before = found(board.getIssue(issue.id), "The issue");
       const changed = board.updateIssue(issue.id, input, changeMeta);
       const delegate = input.delegateId;
-      return {
-        changed,
-        dispatch:
-          delegate && delegate !== before.delegateId
-            ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
-            : undefined,
-      };
+      const dispatch =
+        delegate &&
+        (delegate !== before.delegateId || board.canRetryIssueDelegate(before, delegate))
+          ? engine.prepareIssueDelegate(changed, delegate, changeMeta)
+          : undefined;
+      return { changed: board.getIssue(changed.id) ?? changed, dispatch };
     });
-    await dispatch?.();
-    return c.json({ issue: issueView(board.getIssue(issue.id) ?? changed, project.key) });
+    const outcome = await dispatchIssueDelegate(dispatch);
+    return c.json({
+      issue: issueView(changed, project.key),
+      ...(outcome === undefined ? {} : { dispatch: outcome }),
+    });
   });
 
   app.patch("/api/issues/:issueId/status", async (c) => {

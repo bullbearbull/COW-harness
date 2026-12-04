@@ -27,6 +27,13 @@ export interface WorkerStart {
   readBranch?: string;
 }
 
+/** The gateway explicitly confirms that it did not start the Worker. */
+export class WorkerStartRejected extends ToolFailure {
+  constructor() {
+    super("upstream", "The Worker did not start.");
+  }
+}
+
 export interface WorkerGateway {
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string): Promise<void>;
@@ -73,7 +80,7 @@ export interface ExternalMessenger {
 
 /** Stand-ins until the Worker runner and the repository host are connected. */
 export const unconnectedWorkers: WorkerGateway = {
-  start: () => Promise.reject(notConnected("Workers are")),
+  start: () => Promise.reject(new WorkerStartRejected()),
   prompt: () => Promise.reject(notConnected("Workers are")),
 };
 
