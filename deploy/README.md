@@ -80,7 +80,7 @@ the loopback service beyond its host.
 To select a repository host, set `COW_REPO_HOST=github` or `local-git` and
 `COW_REPO_OWNER` and `COW_REPO_NAME` for a single repository. GitHub needs
 `COW_GITHUB_TOKEN` in the server environment only. It accepts an optional
-HTTPS `COW_GITHUB_API_URL` without embedded credentials. Local Git needs an
+HTTPS `COW_GITHUB_API_URL` without embedded credentials. For branch deletion on a custom GitHub host, set HTTPS `COW_GITHUB_GRAPHQL_URL` if the API URL does not use the standard `/api/v3` suffix. Local Git needs an
 absolute `COW_LOCAL_GIT_DIR` pointing to a mounted Git directory inside the
 server; use a read-only mount. This mode cannot publish branches, delete
 branches, or open or merge pull requests. Omitting `COW_REPO_HOST` leaves the

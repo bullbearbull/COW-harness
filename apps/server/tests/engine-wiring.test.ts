@@ -207,6 +207,63 @@ describe("scoped repository host wiring", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [undefined, undefined, "https://api.github.com/graphql"],
+    [
+      "https://enterprise.example.invalid:8443/git/api/v3/",
+      "",
+      "https://enterprise.example.invalid:8443/git/api/graphql",
+    ],
+    [
+      "https://enterprise.example.invalid/rest",
+      "https://enterprise.example.invalid/custom/graphql",
+      "https://enterprise.example.invalid/custom/graphql",
+    ],
+  ])("uses only the verified GraphQL endpoint for %s", async (api, graphql, expected) => {
+    const request = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ node_id: "fixture-repository" }))
+      .mockResolvedValueOnce(Response.json({ data: { updateRefs: {} } }));
+    const { repo } = configuredRepoHost(
+      { ...githubEnv, COW_GITHUB_API_URL: api, COW_GITHUB_GRAPHQL_URL: graphql },
+      request,
+    );
+    await expect(
+      repo.deleteBranch({ repo: "Example/Fixture", branch: "cow/fixture", sha: HEAD }),
+    ).resolves.toBeUndefined();
+    expect(request).toHaveBeenNthCalledWith(
+      2,
+      expected,
+      expect.objectContaining({ method: "POST", redirect: "error" }),
+    );
+  });
+
+  it("gives a no-effect setup hint without dispatching to an unknown custom GraphQL endpoint", async () => {
+    const request = vi.fn<typeof globalThis.fetch>();
+    const { repo } = configuredRepoHost(
+      { ...githubEnv, COW_GITHUB_API_URL: "https://enterprise.example.invalid/rest/api/v3/extra" },
+      request,
+    );
+    await expect(
+      repo.deleteBranch({ repo: "Example/Fixture", branch: "cow/fixture", sha: HEAD }),
+    ).rejects.toMatchObject({
+      name: "BranchDeleteNoEffectError",
+      error: { code: "invalid_input", message: expect.stringContaining("COW_GITHUB_GRAPHQL_URL") },
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "http://enterprise.example.invalid/graphql",
+    "https://user:fixture@enterprise.example.invalid/graphql",
+    "https://enterprise.example.invalid:99999/graphql",
+    "https://enterprise.example.invalid/graphql?fixture=test",
+  ])("rejects nonconforming GraphQL endpoint without leaking its raw value", (graphql) => {
+    expect(() => configuredRepoHost({ ...githubEnv, COW_GITHUB_GRAPHQL_URL: graphql })).toThrow(
+      /^COW_GITHUB_GRAPHQL_URL must be an HTTPS URL without credentials, query or fragment\.$/u,
+    );
+  });
+
   it("treats an empty GitHub API URL as the official default", () => {
     const { repo } = configuredRepoHost({ ...githubEnv, COW_GITHUB_API_URL: "" });
     expect(repo.repositoryIdentity?.("Example/Fixture")).toMatchObject({ host: "github.com" });

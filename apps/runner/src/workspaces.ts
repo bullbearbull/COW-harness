@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import { isGeneration, isRunnerSessionId, validateGeneration } from "./generation.js";
+import { isInside } from "./paths.js";
 
 export interface WorkspacesOptions {
   root: string;
@@ -208,6 +209,75 @@ function execute(
       },
     );
   });
+}
+
+const GUARDED_INDEX = ["ls-files", "-v", "--stage", "-z", "--cached"];
+const MAX_GUARDED_SUBMODULES = 128;
+const MAX_GUARDED_SUBMODULE_DEPTH = 16;
+
+function unverifiedSubmodule() {
+  return new RunnerError(
+    "conflict",
+    "The initialized workspace submodules could not be verified as clean.",
+  );
+}
+
+function guardedSubmodulePaths(index: Buffer): string[] {
+  if (index.length === 0) return [];
+  if (index[index.length - 1] !== 0) throw unverifiedSubmodule();
+  const records = new TextDecoder("utf8", { fatal: true }).decode(index).split("\0").slice(0, -1);
+  const submodules: string[] = [];
+  for (const record of records) {
+    // -v exposes assume-unchanged as lowercase and skip-worktree as S.
+    const entry = /^H ([0-7]{6}) (?:[a-f0-9]{40}|[a-f0-9]{64}) 0\t([\s\S]+)$/u.exec(record);
+    if (!entry)
+      throw new RunnerError(
+        "conflict",
+        "The workspace index contains a nonstandard tracked entry.",
+      );
+    if (entry[1] === "160000" && entry[2] !== undefined) submodules.push(entry[2]);
+  }
+  return submodules;
+}
+
+async function initializedWorktree(worktree: string, relative: string, issueDirectory: string) {
+  if (
+    relative.includes("\\") ||
+    relative
+      .split("/")
+      .some((name) => !name || name === "." || name === ".." || name.toLowerCase() === ".git")
+  ) {
+    throw unverifiedSubmodule();
+  }
+  const candidate = path.resolve(worktree, relative);
+  if (!isInside(worktree, candidate)) throw unverifiedSubmodule();
+  let entry: Awaited<ReturnType<typeof lstat>>;
+  try {
+    entry = await lstat(candidate);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+  if (!entry.isDirectory() || (await realpath(candidate)) !== candidate)
+    throw unverifiedSubmodule();
+  const gitEntry = path.join(candidate, ".git");
+  let metadata: Awaited<ReturnType<typeof lstat>>;
+  try {
+    metadata = await lstat(gitEntry);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" && (await readdir(candidate)).length === 0) return undefined;
+    throw error;
+  }
+  if (metadata.isDirectory()) return candidate;
+  if (!metadata.isFile() || metadata.size > 4096) throw unverifiedSubmodule();
+  const pointer = /^gitdir: ([^\r\n\0]+)\r?\n?$/u.exec(await readFile(gitEntry, "utf8"))?.[1];
+  if (pointer === undefined) throw unverifiedSubmodule();
+  const requested = path.resolve(candidate, pointer);
+  if (!isInside(issueDirectory, requested) || requested === issueDirectory)
+    throw unverifiedSubmodule();
+  const actual = await realpath(requested);
+  if (!isInside(issueDirectory, actual) || actual === issueDirectory) throw unverifiedSubmodule();
+  return candidate;
 }
 
 function pathAfter(record: string, fieldCount: number): string {
@@ -577,26 +647,21 @@ export class Workspaces {
   }
 
   async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
+    let submodules: string[] = [];
     if (includeIgnored) {
       // A clean status alone is insufficient if Git is told not to inspect
       // some tracked paths. NUL-delimit so path content cannot forge a tag.
-      const { stdout: indexed } = await this.runWorktreeGit(
-        issueId,
-        ["ls-files", "-v", "-z", "--cached"],
-        { guarded: true },
-      );
-      if (indexed.length !== 0 && indexed[indexed.length - 1] !== 0) {
-        throw new RunnerError("conflict", "The workspace index could not be verified.");
-      }
-      for (const entry of indexed.toString("utf8").split("\0").slice(0, -1)) {
-        if (!entry.startsWith("H ")) {
-          throw new RunnerError(
-            "conflict",
-            "The workspace index contains a nonstandard tracked entry.",
-          );
-        }
+      const { stdout: indexed } = await this.runWorktreeGit(issueId, GUARDED_INDEX, {
+        guarded: true,
+      });
+      try {
+        submodules = guardedSubmodulePaths(indexed);
+      } catch (error) {
+        if (error instanceof RunnerError) throw error;
+        throw unverifiedSubmodule();
       }
     }
+    if (submodules.length !== 0) await this.verifyGuardedSubmodules(issueId, submodules);
     const { stdout } = await this.runWorktreeGit(
       issueId,
       [
@@ -611,6 +676,63 @@ export class Workspaces {
       { guarded: includeIgnored },
     );
     return parseStatus(stdout);
+  }
+
+  private async verifyGuardedSubmodules(issueId: string, paths: string[]): Promise<void> {
+    const deadline = performance.now() + this.guardedGitTimeoutMs;
+    const timeRemaining = () => {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0)
+        throw new RunnerError(
+          "timeout",
+          "The guarded workspace submodule verification timed out.",
+          true,
+        );
+      return remaining;
+    };
+    let visited = 0;
+    const seen = new Set<string>();
+    try {
+      const root = await realpath(await this.requireWorktree(issueId));
+      const issueDirectory = await realpath(this.issuePath(issueId));
+      const visit = async (worktree: string, entries: string[], depth: number): Promise<void> => {
+        for (const entry of entries) {
+          timeRemaining();
+          if (++visited > MAX_GUARDED_SUBMODULES || depth > MAX_GUARDED_SUBMODULE_DEPTH)
+            throw unverifiedSubmodule();
+          const child = await initializedWorktree(worktree, entry, issueDirectory);
+          if (child === undefined) continue;
+          if (seen.has(child)) throw unverifiedSubmodule();
+          seen.add(child);
+          const { stdout: index } = await this.git(issueId, child, GUARDED_INDEX, {
+            timeoutMs: timeRemaining(),
+          });
+          await visit(child, guardedSubmodulePaths(index), depth + 1);
+          const { stdout: status } = await this.git(
+            issueId,
+            child,
+            [
+              "--no-optional-locks",
+              "status",
+              "--ignored",
+              "--ignore-submodules=none",
+              "--porcelain=v2",
+              "-z",
+              "--untracked-files=all",
+            ],
+            { timeoutMs: timeRemaining() },
+          );
+          // Without --branch the only acceptable result is empty. Unknown or
+          // malformed output cannot be mistaken for proof of a clean child.
+          if (status.length !== 0) throw unverifiedSubmodule();
+        }
+      };
+      await visit(root, paths, 1);
+      timeRemaining();
+    } catch (error) {
+      if (error instanceof RunnerError && error.error.code === "timeout") throw error;
+      throw unverifiedSubmodule();
+    }
   }
 
   async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {

@@ -26,10 +26,13 @@ function tokenFrom(env: Environment): string {
   return token;
 }
 
-function configuredApi(value: string | undefined): string | undefined {
+function configuredApi(
+  value: string | undefined,
+  setting: "COW_GITHUB_API_URL" | "COW_GITHUB_GRAPHQL_URL",
+): string | undefined {
   if (value === undefined || value === "") return undefined;
   const invalid = () =>
-    new Error("COW_GITHUB_API_URL must be an HTTPS URL without credentials, query or fragment.");
+    new Error(`${setting} must be an HTTPS URL without credentials, query or fragment.`);
   let url: URL;
   try {
     url = new URL(value);
@@ -62,12 +65,22 @@ export function configuredRepoHost(
   const repository = `${env.COW_REPO_OWNER}/${env.COW_REPO_NAME}`;
   validateRepo(repository);
   let host: RepoHost;
+  let hasGitHubGraphql = false;
   if (mode === "github") {
-    host = new GitHubRepoHost({
-      token: tokenFrom(env),
-      apiUrl: configuredApi(env.COW_GITHUB_API_URL),
-      fetch,
-    });
+    const apiUrl = configuredApi(env.COW_GITHUB_API_URL, "COW_GITHUB_API_URL");
+    let graphqlUrl = configuredApi(env.COW_GITHUB_GRAPHQL_URL, "COW_GITHUB_GRAPHQL_URL");
+    if (graphqlUrl === undefined && apiUrl !== undefined) {
+      const enterprise = new URL(apiUrl);
+      if (/\/api\/v3\/?$/u.test(enterprise.pathname)) {
+        enterprise.pathname = enterprise.pathname.replace(/\/api\/v3\/?$/u, "/api/graphql");
+        graphqlUrl = enterprise.href;
+      }
+    }
+    hasGitHubGraphql =
+      graphqlUrl !== undefined ||
+      apiUrl === undefined ||
+      apiUrl.replace(/\/+$/u, "") === "https://api.github.com";
+    host = new GitHubRepoHost({ token: tokenFrom(env), apiUrl, graphqlUrl, fetch });
   } else {
     const path = env.COW_LOCAL_GIT_DIR;
     if (path === undefined || !isAbsolute(path) || path.includes("\0")) {
@@ -116,6 +129,13 @@ export function configuredRepoHost(
       deleteBranch: async (input) => {
         if (mode === "local-git")
           throw new BranchDeleteNoEffectError("forbidden", localRefusal, false);
+        if (!hasGitHubGraphql) {
+          throw new BranchDeleteNoEffectError(
+            "invalid_input",
+            "Set COW_GITHUB_GRAPHQL_URL to the GitHub GraphQL HTTPS endpoint before deleting branches with this API URL.",
+            false,
+          );
+        }
         return host.deleteBranch({ ...input, repo: name(input.repo) });
       },
     },

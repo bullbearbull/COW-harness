@@ -11,7 +11,10 @@ const readToken = "second-placeholder-fixture-value";
 const issueId = "iss_read";
 const sessionId = "ses_read";
 
-async function fixture(readEnabled = false, timeoutFixture = false) {
+async function fixture(
+  readEnabled = false,
+  gitFixture: boolean | "recursive-clean" | "recursive-ignored" | "recursive-error" = false,
+) {
   const { root } = await temp();
   const workspaces = new Workspaces({ root });
   const bare = await workspaces.ensureRepo(issueId, "sha1");
@@ -31,11 +34,38 @@ async function fixture(readEnabled = false, timeoutFixture = false) {
 
   // Use the real request handler without a socket or a live runner service.
   let guardedWorkspaces = workspaces;
-  if (timeoutFixture) {
+  if (gitFixture === true) {
     const program = path.join(root, "slow-git");
     await writeFile(program, "#!/bin/sh\nexec sleep 10\n");
     await chmod(program, 0o700);
     guardedWorkspaces = new Workspaces({ root, git: program, guardedGitTimeoutMs: 40 });
+  } else if (typeof gitFixture === "string") {
+    // Synthetic Git output, no mutations to a real submodule index or config.
+    const child = path.join(work, "vendor");
+    const nested = path.join(child, "nested");
+    await mkdir(path.join(child, ".git"), { recursive: true });
+    await mkdir(path.join(nested, ".git"), { recursive: true });
+    const program = path.join(root, "fixture-git");
+    const output = [
+      `#!${process.execPath}`,
+      `const root = ${JSON.stringify(work)}; const child = ${JSON.stringify(child)}; const nested = ${JSON.stringify(nested)};`,
+      `const oid = ${JSON.stringify(head)}; const mode = ${JSON.stringify(gitFixture)};`,
+      "const cwd = process.cwd(); const options = process.argv.slice(2);",
+      "if (![root, child, nested].includes(cwd)) process.exit(6);",
+      'if (options.includes("ls-files")) {',
+      ' if (!options.includes("--stage")) process.exit(7);',
+      ' const submodule = cwd === root ? "vendor" : cwd === child ? "nested" : "";',
+      ' if (submodule) process.stdout.write("H 160000 " + oid + " 0\\t" + submodule + "\\0");',
+      '} else if (options.includes("status")) {',
+      ' if (!options.includes("--ignored") || !options.includes("--ignore-submodules=none")) process.exit(8);',
+      ' if (cwd === root) process.stdout.write("# branch.oid " + oid + "\\0# branch.head (detached)\\0");',
+      ' if (cwd === nested && mode === "recursive-ignored") process.stdout.write("! generated.txt\\0");',
+      ' if (cwd === nested && mode === "recursive-error") process.exit(9);',
+      "} else process.exit(10);",
+    ].join("\n");
+    await writeFile(program, `${output}\n`);
+    await chmod(program, 0o700);
+    guardedWorkspaces = new Workspaces({ root, git: program });
   }
   const tracker = new ProcessTracker();
   const handle = createRunnerHandler({
@@ -93,7 +123,7 @@ describe("guarded detached checkout reads", () => {
     async (tag) => {
       const { client, head, workspaces } = await fixture();
       const gitCommand = vi.spyOn(workspaces, "runWorktreeGit").mockResolvedValueOnce({
-        stdout: Buffer.from(`${tag} readme.txt\0`),
+        stdout: Buffer.from(`${tag} 100644 ${head} 0\treadme.txt\0`),
         truncated: false,
       });
       await expect(
@@ -107,7 +137,7 @@ describe("guarded detached checkout reads", () => {
       ).rejects.toMatchObject({ error: { code: "conflict" } });
       expect(gitCommand).toHaveBeenCalledExactlyOnceWith(
         issueId,
-        ["ls-files", "-v", "-z", "--cached"],
+        ["ls-files", "-v", "--stage", "-z", "--cached"],
         { guarded: true },
       );
     },
@@ -117,7 +147,10 @@ describe("guarded detached checkout reads", () => {
     const { client, head, workspaces } = await fixture();
     const gitCommand = vi
       .spyOn(workspaces, "runWorktreeGit")
-      .mockResolvedValueOnce({ stdout: Buffer.from("H dependency\0"), truncated: false })
+      .mockResolvedValueOnce({
+        stdout: Buffer.from(`H 160000 ${head} 0\tdependency\0`),
+        truncated: false,
+      })
       .mockResolvedValueOnce({
         stdout: Buffer.from(
           `# branch.oid ${head}\0# branch.head (detached)\x001 .M S.M. 160000 160000 160000 ${head} ${head} dependency\0`,
@@ -140,6 +173,25 @@ describe("guarded detached checkout reads", () => {
       { guarded: true },
     );
   });
+
+  it.each(["recursive-clean", "recursive-ignored", "recursive-error"] as const)(
+    "verifies initialized nested submodules before the read (%s)",
+    async (mode) => {
+      const { client, head } = await fixture(false, mode);
+      const read = client.call({
+        issueId,
+        sessionId,
+        expectedDetachedHead: head,
+        tool: "read_file",
+        input: { path: "readme.txt" },
+      });
+      if (mode === "recursive-clean") {
+        await expect(read).resolves.toMatchObject({ detachedHead: head });
+      } else {
+        await expect(read).rejects.toMatchObject({ error: { code: "conflict" } });
+      }
+    },
+  );
 
   it("ignores a reused group only when a replacement leader is proven", async () => {
     const { work } = await fixture();
