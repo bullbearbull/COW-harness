@@ -15,6 +15,8 @@ import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
+import { registerBoardApi } from "./board.js";
+import { parse, readJson } from "./input.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -52,7 +54,7 @@ const ModelGroupBody = z.strictObject({
 const ProviderAccountBody = z.strictObject({ balanceSource: z.enum(["provider_api", "counted"]) });
 const PAGE = 500;
 
-type Env = { Variables: { personId: string } };
+export type ApiEnv = { Variables: { personId: string } };
 
 /**
  * 05 §6. The HTTP API for people: project chat, threads and their cards,
@@ -60,10 +62,10 @@ type Env = { Variables: { personId: string } };
  * resumable with `Last-Event-ID`). The health probe is public; all other API
  * routes need a person's bearer token and run as `principal` (02 §4).
  */
-export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
+export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
   const keepAliveMs = options.keepAliveMs ?? 15_000;
-  const app = new Hono<Env>();
+  const app = new Hono<ApiEnv>();
 
   app.onError((error, c) => {
     if (error instanceof ToolFailure)
@@ -196,6 +198,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
     return c.json({ messageId: envelope.id }, 201);
   });
 
+  app.get("/api/decisions/:decisionId/merge-review", async (c) => {
+    const review = await engine.mergeReview(c.req.param("decisionId"), c.get("personId"));
+    c.header("Cache-Control", "no-store");
+    return c.json(review);
+  });
+
   app.post("/api/decisions/:decisionId/answer", async (c) => {
     const body = parse(AnswerBody, await readJson(c.req.raw));
     const envelope = engine.answerDecision(
@@ -276,31 +284,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<Env> {
     });
   });
 
+  registerBoardApi(app, engine);
   return app;
 }
 
 function digest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
-}
-
-async function readJson(request: Request): Promise<unknown> {
-  try {
-    return await request.json();
-  } catch {
-    throw new ToolFailure("invalid_input", "The request body is not JSON.");
-  }
-}
-
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  const parsed = schema.safeParse(value);
-  if (!parsed.success) {
-    const detail = parsed.error.issues
-      .slice(0, 5)
-      .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
-      .join("; ");
-    throw new ToolFailure("invalid_input", `The request does not match: ${detail}.`);
-  }
-  return parsed.data;
 }
 
 function threadView(thread: ThreadRow) {

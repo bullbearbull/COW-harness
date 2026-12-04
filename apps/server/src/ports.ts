@@ -27,6 +27,25 @@ export interface WorkerStart {
   readBranch?: string;
 }
 
+/** The gateway explicitly confirms that it did not start the Worker. */
+export class WorkerStartRejected extends ToolFailure {
+  constructor() {
+    super("upstream", "The Worker did not start.");
+  }
+}
+
+/** Use only when the gateway knows that it did not accept the follow-up. */
+export class WorkerPromptRejected extends ToolFailure {
+  constructor(code: "upstream" | "conflict" = "upstream") {
+    super(
+      code,
+      code === "conflict"
+        ? "The Worker session is closed."
+        : "The Worker did not accept the prompt.",
+    );
+  }
+}
+
 export interface WorkerGateway {
   start(request: WorkerStart): Promise<void>;
   prompt(sessionId: string, text: string): Promise<void>;
@@ -36,6 +55,28 @@ export interface PullRequestOpened {
   number: number;
   url: string;
   headSha: string;
+}
+
+export interface PullRequestDiff {
+  headSha: string;
+  baseSha: string;
+  files: {
+    path: string;
+    previousPath?: string;
+    status: "added" | "modified" | "removed" | "renamed";
+    additions: number;
+    deletions: number;
+    patch: string | null;
+    patchTruncated: boolean;
+  }[];
+  truncated: boolean;
+}
+
+export interface PullRequestReviewStatus {
+  headSha: string;
+  state: "open" | "closed" | "merged";
+  mergeable: boolean | null;
+  checks: { name: string; status: string; conclusion: string | null }[];
 }
 
 export interface RepoHost {
@@ -48,6 +89,8 @@ export interface RepoHost {
   }): Promise<PullRequestOpened>;
   /** The pull request's head right now (03 §4 re-check before a merge). */
   pullRequestHead(repo: string, pr: number): Promise<string>;
+  pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
+  pullRequestStatus(repo: string, pr: number): Promise<PullRequestReviewStatus>;
   mergePullRequest(input: {
     repo: string;
     pr: number;
@@ -73,13 +116,15 @@ export interface ExternalMessenger {
 
 /** Stand-ins until the Worker runner and the repository host are connected. */
 export const unconnectedWorkers: WorkerGateway = {
-  start: () => Promise.reject(notConnected("Workers are")),
-  prompt: () => Promise.reject(notConnected("Workers are")),
+  start: () => Promise.reject(new WorkerStartRejected()),
+  prompt: () => Promise.reject(new WorkerPromptRejected()),
 };
 
 export const unconnectedRepo: RepoHost = {
   openPullRequest: () => Promise.reject(notConnected("The repository host is")),
   pullRequestHead: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestDiff: () => Promise.reject(notConnected("The repository host is")),
+  pullRequestStatus: () => Promise.reject(notConnected("The repository host is")),
   mergePullRequest: () => Promise.reject(notConnected("The repository host is")),
   branchHead: () => Promise.reject(notConnected("The repository host is")),
   deleteBranch: () => Promise.reject(notConnected("The repository host is")),
