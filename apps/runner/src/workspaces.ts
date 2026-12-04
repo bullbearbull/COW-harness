@@ -30,6 +30,10 @@ export interface WorktreeStatus {
   }[];
 }
 
+export interface WorkspaceStatus extends WorktreeStatus {
+  generation?: string;
+}
+
 export interface GitExecution {
   stdout: Buffer;
   truncated: boolean;
@@ -403,6 +407,12 @@ export class Workspaces {
       "--branch",
     ]);
     return parseStatus(stdout);
+  }
+
+  async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
+    const status = await this.status(issueId);
+    const generation = await this.readGeneration(issueId);
+    return generation === undefined ? status : { ...status, generation };
   }
 
   async discardChanges(issueId: string): Promise<string[]> {

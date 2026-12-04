@@ -272,7 +272,7 @@ export function createRunnerHandler({
         });
       }
       case "/v1/workspaces/status":
-        return queue(issueId, () => workspaces.status(issueId));
+        return queue(issueId, () => workspaces.statusWithGeneration(issueId));
       case "/v1/workspaces/discard":
         return queue(issueId, async () => ({ paths: await workspaces.discardChanges(issueId) }));
       case "/v1/workspaces/reset": {
@@ -295,7 +295,7 @@ export function createRunnerHandler({
         return queue(issueId, async () => {
           await tracker.stopWorkspace(await workspaces.workspaceForRemoval(issueId, generation));
           await workspaces.remove(issueId, generation);
-          return {};
+          return generation !== undefined ? { generationChecked: true } : {};
         }).finally(() => {
           removing.delete(issueId);
         });

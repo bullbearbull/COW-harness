@@ -156,6 +156,7 @@ function inspectFixture(onScan: number, gone = false) {
     table,
     readIdentity,
     readEnvironment,
+    readUid: async () => process.geteuid?.() ?? 1000,
     async readCwd() {
       return { directory: cwd, identity: { dev: 1n, ino: 1n } };
     },
@@ -436,6 +437,40 @@ describe("runner HTTP service", () => {
     expect(stop).toHaveBeenCalledTimes(2);
   });
 
+  it("recovers a replacement generation through status after losing the prepare response", async () => {
+    const fixture = await setup();
+    const { workspaces, client } = fixture;
+    const initial = await prepare(fixture);
+    const dropped = new RunnerClient({
+      baseUrl: fixture.baseUrl,
+      token: fixture.token,
+      fetch: async (target, init) => {
+        const response = await fetch(target, init);
+        expect(response.status).toBe(200);
+        await response.body?.cancel();
+        throw new DOMException("Fixture lost the prepared response", "TimeoutError");
+      },
+    });
+    await expect(dropped.prepare({ issueId, branch, start: initial.start })).rejects.toMatchObject({
+      error: {
+        code: "timeout",
+        retryable: false,
+        message: expect.stringContaining("outcome is unknown"),
+      },
+    });
+    const current = await client.status(issueId);
+    expect(current).toMatchObject({ head: initial.start, generation: expect.any(String) });
+    expect(current.generation).not.toBe(initial.generation);
+
+    await rm(path.join(path.dirname(workspaces.worktreePath(issueId)), ".workspace-generation"));
+    expect(await client.status(issueId)).toEqual({
+      branch,
+      changed: [],
+      clean: true,
+      head: initial.start,
+    });
+  });
+
   it("requires a prepared workspace and validates tool payloads", async () => {
     const fixture = await setup();
     const { client } = fixture;
@@ -648,6 +683,7 @@ describe("runner HTTP service", () => {
       table: async () => new Map([[live.pid, live]]),
       readEnvironment: async () => "",
       readCwd: async () => ({ directory: deletedCwd, identity: { dev: 1n, ino: 1n } }),
+      readUid: async () => process.geteuid?.() ?? 1000,
       readIdentity,
     });
     const fixture = await setup({ tracker });
@@ -662,6 +698,123 @@ describe("runner HTTP service", () => {
     expect(remove).not.toHaveBeenCalled();
     await expect(fixture.client.status(issueId)).resolves.toMatchObject({ head: start });
   });
+
+  it("does not trace children from a stale process-table root identity", async () => {
+    const previous: LinuxProcess = {
+      pid: 2_100_021,
+      ppid: 0,
+      pgrp: 2_100_021,
+      state: "S",
+      start: "17",
+    };
+    const current = { ...previous, start: "18" };
+    const child: LinuxProcess = {
+      pid: 2_100_022,
+      ppid: current.pid,
+      pgrp: 2_100_022,
+      state: "S",
+      start: "19",
+    };
+    let observed = previous;
+    const readIdentity = vi.fn((pid: number) => (pid === previous.pid ? observed : child));
+    const readEnvironment = vi.fn(async () => "");
+    const deliver = vi.fn(() => {
+      throw new Error("A noncandidate must not receive a signal");
+    });
+    const tracker = new ProcessTracker(
+      {
+        table: async () => {
+          // The root record is stale by the time its table's child record exists.
+          observed = current;
+          return new Map([
+            [previous.pid, previous],
+            [child.pid, child],
+          ]);
+        },
+        readEnvironment,
+        readCwd: async () => ({ directory: process.cwd(), identity: { dev: 1n, ino: 1n } }),
+        readUid: async () => process.geteuid?.() ?? 1000,
+        readIdentity: async (pid) => readIdentity(pid),
+      },
+      { readIdentity, signal: deliver },
+    );
+    const fixture = await setup({ tracker });
+    const { path: work, generation } = await prepare(fixture);
+    tracker.bindWorkspace(sessionId, work);
+    tracker.track(sessionId, previous.pid);
+    if (process.platform !== "linux") {
+      await expect(fixture.client.remove(issueId, generation)).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+      return;
+    }
+    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
+      generationChecked: true,
+    });
+    expect(readIdentity.mock.calls).toEqual([[previous.pid], [previous.pid], [previous.pid]]);
+    expect(readEnvironment).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each(["same-uid denied", "same-uid unmarked", "same-uid marked", "other-uid denied"] as const)(
+    "handles unreadable cwd according to process UID (%s)",
+    async (mode) => {
+      const live: LinuxProcess = {
+        pid: 2_100_023,
+        ppid: 0,
+        pgrp: 2_100_023,
+        state: "S",
+        start: "21",
+      };
+      const runnerUid = process.geteuid?.() ?? 1000;
+      let active = true;
+      let workspace = "";
+      const readIdentity = () => (active ? live : undefined);
+      const readUid = vi.fn(async () => (mode === "other-uid denied" ? runnerUid + 1 : runnerUid));
+      const readEnvironment = vi.fn(async () => {
+        if (mode.endsWith("denied"))
+          throw Object.assign(new Error("Fixture environ access denied"), { code: "EACCES" });
+        return mode === "same-uid marked" ? `COW_WORKSPACE=${workspace}\0` : "";
+      });
+      const deliver = vi.fn(() => {
+        active = false;
+        return true;
+      });
+      const tracker = new ProcessTracker(
+        {
+          table: async () => (active ? new Map([[live.pid, live]]) : new Map()),
+          readEnvironment,
+          readCwd: async () => {
+            throw Object.assign(new Error("Fixture cwd access denied"), { code: "EACCES" });
+          },
+          readUid,
+          readIdentity: async () => readIdentity(),
+        },
+        { readIdentity, signal: deliver },
+      );
+      const fixture = await setup({ tracker });
+      const { path: work, generation } = await prepare(fixture);
+      workspace = work;
+      const remove = vi.spyOn(fixture.workspaces, "remove");
+      const removal = fixture.client.remove(issueId, generation);
+      if (process.platform !== "linux" || mode === "same-uid denied") {
+        await expect(removal).rejects.toMatchObject({
+          error: { code: "upstream", message: expect.stringMatching(/verif/) },
+        });
+        expect(remove).not.toHaveBeenCalled();
+      } else {
+        await expect(removal).resolves.toEqual({ generationChecked: true });
+        expect(remove).toHaveBeenCalledOnce();
+      }
+      if (process.platform === "linux") expect(readUid).toHaveBeenCalledWith(live.pid);
+      if (process.platform !== "linux" || mode === "other-uid denied")
+        expect(readEnvironment).not.toHaveBeenCalled();
+      else expect(readEnvironment).toHaveBeenCalledWith(live.pid);
+      if (process.platform === "linux" && mode === "same-uid marked")
+        expect(deliver).toHaveBeenCalledWith(live.pid, "SIGTERM");
+      else expect(deliver).not.toHaveBeenCalled();
+    },
+  );
 
   it("checks tracked lineage outside the workspace and retains an unreadable candidate", async () => {
     const leader: LinuxProcess = {
@@ -696,6 +849,7 @@ describe("runner HTTP service", () => {
         table: async () => new Map(live),
         readEnvironment,
         readCwd: async () => ({ directory: process.cwd(), identity: { dev: 1n, ino: 1n } }),
+        readUid: async () => process.geteuid?.() ?? 1000,
         readIdentity: async (pid) => readIdentity(pid),
       },
       { readIdentity, signal: deliver },
@@ -721,7 +875,9 @@ describe("runner HTTP service", () => {
     live.delete(leader.pid);
     live.set(child.pid, { ...child, ppid: 0 });
     denied = false;
-    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({});
+    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
+      generationChecked: true,
+    });
     expect(readEnvironment.mock.calls).toEqual([[child.pid], [child.pid]]);
     expect(deliver.mock.calls).toEqual([[child.pid, "SIGTERM"]]);
   });
@@ -750,6 +906,7 @@ describe("runner HTTP service", () => {
         table: async () => (present && discovered ? new Map([[live.pid, live]]) : new Map()),
         readEnvironment,
         readCwd: async () => ({ directory: deletedCwd, identity: { dev: 1n, ino: 1n } }),
+        readUid: async () => process.geteuid?.() ?? 1000,
         readIdentity: async () => readIdentity(),
       },
       { readIdentity, signal: deliver },
@@ -784,7 +941,9 @@ describe("runner HTTP service", () => {
     discovered = false;
     deletedCwd = path.dirname(work);
     signalFails = false;
-    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({});
+    await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
+      generationChecked: true,
+    });
     expect(readEnvironment).toHaveBeenCalledTimes(2);
     expect(deliver.mock.calls).toEqual([
       [live.pid, "SIGTERM"],
@@ -1174,6 +1333,24 @@ describe("runner HTTP client", () => {
       },
       (c: RunnerClient) => c.status(issueId),
       "read",
+    ],
+    [
+      "status malformed generation",
+      { branch, head: "1".repeat(40), clean: true, changed: [], generation: null },
+      (c: RunnerClient) => c.status(issueId),
+      "read",
+    ],
+    [
+      "legacy guarded remove without acknowledgment",
+      {},
+      (c: RunnerClient) => c.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+      "write",
+    ],
+    [
+      "guarded remove not acknowledged",
+      { generationChecked: false },
+      (c: RunnerClient) => c.remove(issueId, "123e4567-e89b-42d3-a456-426614174000"),
+      "write",
     ],
     ["discard", { paths: [5] }, (c: RunnerClient) => c.discard(issueId), "write"],
     ["reset", { reset: true }, (c: RunnerClient) => c.reset(issueId, "base"), "write"],

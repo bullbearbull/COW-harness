@@ -20,7 +20,9 @@ function fromStat(pid: number, line: string): LinuxProcess | undefined {
   const fields = line.slice(end + 2).split(" ");
   const [state, ppid, pgrp] = fields;
   const start = fields[19];
-  if (!state || !start || !ppid || !pgrp) return undefined;
+  const unsigned = (value: string | undefined) => value !== undefined && /^\d+$/u.test(value);
+  if (state?.length !== 1 || !start || !unsigned(start) || !unsigned(ppid) || !unsigned(pgrp))
+    return undefined;
   return { pid, ppid: Number(ppid), pgrp: Number(pgrp), state, start };
 }
 
@@ -51,20 +53,38 @@ function verifiedCurrentStat(pid: number): LinuxProcess | undefined {
   throw verificationError();
 }
 
-async function processTable(): Promise<Map<number, LinuxProcess>> {
+export async function readLinuxProcessTable(
+  list: () => Promise<string[]>,
+  read: (pid: number) => Promise<string>,
+  strict: boolean,
+): Promise<Map<number, LinuxProcess>> {
   const table = new Map<number, LinuxProcess>();
-  for (const name of await readdir("/proc")) {
+  let names: string[];
+  try {
+    names = await list();
+  } catch {
+    throw verificationError();
+  }
+  for (const name of names) {
     if (!/^\d+$/u.test(name)) continue;
     const pid = Number(name);
     try {
-      const item = fromStat(pid, await readFile(`/proc/${pid}/stat`, "utf8"));
+      const item = fromStat(pid, await read(pid));
       if (item) table.set(pid, item);
-    } catch {
-      // Unknown table entries do not establish membership. Tracked identities
-      // are independently verified even if the table could not include them.
+      else if (strict) throw verificationError();
+    } catch (error) {
+      if (strict && !hasExited(error)) throw verificationError();
     }
   }
   return table;
+}
+
+function processTable(strict = false) {
+  return readLinuxProcessTable(
+    () => readdir("/proc"),
+    (pid) => readFile(`/proc/${pid}/stat`, "utf8"),
+    strict,
+  );
 }
 
 export function stillRunning(item: LinuxProcess) {
@@ -132,6 +152,7 @@ interface WorkspaceInspection {
   table(): Promise<Map<number, LinuxProcess>>;
   readEnvironment(pid: number): Promise<string>;
   readCwd(pid: number): Promise<ObservedCwd>;
+  readUid(pid: number): Promise<number>;
   readIdentity(pid: number): Promise<LinuxProcess | undefined>;
 }
 
@@ -147,10 +168,19 @@ async function readCwd(pid: number): Promise<ObservedCwd> {
   }
 }
 
+async function readEffectiveUid(pid: number): Promise<number> {
+  const status = await readFile(`/proc/${pid}/status`, "utf8");
+  const match = /^Uid:[ \t]+\d+[ \t]+(\d+)[ \t]+\d+[ \t]+\d+[ \t]*$/mu.exec(status);
+  const uid = Number(match?.[1]);
+  if (!Number.isSafeInteger(uid)) throw verificationError();
+  return uid;
+}
+
 const workspaceInspection: WorkspaceInspection = {
-  table: processTable,
+  table: () => processTable(true),
   readEnvironment,
   readCwd,
+  readUid: readEffectiveUid,
   readIdentity: async (pid) => fromStat(pid, await readFile(`/proc/${pid}/stat`, "utf8")),
 };
 
@@ -277,14 +307,18 @@ export function hasVerifiedGroupLeader(
   return start !== undefined && (leader === undefined || leader.start === start);
 }
 
-interface Admission {
-  closed: boolean;
+interface SessionCleanup {
   cleaning: Promise<{ stopped: number }> | undefined;
   confirmed: Map<number, string>;
 }
 
+interface Admission {
+  closed: boolean;
+  cleanups: Map<string, SessionCleanup>;
+}
+
 function newAdmission(): Admission {
-  return { closed: false, cleaning: undefined, confirmed: new Map() };
+  return { closed: false, cleanups: new Map() };
 }
 
 interface ProcessOperations {
@@ -581,10 +615,9 @@ export class ProcessTracker {
     confirmed: Map<number, string>,
   ): Promise<Selection> {
     const known = new Map(tracked);
-    for (const [session, admission] of this.admissions) {
-      if (this.workspaceOwners.get(session) === workspace) {
-        for (const [pid, start] of admission.confirmed) known.set(pid, start);
-      }
+    for (const admission of this.admissions.values()) {
+      const cleanup = admission.cleanups.get(workspace);
+      if (cleanup) for (const [pid, start] of cleanup.confirmed) known.set(pid, start);
     }
     for (const [pid, start] of confirmed) known.set(pid, start);
 
@@ -592,8 +625,9 @@ export class ProcessTracker {
     const unverified = new Set<number>();
     for (const [pid, start] of known) {
       if (protectedIds.has(pid)) continue;
-      const item = table.get(pid);
-      const current = item ?? this.operations.readIdentity(pid);
+      // The process table is assembled asynchronously. Recheck every root
+      // against its current start time before trusting any descendant links.
+      const current = this.operations.readIdentity(pid);
       if (current === undefined || !stillRunning(current)) continue;
       if (start === undefined) {
         // It is a candidate, but PID reuse means we need corroborating
@@ -611,12 +645,20 @@ export class ProcessTracker {
       if (protectedIds.has(item.pid) || !stillRunning(item)) continue;
       const trackedLineage = lineage.has(item.pid);
       let matchedCwd = false;
+      let uidFallback = false;
       if (!trackedLineage) {
         let observed: ObservedCwd | undefined;
         try {
           observed = await this.inspection.readCwd(item.pid);
         } catch {
-          // CWD cannot establish candidacy if it is not observable.
+          // With no observable cwd, use the effective UID to decide whether
+          // markers must be checked. Unknown UID is not proof of absence.
+          const uid = await this.inspectLive(item, () => this.inspection.readUid(item.pid));
+          if (uid === undefined) continue;
+          const runnerUid = process.geteuid?.();
+          if (runnerUid === undefined) throw verificationError();
+          if (uid !== runnerUid) continue;
+          uidFallback = true;
         }
         if (observed && inWorkspacePath(physical, observed.directory)) {
           const cwd = observed;
@@ -626,7 +668,7 @@ export class ProcessTracker {
               return observedCwdInside(physical, cwd, true);
             })) === true;
         }
-        if (!matchedCwd && !unverified.has(item.pid)) continue;
+        if (!matchedCwd && !unverified.has(item.pid) && !uidFallback) continue;
       }
       const currentIdentity = () =>
         this.inspectLive(item, async () => {
@@ -650,11 +692,13 @@ export class ProcessTracker {
       const marker = parseMarkers(environment);
       const owner =
         marker.session === undefined ? undefined : this.workspaceOwners.get(marker.session);
+      const hasMatchingMarker = marker.workspace === workspace || owner === workspace;
+      if (uidFallback && !unverified.has(item.pid) && !hasMatchingMarker) continue;
       if (
         (marker.workspace !== undefined && marker.workspace !== workspace) ||
         (owner !== undefined && owner !== workspace) ||
         (marker.workspace === undefined && marker.session !== undefined && owner === undefined) ||
-        (!trackedLineage && !matchedCwd && marker.workspace !== workspace && owner !== workspace)
+        (!trackedLineage && !matchedCwd && !hasMatchingMarker)
       ) {
         throw verificationError();
       }
@@ -676,8 +720,9 @@ export class ProcessTracker {
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
     checkSessionId(sessionId);
+    const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
-    if (owner !== undefined && owner !== workspaceKey(worktree)) {
+    if (owner !== undefined && owner !== workspace) {
       throw new RunnerError("conflict", "The session belongs to another workspace.");
     }
     const grace = options.graceMs ?? 5000;
@@ -685,26 +730,28 @@ export class ProcessTracker {
       throw new RunnerError("invalid_input", "The process grace period is invalid.");
     }
     const admission = this.admissions.get(sessionId) ?? newAdmission();
-    if (admission.cleaning !== undefined) return admission.cleaning;
+    const cleanup = admission.cleanups.get(workspace) ?? {
+      cleaning: undefined,
+      confirmed: new Map<number, string>(),
+    };
+    if (cleanup.cleaning !== undefined) return cleanup.cleaning;
+    admission.cleanups.set(workspace, cleanup);
     this.admissions.set(sessionId, admission);
     admission.closed = true;
-    admission.cleaning = (async () => {
-      const result = await this.stopSelection(
-        () => this.find(sessionId, worktree),
-        grace,
-        admission.confirmed,
-      );
-      this.tracked.delete(sessionId);
-      return result;
-    })();
+    cleanup.cleaning = this.stopSelection(
+      () => this.find(sessionId, worktree),
+      grace,
+      cleanup.confirmed,
+    );
     try {
-      const result = await admission.cleaning;
-      // Old admissions stay closed. An explicitly new command after successful
-      // cleanup gets a new generation; workspace reuse must prevent those calls.
-      this.admissions.delete(sessionId);
+      const result = await cleanup.cleaning;
+      admission.cleanups.delete(workspace);
+      if (owner === workspace || admission.cleanups.size === 0) this.tracked.delete(sessionId);
+      // A later stop for another worktree cannot reopen a failed session cleanup.
+      if (admission.cleanups.size === 0) this.admissions.delete(sessionId);
       return result;
     } finally {
-      admission.cleaning = undefined;
+      cleanup.cleaning = undefined;
     }
   }
 
@@ -722,8 +769,15 @@ export class ProcessTracker {
     for (const [session, owner] of this.workspaceOwners) {
       if (owner === workspace) {
         this.tracked.delete(session);
-        this.admissions.delete(session);
         this.workspaceOwners.delete(session);
+        const sessionAdmission = this.admissions.get(session);
+        sessionAdmission?.cleanups.delete(workspace);
+        if (!sessionAdmission?.cleanups.size) this.admissions.delete(session);
+      }
+    }
+    for (const [session, sessionAdmission] of this.admissions) {
+      if (sessionAdmission.cleanups.delete(workspace) && sessionAdmission.cleanups.size === 0) {
+        this.admissions.delete(session);
       }
     }
     this.workspaceAdmissions.delete(workspace);

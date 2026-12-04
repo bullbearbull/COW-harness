@@ -41,6 +41,7 @@ export { ProcessTracker } from "./processes.js";
 export { createRunnerHandler, type RunnerHandlerOptions, type RunnerTool } from "./server.js";
 export {
   type PreparedWorktree,
+  type WorkspaceStatus,
   Workspaces,
   type WorkspacesOptions,
   type WorktreeStatus,

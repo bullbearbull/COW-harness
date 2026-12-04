@@ -1,11 +1,15 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { ProcessTracker, runCommand } from "../src/index.js";
 import {
+  currentStat,
   hasVerifiedGroupLeader,
   type LinuxProcess,
   matchesSessionOrCwd,
   matchesWorkspaceDirectory,
+  readLinuxProcessTable,
   retainProcessIdentities,
   sendLinuxSelection,
 } from "../src/processes.js";
@@ -66,6 +70,38 @@ it.runIf(process.platform === "linux")(
       await tracker.stopAll(sessionId, work, { graceMs: 200 });
       expect(await tracker.alive(sessionId, work)).toEqual([]);
     }
+  },
+);
+
+it("strict process enumeration ignores only confirmed disappearance", async () => {
+  const list = async () => ["status", "402", "403", "404"];
+  const stat = async (pid: number) => {
+    if (pid === 402)
+      throw Object.assign(new Error("Fixture process disappeared"), { code: "ENOENT" });
+    if (pid === 403)
+      throw Object.assign(new Error("Fixture process disappeared"), { code: "ESRCH" });
+    return `${pid} (quiet process) S 0 404 ${Array(16).fill("0").join(" ")} 17`;
+  };
+  await expect(readLinuxProcessTable(list, stat, true)).resolves.toEqual(
+    new Map([[404, { pid: 404, ppid: 0, pgrp: 404, state: "S", start: "17" }]]),
+  );
+});
+
+it.each(["EACCES", "EPERM", "EIO", "malformed"] as const)(
+  "rejects strict process enumeration on %s",
+  async (failure) => {
+    const result = readLinuxProcessTable(
+      async () => ["405"],
+      async () => {
+        if (failure !== "malformed")
+          throw Object.assign(new Error("Fixture observation failed"), { code: failure });
+        return "not a proc status record";
+      },
+      true,
+    );
+    await expect(result).rejects.toMatchObject({
+      error: { code: "upstream", message: "Workspace processes could not be verified." },
+    });
   },
 );
 
@@ -236,6 +272,48 @@ it("invalidates earlier command admissions when session cleanup begins", async (
   await cleanup;
   expect(original).toThrow("The session is stopping its commands.");
   expect(tracker.commandAdmission(sessionId)).not.toThrow();
+});
+
+it("retains an ownerless failed stop only for that worktree", async () => {
+  if (process.platform !== "linux") return;
+  const { work: first } = await temp();
+  const { work: second } = await temp();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    cwd: first,
+    env: {},
+    stdio: "ignore",
+  });
+  const finished = once(child, "close");
+  void finished.catch(() => {});
+  const deliveries: number[] = [];
+  const tracker = new ProcessTracker(undefined, {
+    readIdentity: currentStat,
+    signal: (pid) => {
+      deliveries.push(pid);
+      if (pid !== child.pid) throw new Error("Refusing to signal a process outside the fixture");
+      throw new Error("Fixture first stop failed");
+    },
+  });
+  const session = "ses_Unbound";
+  try {
+    await once(child, "spawn");
+    const check = tracker.commandAdmission(session, first);
+    await expect(tracker.stopAll(session, first, { graceMs: 0 })).rejects.toThrow(
+      "Fixture first stop failed",
+    );
+    expect(deliveries).toEqual([child.pid]);
+    await expect(tracker.stopAll(session, second, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
+    expect(deliveries).toEqual([child.pid]);
+    expect(check).toThrow("The session is stopping its commands.");
+    expect(() => tracker.commandAdmission(session, first)).toThrow(
+      "The session is stopping its commands.",
+    );
+  } finally {
+    child.kill();
+    await finished;
+  }
+  await expect(tracker.stopAll(session, first, { graceMs: 0 })).resolves.toEqual({ stopped: 0 });
+  expect(() => tracker.commandAdmission(session, first)).not.toThrow();
 });
 
 it("never uses a cwd match to override a different explicit session owner", async () => {

@@ -3,7 +3,7 @@ import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { isGeneration } from "./generation.js";
 import { isLoopbackHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
-import type { PreparedWorktree, WorktreeStatus } from "./workspaces.js";
+import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
 
 export interface RunnerClientOptions {
   baseUrl: string;
@@ -77,6 +77,7 @@ function statusBody(body: unknown): boolean {
     (body.branch === null || populated(body.branch)) &&
     commitId(body.head) &&
     typeof body.clean === "boolean" &&
+    (!Object.hasOwn(body, "generation") || isGeneration(body.generation)) &&
     Array.isArray(body.changed) &&
     body.changed.every(
       (item) =>
@@ -259,7 +260,7 @@ export class RunnerClient {
   }
 
   status(issueId: string) {
-    return this.request<WorktreeStatus>("/v1/workspaces/status", "read", { issueId }, statusBody);
+    return this.request<WorkspaceStatus>("/v1/workspaces/status", "read", { issueId }, statusBody);
   }
 
   discard(issueId: string) {
@@ -298,11 +299,13 @@ export class RunnerClient {
   }
 
   remove(issueId: string, generation?: string) {
-    return this.request<Record<string, never>>(
+    return this.request<{ generationChecked?: true }>(
       "/v1/workspaces/remove",
       "write",
       { issueId, generation },
-      emptyBody,
+      generation === undefined
+        ? emptyBody
+        : (body) => record(body) && body.generationChecked === true,
     );
   }
 
