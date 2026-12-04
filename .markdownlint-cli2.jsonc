@@ -1,0 +1,8 @@
+{
+  "config": {
+    // Long lines are normal in prose, especially Korean text.
+    "MD013": false,
+    // Repeated subheadings such as "요약" are fine under different sections.
+    "MD024": { "siblings_only": true }
+  }
+}
