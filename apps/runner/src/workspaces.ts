@@ -577,12 +577,32 @@ export class Workspaces {
   }
 
   async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
+    if (includeIgnored) {
+      // A clean status alone is insufficient if Git is told not to inspect
+      // some tracked paths. NUL-delimit so path content cannot forge a tag.
+      const { stdout: indexed } = await this.runWorktreeGit(
+        issueId,
+        ["ls-files", "-v", "-z", "--cached"],
+        { guarded: true },
+      );
+      if (indexed.length !== 0 && indexed[indexed.length - 1] !== 0) {
+        throw new RunnerError("conflict", "The workspace index could not be verified.");
+      }
+      for (const entry of indexed.toString("utf8").split("\0").slice(0, -1)) {
+        if (!entry.startsWith("H ")) {
+          throw new RunnerError(
+            "conflict",
+            "The workspace index contains a nonstandard tracked entry.",
+          );
+        }
+      }
+    }
     const { stdout } = await this.runWorktreeGit(
       issueId,
       [
         ...(includeIgnored ? ["--no-optional-locks"] : []),
         "status",
-        ...(includeIgnored ? ["--ignored"] : []),
+        ...(includeIgnored ? ["--ignored", "--ignore-submodules=none"] : []),
         "--porcelain=v2",
         "-z",
         "--untracked-files=all",

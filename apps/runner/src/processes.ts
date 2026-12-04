@@ -514,10 +514,14 @@ export class ProcessTracker {
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
     const workspace = workspaceKey(worktree);
-    const groups = new Set<number>();
+    const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {
       if (this.workspaceOwners.get(session) !== workspace) continue;
-      for (const pgid of tracked.keys()) groups.add(pgid);
+      for (const [pgid, start] of tracked) {
+        const identities = groups.get(pgid) ?? new Set<string | undefined>();
+        identities.add(start);
+        groups.set(pgid, identities);
+      }
     }
     if (groups.size === 0) return;
     const conflict = () =>
@@ -530,6 +534,20 @@ export class ProcessTracker {
       // A second snapshot catches a group member changing during initial enumeration.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const table = await snapshot();
+        for (const [group, starts] of groups) {
+          const leader = table.get(group);
+          // An observed replacement leader proves the original group no
+          // longer exists. Without both identities (or without a leader),
+          // keep fencing any surviving original members.
+          if (
+            leader?.pid === group &&
+            leader.pgrp === group &&
+            !starts.has(undefined) &&
+            !starts.has(leader.start)
+          ) {
+            groups.delete(group);
+          }
+        }
         if ([...table.values()].some((item) => groups.has(item.pgrp) && stillRunning(item)))
           throw conflict();
       }
@@ -537,7 +555,7 @@ export class ProcessTracker {
       // It closes the race in which a short-lived process hands off to a
       // new group member between the process-table samples. A residual
       // group (including one we cannot inspect) remains a fence.
-      if ([...groups].some((group) => groupExists(group))) throw conflict();
+      if ([...groups.keys()].some((group) => groupExists(group))) throw conflict();
     } catch {
       throw conflict();
     }

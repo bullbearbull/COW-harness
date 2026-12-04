@@ -78,6 +78,7 @@ async function fixture(readEnabled = false, timeoutFixture = false) {
     root,
     work,
     tracker,
+    workspaces: guardedWorkspaces,
     reader: new RunnerClient({
       baseUrl: "https://runner.example.invalid",
       token: readToken,
@@ -87,6 +88,89 @@ async function fixture(readEnabled = false, timeoutFixture = false) {
 }
 
 describe("guarded detached checkout reads", () => {
+  it.each(["h", "S", "s"])(
+    "rejects a flagged tracked index entry (%s) before status",
+    async (tag) => {
+      const { client, head, workspaces } = await fixture();
+      const gitCommand = vi.spyOn(workspaces, "runWorktreeGit").mockResolvedValueOnce({
+        stdout: Buffer.from(`${tag} readme.txt\0`),
+        truncated: false,
+      });
+      await expect(
+        client.call({
+          issueId,
+          sessionId,
+          expectedDetachedHead: head,
+          tool: "read_file",
+          input: { path: "readme.txt" },
+        }),
+      ).rejects.toMatchObject({ error: { code: "conflict" } });
+      expect(gitCommand).toHaveBeenCalledExactlyOnceWith(
+        issueId,
+        ["ls-files", "-v", "-z", "--cached"],
+        { guarded: true },
+      );
+    },
+  );
+
+  it("enforces submodule dirtiness regardless of the repository's ignore preference", async () => {
+    const { client, head, workspaces } = await fixture();
+    const gitCommand = vi
+      .spyOn(workspaces, "runWorktreeGit")
+      .mockResolvedValueOnce({ stdout: Buffer.from("H dependency\0"), truncated: false })
+      .mockResolvedValueOnce({
+        stdout: Buffer.from(
+          `# branch.oid ${head}\0# branch.head (detached)\x001 .M S.M. 160000 160000 160000 ${head} ${head} dependency\0`,
+        ),
+        truncated: false,
+      });
+    await expect(
+      client.call({
+        issueId,
+        sessionId,
+        expectedDetachedHead: head,
+        tool: "read_file",
+        input: { path: "readme.txt" },
+      }),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    expect(gitCommand).toHaveBeenNthCalledWith(
+      2,
+      issueId,
+      expect.arrayContaining(["status", "--ignore-submodules=none"]),
+      { guarded: true },
+    );
+  });
+
+  it("ignores a reused group only when a replacement leader is proven", async () => {
+    const { work } = await fixture();
+    const group = 424242;
+    const original = { pid: group, ppid: 1, pgrp: group, start: "41", state: "S" };
+    const replacement = { ...original, start: "98" };
+    const signal = vi.fn();
+    const known = new ProcessTracker(undefined, { readIdentity: () => original, signal });
+    const unknown = new ProcessTracker(undefined, { readIdentity: () => undefined, signal });
+    for (const tracker of [known, unknown]) {
+      tracker.bindWorkspace(sessionId, work);
+      tracker.track(sessionId, group);
+    }
+    const observed = (entry: typeof original) => async () => new Map([[entry.pid, entry]]);
+    const exists = vi.fn(() => true);
+    await expect(
+      known.requireStoppedWorkspaceGroups(work, observed(replacement), exists),
+    ).resolves.toBeUndefined();
+    expect(exists).not.toHaveBeenCalled();
+    await expect(
+      known.requireStoppedWorkspaceGroups(work, observed(original), exists),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(
+      known.requireStoppedWorkspaceGroups(work, observed({ ...original, pid: group + 1 }), exists),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    await expect(
+      unknown.requireStoppedWorkspaceGroups(work, observed(replacement), exists),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    expect(signal).not.toHaveBeenCalled();
+  });
+
   it("fails closed while a reaped command's tracked group is alive or unverifiable", async () => {
     const { client, tracker, head, work } = await fixture();
     const realGuard = tracker.requireStoppedWorkspaceGroups.bind(tracker);

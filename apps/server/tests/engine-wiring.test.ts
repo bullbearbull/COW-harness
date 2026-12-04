@@ -3,11 +3,13 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import { createApi } from "../src/api/app.js";
 import type { Engine } from "../src/engine.js";
 import { credentialEnvError } from "../src/models/credentials.js";
 import { unconnectedRepo } from "../src/ports.js";
 import { configuredRepoHost } from "../src/repositories/configured-host.js";
+import { effectKey } from "../src/repositories/tools.js";
 import {
   configureRunner,
   probeRunner,
@@ -15,7 +17,7 @@ import {
   requireReadOnlyWorker,
   resolveReadHead,
 } from "../src/workers/runner-workspace.js";
-import { FakeRepo, scriptedModel, setup, testRole } from "./helpers.js";
+import { FakeRepo, openThread, scriptedModel, setup, testRole } from "./helpers.js";
 
 const HEAD = "a".repeat(40);
 const RUNNER_TOKEN = "unit-test-placeholder-only";
@@ -176,6 +178,40 @@ describe("runner startup wiring", () => {
 });
 
 describe("scoped repository host wiring", () => {
+  it("classifies out-of-scope PR mutations as no effect and releases the open claim", async () => {
+    const request = vi.fn<typeof globalThis.fetch>();
+    const { repo } = configuredRepoHost(githubEnv, request);
+    const s = setup({ repo });
+    engines.push(s.engine);
+    const { call } = await openThread(s);
+    const input = {
+      repo: "acme/app",
+      head: "cow/fix",
+      base: "main",
+      title: "Fix export",
+      body: "Tested export.",
+    };
+    const key = effectKey("pull-open", s.projectId, input.repo, input.head, input.base);
+    const result = await s.engine.tools.run(call, "pr_open", input, "call_outside_pr");
+    expect(result).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(s.engine.board.getExternal(key)).toBeUndefined();
+    expect(() =>
+      s.engine.board.setProjectRepository(s.projectId, {
+        repo: "Example/Fixture",
+        baseBranch: "main",
+      }),
+    ).not.toThrow();
+    await expect(
+      repo.mergePullRequest({ repo: input.repo, pr: 1, headSha: HEAD, method: "merge" }),
+    ).rejects.toBeInstanceOf(MergeNoEffectError);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("treats an empty GitHub API URL as the official default", () => {
+    const { repo } = configuredRepoHost({ ...githubEnv, COW_GITHUB_API_URL: "" });
+    expect(repo.repositoryIdentity?.("Example/Fixture")).toMatchObject({ host: "github.com" });
+  });
+
   it("selects GitHub from env, verifies its identity and refuses another repository before any request", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
       Response.json({ object: { sha: HEAD, type: "commit" } }),

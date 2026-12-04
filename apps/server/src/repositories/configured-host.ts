@@ -27,7 +27,7 @@ function tokenFrom(env: Environment): string {
 }
 
 function configuredApi(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined || value === "") return undefined;
   const invalid = () =>
     new Error("COW_GITHUB_API_URL must be an HTTPS URL without credentials, query or fragment.");
   let url: URL;
@@ -75,10 +75,12 @@ export function configuredRepoHost(
     }
     host = new LocalGitRepoHost({ repos: { [repository]: path } });
   }
+  const inScope = (requested: string) =>
+    host.sameRepositoryName?.(repository, requested) ?? repository === requested;
+  const outsideScope = "The repository is outside the configured host scope.";
   const name = (requested: string) => {
-    if (host.sameRepositoryName?.(repository, requested) ?? repository === requested)
-      return repository;
-    throw new RepoHostError("forbidden", "The repository is outside the configured host scope.");
+    if (inScope(requested)) return repository;
+    throw new RepoHostError("forbidden", outsideScope);
   };
   const localRefusal = "Repository publication is disabled for the local-git host.";
   return {
@@ -103,11 +105,13 @@ export function configuredRepoHost(
       pullRequestMergeResult: async (repo, pr) => host.pullRequestMergeResult(name(repo), pr),
       openPullRequest: async (input) => {
         if (mode === "local-git") throw new PullOpenNoEffectError("forbidden", localRefusal);
-        return host.openPullRequest({ ...input, repo: name(input.repo) });
+        if (!inScope(input.repo)) throw new PullOpenNoEffectError("forbidden", outsideScope);
+        return host.openPullRequest({ ...input, repo: repository });
       },
       mergePullRequest: async (input) => {
         if (mode === "local-git") throw new MergeNoEffectError("forbidden", localRefusal);
-        return host.mergePullRequest({ ...input, repo: name(input.repo) });
+        if (!inScope(input.repo)) throw new MergeNoEffectError("forbidden", outsideScope);
+        return host.mergePullRequest({ ...input, repo: repository });
       },
       deleteBranch: async (input) => {
         if (mode === "local-git")
