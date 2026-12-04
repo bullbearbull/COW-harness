@@ -6,6 +6,7 @@ import { ManualClock } from "../src/clock.js";
 import { describeError, ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { discoverModels } from "../src/models/discover.js";
 import type { PaygoProvider } from "../src/models/paygo.js";
+import { checkPaygoResponse, PaygoFailure } from "../src/models/paygo-errors.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 
 const credential = randomUUID();
@@ -319,6 +320,32 @@ describe.each(CASES)("$provider messages=$messages", (testCase) => {
   });
 });
 
+describe("JSON object fallback", () => {
+  it.each(["object", "json"] as const)(
+    "keeps the intended instruction for Output.%s",
+    async (mode) => {
+      const testCase = CASES.find(({ provider, messages }) => provider === "zai" && !messages);
+      if (testCase === undefined) throw new Error("Missing Z.AI Chat preset.");
+      const { entry } = build(testCase, async (input, init) => {
+        const body = await protocolRequest(input, init, testCase);
+        expect(body.response_format).toEqual({ type: "json_object" });
+        const system = body.messages.find(({ role }) => role === "system")?.content;
+        if (mode === "object") expect(system).toContain(JSON.stringify(await schema.jsonSchema));
+        else expect(system).toBe("Return a JSON object.");
+        return Response.json(fixtures("zai").openai.json);
+      });
+
+      const { output } = await generateText({
+        model: entry.model,
+        prompt: SANDBOX,
+        maxRetries: 0,
+        output: mode === "object" ? Output.object({ schema }) : Output.json(),
+      });
+      expect(output).toEqual({ answer: 42 });
+    },
+  );
+});
+
 describe("PAYGO controls and model discovery", () => {
   it.each(CASES)(
     "fails before transport when $provider messages=$messages lacks its key",
@@ -430,6 +457,41 @@ describe("PAYGO controls and model discovery", () => {
     expect(page).toBe(2);
   });
 
+  it.each([
+    ["minimax", 401, 1004, "auth", "The provider rejected the API key or its permissions."],
+    ["minimax", 200, 1008, "request", "The provider reports insufficient balance or credits."],
+    ["stepfun", 429, 0, "rate_limit", "The provider is rate-limiting requests or tokens."],
+  ] as const)(
+    "preserves sanitized %s model list failure (HTTP %s)",
+    async (provider, status, code, kind, message) => {
+      const error = await discoverModels(provider, undefined, {
+        env: { [META[provider].key]: credential },
+        fetch: async () =>
+          Response.json(
+            {
+              base_resp: { status_code: code, status_msg: credential },
+            },
+            { status },
+          ),
+      }).catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(PaygoFailure);
+      expect(error).toMatchObject({ statusCode: status, kind, message });
+      expect(JSON.stringify(error)).not.toContain(credential);
+    },
+  );
+
+  it("still masks model list errors the classifier does not recognize", async () => {
+    const err = await discoverModels("minimax", undefined, {
+      env: { MINIMAX_API_KEY: credential },
+      fetch: async () => Response.json({ error: { message: credential } }, { status: 400 }),
+    }).catch((error: unknown) => error);
+    expect(err).not.toBeInstanceOf(PaygoFailure);
+    expect(err).toMatchObject({
+      error: { code: "upstream", message: "Could not list models at api.minimax.io." },
+    });
+    expect(JSON.stringify(err)).not.toContain(credential);
+  });
+
   it.each(["zai", "zai-anthropic", "stepfun-anthropic", "qwencloud", "qwencloud-anthropic"])(
     "does not probe undocumented model paths for %s",
     async (id) => {
@@ -440,6 +502,54 @@ describe("PAYGO controls and model discovery", () => {
       expect(fetch).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("bounded PAYGO error inspection", () => {
+  it("leaves an oversized streamed response readable without draining it for classification", async () => {
+    const encoder = new TextEncoder();
+    const padding = "x".repeat(8192);
+    const count = 128;
+    let pulls = 0;
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pulls++;
+          if (next === 0) controller.enqueue(encoder.encode('{"padding":"'));
+          else if (next <= count) controller.enqueue(encoder.encode(padding));
+          else {
+            controller.enqueue(encoder.encode('","base_resp":{"status_code":1008}}'));
+            controller.close();
+          }
+        },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+
+    await expect(checkPaygoResponse("minimax", response)).resolves.toBe(response);
+    expect(pulls).toBeLessThan(count);
+    expect(response.bodyUsed).toBe(false);
+    expect(await response.json()).toEqual({
+      padding: padding.repeat(count),
+      base_resp: { status_code: 1008 },
+    });
+  });
+
+  it("does not even clone a response whose declared byte length exceeds the inspection cap", async () => {
+    const body = JSON.stringify({
+      base_resp: { status_code: 1008 },
+      padding: "x".repeat(1024 * 1024),
+    });
+    const response = new Response(body, {
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+      },
+    });
+    const clone = vi.spyOn(response, "clone");
+    await expect(checkPaygoResponse("minimax", response)).resolves.toBe(response);
+    expect(clone).not.toHaveBeenCalled();
+    expect(await response.text()).toBe(body);
+  });
 });
 
 describe("PAYGO error normalization", () => {

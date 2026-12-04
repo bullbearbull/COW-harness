@@ -67,6 +67,42 @@ export class PaygoFailure extends APICallError {
   }
 }
 
+const MAX_INSPECTION_BYTES = 64 * 1024;
+const SKIP_INSPECTION = Symbol("skip inspection");
+
+async function inspectBody(response: Response): Promise<unknown> {
+  if (Number(response.headers.get("content-length")) > MAX_INSPECTION_BYTES) {
+    return SKIP_INSPECTION;
+  }
+
+  const reader = response.clone().body?.getReader();
+  if (reader === undefined) return undefined;
+
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        return JSON.parse(text + decoder.decode());
+      }
+      bytes += chunk.value.byteLength;
+      if (bytes > MAX_INSPECTION_BYTES) return SKIP_INSPECTION;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } catch {
+    return undefined;
+  } finally {
+    // The clone is one branch of a tee. Waiting for its cancellation could
+    // deadlock until the caller consumes the original branch.
+    if (!done) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 /** Inspect only known envelopes. Preserve actual HTTP status including MiniMax SDK-style HTTP 200 errors. */
 export async function checkPaygoResponse(
   provider: PaygoProvider,
@@ -76,10 +112,8 @@ export async function checkPaygoResponse(
     !response.ok ||
     (provider === "minimax" && response.headers.get("content-type")?.includes("application/json"));
   if (!inspect) return response;
-  const payload = await response
-    .clone()
-    .json()
-    .catch(() => undefined);
+  const payload = await inspectBody(response);
+  if (payload === SKIP_INSPECTION) return response;
   const status = response.status;
   const reason =
     vendorReason(provider, payload) ??
