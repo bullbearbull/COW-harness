@@ -63,17 +63,23 @@ describe("database", () => {
     expect(() => migrate(sqlite)).not.toThrow();
   });
 
-  it("brings sessions and Workers recorded before roles up to date", () => {
+  /** A database at schema version 1, before roles. */
+  function versionOne() {
     const sqlite = new Database(":memory:");
-    // Only the rows this migration reads; the rest of the graph is not needed here.
+    // Only the rows a migration reads; the rest of the graph is not needed here.
     sqlite.pragma("foreign_keys = OFF");
     sqlite.exec(MIGRATIONS[0] ?? "");
     sqlite.pragma("user_version = 1");
-    const created = "2026-12-04T06:00:00Z";
-    const ended = "2026-12-04T07:00:00Z";
     const actor = sqlite.prepare(
       "INSERT INTO actor (id, kind, handle, display_name, worker_spec, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     );
+    return { sqlite, actor };
+  }
+
+  it("brings sessions and Workers recorded before roles up to date", () => {
+    const { sqlite, actor } = versionOne();
+    const created = "2026-12-04T06:00:00Z";
+    const ended = "2026-12-04T07:00:00Z";
     actor.run("act_coder", "worker", "worker", "Coder", "{}", created);
     actor.run("act_other", "worker", "kilo", "Kilo", "{}", created);
     actor.run("act_person", "human", "jane", "Jane Roe", null, created);
@@ -99,6 +105,22 @@ describe("database", () => {
       { id: "ses_open", role_id: "worker", finalized_at: null },
       { id: "ses_read", role_id: "explore", finalized_at: null },
     ]);
+  });
+
+  it("renames a legacy Worker around a handle another actor already has", () => {
+    const { sqlite, actor } = versionOne();
+    const created = "2026-12-04T06:00:00Z";
+    actor.run("act_coder", "worker", "worker", "Coder", "{}", created);
+    actor.run("act_person", "human", "legacy-act_coder", "Jane Roe", null, created);
+
+    migrate(sqlite);
+
+    const rows = sqlite.prepare("SELECT id, handle FROM actor ORDER BY id").all() as {
+      id: string;
+      handle: string;
+    }[];
+    expect(rows[0]?.handle).toMatch(/^legacy-act_coder-[0-9a-f]{16}$/);
+    expect(rows[1]).toEqual({ id: "act_person", handle: "legacy-act_coder" });
   });
 
   it("refuses to change or delete events", () => {

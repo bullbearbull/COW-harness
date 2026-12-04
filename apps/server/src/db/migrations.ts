@@ -164,7 +164,8 @@ END;
   // ended before that record existed released its branch when it ended.
   // 04 §1: a Worker registered before roles has no role settings, so it
   // cannot run. It stays on record, disabled, and gives up a role id it held
-  // as its handle so that the role can be registered again.
+  // as its handle so that the role can be registered again: it becomes
+  // `legacy-<id>`, with a random suffix when another actor has that handle.
   `
 ALTER TABLE agent_session ADD COLUMN role_id TEXT NOT NULL DEFAULT 'worker'
   CHECK (role_id IN ('worker', 'explore', 'search', 'demo-tester'));
@@ -176,7 +177,11 @@ ALTER TABLE agent_session ADD COLUMN finalized_at TEXT;
 UPDATE agent_session SET finalized_at = updated_at
   WHERE writes = 1 AND state IN ('complete', 'error', 'canceled');
 UPDATE actor SET disabled = 1 WHERE kind = 'worker';
-UPDATE actor SET handle = 'legacy-' || id
+UPDATE actor SET handle = 'legacy-' || id || CASE
+    WHEN EXISTS (SELECT 1 FROM actor AS taken WHERE taken.handle = 'legacy-' || actor.id)
+    THEN '-' || lower(hex(randomblob(8)))
+    ELSE ''
+  END
   WHERE kind = 'worker' AND handle IN ('worker', 'explore', 'search', 'demo-tester');
 `,
 ];
