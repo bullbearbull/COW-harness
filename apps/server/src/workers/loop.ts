@@ -32,7 +32,7 @@ import {
   type WorkerToolName,
   workerToolNames,
 } from "./tools.js";
-import type { WorkerWorkspace } from "./workspace.js";
+import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
   finalize(sessionId: string, outcome: "done" | "canceled" | "error"): Promise<void>;
@@ -46,7 +46,7 @@ interface WorkerDeps {
   connector: Pick<ModelConnector, "run">;
   workspace: WorkerWorkspace;
   finalizer?: SessionFinalizer;
-  limits?: { firstActivityMs?: number; formatRetries?: number };
+  limits?: { firstActivityMs?: number; formatRetries?: number; prepareCleanupMs?: number };
 }
 
 type Outcome =
@@ -59,6 +59,11 @@ type ActivityBody<T = Activity> = T extends Activity
   : never;
 type Action = Extract<ActivityBody, { type: "action" }>;
 type ModelStep = StepResult<ToolSet>;
+
+interface Preparation {
+  settled: () => boolean;
+  done: Promise<void>;
+}
 
 interface Runtime {
   request: WorkerStart;
@@ -75,6 +80,8 @@ interface Runtime {
   toolTail: Promise<void>;
   inWorkspaceCall: boolean;
   running?: Promise<void>;
+  finishing?: Promise<void>;
+  abandonedPreparation?: Preparation;
   controller?: AbortController;
   firstTimer?: ReturnType<typeof setTimeout>;
   canceled: string | undefined;
@@ -83,6 +90,7 @@ interface Runtime {
 
 const CLOSED = new Set(["complete", "canceled", "error"]);
 const MINUTE = 60_000;
+const PREPARE_CLEANUP_MS = 5_000;
 const TIMER_MAX_MS = 2_147_483_647;
 
 export class BuiltinWorkers implements WorkerGateway {
@@ -133,27 +141,41 @@ export class BuiltinWorkers implements WorkerGateway {
     if (text.trim().length === 0) {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
+    const pending: ModelMessage = { role: "user", content: text };
     if (session === undefined) {
       // A session waiting for a slot can receive prompts before start() is called.
       const issue = board.getIssue(row.issueId);
       if (issue === undefined || row.state !== "pending") {
         throw new ToolFailure("conflict", "The Worker session is not available on this engine.");
       }
-      this.#emit(
-        { row, issue, projectId: issue.projectId, callerId: this.#caller(board, row, issue) },
-        { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
-      );
       const waiting = this.#waitingPrompts.get(row.id) ?? [];
-      waiting.push({ role: "user", content: text });
+      waiting.push(pending);
       this.#waitingPrompts.set(row.id, waiting);
+      try {
+        this.#emit(
+          { row, issue, projectId: issue.projectId, callerId: this.#caller(board, row, issue) },
+          { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
+        );
+      } catch (error) {
+        removePrompt(waiting, pending);
+        if (waiting.length === 0 && this.#waitingPrompts.get(row.id) === waiting) {
+          this.#waitingPrompts.delete(row.id);
+        }
+        throw error;
+      }
       return;
     }
-    session.prompts.push({ role: "user", content: text });
-    this.#emit(
-      session,
-      { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
-      row.state === "pending" ? undefined : "active",
-    );
+    session.prompts.push(pending);
+    try {
+      this.#emit(
+        session,
+        { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
+        row.state === "pending" ? undefined : "active",
+      );
+    } catch (error) {
+      removePrompt(session.prompts, pending);
+      throw error;
+    }
     if (session.running === undefined) this.#startTurn(session, false);
   }
 
@@ -161,16 +183,20 @@ export class BuiltinWorkers implements WorkerGateway {
     const row = this.#deps.board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
     const session = this.#runs.get(sessionId);
-    if (session === undefined || session.closing || CLOSED.has(row.state)) {
+    if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
     }
-    session.canceled = reason.trim().length === 0 ? "The Worker session was canceled." : reason;
-    session.controller?.abort(new Error("The Worker session was canceled."));
-    if (session.running === undefined) {
-      await this.#finish(session, { kind: "canceled", reason: session.canceled });
-    } else {
-      await session.running;
+    if (session.finishing !== undefined) {
+      await session.finishing;
+      if (session.canceled === undefined) {
+        throw new ToolFailure("conflict", "The Worker session is already finishing.");
+      }
+      return;
     }
+    session.canceled ??= reason.trim().length === 0 ? "The Worker session was canceled." : reason;
+    session.controller?.abort(new Error("The Worker session was canceled."));
+    await session.running;
+    await this.#finish(session, { kind: "canceled", reason: session.canceled });
   }
 
   #caller(board: Board, row: SessionRow, issue: IssueRow): string {
@@ -186,28 +212,31 @@ export class BuiltinWorkers implements WorkerGateway {
 
   #startTurn(session: Runtime, first: boolean): void {
     const run = Promise.resolve().then(() => this.#run(session, first));
-    // start() and prompt() acknowledge arrival without waiting on the model. If
-    // the backing database itself became unavailable, do not reject those calls
-    // or leak raw provider/runner errors into generic process logs.
-    session.running = run
-      .catch(() => {
-        console.error("Could not persist a Worker session outcome.");
-      })
-      .finally(() => {
+    // Observe failures in the background without replacing the promise awaited by cancel().
+    session.running = run;
+    void run.then(
+      () => this.#turnSettled(session),
+      () => {
         session.running = undefined;
-        if (!session.closing && session.canceled !== undefined) {
-          void this.#finish(session, { kind: "canceled", reason: session.canceled }).catch(() => {
-            console.error("Could not persist Worker session cancellation.");
-          });
-        } else if (!session.closing && session.prompts.length > 0) {
-          this.#startTurn(session, false);
-        }
+        console.error("Could not finish a Worker session.");
+      },
+    );
+  }
+
+  #turnSettled(session: Runtime): void {
+    session.running = undefined;
+    if (!session.closing && session.canceled !== undefined) {
+      void this.#finish(session, { kind: "canceled", reason: session.canceled }).catch(() => {
+        console.error("Could not finish Worker session cancellation.");
       });
+    } else if (!session.closing && session.prompts.length > 0) {
+      this.#startTurn(session, false);
+    }
   }
 
   async #run(session: Runtime, first: boolean): Promise<void> {
     const { request, row, issue, projectId } = session;
-    const { board, clock, workspace } = this.#deps;
+    const { board, clock } = this.#deps;
     const controller = new AbortController();
     session.controller = controller;
     const signal = controller.signal;
@@ -262,15 +291,17 @@ export class BuiltinWorkers implements WorkerGateway {
       if (session.canceled !== undefined) controller.abort();
       checkTime();
       if (first) {
-        // Wait for the prepare handshake before cleanup even when canceled:
-        // stopAll must not run before the workspace knows about the session.
-        await workspace.prepare({
-          sessionId: row.id,
-          issueId: issue.id,
-          branch: row.branch,
-          baseRef: request.baseRef,
-          ...(request.readBranch === undefined ? {} : { readBranch: request.readBranch }),
-        });
+        await this.#prepareWorkspace(
+          session,
+          {
+            sessionId: row.id,
+            issueId: issue.id,
+            branch: row.branch,
+            baseRef: request.baseRef,
+            ...(request.readBranch === undefined ? {} : { readBranch: request.readBranch }),
+          },
+          signal,
+        );
         checkTime();
         session.history = [
           { role: "user", content: workerPrompt(board, row, issue, spec, settings, request) },
@@ -278,7 +309,7 @@ export class BuiltinWorkers implements WorkerGateway {
       }
       const result = await this.#generate(session, spec, settings, available, signal, checkTime);
       checkTime();
-      if (session.prompts.length === 0 && result.status === "needs_input") {
+      if (result.status === "needs_input") {
         this.#emit(
           session,
           {
@@ -317,6 +348,64 @@ export class BuiltinWorkers implements WorkerGateway {
     await this.#finish(session, outcome);
   }
 
+  async #prepareWorkspace(
+    session: Runtime,
+    input: WorkspacePrepare,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const preparing = this.#deps.workspace.prepare(input, signal);
+    let settled = false;
+    const confirmSettlement = () => {
+      settled = true;
+    };
+    const done = preparing.then(confirmSettlement, confirmSettlement);
+    try {
+      await abortable(preparing, signal);
+      signal.throwIfAborted();
+    } catch (error) {
+      if (signal.aborted) session.abandonedPreparation = { settled: () => settled, done };
+      throw error;
+    }
+  }
+
+  async #discardPreparation(session: Runtime, preparation: Preparation): Promise<void> {
+    const discard = () => this.#deps.workspace.discardPreparation(session.row.id);
+    const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
+    let postSettlementStarted = false;
+    try {
+      await withCleanupDeadline(
+        this.#deps.limits?.prepareCleanupMs ?? PREPARE_CLEANUP_MS,
+        timeout,
+        async (signal) => {
+          if (!preparation.settled()) {
+            await abortable(discard(), signal);
+            await abortable(preparation.done, signal);
+          }
+          signal.throwIfAborted();
+          postSettlementStarted = true;
+          await abortable(discard(), signal);
+        },
+      );
+    } catch (error) {
+      if (!postSettlementStarted) {
+        // The old prepare may still create workspace artifacts after the bounded
+        // cancellation ends. Discard this preparation again after it settles.
+        void preparation.done
+          .then(() =>
+            withCleanupDeadline(
+              this.#deps.limits?.prepareCleanupMs ?? PREPARE_CLEANUP_MS,
+              timeout,
+              (signal) => abortable(discard(), signal),
+            ),
+          )
+          .catch(() => {
+            console.error("Could not discard a late Worker preparation.");
+          });
+      }
+      throw error;
+    }
+  }
+
   async #generate(
     session: Runtime,
     spec: RoleSpec,
@@ -339,6 +428,12 @@ export class BuiltinWorkers implements WorkerGateway {
     const prompt = session.history[0]?.content;
     if (typeof prompt !== "string") throw new Error("The Worker context is missing.");
     const retries = this.#deps.limits?.formatRetries ?? 2;
+    let remaining = spec.limits.maxSteps;
+    const stepLimit = () =>
+      new ToolFailure(
+        "limit",
+        `The run exceeded the limit of ${spec.limits.maxSteps} model steps.`,
+      );
     let fixes = 0;
     let correcting = false;
     session.firstTimer = setTimeout(() => {
@@ -347,6 +442,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }, this.#deps.limits?.firstActivityMs ?? 10_000);
     while (true) {
       checkTime();
+      if (remaining === 0) throw stepLimit();
       let last: ModelStep | undefined;
       let lastRequest = session.history;
       const conversation = session.history;
@@ -357,7 +453,7 @@ export class BuiltinWorkers implements WorkerGateway {
         system: workerSystem(spec),
         prompt,
         tools,
-        maxSteps: spec.limits.maxSteps,
+        maxSteps: remaining,
         record: (entry) => {
           if (signal.aborted || session.closing) return;
           const payload =
@@ -383,6 +479,8 @@ export class BuiltinWorkers implements WorkerGateway {
             abortSignal: signal,
             prepareStep: ({ messages, stepNumber }) => {
               checkTime();
+              if (remaining === 0) throw stepLimit();
+              remaining--;
               lastRequest = this.#rewriteDenied(
                 [...(stepNumber === 0 ? conversation : messages), ...session.prompts.splice(0)],
                 session.denied,
@@ -406,12 +504,7 @@ export class BuiltinWorkers implements WorkerGateway {
         ...this.#rewriteDenied(step.response.messages, session.denied),
       ];
       if (step.toolCalls.length > 0 || step.finishReason === "tool-calls") {
-        if (step.stepNumber + 1 >= spec.limits.maxSteps) {
-          throw new ToolFailure(
-            "limit",
-            `The run exceeded the limit of ${spec.limits.maxSteps} model steps.`,
-          );
-        }
+        if (remaining === 0) throw stepLimit();
         throw new ToolFailure("upstream", "The model stopped before completing its tool calls.");
       }
       if (step.finishReason !== "stop") {
@@ -420,12 +513,13 @@ export class BuiltinWorkers implements WorkerGateway {
           `The model did not finish its Worker response: ${step.finishReason}.`,
         );
       }
+      const result = readWorkerResult(step.text, spec.writesBranch);
+      if (result !== undefined && (session.prompts.length === 0 || remaining === 0)) return result;
+      if (remaining === 0) throw stepLimit();
       if (session.prompts.length > 0) {
         correcting = false;
         continue;
       }
-      const result = readWorkerResult(step.text, spec.writesBranch);
-      if (result !== undefined) return result;
       if (fixes >= retries) {
         throw new ToolFailure("invalid_input", "The model did not return a valid WorkerResult.");
       }
@@ -536,22 +630,38 @@ export class BuiltinWorkers implements WorkerGateway {
     session.firstTimer = undefined;
   }
 
-  async #finish(session: Runtime, outcome: Outcome): Promise<void> {
-    if (session.closing) return;
-    session.closing = true;
+  #finish(session: Runtime, outcome: Outcome): Promise<void> {
+    if (session.finishing === undefined) {
+      session.closing = true;
+      session.finishing = Promise.resolve().then(() => this.#persistFinish(session, outcome));
+    }
+    return session.finishing;
+  }
+
+  async #persistFinish(session: Runtime, outcome: Outcome): Promise<void> {
+    const abandoned = session.abandonedPreparation;
     let stopped = false;
+    let cleanupError: ToolFailure | undefined;
     let finalizerFailure: string | undefined;
     try {
       // The runner is the only authority on whether processes stopped. Never
       // advance a failed stop into branch finalization or release.
-      const callWasRunning = session.inWorkspaceCall;
-      await this.#deps.workspace.stopAll(session.row.id);
-      await session.toolTail;
-      // A runner call already in flight may straddle the first stop request.
-      if (callWasRunning) await this.#deps.workspace.stopAll(session.row.id);
+      if (abandoned !== undefined) {
+        await this.#discardPreparation(session, abandoned);
+      } else {
+        const callWasRunning = session.inWorkspaceCall;
+        await this.#deps.workspace.stopAll(session.row.id);
+        await session.toolTail;
+        // A runner call already in flight may straddle the first stop request.
+        if (callWasRunning) await this.#deps.workspace.stopAll(session.row.id);
+      }
       stopped = true;
-    } catch {
-      finalizerFailure = "The engine could not verify that Worker tools stopped.";
+    } catch (error) {
+      cleanupError =
+        abandoned !== undefined && error instanceof ToolFailure && error.error.code === "timeout"
+          ? new ToolFailure("timeout", "Could not verify that Worker preparation stopped.")
+          : new ToolFailure("upstream", "The engine could not verify that Worker tools stopped.");
+      finalizerFailure = cleanupError.error.message;
     }
     let finalized = false;
     if (session.writes && stopped) {
@@ -590,6 +700,7 @@ export class BuiltinWorkers implements WorkerGateway {
           this.#emit(session, { type: "response", body: outcome.result }, "complete");
         }
       });
+      if (outcome.kind === "canceled" && cleanupError !== undefined) throw cleanupError;
     } finally {
       this.#runs.delete(session.row.id);
     }
@@ -638,6 +749,25 @@ export class BuiltinWorkers implements WorkerGateway {
       });
       if (state !== undefined) board.setSessionState(session.row.id, state, meta);
     });
+  }
+}
+
+function removePrompt(queue: ModelMessage[], prompt: ModelMessage): void {
+  const index = queue.indexOf(prompt);
+  if (index !== -1) queue.splice(index, 1);
+}
+
+async function withCleanupDeadline<T>(
+  duration: number,
+  timeout: ToolFailure,
+  cleanup: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const clear = watchDeadline(duration, () => controller.abort(timeout));
+  try {
+    return await cleanup(controller.signal);
+  } finally {
+    clear();
   }
 }
 

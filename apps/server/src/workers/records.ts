@@ -1,5 +1,6 @@
 import { redactSecrets } from "@cow-harness/policy";
 import { z } from "zod";
+import { WORKER_INPUTS } from "./tools.js";
 
 const runnerFailure = z.object({
   error: z.object({
@@ -50,12 +51,18 @@ export function brief(value: unknown, limit: number): string {
 }
 
 export function inputSummary(name: string, input: unknown): string {
-  // We do not need to store full command arguments or source text to explain a tool call.
+  // Command inputs never enter the generic serializer, even when invalid.
+  if (name === "run_command") {
+    const parsed = WORKER_INPUTS.run_command.safeParse(input);
+    if (!parsed.success) return "Invalid command input.";
+    const [program, ...args] = parsed.data.argv;
+    if (program === undefined || program.trim().length === 0 || /[\0\r\n]/.test(program)) {
+      return "Invalid command input.";
+    }
+    return brief({ program, arguments: args.length }, 200);
+  }
   if (input !== null && typeof input === "object") {
     const raw = input as Record<string, unknown>;
-    if (name === "run_command" && Array.isArray(raw.argv)) {
-      return brief({ program: raw.argv[0], arguments: raw.argv.length - 1, cwd: raw.cwd }, 200);
-    }
     if (name === "write_file" || name === "edit_file") {
       return brief({ path: raw.path }, 200);
     }

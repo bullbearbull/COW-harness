@@ -21,16 +21,27 @@ type RawAnswer = Awaited<ReturnType<Model["doGenerate"]>>;
 
 class FakeWorkspace implements WorkerWorkspace {
   readonly prepared: WorkspacePrepare[] = [];
+  readonly prepareSignals: AbortSignal[] = [];
+  preparedCheckout = false;
+  waitPreparation?: Promise<void>;
   readonly calls: { sessionId: string; tool: WorkerToolName; input: unknown }[] = [];
   readonly order: string[] = [];
   run: (tool: WorkerToolName, input: unknown) => unknown = () => ({ ok: true });
   prepareError: Error | undefined;
   stopError: Error | undefined;
 
-  async prepare(input: WorkspacePrepare): Promise<{ head: string }> {
+  async prepare(input: WorkspacePrepare, signal: AbortSignal): Promise<{ head: string }> {
     this.prepared.push(input);
+    this.prepareSignals.push(signal);
     if (this.prepareError) throw this.prepareError;
+    await this.waitPreparation;
+    this.preparedCheckout = true;
     return { head: "d".repeat(40) };
+  }
+
+  async discardPreparation(): Promise<void> {
+    this.order.push(this.preparedCheckout ? "discard:checkout" : "discard:pending");
+    this.preparedCheckout = false;
   }
 
   async call(sessionId: string, tool: WorkerToolName, input: unknown): Promise<unknown> {
@@ -51,6 +62,7 @@ interface FixtureOptions {
   workerCommands?: { program: string; argsPrefix?: string[] }[];
   firstActivityMs?: number;
   formatRetries?: number;
+  prepareCleanupMs?: number;
   description?: string;
   finalizer?: SessionFinalizer | false;
 }
@@ -58,6 +70,7 @@ interface FixtureOptions {
 const engines: Engine[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const engine of engines.splice(0)) engine.close();
 });
 
@@ -166,6 +179,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
     limits: {
       firstActivityMs: options.firstActivityMs ?? 1_000,
       formatRetries: options.formatRetries,
+      prepareCleanupMs: options.prepareCleanupMs,
     },
   });
   const matching = (type: string) =>
@@ -362,6 +376,44 @@ describe("BuiltinWorkers", () => {
     expect(prompts[1]).toContain("invalid_input");
   });
 
+  it("projects every command summary without storing arguments, paths, or malformed inputs", async () => {
+    const { model } = scriptedModel([
+      {
+        calls: [
+          {
+            name: "run_command",
+            input: {
+              argv: ["pnpm", "lint", "unlogged-arg"],
+              cwd: "unlogged-directory",
+              timeoutMs: 2,
+            },
+          },
+          { name: "run_command", input: { instructions: "unlogged-malformed-body" } },
+          { name: "run_command", input: { argv: [], cwd: "unlogged-empty-input" } },
+          {
+            name: "run_command",
+            input: { argv: ["pnpm", "lint"], unexpected: "unlogged-extra-field" },
+          },
+        ],
+      },
+      { text: DONE },
+    ]);
+    const f = fixture(model, {
+      spec: { tools: ["run_command"] },
+      workerCommands: [{ program: "pnpm", argsPrefix: ["lint"] }],
+    });
+    await f.start();
+    await f.until("complete");
+    expect(f.actions().map(({ parameter }) => parameter)).toEqual([
+      '{"program":"pnpm","arguments":2}',
+      "Invalid command input.",
+      "Invalid command input.",
+      "Invalid command input.",
+    ]);
+    expect(JSON.stringify(f.actions())).not.toContain("unlogged-");
+    expect(f.workspace.calls).toHaveLength(1);
+  });
+
   it("marks an unknown role tool as a configuration error", async () => {
     const { model } = scriptedModel([{ text: DONE }]);
     const f = fixture(model, { spec: { tools: ["read_file", "constructor"] } });
@@ -470,6 +522,156 @@ describe("BuiltinWorkers", () => {
     expect(f.workspace.order).toEqual(["stopAll", "finalize:error"]);
   });
 
+  it.each([
+    { reply: DONE, state: "complete" as const },
+    { reply: "A second malformed result.", state: "error" as const },
+  ])(
+    "shares one model-step budget across a tool loop and format correction ($state)",
+    async ({ reply, state }) => {
+      const { model, prompts } = scriptedModel([
+        { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+        { text: "An invalid result." },
+        { text: reply },
+        { text: DONE },
+      ]);
+      const f = fixture(model, {
+        spec: { tools: ["read_file"], limits: { ...testRole("worker").limits, maxSteps: 3 } },
+      });
+      await f.start();
+      await f.until(state);
+      expect(model.doGenerateCalls).toHaveLength(3);
+      expect(prompts[2]).toContain("Correct its format");
+      if (state === "error") {
+        expect(f.activities().at(-1)).toMatchObject({
+          type: "error",
+          body: expect.stringContaining("limit of 3 model steps"),
+        });
+      }
+    },
+  );
+
+  it("accepts a valid last step without making a continuation request for queued prompts", async () => {
+    const blocker = gate();
+    const model = deferredModel(blocker.waiting);
+    const f = fixture(model, { spec: { limits: { ...testRole("worker").limits, maxSteps: 1 } } });
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    await f.workers.prompt(f.row.id, "Please mention the main result.");
+    blocker.open();
+    await f.until("complete");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.activities().at(-1)).toMatchObject({ type: "response" });
+  });
+
+  it("does not start a model before preparation and bounds cancellation of a late checkout", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const prep = gate();
+    const { model } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model, { prepareCleanupMs: 15 });
+    f.workspace.waitPreparation = prep.waiting;
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.workspace.prepared).toHaveLength(1);
+    expect(model.doGenerateCalls).toHaveLength(0);
+
+    const cancel = expect(f.workers.cancel(f.row.id, "No longer needed.")).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+    await vi.advanceTimersByTimeAsync(14);
+    expect(f.state()).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    await cancel;
+    expect(f.workspace.prepareSignals[0]?.aborted).toBe(true);
+    expect(f.state()).toBe("canceled");
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.workspace.order).toEqual(["discard:pending"]);
+
+    prep.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.workspace.order).toEqual(["discard:pending", "discard:checkout"]);
+    expect(f.workspace.preparedCheckout).toBe(false);
+    expect(f.matching("session.canceled")).toHaveLength(1);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it("only finalizes a canceled preparation after cooperative workspace cleanup", async () => {
+    const started = gate();
+    const cleaning = gate();
+    const cleaned = gate();
+    const { model } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model);
+    f.workspace.prepare = async (_input, signal) => {
+      f.workspace.preparedCheckout = true;
+      started.open();
+      await new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      throw new Error("Canceled preparation unexpectedly resolved.");
+    };
+    const discard = f.workspace.discardPreparation.bind(f.workspace);
+    f.workspace.discardPreparation = async () => {
+      cleaning.open();
+      await cleaned.waiting;
+      await discard();
+    };
+    await f.start();
+    await started.waiting;
+    const result = f.workers.cancel(f.row.id, "Stop preparing.");
+    await cleaning.waiting;
+    expect(f.state()).toBe("pending");
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    cleaned.open();
+    await result;
+    expect(f.workspace.order).toEqual(["discard:checkout", "finalize:canceled"]);
+    expect(f.workspace.preparedCheckout).toBe(false);
+    expect(f.state()).toBe("canceled");
+    expect(f.rowNow()?.finalizedAt).not.toBeNull();
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it("bounds workspace preparation at the run deadline even if the discard itself stalls", async () => {
+    vi.useFakeTimers();
+    const prep = gate();
+    const firstDiscard = gate();
+    const { model } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model, {
+      prepareCleanupMs: 15,
+      spec: { limits: { ...testRole("worker").limits, maxRunMinutes: 1 } },
+    });
+    f.workspace.waitPreparation = prep.waiting;
+    const discard = f.workspace.discardPreparation.bind(f.workspace);
+    let calls = 0;
+    f.workspace.discardPreparation = async () => {
+      if (++calls === 1) await firstDiscard.waiting;
+      await discard();
+    };
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    f.clock.advance(60_000);
+    await vi.advanceTimersByTimeAsync(60_015);
+    expect(f.workspace.prepareSignals[0]?.aborted).toBe(true);
+    expect(f.state()).toBe("error");
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.activities().at(-1)).toMatchObject({
+      type: "error",
+      body: "The run exceeded 1 minutes.",
+    });
+    expect(calls).toBe(1);
+
+    prep.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(2);
+    expect(f.workspace.order).toEqual(["discard:checkout"]);
+    expect(f.workspace.preparedCheckout).toBe(false);
+    firstDiscard.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.workspace.preparedCheckout).toBe(false);
+    expect(f.state()).toBe("error");
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
   it("aborts an overdue model even when it does not honor the signal", async () => {
     vi.useFakeTimers();
     const blocker = gate();
@@ -525,6 +727,48 @@ describe("BuiltinWorkers", () => {
       error: { code: "conflict" },
     });
   });
+
+  it("has waiting prompts queued before listeners start the worker", async () => {
+    const { model, prompts } = scriptedModel([{ text: DONE }]);
+    const f = fixture(model);
+    const text = "Use the pending follow-up.";
+    const unsubscribe = f.engine.log.subscribe(({ line }) => {
+      if (line.type === "activity.created" && line.payload.body === text) void f.start();
+    });
+    await f.workers.prompt(f.row.id, text);
+    await f.until("complete");
+    unsubscribe();
+    expect(prompts[0]?.match(/Use the pending follow-up/g)).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "removes only the unsaved waiting prompt (started=%s)",
+    async (started) => {
+      const prep = gate();
+      const { model, prompts } = scriptedModel([{ text: DONE }]);
+      const f = fixture(model);
+      f.workspace.waitPreparation = prep.waiting;
+      if (started) await f.start();
+      const append = f.engine.log.append.bind(f.engine.log);
+      const failure = new Error("Activity write failed.");
+      vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
+        if (event.type === "activity.created" && event.payload.body === "Discard only this.")
+          throw failure;
+        return append(event);
+      });
+
+      await f.workers.prompt(f.row.id, "Keep the first.");
+      await expect(f.workers.prompt(f.row.id, "Discard only this.")).rejects.toBe(failure);
+      await f.workers.prompt(f.row.id, "Keep the second.");
+      if (!started) await f.start();
+      prep.open();
+      await f.until("complete");
+      expect(prompts[0]).toContain("Keep the first.");
+      expect(prompts[0]).toContain("Keep the second.");
+      expect(prompts[0]).not.toContain("Discard only this.");
+      expect(JSON.stringify(f.activities())).not.toContain("Discard only this.");
+    },
+  );
 
   it("keeps an eliciting Worker open and resumes it in the same prepared workspace", async () => {
     const { model, prompts } = scriptedModel([
@@ -703,6 +947,62 @@ describe("BuiltinWorkers", () => {
     expect(f.state()).toBe("canceled");
   });
 
+  it("makes concurrent cancellations await one finish and one terminal record", async () => {
+    const modelGate = gate();
+    const stopping = gate();
+    const stopGate = gate();
+    const model = deferredModel(modelGate.waiting);
+    const f = fixture(model);
+    const stop = f.workspace.stopAll.bind(f.workspace);
+    f.workspace.stopAll = async () => {
+      stopping.open();
+      await stopGate.waiting;
+      return stop();
+    };
+
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    const first = f.workers.cancel(f.row.id, "First cancellation.");
+    await stopping.waiting;
+    const second = f.workers.cancel(f.row.id, "Second cancellation.");
+    let done = false;
+    const both = Promise.all([first, second]).then(() => {
+      done = true;
+    });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    expect(f.state()).not.toBe("canceled");
+    stopGate.open();
+    await both;
+    modelGate.open();
+    expect(f.state()).toBe("canceled");
+    expect(f.workspace.order).toEqual(["stopAll", "finalize:canceled"]);
+    const records = f.matching("session.canceled");
+    expect(records).toHaveLength(1);
+    expect(records[0]?.payload.reason).toBe("First cancellation.");
+  });
+
+  it("returns a terminal recording failure to the cancellation caller", async () => {
+    const waiting = gate();
+    const model = deferredModel(waiting.waiting);
+    const f = fixture(model);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const append = f.engine.log.append.bind(f.engine.log);
+    const failure = new Error("Terminal write failed.");
+    vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
+      if (event.type === "session.canceled") throw failure;
+      return append(event);
+    });
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    await expect(f.workers.cancel(f.row.id, "Stop.")).rejects.toBe(failure);
+    expect(f.workspace.order).toEqual(["stopAll", "finalize:canceled"]);
+    expect(f.state()).not.toBe("canceled");
+    expect(f.matching("session.canceled")).toHaveLength(0);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    waiting.open();
+  });
+
   it("reports prepare failures without calling the model and exposes a failing unconnected workspace", async () => {
     const { model } = scriptedModel([{ text: DONE }]);
     const f = fixture(model);
@@ -719,7 +1019,10 @@ describe("BuiltinWorkers", () => {
       error: { code: "upstream", message: "The Worker runner is not connected." },
     };
     await expect(
-      unconnectedWorkspace.prepare(f.workspace.prepared[0] as WorkspacePrepare),
+      unconnectedWorkspace.prepare(
+        f.workspace.prepared[0] as WorkspacePrepare,
+        new AbortController().signal,
+      ),
     ).rejects.toMatchObject(upstream);
     await expect(unconnectedWorkspace.call(f.row.id, "git_status", {})).rejects.toMatchObject(
       upstream,
