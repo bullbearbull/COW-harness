@@ -364,6 +364,7 @@ describe("manual local model probe", () => {
     ]);
   });
 
+  // This integration test starts two separate Node/tsx processes against a loopback server.
   it("prints sanitized JSON and a human-readable table with the standalone command", async () => {
     await withServer(
       (_request, response) => sendListing(response),
@@ -381,7 +382,7 @@ describe("manual local model probe", () => {
         expect(table.stdout).toContain(MODEL);
       },
     );
-  });
+  }, 15_000);
 
   it("rejects inline keys without repeating the configuration", async () => {
     const credential = randomUUID();

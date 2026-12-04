@@ -234,24 +234,35 @@ describe.each(Object.entries(cases))(
 
     it("keeps keyless local models available and rejects missing credentials before transport", async () => {
       const fetch = vi.fn<typeof globalThis.fetch>();
-      const noKey = () => modelCatalog({ target: config }, { env: {}, fetch });
-      if (keyed) expect(noKey).toThrow(/environment variable/);
-      else {
-        const keyless = noKey().target;
-        expect(keyless).toMatchObject({ local: true });
-        expect(keyless?.unavailableReason).toBeUndefined();
+      const catalog = modelCatalog({ target: config }, { env: {}, fetch });
+      const connector = new ModelConnector(catalog, new ManualClock(0));
+      expect(connector.isAvailable("target")).toBe(!keyed);
+      expect(connector.list()).toMatchObject([
+        {
+          name: "target",
+          local: !keyed,
+          available: !keyed,
+          ...(keyed ? { unavailableReason: "missing_api_key" } : {}),
+        },
+      ]);
+      if (!keyed) expect(catalog.target?.unavailableReason).toBeUndefined();
 
-        const configured = modelCatalog(
-          { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
-          { env: {}, fetch },
-        ).target;
-        expect(configured).toMatchObject({ local: true, unavailableReason: "missing_api_key" });
-        expect(fetch).not.toHaveBeenCalled();
-        if (!configured) throw new Error("Missing tested catalog entry.");
-        await expect(
-          generateText({ model: configured.model, prompt, maxRetries: 0 }),
-        ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
-      }
+      const unavailable = keyed
+        ? catalog
+        : modelCatalog(
+            { target: ModelConfig.parse({ adapter: id, modelId, apiKeyEnv: genericKey }) },
+            { env: {}, fetch },
+          );
+      const configured = unavailable.target;
+      if (!configured) throw new Error("Missing tested catalog entry.");
+      expect(configured).toMatchObject({ local: !keyed, unavailableReason: "missing_api_key" });
+      await expect(
+        generateText({ model: configured.model, prompt, maxRetries: 0 }),
+      ).rejects.toMatchObject({ statusCode: 401, isRetryable: false });
+      await expect(configured.model.doStream({ prompt: [] })).rejects.toMatchObject({
+        statusCode: 401,
+        isRetryable: false,
+      });
       expect(fetch).not.toHaveBeenCalled();
     });
 
