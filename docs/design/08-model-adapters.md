@@ -105,6 +105,15 @@ Chat은 입력·출력 토큰을 기록하고, 일반적인 `prompt_tokens_detai
 
 기존의 `provider` 및 `model` 방식과 키 없이 접속하는 로컬 설정은 유지한다. 다만 이전 설정의 인라인 `apiKey`는 더 이상 받지 않는다. 시작할 때 그 값을 표시하지 않고 `apiKeyEnv`로 옮기라는 오류를 낸다. Anthropic의 기본 변수 이름은 `ANTHROPIC_API_KEY`다.
 
+지정한 변수 이름이 유효하지만 값이 비어 있으면 서버는 시작되고 해당
+모델만 사용 불가로 표시된다. 설정 화면에는 환경 변수 이름과 유무만
+나온다. 변수 값을 설정하고 서버를 다시 시작하기 전까지 그 모델의 생성,
+스트리밍, 목록 조회는 네트워크에 나가기 전에 거절된다. 형식이 잘못된
+모델 설정이나 금지된 변수 이름은 여전히 서버 시작을 막는다. 모델 목록 조회에
+기본 환경 변수의 인증 값을 자동으로 사용하는 것은 프리셋의 공식 origin에만
+허용한다. 다른 origin에는 호출자가 키나 키 환경 변수 이름을 명시해야 하며,
+그렇지 않으면 조회 요청을 보내지 않는다.
+
 인증을 켠 LAN 서버에 키를 보낼 때는 HTTPS 주소를 사용한다. 키를 보내는 모델 목록 조회와 생성 요청은 HTTPS 또는 루프백 HTTP만 허용하므로 내부망 주소라도 평문 HTTP로는 키를 보낼 수 없다. 로컬 서버 요청은 키를 보내는 경우와 보내지 않는 경우 모두 리디렉션을 따라가지 않는다. `apiKeyEnv`는 `COW_OWNER_TOKEN`이나 `COW_RUNNER_TOKEN` 등 서버 설정에 등록된 내부 비밀 변수 이름을 참조할 수 없다.
 
 [SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments), [vLLM](https://docs.vllm.ai/en/latest/usage/security/)과 [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)는 서버의 `--api-key` 옵션을 지원한다. COW는 지정된 키를 OpenAI 호환 API의 Bearer 헤더로 보낸다. 이 옵션의 인증 범위는 서버마다 다르므로 키만으로 서버 전체가 보호된다고 가정하지 않는다.

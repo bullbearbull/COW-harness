@@ -210,6 +210,36 @@ describe("decision cards", () => {
     expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
   });
 
+  it("does not claim or dispatch an approved action if the repository changed during live checks", async () => {
+    const s = setup();
+    try {
+      const { call } = await openThread(s);
+      const decisionId = await mergeCard(s, call);
+      s.engine.answerDecision(decisionId, s.ownerId, 0);
+      const mutation = vi.spyOn(s.repo, "mergePullRequest");
+      const { board } = s.engine;
+      const old = board.getProject(s.projectId);
+      if (old === undefined) throw new Error("project missing");
+      vi.spyOn(s.repo, "pullRequestHead").mockImplementationOnce(async () => {
+        // Simulate an already-stale connection at claim time. The real settings
+        // endpoint itself rejects changes during this approved decision.
+        vi.spyOn(board, "getProject").mockReturnValue({
+          ...old,
+          settings: { ...old.settings, repo: "acme/new" },
+        });
+        return "a".repeat(40);
+      });
+      expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+        code: "forbidden",
+        message: expect.stringContaining("current repository connection"),
+      });
+      expect(mutation).not.toHaveBeenCalled();
+      expect(board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("releases only a pre-send branch-deletion refusal and can retry the same card", async () => {
     const s = setup();
     const { call } = await openThread(s);

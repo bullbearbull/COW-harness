@@ -5,13 +5,14 @@ interface Props {
   label: string;
   onSend: (text: string, submissionKey: string) => Promise<unknown>;
   useSubmissionKey?: boolean;
+  disabled?: boolean;
 }
 
 export function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : "The request could not be completed.";
 }
 
-export function MessageForm({ label, onSend, useSubmissionKey = false }: Props) {
+export function MessageForm({ label, onSend, useSubmissionKey = false, disabled = false }: Props) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -21,7 +22,7 @@ export function MessageForm({ label, onSend, useSubmissionKey = false }: Props) 
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (active.current || !text.trim()) return;
+    if (disabled || active.current || !text.trim()) return;
     active.current = true;
     setSending(true);
     setError("");
@@ -59,7 +60,7 @@ export function MessageForm({ label, onSend, useSubmissionKey = false }: Props) 
         <textarea
           value={text}
           maxLength={20_000}
-          disabled={useSubmissionKey && sending}
+          disabled={disabled || (useSubmissionKey && sending)}
           onChange={(event) => {
             if (useSubmissionKey) {
               attempt.current = undefined;
@@ -69,7 +70,7 @@ export function MessageForm({ label, onSend, useSubmissionKey = false }: Props) 
           }}
         />
       </label>
-      <button type="submit" disabled={sending || !text.trim()}>
+      <button type="submit" disabled={disabled || sending || !text.trim()}>
         {outcomeUnknown ? "Send again" : "Send"}
       </button>
       {outcomeUnknown && (

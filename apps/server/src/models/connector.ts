@@ -123,6 +123,10 @@ export class ModelConnector {
     return Object.hasOwn(this.#entries, name);
   }
 
+  isAvailable(name: string): boolean {
+    return this.has(name) && this.#entries[name]?.unavailableReason === undefined;
+  }
+
   supportsEffort(name: string): boolean {
     return this.has(name) && this.#entries[name]?.effort === true;
   }
@@ -138,9 +142,10 @@ export class ModelConnector {
         local: entry.local ?? false,
         effort: entry.effort === true,
         ...(entry.plan === undefined ? {} : { plan: entry.plan }),
+        available: entry.unavailableReason === undefined,
         ...(entry.unavailableReason === undefined
           ? {}
-          : { available: false, unavailableReason: entry.unavailableReason }),
+          : { unavailableReason: entry.unavailableReason }),
         ...(entry.price === undefined ? {} : { price: entry.price }),
       }));
   }

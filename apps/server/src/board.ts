@@ -1,9 +1,10 @@
-import { isOpenSession } from "@cow-harness/policy";
+import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   type ActorKind,
   type ActorRef,
   type ChecklistUpdate,
   type DecisionRequest,
+  DecisionRequestShape,
   type Effort,
   type IssueSpec,
   type ProjectId,
@@ -14,14 +15,24 @@ import {
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, ne, or, sql } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { effectKey } from "./repositories/tools.js";
 import { ToolFailure } from "./tools/errors.js";
+
+export class RepositoryChangeConflict extends ToolFailure {
+  constructor(readonly pendingRepositoryEffects: number) {
+    super(
+      "conflict",
+      `The repository or base branch cannot change while ${pendingRepositoryEffects} repository decisions or effect claims remain.`,
+    );
+  }
+}
 
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
@@ -134,6 +145,18 @@ export class Board extends BoardData {
     return this.#db.select().from(t.actor).where(eq(t.actor.id, id)).get();
   }
 
+  setPersonDisplayName(id: string, displayName: string): void {
+    const person = this.#db
+      .update(t.actor)
+      .set({ displayName })
+      .where(and(eq(t.actor.id, id), eq(t.actor.kind, "human")))
+      .returning({ id: t.actor.id })
+      .get();
+    if (person === undefined) {
+      throw new ToolFailure("not_found", "The project owner was not found.");
+    }
+  }
+
   /** 05 §1. A Worker is one role, and its handle is the role id. */
   getWorkerByRole(role: RoleId): ActorRow | undefined {
     return this.#db
@@ -183,6 +206,111 @@ export class Board extends BoardData {
 
   getProject(id: string): ProjectRow | undefined {
     return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
+  }
+
+  setProjectRepository(id: string, repository: { repo: string; baseBranch: string }): void {
+    this.#log.transaction(() => {
+      const project = this.getProject(id);
+      if (project === undefined) throw new ToolFailure("not_found", "The project was not found.");
+      if (
+        project.settings.repo !== repository.repo ||
+        (project.settings.baseBranch ?? "main") !== repository.baseBranch
+      ) {
+        const pending = this.#pendingRepositoryEffects(id);
+        if (pending !== 0) throw new RepositoryChangeConflict(pending);
+        if (this.#hasRepositoryWork(id)) {
+          throw new ToolFailure(
+            "conflict",
+            "The repository or base branch cannot change while write sessions or unpushed refs remain.",
+          );
+        }
+      }
+      this.#db
+        .update(t.project)
+        .set({ settings: { ...project.settings, ...repository } })
+        .where(eq(t.project.id, id))
+        .run();
+    });
+  }
+
+  #pendingRepositoryEffects(projectId: string): number {
+    const pending = new Set(
+      this.#db
+        .select({ key: t.externalEffect.key })
+        .from(t.externalEffect)
+        .where(
+          and(
+            isNull(t.externalEffect.result),
+            or(
+              eq(t.externalEffect.projectId, projectId),
+              // Older pull-open keys are hashes without project ownership. Fail
+              // closed on their unresolved claims rather than guessing ownership.
+              and(isNull(t.externalEffect.projectId), like(t.externalEffect.key, "pull-open:%")),
+            ),
+          ),
+        )
+        .all()
+        .map(({ key }) => key),
+    );
+    const decisions = this.#db
+      .select({
+        id: t.decision.id,
+        request: t.decision.request,
+        status: t.decision.status,
+        chosen: t.decision.chosen,
+        trust: t.decision.answerTrust,
+        executedAt: t.decision.executedAt,
+      })
+      .from(t.decision)
+      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
+      .where(eq(t.thread.projectId, projectId))
+      .all();
+    for (const decision of decisions) {
+      const request = DecisionRequestShape.safeParse(decision.request);
+      if (!request.success || request.data.action === undefined) continue;
+      if (request.data.action.type === "message.external") continue;
+      const key = effectKey("decision", decision.id);
+      if (
+        (decision.status === "answered" &&
+          decision.trust === "principal" &&
+          decision.chosen !== null &&
+          request.data.options[decision.chosen]?.executes === true &&
+          decision.executedAt === null) ||
+        this.getExternal(key)?.result === null
+      ) {
+        pending.add(key);
+      }
+    }
+    return pending.size;
+  }
+
+  #hasRepositoryWork(projectId: string): boolean {
+    const session = this.#db
+      .select({ id: t.agentSession.id })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .leftJoin(t.workerFinish, eq(t.workerFinish.sessionId, t.agentSession.id))
+      .where(
+        and(
+          eq(t.issue.projectId, projectId),
+          eq(t.agentSession.writes, true),
+          or(
+            inArray(t.agentSession.state, [...OPEN_SESSION_STATES]),
+            isNull(t.agentSession.finalizedAt),
+            eq(t.workerFinish.checkpointsPending, true),
+          ),
+        ),
+      )
+      .get();
+    if (session !== undefined) return true;
+    return (
+      this.#db
+        .select({ ref: t.issueUnpushed.ref })
+        .from(t.issueUnpushed)
+        .innerJoin(t.issue, eq(t.issue.id, t.issueUnpushed.issueId))
+        .where(eq(t.issue.projectId, projectId))
+        .get() !== undefined
+    );
   }
 
   listProjects(): ProjectRow[] {
@@ -775,13 +903,36 @@ export class Board extends BoardData {
     });
   }
 
-  claimExternal(key: string, inputHash: string) {
+  claimExternal(
+    key: string,
+    inputHash: string,
+    repository?: { projectId: string; repo: string; baseBranch?: string },
+  ) {
     return this.#log.transaction(() => {
+      if (repository !== undefined) {
+        const project = this.getProject(repository.projectId);
+        if (
+          project?.settings.repo !== repository.repo ||
+          (repository.baseBranch !== undefined &&
+            (project.settings.baseBranch ?? "main") !== repository.baseBranch)
+        ) {
+          throw new ToolFailure(
+            "forbidden",
+            "The repository effect does not match the project's current repository connection.",
+          );
+        }
+      }
       const before = this.getExternal(key);
       if (before !== undefined) return { fresh: false as const, ...before };
       this.#db
         .insert(t.externalEffect)
-        .values({ key, inputHash, createdAt: this.#clock.iso(), result: null })
+        .values({
+          key,
+          inputHash,
+          createdAt: this.#clock.iso(),
+          projectId: repository?.projectId ?? null,
+          result: null,
+        })
         .run();
       return { fresh: true as const };
     });

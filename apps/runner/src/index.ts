@@ -1,6 +1,11 @@
 // Worker process execution and workspace management.
 
-export { RunnerClient, type RunnerClientOptions, type RunnerToolCall } from "./client.js";
+export {
+  RunnerClient,
+  type RunnerClientOptions,
+  type RunnerToolCall,
+  type WorkspaceRemoval,
+} from "./client.js";
 
 export {
   type CommandContext,
@@ -39,4 +44,10 @@ export { startRunner } from "./main.js";
 export { resolveInside } from "./paths.js";
 export { ProcessTracker } from "./processes.js";
 export { createRunnerHandler, type RunnerHandlerOptions, type RunnerTool } from "./server.js";
-export { Workspaces, type WorkspacesOptions, type WorktreeStatus } from "./workspaces.js";
+export {
+  type PreparedWorktree,
+  type WorkspaceStatus,
+  Workspaces,
+  type WorkspacesOptions,
+  type WorktreeStatus,
+} from "./workspaces.js";

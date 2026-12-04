@@ -15,9 +15,10 @@ export type ChatMessage = Extract<MessageEnvelope, { kind: "chat.message" }>;
 interface Props {
   messages: ChatMessage[];
   api: ApiClient;
+  chatDisabled: boolean;
 }
 
-export function ProjectChat({ messages, api }: Props) {
+export function ProjectChat({ messages, api, chatDisabled }: Props) {
   return (
     <section aria-label="Project chat">
       <h2>Project chat</h2>
@@ -30,7 +31,11 @@ export function ProjectChat({ messages, api }: Props) {
           </li>
         ))}
       </ol>
-      <MessageForm label="Project message" onSend={(text) => api.postChat(text)} />
+      <MessageForm
+        label="Project message"
+        disabled={chatDisabled}
+        onSend={(text) => api.postChat(text)}
+      />
     </section>
   );
 }

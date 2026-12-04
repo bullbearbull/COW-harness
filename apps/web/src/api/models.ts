@@ -6,7 +6,7 @@ export interface CatalogModel {
   provider: string;
   modelId: string;
   effort: boolean;
-  available?: false;
+  available?: boolean;
   unavailableReason?: "missing_api_key" | "plan_preset_disabled";
   plan?: { id: string; termsURL: string };
   price?: {

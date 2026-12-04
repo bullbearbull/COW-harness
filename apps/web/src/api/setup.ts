@@ -1,0 +1,23 @@
+export const SETUP_STEPS = ["owner", "repository", "providers", "assignments"] as const;
+export type SetupStep = (typeof SETUP_STEPS)[number];
+
+export interface RepositorySettings {
+  repo: string;
+  baseBranch: string;
+}
+
+export interface SetupStatus {
+  steps: Record<SetupStep, boolean>;
+  nextStep: SetupStep | null;
+  owner: { displayName: string };
+  repository: RepositorySettings | null;
+  repositoryDeferred: boolean;
+  chatReady?: { coordinator: boolean; orchestrator: boolean };
+  workerRoleConfigured: boolean;
+  workerAssignmentReady: boolean;
+  providers: {
+    envName: string;
+    present: boolean;
+    plan?: { id: string; termsURL: string; enabled: boolean };
+  }[];
+}

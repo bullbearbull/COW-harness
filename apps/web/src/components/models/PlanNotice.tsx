@@ -1,6 +1,6 @@
 import type { CatalogModel } from "../../api/models";
 
-export function PlanNotice({ model }: { model: CatalogModel }) {
+export function PlanNotice({ model }: { model: Pick<CatalogModel, "plan" | "unavailableReason"> }) {
   if (model.plan === undefined) return null;
   const terms = URL.parse(model.plan.termsURL);
   const label = "구독 플랜 · 약관 확인 필요";

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
-import { ModelCatalogConfig, modelCatalog } from "./models/providers.js";
+import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
 import { unconnectedRepo, unconnectedWorkers } from "./ports.js";
 import { withWebUi } from "./web-static.js";
 
@@ -59,13 +59,14 @@ function parseModels(json: string) {
   }
   const parsed = ModelCatalogConfig.safeParse(input);
   if (!parsed.success) throw new Error(invalid);
-  return modelCatalog(parsed.data);
+  return parsed.data;
 }
 
 const env = Env.parse(process.env);
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
-const models = parseModels(env.COW_MODELS);
 warnEnabledPlans(enabledPlanPresets(process.env), (notice) => console.warn(notice));
+const configs = parseModels(env.COW_MODELS);
+const models = modelCatalog(configs);
 const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,
@@ -96,7 +97,10 @@ const project =
   existing ??
   engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
 
-const app = createApi(engine, { tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }] });
+const app = createApi(engine, {
+  tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
+  setup: { credentialStatus: () => providerCredentialStatus(configs) },
+});
 const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)));
 serve(
   {

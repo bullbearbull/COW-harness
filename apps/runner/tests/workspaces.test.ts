@@ -1,8 +1,19 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { gitCommit, gitDiff, gitLog, gitStatus } from "../src/index.js";
+import { gitCommit, gitDiff, gitLog, gitStatus, Workspaces } from "../src/index.js";
 import { git, makeFixture } from "./fixture.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rename: vi.fn(fs.rename), rm: vi.fn(fs.rm) };
+});
+
+const sessionId = "ses_WorkspacesFixture";
+
+function generationState(repo: string, issueId: string): string {
+  return path.resolve(path.dirname(repo), "../..", ".runner-generations", `${issueId}.json`);
+}
 
 it("creates an isolated bare repository and prevents format or identifier mismatches", async () => {
   const { ws, issueId, repo } = await makeFixture();
@@ -18,35 +29,231 @@ it("creates an isolated bare repository and prevents format or identifier mismat
 
 it("checks out a branch, reuses it and moves clean worktrees to planned commits", async () => {
   const { ws, issueId, branch, first, second } = await makeFixture();
-  const start = await ws.prepareBranch({ issueId, branch, start: first });
-  expect(start).toEqual({ path: ws.worktreePath(issueId), head: first, created: true });
-  expect(await ws.prepareBranch({ issueId, branch, start: first })).toMatchObject({
+  const start = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  expect(start).toEqual({
+    path: ws.worktreePath(issueId),
+    head: first,
+    created: true,
+    generation: expect.any(String),
+  });
+  expect(await ws.prepareBranch({ issueId, sessionId, branch, start: first })).toMatchObject({
     head: first,
     created: false,
   });
-  expect(await ws.prepareBranch({ issueId, branch, start: second })).toMatchObject({
+  expect(await ws.prepareBranch({ issueId, sessionId, branch, start: second })).toMatchObject({
     head: second,
     created: false,
   });
   expect(await gitStatus(ws, issueId)).toEqual({ branch, head: second, clean: true, changed: [] });
   await expect(
-    ws.prepareBranch({ issueId, branch: "cow/other", start: first }),
+    ws.prepareBranch({ issueId, sessionId, branch: "cow/other", start: first }),
   ).rejects.toMatchObject({
     error: { code: "conflict", message: "The worktree is on another branch." },
   });
   await writeFile(path.join(start.path, "extra file"), "pending");
-  await expect(ws.prepareBranch({ issueId, branch, start: first })).rejects.toMatchObject({
+  await expect(
+    ws.prepareBranch({ issueId, sessionId, branch, start: first }),
+  ).rejects.toMatchObject({
     error: { code: "conflict", message: "The worktree has uncommitted changes." },
   });
-  await expect(ws.prepareBranch({ issueId, branch, start: "f".repeat(40) })).rejects.toMatchObject({
+  await expect(
+    ws.prepareBranch({ issueId, sessionId, branch, start: "f".repeat(40) }),
+  ).rejects.toMatchObject({
     error: { code: "not_found", message: "The start commit is not in the workspace repository." },
   });
+});
+
+it("stores a new generation on every successful prepare outside its worktree", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const prepared = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const marker = generationState(repo, issueId);
+  expect(JSON.parse(await readFile(marker, "utf8"))).toEqual({
+    generation: prepared.generation,
+    sessionId,
+    prepareComplete: true,
+    issueIdentity: expect.any(String),
+    worktreeIdentity: expect.any(String),
+  });
+  expect(git(prepared.path, "status", "--porcelain")).toBe("");
+  const restarted = new Workspaces({ root: path.resolve(path.dirname(repo), "../..") });
+  await expect(restarted.workspaceForRemoval(issueId, prepared.generation)).resolves.toBe(
+    prepared.path,
+  );
+  const reused = await restarted.prepareBranch({ issueId, sessionId, branch, start: first });
+  expect(reused.created).toBe(false);
+  expect(reused.generation).not.toBe(prepared.generation);
+  await expect(ws.remove(issueId, prepared.generation)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(ws.status(issueId)).resolves.toMatchObject({ head: first });
+  await expect(ws.remove(issueId, reused.generation)).resolves.toBe("checked");
+});
+
+it("recovers a legacy token without attributing it to any session", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const prepared = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const marker = path.join(path.dirname(repo), ".workspace-generation");
+  await rm(generationState(repo, issueId));
+  await writeFile(marker, `${prepared.generation}\n`);
+  expect(await ws.statusWithGeneration(issueId)).toEqual({
+    branch,
+    head: first,
+    clean: true,
+    changed: [],
+    generation: prepared.generation,
+    prepareComplete: false,
+  });
+  await expect(ws.remove(issueId, prepared.generation)).resolves.toBe("checked");
+});
+
+it("does not move a worktree until it can record the replacement generation", async () => {
+  const { ws, issueId, branch, repo, first, second } = await makeFixture();
+  await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const marker = generationState(repo, issueId);
+  await rm(marker);
+  await mkdir(marker);
+  await expect(
+    ws.prepareBranch({ issueId, sessionId, branch, start: second }),
+  ).rejects.toMatchObject({
+    error: { code: "upstream", message: "The workspace generation could not be saved." },
+  });
+  await expect(ws.status(issueId)).resolves.toMatchObject({ head: first });
+});
+
+it("records an unsuccessful prepare as incomplete without reauthorizing stale removal", async () => {
+  const { ws, issueId, branch, first, second } = await makeFixture();
+  const original = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const run = ws.runWorktreeGit.bind(ws);
+  const blockedGit = vi.spyOn(ws, "runWorktreeGit").mockImplementation((id, args, options) => {
+    if (args[0] === "reset") throw new Error("Fixture Git preparation interrupted.");
+    return run(id, args, options);
+  });
+  const preparingSession = "ses_AnotherPreparation";
+  try {
+    await expect(
+      ws.prepareBranch({ issueId, sessionId: preparingSession, branch, start: second }),
+    ).rejects.toThrow("Fixture Git preparation interrupted.");
+    const current = await ws.statusWithGeneration(issueId);
+    expect(current).toMatchObject({
+      head: first,
+      sessionId: preparingSession,
+      prepareComplete: false,
+      generation: expect.any(String),
+    });
+    expect(current.generation).not.toBe(original.generation);
+    if (current.generation === undefined) throw new Error("Missing pending generation.");
+    await expect(ws.remove(issueId, current.generation)).rejects.toMatchObject({
+      error: { code: "conflict", message: "Only the pending preparation's session can remove it." },
+    });
+    await expect(ws.remove(issueId, current.generation, sessionId)).rejects.toMatchObject({
+      error: { code: "conflict", message: expect.stringMatching(/pending preparation/) },
+    });
+    await expect(ws.remove(issueId, original.generation, preparingSession)).rejects.toMatchObject({
+      error: { code: "conflict", message: expect.stringMatching(/generation has changed/) },
+    });
+  } finally {
+    blockedGit.mockRestore();
+  }
+  const finished = await ws.prepareBranch({
+    issueId,
+    sessionId: preparingSession,
+    branch,
+    start: second,
+  });
+  await expect(ws.statusWithGeneration(issueId)).resolves.toMatchObject({
+    generation: finished.generation,
+    sessionId: preparingSession,
+    prepareComplete: true,
+    head: second,
+  });
+});
+
+it("uses already verified external state without saving it again", async () => {
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const renameState = vi
+    .mocked(rename)
+    .mockRejectedValueOnce(Object.assign(new Error("Fixture device is full."), { code: "ENOSPC" }));
+  renameState.mockClear();
+  try {
+    await expect(ws.remove(issueId, generation)).resolves.toBe("checked");
+    expect(renameState).not.toHaveBeenCalled();
+    await expect(stat(generationState(repo, issueId))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    renameState.mockReset();
+  }
+});
+
+it("never accepts an identity-less external record on an existing directory", async () => {
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  await writeFile(
+    generationState(repo, issueId),
+    `${JSON.stringify({ generation, sessionId, prepareComplete: true })}\n`,
+  );
+  await expect(ws.remove(issueId, generation)).rejects.toMatchObject({
+    error: { code: "conflict", message: expect.stringMatching(/generation has changed/) },
+  });
+  expect(await ws.statusWithGeneration(issueId)).not.toHaveProperty("generation");
+  await expect(stat(ws.worktreePath(issueId))).resolves.toBeDefined();
+});
+
+it("retains guarded deletion evidence across partial deletion and a runner restart", async () => {
+  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const prepared = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const issue = path.dirname(repo);
+  const state = generationState(repo, issueId);
+  const legacy = path.join(issue, ".workspace-generation");
+  await rm(state);
+  await writeFile(legacy, `${prepared.generation}\n`);
+  const actual = vi.mocked(rm).mockImplementation(async (target, options) => {
+    if (target === issue && options?.recursive) {
+      await fs.rm(legacy);
+      throw Object.assign(new Error("Fixture deletion interrupted."), { code: "EIO" });
+    }
+    return fs.rm(target, options);
+  });
+  try {
+    await expect(ws.remove(issueId, prepared.generation)).rejects.toThrow(
+      "Fixture deletion interrupted.",
+    );
+    await expect(stat(issue)).resolves.toBeDefined();
+    await expect(stat(legacy)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(JSON.parse(await readFile(state, "utf8"))).toMatchObject({
+      generation: prepared.generation,
+    });
+  } finally {
+    actual.mockReset();
+  }
+  const restarted = new Workspaces({ root: path.resolve(issue, "../..") });
+  await expect(restarted.workspaceForRemoval(issueId, prepared.generation)).resolves.toBe(
+    prepared.path,
+  );
+  await expect(restarted.remove(issueId, prepared.generation)).resolves.toBe("checked");
+  await expect(stat(issue)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(state)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("does not follow a linked generation state directory", async () => {
+  const { ws, issueId, branch, first, repo } = await makeFixture();
+  const stateDirectory = path.dirname(generationState(repo, issueId));
+  const unrelated = path.join(path.dirname(stateDirectory), "unrelated");
+  await mkdir(unrelated);
+  await symlink(unrelated, stateDirectory, "dir");
+  await expect(
+    ws.prepareBranch({ issueId, sessionId, branch, start: first }),
+  ).rejects.toMatchObject({
+    error: { code: "upstream", message: "The workspace generation could not be saved." },
+  });
+  expect(await readdir(unrelated)).toEqual([]);
+  await expect(ws.status(issueId)).rejects.toMatchObject({ error: { code: "not_found" } });
 });
 
 it("supports existing branch references even when no worktree exists yet", async () => {
   const { ws, issueId, branch, repo, first, second } = await makeFixture();
   git(repo, "branch", branch, first);
-  expect(await ws.prepareBranch({ issueId, branch, start: second })).toMatchObject({
+  expect(await ws.prepareBranch({ issueId, sessionId, branch, start: second })).toMatchObject({
     head: second,
     created: true,
   });
@@ -64,7 +271,9 @@ it("rejects invalid branch names", async () => {
     "cow/a@{b",
     "cow/a..b",
   ]) {
-    await expect(ws.prepareBranch({ issueId, branch, start: first })).rejects.toMatchObject({
+    await expect(
+      ws.prepareBranch({ issueId, sessionId, branch, start: first }),
+    ).rejects.toMatchObject({
       error: { code: "invalid_input" },
     });
   }
@@ -72,7 +281,7 @@ it("rejects invalid branch names", async () => {
 
 it("commits only targeted paths and verifies ordered history", async () => {
   const { ws, issueId, branch, first } = await makeFixture();
-  const { path: work } = await ws.prepareBranch({ issueId, branch, start: first });
+  const { path: work } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
   await writeFile(path.join(work, "tracked.txt"), "Changed fixture\n");
   await writeFile(path.join(work, "other.txt"), "Other change\n");
   git(work, "add", "other.txt");
@@ -102,7 +311,7 @@ it("commits only targeted paths and verifies ordered history", async () => {
 
 it("discards changes, preserves ignored files, resets to a commit and removes the issue directory", async () => {
   const { ws, issueId, branch, first, second } = await makeFixture();
-  const { path: work } = await ws.prepareBranch({ issueId, branch, start: second });
+  const { path: work } = await ws.prepareBranch({ issueId, sessionId, branch, start: second });
   await writeFile(path.join(work, "tracked.txt"), "change");
   await writeFile(path.join(work, "new.txt"), "untracked");
   await mkdir(path.join(work, "ignored"));
@@ -122,7 +331,7 @@ it("discards changes, preserves ignored files, resets to a commit and removes th
 
 it("runs the Git lifecycle with a SHA-256 repository", async () => {
   const { ws, issueId, branch, first, second } = await makeFixture("sha256");
-  const { path: work } = await ws.prepareBranch({ issueId, branch, start: second });
+  const { path: work } = await ws.prepareBranch({ issueId, sessionId, branch, start: second });
   await writeFile(path.join(work, "large"), "x".repeat(300 * 1024));
   git(work, "add", "large");
   expect((await gitDiff(ws, issueId, { staged: true })).truncated).toBe(true);
