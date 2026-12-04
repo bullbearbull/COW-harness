@@ -1,0 +1,113 @@
+import { z } from "zod";
+import { ActorRef, Text, Timestamp, Trust } from "./common.js";
+import { EventId, ProjectId, ThreadId } from "./ids.js";
+import { MessageEnvelope } from "./messages.js";
+import { AnyToolResult } from "./tool-result.js";
+
+/** 06 §1. `payload` shape for a `tool.call` event. */
+const ToolCallPayload = z.strictObject({
+  tool: Text,
+  callId: Text,
+  input: z.unknown(),
+});
+
+/** 06 §1. `payload` shape for a `tool.result` event. */
+const ToolResultPayload = z.strictObject({
+  callId: Text,
+  tool: Text.optional(),
+  result: AnyToolResult,
+});
+
+/**
+ * 06 §1. The accepted `type` values:
+ * - `message.<kind>`, one of the 03 §3 message kinds
+ * - `tool.call`, `tool.result`, `model.turn`, `activity.created`, `memory.updated`
+ * - `session.`, `decision.`, `issue.`, `comment.` or `link.` and `[a-z_]+`
+ */
+const MESSAGE_KINDS = [
+  "chat.message",
+  "thread.open",
+  "thread.note",
+  "thread.report",
+  "thread.request",
+  "thread.message",
+  "checklist.update",
+  "decision.request",
+  "decision.answer",
+  "decision.close",
+  "session.event",
+] as const;
+
+const EVENT_TYPE_PATTERN = new RegExp(
+  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|model\\.turn|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
+);
+
+/**
+ * 06 §1. One event log line (also the JSONL export format):
+ * `{ id, ts, project, thread, type, schema, actor, trust, payload }`.
+ *
+ * The docs do not shape most per-type payloads, so `payload` stays an object.
+ * For `message.<kind>`, `tool.call` and `tool.result` it is checked against
+ * its schema below.
+ */
+export const EventLogLine = z
+  .strictObject({
+    id: EventId,
+    ts: Timestamp,
+    project: ProjectId,
+    thread: ThreadId.nullable(),
+    type: z.string().regex(EVENT_TYPE_PATTERN),
+    // Protocol schema version at the time of recording; bump on any tool change.
+    schema: z.number().int().positive(),
+    actor: ActorRef,
+    trust: Trust,
+    payload: z.record(z.string(), z.unknown()),
+    // The event that produced this one (05 §1 `event` table `caused_by`).
+    causedBy: EventId.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.type.startsWith("message.")) {
+      const result = MessageEnvelope.safeParse(value.payload);
+      if (!result.success) {
+        for (const issue of result.error.issues) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["payload", ...issue.path],
+            message: issue.message,
+          });
+        }
+        return;
+      }
+      const kind = value.type.slice("message.".length);
+      if (result.data.kind !== kind) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["payload", "kind"],
+          message: `payload.kind must be ${kind} for type ${value.type}`,
+        });
+      }
+    } else if (value.type === "tool.call") {
+      const result = ToolCallPayload.safeParse(value.payload);
+      if (!result.success) {
+        for (const issue of result.error.issues) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["payload", ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    } else if (value.type === "tool.result") {
+      const result = ToolResultPayload.safeParse(value.payload);
+      if (!result.success) {
+        for (const issue of result.error.issues) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["payload", ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    }
+  });
+export type EventLogLine = z.infer<typeof EventLogLine>;
