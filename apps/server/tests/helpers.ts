@@ -173,6 +173,7 @@ export function fakePullStatus(
     state: "open",
     baseRef: "main",
     headRef: "fixture",
+    headRepo: repo,
     headSha: "a".repeat(40),
     mergeable: true,
     checks: [],

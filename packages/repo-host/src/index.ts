@@ -1,6 +1,6 @@
 // GitHub and local git implementations of the repository host.
 
-export { RepoHostError } from "./errors.js";
+export { MergeNoEffectError, RepoHostError } from "./errors.js";
 export { type GitHubOptions, GitHubRepoHost } from "./github.js";
 export { type LocalGitOptions, LocalGitRepoHost } from "./local-git.js";
 export {

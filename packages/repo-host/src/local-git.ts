@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
-import { RepoHostError } from "./errors.js";
+import { MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -492,19 +492,21 @@ export class LocalGitRepoHost implements RepoHost {
     const path = this.path(input.repo);
     const snapshot = await this.readPulls(path);
     const pull = this.pull(snapshot.pulls, input.pr);
-    if (pull.state !== "open") throw new RepoHostError("conflict", "The pull request is not open.");
+    if (pull.state !== "open")
+      throw new MergeNoEffectError("conflict", "The pull request is not open.");
     if ((await this.requireBranch(path, pull.head)) !== input.headSha) {
-      throw new RepoHostError("conflict", HEAD_CHANGED);
+      throw new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     }
     const base = await this.requireBranch(path, pull.base);
     if (pull.head === pull.base && base !== input.headSha) {
-      throw new RepoHostError("conflict", HEAD_CHANGED);
+      throw new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     }
     if (input.method === "rebase") {
-      throw new RepoHostError("upstream", "The local host does not support rebase merges.");
+      throw new MergeNoEffectError("upstream", "The local host does not support rebase merges.");
     }
     const tree = await this.mergeTree(path, base, input.headSha);
-    if (tree === null) throw new RepoHostError("conflict", "The pull request has merge conflicts.");
+    if (tree === null)
+      throw new MergeNoEffectError("conflict", "The pull request has merge conflicts.");
     const args =
       input.method === "squash"
         ? ["commit-tree", tree, "-p", base, "-m", `${pull.title} (#${input.pr})`]
@@ -664,6 +666,7 @@ export class LocalGitRepoHost implements RepoHost {
       url: pullUrl(repo, pr),
       state: pull.state,
       headRef: pull.head,
+      headRepo: repo,
       baseRef: pull.base,
       headSha: head ?? pull.headSha,
       mergeable,

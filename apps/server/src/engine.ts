@@ -28,6 +28,7 @@ import {
   unconnectedWorkers,
   type WorkerGateway,
 } from "./ports.js";
+import { effectKey, projectRepo } from "./repositories/tools.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
@@ -160,7 +161,7 @@ export class Engine {
         ids: this.ids,
         systemActorId: this.system.id,
         workers,
-        workerReady: finish === undefined ? undefined : this.#recovery,
+        workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
         repo: options.repo,
         external: options.external,
       }),
@@ -338,10 +339,13 @@ export class Engine {
   async mergeReview(decisionId: string, personId: string) {
     const card = this.board.getDecision(decisionId);
     if (card === undefined) throw notFound("The decision card");
-    this.threadFor(card.threadId, personId);
+    const thread = this.threadFor(card.threadId, personId);
     const record = decisionRecord(card);
     const action = record.action;
     if (action?.type !== "pr.merge") throw notFound("The merge review");
+    const project = this.board.getProject(thread.projectId);
+    if (project === undefined) throw notFound("The project");
+    projectRepo(project, action.repo);
     const [status, diff] = await Promise.all([
       this.#repo.pullRequestStatus(action.repo, action.pr),
       this.#repo.pullRequestDiff(action.repo, action.pr),
@@ -363,14 +367,23 @@ export class Engine {
     const headChanged = action.headSha !== diff.headSha;
     const declined =
       record.answer !== undefined && record.options[record.answer.chosen]?.executes !== true;
+    const reconciliationRequired =
+      card.execution?.outcome === "result_unknown" ||
+      this.board.getExternal(effectKey("decision", card.id))?.result === null;
     const notEligible =
-      headChanged || record.closed || record.executed || declined || status.state !== "open";
+      reconciliationRequired ||
+      headChanged ||
+      record.closed ||
+      record.executed ||
+      declined ||
+      status.state !== "open";
     return {
       decisionId: card.id,
       pinnedHeadSha: action.headSha,
       currentHeadSha: diff.headSha,
       baseSha: diff.baseSha,
       headChanged,
+      ...(reconciliationRequired ? { reconciliationRequired: true } : {}),
       mergeable: notEligible ? false : status.mergeable,
       checks: reviewChecks(status.checks),
       files: diff.files,

@@ -31,6 +31,7 @@ export interface CommitScan {
   message: string;
   raw: string;
   oversizedPath?: string;
+  invalidPathEncoding?: true;
   descendsFromBase: boolean;
   files: { path: string; contents: string[] }[];
 }
@@ -76,6 +77,7 @@ export interface FinishResult {
   filesChanged: string[];
   rejected?: boolean;
   remoteConflict?: boolean;
+  publicationRefused?: "repository_mismatch";
   unpushedRef?: string;
 }
 
@@ -88,6 +90,8 @@ export interface FinishControl {
   retainOnly?: boolean;
   /** The bounded prepare never completed and its owned artifacts were confirmed discarded. */
   preparationDiscarded?: boolean;
+  /** A durable stage confirms the runner was never asked to create a workspace. */
+  preparationNotStarted?: boolean;
   repair?(instruction: string): Promise<void>;
   unpushedRefs?: string[];
 }
@@ -96,5 +100,12 @@ export interface FinishControl {
 export class RepairCleanupFailure extends ToolFailure {
   constructor() {
     super("timeout", "Could not verify that Worker correction tools stopped.");
+  }
+}
+
+/** The host and configured push URL cannot be proven to identify the same repository. */
+export class RepositoryIdentityMismatch extends ToolFailure {
+  constructor() {
+    super("forbidden", "Publication refused: the push URL does not match the repository host.");
   }
 }

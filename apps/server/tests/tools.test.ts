@@ -1,5 +1,6 @@
 import { RoleListResult } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import type { ExternalMessenger } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import type { ToolCall } from "../src/tools/runner.js";
@@ -354,7 +355,12 @@ describe("decision cards", () => {
     const head = "c".repeat(40);
     const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
       s.repo.heads.set(`${REPO}#1`, head);
-      throw new ToolFailure("conflict", "The pull request head changed; nothing was merged.");
+      throw new MergeNoEffectError(
+        "conflict",
+        "The pull request head changed; nothing was merged.",
+        false,
+        "head_changed",
+      );
     });
     const refused = await fails(s, call, "decision_execute", { decisionId });
     expect(refused.code).toBe("conflict");
@@ -414,10 +420,71 @@ describe("decision cards", () => {
       status: "answered",
       execution: {
         ok: false,
-        detail: { message: "The merge landed, but its record could not be finalized." },
+        outcome: "result_unknown",
+        detail: {
+          message: expect.stringContaining("Reconcile"),
+          adapterMessage: "The merge landed, but its record could not be finalized.",
+        },
       },
     });
     expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(0);
+  });
+
+  it("retries the same approved card only when the host certifies no change occurred", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const merge = vi
+      .spyOn(s.repo, "mergePullRequest")
+      .mockRejectedValueOnce(
+        new MergeNoEffectError("conflict", "Required checks are pending.", true),
+      );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      retryable: true,
+    });
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { outcome: "no_effect" },
+      executedAt: null,
+    });
+    expect(s.engine.log.list({ types: ["decision.no_effect"] })).toHaveLength(1);
+    await ok(s, call, "decision_execute", { decisionId });
+    expect(merge).toHaveBeenCalledTimes(2);
+    expect(s.repo.merged).toHaveLength(1);
+  });
+
+  it("shows reconciliation before checking a moved head after an unconfirmed adapter failure", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const head = vi.spyOn(s.repo, "pullRequestHead");
+    const merge = vi.spyOn(s.repo, "mergePullRequest").mockRejectedValueOnce(
+      // Text alone cannot prove what happened on a disconnected adapter.
+      new ToolFailure("conflict", "The pull request head changed; nothing was merged."),
+    );
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    s.repo.heads.set(`${REPO}#1`, "c".repeat(40));
+    expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("Reconcile"),
+    });
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "answered",
+      execution: { outcome: "result_unknown" },
+      executedAt: null,
+    });
+    expect(s.engine.log.list({ types: ["decision.result_unknown"] })).toHaveLength(1);
+    expect(
+      s.engine.log.list({ types: ["decision.refused", "message.decision.close"] }),
+    ).toHaveLength(0);
   });
 
   it("takes one answer per card", async () => {

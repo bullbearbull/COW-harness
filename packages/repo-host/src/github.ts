@@ -1,5 +1,5 @@
 import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
-import { RepoHostError } from "./errors.js";
+import { MergeNoEffectError, RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -190,7 +190,8 @@ export class GitHubRepoHost implements RepoHost {
       const when = date && Number.isFinite(date.valueOf()) ? ` Reset: ${date.toISOString()}.` : "";
       return new RepoHostError("limit", `GitHub rate limit reached.${when}`, true);
     }
-    if (merge && status === 409) return new RepoHostError("conflict", HEAD_CHANGED);
+    if (merge && status === 409)
+      return new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     if (status === 409) return new RepoHostError("conflict", "GitHub reported a conflict.");
     if (status === 422 || (merge && status === 405)) {
       const raw = await tryJson(response);
@@ -199,11 +200,12 @@ export class GitHubRepoHost implements RepoHost {
         privateFields,
       );
       if (merge && status === 405) {
-        return new RepoHostError(
+        return new MergeNoEffectError(
           "conflict",
           detail
             ? `The pull request cannot be merged: ${detail}`
             : "The pull request cannot be merged.",
+          true,
         );
       }
       return new RepoHostError(
@@ -271,7 +273,15 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(
       await this.rest(`${prefix}/pulls/${input.pr}/merge`, "PUT", body, { merge: true }),
     );
-    return { sha: str(data.sha) };
+    if (data.merged === false) {
+      throw new MergeNoEffectError("conflict", "The host did not merge the pull request.", true);
+    }
+    if (data.merged !== true) {
+      throw new RepoHostError("upstream", "GitHub did not confirm the merge result.");
+    }
+    const sha = str(data.sha);
+    validateSha(sha);
+    return { sha };
   }
 
   async branchHead(repo: string, branch: string): Promise<string | null> {
@@ -483,6 +493,8 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
     const head = obj(data.head);
     const headSha = str(head.sha);
+    const headRepo = head.repo == null ? null : str(obj(head.repo).full_name);
+    if (headRepo !== null) validateRepo(headRepo);
     const commit = `${prefix}/commits/${encodeURIComponent(headSha)}`;
     const [runs, combined, reviews, comments] = await Promise.all([
       this.rest(`${commit}/check-runs?per_page=100`),
@@ -499,6 +511,7 @@ export class GitHubRepoHost implements RepoHost {
       url: str(data.html_url),
       state,
       headRef: str(head.ref),
+      headRepo,
       baseRef: str(obj(data.base).ref),
       headSha,
       mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,

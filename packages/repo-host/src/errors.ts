@@ -9,3 +9,16 @@ export class RepoHostError extends Error {
     this.error = { code, message, retryable };
   }
 }
+
+/** The merge adapter can prove that this request did not update the target ref. */
+export class MergeNoEffectError extends RepoHostError {
+  constructor(
+    code: ErrorCode,
+    message: string,
+    retryable = false,
+    readonly reason: "head_changed" | "merge_refused" = "merge_refused",
+  ) {
+    super(code, message, retryable);
+    this.name = "MergeNoEffectError";
+  }
+}

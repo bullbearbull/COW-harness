@@ -300,7 +300,10 @@ export class BuiltinWorkers implements WorkerGateway {
     let outcome: Outcome;
     try {
       if (first) {
-        this.#event(session, "session.started", { unpushedRefs: request.unpushedRefs ?? [] });
+        this.#event(session, "session.started", {
+          phase: "before_prepare",
+          unpushedRefs: request.unpushedRefs ?? [],
+        });
         this.#emit(session, {
           type: "prompt",
           body: mask(request.directive, Number.MAX_SAFE_INTEGER),
@@ -970,12 +973,24 @@ export class BuiltinWorkers implements WorkerGateway {
                   ? {}
                   : { unpushedRef: verified.unpushedRef }),
                 ...(verified.remoteConflict ? { remoteConflict: true } : {}),
+                ...(verified.publicationRefused
+                  ? { publicationRefused: verified.publicationRefused }
+                  : {}),
               },
         );
       }
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
+      } else if (verified?.publicationRefused) {
+        this.#emit(
+          session,
+          {
+            type: "error",
+            body: "Publication refused: the push URL does not match the repository host. Checked changes were retained.",
+          },
+          "error",
+        );
       } else if (outcome.kind === "error" || !stopped) {
         const body =
           outcome.kind === "error"

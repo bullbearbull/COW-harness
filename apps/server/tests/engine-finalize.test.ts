@@ -13,7 +13,11 @@ import {
 } from "../src/engine.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
-import { type CommitScan, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
+import {
+  type CommitScan,
+  RepairCleanupFailure,
+  RepositoryIdentityMismatch,
+} from "../src/workers/finalization-ports.js";
 import type { WorkspacePrepare } from "../src/workers/workspace.js";
 import { type FakeRepo, fails, ok, openThread, setup } from "./helpers.js";
 
@@ -195,12 +199,13 @@ const databases: Engine[] = [];
 const scratch: string[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const db of databases.splice(0)) db.close();
   for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function fixture() {
+async function fixture(recoveryMs?: number) {
   const s = setup();
   databases.push(s.engine);
   const { call } = await openThread(s);
@@ -230,6 +235,7 @@ async function fixture() {
     git,
     attempts: 2,
     retryDelayMs: 0,
+    ...(recoveryMs === undefined ? {} : { recoveryMs }),
   });
   return { ...s, call, session, issueId, workspace, git, finalizer };
 }
@@ -458,6 +464,161 @@ describe("Worker finalization", () => {
     });
     expect(f.git.pushes).toEqual([]);
     expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("releases only an explicitly known before-prepare session without a workspace", async () => {
+    for (const explicit of [true, false]) {
+      const f = await fixture();
+      const row = f.engine.board.getSession(f.session);
+      if (row === undefined) throw new Error("Fixture session missing.");
+      f.workspace.missing = true;
+      f.engine.log.append({
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        type: "session.started",
+        actor: { kind: "worker", id: row.workerId },
+        trust: "relay",
+        payload: { sessionId: row.id, ...(explicit ? { phase: "before_prepare" } : {}) },
+      });
+      await f.finalizer.recover();
+      if (explicit) {
+        expect(f.workspace.operations).toEqual([]);
+        expect(f.engine.board.getSession(f.session)).toMatchObject({
+          state: "error",
+          finalizedAt: expect.any(String),
+        });
+      } else {
+        expect(f.workspace.operations).toContain("inspect");
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      }
+    }
+  });
+
+  it("waits only for the selected issue and bounds recovery if its host never replies", async () => {
+    vi.useFakeTimers();
+    const f = await fixture(50);
+    f.engine.board.beginFinish(f.session, "done");
+    const independentIssue = await ok(f, f.call, "issue_save", { title: "Independent recovery" });
+    const independent = await ok(f, f.call, "worker_call", {
+      issueId: independentIssue.id,
+      role: "worker",
+      branchSlug: "independent",
+      directive: "Complete the independent task.",
+      reason: "Separate issue.",
+    });
+    const independentRow = f.engine.board.getSession(String(independent.sessionId));
+    if (!independentRow) throw new Error("Independent fixture session missing.");
+    f.engine.log.append({
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      type: "session.started",
+      actor: { kind: "worker", id: independentRow.workerId },
+      trust: "relay",
+      payload: { sessionId: independentRow.id, phase: "before_prepare" },
+    });
+    const blocked = deferred<string | null>();
+    const read = vi
+      .spyOn(f.repo, "branchHead")
+      .mockImplementation(async (_repo, branch) => (branch === BRANCH ? blocked.promise : BASE));
+    const recover = f.finalizer.recover();
+    const waitBlocked = vi.fn();
+    const own = f.finalizer.issueReady(f.issueId).then(waitBlocked);
+    await f.finalizer.issueReady(String(independentIssue.id));
+    expect(f.engine.board.getSession(independentRow.id)?.finalizedAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledWith(REPO, BRANCH);
+    expect(waitBlocked).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.all([recover, own]);
+    expect(waitBlocked).toHaveBeenCalledOnce();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(
+      f.engine.log.list({ types: ["issue.recovery_cleanup_failed"] })[0]?.line.payload,
+    ).toMatchObject({
+      issueId: f.issueId,
+      code: "timeout",
+    });
+    blocked.resolve(BASE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("keeps a checked candidate and never records the stale expected head after divergence", async () => {
+    const f = await fixture();
+    f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+    const read = f.repo.branchHead.bind(f.repo);
+    let observed = 0;
+    vi.spyOn(f.repo, "branchHead").mockImplementation(async (repo, branch) => {
+      if (branch === BRANCH && ++observed > 1) return OTHER;
+      return read(repo, branch);
+    });
+    const result = await f.finalizer.finalize(f.session, "done");
+    expect(result).toMatchObject({
+      headSha: null,
+      remoteConflict: true,
+      unpushedRef: `refs/cow/unpushed/${f.session}`,
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      finalizedAt: expect.any(String),
+      headSha: null,
+    });
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+  });
+
+  it.each([true, false])(
+    "records the old tip only when the host confirms it again (%s)",
+    async (confirmed) => {
+      const f = await fixture();
+      f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+      f.git.failPush = true;
+      const read = f.repo.branchHead.bind(f.repo);
+      let observations = 0;
+      vi.spyOn(f.repo, "branchHead").mockImplementation(async (repo, branch) => {
+        if (branch === BRANCH && ++observations > 1 && !confirmed) {
+          throw new ToolFailure("timeout", "Fixture branch receipt unavailable.");
+        }
+        return read(repo, branch);
+      });
+      const result = await f.finalizer.finalize(f.session, "done");
+      expect(result.headSha).toBe(confirmed ? BASE : null);
+      expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    },
+  );
+
+  it("records a destination refusal, retains checked work, and releases the clean branch", async () => {
+    const f = await fixture();
+    f.git.validateError = new RepositoryIdentityMismatch();
+    const result = await f.finalizer.finalize(f.session, "done");
+    expect(result).toMatchObject({
+      publicationRefused: "repository_mismatch",
+      headSha: null,
+      unpushedRef: `refs/cow/unpushed/${f.session}`,
+    });
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    expect(f.engine.log.list({ types: ["session.finalized"] })[0]?.line.payload).toMatchObject({
+      publicationRefused: "repository_mismatch",
+    });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  });
+
+  it("uses the ordinary checked-prefix refusal when a path encoding is invalid", async () => {
+    const f = await fixture();
+    f.workspace.head = OTHER;
+    f.git.commits = [
+      safeCommit(CLEAN),
+      { ...safeCommit(OTHER), invalidPathEncoding: true, files: [] },
+    ];
+    const result = await f.finalizer.finalize(f.session, "error");
+    expect(result).toMatchObject({ headSha: CLEAN, rejected: true });
+    expect(f.git.pushes).toEqual([CLEAN]);
+    expect(
+      f.engine.log.list({ types: ["session.commit_rejected"] })[0]?.line.payload,
+    ).toMatchObject({
+      rule: "path_encoding",
+      paths: [],
+    });
   });
 
   it("publishes checked commits and records a final remote SHA after a second process check", async () => {
@@ -911,6 +1072,35 @@ describe("repository tools", () => {
     expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("done");
   });
 
+  it("only permits a fork with the same branch label to contribute", async () => {
+    const f = await fixture();
+    const result = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const provider = await f.repo.pullRequestStatus(REPO, Number(result.number));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({
+      ...provider,
+      headRepo: "fork/app",
+      state: "merged",
+    });
+    const input = { repo: REPO, pr: result.number, issueId: f.issueId };
+    expect(await fails(f, f.call, "pr_link_issue", { ...input, relation: "closes" })).toMatchObject(
+      {
+        code: "forbidden",
+      },
+    );
+    expect(
+      await ok(f, f.call, "pr_link_issue", { ...input, relation: "contributes" }),
+    ).toMatchObject({
+      relation: "contributes",
+    });
+    expect(f.engine.board.getIssue(f.issueId)?.statusId).not.toBe("done");
+  });
+
   it("reads current issue status after an asynchronous pull request status lookup", async () => {
     const f = await fixture();
     const recorded = await f.repo.openPullRequest({
@@ -995,6 +1185,11 @@ describe("engine-owned Git", () => {
     await writeFile(path.join(repo, "large.bin"), Buffer.alloc(4 * 1024 * 1024 + 1, 90));
     inRepo("add", "large.bin");
     inRepo("commit", "-m", "Add large verification fixture");
+    const oversized = inRepo("rev-parse", "HEAD");
+    const opaquePath = Buffer.concat([Buffer.from(`${repo}/name-`), Buffer.from([255])]);
+    await writeFile(opaquePath, "ordinary file contents");
+    inRepo("add", "--all");
+    inRepo("commit", "-m", "Add filename encoding fixture");
     const head = inRepo("rev-parse", "HEAD");
     const bundle = path.join(directory, "snapshot.bundle");
     inRepo("bundle", "create", bundle, BRANCH);
@@ -1026,12 +1221,17 @@ describe("engine-owned Git", () => {
       bundle: await readFile(bundle),
     });
     try {
-      expect(await inspected.commits()).toEqual([checked, head]);
+      expect(await inspected.commits()).toEqual([checked, oversized, head]);
       expect(await inspected.scan(checked)).toMatchObject({
         raw: expect.stringContaining("author Fixture <fixture@example.test>"),
         files: [{ path: "item", contents: ["checked fixture\n"] }],
       });
-      expect(await inspected.scan(head)).toMatchObject({ oversizedPath: "large.bin" });
+      expect(await inspected.scan(oversized)).toMatchObject({ oversizedPath: "large.bin" });
+      expect(await inspected.scan(head)).toMatchObject({
+        invalidPathEncoding: true,
+        files: [],
+      });
+      expect(await readFile(opaquePath, "utf8")).toBe("ordinary file contents");
       expect(await git.retained(projectId, ref)).toBeNull();
       await inspected.keep(ref, checked);
       expect(await git.retained(projectId, ref)).toBe(checked);

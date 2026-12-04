@@ -361,6 +361,7 @@ describe("local git repo host", () => {
     await expect(f.adapter.pullRequestStatus(REPO, opened.number)).resolves.toMatchObject({
       state: "merged",
       headRef: "cow/change",
+      headRepo: REPO,
       baseRef: "main",
       headSha: f.head,
       mergeable: null,

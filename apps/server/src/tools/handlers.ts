@@ -19,9 +19,9 @@ import {
   type RoleListResult,
   type SessionState,
   type ThreadState,
-  ToolError,
   type Trust,
 } from "@cow-harness/protocol";
+import { MergeNoEffectError } from "../../../../packages/repo-host/src/errors.js";
 import {
   type Board,
   type ChangeMeta,
@@ -62,6 +62,16 @@ import { notFound, ToolFailure } from "./errors.js";
 import { createProjectHandlers } from "./project.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
 
+const UNKNOWN_EFFECT = "The first attempt's result is unknown. Reconcile it before retrying.";
+
+function pairedPullHead(
+  repo: string,
+  issue: IssueRow,
+  status: { headRepo: string | null; headRef: string },
+): boolean {
+  return status.headRepo === repo && status.headRef === issue.branch;
+}
+
 export interface HandlerDeps {
   log: EventLog;
   board: Board;
@@ -71,7 +81,7 @@ export interface HandlerDeps {
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
   workers: WorkerGateway;
-  workerReady?: Promise<void> | undefined;
+  workerReady?: ((issueId: string) => Promise<void>) | undefined;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;
 }
@@ -164,6 +174,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     action: MergeAction,
     liveHead: string,
     message: string,
+    confirmedNoEffect = false,
   ): Promise<void> {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
     const closed = log.transaction(() => {
@@ -174,6 +185,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         card.id,
         {
           ok: false,
+          ...(confirmedNoEffect ? { outcome: "no_effect" } : {}),
           detail: {
             code: "conflict",
             reason: "head_changed",
@@ -566,7 +578,30 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         }
       }
 
+      const key = effectKey("decision", card.id);
+      const requireUnclaimed = () => {
+        const prior = board.getExternal(key);
+        if (prior?.result === null) {
+          if (board.getDecision(card.id)?.execution?.outcome !== "result_unknown") {
+            board.recordExecution(
+              card.id,
+              {
+                ok: false,
+                outcome: "result_unknown",
+                detail: { code: "conflict", message: UNKNOWN_EFFECT },
+              },
+              changeMeta,
+            );
+          }
+          throw new ToolFailure("conflict", UNKNOWN_EFFECT);
+        }
+        if (prior !== undefined) {
+          throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
+        }
+      };
+      requireUnclaimed();
       const live = await hostCall(() => readLive(deps, action));
+      requireUnclaimed();
       const check = checkDecisionExecute(record, live, allowed);
       if (!check.ok) {
         if (
@@ -587,7 +622,6 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
       // Claim before dispatch. An adapter timeout or a crash after sending
       // is not permission to repeat the once-approved effect.
-      const key = effectKey("decision", card.id);
       if (effectClaim(board, key, action) !== null) {
         throw new ToolFailure("conflict", "The decision's outside effect was already performed.");
       }
@@ -595,31 +629,49 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       try {
         detail = await perform(deps, action, card.id);
       } catch (error) {
-        const reported = ToolError.safeParse(
-          error instanceof Error && "error" in error ? error.error : undefined,
-        );
-        const staleHeadRefusal = "The pull request head changed; nothing was merged.";
-        if (
-          action.type === "pr.merge" &&
-          reported.data?.code === "conflict" &&
-          reported.data.message === staleHeadRefusal
-        ) {
-          // React only to a confirmed stale-head refusal, not an ambiguous or already-landed result.
-          const head = GitSha.safeParse(
-            await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
-          );
-          if (head.success && head.data !== action.headSha) {
-            await pendReplacementMerge(call, thread, card, action, head.data, staleHeadRefusal);
-            throw new ToolFailure("conflict", staleHeadRefusal);
-          }
-        }
         const failure = safeHostError(error).error;
+        if (action.type === "pr.merge" && error instanceof MergeNoEffectError) {
+          // Only a typed no-effect result can release the once-approved claim.
+          log.transaction(() => {
+            board.recordExecution(
+              card.id,
+              { ok: false, outcome: "no_effect", detail: { ...failure } },
+              changeMeta,
+            );
+            board.releaseExternal(key);
+          });
+          if (error.reason === "head_changed") {
+            const head = GitSha.safeParse(
+              await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+            );
+            if (head.success && head.data !== action.headSha) {
+              await pendReplacementMerge(
+                call,
+                thread,
+                card,
+                action,
+                head.data,
+                failure.message,
+                true,
+              );
+            }
+          }
+          throw new ToolFailure(failure.code, failure.message, failure.retryable);
+        }
         board.recordExecution(
           card.id,
-          { ok: false, detail: { code: failure.code, message: failure.message } },
+          {
+            ok: false,
+            outcome: "result_unknown",
+            detail: {
+              code: failure.code,
+              message: UNKNOWN_EFFECT,
+              adapterMessage: failure.message,
+            },
+          },
           changeMeta,
         );
-        throw error instanceof ToolFailure ? error : new ToolFailure(failure.code, failure.message);
+        throw new ToolFailure(failure.code, UNKNOWN_EFFECT);
       }
       log.transaction(() => {
         board.recordExecution(
@@ -665,7 +717,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
     worker_call: async (input, call) => {
       ownThread(call);
-      await deps.workerReady;
+      ownIssue(input.issueId, call);
+      await deps.workerReady?.(input.issueId);
       const row = project(call);
       const issue = ownIssue(input.issueId, call);
       const worker = board.getWorkerByRole(input.role);
@@ -916,7 +969,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const change = { ...meta(call), projectId: row.id };
       return log.transaction(() => {
         const issue = ownIssue(input.issueId, call);
-        if (input.relation === "closes" && issue.branch !== status.headRef) {
+        if (input.relation === "closes" && !pairedPullHead(repo, issue, status)) {
           throw new ToolFailure(
             "forbidden",
             "Only the pull request for the issue's paired branch may close it.",
@@ -954,7 +1007,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           if (link.headSha !== status.headSha || link.state !== status.state) {
             board.linkPull({ ...link, state: status.state, headSha: status.headSha }, change);
           }
-          updateLinkedIssue(board, issue, status, link.relation, change);
+          if (link.relation !== "closes" || pairedPullHead(repo, issue, status)) {
+            updateLinkedIssue(board, issue, status, link.relation, change);
+          }
         }
       });
       return maskValue({

@@ -614,6 +614,7 @@ export class Board extends BoardData {
       unpushedRef?: string;
       filesChanged: string[];
       remoteConflict?: boolean;
+      publicationRefused?: "repository_mismatch";
     },
   ) {
     this.#log.transaction(() => {
@@ -645,6 +646,9 @@ export class Board extends BoardData {
               filesChanged: detail.filesChanged,
               ...(detail.unpushedRef === undefined ? {} : { unpushedRef: detail.unpushedRef }),
               ...(detail.remoteConflict ? { remoteConflict: true } : {}),
+              ...(detail.publicationRefused
+                ? { publicationRefused: detail.publicationRefused }
+                : {}),
             }),
       });
     });
@@ -652,11 +656,7 @@ export class Board extends BoardData {
 
   claimExternal(key: string, inputHash: string) {
     return this.#log.transaction(() => {
-      const before = this.#db
-        .select()
-        .from(t.externalEffect)
-        .where(eq(t.externalEffect.key, key))
-        .get();
+      const before = this.getExternal(key);
       if (before !== undefined) return { fresh: false as const, ...before };
       this.#db
         .insert(t.externalEffect)
@@ -664,6 +664,17 @@ export class Board extends BoardData {
         .run();
       return { fresh: true as const };
     });
+  }
+
+  getExternal(key: string) {
+    return this.#db.select().from(t.externalEffect).where(eq(t.externalEffect.key, key)).get();
+  }
+
+  releaseExternal(key: string): void {
+    this.#db
+      .delete(t.externalEffect)
+      .where(and(eq(t.externalEffect.key, key), isNull(t.externalEffect.result)))
+      .run();
   }
 
   finishExternal(key: string, result: Record<string, unknown>) {
@@ -909,7 +920,11 @@ export class Board extends BoardData {
    */
   recordExecution(
     id: string,
-    execution: { ok: boolean; detail: Record<string, unknown> },
+    execution: {
+      ok: boolean;
+      outcome?: "no_effect" | "result_unknown";
+      detail: Record<string, unknown>;
+    },
     meta: ChangeMeta & { projectId: string },
   ): DecisionRow {
     return this.#log.transaction(() => {
@@ -922,7 +937,14 @@ export class Board extends BoardData {
         .where(eq(t.decision.id, id))
         .returning()
         .get();
-      this.#event(execution.ok ? "decision.executed" : "decision.refused", meta.projectId, meta, {
+      const type = execution.ok
+        ? "decision.executed"
+        : execution.outcome === "no_effect"
+          ? "decision.no_effect"
+          : execution.outcome === "result_unknown"
+            ? "decision.result_unknown"
+            : "decision.refused";
+      this.#event(type, meta.projectId, meta, {
         decisionId: id,
         ...execution.detail,
       });

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MergeNoEffectError } from "../src/errors.js";
 import { GitHubRepoHost, RepoHostError } from "../src/index.js";
 
 const REPO = "owner/repository";
@@ -200,6 +201,21 @@ describe("GitHub repo host", () => {
     );
   });
 
+  it("distinguishes definitive merge refusals from unconfirmed transport responses", async () => {
+    const { adapter } = host(
+      json({ message: "Pending checks." }, { status: 405 }),
+      json({}, { status: 409 }),
+      json({ merged: false, sha: null }),
+      json({}, { status: 503 }),
+    );
+    await expect(adapter.mergePullRequest(merge)).rejects.toBeInstanceOf(MergeNoEffectError);
+    await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({ reason: "head_changed" });
+    await expect(adapter.mergePullRequest(merge)).rejects.toMatchObject({
+      reason: "merge_refused",
+    });
+    await expect(adapter.mergePullRequest(merge)).rejects.not.toBeInstanceOf(MergeNoEffectError);
+  });
+
   it("reads exact branch refs with encoded components", async () => {
     const { adapter, fetch } = host(
       commitRef(HEAD),
@@ -220,7 +236,7 @@ describe("GitHub repo host", () => {
 
   it("merges only the approved head and maps merge conflicts", async () => {
     const { adapter, fetch } = host(
-      json({ sha: BASE }),
+      json({ sha: BASE, merged: true }),
       json({}, { status: 409 }),
       json({ message: "A check is pending." }, { status: 405 }),
     );
@@ -477,7 +493,7 @@ describe("GitHub repo host", () => {
         html_url: "https://host.invalid/pr",
         merged: true,
         state: "closed",
-        head: { ref: "cow/change", sha: HEAD },
+        head: { ref: "cow/change", sha: HEAD, repo: { full_name: "fork/app" } },
         base: { ref: "main" },
         mergeable: null,
       }),
@@ -499,6 +515,7 @@ describe("GitHub repo host", () => {
       url: "https://host.invalid/pr",
       state: "merged",
       headRef: "cow/change",
+      headRepo: "fork/app",
       baseRef: "main",
       headSha: HEAD,
       mergeable: null,

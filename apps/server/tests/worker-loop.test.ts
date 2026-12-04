@@ -270,6 +270,7 @@ describe("BuiltinWorkers", () => {
     await reached.waiting;
     expect(f.state()).toBe("pending");
     expect(f.matching("session.started")).toHaveLength(1);
+    expect(f.matching("session.started")[0]?.payload.phase).toBe("before_prepare");
     expect(f.workspace.calls).toHaveLength(1);
     unblock.open();
     await f.until("complete");

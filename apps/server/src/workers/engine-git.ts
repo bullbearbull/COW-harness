@@ -8,7 +8,12 @@ import type { ProjectRow } from "../board.js";
 import { projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
-import type { CommitScan, FinalizationGit, Quarantine } from "./finalization-ports.js";
+import {
+  type CommitScan,
+  type FinalizationGit,
+  type Quarantine,
+  RepositoryIdentityMismatch,
+} from "./finalization-ports.js";
 
 const exec = promisify(execFile);
 const HASH = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -40,10 +45,7 @@ export function trustedRemote(
   try {
     url = new URL(target ?? "");
   } catch {
-    throw new ToolFailure(
-      "invalid_input",
-      "The project does not have a configured Git push address.",
-    );
+    throw new RepositoryIdentityMismatch();
   }
   const validUser = url.username === "" || (url.protocol === "ssh:" && url.username === "git");
   if (
@@ -58,10 +60,7 @@ export function trustedRemote(
     url.hash ||
     (url.pathname !== `/${repo}` && url.pathname !== `/${repo}.git`)
   ) {
-    throw new ToolFailure(
-      "forbidden",
-      "The Git address must be a configured HTTPS or SSH address for this repository.",
-    );
+    throw new RepositoryIdentityMismatch();
   }
   return url;
 }
@@ -387,7 +386,20 @@ export class EngineGit implements FinalizationGit {
       commit,
       "--",
     ]);
-    const records = new TextDecoder("utf-8", { fatal: true }).decode(out ?? undefined).split("\0");
+    let records: string[];
+    try {
+      records = new TextDecoder("utf-8", { fatal: true }).decode(out ?? undefined).split("\0");
+    } catch {
+      // This commit must not publish. Do not reconstruct or log path bytes.
+      return {
+        sha: commit,
+        message,
+        raw,
+        descendsFromBase: false,
+        files: [],
+        invalidPathEncoding: true,
+      };
+    }
     const files = new Map<string, Set<string>>();
     const blobs = new Map<string, string>();
     let bytes = 0;

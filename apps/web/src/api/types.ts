@@ -23,7 +23,11 @@ export interface DecisionView {
   chosen: number | null;
   answeredAt: string | null;
   executedAt: string | null;
-  execution: { ok: boolean; detail: Record<string, unknown> } | null;
+  execution: {
+    ok: boolean;
+    outcome?: "no_effect" | "result_unknown";
+    detail: Record<string, unknown>;
+  } | null;
 }
 
 export interface ThreadDetail {

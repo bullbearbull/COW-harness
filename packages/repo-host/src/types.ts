@@ -46,6 +46,8 @@ export interface PullRequestStatus {
   url: string;
   state: "open" | "closed" | "merged";
   headRef: string;
+  /** Canonical owner/name; null when the head repository cannot be resolved. */
+  headRepo: string | null;
   baseRef: string;
   headSha: string;
   mergeable: boolean | null;
