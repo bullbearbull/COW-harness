@@ -1,4 +1,5 @@
 import { isIPv4 } from "node:net";
+import { PAYGO_ADAPTERS, type PaygoProvider } from "./paygo.js";
 
 export type AdapterProtocol = "anthropic" | "openai-compatible";
 
@@ -13,11 +14,12 @@ export interface ProviderAdapter {
   id: string;
   protocol: AdapterProtocol;
   local: boolean;
+  paygo?: PaygoProvider;
   defaultBaseURL?: string;
   apiKeyEnv?: string;
   capabilities: AdapterCapabilities;
-  /** Relative to the API base; defaults to /models. */
-  modelsPath?: string;
+  /** Relative to the API base; defaults to /models. Null means unsupported. */
+  modelsPath?: string | null;
   /** Reserved for providers that need differences from the protocol defaults. */
   requestBody?: Readonly<Record<string, unknown>>;
   reasoningEffortField?: string;
@@ -64,6 +66,7 @@ export const ADAPTERS: Readonly<Record<string, ProviderAdapter>> = {
   vllm: local("vllm", 8000, true),
   lmstudio: local("lmstudio", 1234, false),
   mlx: local("mlx", 8080, false, false),
+  ...PAYGO_ADAPTERS,
 };
 
 export function getAdapter(id: string): ProviderAdapter | undefined {
