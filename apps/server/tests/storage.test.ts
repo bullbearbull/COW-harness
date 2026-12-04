@@ -139,6 +139,56 @@ describe("database", () => {
     expect(rows[1]).toEqual({ id: "act_person", handle: "legacy-act_coder" });
   });
 
+  it("backfills default teams, statuses, and issues from version three", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.pragma("foreign_keys = ON");
+    for (const migration of MIGRATIONS.slice(0, 3)) sqlite.exec(migration);
+    sqlite.pragma("user_version = 3");
+    const createdAt = "2025-01-01T00:00:00Z";
+    sqlite
+      .prepare(
+        "INSERT INTO actor (id, kind, handle, display_name, created_at) VALUES ('act_test', 'human', 'test', 'Test', ?)",
+      )
+      .run(createdAt);
+    sqlite
+      .prepare(
+        `INSERT INTO project (id, key, name, owner_id, coordinator_id, created_at)
+       VALUES ('prj_test', 'APP', 'Test App', 'act_test', 'act_test', ?)`,
+      )
+      .run(createdAt);
+    sqlite.exec(
+      "INSERT INTO status (project_id, id, name, type, position) VALUES ('prj_test', 'todo', 'Todo', 'unstarted', 0)",
+    );
+    sqlite
+      .prepare(
+        `INSERT INTO issue (id, project_id, number, title, status_id, created_by, created_at, updated_at)
+       VALUES ('iss_test', 'prj_test', 1, 'Retained issue', 'todo', 'act_test', ?, ?)`,
+      )
+      .run(createdAt, createdAt);
+    migrate(sqlite);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(4);
+    expect(sqlite.prepare("SELECT * FROM team").all()).toEqual([
+      {
+        id: "tem_prj_test",
+        project_id: "prj_test",
+        key: "APP",
+        name: "Test App",
+        created_at: createdAt,
+      },
+    ]);
+    expect(sqlite.prepare("SELECT team_id, id FROM status").get()).toEqual({
+      team_id: "tem_prj_test",
+      id: "todo",
+    });
+    expect(sqlite.prepare("SELECT team_id, number, status_id FROM issue").get()).toEqual({
+      team_id: "tem_prj_test",
+      number: 1,
+      status_id: "todo",
+    });
+    expect(sqlite.pragma("foreign_key_check")).toEqual([]);
+    sqlite.close();
+  });
+
   it("refuses to change or delete events", () => {
     const opened = openDatabase(":memory:");
     const clock = new ManualClock("2026-12-04T06:00:00Z");
