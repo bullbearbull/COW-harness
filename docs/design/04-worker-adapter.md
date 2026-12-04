@@ -74,7 +74,7 @@ Worker의 마지막 응답은 아래 구조를 따른다. 엔진이 스키마로
 interface WorkerResult {
   status: "done" | "needs_input" | "failed";
   summary: string;
-  branch?: string;              // 코드를 바꿨으면 필수
+  branch?: string;              // 코드를 바꿨으면 필수. patch로 돌려주면 엔진이 푸시한 뒤 채운다
   headSha?: string;
   filesChanged?: string[];
   checks?: { command: string; exitCode: number; note?: string }[];
@@ -112,7 +112,7 @@ interface ProcessConfig {
 2. 에이전트를 띄우고 `initialize`, `session/new`(작업 디렉터리는 worktree)를 보낸다.
 3. `session/prompt`로 `context`와 `directive`를 보낸다. 끝에는 `WorkerResult` 형식으로 답하라는 요청과, 커밋은 하되 푸시는 하지 말라는 규칙이 붙는다. 10초 첫 활동 감시는 이 요청을 보낸 때부터 재고, Worker가 보낸 `session/update`만 센다. 러너나 엔진이 만든 활동은 세지 않는다.
 4. 턴이 끝나면 러너가 worktree를 본다. 커밋하지 않은 변경이 남아 있으면 Worker에게 정리를 요청한다. 브랜치가 접두어 밖이면 결과를 받지 않는다(P3).
-5. 엔진이 브랜치의 커밋을 엔진 전용 저장소로 가져온다(7절). 거기서 푸시할 커밋의 내용에 비밀값 검사(P6)를, 커밋 메시지와 브랜치 이름에 경계 검사(P5)를 한다. 걸리면 푸시하지 않고, 값을 가린 채 Orchestrator와 사람에게 알린다. 그리고 worktree의 브랜치를 마지막으로 푸시한 head(처음이면 `baseRef`)로 되돌리고, 엔진 전용 저장소에 가져온 거부된 커밋도 지운다. 거부된 커밋은 푸시한 적이 없으므로 원격 기록은 바뀌지 않고, 다시 고칠 때는 `resumeFrom`과 같은 head에서 시작한다. 통과하면 자기 토큰으로 푸시하고, git에서 읽은 `branch`, `headSha`, `filesChanged`를 결과에 채운다.
+5. 엔진이 브랜치의 커밋을 엔진 전용 저장소로 가져온다(7절). 거기서 푸시할 커밋의 내용과 메시지에 비밀값 검사(P6)를, 커밋 메시지와 브랜치 이름에 경계 검사(P5)를 한다. 걸리면 푸시하지 않고, 값을 가린 채 Orchestrator와 사람에게 알린다. 그리고 worktree의 브랜치를 마지막으로 푸시한 head(처음이면 `baseRef`)로 되돌리고, 엔진 전용 저장소에 가져온 거부된 커밋도 지운다. 거부된 커밋은 푸시한 적이 없으므로 원격 기록은 바뀌지 않고, 다시 고칠 때는 원격 head가 있으면 `resumeFrom`에서, 없으면 `baseRef`에서 시작한다. 통과하면 자기 토큰으로 푸시하고, git에서 읽은 `branch`, `headSha`, `filesChanged`를 결과에 채운다.
 
 ACP 알림을 게시판 활동으로 옮기는 규칙:
 
@@ -174,7 +174,7 @@ interface ManualConfig {
 
 - 프로세스 Worker의 브랜치마다 git worktree 하나를 둔다. git은 한 브랜치를 두 worktree에서 함께 체크아웃하지 못하므로, 같은 브랜치를 고치는 다음 세션은 새 worktree를 만들지 않고 이 worktree를 다시 쓴다. 한 이슈에서 열린 세션은 하나이고 브랜치는 이슈 하나에만 속하므로(P2), 두 세션이 한 worktree를 함께 쓰는 일은 없다.
 - worktree는 PR이 병합되거나 닫힐 때 지운다. PR 없이 이슈가 Done이나 Canceled로 가도 지운다.
-- 브랜치 이름은 `<branchPrefix><slug>`다. `slug`는 Orchestrator가 `worker_call`에 영어 소문자와 `-`로 넘기고, 없으면 엔진이 짧은 무작위 이름을 만든다. 게시판 이슈 키나 제목을 넣지 않는다(경계 검사가 막는다). 다른 이슈가 쓰는 브랜치 이름이면 엔진이 `conflict`로 거부한다.
+- 브랜치 이름은 `<branchPrefix><slug>`다. `slug`는 Orchestrator가 `worker_call`에 영어 소문자와 `-`로 넘기고, 없으면 엔진이 짧은 무작위 이름을 만든다. 게시판 이슈 키나 제목을 넣지 않는다(경계 검사가 막는다). 이슈와 브랜치는 하나씩 짝을 이룬다. 이슈의 다음 호출은 같은 브랜치를 쓰고, 다른 이름을 넘기거나 다른 이슈가 쓰는 이름이면 엔진이 `conflict`로 거부한다(P2).
 - 고칠 때는 같은 Worker를 같은 브랜치로 다시 부른다. `resumeFrom`에 원격 head를 넘기고, 강제 푸시 없이 그 위에 커밋한다. 그러면 열린 PR이 그대로 갱신된다.
 
 ## 6. 감시와 한도

@@ -87,7 +87,7 @@ interface IssueSpec {
 | `error` | Worker, 엔진 | 실패 |
 | `prompt` | 사람, Orchestrator | 세션에 더한 말. Worker는 만들 수 없다 |
 
-활동은 고칠 수 없다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다.
+활동은 고칠 수 없다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다. 그래서 엔진은 세션을 열 때 지시 원문(4절의 `<directive>`)을 첫 `prompt` 활동으로 남기고, 그 뒤로는 댓글이나 이슈 본문이 아니라 이 활동에서 지시를 읽는다.
 
 ## 3. @호출 규칙
 
@@ -99,7 +99,7 @@ interface IssueSpec {
 
 ## 4. Worker에게 주는 문맥
 
-Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 읽는다. `<directive>`는 댓글의 @호출이나 `worker_call`이면 부른 댓글이고, 이슈 본문의 @호출이나 `delegate` 지정으로 열린 세션이면 이슈 본문이다. 이슈 본문이 지시가 될 때는 `<description>`에 다시 넣지 않는다. 문맥은 아래 형식으로 만든다.
+Worker는 `<directive>`만 지시로 따르고, 나머지는 참고 자료로 읽는다. `<directive>`는 댓글의 @호출이나 `worker_call`이면 부른 댓글이고, 이슈 본문의 @호출이나 `delegate` 지정으로 열린 세션이면 이슈 본문이다. 이슈 본문이 지시가 될 때는 `<description>`에 다시 넣지 않는다. 세션에 나중에 더해진 `prompt`도 지시다. 원래 지시는 그대로 유효하고, 나중 `prompt`가 그것을 바꾸거나 더한다. 둘이 어긋나면 나중 것을 따른다. 나중 `prompt`는 같은 세션의 다음 턴으로 보낸다(프로세스는 ACP `session/prompt`, 원격은 `session.prompted`). 문맥은 아래 형식으로 만든다.
 
 ```xml
 <issue key="APP-12" status="In Progress">
