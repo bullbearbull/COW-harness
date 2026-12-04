@@ -187,6 +187,16 @@ async function fixture() {
   return { ...s, call, session, issueId, workspace, git, finalizer };
 }
 
+function deferred<T>() {
+  let complete: (value: T) => void = () => {
+    throw new Error("The test promise was not initialized.");
+  };
+  const promise = new Promise<T>((resolve) => {
+    complete = resolve;
+  });
+  return { promise, resolve: complete };
+}
+
 describe("Worker finalization", () => {
   it("holds the branch lease until process quiescence is verified", async () => {
     const f = await fixture();
@@ -228,8 +238,8 @@ describe("Worker finalization", () => {
   it("does not publish or release after a timed-out finalizer's suspended inspection returns", async () => {
     const f = await fixture();
     const controller = new AbortController();
-    const started = Promise.withResolvers<void>();
-    const settled = Promise.withResolvers<Awaited<ReturnType<TestWorkspace["inspect"]>>>();
+    const started = deferred<void>();
+    const settled = deferred<Awaited<ReturnType<TestWorkspace["inspect"]>>>();
     f.workspace.inspect = async () => {
       started.resolve();
       return settled.promise;
@@ -588,6 +598,13 @@ describe("repository tools", () => {
     expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe("in_review");
     const original = await f.repo.pullRequestStatus(REPO, Number(result.number));
     vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({ ...original, state: "merged" });
+    expect(f.engine.board.listLinks(f.issueId)).toEqual([
+      expect.objectContaining({
+        kind: "pull_request",
+        relation: "closes",
+        externalState: expect.objectContaining({ repo: REPO, pr: result.number }),
+      }),
+    ]);
     expect(await ok(f, f.call, "pr_status", { repo: REPO, pr: result.number })).toMatchObject({
       state: "merged",
       botFindings: [],

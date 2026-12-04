@@ -13,7 +13,7 @@ import type {
   ThreadState,
   Trust,
 } from "@cow-harness/protocol";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { BoardData, defaultTeamId } from "./board/data.js";
 import type { Clock } from "./clock.js";
 import type { Db } from "./db/open.js";
@@ -454,7 +454,18 @@ export class Board extends BoardData {
     return this.#db.select().from(t.comment).where(eq(t.comment.id, id)).get();
   }
 
-  listComments(issueId: string): CommentRow[] {
+  /** Oldest first; when requested, limit the read to the most recent comments. */
+  listComments(issueId: string, latest?: number): CommentRow[] {
+    if (latest !== undefined) {
+      return this.#db
+        .select()
+        .from(t.comment)
+        .where(eq(t.comment.issueId, issueId))
+        .orderBy(desc(t.comment.createdAt), desc(t.comment.id))
+        .limit(latest)
+        .all()
+        .reverse();
+    }
     return this.#db
       .select()
       .from(t.comment)
@@ -634,6 +645,21 @@ export class Board extends BoardData {
         })
         .returning()
         .get();
+      this.upsertLink(
+        input.issueId,
+        {
+          kind: "pull_request",
+          url: linked.url,
+          relation: linked.relation,
+          externalState: {
+            repo: linked.repo,
+            pr: linked.pr,
+            state: linked.state,
+            headSha: linked.headSha,
+          },
+        },
+        meta,
+      );
       this.#event("issue.pull_linked", meta.projectId, meta, { ...linked });
       return linked;
     });
