@@ -79,6 +79,55 @@ describe("database", () => {
     expect(() => migrate(sqlite)).not.toThrow();
   });
 
+  it("upgrades a populated board and model database without reapplying its migrations", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma("foreign_keys = ON");
+      const boardVersion = 4;
+      for (const sql of MIGRATIONS.slice(0, boardVersion)) sqlite.exec(sql);
+      sqlite.pragma(`user_version = ${boardVersion}`);
+      sqlite.exec(`
+        INSERT INTO actor (id, kind, handle, display_name, created_at)
+          VALUES ('owner', 'human', 'owner', 'Owner', 'created');
+        INSERT INTO project (id, key, name, owner_id, coordinator_id, created_at)
+          VALUES ('project', 'APP', 'Example', 'owner', 'owner', 'created');
+        INSERT INTO team (id, project_id, key, name, created_at)
+          VALUES ('team', 'project', 'APP', 'Delivery', 'created');
+        INSERT INTO status (project_id, id, name, type, position, team_id)
+          VALUES ('project', 'todo', 'Todo', 'unstarted', 1, 'team');
+        INSERT INTO issue
+          (id, project_id, number, title, status_id, team_id, created_by, created_at, updated_at)
+          VALUES ('issue', 'project', 1, 'Kept issue', 'todo', 'team', 'owner', 'created', 'created');
+        INSERT INTO label (id, team_id, name, color, created_at)
+          VALUES ('label', 'team', 'Kept label', '#123456', 'created');
+        INSERT INTO issue_label (issue_id, label_id) VALUES ('issue', 'label');
+        INSERT INTO provider_account (id, project_id, provider, balance_source, last_balance)
+          VALUES ('provider', 'project', 'example', 'counted', 7);
+      `);
+      expect(() => sqlite.prepare("SELECT * FROM worker_finish")).toThrow(/no such table/);
+
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(boardVersion + 1);
+      expect(sqlite.prepare("SELECT title, team_id FROM issue").get()).toEqual({
+        title: "Kept issue",
+        team_id: "team",
+      });
+      expect(sqlite.prepare("SELECT issue_id, label_id FROM issue_label").get()).toEqual({
+        issue_id: "issue",
+        label_id: "label",
+      });
+      expect(sqlite.prepare("SELECT last_balance FROM provider_account").pluck().get()).toBe(7);
+      expect(sqlite.prepare("SELECT count(*) FROM worker_finish").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM external_effect").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM issue_pull").pluck().get()).toBe(0);
+      expect(sqlite.prepare("SELECT count(*) FROM issue_unpushed").pluck().get()).toBe(0);
+      expect(sqlite.pragma("foreign_key_check")).toEqual([]);
+      expect(() => migrate(sqlite)).not.toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
   /** A database at schema version 1, before roles. */
   function versionOne() {
     const sqlite = new Database(":memory:");
@@ -137,6 +186,56 @@ describe("database", () => {
     }[];
     expect(rows[0]?.handle).toMatch(/^legacy-act_coder-[0-9a-f]{16}$/);
     expect(rows[1]).toEqual({ id: "act_person", handle: "legacy-act_coder" });
+  });
+
+  it("backfills default teams, statuses, and issues from version three", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.pragma("foreign_keys = ON");
+    for (const migration of MIGRATIONS.slice(0, 3)) sqlite.exec(migration);
+    sqlite.pragma("user_version = 3");
+    const createdAt = "2025-01-01T00:00:00Z";
+    sqlite
+      .prepare(
+        "INSERT INTO actor (id, kind, handle, display_name, created_at) VALUES ('act_test', 'human', 'test', 'Test', ?)",
+      )
+      .run(createdAt);
+    sqlite
+      .prepare(
+        `INSERT INTO project (id, key, name, owner_id, coordinator_id, created_at)
+       VALUES ('prj_test', 'APP', 'Test App', 'act_test', 'act_test', ?)`,
+      )
+      .run(createdAt);
+    sqlite.exec(
+      "INSERT INTO status (project_id, id, name, type, position) VALUES ('prj_test', 'todo', 'Todo', 'unstarted', 0)",
+    );
+    sqlite
+      .prepare(
+        `INSERT INTO issue (id, project_id, number, title, status_id, created_by, created_at, updated_at)
+       VALUES ('iss_test', 'prj_test', 1, 'Retained issue', 'todo', 'act_test', ?, ?)`,
+      )
+      .run(createdAt, createdAt);
+    migrate(sqlite);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+    expect(sqlite.prepare("SELECT * FROM team").all()).toEqual([
+      {
+        id: "tem_prj_test",
+        project_id: "prj_test",
+        key: "APP",
+        name: "Test App",
+        created_at: createdAt,
+      },
+    ]);
+    expect(sqlite.prepare("SELECT team_id, id FROM status").get()).toEqual({
+      team_id: "tem_prj_test",
+      id: "todo",
+    });
+    expect(sqlite.prepare("SELECT team_id, number, status_id FROM issue").get()).toEqual({
+      team_id: "tem_prj_test",
+      number: 1,
+      status_id: "todo",
+    });
+    expect(sqlite.pragma("foreign_key_check")).toEqual([]);
+    sqlite.close();
   });
 
   it("refuses to change or delete events", () => {

@@ -21,6 +21,10 @@ export interface ModelPrice {
 
 export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
+  adapter?: string;
+  local?: boolean;
+  /** Masks the exact configured credential without exposing it to the connector. */
+  maskCredential?: (text: string) => string;
   /** Without a price the connector records tokens but no cost. */
   price?: ModelPrice;
   /** True to pass the assigned effort to a provider that supports it (04 §1). */
@@ -116,6 +120,8 @@ export class ModelConnector {
         name,
         provider: entry.model.provider,
         modelId: entry.model.modelId,
+        adapter: entry.adapter ?? entry.model.provider,
+        local: entry.local ?? false,
         effort: entry.effort === true,
         ...(entry.price === undefined ? {} : { price: entry.price }),
       }));
@@ -135,6 +141,7 @@ export class ModelConnector {
       });
       throw new Error(error);
     }
+    const mask = entry.maskCredential ?? ((text: string) => text);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     try {
@@ -159,22 +166,44 @@ export class ModelConnector {
             costUsd: costUsd(step.usage, entry.price),
             durationMs: this.#clock.now() - started,
             finishReason: step.finishReason,
-            toolCallIds: step.toolCalls.map((call) => call.toolCallId),
-            ...(step.text.length === 0 ? {} : { text: step.text }),
+            toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
+            ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
           });
         },
       });
     } catch (error) {
+      const failure = describeError(error, mask);
       request.record({
         provider: entry.model.provider,
         model: entry.model.modelId,
         modelName: request.model,
         effort,
-        ...describeError(error),
+        ...failure,
       });
+      // SDK errors can carry whole upstream responses and request metadata.
+      if (entry.maskCredential !== undefined) throw credentialSafeError(failure);
       throw error;
     }
   }
+}
+
+function credentialSafeError({
+  error,
+  errorKind,
+  statusCode,
+}: Pick<ModelErrorRecord, "error" | "errorKind" | "statusCode">): Error {
+  if (statusCode !== undefined || errorKind === "provider") {
+    return new APICallError({
+      message: error,
+      url: "",
+      requestBodyValues: {},
+      ...(statusCode === undefined ? {} : { statusCode }),
+      isRetryable: false,
+    });
+  }
+  const safe = new Error(error);
+  if (errorKind === "timeout") safe.name = "TimeoutError";
+  return safe;
 }
 
 function tokens(usage: LanguageModelUsage) {
@@ -207,9 +236,10 @@ export function costUsd(usage: LanguageModelUsage, price: ModelPrice | undefined
 /** Sorts a failed call by where it broke. A retried call is judged by its last error. */
 export function describeError(
   error: unknown,
+  mask: (text: string) => string = (text) => text,
 ): Pick<ModelErrorRecord, "error" | "errorKind" | "statusCode"> {
   const message = redactSecrets(
-    error instanceof Error ? error.message : "The model call failed.",
+    mask(error instanceof Error ? error.message : "The model call failed."),
   ).text.slice(0, ERROR_TEXT_LIMIT);
   const cause = RetryError.isInstance(error) ? error.lastError : error;
   if (APICallError.isInstance(cause)) {

@@ -18,10 +18,17 @@ const ToolResultPayload = z.strictObject({
   result: AnyToolResult,
 });
 
+/** Audit metadata only; never the inspected text, offsets, or matched values. */
+const BoundaryCheckPayload = z.strictObject({
+  kind: z.enum(["pr_title", "pr_body", "pr_comment", "commit_message", "branch_name"]),
+  ok: z.boolean(),
+  nameCoverage: z.enum(["list", "list_and_detector"]),
+});
+
 /**
  * 06 §1. The accepted `type` values:
  * - `message.<kind>`, one of the 03 §3 message kinds
- * - `tool.call`, `tool.result`, `model.turn`, `model.assignment`, `activity.created`, `memory.updated`
+ * - `tool.call`, `tool.result`, `policy.boundary_checked`, `model.turn`, `model.assignment`, `activity.created`, `memory.updated`
  * - `session.`, `decision.`, `issue.`, `comment.` or `link.` and `[a-z_]+`
  */
 const MESSAGE_KINDS = [
@@ -39,7 +46,7 @@ const MESSAGE_KINDS = [
 ] as const;
 
 const EVENT_TYPE_PATTERN = new RegExp(
-  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|model\\.(?:turn|assignment)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
+  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|policy\\.boundary_checked|model\\.(?:turn|assignment)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
 );
 
 /**
@@ -47,8 +54,7 @@ const EVENT_TYPE_PATTERN = new RegExp(
  * `{ id, ts, project, thread, type, schema, actor, trust, payload }`.
  *
  * The docs do not shape most per-type payloads, so `payload` stays an object.
- * For `message.<kind>`, `tool.call` and `tool.result` it is checked against
- * its schema below.
+ * Tool, message, and boundary-check payloads are checked against their schemas below.
  */
 export const EventLogLine = z
   .strictObject({
@@ -99,6 +105,17 @@ export const EventLogLine = z
       }
     } else if (value.type === "tool.result") {
       const result = ToolResultPayload.safeParse(value.payload);
+      if (!result.success) {
+        for (const issue of result.error.issues) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["payload", ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    } else if (value.type === "policy.boundary_checked") {
+      const result = BoundaryCheckPayload.safeParse(value.payload);
       if (!result.success) {
         for (const issue of result.error.issues) {
           ctx.addIssue({

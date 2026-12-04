@@ -177,9 +177,17 @@ export class Engine {
       finish === undefined
         ? undefined
         : this.log.subscribe(({ line }) => {
-            if (line.type !== "issue.updated" || typeof line.payload.issueId !== "string") return;
-            const task = finish
-              .cleanupClosed(line.payload.issueId)
+            let cleanup: Promise<void>;
+            if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
+              cleanup = finish.cleanupClosed(line.payload.issueId);
+            } else if (
+              line.type === "session.finalized" &&
+              line.actor.kind === "worker" &&
+              typeof line.payload.sessionId === "string"
+            ) {
+              cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
+            } else return;
+            const task = cleanup
               .catch(() => {
                 console.error("Retained Worker cleanup remains pending.");
               })

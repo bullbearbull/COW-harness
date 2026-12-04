@@ -200,6 +200,56 @@ describe("Worker finalization", () => {
     expect(f.git.pushes).toEqual([]);
   });
 
+  it("keeps a coordinated concrete finalizer's lease until the terminal transaction releases it", async () => {
+    const f = await fixture();
+    const result = await f.finalizer.finalize(f.session, "done", { deferRelease: true });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(0);
+    expect(
+      f.engine.board.unfinished().find(({ session }) => session.id === f.session)?.finish,
+    ).toMatchObject({
+      plan: expect.objectContaining({ headSha: result.headSha }),
+    });
+    f.engine.board.finalizeSession(
+      f.session,
+      {
+        actor: { kind: "system", id: f.engine.system.id },
+        trust: "relay",
+        threadId: f.call.threadId,
+        projectId: f.projectId,
+      },
+      { headSha: result.headSha, filesChanged: result.filesChanged },
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(1);
+    await f.finalizer.cleanupReleasedSession(f.session);
+  });
+
+  it("does not publish or release after a timed-out finalizer's suspended inspection returns", async () => {
+    const f = await fixture();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<Awaited<ReturnType<TestWorkspace["inspect"]>>>();
+    f.workspace.inspect = async () => {
+      started.resolve();
+      return settled.promise;
+    };
+    const first = f.finalizer.finalize(f.session, "done", {
+      deferRelease: true,
+      signal: controller.signal,
+    });
+    await started.promise;
+    const timeout = new Error("Finalizer deadline expired.");
+    controller.abort(timeout);
+    expect(f.finalizer.finalize(f.session, "error")).toBe(first);
+    const rejection = expect(first).rejects.toBe(timeout);
+    settled.resolve({ branch: "cow/ship", head: BASE, dirtyPaths: [] });
+    await rejection;
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.finalized"] })).toHaveLength(0);
+  });
+
   it("releases a discarded preparation without inspecting a worktree", async () => {
     const f = await fixture();
     f.workspace.missing = true;

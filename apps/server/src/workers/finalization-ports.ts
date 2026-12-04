@@ -67,6 +67,10 @@ export interface FinishResult {
 }
 
 export interface FinishControl {
+  /** Time limit of the coordinating Worker, including any correction turns. */
+  signal?: AbortSignal;
+  /** The coordinating Worker releases the branch in its terminal transaction. */
+  deferRelease?: boolean;
   /** The bounded prepare never completed and its owned artifacts were confirmed discarded. */
   preparationDiscarded?: boolean;
   repair?(instruction: string): Promise<void>;

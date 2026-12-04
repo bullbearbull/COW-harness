@@ -208,6 +208,7 @@ export class WorkerFinalizer {
     control: FinishControl,
   ): Promise<FinishResult> {
     const { board, log, workspace, git } = this.#deps;
+    control.signal?.throwIfAborted();
     const target = this.#target(id);
     const start = board.beginFinish(id, outcome, control.unpushedRefs ?? []);
     if (target.row.finalizedAt !== null) {
@@ -232,11 +233,13 @@ export class WorkerFinalizer {
       };
       log.transaction(() => {
         board.updateFinish(id, { plan: { ...empty } });
-        board.finalizeSession(id, this.#meta(target), { headSha: null, filesChanged: [] });
+        if (!control.deferRelease)
+          board.finalizeSession(id, this.#meta(target), { headSha: null, filesChanged: [] });
       });
       return { branch: target.branch, headSha: null, filesChanged: [] };
     }
     await this.#quiet(target);
+    control.signal?.throwIfAborted();
     let plan: Plan;
     if (start.plan !== null) {
       plan = Plan.parse(start.plan);
@@ -246,13 +249,16 @@ export class WorkerFinalizer {
         prior === undefined
           ? await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch))
           : prior.expected;
+      control.signal?.throwIfAborted();
       const baseSha =
         prior?.base ??
         remote ??
         (await hostCall(() => this.#deps.repo.branchHead(target.repo, target.base)));
       if (baseSha === null) throw notFound("The project base branch");
+      control.signal?.throwIfAborted();
       // A previous attempt can retain a ref before the board transaction.
       const unpushed = await git.retained(target.project.id, target.unpushed);
+      control.signal?.throwIfAborted();
       if (unpushed !== null) {
         const reset = await git.retained(target.project.id, target.reset);
         if (reset === null)
@@ -267,12 +273,14 @@ export class WorkerFinalizer {
       } else {
         plan = await this.#plan(target, start, remote, baseSha, control);
       }
+      control.signal?.throwIfAborted();
       board.updateFinish(id, { plan: { ...plan } });
     }
 
     if (plan.resetHead !== null) {
       const persistent = board.beginFinish(id, outcome);
       const seed = await git.seed(target.project.id, target.reset, plan.resetHead);
+      control.signal?.throwIfAborted();
       await workspace.restore({
         sessionId: id,
         issueId: target.issue.id,
@@ -282,8 +290,11 @@ export class WorkerFinalizer {
         seed,
       });
     }
+    control.signal?.throwIfAborted();
     await this.#quiet(target);
+    control.signal?.throwIfAborted();
     await git.purge?.(id);
+    control.signal?.throwIfAborted();
     // Recheck the actual PR-facing ref; never turn a moved remote ref into
     // a verified Worker result or release a branch with an unrecorded plan.
     if (plan.unpushedSha === null) {
@@ -298,24 +309,24 @@ export class WorkerFinalizer {
       plan.consume && start.outcome === "done"
         ? remaining.filter(({ ref }) => start.consumed.includes(ref)).map(({ ref }) => ref)
         : [];
-    for (const consumedRef of consumed) await git.drop(target.project.id, consumedRef);
+    for (const consumedRef of consumed) {
+      control.signal?.throwIfAborted();
+      await git.drop(target.project.id, consumedRef);
+    }
+    control.signal?.throwIfAborted();
     log.transaction(() => {
       if (plan.unpushedSha !== null)
         board.recordUnpushed(target.issue.id, target.unpushed, plan.unpushedSha);
       board.clearUnpushed(target.issue.id, consumed);
-      board.finalizeSession(id, this.#meta(target), {
-        headSha: plan.headSha,
-        filesChanged: plan.filesChanged,
-        ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
-      });
+      if (!control.deferRelease) {
+        board.finalizeSession(id, this.#meta(target), {
+          headSha: plan.headSha,
+          filesChanged: plan.filesChanged,
+          ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
+        });
+      }
     });
-    // Scratch reset data is safe and redundant once the board record is committed.
-    try {
-      if (plan.resetHead !== null) await git.drop(target.project.id, target.reset);
-      await this.cleanupClosed(target.issue.id);
-    } catch {
-      this.#event(target, "session.cleanup_pending", {});
-    }
+    if (!control.deferRelease) await this.cleanupReleasedSession(id);
     return {
       branch: target.branch,
       headSha: plan.headSha,
@@ -323,6 +334,24 @@ export class WorkerFinalizer {
       ...(board.beginFinish(id, outcome).rejected ? { rejected: true } : {}),
       ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
     };
+  }
+
+  /** Reset checkpoints must survive until the board actually releases the branch. */
+  async cleanupReleasedSession(id: string): Promise<void> {
+    const { board, git } = this.#deps;
+    const row = board.getSession(id);
+    if (row === undefined || row.finalizedAt === null || !row.writes) return;
+    const target = this.#target(id);
+    try {
+      const finish = board.beginFinish(id, "error");
+      const plan = Plan.safeParse(finish.plan);
+      if (plan.success && plan.data.resetHead !== null) {
+        await git.drop(target.project.id, target.reset);
+      }
+      await this.cleanupClosed(target.issue.id);
+    } catch {
+      this.#event(target, "session.cleanup_pending", {});
+    }
   }
 
   async #plan(
@@ -338,7 +367,9 @@ export class WorkerFinalizer {
     let repairCount = 0;
     let rejectedPreviously = progress.rejected;
     while (true) {
+      control.signal?.throwIfAborted();
       let state = await workspace.inspect(target.row.id);
+      control.signal?.throwIfAborted();
       if (state === null)
         throw new ToolFailure("not_found", "The worker workspace is missing before inspection.");
       this.#paired(target, state.branch);
@@ -353,12 +384,14 @@ export class WorkerFinalizer {
           continue;
         }
         const discarded = await workspace.discard(target.row.id);
+        control.signal?.throwIfAborted();
         this.#activity(
           target,
           "discard_uncommitted",
           discarded.map((file) => redactSecrets(file).text),
         );
         state = await workspace.inspect(target.row.id);
+        control.signal?.throwIfAborted();
         if (state === null || state.dirtyPaths.length > 0) {
           throw new ToolFailure(
             "conflict",
@@ -377,6 +410,7 @@ export class WorkerFinalizer {
         };
       }
       const bundle = await workspace.bundle(target.row.id, target.branch);
+      control.signal?.throwIfAborted();
       const quarantine = await git.inspect({
         projectId: target.project.id,
         sessionId: target.row.id,
@@ -387,9 +421,12 @@ export class WorkerFinalizer {
       });
       let instruction: string | undefined;
       try {
+        control.signal?.throwIfAborted();
         let accepted = base;
         for (const sha of await quarantine.commits()) {
+          control.signal?.throwIfAborted();
           const commit = await quarantine.scan(sha);
+          control.signal?.throwIfAborted();
           const problem = this.#check(target, commit);
           if (problem !== undefined) {
             rejectedPreviously = true;
@@ -419,13 +456,15 @@ export class WorkerFinalizer {
             accepted === base
               ? []
               : (await quarantine.files(base, accepted)).map((file) => redactSecrets(file).text);
+          control.signal?.throwIfAborted();
           let pushed = false;
           let recovery: string | null = null;
           if (accepted !== base) {
             board.updateFinish(target.row.id, {
               proposal: { base, expected: remote, candidate: accepted },
             });
-            pushed = await this.#push(target, quarantine, remote, accepted);
+            pushed = await this.#push(target, quarantine, remote, accepted, control.signal);
+            control.signal?.throwIfAborted();
             if (!pushed) {
               await quarantine.keep(target.reset, base);
               await quarantine.keep(target.unpushed, accepted);
@@ -492,21 +531,26 @@ export class WorkerFinalizer {
     quarantine: Quarantine,
     expected: string | null,
     sha: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const { repo, attempts = 3, retryDelayMs = 500 } = this.#deps;
     for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+      signal?.throwIfAborted();
       try {
         const actual = await repo.branchHead(target.repo, target.branch);
+        signal?.throwIfAborted();
         if (actual === sha) return true;
         if (actual === expected) {
           await quarantine.push(target.project, target.branch, sha);
+          signal?.throwIfAborted();
           if ((await repo.branchHead(target.repo, target.branch)) === sha) return true;
         }
       } catch {
         // A lost Git response may have applied the update. The next attempt
         // always looks at the actual remote ref before repeating the push.
       }
-      if (attempt + 1 < attempts) await delay(retryDelayMs);
+      signal?.throwIfAborted();
+      if (attempt + 1 < attempts) await delay(retryDelayMs, undefined, { signal });
     }
     try {
       return (await repo.branchHead(target.repo, target.branch)) === sha;
@@ -537,14 +581,17 @@ export class WorkerFinalizer {
   }
 
   async #repair(target: Target, control: FinishControl, instruction: string): Promise<void> {
+    control.signal?.throwIfAborted();
     try {
       await control.repair?.(instruction);
     } catch (error) {
+      control.signal?.throwIfAborted();
       if (error instanceof RepairCleanupFailure) throw error;
       this.#activity(target, "repair_stopped", [
         "The Worker did not finish the requested correction.",
       ]);
     }
+    control.signal?.throwIfAborted();
     await this.#quiet(target);
   }
 

@@ -68,6 +68,9 @@ interface FixtureOptions {
   formatRetries?: number;
   prepareCleanupMs?: number;
   cleanupMs?: number;
+  cleanupRetryMs?: number;
+  finalizationMs?: number;
+  terminalRetryMs?: number;
   description?: string;
   finalizer?: SessionFinalizer | false;
 }
@@ -186,6 +189,9 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       formatRetries: options.formatRetries,
       prepareCleanupMs: options.prepareCleanupMs,
       cleanupMs: options.cleanupMs,
+      cleanupRetryMs: options.cleanupRetryMs,
+      finalizationMs: options.finalizationMs,
+      terminalRetryMs: options.terminalRetryMs,
     },
   });
   const matching = (type: string) =>
@@ -1039,7 +1045,11 @@ describe("BuiltinWorkers", () => {
           ? deferredModel(provider.waiting)
           : scriptedModel([{ calls: [{ name: "read_file", input: { path: "fixture.txt" } }] }])
               .model;
-      const f = fixture(model, { cleanupMs: 15, spec: { tools: ["read_file"] } });
+      const f = fixture(model, {
+        cleanupMs: 15,
+        cleanupRetryMs: 5,
+        spec: { tools: ["read_file"] },
+      });
       f.workspace.run = async () => {
         await tool.waiting;
         return { done: true };
@@ -1080,7 +1090,10 @@ describe("BuiltinWorkers", () => {
       tool.open();
       stop.open();
       await vi.advanceTimersByTimeAsync(0);
-      expect(f.workspace.order).toEqual(Array.from({ length: expectedStops }, () => "stopAll"));
+      const stopsWithinDeadline = stall === "tool tail" ? 3 : expectedStops;
+      expect(f.workspace.order).toEqual(
+        Array.from({ length: stopsWithinDeadline }, () => "stopAll"),
+      );
       expect(f.rowNow()?.finalizedAt).toBeNull();
     },
   );
@@ -1120,21 +1133,36 @@ describe("BuiltinWorkers", () => {
     expect(records[0]?.payload.reason).toBe("First cancellation.");
   });
 
-  it("returns a terminal recording failure to the cancellation caller", async () => {
+  it("bounds terminal retries, records exhaustion, and keeps the original terminal outcome", async () => {
+    vi.useFakeTimers();
     const waiting = gate();
     const model = deferredModel(waiting.waiting);
-    const f = fixture(model);
+    const f = fixture(model, { terminalRetryMs: 10 });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const append = f.engine.log.append.bind(f.engine.log);
     const failure = new Error("Terminal write failed.");
     let writes = 0;
     vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
-      if (event.type === "session.canceled" && ++writes === 1) throw failure;
+      if (event.type === "session.canceled" && ++writes <= 3) throw failure;
       return append(event);
     });
     await f.start();
-    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
-    await expect(f.workers.cancel(f.row.id, "Stop.")).rejects.toBe(failure);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    const cancellation = expect(f.workers.cancel(f.row.id, "Stop.")).rejects.toBe(failure);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toBe(1);
+    await vi.advanceTimersByTimeAsync(9);
+    expect(writes).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toBe(2);
+    await vi.advanceTimersByTimeAsync(10);
+    await cancellation;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(writes).toBe(3);
+    expect(f.matching("session.terminal_record_failed").map(({ payload }) => payload)).toEqual([
+      expect.objectContaining({ attempts: 3, outcome: "canceled" }),
+    ]);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:canceled"]);
     expect(f.state()).not.toBe("canceled");
     expect(f.matching("session.canceled")).toHaveLength(0);
@@ -1151,8 +1179,9 @@ describe("BuiltinWorkers", () => {
     waiting.open();
   });
 
-  it("retries only recording after an otherwise successful response commits no terminal state", async () => {
-    const f = fixture(scriptedModel([{ text: DONE }]).model);
+  it("automatically retries just the response transaction without a cancel request", async () => {
+    vi.useFakeTimers();
+    const f = fixture(scriptedModel([{ text: DONE }]).model, { terminalRetryMs: 10 });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const append = f.engine.log.append.bind(f.engine.log);
     let writes = 0;
@@ -1167,17 +1196,23 @@ describe("BuiltinWorkers", () => {
       return append(event);
     });
     await f.start();
-    await vi.waitFor(() => expect(writes).toBe(1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toBe(1);
     expect(f.rowNow()?.finalizedAt).toBeNull();
     expect(f.activities().some(({ type }) => type === "response")).toBe(false);
-    await f.workers.cancel(f.row.id, "Retry the durable record.");
+    await vi.advanceTimersByTimeAsync(9);
+    expect(writes).toBe(1);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(writes).toBe(2);
     expect(f.state()).toBe("complete");
     expect(f.matching("session.canceled")).toHaveLength(0);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:done"]);
     expect(f.activities().filter(({ type }) => type === "response")).toHaveLength(1);
   });
 
-  it("retries a terminal record with the original verified Git metadata", async () => {
+  it("shares the automatic attempt with cancel and retains original verified Git metadata", async () => {
+    vi.useFakeTimers();
     const result = {
       branch: WRITER_BRANCH,
       headSha: "f".repeat(40),
@@ -1187,6 +1222,7 @@ describe("BuiltinWorkers", () => {
     const finalizer = vi.fn(async () => result);
     const f = fixture(scriptedModel([{ text: DONE }]).model, {
       finalizer: { finalize: finalizer },
+      terminalRetryMs: 10,
     });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const append = f.engine.log.append.bind(f.engine.log);
@@ -1202,9 +1238,13 @@ describe("BuiltinWorkers", () => {
       return append(event);
     });
     await f.start();
-    await vi.waitFor(() => expect(writes).toBe(1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toBe(1);
     result.filesChanged.splice(0, 1, "unexpected.txt");
-    await f.workers.cancel(f.row.id, "Retry recording.");
+    const joined = f.workers.cancel(f.row.id, "Retry recording.");
+    await vi.advanceTimersByTimeAsync(10);
+    await joined;
+    expect(writes).toBe(2);
     expect(finalizer).toHaveBeenCalledTimes(1);
     expect(f.activities().at(-1)).toMatchObject({
       type: "response",
@@ -1215,6 +1255,80 @@ describe("BuiltinWorkers", () => {
         risks: ["At least one commit was rejected during checks."],
       },
     });
+  });
+
+  it("times out a finalizer without a concurrent finalizer or a late lease release", async () => {
+    vi.useFakeTimers();
+    const release = gate();
+    const finalize = vi.fn<SessionFinalizer["finalize"]>(async () => {
+      await release.waiting;
+      return { branch: WRITER_BRANCH, headSha: "a".repeat(40), filesChanged: [] };
+    });
+    const f = fixture(scriptedModel([{ text: DONE }]).model, {
+      finalizationMs: 15,
+      finalizer: { finalize },
+    });
+
+    await f.start();
+    await vi.advanceTimersByTimeAsync(14);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    const control = finalize.mock.calls[0]?.[2];
+    expect(control).toMatchObject({ deferRelease: true });
+    expect(control?.signal?.aborted).toBe(false);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    const cancel = expect(
+      f.workers.cancel(f.row.id, "Try another finalizer."),
+    ).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    await cancel;
+    expect(control?.signal?.aborted).toBe(true);
+    expect(f.state()).toBe("error");
+    expect(f.matching("session.finalize_failed").map(({ payload }) => payload.error)).toEqual([
+      "The Worker finalizer did not finish in time.",
+    ]);
+    await expect(control?.repair?.("Late correction.")).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+
+    release.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(f.workers.cancel(f.row.id, "Retry after settlement.")).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.matching("session.finalized")).toHaveLength(0);
+  });
+
+  it("repeats stop for an unsettled tool and verifies one more stop after it settles", async () => {
+    vi.useFakeTimers();
+    const tool = gate();
+    const f = fixture(
+      scriptedModel([{ calls: [{ name: "read_file", input: { path: "fixture.txt" } }] }]).model,
+      { cleanupMs: 20, cleanupRetryMs: 5, spec: { tools: ["read_file"] } },
+    );
+    f.workspace.run = () => tool.waiting;
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.workspace.calls).toHaveLength(1);
+
+    const cancellation = f.workers.cancel(f.row.id, "Stop while the workspace call is active.");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(f.workspace.order).toEqual(["stopAll", "stopAll", "stopAll"]);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    tool.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await cancellation;
+    expect(f.workspace.order).toEqual([
+      "stopAll",
+      "stopAll",
+      "stopAll",
+      "stopAll",
+      "finalize:canceled",
+    ]);
+    expect(f.rowNow()?.finalizedAt).not.toBeNull();
   });
 
   it("gives finalization corrections only the remaining time from the original session", async () => {

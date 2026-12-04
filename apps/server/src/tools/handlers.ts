@@ -154,10 +154,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   /** 02 P5, P6. Text that leaves for the repository host. */
-  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind): void {
+  function checkOutbound(row: ProjectRow, text: string, kind: OutboundKind, call: ToolCall): void {
     const secrets = checkSecrets(text);
     if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
     const boundary = checkBoundary(text, kind, boundaryConfig(row, board.listActors("human")));
+    log.append({
+      projectId: row.id,
+      threadId: call.threadId,
+      type: "policy.boundary_checked",
+      actor: call.agent,
+      trust: "relay",
+      payload: { kind, ok: boundary.ok, nameCoverage: boundary.nameCoverage },
+      causedBy: call.callEventId,
+    });
     if (!boundary.ok) throw ToolFailure.fromDenial(boundary.denial);
   }
 
@@ -588,7 +597,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           );
         }
         requested = branchName(settings, input.branchSlug);
-        checkOutbound(row, requested, "branch_name");
+        checkOutbound(row, requested, "branch_name", call);
       }
 
       const owners = new Map<string, string>();
@@ -654,7 +663,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const branch = writes ? (plan.branch ?? branchName(settings, randomSlug())) : null;
       // 04 §5: a branch name is checked before it is bound to the issue.
       if (branch !== null && branch !== issue.branch && branch !== requested) {
-        checkOutbound(row, branch, "branch_name");
+        checkOutbound(row, branch, "branch_name", call);
       }
 
       const session = log.transaction(() => {
@@ -664,7 +673,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         // 05 §5: starting a session moves a waiting issue to In Progress.
         const status = board.getStatus(row.id, issue.statusId);
         if (status?.type === "backlog" || status?.type === "unstarted") {
-          const started = board.statusOfType(row.id, "started");
+          const started = board.statusOfType(row.id, "started", issue.teamId ?? undefined);
           if (started !== undefined) patch.statusId = started.id;
         }
         board.updateIssue(issue.id, patch, changeMeta);
@@ -790,8 +799,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       assertProjectBase(row, input.base);
       if (input.head === input.base)
         throw new ToolFailure("forbidden", "A pull request cannot use the base as its head.");
-      checkOutbound(row, input.title, "pr_title");
-      checkOutbound(row, input.body, "pr_body");
+      checkOutbound(row, input.title, "pr_title", call);
+      checkOutbound(row, input.body, "pr_body", call);
       const key = effectKey("pull-open", row.id, repo, input.head, input.base);
       const prior = effectClaim(board, key, { title: input.title, body: input.body });
       if (prior !== null) return prior;

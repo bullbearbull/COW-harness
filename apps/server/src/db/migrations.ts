@@ -217,6 +217,103 @@ CREATE TABLE provider_account (
   UNIQUE (project_id, provider)
 );
 `,
+  // Board data and default teams for projects that predate team ownership.
+  `
+CREATE TABLE team (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, key)
+);
+
+CREATE TABLE label (
+  id TEXT PRIMARY KEY,
+  team_id TEXT NOT NULL REFERENCES team(id),
+  name TEXT NOT NULL,
+  color TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (team_id, name)
+);
+
+CREATE TABLE issue_label (
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  label_id TEXT NOT NULL REFERENCES label(id),
+  PRIMARY KEY (issue_id, label_id)
+);
+
+CREATE TABLE issue_relation (
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  related_id TEXT NOT NULL REFERENCES issue(id),
+  type TEXT NOT NULL CHECK (type IN ('blocks', 'related', 'duplicate')),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (issue_id, related_id, type),
+  CHECK (issue_id <> related_id)
+);
+
+CREATE TABLE mention (
+  id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  comment_id TEXT REFERENCES comment(id),
+  actor_id TEXT NOT NULL REFERENCES actor(id),
+  session_id TEXT REFERENCES agent_session(id),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE agent_activity (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  type TEXT NOT NULL CHECK (type IN ('thought', 'action', 'elicitation', 'response', 'error', 'prompt')),
+  body TEXT,
+  action TEXT,
+  parameter TEXT,
+  result TEXT,
+  ephemeral INTEGER NOT NULL DEFAULT 0,
+  author_id TEXT NOT NULL REFERENCES actor(id),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE link (
+  id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL REFERENCES issue(id),
+  kind TEXT NOT NULL CHECK (kind IN ('pull_request', 'url')),
+  url TEXT NOT NULL,
+  relation TEXT NOT NULL CHECK (relation IN ('closes', 'contributes', 'links')),
+  external_state TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (issue_id, url)
+);
+
+CREATE TABLE document (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_by TEXT NOT NULL REFERENCES actor(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE memory (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  subject TEXT NOT NULL,
+  content TEXT NOT NULL,
+  updated_by TEXT NOT NULL REFERENCES actor(id),
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, subject)
+);
+
+ALTER TABLE issue ADD COLUMN team_id TEXT REFERENCES team(id);
+ALTER TABLE status ADD COLUMN team_id TEXT REFERENCES team(id);
+
+INSERT INTO team (id, project_id, key, name, created_at)
+  SELECT 'tem_' || id, id, key, name, created_at FROM project;
+UPDATE issue SET team_id = 'tem_' || project_id;
+UPDATE status SET team_id = 'tem_' || project_id;
+`,
   `
 CREATE TABLE external_effect (
   key TEXT PRIMARY KEY,

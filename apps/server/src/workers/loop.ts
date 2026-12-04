@@ -60,6 +60,9 @@ interface WorkerDeps {
     formatRetries?: number;
     prepareCleanupMs?: number;
     cleanupMs?: number;
+    cleanupRetryMs?: number;
+    finalizationMs?: number;
+    terminalRetryMs?: number;
   };
 }
 
@@ -105,6 +108,7 @@ interface Runtime {
   startedAt: number;
   deadline?: Deadline;
   terminal?: TerminalRecord;
+  terminalFailureRecorded?: boolean;
   spec?: RoleSpec;
   history: ModelMessage[];
   prompts: ModelMessage[];
@@ -125,6 +129,10 @@ interface Runtime {
 const CLOSED = new Set(["complete", "canceled", "error"]);
 const MINUTE = 60_000;
 const CLEANUP_MS = 5_000;
+const CLEANUP_RETRY_MS = 100;
+const FINALIZATION_MS = 120_000;
+const TERMINAL_ATTEMPTS = 3;
+const TERMINAL_RETRY_MS = 100;
 const TIMER_MAX_MS = 2_147_483_647;
 
 export class BuiltinWorkers implements WorkerGateway {
@@ -219,7 +227,7 @@ export class BuiltinWorkers implements WorkerGateway {
     const row = this.#deps.board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
     const session = this.#runs.get(sessionId);
-    if (session?.terminal !== undefined && session.finishing === undefined) {
+    if (session?.terminal !== undefined) {
       // A prior terminal transaction may have rolled back after its one-time
       // effects succeeded. Reuse the captured outcome, not this new reason.
       await this.#finish(session, session.terminal.outcome);
@@ -706,7 +714,8 @@ export class BuiltinWorkers implements WorkerGateway {
     session.firstTimer = undefined;
   }
 
-  async #repair(session: Runtime, instruction: string): Promise<void> {
+  async #repair(session: Runtime, instruction: string, finalization: AbortSignal): Promise<void> {
+    finalization.throwIfAborted();
     const { board, clock } = this.#deps;
     const project = board.getProject(session.projectId);
     const spec = session.spec;
@@ -719,6 +728,8 @@ export class BuiltinWorkers implements WorkerGateway {
     const remaining = deadline.at - clock.now();
     if (remaining <= 0) throw deadline.failure;
     const stopTimer = watchDeadline(remaining, () => signal.abort(deadline.failure));
+    const abortRepair = () => signal.abort(finalization.reason);
+    finalization.addEventListener("abort", abortRepair, { once: true });
     const check = () => {
       if (clock.now() >= deadline.at && !signal.signal.aborted) signal.abort(deadline.failure);
       signal.signal.throwIfAborted();
@@ -736,6 +747,7 @@ export class BuiltinWorkers implements WorkerGateway {
       removePrompt(session.prompts, prompt);
       session.repairing = false;
       stopTimer();
+      finalization.removeEventListener("abort", abortRepair);
       this.#firstActivity(session);
     }
     try {
@@ -757,7 +769,7 @@ export class BuiltinWorkers implements WorkerGateway {
       session.finishing = Promise.resolve()
         .then(async () => {
           session.terminal ??= await this.#collectTerminal(session, outcome);
-          this.#persistTerminal(session, session.terminal);
+          await this.#recordTerminal(session, session.terminal);
         })
         .finally(() => {
           session.finishing = undefined;
@@ -798,21 +810,33 @@ export class BuiltinWorkers implements WorkerGateway {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
+        const finalizer = this.#deps.finalizer;
+        const timeout = new ToolFailure("timeout", "The Worker finalizer did not finish in time.");
         try {
-          verified = await this.#deps.finalizer.finalize(session.row.id, outcome.kind, {
-            ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
-            ...(outcome.kind === "done"
-              ? { repair: (instruction) => this.#repair(session, instruction) }
-              : {}),
-            ...(session.request.unpushedRefs === undefined
-              ? {}
-              : { unpushedRefs: session.request.unpushedRefs }),
-          });
+          verified = await withCleanupDeadline(
+            this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
+            timeout,
+            (signal) =>
+              abortable(
+                finalizer.finalize(session.row.id, outcome.kind, {
+                  signal,
+                  deferRelease: true,
+                  ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
+                  ...(outcome.kind === "done"
+                    ? { repair: (instruction) => this.#repair(session, instruction, signal) }
+                    : {}),
+                  ...(session.request.unpushedRefs === undefined
+                    ? {}
+                    : { unpushedRefs: session.request.unpushedRefs }),
+                }),
+                signal,
+              ),
+          );
           finalized = true;
         } catch (error) {
-          if (error instanceof RepairCleanupFailure) {
+          if (error === timeout || error instanceof RepairCleanupFailure) {
             stopped = false;
-            cleanupError = error;
+            cleanupError = error instanceof RepairCleanupFailure ? error : timeout;
           }
           finalizerFailure = mask(
             error instanceof Error ? error.message : "Worker finalization failed.",
@@ -839,28 +863,88 @@ export class BuiltinWorkers implements WorkerGateway {
     const stop = () => this.#deps.workspace.stopAll(session.row.id);
     const timeout = new ToolFailure("timeout", "Could not verify that Worker tools stopped.");
     const callWasRunning = session.inWorkspaceCall;
+    const retryMs = this.#deps.limits?.cleanupRetryMs ?? CLEANUP_RETRY_MS;
     await withCleanupDeadline(
       this.#deps.limits?.cleanupMs ?? CLEANUP_MS,
       timeout,
       async (signal) => {
         await abortable(stop(), signal);
+        if (callWasRunning) {
+          // A call that straddled the first stop can still create processes.
+          // Poll while it drains, then require one stop after its settlement.
+          while (session.inWorkspaceCall) {
+            await waitForInterval(retryMs, signal, session.toolTail);
+            signal.throwIfAborted();
+            if (session.inWorkspaceCall) await abortable(stop(), signal);
+          }
+        }
         await abortable(session.toolTail, signal);
         signal.throwIfAborted();
-        // A runner call already in flight may straddle the first stop request.
         if (callWasRunning) await abortable(stop(), signal);
       },
     );
   }
 
+  async #recordTerminal(session: Runtime, terminal: TerminalRecord): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        this.#persistTerminal(session, terminal);
+        break;
+      } catch (error) {
+        if (attempt === TERMINAL_ATTEMPTS) {
+          if (!session.terminalFailureRecorded) {
+            try {
+              this.#event(session, "session.terminal_record_failed", {
+                attempts: attempt,
+                outcome: terminal.outcome.kind,
+                error: "The Worker terminal transaction could not be recorded.",
+              });
+              session.terminalFailureRecorded = true;
+            } catch {
+              // If even this stand-alone event is unwritable, fail visibly.
+              console.error("Could not record the Worker terminal write failure.");
+            }
+          }
+          throw error;
+        }
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+      }
+    }
+    this.#runs.delete(session.row.id);
+    if (terminal.outcome.kind === "canceled" && terminal.cleanupError !== undefined) {
+      throw terminal.cleanupError;
+    }
+  }
+
   #persistTerminal(session: Runtime, terminal: TerminalRecord): void {
     const { board, log } = this.#deps;
-    const { outcome, stopped, finalized, cleanupError, finalizerFailure, verified } = terminal;
+    const { outcome, stopped, finalized, finalizerFailure, verified } = terminal;
     log.transaction(() => {
       for (const action of terminal.actions) this.#emit(session, action, "active");
-      if (session.writes && finalizerFailure !== undefined) {
-        this.#event(session, "session.finalize_failed", { error: finalizerFailure });
+      if (finalizerFailure !== undefined) {
+        this.#event(
+          session,
+          session.writes ? "session.finalize_failed" : "session.cleanup_failed",
+          {
+            error: finalizerFailure,
+          },
+        );
       }
-      if (finalized) board.finalizeSession(session.row.id, this.#meta(session));
+      if (finalized) {
+        board.finalizeSession(
+          session.row.id,
+          this.#meta(session),
+          verified === undefined
+            ? undefined
+            : {
+                headSha: verified.headSha,
+                filesChanged: verified.filesChanged,
+                ...(verified.unpushedRef === undefined
+                  ? {}
+                  : { unpushedRef: verified.unpushedRef }),
+              },
+        );
+      }
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
@@ -894,8 +978,6 @@ export class BuiltinWorkers implements WorkerGateway {
         );
       }
     });
-    this.#runs.delete(session.row.id);
-    if (outcome.kind === "canceled" && cleanupError !== undefined) throw cleanupError;
   }
 
   #meta(session: Pick<Runtime, "row" | "issue" | "projectId">) {
@@ -976,6 +1058,23 @@ function watchDeadline(duration: number, onTimeout: () => void, unref = false): 
   };
   arm(duration);
   return () => clearTimeout(timer);
+}
+
+async function waitForInterval(
+  duration: number,
+  signal?: AbortSignal,
+  settled?: Promise<void>,
+): Promise<void> {
+  let clear = () => {};
+  const elapsed = new Promise<void>((resolve) => {
+    clear = watchDeadline(duration, resolve);
+  });
+  try {
+    const wait = settled === undefined ? elapsed : Promise.race([elapsed, settled]);
+    await (signal === undefined ? wait : abortable(wait, signal));
+  } finally {
+    clear();
+  }
 }
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

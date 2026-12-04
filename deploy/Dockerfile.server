@@ -1,0 +1,42 @@
+FROM node:24-bookworm-slim AS build
+
+ENV COREPACK_HOME=/opt/corepack
+WORKDIR /app
+
+# Build the pinned SQLite addon for the same Node ABI and libc as the runtime.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \
+    && rm -rf /var/lib/apt/lists/* \
+    && corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/server/package.json ./apps/server/package.json
+COPY packages/policy/package.json ./packages/policy/package.json
+COPY packages/protocol/package.json ./packages/protocol/package.json
+
+RUN npm_config_build_from_source=true npm_config_nodedir=/usr/local \
+    pnpm --filter @cow-harness/server... install --prod --frozen-lockfile \
+      --allow-build=better-sqlite3
+
+COPY apps/server/src ./apps/server/src
+COPY packages/policy/src ./packages/policy/src
+COPY packages/protocol/src ./packages/protocol/src
+
+FROM node:24-bookworm-slim AS runtime
+
+ENV NODE_ENV=production \
+    COREPACK_HOME=/opt/corepack \
+    COREPACK_ENABLE_NETWORK=0
+
+RUN corepack enable && install -d -o node -g node /data
+COPY --from=build /opt/corepack /opt/corepack
+COPY --from=build /app /app
+
+USER node
+WORKDIR /app/apps/server
+
+# Fail the build if the non-root runtime cannot open the SQLite addon.
+RUN node -e 'const Database = require("better-sqlite3"); new Database(":memory:").close()'
+
+EXPOSE 8080
+CMD ["pnpm", "start"]
