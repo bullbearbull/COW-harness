@@ -1,5 +1,5 @@
 import {
-  Activity,
+  type Activity,
   ActorKind,
   type RoleSpec,
   type SessionState,
@@ -178,7 +178,11 @@ export class BuiltinWorkers implements WorkerGateway {
     this.#startTurn(session, true);
   }
 
-  async prompt(sessionId: string, text: string): Promise<void> {
+  async prompt(
+    sessionId: string,
+    text: string,
+    options?: { requireRuntime?: boolean },
+  ): Promise<void> {
     const { board } = this.#deps;
     const row = board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
@@ -196,6 +200,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     const pending: ModelMessage = { role: "user", content: text };
     if (session === undefined) {
+      if (options?.requireRuntime === true) throw new WorkerPromptRejected("conflict");
       // A session waiting for a slot can receive prompts before start() is called.
       const issue = board.getIssue(row.issueId);
       if (issue === undefined || row.state !== "pending") {
@@ -306,10 +311,12 @@ export class BuiltinWorkers implements WorkerGateway {
           phase: "before_prepare",
           unpushedRefs: request.unpushedRefs ?? [],
         });
-        this.#emit(session, {
-          type: "prompt",
-          body: mask(request.directive, Number.MAX_SAFE_INTEGER),
-        });
+        if (!request.initialPromptRecorded) {
+          this.#emit(session, {
+            type: "prompt",
+            body: mask(request.directive, Number.MAX_SAFE_INTEGER),
+          });
+        }
       }
       const actor = board.getActor(row.workerId);
       const spec = session.spec ?? (actor === undefined ? undefined : roleSpec(actor));
@@ -1080,25 +1087,21 @@ export class BuiltinWorkers implements WorkerGateway {
     body: ActivityBody,
     state?: SessionState,
   ): void {
-    const { board, log, ids } = this.#deps;
+    const { board, log } = this.#deps;
     const meta = this.#meta(session);
     const authorId = body.type === "prompt" ? session.callerId : session.row.workerId;
-    const activity = Activity.parse({
-      id: ids.next("acv"),
-      sessionId: session.row.id,
-      authorId,
-      ...body,
-    });
     const authorKind = ActorKind.safeParse(board.getActor(authorId)?.kind);
     const kind = body.type === "prompt" ? (authorKind.data ?? "orchestrator") : "worker";
     log.transaction(() => {
-      log.append({
-        ...meta,
-        actor: { kind, id: authorId },
-        trust: body.type === "response" ? "external" : "relay",
-        type: "activity.created",
-        payload: { ...activity },
-      });
+      board.addActivity(
+        { sessionId: session.row.id, authorId, ...body },
+        {
+          ...meta,
+          actor: { kind, id: authorId },
+          trust: body.type === "response" ? "external" : "relay",
+        },
+        "flat",
+      );
       if (state !== undefined) board.setSessionState(session.row.id, state, meta);
     });
   }

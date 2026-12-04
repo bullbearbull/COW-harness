@@ -359,7 +359,98 @@ UPDATE worker_finish SET checkpoints_pending = 1
 ALTER TABLE external_effect ADD COLUMN project_id TEXT REFERENCES project(id);
 CREATE INDEX external_effect_pending_project ON external_effect(project_id) WHERE result IS NULL;
 `,
+  `
+ALTER TABLE agent_session ADD COLUMN last_activity_at TEXT;
+
+WITH activity_times AS (
+  SELECT session_id, created_at AS at FROM agent_activity
+  UNION ALL
+  SELECT coalesce(json_extract(payload, '$.activity.sessionId'), json_extract(payload, '$.sessionId')), ts
+    FROM event WHERE type IN ('activity.created', 'session.action_completed')
+), latest AS (
+  SELECT session_id, max(strftime('%Y-%m-%dT%H:%M:%fZ', at)) AS at
+    FROM activity_times GROUP BY session_id
+)
+UPDATE agent_session SET last_activity_at = (SELECT at FROM latest WHERE session_id = agent_session.id);
+`,
+  `
+ALTER TABLE agent_session ADD COLUMN start_observed INTEGER NOT NULL DEFAULT 0;
+UPDATE agent_session SET start_observed = 1 WHERE state <> 'pending';
+
+CREATE TABLE board_dispatch (
+  id TEXT PRIMARY KEY,
+  post_id TEXT NOT NULL,
+  post_event_id TEXT NOT NULL REFERENCES event(id),
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  role_id TEXT NOT NULL,
+  mention_id TEXT REFERENCES mention(id),
+  source TEXT NOT NULL CHECK (source IN ('delegate', 'mention')),
+  recipe TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN ('reserved', 'sending', 'settled')),
+  outcome TEXT,
+  UNIQUE (post_id, role_id)
+);
+CREATE INDEX board_dispatch_recovery ON board_dispatch(phase, id);
+
+ALTER TABLE issue_pull ADD COLUMN status_basis TEXT;
+`,
+  `
+ALTER TABLE board_dispatch ADD COLUMN sending_boot_id TEXT;
+`,
+  `
+CREATE INDEX idempotency_board_post ON idempotency(json_extract(result, '$.boardPostId'));
+`,
 ];
+
+// The unmerged mentions branch briefly used versions 7 and 8 before main
+// shipped its own v7. The published sequence remains main v7 then the old
+// branch entries as v8/v9. Recognize only the complete old schema signatures.
+const MAIN_EFFECT_VERSION = 7;
+const MENTIONS_TIME_VERSION = 8;
+const MENTIONS_DISPATCH_VERSION = 9;
+
+function recoverPreMergeMentions(sqlite: Database.Database, version: number): number {
+  if (version !== MAIN_EFFECT_VERSION && version !== MENTIONS_TIME_VERSION) return version;
+  const columns = (table: string) =>
+    new Set((sqlite.pragma(`table_info(${table})`) as { name: string }[]).map(({ name }) => name));
+  if (columns("external_effect").has("project_id")) return version;
+  const session = columns("agent_session");
+  if (!session.has("last_activity_at")) return version;
+  const dispatch = columns("board_dispatch");
+  const observed = session.has("start_observed");
+  const statusBasis = columns("issue_pull").has("status_basis");
+  const oldV7 = version === MAIN_EFFECT_VERSION && !observed && dispatch.size === 0 && !statusBasis;
+  const oldV8 =
+    version === MENTIONS_TIME_VERSION &&
+    observed &&
+    statusBasis &&
+    [
+      "id",
+      "post_id",
+      "post_event_id",
+      "session_id",
+      "role_id",
+      "mention_id",
+      "source",
+      "recipe",
+      "phase",
+      "outcome",
+    ].every((name) => dispatch.has(name)) &&
+    (sqlite.pragma("index_list(board_dispatch)") as { name: string }[]).some(
+      ({ name }) => name === "board_dispatch_recovery",
+    );
+  if (!oldV7 && !oldV8) return version;
+  return sqlite.transaction(() => {
+    const main = MIGRATIONS[MAIN_EFFECT_VERSION - 1];
+    const dispatchSql = MIGRATIONS[MENTIONS_DISPATCH_VERSION - 1];
+    if (main === undefined || dispatchSql === undefined)
+      throw new Error("Migration sequence changed.");
+    sqlite.exec(main);
+    if (oldV7) sqlite.exec(dispatchSql);
+    sqlite.pragma(`user_version = ${MENTIONS_DISPATCH_VERSION}`);
+    return MENTIONS_DISPATCH_VERSION;
+  })();
+}
 
 /** Runs the migrations that have not run yet, each in its own transaction. */
 export function migrate(sqlite: Database.Database): void {
@@ -369,7 +460,11 @@ export function migrate(sqlite: Database.Database): void {
       `database schema version ${current} is newer than this engine (${MIGRATIONS.length})`,
     );
   }
-  for (let version = current; version < MIGRATIONS.length; version++) {
+  for (
+    let version = recoverPreMergeMentions(sqlite, current);
+    version < MIGRATIONS.length;
+    version++
+  ) {
     const sql = MIGRATIONS[version] ?? "";
     sqlite.transaction(() => {
       sqlite.exec(sql);

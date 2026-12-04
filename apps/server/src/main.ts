@@ -99,6 +99,7 @@ const project =
   existing ??
   engine.createProject({ key: env.COW_PROJECT_KEY, name: env.COW_PROJECT_NAME, ownerId: owner.id });
 
+await engine.recoverBoardDispatches();
 const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
   setup: { credentialStatus: () => providerCredentialStatus(configs) },
