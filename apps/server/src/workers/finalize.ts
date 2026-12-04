@@ -50,6 +50,7 @@ interface Target {
   base: string;
   unpushed: string;
   reset: string;
+  candidate: string;
 }
 
 const Plan = z.strictObject({
@@ -58,12 +59,17 @@ const Plan = z.strictObject({
   resetHead: z.string().nullable(),
   unpushedSha: z.string().nullable(),
   consume: z.boolean(),
+  resetSource: z.enum(["candidate", "reset"]).optional(),
+  remoteConflict: z.boolean().optional(),
+  consumedProof: z.array(z.strictObject({ ref: z.string(), sha: z.string() })).optional(),
 });
 type Plan = z.infer<typeof Plan>;
 const Proposal = z.strictObject({
   base: z.string(),
   expected: z.string().nullable(),
   candidate: z.string(),
+  checkedFiles: z.array(z.string()).optional(),
+  rebuild: z.boolean().optional(),
 });
 
 export class WorkerFinalizer {
@@ -91,6 +97,9 @@ export class WorkerFinalizer {
   /** Resume durable finalization, never restart a model or a never-started queue entry. */
   async recover(): Promise<void> {
     const { log, board } = this.#deps;
+    for (const id of board.pendingCheckpointCleanups()) {
+      await this.cleanupReleasedSession(id);
+    }
     const started = new Map(
       log.list({ types: ["session.started"], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => {
         const refs = z.array(z.string()).safeParse(line.payload.unpushedRefs);
@@ -130,6 +139,7 @@ export class WorkerFinalizer {
       try {
         const result = await this.finalize(session.id, outcome, {
           unpushedRefs: started.get(session.id) ?? [],
+          ...(finish === null && outcome === "error" ? { retainOnly: true } : {}),
           ...(prepare?.phase === "session.prepare_discarded" ? { preparationDiscarded: true } : {}),
         });
         if (
@@ -150,6 +160,9 @@ export class WorkerFinalizer {
                     body: {
                       status: "done",
                       summary: "Worker finalization recovered after an interrupted engine run.",
+                      ...(result.remoteConflict
+                        ? { risks: ["The remote branch moved after its verified update."] }
+                        : {}),
                       ...(result.headSha === null
                         ? {}
                         : {
@@ -181,25 +194,51 @@ export class WorkerFinalizer {
         });
       }
     }
-    for (const row of board.listClosedRecoveryIssues()) await this.cleanupClosed(row.id);
+    for (const row of board.listClosedRecoveryIssues()) {
+      try {
+        await this.cleanupClosed(row.id);
+      } catch {
+        try {
+          log.append({
+            actor: { kind: "system", id: this.#deps.systemActorId },
+            trust: "relay",
+            type: "issue.recovery_cleanup_failed",
+            projectId: row.projectId,
+            threadId: row.threadId,
+            payload: { issueId: row.id },
+          });
+        } catch {
+          console.error("Could not record an issue recovery cleanup failure.");
+        }
+      }
+    }
   }
 
   async cleanupClosed(issueId: string): Promise<void> {
     const { board, git } = this.#deps;
-    const issue = board.getIssue(issueId);
-    if (issue === undefined) return;
-    const state = board.getStatus(issue.projectId, issue.statusId)?.type;
-    if (state !== "completed" && state !== "canceled") return;
-    if (
-      board.listSessions(issueId).some((session) => session.writes && session.finalizedAt === null)
-    )
-      return;
-    const refs = board.listUnpushed(issueId);
-    for (const { ref } of refs) await git.drop(issue.projectId, ref);
-    board.clearUnpushed(
-      issueId,
-      refs.map(({ ref }) => ref),
-    );
+    const eligible = () => {
+      const issue = board.getIssue(issueId);
+      if (issue === undefined) return undefined;
+      const state = board.getStatus(issue.projectId, issue.statusId)?.type;
+      if (state !== "completed" && state !== "canceled") return undefined;
+      if (
+        board
+          .listSessions(issueId)
+          .some((session) => session.writes && session.finalizedAt === null)
+      ) {
+        return undefined;
+      }
+      return issue;
+    };
+    await board.withClosedRecovery(issueId, async () => {
+      if (eligible() === undefined) return;
+      for (const { ref } of board.listUnpushed(issueId)) {
+        const issue = eligible();
+        if (issue === undefined) return;
+        await git.drop(issue.projectId, ref);
+        board.clearUnpushed(issueId, [ref]);
+      }
+    });
   }
 
   async #finish(
@@ -210,7 +249,7 @@ export class WorkerFinalizer {
     const { board, log, workspace, git } = this.#deps;
     control.signal?.throwIfAborted();
     const target = this.#target(id);
-    const start = board.beginFinish(id, outcome, control.unpushedRefs ?? []);
+    const start = board.beginFinish(id, outcome, control.unpushedRefs ?? [], control.retainOnly);
     if (target.row.finalizedAt !== null) {
       const plan = Plan.safeParse(start.plan);
       return {
@@ -218,6 +257,7 @@ export class WorkerFinalizer {
         headSha: target.row.headSha,
         filesChanged: plan.success ? plan.data.filesChanged : [],
         ...(start.rejected ? { rejected: true } : {}),
+        ...(plan.success && plan.data.remoteConflict ? { remoteConflict: true } : {}),
         ...(plan.success && plan.data.unpushedSha !== null ? { unpushedRef: target.unpushed } : {}),
       };
     }
@@ -245,33 +285,37 @@ export class WorkerFinalizer {
       plan = Plan.parse(start.plan);
     } else {
       const prior = start.proposal === null ? undefined : Proposal.parse(start.proposal);
-      const remote =
-        prior === undefined
-          ? await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch))
-          : prior.expected;
-      control.signal?.throwIfAborted();
-      const baseSha =
-        prior?.base ??
-        remote ??
-        (await hostCall(() => this.#deps.repo.branchHead(target.repo, target.base)));
-      if (baseSha === null) throw notFound("The project base branch");
-      control.signal?.throwIfAborted();
-      // A previous attempt can retain a ref before the board transaction.
-      const unpushed = await git.retained(target.project.id, target.unpushed);
-      control.signal?.throwIfAborted();
-      if (unpushed !== null) {
-        const reset = await git.retained(target.project.id, target.reset);
-        if (reset === null)
-          throw new ToolFailure("upstream", "The trusted workspace reset checkpoint is missing.");
-        plan = {
-          headSha: remote,
-          filesChanged: [],
-          resetHead: reset,
-          unpushedSha: unpushed,
-          consume: false,
-        };
+      if (prior !== undefined && prior.checkedFiles !== undefined) {
+        plan = await this.#recoverProposal(target, prior, control.signal);
       } else {
-        plan = await this.#plan(target, start, remote, baseSha, control);
+        const remote =
+          prior === undefined
+            ? await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch))
+            : prior.expected;
+        control.signal?.throwIfAborted();
+        const baseSha =
+          prior?.base ??
+          remote ??
+          (await hostCall(() => this.#deps.repo.branchHead(target.repo, target.base)));
+        if (baseSha === null) throw notFound("The project base branch");
+        control.signal?.throwIfAborted();
+        // A previous attempt can retain a ref before the board transaction.
+        const unpushed = await git.retained(target.project.id, target.unpushed);
+        control.signal?.throwIfAborted();
+        if (unpushed !== null) {
+          const reset = await git.retained(target.project.id, target.reset);
+          if (reset === null)
+            throw new ToolFailure("upstream", "The trusted workspace reset checkpoint is missing.");
+          plan = {
+            headSha: start.retainOnly ? null : remote,
+            filesChanged: [],
+            resetHead: reset,
+            unpushedSha: unpushed,
+            consume: false,
+          };
+        } else {
+          plan = await this.#plan(target, start, remote, baseSha, control);
+        }
       }
       control.signal?.throwIfAborted();
       board.updateFinish(id, { plan: { ...plan } });
@@ -279,7 +323,8 @@ export class WorkerFinalizer {
 
     if (plan.resetHead !== null) {
       const persistent = board.beginFinish(id, outcome);
-      const seed = await git.seed(target.project.id, target.reset, plan.resetHead);
+      const reset = plan.resetSource === "candidate" ? target.candidate : target.reset;
+      const seed = await git.seed(target.project.id, reset, plan.resetHead);
       control.signal?.throwIfAborted();
       await workspace.restore({
         sessionId: id,
@@ -297,32 +342,59 @@ export class WorkerFinalizer {
     control.signal?.throwIfAborted();
     // Recheck the actual PR-facing ref; never turn a moved remote ref into
     // a verified Worker result or release a branch with an unrecorded plan.
-    if (plan.unpushedSha === null) {
+    if (!start.retainOnly && plan.unpushedSha === null && !plan.remoteConflict) {
       const current = await hostCall(() => this.#deps.repo.branchHead(target.repo, target.branch));
+      control.signal?.throwIfAborted();
       if (current !== plan.headSha) {
-        throw new ToolFailure("conflict", "The remote branch changed during finalization.");
+        plan = { ...plan, consume: false, remoteConflict: true };
+        log.transaction(() => {
+          board.updateFinish(id, { plan: { ...plan } });
+          this.#event(target, "session.remote_conflict", { verifiedHead: plan.headSha });
+        });
       }
     }
 
-    const remaining = board.listUnpushed(target.issue.id);
-    const consumed =
-      plan.consume && start.outcome === "done"
-        ? remaining.filter(({ ref }) => start.consumed.includes(ref)).map(({ ref }) => ref)
-        : [];
-    for (const consumedRef of consumed) {
-      control.signal?.throwIfAborted();
-      await git.drop(target.project.id, consumedRef);
+    const confirmedHead = plan.headSha;
+    if (
+      plan.consume &&
+      confirmedHead !== null &&
+      start.outcome === "done" &&
+      (await git.retained(target.project.id, target.candidate)) === confirmedHead
+    ) {
+      for (const retained of board.listUnpushed(target.issue.id)) {
+        if (!start.consumed.includes(retained.ref)) continue;
+        control.signal?.throwIfAborted();
+        const current = await git.retained(target.project.id, retained.ref);
+        const proof = plan.consumedProof ?? [];
+        if (proof.some((item) => item.ref === retained.ref && item.sha === retained.sha)) {
+          // Reconcile a crash after the Git removal but before the row update.
+          if (current === null) board.clearUnpushed(target.issue.id, [retained.ref]);
+          else if (current === retained.sha) {
+            await git.drop(target.project.id, retained.ref);
+            board.clearUnpushed(target.issue.id, [retained.ref]);
+          }
+        } else if (
+          current === retained.sha &&
+          (await git.isAncestor(target.project.id, retained.sha, confirmedHead))
+        ) {
+          control.signal?.throwIfAborted();
+          plan = { ...plan, consumedProof: [...proof, { ref: retained.ref, sha: retained.sha }] };
+          board.updateFinish(id, { plan: { ...plan } });
+          await git.drop(target.project.id, retained.ref);
+          board.clearUnpushed(target.issue.id, [retained.ref]);
+        }
+      }
     }
     control.signal?.throwIfAborted();
     log.transaction(() => {
       if (plan.unpushedSha !== null)
         board.recordUnpushed(target.issue.id, target.unpushed, plan.unpushedSha);
-      board.clearUnpushed(target.issue.id, consumed);
       if (!control.deferRelease) {
         board.finalizeSession(id, this.#meta(target), {
           headSha: plan.headSha,
           filesChanged: plan.filesChanged,
           ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
+          ...(plan.remoteConflict ? { remoteConflict: true } : {}),
         });
       }
     });
@@ -331,27 +403,81 @@ export class WorkerFinalizer {
       branch: target.branch,
       headSha: plan.headSha,
       filesChanged: plan.filesChanged,
-      ...(board.beginFinish(id, outcome).rejected ? { rejected: true } : {}),
+      ...(board.getFinish(id)?.rejected ? { rejected: true } : {}),
+      ...(plan.remoteConflict ? { remoteConflict: true } : {}),
       ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
     };
   }
 
-  /** Reset checkpoints must survive until the board actually releases the branch. */
+  async #recoverProposal(
+    target: Target,
+    prior: z.infer<typeof Proposal>,
+    signal?: AbortSignal,
+  ): Promise<Plan> {
+    const { git, repo } = this.#deps;
+    const projectId = target.project.id;
+    if (
+      (await git.retained(projectId, target.candidate)) !== prior.candidate ||
+      (await git.retained(projectId, target.reset)) !== prior.base
+    ) {
+      throw new ToolFailure("conflict", "A checked Git publication checkpoint is missing.");
+    }
+    signal?.throwIfAborted();
+    const current = await hostCall(() => repo.branchHead(target.repo, target.branch));
+    signal?.throwIfAborted();
+    if (current === prior.candidate) {
+      return {
+        headSha: prior.candidate,
+        filesChanged: prior.checkedFiles ?? [],
+        resetHead: prior.rebuild ? prior.candidate : null,
+        resetSource: "candidate",
+        unpushedSha: null,
+        consume: true,
+      };
+    }
+    await git.retainCheckpoint(projectId, target.candidate, target.unpushed, prior.candidate);
+    this.#deferred(target, "push_not_confirmed");
+    return {
+      headSha: current === prior.expected ? prior.expected : null,
+      filesChanged: [],
+      resetHead: prior.base,
+      resetSource: "reset",
+      unpushedSha: prior.candidate,
+      consume: false,
+    };
+  }
+
+  /** Checkpoints are dropped only after the terminal transaction commits, with durable retry. */
   async cleanupReleasedSession(id: string): Promise<void> {
     const { board, git } = this.#deps;
     const row = board.getSession(id);
     if (row === undefined || row.finalizedAt === null || !row.writes) return;
-    const target = this.#target(id);
+    const issue = board.getIssue(row.issueId);
+    if (issue === undefined) return;
     try {
-      const finish = board.beginFinish(id, "error");
-      const plan = Plan.safeParse(finish.plan);
-      if (plan.success && plan.data.resetHead !== null) {
-        await git.drop(target.project.id, target.reset);
+      if (board.getFinish(id)?.checkpointsPending) {
+        await git.drop(issue.projectId, `refs/cow/reset/${id}`);
+        await git.drop(issue.projectId, `refs/cow/candidate/${id}`);
+        board.updateFinish(id, { checkpointsPending: false });
       }
-      await this.cleanupClosed(target.issue.id);
+      await this.cleanupClosed(issue.id);
     } catch {
-      this.#event(target, "session.cleanup_pending", {});
+      try {
+        this.#eventForSession(row, "session.cleanup_pending", {});
+      } catch {
+        console.error("Could not record pending Worker checkpoint cleanup.");
+      }
     }
+  }
+
+  #deferred(target: Target, reason: "push_not_confirmed" | "model_failed"): void {
+    this.#event(target, "session.push_deferred", { ref: target.unpushed, reason });
+    this.#activity(target, "push_deferred", [
+      target.unpushed,
+      reason === "model_failed"
+        ? "The model reported failure; checked work was retained without a push."
+        : "The host did not confirm the push.",
+    ]);
   }
 
   async #plan(
@@ -363,7 +489,8 @@ export class WorkerFinalizer {
   ): Promise<Plan> {
     const { board, workspace, git } = this.#deps;
     const repairs = this.#deps.repairAttempts ?? 2;
-    const canRepair = progress.outcome === "done" && control.repair !== undefined;
+    const canRepair =
+      !progress.retainOnly && progress.outcome === "done" && control.repair !== undefined;
     let repairCount = 0;
     let rejectedPreviously = progress.rejected;
     while (true) {
@@ -402,7 +529,7 @@ export class WorkerFinalizer {
       }
       if (state.head === base && !rejectedPreviously) {
         return {
-          headSha: remote,
+          headSha: progress.retainOnly ? null : remote,
           filesChanged: [],
           resetHead: null,
           unpushedSha: null,
@@ -460,32 +587,43 @@ export class WorkerFinalizer {
           let pushed = false;
           let recovery: string | null = null;
           if (accepted !== base) {
-            board.updateFinish(target.row.id, {
-              proposal: { base, expected: remote, candidate: accepted },
-            });
-            pushed = await this.#push(target, quarantine, remote, accepted, control.signal);
-            control.signal?.throwIfAborted();
-            if (!pushed) {
+            if (!progress.retainOnly) {
+              const repository = this.#deps.repo.repositoryIdentity?.(target.repo);
+              quarantine.validatePush(target.project, repository);
+              await quarantine.keep(target.candidate, accepted);
+              control.signal?.throwIfAborted();
               await quarantine.keep(target.reset, base);
-              await quarantine.keep(target.unpushed, accepted);
-              recovery = accepted;
-              this.#event(target, "session.push_deferred", {
-                ref: target.unpushed,
-                reason: "push_not_confirmed",
+              control.signal?.throwIfAborted();
+              board.updateFinish(target.row.id, {
+                proposal: {
+                  base,
+                  expected: remote,
+                  candidate: accepted,
+                  checkedFiles: changed,
+                  rebuild: rejectedPreviously,
+                },
               });
-              this.#activity(target, "push_deferred", [
-                target.unpushed,
-                "The host did not confirm the push.",
-              ]);
+              pushed = await this.#push(target, quarantine, remote, accepted, control.signal);
+              control.signal?.throwIfAborted();
+            } else {
+              await quarantine.keep(target.reset, base);
+              control.signal?.throwIfAborted();
             }
+            if (!pushed) {
+              await quarantine.keep(target.unpushed, accepted);
+              control.signal?.throwIfAborted();
+              recovery = accepted;
+              this.#deferred(target, progress.retainOnly ? "model_failed" : "push_not_confirmed");
+            }
+          } else if (rejectedPreviously) {
+            await quarantine.keep(target.reset, base);
           }
-          const resetHead = pushed ? accepted : base;
           const restore = rejectedPreviously || (accepted !== base && !pushed);
-          if (restore && recovery === null) await quarantine.keep(target.reset, resetHead);
           return {
-            headSha: pushed ? accepted : remote,
+            headSha: pushed ? accepted : progress.retainOnly ? null : remote,
             filesChanged: pushed ? changed : [],
-            resetHead: restore ? resetHead : null,
+            resetHead: restore ? (pushed ? accepted : base) : null,
+            ...(restore ? { resetSource: pushed ? "candidate" : "reset" } : {}),
             unpushedSha: recovery,
             consume: pushed,
           };
@@ -504,7 +642,12 @@ export class WorkerFinalizer {
   ): { rule: string; files: string[] } | undefined {
     const { board } = this.#deps;
     const pathScope = issuePaths(target.issue);
-    if (!checkSecrets(commit.message).ok) return { rule: "secret", files: [] };
+    if (!checkSecrets(commit.raw).ok || !checkSecrets(commit.message).ok) {
+      return { rule: "secret", files: [] };
+    }
+    if (commit.oversizedPath !== undefined) {
+      return { rule: "blob_limit", files: [redactSecrets(commit.oversizedPath).text] };
+    }
     if (
       !boundaryResult(board, target.project, commit.message, "commit_message").ok ||
       !boundaryResult(board, target.project, target.branch, "branch_name").ok
@@ -541,7 +684,13 @@ export class WorkerFinalizer {
         signal?.throwIfAborted();
         if (actual === sha) return true;
         if (actual === expected) {
-          await quarantine.push(target.project, target.branch, sha);
+          await quarantine.push(
+            target.project,
+            target.branch,
+            sha,
+            expected,
+            repo.repositoryIdentity?.(target.repo),
+          );
           signal?.throwIfAborted();
           if ((await repo.branchHead(target.repo, target.branch)) === sha) return true;
         }
@@ -621,6 +770,7 @@ export class WorkerFinalizer {
       branch: row.branch,
       unpushed: `refs/cow/unpushed/${id}`,
       reset: `refs/cow/reset/${id}`,
+      candidate: `refs/cow/candidate/${id}`,
     };
   }
 

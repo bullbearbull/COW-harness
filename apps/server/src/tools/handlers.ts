@@ -825,17 +825,18 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const row = project(call);
       const repo = projectRepo(row, input.repo);
-      const issue = ownIssue(input.issueId, call);
+      ownIssue(input.issueId, call);
       const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
       assertProjectBase(row, status.baseRef);
-      if (input.relation === "closes" && issue.branch !== status.headRef) {
-        throw new ToolFailure(
-          "forbidden",
-          "Only the pull request for the issue's paired branch may close it.",
-        );
-      }
       const change = { ...meta(call), projectId: row.id };
       return log.transaction(() => {
+        const issue = ownIssue(input.issueId, call);
+        if (input.relation === "closes" && issue.branch !== status.headRef) {
+          throw new ToolFailure(
+            "forbidden",
+            "Only the pull request for the issue's paired branch may close it.",
+          );
+        }
         const linked = board.linkPull(
           {
             issueId: issue.id,

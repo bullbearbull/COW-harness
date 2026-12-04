@@ -47,7 +47,14 @@ export interface PullRequestStatus {
   }[];
 }
 
+export interface RepositoryIdentity {
+  host: string;
+  name: string;
+}
+
 export interface RepoHost {
+  /** The hosting service behind branch queries, not an address selected by an agent. */
+  repositoryIdentity?(repo: string): RepositoryIdentity | undefined;
   openPullRequest(input: {
     repo: string;
     head: string;

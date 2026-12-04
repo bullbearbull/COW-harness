@@ -9,4 +9,10 @@ export {
   validateRepo,
   validateSha,
 } from "./names.js";
-export type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";
+export type {
+  BranchComparison,
+  PullRequestOpened,
+  PullRequestStatus,
+  RepoHost,
+  RepositoryIdentity,
+} from "./types.js";

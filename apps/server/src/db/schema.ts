@@ -318,6 +318,8 @@ export const workerFinish = sqliteTable("worker_finish", {
   plan: text("plan", { mode: "json" }).$type<Record<string, unknown>>(),
   proposal: text("proposal", { mode: "json" }).$type<Record<string, unknown>>(),
   consumed: text("consumed", { mode: "json" }).$type<string[]>().notNull(),
+  retainOnly: integer("retain_only", { mode: "boolean" }).notNull().default(false),
+  checkpointsPending: integer("checkpoints_pending", { mode: "boolean" }).notNull().default(false),
 });
 
 export const issueUnpushed = sqliteTable("issue_unpushed", {

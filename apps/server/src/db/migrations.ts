@@ -349,6 +349,12 @@ CREATE TABLE issue_unpushed (
   sha TEXT NOT NULL
 );
   `,
+  `
+ALTER TABLE worker_finish ADD COLUMN retain_only INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE worker_finish ADD COLUMN checkpoints_pending INTEGER NOT NULL DEFAULT 0;
+UPDATE worker_finish SET checkpoints_pending = 1
+  WHERE session_id IN (SELECT id FROM agent_session WHERE finalized_at IS NOT NULL);
+`,
 ];
 
 /** Runs the migrations that have not run yet, each in its own transaction. */

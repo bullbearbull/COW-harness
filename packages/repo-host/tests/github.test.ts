@@ -28,6 +28,21 @@ function commitRef(sha: string, type = "commit"): Response {
 
 const merge = { repo: REPO, pr: 5, headSha: HEAD, method: "squash" } as const;
 
+it("identifies the repository host from the configured API, not a project push URL", () => {
+  expect(new GitHubRepoHost({ token: "fixture" }).repositoryIdentity("acme/app")).toEqual({
+    host: "github.com",
+    name: "acme/app",
+  });
+  const enterprise = new GitHubRepoHost({
+    token: "fixture",
+    apiUrl: "https://git.example.test:8443/api/v3",
+  });
+  expect(enterprise.repositoryIdentity("acme/app")).toEqual({
+    host: "git.example.test:8443",
+    name: "acme/app",
+  });
+});
+
 describe("GitHub repo host", () => {
   it("opens a pull request and sends guarded request options", async () => {
     const { adapter, fetch } = host(

@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
 import { unconnectedRepo, unconnectedWorkers, type WorkerStart } from "../src/ports.js";
+import { readWorkerResult } from "../src/workers/context.js";
 import { RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
+import { inputSummary } from "../src/workers/records.js";
 import type { WorkerToolName } from "../src/workers/tools.js";
 import {
   unconnectedWorkspace,
@@ -562,13 +564,24 @@ describe("BuiltinWorkers", () => {
     },
   );
 
-  it("accepts a valid last step without making a continuation request for queued prompts", async () => {
+  it("accepts a valid last step but refuses new prompts it would have to discard", async () => {
     const blocker = gate();
     const model = deferredModel(blocker.waiting);
     const f = fixture(model, { spec: { limits: { ...testRole("worker").limits, maxSteps: 1 } } });
     await f.start();
     await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
-    await f.workers.prompt(f.row.id, "Please mention the main result.");
+    await expect(
+      f.workers.prompt(f.row.id, "Please mention the main result."),
+    ).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(
+      f
+        .activities()
+        .some(
+          (record) => record.type === "prompt" && record.body === "Please mention the main result.",
+        ),
+    ).toBe(false);
     blocker.open();
     await f.until("complete");
     expect(model.doGenerateCalls).toHaveLength(1);
@@ -604,8 +617,39 @@ describe("BuiltinWorkers", () => {
     expect(f.workspace.order).toEqual(["discard:pending", "discard:checkout"]);
     expect(f.workspace.preparedCheckout).toBe(false);
     expect(f.matching("session.canceled")).toHaveLength(1);
+    expect(f.matching("session.prepare_discarded").map(({ payload }) => payload)).toEqual([
+      expect.objectContaining({ sessionId: f.row.id, outcome: "canceled", late: true }),
+    ]);
     expect(f.rowNow()?.finalizedAt).toBeNull();
     expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it("records a confirmed late discard even when that discard finishes after the cleanup deadline", async () => {
+    vi.useFakeTimers();
+    const prep = gate();
+    const settlingDiscard = gate();
+    const f = fixture(scriptedModel([{ text: DONE }]).model, { prepareCleanupMs: 15 });
+    f.workspace.waitPreparation = prep.waiting;
+    const discard = f.workspace.discardPreparation.bind(f.workspace);
+    let calls = 0;
+    f.workspace.discardPreparation = async () => {
+      if (++calls > 1) await settlingDiscard.waiting;
+      await discard();
+    };
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const canceled = expect(f.workers.cancel(f.row.id, "Cancel fixture.")).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    await canceled;
+    prep.open();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.matching("session.prepare_discarded")).toHaveLength(0);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    settlingDiscard.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.matching("session.prepare_discarded")[0]?.payload).toMatchObject({ late: true });
   });
 
   it("only finalizes a canceled preparation after cooperative workspace cleanup", async () => {
@@ -932,6 +976,70 @@ describe("BuiltinWorkers", () => {
     blocker.open();
     await vi.advanceTimersByTimeAsync(0);
     expect(f.state()).toBe("complete");
+  });
+
+  it("isolates a timer audit failure and still completes the Worker", async () => {
+    vi.useFakeTimers();
+    const slow = gate();
+    const f = fixture(deferredModel(slow.waiting), { firstActivityMs: 15 });
+    const append = f.engine.log.append.bind(f.engine.log);
+    vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
+      if (event.type === "session.unresponsive") throw new Error("Fixture audit sink unavailable.");
+      return append(event);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await f.start();
+    await vi.advanceTimersByTimeAsync(15);
+    expect(log).toHaveBeenCalledWith("Could not record that a Worker is unresponsive.");
+    expect(f.state()).toBe("pending");
+    slow.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.state()).toBe("complete");
+  });
+
+  it("treats a failed model result as an error without requesting a repair", async () => {
+    const finalize = vi.fn<SessionFinalizer["finalize"]>(async () => undefined);
+    const f = fixture(
+      scriptedModel([{ text: JSON.stringify({ status: "failed", summary: "Could not finish." }) }])
+        .model,
+      { finalizer: { finalize } },
+    );
+    await f.start();
+    await f.until("error");
+    expect(finalize).toHaveBeenCalledWith(
+      f.row.id,
+      "error",
+      expect.objectContaining({ retainOnly: true }),
+    );
+    expect(finalize.mock.calls[0]?.[2]?.repair).toBeUndefined();
+    expect(f.activities().at(-1)).toMatchObject({ type: "error", body: "Could not finish." });
+  });
+
+  it("never serializes unknown file tool inputs or file contents into action parameters", () => {
+    for (const tool of ["write_file", "edit_file"]) {
+      expect(inputSummary(tool, { path: "src/fixture.ts", content: "not for the audit" })).toBe(
+        '{"path":"src/fixture.ts"}',
+      );
+      for (const input of [
+        "not for the audit",
+        null,
+        [{ path: "src/fixture.ts" }],
+        { path: { nested: "not for the audit" }, content: "not for the audit" },
+      ]) {
+        expect(inputSummary(tool, input)).toBe("Invalid file input.");
+      }
+    }
+  });
+
+  it("accepts one prose-wrapped result but never extracts a result from a JSON document", () => {
+    expect(readWorkerResult(`[${DONE}]`, true)).toBeUndefined();
+    expect(readWorkerResult(`{"nested":${DONE}}`, true)).toBeUndefined();
+    expect(readWorkerResult(`Result follows: ${DONE} End.`, true)).toMatchObject({
+      status: "done",
+    });
+    expect(
+      readWorkerResult(`${DONE} and {"status":"done","summary":"Another."}`, true),
+    ).toBeUndefined();
   });
 
   it("records session and issue references, and uses the session model and effort", async () => {

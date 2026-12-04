@@ -68,7 +68,7 @@ interface WorkerDeps {
 
 type Outcome =
   | { kind: "done"; result: WorkerResult }
-  | { kind: "error"; message: string }
+  | { kind: "error"; message: string; retainOnly?: true }
   | { kind: "canceled"; reason: string };
 
 type ActivityBody<T = Activity> = T extends Activity
@@ -123,6 +123,7 @@ interface Runtime {
   firstTimer?: ReturnType<typeof setTimeout>;
   canceled: string | undefined;
   closing: boolean;
+  acceptingPrompts: boolean;
   repairing: boolean;
 }
 
@@ -167,6 +168,7 @@ export class BuiltinWorkers implements WorkerGateway {
       inWorkspaceCall: false,
       canceled: undefined,
       closing: false,
+      acceptingPrompts: true,
       repairing: false,
     };
     this.#waitingPrompts.delete(row.id);
@@ -179,7 +181,12 @@ export class BuiltinWorkers implements WorkerGateway {
     const row = board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
     const session = this.#runs.get(sessionId);
-    if (CLOSED.has(row.state) || session?.closing || session?.canceled !== undefined) {
+    if (
+      CLOSED.has(row.state) ||
+      session?.closing ||
+      session?.acceptingPrompts === false ||
+      session?.canceled !== undefined
+    ) {
       throw new ToolFailure("conflict", "The Worker session is closed.");
     }
     if (text.trim().length === 0) {
@@ -359,6 +366,7 @@ export class BuiltinWorkers implements WorkerGateway {
       const result = await this.#generate(session, spec, settings, available, signal, checkTime);
       checkTime();
       if (result.status === "needs_input") {
+        session.acceptingPrompts = true;
         this.#emit(
           session,
           {
@@ -369,8 +377,12 @@ export class BuiltinWorkers implements WorkerGateway {
         );
         return;
       }
-      outcome = { kind: "done", result };
+      outcome =
+        result.status === "failed"
+          ? { kind: "error", message: result.summary, retainOnly: true }
+          : { kind: "done", result };
     } catch (error) {
+      session.acceptingPrompts = false;
       outcome =
         session.canceled === undefined
           ? {
@@ -432,7 +444,9 @@ export class BuiltinWorkers implements WorkerGateway {
     // Normalize a synchronous adapter exception to the same preparation path.
     let preparing: Promise<{ head: string }>;
     try {
-      preparing = this.#deps.workspace.prepare(input, signal);
+      preparing = this.#deps.board.withWorkspacePreparation(session.issue.id, () =>
+        this.#deps.workspace.prepare(input, signal),
+      );
     } catch (error) {
       preparing = Promise.reject(error);
     }
@@ -450,10 +464,14 @@ export class BuiltinWorkers implements WorkerGateway {
     }
   }
 
-  async #discardPreparation(session: Runtime, preparation: Preparation): Promise<void> {
+  async #discardPreparation(
+    session: Runtime,
+    preparation: Preparation,
+    outcome: Outcome["kind"],
+  ): Promise<void> {
     const discard = () => this.#deps.workspace.discardPreparation(session.row.id);
     const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
-    let postSettlementStarted = false;
+    let postSettlement: Promise<void> | undefined;
     try {
       await withCleanupDeadline(
         this.#deps.limits?.prepareCleanupMs ?? CLEANUP_MS,
@@ -464,26 +482,21 @@ export class BuiltinWorkers implements WorkerGateway {
             await abortable(preparation.done, signal);
           }
           signal.throwIfAborted();
-          postSettlementStarted = true;
-          await abortable(discard(), signal);
+          postSettlement = discard();
+          await abortable(postSettlement, signal);
         },
       );
     } catch (error) {
-      if (!postSettlementStarted) {
-        // The old prepare may still create workspace artifacts after the bounded
-        // cancellation ends. Discard this preparation again after it settles.
-        void preparation.done
-          .then(() =>
-            withCleanupDeadline(
-              this.#deps.limits?.prepareCleanupMs ?? CLEANUP_MS,
-              timeout,
-              (signal) => abortable(discard(), signal),
-            ),
-          )
-          .catch(() => {
-            console.error("Could not discard a late Worker preparation.");
-          });
-      }
+      // A late discard can confirm cleanup only after the old preparation has
+      // settled. The runner contract permits it to overlap an earlier discard.
+      // The foreground deadline remains bounded; this observer can still
+      // record the exact call's eventual success without blocking the Worker.
+      const confirmation = postSettlement ?? preparation.done.then(discard);
+      void confirmation
+        .then(() => this.#event(session, "session.prepare_discarded", { outcome, late: true }))
+        .catch(() => {
+          console.error("Could not confirm a late Worker preparation discard.");
+        });
       throw error;
     }
   }
@@ -520,8 +533,13 @@ export class BuiltinWorkers implements WorkerGateway {
     let correcting = false;
     session.firstTimer = setTimeout(() => {
       session.firstTimer = undefined;
-      if (!signal.aborted && (!session.closing || session.repairing))
-        this.#event(session, "session.unresponsive", {});
+      if (!signal.aborted && (!session.closing || session.repairing)) {
+        try {
+          this.#event(session, "session.unresponsive", {});
+        } catch {
+          console.error("Could not record that a Worker is unresponsive.");
+        }
+      }
     }, this.#deps.limits?.firstActivityMs ?? 10_000);
     while (true) {
       checkTime();
@@ -564,6 +582,9 @@ export class BuiltinWorkers implements WorkerGateway {
               checkTime();
               if (remaining === 0) throw stepLimit();
               remaining--;
+              // The last step includes everything previously accepted. Refuse
+              // new prompts until a further turn is known to be possible.
+              if (remaining === 0) session.acceptingPrompts = false;
               lastRequest = this.#rewriteDenied(
                 [...(stepNumber === 0 ? conversation : messages), ...session.prompts.splice(0)],
                 session.denied,
@@ -597,7 +618,10 @@ export class BuiltinWorkers implements WorkerGateway {
         );
       }
       const result = readWorkerResult(step.text, spec.writesBranch);
-      if (result !== undefined && (session.prompts.length === 0 || remaining === 0)) return result;
+      if (result !== undefined && session.prompts.length === 0) {
+        if (result.status !== "needs_input") session.acceptingPrompts = false;
+        return result;
+      }
       if (remaining === 0) throw stepLimit();
       if (session.prompts.length > 0) {
         correcting = false;
@@ -787,7 +811,7 @@ export class BuiltinWorkers implements WorkerGateway {
       // The runner is the only authority on whether processes stopped. Never
       // advance a failed stop into branch finalization or release.
       if (abandoned !== undefined) {
-        await this.#discardPreparation(session, abandoned);
+        await this.#discardPreparation(session, abandoned, outcome.kind);
         this.#event(session, "session.prepare_discarded", { outcome: outcome.kind });
       } else {
         await this.#stopWorkspace(session);
@@ -821,6 +845,9 @@ export class BuiltinWorkers implements WorkerGateway {
                 finalizer.finalize(session.row.id, outcome.kind, {
                   signal,
                   deferRelease: true,
+                  ...(outcome.kind === "error" && outcome.retainOnly === true
+                    ? { retainOnly: true }
+                    : {}),
                   ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
                   ...(outcome.kind === "done"
                     ? { repair: (instruction) => this.#repair(session, instruction, signal) }
@@ -942,6 +969,7 @@ export class BuiltinWorkers implements WorkerGateway {
                 ...(verified.unpushedRef === undefined
                   ? {}
                   : { unpushedRef: verified.unpushedRef }),
+                ...(verified.remoteConflict ? { remoteConflict: true } : {}),
               },
         );
       }
@@ -967,6 +995,9 @@ export class BuiltinWorkers implements WorkerGateway {
         const risks = [
           ...(result.risks ?? []),
           ...(verified?.rejected ? ["At least one commit was rejected during checks."] : []),
+          ...(verified?.remoteConflict
+            ? ["The remote branch moved after its verified update."]
+            : []),
           ...(verified?.unpushedRef
             ? ["Checked changes are retained locally; the push was not confirmed."]
             : []),

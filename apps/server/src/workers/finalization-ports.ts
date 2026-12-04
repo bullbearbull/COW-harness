@@ -1,3 +1,4 @@
+import type { RepositoryIdentity } from "../../../../packages/repo-host/src/types.js";
 import type { ProjectRow } from "../board.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { WorkerWorkspace } from "./workspace.js";
@@ -28,6 +29,8 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
 export interface CommitScan {
   sha: string;
   message: string;
+  raw: string;
+  oversizedPath?: string;
   descendsFromBase: boolean;
   files: { path: string; contents: string[] }[];
 }
@@ -36,8 +39,15 @@ export interface Quarantine {
   commits(): Promise<string[]>;
   scan(sha: string): Promise<CommitScan>;
   files(from: string, to: string): Promise<string[]>;
-  /** Only publish an exact checked SHA to the project's own branch. */
-  push(project: ProjectRow, branch: string, sha: string): Promise<void>;
+  validatePush(project: ProjectRow, repository: RepositoryIdentity | undefined): void;
+  /** Publish only the checked SHA and only as a fast-forward from exactly the observed remote. */
+  push(
+    project: ProjectRow,
+    branch: string,
+    sha: string,
+    expected: string | null,
+    repository: RepositoryIdentity | undefined,
+  ): Promise<void>;
   /** Bundle reachable checked objects into an engine-only durable ref. */
   keep(ref: string, sha: string): Promise<void>;
   close(): Promise<void>;
@@ -55,6 +65,8 @@ export interface FinalizationGit {
   retained(projectId: string, ref: string): Promise<string | null>;
   seed(projectId: string, ref: string, sha: string): Promise<Uint8Array>;
   drop(projectId: string, ref: string): Promise<void>;
+  isAncestor(projectId: string, ancestor: string, descendant: string): Promise<boolean>;
+  retainCheckpoint(projectId: string, source: string, target: string, sha: string): Promise<void>;
   purge?(sessionId: string): Promise<void>;
 }
 
@@ -63,6 +75,7 @@ export interface FinishResult {
   headSha: string | null;
   filesChanged: string[];
   rejected?: boolean;
+  remoteConflict?: boolean;
   unpushedRef?: string;
 }
 
@@ -71,6 +84,8 @@ export interface FinishControl {
   signal?: AbortSignal;
   /** The coordinating Worker releases the branch in its terminal transaction. */
   deferRelease?: boolean;
+  /** An explicit failed model result may keep checked work, but not publish it. */
+  retainOnly?: boolean;
   /** The bounded prepare never completed and its owned artifacts were confirmed discarded. */
   preparationDiscarded?: boolean;
   repair?(instruction: string): Promise<void>;

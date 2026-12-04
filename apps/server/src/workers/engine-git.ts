@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { RepositoryIdentity } from "../../../../packages/repo-host/src/types.js";
 import type { ProjectRow } from "../board.js";
 import { projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
@@ -13,7 +14,7 @@ const exec = promisify(execFile);
 const HASH = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const SESSION = /^ses_[\da-z]{26}$/iu;
 const PROJECT = /^prj_[\da-z]{26}$/iu;
-const REF = /^refs\/cow\/(?:reset|unpushed)\/ses_[\da-z]{26}$/iu;
+const REF = /^refs\/cow\/(?:candidate|reset|unpushed)\/ses_[\da-z]{26}$/iu;
 const MAX_BUNDLE = 64 * 1024 * 1024;
 const MAX_BLOB = 4 * 1024 * 1024;
 const MAX_COMMITS = 2_000;
@@ -29,7 +30,10 @@ export interface EngineGitOptions {
 }
 
 /** Only the configured repository address can be handed to a network transport. */
-export function trustedRemote(project: ProjectRow): URL {
+export function trustedRemote(
+  project: ProjectRow,
+  repository: RepositoryIdentity | undefined,
+): URL {
   const repo = projectRepo(project);
   const target = projectSettings(project).repoUrl;
   let url: URL;
@@ -45,6 +49,9 @@ export function trustedRemote(project: ProjectRow): URL {
   if (
     (url.protocol !== "https:" && url.protocol !== "ssh:") ||
     !url.hostname ||
+    repository === undefined ||
+    repository.name !== repo ||
+    repository.host.toLowerCase() !== url.host ||
     !validUser ||
     url.password ||
     url.search ||
@@ -283,14 +290,27 @@ export class EngineGit implements FinalizationGit {
           .split("\0")
           .filter(Boolean);
       },
-      push: async (project, expectedBranch, hash) => {
+      validatePush: (project, repository) => {
+        trustedRemote(project, repository);
+      },
+      push: async (project, expectedBranch, hash, expected, repository) => {
         if (project.id !== input.projectId || branchRef(expectedBranch) !== branch) {
           throw new ToolFailure(
             "forbidden",
             "The push does not belong to the quarantined project and branch.",
           );
         }
-        const url = trustedRemote(project);
+        const url = trustedRemote(project, repository);
+        const candidate = sha(hash);
+        const observed = expected === null ? "" : sha(expected);
+        if (
+          observed &&
+          (await this.#run(dir, ["merge-base", "--is-ancestor", observed, candidate], {
+            allowFailure: true,
+          })) === null
+        ) {
+          throw new ToolFailure("conflict", "The checked Git update is not a fast-forward.");
+        }
         const origin = `${url.protocol}//${url.host}`;
         const credential =
           url.protocol === "https:"
@@ -303,9 +323,10 @@ export class EngineGit implements FinalizationGit {
             "--no-verify",
             "--no-follow-tags",
             "--porcelain",
+            `--force-with-lease=${branch}:${observed}`,
             "--",
             url.href,
-            `${sha(hash)}:${branch}`,
+            `${candidate}:${branch}`,
           ],
           {
             remote: true,
@@ -352,6 +373,7 @@ export class EngineGit implements FinalizationGit {
           "--",
         ])
       )?.toString() ?? "";
+    const raw = (await this.#run(dir, ["cat-file", "commit", commit]))?.toString("utf8") ?? "";
     const out = await this.#run(dir, [
       "diff-tree",
       "--no-commit-id",
@@ -369,6 +391,7 @@ export class EngineGit implements FinalizationGit {
     const files = new Map<string, Set<string>>();
     const blobs = new Map<string, string>();
     let bytes = 0;
+    let oversizedPath: string | undefined;
     for (let i = 0; i < records.length - 1; i += 2) {
       const header = /^:(\d+) (\d+) ([a-f0-9]+) ([a-f0-9]+) [A-Z]$/u.exec(records[i] ?? "");
       const name = records[i + 1];
@@ -380,10 +403,17 @@ export class EngineGit implements FinalizationGit {
       if (target === undefined || header[2] === "160000" || /^0+$/u.test(target)) continue;
       sha(target);
       if (!blobs.has(target)) {
+        const reported = (await this.#run(dir, ["cat-file", "-s", target]))?.toString().trim();
+        if (reported === undefined || !/^\d+$/.test(reported)) {
+          throw new ToolFailure("upstream", "Git did not report the changed blob size.", true);
+        }
+        const size = Number(reported);
+        bytes += size;
+        if (size > MAX_BLOB || bytes > 16 * 1024 * 1024) {
+          oversizedPath = name;
+          break;
+        }
         const buffer = await this.#run(dir, ["cat-file", "blob", target], { maxBuffer: MAX_BLOB });
-        bytes += buffer?.length ?? 0;
-        if (bytes > 16 * 1024 * 1024)
-          throw new ToolFailure("limit", "The commit contents exceed the verification limit.");
         blobs.set(target, buffer?.toString("utf8") ?? "");
       }
       const text = blobs.get(target);
@@ -392,6 +422,8 @@ export class EngineGit implements FinalizationGit {
     return {
       sha: commit,
       message,
+      raw,
+      ...(oversizedPath === undefined ? {} : { oversizedPath }),
       descendsFromBase:
         (await this.#run(dir, ["merge-base", "--is-ancestor", from, commit], {
           allowFailure: true,
@@ -441,6 +473,38 @@ export class EngineGit implements FinalizationGit {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  }
+
+  async retainCheckpoint(
+    project: string,
+    source: string,
+    target: string,
+    expected: string,
+  ): Promise<void> {
+    if ((await this.retained(project, source)) !== sha(expected)) {
+      throw new ToolFailure("conflict", "The checked Git recovery checkpoint is unavailable.");
+    }
+    const existing = await this.retained(project, target);
+    if (existing === expected) return;
+    if (existing !== null) {
+      throw new ToolFailure("conflict", "The retained Git ref does not match its checkpoint.");
+    }
+    await this.#run(this.#vault(project), [
+      "update-ref",
+      ref(target),
+      expected,
+      "0".repeat(expected.length),
+    ]);
+  }
+
+  async isAncestor(project: string, ancestor: string, descendant: string): Promise<boolean> {
+    return (
+      (await this.#run(
+        this.#vault(project),
+        ["merge-base", "--is-ancestor", sha(ancestor), sha(descendant)],
+        { allowFailure: true },
+      )) !== null
+    );
   }
 
   async drop(project: string, reference: string): Promise<void> {

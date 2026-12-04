@@ -107,7 +107,7 @@ describe("database", () => {
       expect(() => sqlite.prepare("SELECT * FROM worker_finish")).toThrow(/no such table/);
 
       migrate(sqlite);
-      expect(sqlite.pragma("user_version", { simple: true })).toBe(boardVersion + 1);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
       expect(sqlite.prepare("SELECT title, team_id FROM issue").get()).toEqual({
         title: "Kept issue",
         team_id: "team",
@@ -123,6 +123,36 @@ describe("database", () => {
       expect(sqlite.prepare("SELECT count(*) FROM issue_unpushed").pluck().get()).toBe(0);
       expect(sqlite.pragma("foreign_key_check")).toEqual([]);
       expect(() => migrate(sqlite)).not.toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("backfills cleanup jobs for finalized feature databases without scheduling open sessions", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma("foreign_keys = OFF");
+      for (const sql of MIGRATIONS.slice(0, 5)) sqlite.exec(sql);
+      sqlite.pragma("user_version = 5");
+      sqlite.exec(`
+        INSERT INTO agent_session
+          (id, issue_id, worker_id, trigger, state, writes, created_at, updated_at, finalized_at)
+        VALUES
+          ('released', 'issue', 'worker', 'worker_call', 'complete', 1, 'created', 'changed', 'released'),
+          ('held', 'issue', 'worker', 'worker_call', 'active', 1, 'created', 'changed', NULL);
+        INSERT INTO worker_finish (session_id, outcome) VALUES ('released', 'done'), ('held', 'error');
+      `);
+      migrate(sqlite);
+      expect(
+        sqlite
+          .prepare(
+            "SELECT session_id, retain_only, checkpoints_pending FROM worker_finish ORDER BY session_id",
+          )
+          .all(),
+      ).toEqual([
+        { session_id: "held", retain_only: 0, checkpoints_pending: 0 },
+        { session_id: "released", retain_only: 0, checkpoints_pending: 1 },
+      ]);
     } finally {
       sqlite.close();
     }

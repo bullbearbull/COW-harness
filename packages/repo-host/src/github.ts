@@ -1,6 +1,12 @@
 import { RepoHostError } from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
-import type { BranchComparison, PullRequestOpened, PullRequestStatus, RepoHost } from "./types.js";
+import type {
+  BranchComparison,
+  PullRequestOpened,
+  PullRequestStatus,
+  RepoHost,
+  RepositoryIdentity,
+} from "./types.js";
 
 export interface GitHubOptions {
   token: string;
@@ -92,6 +98,21 @@ export class GitHubRepoHost implements RepoHost {
     this.apiVersion = options.apiVersion ?? "2022-11-28";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.fetcher = options.fetch ?? globalThis.fetch;
+  }
+
+  repositoryIdentity(repo: string): RepositoryIdentity {
+    validateRepo(repo);
+    const api = new URL(this.apiUrl);
+    if (api.protocol !== "https:" || api.username || api.password) {
+      throw new RepoHostError(
+        "forbidden",
+        "The GitHub API host is not verified for Git publication.",
+      );
+    }
+    return {
+      host: api.host === "api.github.com" ? "github.com" : api.host,
+      name: repo,
+    };
   }
 
   private detail(value: unknown, privateFields: string[] = []): string {
