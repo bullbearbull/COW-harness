@@ -141,8 +141,8 @@ it.runIf(process.platform === "linux")(
 
 it("starts empty with a safe warning when the journal is corrupt", async () => {
   const f = await fixture();
-  await f.register();
-  await writeFile(f.journal, "{ corrupted fixture\n");
+  await mkdir(path.dirname(f.journal), { mode: 0o700 });
+  await writeFile(f.journal, "{ corrupted fixture\n", { mode: 0o600 });
   const restarted = f.tracker();
   await restarted.ready;
   expect(f.warn).toHaveBeenCalledWith(expect.stringContaining("could not be read"));
