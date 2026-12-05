@@ -55,6 +55,7 @@ export function useBoardRead<Data>(load: Loader<Data>, revision: number) {
 interface PagingOptions {
   all?: boolean;
   seek?: string;
+  restartOnInvalidCursor?: boolean;
 }
 
 async function readPages<Row extends { id: string }, C extends Cursor>(
@@ -62,40 +63,66 @@ async function readPages<Row extends { id: string }, C extends Cursor>(
   signal: AbortSignal,
   minimum: number,
   seek: string | undefined,
+  restartOnInvalidCursor: boolean,
 ) {
-  const rows = new Map<string, Row>();
-  const cursors = new Set<C>();
-  let cursor: C | null = null;
-  let pages = 0;
-  do {
-    const result = await load(cursor ?? undefined, signal);
-    signal.throwIfAborted();
-    pages++;
-    for (const row of result.rows) rows.set(row.id, row);
-    cursor = result.nextCursor;
-    if (cursor === null) break;
-    if (cursors.has(cursor)) throw new Error("The server repeated a page cursor.");
-    cursors.add(cursor);
-  } while (pages < minimum || (seek !== undefined && !rows.has(seek)));
-  return { rows: [...rows.values()], nextCursor: cursor, pages };
+  // Inbox cursors can expire across server changes. Discard the partial
+  // traversal and retry the requested window just once with fresh cursors.
+  restart: for (;;) {
+    const rows = new Map<string, Row>();
+    const cursors = new Set<C>();
+    let cursor: C | null = null;
+    let pages = 0;
+    do {
+      let result: BoardPage<Row, C>;
+      try {
+        result = await load(cursor ?? undefined, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          restartOnInvalidCursor &&
+          cursor !== null &&
+          error instanceof ApiError &&
+          error.status === 400
+        ) {
+          restartOnInvalidCursor = false;
+          continue restart;
+        }
+        throw error;
+      }
+      signal.throwIfAborted();
+      pages++;
+      for (const row of result.rows) rows.set(row.id, row);
+      cursor = result.nextCursor;
+      if (cursor === null) break;
+      if (cursors.has(cursor)) throw new Error("The server repeated a page cursor.");
+      cursors.add(cursor);
+    } while (pages < minimum || (seek !== undefined && !rows.has(seek)));
+    return { rows: [...rows.values()], nextCursor: cursor, pages };
+  }
 }
 
 /** A refresh reloads as many pages as are visible, using fresh cursor values. */
 export function useBoardPages<Row extends { id: string }, C extends Cursor>(
   loadPage: PageLoader<Row, C>,
   revision: number,
-  { all = false, seek }: PagingOptions = {},
+  { all = false, seek, restartOnInvalidCursor = false }: PagingOptions = {},
 ) {
   const minimum = useRef(1);
   const load = useCallback(
     async (signal: AbortSignal) => {
-      const page = await readPages(loadPage, signal, all ? Infinity : minimum.current, seek);
+      const page = await readPages(
+        loadPage,
+        signal,
+        all ? Infinity : minimum.current,
+        seek,
+        restartOnInvalidCursor,
+      );
       signal.throwIfAborted();
       // Seeking a comment can also expand the visible window before the user presses Load more.
       minimum.current = Math.max(minimum.current, page.pages);
       return page;
     },
-    [all, loadPage, seek],
+    [all, loadPage, seek, restartOnInvalidCursor],
   );
   const read = useBoardRead(load, revision);
   return {
