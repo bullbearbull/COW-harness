@@ -255,6 +255,25 @@ describe("runner configuration", () => {
 });
 
 describe("runner HTTP service", () => {
+  it("surfaces process journal state without changing the read-only health capabilities", async () => {
+    const fixture = await setup();
+    const health = vi.spyOn(fixture.tracker, "journalHealth");
+    health.mockReturnValue({ write: "pending", cleanup: "pending" });
+    await expect(fixture.client.health()).resolves.toMatchObject({
+      ok: true,
+      workspaceGenerations: true,
+      readOnlyDetachedHead: true,
+      processJournal: { write: "pending", cleanup: "pending" },
+    });
+    health.mockReturnValue({ write: "failed", cleanup: "failed" });
+    const response = await fetch(`${fixture.baseUrl}/v1/health`);
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: true,
+      processJournal: { write: "failed", cleanup: "failed" },
+    });
+  });
+
   it("keeps health public and rejects missing or incorrect tokens on other paths", async () => {
     const { baseUrl, token, client } = await setup();
     await expect(client.health()).resolves.toEqual({
@@ -492,6 +511,20 @@ describe("runner HTTP service", () => {
     const record = JSON.parse(await readFile(state, "utf8"));
     // Simulate a failure after pending was persisted but before prepare replied.
     await writeFile(state, `${JSON.stringify({ ...record, prepareComplete: false })}\n`);
+    await expect(
+      fixture.client.call({
+        issueId,
+        sessionId,
+        tool: "run_command",
+        input: { argv: ["node", "--version"] },
+        allow: [{ program: "node" }],
+      }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "conflict",
+        message: expect.stringContaining("Recover the pending preparation or clean up"),
+      },
+    });
     const stop = vi.spyOn(fixture.tracker, "stopWorkspace").mockResolvedValue({
       skippedOutsideWorkspace: 2,
     });

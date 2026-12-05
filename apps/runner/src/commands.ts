@@ -157,7 +157,7 @@ export async function startCommand(
     throw new RunnerError("invalid_input", "The command limits are invalid.");
   }
   const timeout = Math.min(requestedTimeout, 600_000);
-  await ctx.tracker.ready;
+  await ctx.tracker.requireReconciledWorkspace(ctx.worktree);
   const checkAdmission = ctx.tracker.commandAdmission(ctx.sessionId, ctx.worktree);
   const cwd = await resolveWorkspacePath(ctx.worktree, input.cwd ?? ".");
   try {

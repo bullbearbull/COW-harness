@@ -1,12 +1,45 @@
+import { once } from "node:events";
 import { constants } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import path from "node:path";
+import { setTimeout as realDelay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import { createRunnerHandler, RunnerClient, Workspaces } from "../src/index.js";
 import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { temp } from "./fixture.js";
 
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
+const pauseDirectorySync = vi.hoisted(() => ({
+  wait: undefined as (() => Promise<void>) | undefined,
+}));
+const pauseFileSync = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
+
+function latch() {
+  let resolve = () => {};
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
+async function waitForSync(entered: Promise<void>, work: Promise<unknown>) {
+  const stop = new AbortController();
+  try {
+    await Promise.race([
+      entered,
+      work.then(() => {
+        throw new Error("Fixture write finished before the expected sync barrier.");
+      }),
+      realDelay(3_000, undefined, { signal: stop.signal }).then(() => {
+        throw new Error("Fixture did not reach the expected sync barrier.");
+      }),
+    ]);
+  } finally {
+    stop.abort();
+  }
+}
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -24,6 +57,28 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           throw new Error("Fixture directory sync failed.");
         };
       }
+      const waitDirectory = pauseDirectorySync.wait;
+      if (
+        typeof args[1] === "number" &&
+        (args[1] & constants.O_DIRECTORY) !== 0 &&
+        waitDirectory !== undefined
+      ) {
+        pauseDirectorySync.wait = undefined;
+        const sync = fd.sync.bind(fd);
+        fd.sync = async () => {
+          await waitDirectory();
+          await sync();
+        };
+      }
+      const wait = pauseFileSync.wait;
+      if (args[1] === "wx" && wait !== undefined) {
+        pauseFileSync.wait = undefined;
+        const sync = fd.sync.bind(fd);
+        fd.sync = async () => {
+          await wait();
+          await sync();
+        };
+      }
       return fd;
     },
   };
@@ -34,7 +89,16 @@ async function fixture() {
   const session = "ses_fixture";
   const generation = "87654321-4321-4321-8765-876543218765";
   const warn = vi.fn();
-  const open = () => new TrackedProcessJournal(root, "fixture-boot", "fixture-namespace", warn);
+  const open = (writeTimeoutMs?: number, now?: () => number) =>
+    new TrackedProcessJournal(
+      root,
+      "fixture-boot",
+      "fixture-namespace",
+      warn,
+      undefined,
+      writeTimeoutMs,
+      now,
+    );
   const workspace = open().workspace("iss_fixture");
   await mkdir(workspace, { recursive: true });
   let live: LinuxProcess | undefined = {
@@ -50,6 +114,7 @@ async function fixture() {
   let unknown = false;
   let exitOnMarker = false;
   let unmarkedOutside = false;
+  let verifyMarker = false;
   const inspection = {
     table: async () =>
       new Map(
@@ -59,6 +124,7 @@ async function fixture() {
       ),
     readEnvironment: async () => {
       if (unmarkedOutside) return "";
+      if (verifyMarker) return `COW_SESSION=${session}\0COW_WORKSPACE=${workspace}\0`;
       if (exitOnMarker) {
         live = undefined;
         return "COW_SESSION=ses_Other";
@@ -87,7 +153,9 @@ async function fixture() {
     },
   };
   const journal = path.join(root, ".runner-processes", "tracked.json");
-  const tracker = () => new ProcessTracker(inspection, operations, open());
+  const withJournal = (journal: TrackedProcessJournal) =>
+    new ProcessTracker(inspection, operations, journal);
+  const tracker = (writeTimeoutMs?: number) => withJournal(open(writeTimeoutMs));
   const register = async (initial = tracker()) => {
     await initial.ready;
     initial.bindWorkspace(session, workspace);
@@ -97,9 +165,13 @@ async function fixture() {
     return item;
   };
   return {
+    root,
     journal,
     open,
     snapshot: inspection.table,
+    markVerified() {
+      verifyMarker = true;
+    },
     leaveMember(outside = false) {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
@@ -113,6 +185,7 @@ async function fixture() {
     workspace,
     deliver,
     tracker,
+    withJournal,
     register,
     newStart() {
       if (live !== undefined) live = { ...live, start: "9012" };
@@ -180,7 +253,9 @@ it.runIf(process.platform === "linux")(
     expect(liveness).not.toHaveBeenCalled();
     expect(f.deliver).not.toHaveBeenCalled();
     expect(f.warn).toHaveBeenCalledWith(expect.stringContaining("discarded"));
-    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    });
   },
 );
 
@@ -332,7 +407,9 @@ it.runIf(process.platform === "linux")(
     ).resolves.toBeUndefined();
     const again = f.tracker();
     await again.ready;
-    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    });
   },
 );
 
@@ -357,8 +434,8 @@ it("does not queue an unrelated no-op removal behind journal activity", async ()
     await release.promise;
     return "gone" as const;
   });
-  await Promise.race([entered.promise, registration]);
   try {
+    await waitForSync(entered.promise, registration);
     expect(observed).toBe(true);
     await expect(
       Promise.race([
@@ -508,7 +585,7 @@ it.runIf(process.platform === "linux")(
     await expect(tracker.stopWorkspace(f.workspace)).rejects.toMatchObject({
       error: { code: "conflict" },
     });
-    expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(/stopping/);
+    expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(/could not be verified/);
     expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toHaveLength(1);
     f.vanished();
     await expect(tracker.stopWorkspace(f.workspace)).resolves.toEqual({
@@ -543,5 +620,347 @@ it.runIf(process.platform === "linux")(
     await tracker.stopWorkspace(f.workspace);
     expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
     expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "applies the classified startup fences without waiting for a pruned journal write",
+  async () => {
+    const f = await fixture();
+    const original = f.tracker();
+    await f.register(original);
+    const independent = f.open().workspace("iss_independent");
+    await original.beginCommand("ses_retained", f.workspace, null);
+    f.newStart();
+    const entered = latch();
+    const release = latch();
+    pauseFileSync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    let clock = 0;
+    const journal = f.open(5_000, () => clock);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const restarted = f.withJournal(journal);
+    try {
+      await waitForSync(
+        entered.promise,
+        restarted.ready.then(() => journal.afterWritesDrain(async () => {})),
+      );
+      await restarted.ready;
+      expect(restarted.journalHealth()).toEqual({ write: "pending", cleanup: "pending" });
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(
+        restarted.requireStoppedWorkspaceGroups(
+          independent,
+          async () => new Map(),
+          () => false,
+        ),
+      ).resolves.toBeUndefined();
+      await expect(restarted.stopWorkspace(independent)).resolves.toEqual({
+        skippedOutsideWorkspace: 0,
+      });
+      clock = 5_001;
+      await vi.advanceTimersByTimeAsync(clock);
+      expect(restarted.journalHealth()).toEqual({ write: "failed", cleanup: "failed" });
+    } finally {
+      vi.useRealTimers();
+      release.resolve();
+      pauseFileSync.wait = undefined;
+      await vi.waitFor(async () => {
+        expect((await readdir(path.dirname(f.journal))).some((name) => name.endsWith(".tmp"))).toBe(
+          false,
+        );
+      });
+    }
+  },
+);
+
+it("times out stalled writes and never lets a late staged write replace the journal", async () => {
+  const f = await fixture();
+  let clock = 0;
+  const journal = f.open(5_000, () => clock);
+  const entered = latch();
+  const release = latch();
+  const existing = await journal.begin(f.session, f.workspace, null, () => "unknown");
+  pauseFileSync.wait = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const pending = journal.begin("ses_stalled", f.workspace, null, () => "unknown");
+  void pending.catch(() => {});
+  try {
+    await waitForSync(entered.promise, pending);
+    expect(journal.health()).toEqual({ write: "pending", cleanup: "idle" });
+    clock = 5_001;
+    await vi.advanceTimersByTimeAsync(clock);
+    await expect(pending).rejects.toMatchObject({ error: { code: "timeout" } });
+    expect(journal.health()).toEqual({ write: "failed", cleanup: "idle" });
+    await expect(
+      journal.begin("ses_skipped", f.workspace, null, () => "unknown"),
+    ).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+  } finally {
+    vi.useRealTimers();
+    release.resolve();
+    pauseFileSync.wait = undefined;
+    await vi.waitFor(async () => {
+      expect((await readdir(path.dirname(f.journal))).some((name) => name.endsWith(".tmp"))).toBe(
+        false,
+      );
+    });
+  }
+  expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+    expect.objectContaining({ id: existing, session: f.session }),
+  ]);
+  await journal.cancelIntent(existing);
+  expect(journal.health()).toBeUndefined();
+});
+
+it.runIf(process.platform === "linux")(
+  "fences a failed registration on the running runner until its group is confirmed absent",
+  async () => {
+    const f = await fixture();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const recheck = tracker.commandAdmission(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const token = "fixture-token-for-local-runner";
+    const workspaces = new Workspaces({ root: f.root });
+    const server = createServer(createRunnerHandler({ workspaces, tracker, token }));
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Missing fixture port.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      failDirectorySync.remaining = 1;
+      const registration = tracker.track(f.session, 1297023, null, intent);
+      if (registration === undefined) throw new Error("Missing fixture registration.");
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(recheck).toThrow(/could not be verified/);
+      for (const operation of [
+        () => client.reset("iss_fixture", "1".repeat(40)),
+        () => client.discard("iss_fixture"),
+      ]) {
+        await expect(operation()).rejects.toMatchObject({
+          error: { code: "conflict", message: expect.stringContaining("could not be verified") },
+        });
+      }
+      expect(() => tracker.commandAdmission("ses_other", f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(
+        tracker.requireReconciledWorkspace(f.open().workspace("iss_independent")),
+      ).resolves.toBeUndefined();
+      f.vanished();
+      f.leaveMember();
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      f.vanished();
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(() => tracker.commandAdmission("ses_other", f.workspace)).not.toThrow();
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+      expect(f.deliver).not.toHaveBeenCalled();
+    } finally {
+      failDirectorySync.remaining = 0;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "rewrites a never-launched intent after a post-rename deadline and physical drain",
+  async () => {
+    const f = await fixture();
+    let clock = 0;
+    const journal = f.open(5_000, () => clock);
+    const entered = latch();
+    const release = latch();
+    const launch = vi.fn();
+    pauseDirectorySync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const request = journal.begin(f.session, f.workspace, null, () => "unknown").then(launch);
+    void request.catch(() => {});
+    try {
+      await waitForSync(entered.promise, request);
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+        expect.objectContaining({ session: f.session }),
+      ]);
+      clock = 5_001;
+      await vi.advanceTimersByTimeAsync(clock);
+      await expect(request).rejects.toMatchObject({ error: { code: "timeout" } });
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      pauseDirectorySync.wait = undefined;
+      release.resolve();
+    }
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    });
+    await expect(f.tracker().requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+  },
+);
+
+it.runIf(process.platform === "linux").each(["session", "workspace"] as const)(
+  "lets a verified %s stop drain an active failed-start fence",
+  async (scope) => {
+    const f = await fixture();
+    f.markVerified();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    failDirectorySync.remaining = 1;
+    try {
+      const registration = tracker.track(f.session, 1297023, null, intent);
+      if (!registration) throw new Error("Missing fixture registration.");
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      f.deliver.mockImplementation(() => {
+        f.vanished();
+        return true;
+      });
+      await expect(
+        scope === "workspace"
+          ? tracker.stopWorkspace(f.workspace)
+          : tracker.stopAll(f.session, f.workspace, { graceMs: 0 }),
+      ).resolves.toBeDefined();
+      expect(f.deliver.mock.calls).toEqual(
+        expect.arrayContaining([expect.arrayContaining(["SIGTERM"])]),
+      );
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    } finally {
+      failDirectorySync.remaining = 0;
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "does not cancel again after a successful registration consumes the intent",
+  async () => {
+    const f = await fixture();
+    const journal = f.open();
+    const tracker = f.withJournal(journal);
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const cancel = vi
+      .spyOn(journal, "cancelIntent")
+      .mockRejectedValue(new Error("Unexpected requeue."));
+    const registration = tracker.track(f.session, 1297023, null, intent);
+    if (!registration) throw new Error("Missing fixture registration.");
+    await expect(registration.saved).resolves.toBeUndefined();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    expect(() => tracker.commandAdmission(f.session, f.workspace)).not.toThrow();
+  },
+);
+
+it("does not rename after the clock expires when the timer callback has not run", async () => {
+  const f = await fixture();
+  let clock = 0;
+  const journal = f.open(5_000, () => clock);
+  const existing = await journal.begin("ses_existing", f.workspace, null, () => "unknown");
+  const before = await readFile(f.journal, "utf8");
+  const entered = latch();
+  const release = latch();
+  pauseFileSync.wait = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const request = journal.begin(f.session, f.workspace, null, () => "unknown");
+  void request.catch(() => {});
+  try {
+    await waitForSync(entered.promise, request);
+    clock = 5_001; // Only the monotonic time moves; the scheduled timer has not run.
+    release.resolve();
+    await expect(request).rejects.toMatchObject({ error: { code: "timeout" } });
+    expect(await readFile(f.journal, "utf8")).toBe(before);
+  } finally {
+    pauseFileSync.wait = undefined;
+    release.resolve();
+    await vi.waitFor(() => expect(journal.health()).toBeUndefined());
+  }
+  expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+    expect.objectContaining({ id: existing }),
+  ]);
+});
+
+it.runIf(process.platform === "linux")(
+  "reconciles a closed group after its registration write drains without another workspace request",
+  async () => {
+    const f = await fixture();
+    let clock = 0;
+    const journal = f.open(5_000, () => clock);
+    const tracker = f.withJournal(journal);
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    if (intent === undefined) throw new Error("Missing fixture intent.");
+    {
+      const entered = latch();
+      const release = latch();
+      pauseDirectorySync.wait = () => {
+        entered.resolve();
+        return release.promise;
+      };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const registration = tracker.track(f.session, 1297023, null, intent);
+      if (!registration) throw new Error("Missing fixture registration.");
+      void registration.saved.catch(() => {});
+      try {
+        await waitForSync(entered.promise, registration.saved);
+        clock = 5_001;
+        await vi.advanceTimersByTimeAsync(clock);
+        await expect(registration.saved).rejects.toMatchObject({ error: { code: "timeout" } });
+        expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(
+          /could not be verified/,
+        );
+        await expect(
+          tracker.requireStoppedWorkspaceGroups(f.workspace, f.snapshot, () => true),
+        ).rejects.toMatchObject({ error: { code: "conflict" } });
+        f.vanished();
+        const before = await readFile(f.journal, "utf8");
+        await expect(
+          tracker.requireStoppedWorkspaceGroups(f.workspace, f.snapshot, () => false),
+        ).resolves.toBeUndefined();
+        expect(await readFile(f.journal, "utf8")).toBe(before);
+        expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(
+          /could not be verified/,
+        );
+        await expect(registration.closed()).rejects.toMatchObject({ error: { code: "timeout" } });
+      } finally {
+        vi.useRealTimers();
+        pauseDirectorySync.wait = undefined;
+        release.resolve();
+      }
+      await vi.waitFor(() => {
+        expect(() => tracker.commandAdmission(f.session, f.workspace)).not.toThrow();
+      });
+      const persisted = JSON.parse(await readFile(f.journal, "utf8"));
+      expect(persisted.intents).toBeUndefined();
+      expect(persisted.entries).toEqual([]);
+      expect(f.deliver).not.toHaveBeenCalled();
+    }
   },
 );

@@ -262,7 +262,8 @@ export function createRunnerHandler({
     }
     const perform = async (checkTime?: () => number) => {
       checkTime?.();
-      await tracker.requireReconciledWorkspace(workspaces.worktreePath(issueId));
+      if (expected === undefined)
+        await tracker.requireReconciledWorkspace(workspaces.worktreePath(issueId));
       checkTime?.();
       const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
       checkTime?.();
@@ -451,7 +452,12 @@ export function createRunnerHandler({
     let status: number | undefined;
     try {
       if (path === "/v1/health" && req.method === "GET") {
-        send(res, 200, { ok: true, workspaceGenerations: true, readOnlyDetachedHead: true });
+        send(res, 200, {
+          ok: true,
+          workspaceGenerations: true,
+          readOnlyDetachedHead: true,
+          processJournal: tracker.journalHealth(),
+        });
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];

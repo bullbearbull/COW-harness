@@ -522,6 +522,8 @@ function traceDescendants(
   return descendants;
 }
 
+type FailedStart = { session: string; pid: number; start?: string; intent?: string };
+
 export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
   private readonly linkedIntents = new Map<string, Map<string, { pid: number; start?: string }>>();
@@ -530,6 +532,7 @@ export class ProcessTracker {
   private readonly workspaceAdmissions = new Map<string, WorkspaceAdmission>();
   private readonly recovered = new Map<number, string>();
   private readonly fencedWorkspaces = new Set<string>();
+  private readonly failedStarts = new Map<string, Set<FailedStart>>();
 
   readonly ready: Promise<void>;
   private restored = false;
@@ -591,8 +594,12 @@ export class ProcessTracker {
     }
   }
 
-  private requireNoStartFence(worktree: string) {
-    if (this.fencedWorkspaces.has(workspaceKey(worktree)))
+  private requireNoStartFence(worktree: string, includeFailedStarts = true) {
+    const workspace = workspaceKey(worktree);
+    if (
+      this.fencedWorkspaces.has(workspace) ||
+      (includeFailedStarts && (this.failedStarts.get(workspace)?.size ?? 0) > 0)
+    )
       throw new RunnerError(
         "conflict",
         "A previous command start could not be verified. Workspace operations require operator reconciliation.",
@@ -601,7 +608,43 @@ export class ProcessTracker {
 
   async requireReconciledWorkspace(worktree: string) {
     if (!this.restored) await this.ready;
+    await this.releaseAbsentStarts(workspaceKey(worktree));
     this.requireNoStartFence(worktree);
+  }
+
+  journalHealth() {
+    return this.journal?.health();
+  }
+
+  private fenceFailedStart(workspace: string, failed: FailedStart) {
+    const starts = this.failedStarts.get(workspace) ?? new Set<FailedStart>();
+    starts.add(failed);
+    this.failedStarts.set(workspace, starts);
+  }
+
+  private async releaseAbsentStarts(workspace: string, sessionId?: string) {
+    const starts = this.failedStarts.get(workspace);
+    if (starts === undefined) return;
+    for (const failed of starts) {
+      if (sessionId !== undefined && failed.session !== sessionId) continue;
+      if ((await this.observeGroup(failed.pid, failed.start)) !== "gone") continue;
+      await this.journal?.cancelIntent(failed.intent);
+      if (failed.start !== undefined) {
+        await this.journal?.remove(failed.session, { pid: failed.pid, start: failed.start });
+      }
+      if (failed.intent !== undefined) {
+        const links = this.linkedIntents.get(failed.session);
+        links?.delete(failed.intent);
+        if (links?.size === 0) this.linkedIntents.delete(failed.session);
+      }
+      const tracked = this.tracked.get(failed.session);
+      if (tracked?.get(failed.pid) === failed.start) tracked?.delete(failed.pid);
+      if (tracked?.size === 0) this.tracked.delete(failed.session);
+      if (this.recovered.get(failed.pid) === failed.start) this.recovered.delete(failed.pid);
+      starts.delete(failed);
+    }
+    if (starts.size === 0 && this.failedStarts.get(workspace) === starts)
+      this.failedStarts.delete(workspace);
   }
 
   beginCommand(session: string, worktree: string, generation: string | null) {
@@ -651,6 +694,7 @@ export class ProcessTracker {
     if (owner !== undefined) this.requireNoStartFence(owner);
     const workspace = owner === undefined ? undefined : this.workspaceAdmission(owner);
     const check = () => {
+      if (owner !== undefined) this.requireNoStartFence(owner);
       if (workspace?.closed) {
         throw new RunnerError("conflict", "The workspace is stopping its commands.");
       }
@@ -712,29 +756,66 @@ export class ProcessTracker {
       links.set(intent, { pid: pgid, start });
       this.linkedIntents.set(sessionId, links);
     }
-    const fromStart = async () => {
-      await journal.cancelIntent(intent);
+    const unlinkStart = () => {
       if (intent === undefined) return;
       const links = this.linkedIntents.get(sessionId);
       links?.delete(intent);
       if (links?.size === 0) this.linkedIntents.delete(sessionId);
     };
     const observe = (pid: number, ticks: string) => this.observeGroup(pid, ticks);
+    const failedStart: FailedStart = {
+      session: sessionId,
+      pid: pgid,
+      ...(start === undefined ? {} : { start }),
+      ...(intent === undefined ? {} : { intent }),
+    };
+    const fenceFailure = (error: unknown): never => {
+      this.fenceFailedStart(owner, failedStart);
+      throw error;
+    };
+    let recoveryScheduled = false;
+    const deferTimedOutCleanup = (error: unknown) => {
+      if (!(error instanceof RunnerError) || error.error.code !== "timeout") return false;
+      if (!recoveryScheduled) {
+        recoveryScheduled = true;
+        void journal
+          .afterWritesDrain(() => this.releaseAbsentStarts(owner, sessionId))
+          .catch(() => {
+            console.warn("The runner could not reconcile a timed-out command registration.");
+          });
+      }
+      return true;
+    };
+    const reconcileAfterClose = async (error: unknown) => {
+      if (deferTimedOutCleanup(error)) return;
+      try {
+        await this.releaseAbsentStarts(owner, sessionId);
+      } catch (cleanupError) {
+        if (!deferTimedOutCleanup(cleanupError)) throw cleanupError;
+      }
+    };
     if (unknown || start === undefined) {
+      const saved = (async () => {
+        if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
+        await journal.cancelIntent(intent);
+        unlinkStart();
+      })().catch(fenceFailure);
       return {
-        saved: (async () => {
-          if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
-          await fromStart();
-        })(),
+        saved,
         closed: async () => {
-          if ((await this.observeGroup(pgid)) === "gone") await fromStart();
+          try {
+            await saved;
+          } catch (error) {
+            await reconcileAfterClose(error);
+          }
         },
       };
     }
     const identity = { pid: pgid, start };
     const saved = journal
       .record(sessionId, owner, pgid, start, generation, observe, intent)
-      .then(fromStart);
+      .then(unlinkStart)
+      .catch(fenceFailure);
     return {
       saved,
       closed: async () => {
@@ -742,7 +823,7 @@ export class ProcessTracker {
           await saved;
           await journal.remove(sessionId, identity, observe);
         } catch (error) {
-          if ((await observe(pgid, identity.start)) === "gone") await fromStart();
+          await reconcileAfterClose(error);
           throw error;
         }
       },
@@ -783,7 +864,7 @@ export class ProcessTracker {
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
     if (!this.restored) await this.ready;
-    this.requireNoStartFence(worktree);
+    this.requireNoStartFence(worktree, false);
     const workspace = workspaceKey(worktree);
     const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {
@@ -1400,8 +1481,7 @@ export class ProcessTracker {
   }
 
   async alive(sessionId: string, worktree: string): Promise<number[]> {
-    if (!this.restored) await this.ready;
-    this.requireNoStartFence(worktree);
+    await this.requireReconciledWorkspace(worktree);
     const { pids } = await this.find(sessionId, worktree);
     if (pids.length === 0) {
       for (const [group, start] of this.tracked.get(sessionId) ?? []) {
@@ -1422,7 +1502,9 @@ export class ProcessTracker {
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
     if (!this.restored) await this.ready;
-    this.requireNoStartFence(worktree);
+    // In-process starts still have their exact process identity available to
+    // the regular verified stop. A restart-only fence has no such proof.
+    this.requireNoStartFence(worktree, false);
     checkSessionId(sessionId);
     const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
@@ -1450,6 +1532,13 @@ export class ProcessTracker {
           grace,
           cleanup.confirmed,
         );
+        if (this.failedStarts.has(workspace)) {
+          await this.releaseAbsentStarts(workspace, sessionId);
+          if (
+            [...(this.failedStarts.get(workspace) ?? [])].some((item) => item.session === sessionId)
+          )
+            throw verificationError();
+        }
         if (owner === workspace || admission.cleanups.size === 1)
           await this.forgetTracked(sessionId);
         admission.cleanups.delete(workspace);
@@ -1467,8 +1556,8 @@ export class ProcessTracker {
   async stopWorkspace(worktree: string): Promise<{ skippedOutsideWorkspace: number }> {
     if (process.platform !== "linux") throw unsupportedWorkspace();
     if (!this.restored) await this.ready;
-    this.requireNoStartFence(worktree);
     const workspace = workspaceKey(worktree);
+    this.requireNoStartFence(worktree, false);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;
     const { confirmed } = admission;
@@ -1489,6 +1578,8 @@ export class ProcessTracker {
       if ((await observe()).pids.length > 0) {
         throw new RunnerError("upstream", "Some processes of the workspace did not stop.");
       }
+      if (this.failedStarts.has(workspace)) await this.releaseAbsentStarts(workspace);
+      this.requireNoStartFence(worktree);
     } catch (error) {
       if (!signalDelivered) throw error;
       if (error instanceof RunnerError) {
