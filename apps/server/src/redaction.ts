@@ -1,4 +1,4 @@
-import { redactSecrets } from "@cow-harness/policy";
+import { redactSecrets, scanSecrets } from "@cow-harness/policy";
 import { ActorId, SessionId } from "@cow-harness/protocol";
 
 const identity = (text: string) => text;
@@ -52,6 +52,56 @@ function mcpTokenPattern(): RegExp | undefined {
   return previousPattern;
 }
 
+type Range = { start: number; end: number };
+
+function matches(text: string, pattern: RegExp | undefined): Range[] {
+  if (pattern === undefined) return [];
+  return Array.from(text.matchAll(pattern), ({ index, 0: value }) => ({
+    start: index,
+    end: index + value.length,
+  }));
+}
+
+function maskRanges(text: string, ranges: Range[], replacement: string): string {
+  ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+  const merged: Range[] = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last !== undefined && range.start < last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  let output = "";
+  let cursor = 0;
+  for (const range of merged) {
+    output += text.slice(cursor, range.start) + replacement;
+    cursor = range.end;
+  }
+  return output + text.slice(cursor);
+}
+
+function credentialRanges(text: string, token: RegExp | undefined): Range[] {
+  return [...matches(text, token), ...matches(text, INLINE_AUTH), ...scanSecrets(text)];
+}
+
+function decodedTokenRanges(path: string, token: RegExp | undefined): Range[] {
+  if (token === undefined || !path.includes("%")) return [];
+  const decoded = decodeURIComponent(path);
+  const ranges = matches(decoded, token);
+  if (ranges.length === 0) return [];
+  // Match decoded UTF-16 indices back to serialized path offsets, including encoded slashes.
+  const offsets = [0];
+  let offset = 0;
+  for (const char of decoded) {
+    if (char.length === 2) offsets.push(offset);
+    offset += path[offset] === "%" ? Buffer.byteLength(char) * 3 : char.length;
+    offsets.push(offset);
+  }
+  return ranges.map(({ start, end }) => ({
+    start: offsets[start] ?? 0,
+    end: offsets[end] ?? path.length,
+  }));
+}
+
 function stripUrlMetadata(
   input: string,
   mask: (text: string) => string,
@@ -67,16 +117,21 @@ function stripUrlMetadata(
     url.password = "";
     url.search = "";
     url.hash = "";
-    // Work on the whole path before per-segment masking: a legacy token can
-    // contain a literal or encoded slash, including mixed encodings.
-    const path = mcpToken ? url.pathname.replace(mcpToken, "%3CSECRET%3E") : url.pathname;
-    url.pathname = path
-      .split("/")
-      .map((part) => {
-        const decoded = decodeURIComponent(part);
-        return redactSecrets(mask(decoded)).text === decoded ? part : "<SECRET>";
-      })
-      .join("/");
+    // Tokens can span literal or encoded slashes. Collect raw and decoded
+    // matches before reading the original individual segments for other credentials.
+    const ranges = [
+      ...matches(originalPath, mcpToken),
+      ...decodedTokenRanges(originalPath, mcpToken),
+    ];
+    let start = 0;
+    for (const part of originalPath.split("/")) {
+      const decoded = decodeURIComponent(part);
+      // A custom mask can change length; use it only as a whole-segment signal against original offsets.
+      if (credentialRanges(decoded, undefined).length > 0 || mask(decoded) !== decoded)
+        ranges.push({ start, end: start + part.length });
+      start += part.length + 1;
+    }
+    url.pathname = maskRanges(originalPath, ranges, "%3CSECRET%3E");
     return preserveCleanAddress && !hasMetadata && url.pathname === originalPath ? input : url.href;
   } catch {
     // Do not retain a URL-like token when its credential boundary is unclear.
@@ -93,11 +148,14 @@ export function redactText(
   const transportSafe = text
     .replace(COOKIE_HEADER, "<SECRET>")
     .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token))
-    .replace(DATA_URL, "<DATA>")
-    .replace(INLINE_AUTH, "<SECRET>");
-  // Replacing a substring first can insert a delimiter inside a bearer value.
-  const tokenSafe = token ? transportSafe.replace(token, "<SECRET>") : transportSafe;
-  return redactSecrets(mask(tokenSafe)).text;
+    .replace(DATA_URL, "<DATA>");
+  const credentialsSafe = maskRanges(
+    transportSafe,
+    credentialRanges(transportSafe, token),
+    "<SECRET>",
+  );
+  // Apply the custom mask after consuming original coordinates; it can change string length.
+  return redactSecrets(mask(credentialsSafe)).text;
 }
 
 /** Snapshots omit adapter transport metadata; other records preserve the field shape. */

@@ -52,6 +52,61 @@ describe("shared stored and tool redaction", () => {
     }
   });
 
+  it("masks the entire configured token when inline assignment overlaps only its tail", () => {
+    vi.stubEnv("COW_MCP_READ_TOKEN", "mcp-fixture-alpha-password");
+    const input = { content: "Error: mcp-fixture-alpha-password=x; next" };
+    for (const redact of [maskValue, snapshot])
+      expect(redact(input)).toEqual({ content: "Error: <SECRET>; next" });
+  });
+
+  it("unions the configured token with an overlapping synthetic provider key", () => {
+    const provider = ["ghp", "a1B2".repeat(12)].join("_");
+    const prefix = "fixture-cow-prefix-";
+    vi.stubEnv("COW_MCP_READ_TOKEN", prefix + provider.slice(0, 15));
+    const input = { content: `Error: ${prefix}${provider} remained` };
+    const expected = { content: "Error: <SECRET> remained" };
+    expect(maskValue(input)).toEqual(expected);
+    expect(snapshot(input)).toEqual(expected);
+
+    const lengthChangingMask = (value: string) =>
+      value.replace("Error:", "Longer description:").replace(provider.slice(0, 15), "<MASKED>");
+    expect(JSON.parse(turnInputSnapshot(input, lengthChangingMask).json)).toEqual({
+      content: "Longer description: <SECRET> remained",
+    });
+  });
+
+  it("unions decoded URL segment credentials with overlapping configured tokens", () => {
+    const provider = ["ghp", "a1B2".repeat(12)].join("_");
+    const prefix = "fixture-cow-prefix-";
+    vi.stubEnv("COW_MCP_READ_TOKEN", prefix + provider.slice(0, 15));
+    const mixed = `${prefix}%67hp${provider.slice(3)}`;
+    const input = { content: `https://fixture.invalid/keep/${mixed}/tail?hidden=value#hidden` };
+    const expected = { content: "https://fixture.invalid/keep/%3CSECRET%3E/tail" };
+    for (const redact of [maskValue, snapshot]) expect(redact(input)).toEqual(expected);
+  });
+
+  it("unions a legacy cross-slash token with a provider key on the original URL path", () => {
+    const provider = ["ghp", "a1B2".repeat(12)].join("_");
+    const extension = "fixture-mcp-token-tail";
+    vi.stubEnv("COW_MCP_READ_TOKEN", `${provider.slice(-12)}/${extension}`);
+    for (const slash of ["/", "%2f"]) {
+      const input = {
+        content: `https://fixture.invalid/keep/${provider}${slash}${extension}/tail`,
+      };
+      const expected = { content: "https://fixture.invalid/keep/%3CSECRET%3E/tail" };
+      for (const redact of [maskValue, snapshot]) expect(redact(input)).toEqual(expected);
+    }
+  });
+
+  it("does not merge touching but non-overlapping findings", () => {
+    const token = "fixture-mcp-token-ending.";
+    const provider = ["ghp", "a1B2".repeat(12)].join("_");
+    vi.stubEnv("COW_MCP_READ_TOKEN", token);
+    const input = { content: `Error: ${token}${provider}` };
+    for (const redact of [maskValue, snapshot])
+      expect(redact(input)).toEqual({ content: "Error: <SECRET><SECRET>" });
+  });
+
   it.each([
     ["authorization", "Bearer toy-auth", ["toy-auth"]],
     ["cookies", "Cookie: first=one; second=two\r\nSafe line", ["first=one", "second=two"]],
