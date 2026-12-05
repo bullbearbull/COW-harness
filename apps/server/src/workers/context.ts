@@ -1,6 +1,7 @@
 import { IssueSpec, type RoleSpec, WorkerResult } from "@cow-harness/protocol";
 import type { Board, IssueRow, SessionRow, VerifiedCheckpointAlias } from "../board.js";
 import type { WorkerStart } from "../ports.js";
+import { redactText } from "../redaction.js";
 import type { ProjectSettings } from "../settings.js";
 import { redactValue } from "./records.js";
 
@@ -18,6 +19,68 @@ function xml(value: string): string {
 
 function attr(name: string, value: string | undefined): string {
   return value === undefined ? "" : ` ${name}="${xml(value)}"`;
+}
+
+// Count serialized UTF-16 characters after masking and XML escaping so
+// a string of metacharacters cannot grow the model input past the budget.
+const REFERENCE_COMMENT_LIMIT = 5;
+const REFERENCE_COMMENT_CHARS = 2_000;
+const REFERENCE_TOTAL_CHARS = 8_000;
+const REFERENCE_AUTHOR_CHARS = 240;
+
+function xmlExcerpt(value: string, limit: number): { text: string; truncated: boolean } {
+  const sanitized = redactText(value);
+  let text = "";
+  for (const character of sanitized) {
+    const escaped = XML[character] ?? character;
+    if (text.length + escaped.length > limit) return { text, truncated: true };
+    text += escaped;
+  }
+  return { text, truncated: false };
+}
+
+function workerReference(
+  board: Board,
+  issueId: string,
+  directiveCommentId: string | null,
+  checkpoints: readonly VerifiedCheckpointAlias[],
+): string[] {
+  // The comment table contains present rows only. Read one extra for the
+  // excluded directive and one to detect whether the count cap omitted rows.
+  const rows = board
+    .listComments(issueId, REFERENCE_COMMENT_LIMIT + (directiveCommentId === null ? 1 : 2))
+    .reverse()
+    .filter((comment) => comment.id !== directiveCommentId);
+  let truncated = rows.length > REFERENCE_COMMENT_LIMIT;
+  let remaining = REFERENCE_TOTAL_CHARS;
+  const comments = [];
+  for (const comment of rows.slice(0, REFERENCE_COMMENT_LIMIT)) {
+    if (remaining === 0) {
+      truncated = true;
+      break;
+    }
+    const author = xmlExcerpt(
+      board.getActor(comment.authorId)?.displayName ?? "unknown",
+      REFERENCE_AUTHOR_CHARS,
+    );
+    const body = xmlExcerpt(comment.body, Math.min(remaining, REFERENCE_COMMENT_CHARS));
+    remaining -= body.text.length;
+    const shortened = body.truncated || author.truncated;
+    if (shortened) truncated = true;
+    comments.push(
+      `  <comment author="${author.text}"${attr("created-at", comment.createdAt)}${attr("truncated", shortened ? "true" : undefined)}>${body.text}</comment>`,
+    );
+  }
+  if (comments.length === 0 && checkpoints.length === 0) return ["<reference/>"];
+  return [
+    `<reference${attr("truncated", truncated ? "true" : undefined)}>`,
+    ...comments,
+    ...checkpoints.map(
+      ({ source, alias, sha }) =>
+        `  <verified-checkpoint${attr("source", source)}${attr("alias", alias)}${attr("sha", sha)}/>`,
+    ),
+    "</reference>",
+  ];
 }
 
 const RESULT_FORMAT =
@@ -82,16 +145,7 @@ export function workerPrompt(
       ">" +
       xml(request.directive) +
       "</directive>",
-    ...(checkpoints.length === 0
-      ? ["<reference/>"]
-      : [
-          "<reference>",
-          ...checkpoints.map(
-            ({ source, alias, sha }) =>
-              `  <verified-checkpoint${attr("source", source)}${attr("alias", alias)}${attr("sha", sha)}/>`,
-          ),
-          "</reference>",
-        ]),
+    ...workerReference(board, issue.id, session.directiveCommentId, checkpoints),
     `<rules${attr("role", spec.id)}>${xml(spec.rules)}</rules>`,
     "<workspace" +
       attr("repo", settings.repo ?? "") +
