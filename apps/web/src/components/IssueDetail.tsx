@@ -300,7 +300,8 @@ function externalLink(value: string): string | undefined {
 
 function StoredLink({ link }: { link: BoardLink }) {
   const url = externalLink(link.url);
-  const { state, head, headSha, checkedAt } = link.externalState ?? {};
+  const { state, head, headSha } = link.externalState ?? {};
+  const { checkedAt } = link;
   const displayedHead = headSha ?? head;
   return (
     <li>

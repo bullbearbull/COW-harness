@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   ActorKind,
@@ -37,7 +37,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { checkpointAlias, MAX_CHECKPOINTS } from "../../runner/src/bundles.js";
-import { BoardData, DEFAULT_STATUSES, defaultTeamId } from "./board/data.js";
+import { BoardData, DEFAULT_STATUSES, defaultTeamId, type LinkRow } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { afterInboxBoundary, type InboxPageQuery } from "./board/inbox.js";
 import { mentionedActors } from "./board/mentions.js";
@@ -1492,6 +1492,132 @@ export class Board extends BoardData {
       .run();
   }
 
+  advanceClosesPullStatusBases(
+    issueId: string,
+    repo: string,
+    expected: string,
+    next: string,
+  ): void {
+    this.#db
+      .update(t.issuePull)
+      .set({ statusBasis: next })
+      .where(
+        and(
+          eq(t.issuePull.issueId, issueId),
+          eq(t.issuePull.repo, repo),
+          eq(t.issuePull.relation, "closes"),
+          eq(t.issuePull.statusBasis, expected),
+        ),
+      )
+      .run();
+  }
+
+  linkChangeCursor(projectId: string): number {
+    return (
+      this.#db
+        .select({ seq: t.event.seq })
+        .from(t.event)
+        .where(eq(t.event.projectId, projectId))
+        .orderBy(desc(t.event.seq))
+        .get()?.seq ?? 0
+    );
+  }
+
+  pullObservationsChanged(
+    issue: IssueRow,
+    repo: string,
+    cursor: number,
+    pulls: readonly IssuePullRow[],
+  ): boolean {
+    return (
+      this.#db
+        .select({ seq: t.event.seq })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            gt(t.event.seq, cursor),
+            eq(t.event.type, "issue.pull_linked"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_extract(${t.event.payload}, '$.repo') = ${repo}`,
+            sql`EXISTS (
+              SELECT 1 FROM json_each(${JSON.stringify(
+                pulls.map((pull) => [pull.pr, pull.state, pull.headSha]),
+              )}) AS current_pull
+              WHERE json_extract(current_pull.value, '$[0]') = json_extract(${t.event.payload}, '$.pr')
+                AND (json_extract(current_pull.value, '$[1]') != json_extract(${t.event.payload}, '$.state')
+                  OR json_extract(current_pull.value, '$[2]') != json_extract(${t.event.payload}, '$.headSha'))
+            )`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  linkRemovedAfter(issue: IssueRow, url: string, cursor: number): boolean {
+    const urlHash = createHash("sha256").update(url).digest("hex");
+    return (
+      this.#db
+        .select({ seq: t.event.seq })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            gt(t.event.seq, cursor),
+            eq(t.event.type, "link.removed"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_extract(${t.event.payload}, '$.urlHash') = ${urlHash}`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
+  /** A stored UI timestamp is usable only when matching server refresh evidence exists. */
+  verifiedPullCheckIds(issue: IssueRow, links: readonly LinkRow[]): Set<string> {
+    const candidates = links.filter(
+      (link) =>
+        typeof link.externalState?.checkedAt === "string" &&
+        Number.isFinite(Date.parse(link.externalState.checkedAt)),
+    );
+    if (candidates.length === 0) return new Set();
+    const matches = this.#db
+      .select({ id: t.link.id })
+      .from(t.link)
+      .where(
+        and(
+          eq(t.link.issueId, issue.id),
+          inArray(
+            t.link.id,
+            candidates.map(({ id }) => id),
+          ),
+          sql`EXISTS (
+            SELECT 1 FROM event AS checked
+            WHERE checked.project_id = ${issue.projectId}
+              AND checked.type = 'issue.pull_linked'
+              AND json_extract(checked.payload, '$.issueId') = ${issue.id}
+              AND json_extract(checked.payload, '$.url') = ${t.link.url}
+              AND json_extract(checked.payload, '$.checkedAt') = json_extract(${t.link.externalState}, '$.checkedAt')
+              AND (
+                json_extract(checked.payload, '$.linkId') = ${t.link.id}
+                OR (
+                  json_type(checked.payload, '$.linkId') IS NULL AND EXISTS (
+                    SELECT 1 FROM event AS upserted
+                    WHERE upserted.seq = checked.seq - 1
+                      AND upserted.project_id = checked.project_id
+                      AND upserted.type = 'link.upserted'
+                      AND json_extract(upserted.payload, '$.issueId') = ${issue.id}
+                      AND json_extract(upserted.payload, '$.linkId') = ${t.link.id}
+                  )
+                )
+              )
+          )`,
+        ),
+      )
+      .all();
+    return new Set(matches.map(({ id }) => id));
+  }
+
   linkPull(
     input: Omit<IssuePullRow, "statusBasis">,
     meta: ChangeMeta & { projectId: string },
@@ -1518,7 +1644,7 @@ export class Board extends BoardData {
         })
         .returning()
         .get();
-      this.upsertLink(
+      const mirror = this.upsertLink(
         input.issueId,
         {
           kind: "pull_request",
@@ -1537,7 +1663,7 @@ export class Board extends BoardData {
       const { statusBasis: _basis, ...view } = linked;
       this.#event("issue.pull_linked", meta.projectId, meta, {
         ...view,
-        ...(checkedAt === undefined ? {} : { checkedAt }),
+        ...(checkedAt === undefined ? {} : { checkedAt, linkId: mirror.id }),
       });
       return view;
     });

@@ -317,7 +317,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       if (!refreshEnabled || refreshUnavailable) return new Response(null, { status: 502 });
       currentLink = {
         ...currentLink,
-        externalState: { state: "merged", headSha: "checked-head", checkedAt: TS },
+        checkedAt: TS,
+        externalState: { state: "merged", headSha: "checked-head" },
       };
       return Response.json({ checkedAt: TS });
     }
@@ -574,10 +575,14 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   });
   return {
     fetchImpl,
-    enableRefresh(fail = false) {
+    enableRefresh(fail = false, legacyCheck = false) {
       refreshEnabled = true;
       refreshUnavailable = fail;
-      currentLink = { ...currentLink, refreshable: true };
+      currentLink = {
+        ...currentLink,
+        refreshable: true,
+        ...(legacyCheck ? { externalState: { ...currentLink.externalState, checkedAt: TS } } : {}),
+      };
     },
     statusEdits,
     updateStatusName(id: string, name: string) {
@@ -998,7 +1003,7 @@ describe("web project board", () => {
 
   it("refreshes a linked pull request on demand and renders its checked timestamp", async () => {
     const server = fakeBoardServer();
-    server.enableRefresh(true);
+    server.enableRefresh(true, true);
     const user = await openBoard(server);
     await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
     const refresh = await screen.findByRole("button", { name: "Refresh pull request status" });

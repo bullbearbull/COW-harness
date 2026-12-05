@@ -139,5 +139,7 @@ export function updateLinkedIssue(
       : board.statusOfType(issue.projectId, next, issue.teamId ?? undefined)?.id;
   if (id === undefined || id === issue.statusId) return;
   const changed = board.updateIssue(issue.id, { statusId: id }, meta);
-  board.setPullStatusBasis(issue.id, link.repo, link.pr, board.issueStatusRevision(changed));
+  const nextBasis = board.issueStatusRevision(changed);
+  board.advanceClosesPullStatusBases(issue.id, link.repo, expected, nextBasis);
+  board.setPullStatusBasis(issue.id, link.repo, link.pr, nextBasis);
 }

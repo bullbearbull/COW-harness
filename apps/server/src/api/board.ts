@@ -512,10 +512,18 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const { rows: links, nextCursor } = board.pageLinks(issue.id, storedPage(c));
     const refreshable = refreshablePullLinkIds(board, issue, project, links);
+    const verified = board.verifiedPullCheckIds(
+      issue,
+      links.filter((link) => refreshable.has(link.id)),
+    );
     return c.json({
       links: links.map((link) => ({
         ...link,
+        externalState: verified.has(link.id)
+          ? link.externalState
+          : withoutPullCheck(link.externalState),
         ...(refreshable.has(link.id) ? { refreshable: true } : {}),
+        ...(verified.has(link.id) ? { checkedAt: link.externalState?.checkedAt } : {}),
       })),
       nextCursor,
     });

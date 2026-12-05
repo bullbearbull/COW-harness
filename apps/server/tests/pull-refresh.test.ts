@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta } from "../src/board.js";
-import { FakeRepo, fakePullStatus, ok, openThread, setup } from "./helpers.js";
+import { FakeRepo, fails, fakePullStatus, ok, openThread, setup } from "./helpers.js";
 
 const REPO = "acme/app";
 const OWNER = "example-owner-token";
@@ -93,7 +93,7 @@ it("uses the shared paired-PR transition and stores a human-attributed check tim
   f.link(closes, 1, "closes");
   f.link(contributes, 2, "contributes");
   f.link(foreignHead, 3, "closes");
-  vi.spyOn(f.host, "pullRequestStatus")
+  vi.spyOn(f.host, "pullRequestIdentity")
     .mockResolvedValueOnce(f.merged(closes, 1))
     .mockResolvedValueOnce(f.merged(contributes, 2))
     .mockResolvedValueOnce({ ...f.merged(foreignHead, 3), headRepo: "foreign/app" });
@@ -124,7 +124,7 @@ it("joins concurrent requests, honors the inclusive cooldown boundary, and prese
   f.link(issue, 1, "closes");
   const hold = deferred<ReturnType<typeof f.merged>>();
   const probe = vi
-    .spyOn(f.host, "pullRequestStatus")
+    .spyOn(f.host, "pullRequestIdentity")
     .mockImplementationOnce(() => hold.promise)
     .mockResolvedValue(f.merged(issue, 1));
   const first = f.request(issue.id);
@@ -156,7 +156,7 @@ it("returns one fixed failure and leaves every stored link and the issue untouch
   f.link(issue, 2, "contributes");
   const before = f.board.listLinks(issue.id);
   const events = f.engine.log.list({ projectId: f.projectId });
-  vi.spyOn(f.host, "pullRequestStatus")
+  vi.spyOn(f.host, "pullRequestIdentity")
     .mockResolvedValueOnce(f.merged(issue, 1))
     .mockRejectedValueOnce(new Error("Authorization: Bearer synthetic-token at /tmp/fixture-path"));
   const response = await f.request(issue.id);
@@ -177,7 +177,7 @@ it("makes wrong project, wrong member, and missing issue indistinguishable witho
   const f = fixture();
   const issue = f.makeIssue();
   f.link(issue, 1, "closes");
-  const probe = vi.spyOn(f.host, "pullRequestStatus");
+  const probe = vi.spyOn(f.host, "pullRequestIdentity");
   const replies = await Promise.all([
     f.request(issue.id, OTHER),
     f.request(issue.id, OTHER, f.foreign.id),
@@ -194,7 +194,7 @@ it("does not revive an unlinked PR or use a manually entered URL or cooldown val
   const issue = f.makeIssue();
   f.link(issue, 1, "closes");
   const hold = deferred<ReturnType<typeof f.merged>>();
-  const probe = vi.spyOn(f.host, "pullRequestStatus").mockImplementation(() => hold.promise);
+  const probe = vi.spyOn(f.host, "pullRequestIdentity").mockImplementation(() => hold.promise);
   const pending = f.request(issue.id);
   await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
   const original = f.board.listLinks(issue.id)[0];
@@ -266,6 +266,7 @@ it("keeps the host-written timestamp through HTTP saves, pr_status changes and p
   f.link(issue, 1, "closes");
   const checkedAt = f.clock.iso();
   const open = fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" });
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(open);
   const probe = vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue(open);
   expect((await f.request(issue.id)).status).toBe(200);
   const { url } = managed(f, issue.id, 1);
@@ -307,7 +308,7 @@ it("does not use a recent stored checkedAt as process-local host-read evidence",
   const issue = f.makeIssue();
   f.link(issue, 1, "closes", "open", f.clock.iso());
   expect(managed(f, issue.id, 1).externalState?.checkedAt).toBe(f.clock.iso());
-  const probe = vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue(f.merged(issue, 1));
+  const probe = vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
   expect((await f.request(issue.id)).status).toBe(200);
   expect(probe).toHaveBeenCalledExactlyOnceWith(REPO, 1);
   expect(managed(f, issue.id, 1).externalState?.state).toBe("merged");
@@ -330,6 +331,9 @@ it("does not revive deleted management on a manual link, but supports agent re-l
   const probe = vi
     .spyOn(f.host, "pullRequestStatus")
     .mockResolvedValue(fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" }));
+  const refresh = vi
+    .spyOn(f.host, "pullRequestIdentity")
+    .mockResolvedValue(fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" }));
   expect(await (await f.request(issue.id)).json()).toEqual({ checkedAt: null });
   expect(probe).not.toHaveBeenCalled();
   const { links } = (await (await f.view(issue.id)).json()) as { links: Record<string, unknown>[] };
@@ -337,7 +341,8 @@ it("does not revive deleted management on a manual link, but supports agent re-l
   await ok(f, call, "pr_link_issue", { repo: REPO, pr: 1, issueId: issue.id, relation: "closes" });
   expect(await (await f.view(issue.id)).json()).toMatchObject({ links: [{ refreshable: true }] });
   expect((await f.request(issue.id)).status).toBe(200);
-  expect(probe).toHaveBeenCalledTimes(2);
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledTimes(1);
 });
 
 it("applies a paired closes merge before a lower-numbered PR reopening", async () => {
@@ -346,7 +351,7 @@ it("applies a paired closes merge before a lower-numbered PR reopening", async (
   f.link(issue, 1, "closes", "closed");
   f.link(issue, 2, "closes");
   const probe = vi
-    .spyOn(f.host, "pullRequestStatus")
+    .spyOn(f.host, "pullRequestIdentity")
     .mockResolvedValueOnce(fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" }))
     .mockResolvedValueOnce(f.merged(issue, 2));
   expect((await f.request(issue.id)).status).toBe(200);
@@ -383,13 +388,200 @@ it("moves reopened PRs to Review through both the agent tool and human refresh",
   const human = f.makeIssue(thread.id);
   f.link(agent, 1, "closes", "closed");
   f.link(human, 2, "closes", "closed");
-  vi.spyOn(f.host, "pullRequestStatus")
-    .mockResolvedValueOnce(fakePullStatus(REPO, 1, { headRef: agent.branch ?? "unpaired" }))
-    .mockResolvedValueOnce(fakePullStatus(REPO, 2, { headRef: human.branch ?? "unpaired" }));
+  vi.spyOn(f.host, "pullRequestStatus").mockResolvedValueOnce(
+    fakePullStatus(REPO, 1, { headRef: agent.branch ?? "unpaired" }),
+  );
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValueOnce(
+    fakePullStatus(REPO, 2, { headRef: human.branch ?? "unpaired" }),
+  );
   await ok(f, call, "pr_status", { repo: REPO, pr: 1 });
   expect((await f.request(human.id)).status).toBe(200);
   for (const issue of [agent, human])
     expect(f.board.getStatus(f.projectId, f.board.getIssue(issue.id)?.statusId ?? "")?.type).toBe(
       "review",
     );
+});
+
+it.each([false, true])(
+  "advances sibling closes revisions through separate refreshes (human edit: %s)",
+  async (humanEdit) => {
+    const f = fixture();
+    const issue = f.makeIssue();
+    f.link(issue, 1, "closes", "closed");
+    f.link(issue, 2, "closes", "open");
+    const open = (pr: number) => fakePullStatus(REPO, pr, { headRef: issue.branch ?? "unpaired" });
+    const host = vi.spyOn(f.host, "pullRequestIdentity");
+    host.mockImplementation(async (_repo, pr) => open(pr));
+    expect((await f.request(issue.id)).status).toBe(200);
+    const review = f.board.getIssue(issue.id);
+    expect(f.board.getStatus(f.projectId, review?.statusId ?? "")?.type).toBe("review");
+    if (humanEdit) f.board.updateIssue(issue.id, { statusId: issue.statusId }, f.meta);
+    f.clock.advance(60_000);
+    host.mockImplementation(async (_repo, pr) => (pr === 2 ? f.merged(issue, pr) : open(pr)));
+    expect((await f.request(issue.id)).status).toBe(200);
+    const final = f.board.getIssue(issue.id);
+    if (humanEdit) expect(final?.statusId).toBe(issue.statusId);
+    else expect(f.board.getStatus(f.projectId, final?.statusId ?? "")?.type).toBe("completed");
+  },
+);
+
+it("fences an older agent observation, preserves its public response, and invalidates cached state and head", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "closes");
+  const older = deferred<ReturnType<typeof f.merged>>();
+  const agent = vi.spyOn(f.host, "pullRequestStatus").mockImplementationOnce(() => older.promise);
+  const lean = vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
+  const args = { repo: REPO, pr: 1 };
+  const ongoing = ok(f, call, "pr_status", args);
+  await vi.waitFor(() => expect(agent).toHaveBeenCalledOnce());
+  expect((await f.request(issue.id)).status).toBe(200);
+  older.resolve(fakePullStatus(REPO, 1, { state: "closed", headSha: "b".repeat(40) }));
+  expect(await ongoing).toMatchObject({ state: "closed", botFindings: [], checks: [] });
+  expect(managed(f, issue.id, 1).externalState?.state).toBe("merged");
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(lean).toHaveBeenCalledTimes(1);
+
+  agent.mockResolvedValue({ ...f.merged(issue, 1), headSha: "c".repeat(40) });
+  await ok(f, call, "pr_status", args);
+  expect(managed(f, issue.id, 1).externalState?.headSha).toBe("c".repeat(40));
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(lean).toHaveBeenCalledTimes(2);
+
+  agent.mockResolvedValue({ ...f.merged(issue, 1), state: "closed" });
+  await ok(f, call, "pr_status", args);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(lean).toHaveBeenCalledTimes(3);
+
+  // Returning to the original tuple does not make the previous check current again.
+  agent.mockResolvedValue({ ...f.merged(issue, 1), state: "closed" });
+  await ok(f, call, "pr_status", args);
+  agent.mockResolvedValue(f.merged(issue, 1));
+  await ok(f, call, "pr_status", args);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(lean).toHaveBeenCalledTimes(4);
+});
+
+it.each([false, true])(
+  "does not resurrect a link deleted during pr_link_issue (existing management: %s)",
+  async (managedBefore) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    if (managedBefore) f.link(issue, 1, "closes");
+    else
+      await saveLink(f, issue.id, {
+        kind: "pull_request",
+        relation: "closes",
+        url: f.merged(issue, 1).url,
+      });
+    const delayed = deferred<ReturnType<typeof f.merged>>();
+    const host = vi
+      .spyOn(f.host, "pullRequestStatus")
+      .mockImplementationOnce(() => delayed.promise);
+    const args = { repo: REPO, pr: 1, issueId: issue.id, relation: "closes" };
+    const pending = fails(f, call, "pr_link_issue", args);
+    await vi.waitFor(() => expect(host).toHaveBeenCalledOnce());
+    const deleted = await f.api.request(`/api/links/${managed(f, issue.id, 1).id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${OWNER}` },
+    });
+    expect(deleted.status).toBe(204);
+    delayed.resolve(f.merged(issue, 1));
+    expect(await pending).toMatchObject({ code: "conflict" });
+    expect(f.board.listLinks(issue.id)).toEqual([]);
+    expect(f.board.pullLink(issue.id, REPO, 1)).toBeUndefined();
+
+    host.mockResolvedValue(f.merged(issue, 1));
+    await ok(f, call, "pr_link_issue", args);
+    expect(managed(f, issue.id, 1).externalState?.state).toBe("merged");
+  },
+);
+
+it("reads one identity per pull and limits failed retries and active issues while allowing joins", async () => {
+  const f = fixture();
+  const issues = Array.from({ length: 5 }, (_, i) => {
+    const issue = f.makeIssue();
+    f.link(issue, i + 1, "contributes");
+    return issue;
+  });
+  const waiters = issues.map(() => deferred<ReturnType<typeof f.merged>>());
+  const full = vi.spyOn(f.host, "pullRequestStatus");
+  const lean = vi.spyOn(f.host, "pullRequestIdentity").mockImplementation(async (_repo, pr) => {
+    const pending = waiters[pr - 1];
+    if (pending === undefined) throw new Error("Unexpected PR.");
+    return pending.promise;
+  });
+  const running = issues.slice(0, 4).map(({ id }) => f.request(id));
+  const first = issues[0];
+  const excess = issues[4];
+  if (first === undefined || excess === undefined) throw new Error("Missing fixture.");
+  await vi.waitFor(() => expect(lean).toHaveBeenCalledTimes(4));
+  expect((await f.request(excess.id)).status).toBe(429);
+  const joined = f.request(first.id);
+  for (const [i, issue] of issues.entries()) {
+    waiters[i]?.resolve(f.merged(issue, i + 1));
+  }
+  expect((await Promise.all([...running, joined])).map((r) => r.status)).toEqual([
+    200, 200, 200, 200, 200,
+  ]);
+  expect(lean.mock.calls.map(([, pr]) => pr).sort()).toEqual([1, 2, 3, 4]);
+
+  lean.mockRejectedValueOnce(new Error("synthetic failure"));
+  expect((await f.request(excess.id)).status).toBe(502);
+  f.clock.advance(2_999);
+  expect((await f.request(excess.id)).status).toBe(429);
+  expect(lean).toHaveBeenCalledTimes(5);
+  f.clock.advance(1);
+  expect((await f.request(excess.id)).status).toBe(200);
+  expect(lean).toHaveBeenCalledTimes(6);
+  expect(full).not.toHaveBeenCalled();
+});
+
+it("excludes a forged legacy check from the issue link view and accepts real legacy and current evidence", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  const checkedAt = f.clock.iso();
+  f.link(issue, 1, "contributes");
+  const link = managed(f, issue.id, 1);
+  const db = f.engine.database.sqlite;
+  db.prepare(
+    "UPDATE link SET external_state = json_set(external_state, '$.checkedAt', ?) WHERE id = ?",
+  ).run(checkedAt, link.id);
+  expect(managed(f, issue.id, 1).externalState?.checkedAt).toBe(checkedAt);
+  const initial = (await (await f.view(issue.id)).json()) as { links: { externalState: object }[] };
+  expect(initial.links[0]?.externalState).not.toHaveProperty("checkedAt");
+
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [{ refreshable: true, externalState: { checkedAt } }],
+  });
+
+  // Recreate the older server's adjacent pair without editing the append-only log.
+  f.link(issue, 2, "contributes");
+  const historical = managed(f, issue.id, 2);
+  db.prepare(
+    "UPDATE link SET external_state = json_set(external_state, '$.checkedAt', ?) WHERE id = ?",
+  ).run(checkedAt, historical.id);
+  f.engine.log.transaction(() => {
+    f.board.upsertLink(
+      issue.id,
+      { kind: historical.kind, relation: historical.relation, url: historical.url },
+      f.meta,
+    );
+    f.engine.log.append({
+      ...f.meta,
+      threadId: null,
+      type: "issue.pull_linked",
+      payload: { ...f.board.pullLink(issue.id, REPO, 2), checkedAt },
+    });
+  });
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [
+      { refreshable: true, checkedAt },
+      { refreshable: true, checkedAt, externalState: { checkedAt } },
+    ],
+  });
 });

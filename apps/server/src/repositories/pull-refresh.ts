@@ -5,11 +5,14 @@ import type { EventLog } from "../events/log.js";
 import type { RepoHost } from "../ports.js";
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { beginPullObservation } from "./pull-observation.js";
 import { assertProjectBase, updateLinkedIssue } from "./tools.js";
 
 const REFRESH_COOLDOWN_MS = 60_000;
+const FAILURE_COOLDOWN_MS = 3_000;
+const MAX_ACTIVE_REFRESHES = 4;
 
-type HostStatus = Awaited<ReturnType<RepoHost["pullRequestStatus"]>>;
+type HostStatus = Awaited<ReturnType<RepoHost["pullRequestIdentity"]>>;
 
 export function pairedPullHead(
   host: RepoHost,
@@ -119,12 +122,16 @@ export function createIssuePullRefresh({
   requireMember: (projectId: string, personId: string) => ProjectRow;
 }) {
   const flights = new Map<string, Promise<{ checkedAt: string | null }>>();
-  const successes = new Map<string, { scope: string; at: number; checkedAt: string }>();
+  const successes = new Map<
+    string,
+    { scope: string; at: number; checkedAt: string; cursor: number }
+  >();
+  const failures = new Map<string, number>();
 
   return async (projectId: string, issueId: string, personId: string) => {
     const scope = () =>
       issuePullRefreshScope(board, (id) => requireMember(id, personId), projectId, issueId);
-    const { project } = scope();
+    const { issue, project } = scope();
     const settings = projectSettings(project);
     if (settings.repo === undefined) return { checkedAt: null };
     const repo = settings.repo;
@@ -134,24 +141,61 @@ export function createIssuePullRefresh({
     let flight = flights.get(issueId);
     if (flight === undefined) {
       const snapshot = JSON.stringify(started);
-      const identity = JSON.stringify([
-        repo,
-        settings.baseBranch,
-        started.map(({ pull, link }) => [pull.pr, link.id, pull.relation]),
-      ]);
+      const identity = (pulls: ReturnType<typeof activePulls>) =>
+        JSON.stringify([
+          repo,
+          settings.baseBranch,
+          pulls.map(({ pull, link }) => [
+            pull.pr,
+            link.id,
+            pull.relation,
+            pull.state,
+            pull.headSha,
+            link.externalState?.state,
+            link.externalState?.headSha,
+          ]),
+        ]);
       const now = clock.now();
       for (const [key, entry] of successes)
         if (now < entry.at || now - entry.at >= REFRESH_COOLDOWN_MS) successes.delete(key);
+      for (const [key, failedAt] of failures)
+        if (now < failedAt || now - failedAt >= FAILURE_COOLDOWN_MS) failures.delete(key);
       const previous = successes.get(issueId);
-      if (previous?.scope === identity) return { checkedAt: previous.checkedAt };
+      if (
+        previous?.scope === identity(started) &&
+        !board.pullObservationsChanged(
+          issue,
+          repo,
+          previous.cursor,
+          started.map(({ pull }) => pull),
+        )
+      ) {
+        return { checkedAt: previous.checkedAt };
+      }
+      successes.delete(issueId);
+      if (failures.has(issueId))
+        throw new ToolFailure(
+          "limit",
+          "Wait briefly before retrying this pull request refresh.",
+          true,
+        );
+      if (flights.size >= MAX_ACTIVE_REFRESHES)
+        throw new ToolFailure(
+          "limit",
+          "Too many pull request refreshes are running. Try again.",
+          true,
+        );
 
+      const observations = started.map(({ pull }) =>
+        beginPullObservation(board, projectId, repo, pull.pr),
+      );
       const run = async () => {
         const statuses: HostStatus[] = [];
         try {
           // Stage all host evidence before any local change. A later failed PR
           // leaves this entire issue's stored link/issue state untouched.
           for (const { pull } of started) {
-            const status = await host.pullRequestStatus(repo, pull.pr);
+            const status = await host.pullRequestIdentity(repo, pull.pr);
             if (
               status.number !== pull.pr ||
               !["open", "closed", "merged"].includes(status.state) ||
@@ -174,7 +218,8 @@ export function createIssuePullRefresh({
           if (
             currentSettings.repo !== repo ||
             currentSettings.baseBranch !== settings.baseBranch ||
-            JSON.stringify(activePulls(board, issueId, repo)) !== snapshot
+            JSON.stringify(activePulls(board, issueId, repo)) !== snapshot ||
+            observations.some(({ superseded }) => superseded.has(issueId))
           )
             throw stale();
           const checkedAt = clock.iso();
@@ -200,15 +245,30 @@ export function createIssuePullRefresh({
             // An earlier PR in the batch can update the issue. Re-read before
             // every application instead of reusing its prior status.
             const issue = board.getIssue(issueId);
-            if (issue === undefined) throw notFound("The issue");
-            applyLinkedPullStatus(board, host, issue, pull, evidence, meta, checkedAt);
+            const latest = board.pullLink(issueId, pull.repo, pull.pr);
+            if (issue === undefined || latest === undefined) throw stale();
+            applyLinkedPullStatus(board, host, issue, latest, evidence, meta, checkedAt);
           }
           return { checkedAt };
         });
-        successes.set(issueId, { scope: identity, at: clock.now(), checkedAt: result.checkedAt });
+        for (const observation of observations) observation.applied(issueId, "refresh");
+        successes.set(issueId, {
+          scope: identity(activePulls(board, issueId, repo)),
+          at: clock.now(),
+          checkedAt: result.checkedAt,
+          cursor: board.linkChangeCursor(projectId),
+        });
         return result;
       };
-      flight = run().finally(() => flights.delete(issueId));
+      flight = run()
+        .catch((error: unknown) => {
+          failures.set(issueId, clock.now());
+          throw error;
+        })
+        .finally(() => {
+          for (const observation of observations) observation.finish();
+          flights.delete(issueId);
+        });
       flights.set(issueId, flight);
     }
     try {

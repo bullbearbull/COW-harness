@@ -48,6 +48,7 @@ import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import { openPublicationPull } from "../repositories/publication.js";
+import { beginPullObservation } from "../repositories/pull-observation.js";
 import { applyLinkedPullStatus, pairedPullHead } from "../repositories/pull-refresh.js";
 import {
   allowedFile,
@@ -1192,65 +1193,99 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const startingIssue = ownIssue(input.issueId, call);
       const firstBasis = board.issueStatusRevision(startingIssue);
       const startingLink = board.pullLink(startingIssue.id, repo, input.pr);
-      const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
-      assertProjectBase(row, status.baseRef);
-      const change = { ...meta(call), projectId: row.id };
-      return log.transaction(() => {
-        const issue = ownIssue(input.issueId, call);
-        if (input.relation === "closes" && !pairedPullHead(deps.repo, repo, issue, status)) {
-          throw new ToolFailure(
-            "forbidden",
-            "Only the pull request for the issue's paired branch may close it.",
+      const startedAfter = board.linkChangeCursor(row.id);
+      const observation = beginPullObservation(board, row.id, repo, input.pr);
+      try {
+        const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
+        assertProjectBase(row, status.baseRef);
+        const change = { ...meta(call), projectId: row.id };
+        const result = log.transaction(() => {
+          const issue = ownIssue(input.issueId, call);
+          if (
+            observation.refreshed.has(issue.id) ||
+            board.linkRemovedAfter(issue, status.url, startedAfter) ||
+            (startingLink !== undefined &&
+              board.linkRemovedAfter(issue, startingLink.url, startedAfter))
+          ) {
+            throw new ToolFailure("conflict", "The pull request link changed during the read.");
+          }
+          if (input.relation === "closes" && !pairedPullHead(deps.repo, repo, issue, status)) {
+            throw new ToolFailure(
+              "forbidden",
+              "Only the pull request for the issue's paired branch may close it.",
+            );
+          }
+          const previous = board.pullLink(issue.id, repo, input.pr);
+          const linked = board.linkPull(
+            {
+              issueId: issue.id,
+              repo,
+              pr: input.pr,
+              url: status.url,
+              relation: input.relation,
+              state: status.state,
+              headSha: status.headSha,
+            },
+            change,
           );
-        }
-        const previous = board.pullLink(issue.id, repo, input.pr);
-        const linked = board.linkPull(
-          {
-            issueId: issue.id,
-            repo,
-            pr: input.pr,
-            url: status.url,
-            relation: input.relation,
-            state: status.state,
-            headSha: status.headSha,
-          },
-          change,
-        );
-        updateLinkedIssue(
-          board,
-          issue,
-          linked,
-          previous,
-          firstBasis,
-          change,
-          startingLink === undefined,
-        );
-        return linked;
-      });
+          updateLinkedIssue(
+            board,
+            issue,
+            linked,
+            previous,
+            firstBasis,
+            change,
+            startingLink === undefined,
+          );
+          return linked;
+        });
+        observation.applied(startingIssue.id);
+        return result;
+      } finally {
+        observation.finish();
+      }
     },
 
     pr_status: async (input, call) => {
       ownThread(call);
       const row = project(call);
       const repo = projectRepo(row, input.repo);
-      const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
-      assertProjectBase(row, status.baseRef);
-      const change = { ...meta(call), projectId: row.id };
-      log.transaction(() => {
-        for (const link of board.listPullLinks(repo, input.pr)) {
-          const issue = board.getIssue(link.issueId);
-          if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
-            continue;
-          applyLinkedPullStatus(board, deps.repo, issue, link, status, change);
-        }
-      });
-      return maskValue({
-        ...status,
-        botFindings: [
-          ...status.reviews.filter((review) => review.authorIsBot),
-          ...status.reviewComments.filter((comment) => comment.authorIsBot),
-        ],
-      });
+      const startedAfter = board.linkChangeCursor(row.id);
+      const observation = beginPullObservation(board, row.id, repo, input.pr);
+      try {
+        const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
+        assertProjectBase(row, status.baseRef);
+        const change = { ...meta(call), projectId: row.id };
+        const applied: string[] = [];
+        log.transaction(() => {
+          for (const link of board.listPullLinks(repo, input.pr)) {
+            const issue = board.getIssue(link.issueId);
+            if (
+              issue === undefined ||
+              issue.projectId !== row.id ||
+              issue.threadId !== call.threadId
+            )
+              continue;
+            if (
+              observation.superseded.has(issue.id) ||
+              board.linkRemovedAfter(issue, link.url, startedAfter)
+            )
+              continue;
+            applyLinkedPullStatus(board, deps.repo, issue, link, status, change);
+            applied.push(issue.id);
+          }
+        });
+        for (const issueId of applied) observation.applied(issueId);
+        return maskValue({
+          ...status,
+          botFindings: [
+            ...status.reviews.filter((review) => review.authorIsBot),
+            ...status.reviewComments.filter((comment) => comment.authorIsBot),
+          ],
+        });
+      } finally {
+        observation.finish();
+      }
     },
   };
 }
