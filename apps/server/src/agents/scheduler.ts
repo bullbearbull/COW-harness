@@ -96,7 +96,7 @@ export class Scheduler {
   }
 
   /** Stop new moves; keep the lease until active moves finish or the deadline expires. */
-  close(): Promise<void> | undefined {
+  close(other?: Promise<void>): Promise<void> | undefined {
     if (this.#closing) return this.#drain;
     this.#closing = true;
     const stop = () => {
@@ -104,7 +104,7 @@ export class Scheduler {
       for (const release of this.#stopRunning) release();
       this.#notifyIdle();
     };
-    if (this.#running.size === 0) {
+    if (this.#running.size === 0 && other === undefined) {
       stop();
       return undefined;
     }
@@ -113,7 +113,7 @@ export class Scheduler {
       // Deliberately keep this deadline alive while the caller holds the lease.
       timer = setTimeout(resolve, MOVE_SHUTDOWN_MS);
     });
-    this.#drain = Promise.race([Promise.all(this.#running), timeout]).then(() => {
+    this.#drain = Promise.race([Promise.all([...this.#running, other]), timeout]).then(() => {
       clearTimeout(timer);
       stop();
     });
@@ -147,7 +147,7 @@ export class Router {
     private readonly maxAgentChain: number,
   ) {}
 
-  attach(log: EventLog, systemActorId: string): () => void {
+  attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
     const prepare = log.subscribeBeforeCommit((stored) => {
       if (!stored.line.type.startsWith("message.")) return;
       const target = this.#target(stored.line.payload as MessageEnvelope);
@@ -170,10 +170,7 @@ export class Router {
       prepare();
       throw error;
     }
-    return () => {
-      dispatch();
-      prepare();
-    };
+    return { dispatch, prepare };
   }
 
   /** The notification is only a hint; duplicate delivery cannot create a wake. */

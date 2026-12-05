@@ -91,6 +91,51 @@ describe("ToolRunner", () => {
     await s.engine.idle();
   });
 
+  it("saves a completed worker_call if the caller aborts while its handler is running", async () => {
+    const s = setup();
+    try {
+      const { call } = await openThread(s);
+      const issueId = await newIssue(s, call);
+      const input = {
+        issueId,
+        role: "worker",
+        directive: "Check fixture.",
+        reason: "Requested.",
+        idempotencyKey: "start-worker-once",
+      };
+      const abort = new AbortController();
+      let entered!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const handler = vi.fn(async () => {
+        entered();
+        await waiting;
+        return { accepted: true, secret: FAKE_KEY };
+      });
+      const runner = new ToolRunner(s.engine.log, s.engine.board, { worker_call: handler });
+      const first = runner.run(call, "worker_call", input, "first", abort.signal);
+      const rejected = expect(first).rejects.toThrow("fixture canceled");
+      await ready;
+      abort.abort(new Error("fixture canceled"));
+      const replay = runner.run(call, "worker_call", input, "replay");
+      release();
+      await rejected;
+      expect(await replay).toEqual({ ok: true, data: { accepted: true, secret: "<SECRET>" } });
+      expect(handler).toHaveBeenCalledOnce();
+      expect(
+        s.engine.log.list({ types: ["tool.result"] }).map(({ line }) => line.payload.callId),
+      ).not.toContain("first");
+      await s.engine.idle();
+    } finally {
+      await s.engine.close();
+    }
+  });
+
   it("awaits an unmarked thenable outside a transaction and masks its replay receipt", async () => {
     const s = setup();
     try {
@@ -307,7 +352,13 @@ describe("ToolRunner", () => {
           JSON.stringify({ data: { accepted: true, [FAKE_KEY]: "fixture" } }),
         );
       expect(keys()).toEqual([input.idempotencyKey]);
-      sqlite.exec("DROP TABLE audit_installation; PRAGMA user_version = 13;");
+      sqlite.exec(`
+        DROP TABLE agent_wake;
+        DROP TABLE agent_wake_chain;
+        DROP INDEX event_wake_tool_call;
+        DROP TABLE audit_installation;
+        PRAGMA user_version = 13;
+      `);
       sqlite
         .prepare(
           "INSERT INTO idempotency SELECT actor_id, tool, ?, input_hash, result, created_at FROM idempotency",

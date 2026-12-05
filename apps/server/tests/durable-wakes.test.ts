@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MOVE_SHUTDOWN_MS, Router, Scheduler } from "../src/agents/scheduler.js";
 import { WakeStore } from "../src/agents/wakes.js";
 import { ManualClock } from "../src/clock.js";
+import { migrate } from "../src/db/migrations.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
 import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
@@ -53,6 +54,88 @@ function fixture(maxAgentChain?: number) {
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
 describe("durable routing", () => {
+  it("migrates a main v14 database to wake schema v15 without changing its audit key", () => {
+    const { engine } = fixture();
+    const { sqlite } = engine.database;
+    const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
+    const originalKey = auditKey();
+    sqlite.exec(`
+      DROP TABLE agent_wake;
+      DROP TABLE agent_wake_chain;
+      DROP INDEX event_wake_tool_call;
+      PRAGMA user_version = 14;
+    `);
+    migrate(sqlite);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(15);
+    expect(rows(engine)).toEqual([]);
+    expect(auditKey()).toEqual(originalKey);
+  });
+
+  it.each(["postChat", "thread_open"] as const)(
+    "preserves the %s wake committed after close starts",
+    async (kind) => {
+      const { engine: seed, owner, project, start, quiet } = fixture();
+      await seed.close();
+      let entered!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const opener = () =>
+        scriptedModel([
+          {
+            calls: [
+              {
+                name: "thread_open",
+                input: {
+                  title: "Shutdown fixture",
+                  goal: "Persist the Orchestrator wake.",
+                  citeMessageIds: [initial.id],
+                },
+              },
+            ],
+          },
+        ]).model;
+      const silent = scriptedModel([]).model;
+      let first = true;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (options) => {
+          if (!first) return silent.doGenerate(options);
+          first = false;
+          entered();
+          await waiting;
+          return (kind === "thread_open" ? opener() : silent).doGenerate(options);
+        },
+      });
+      const running = start(model);
+      const initial = running.postChat(project.id, owner.id, "Finish while closing.");
+      await ready;
+      const closing = running.close();
+      const chat =
+        kind === "postChat"
+          ? running.postChat(project.id, owner.id, "Accepted during shutdown.")
+          : undefined;
+      release();
+      await closing;
+      const next = start();
+      const target = chat?.id ?? next.log.list({ types: ["message.thread.open"] })[0]?.line.id;
+      expect(target).toBeDefined();
+      expect(rows(next).find(({ triggerId }) => triggerId === target)).toMatchObject({
+        state: "queued",
+        attempts: 0,
+      });
+      await next.idle();
+      expect(quiet.prompts).toHaveLength(1);
+      expect(rows(next).find(({ triggerId }) => triggerId === target)).toMatchObject({
+        state: "done",
+        attempts: 1,
+      });
+    },
+  );
+
   it("commits the wake with its trigger and resumes it after immediate shutdown", async () => {
     const { engine, owner, project, start, quiet } = fixture();
     const trigger = engine.postChat(project.id, owner.id, "Queued fixture");

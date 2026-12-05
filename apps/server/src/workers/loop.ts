@@ -18,7 +18,12 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
-import { type WorkerGateway, WorkerPromptRejected, type WorkerStart } from "../ports.js";
+import {
+  type WorkerGateway,
+  WorkerPromptRejected,
+  type WorkerStart,
+  WorkerStartRejected,
+} from "../ports.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
@@ -148,12 +153,23 @@ export class BuiltinWorkers implements WorkerGateway {
   readonly #deps: WorkerDeps;
   readonly #runs = new Map<string, Runtime>();
   readonly #waitingPrompts = new Map<string, ModelMessage[]>();
+  #shuttingDown = false;
 
   constructor(deps: WorkerDeps) {
     this.#deps = deps;
   }
 
+  /** Cancel and await every in-process session, within Engine’s shared shutdown budget. */
+  shutdown(): Promise<void> | undefined {
+    this.#shuttingDown = true;
+    if (this.#runs.size === 0) return undefined;
+    return Promise.allSettled(
+      [...this.#runs.keys()].map((id) => this.cancel(id, "The engine is shutting down.")),
+    ).then(() => undefined);
+  }
+
   async start(request: WorkerStart): Promise<void> {
+    if (this.#shuttingDown) throw new WorkerStartRejected();
     const { board } = this.#deps;
     const row = board.getSession(request.sessionId);
     if (row === undefined || CLOSED.has(row.state) || this.#runs.has(row.id)) return;
@@ -195,6 +211,7 @@ export class BuiltinWorkers implements WorkerGateway {
     text: string,
     options?: { requireRuntime?: boolean },
   ): Promise<void> {
+    if (this.#shuttingDown) throw new WorkerPromptRejected("conflict");
     const { board } = this.#deps;
     const row = board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
@@ -552,6 +569,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #recordLateDiscardAndRelease(session: Runtime): Promise<void> {
+    if (!this.#deps.log.isOpen) return;
     const outcome = session.latePreparationDiscarded;
     if (outcome === undefined) return;
     session.lateDiscardRecord ??= this.#retryTerminalStorage(() =>
@@ -1004,7 +1022,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     let finalized = false;
     let verified: undefined | FinishResult;
-    if (session.writes && stopped) {
+    if (session.writes && stopped && this.#deps.log.isOpen) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
@@ -1089,6 +1107,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   async #recordTerminal(session: Runtime, terminal: TerminalRecord): Promise<void> {
     for (let attempt = 1; ; attempt++) {
+      if (!this.#deps.log.isOpen) return;
       try {
         this.#persistTerminal(session, terminal);
         break;

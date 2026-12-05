@@ -127,6 +127,8 @@ export class Engine {
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
   readonly #detach: () => void;
+  readonly #detachWakePreparation: () => void;
+  readonly #builtin: BuiltinWorkers | undefined;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
@@ -252,6 +254,7 @@ export class Engine {
             }
           : (builtin ?? unconnectedWorkers));
       this.#workers = workers;
+      this.#builtin = options.workers === undefined ? builtin : undefined;
       // A fresh database has nothing for a startup scan to reconcile. Any
       // existing reservations must be classified before event-driven draining.
       this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
@@ -318,8 +321,9 @@ export class Engine {
         void this.scheduler.close();
       });
       const router = new Router(this.board, this.scheduler, wakes, options.maxAgentChain ?? 20);
-      const detachRouter = router.attach(this.log, this.system.id);
-      startupCleanup.push(detachRouter);
+      const routerHooks = router.attach(this.log, this.system.id);
+      this.#detachWakePreparation = routerHooks.prepare;
+      startupCleanup.push(routerHooks.prepare, routerHooks.dispatch);
       decisionRecovery = recoverDecisionOutbox({
         board: this.board,
         log: this.log,
@@ -370,7 +374,7 @@ export class Engine {
         decisionRecovery?.close();
         detachWorkerReady?.();
         detachDispatch();
-        detachRouter();
+        routerHooks.dispatch();
         detachRecovery?.();
       };
     } catch (error) {
@@ -813,12 +817,16 @@ export class Engine {
     this.#dispatchRecoveryAbort.abort();
     clearTimeout(this.#dispatchRecoveryTimer);
     this.#dispatchRecoveryTimer = undefined;
-    const draining = this.scheduler.close();
-    if (draining === undefined) {
+    const draining = this.scheduler.close(this.#builtin?.shutdown());
+    const closeDatabase = () => {
+      this.#detachWakePreparation();
       this.database.close();
+    };
+    if (draining === undefined) {
+      closeDatabase();
       this.#closing = Promise.resolve();
     } else {
-      this.#closing = draining.then(() => this.database.close());
+      this.#closing = draining.then(closeDatabase);
     }
     return this.#closing;
   }

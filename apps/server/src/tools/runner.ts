@@ -96,6 +96,7 @@ export class ToolRunner {
     signal?: AbortSignal,
   ): Promise<AnyToolResult> {
     signal?.throwIfAborted();
+    if (!this.#log.isOpen) throw new Error("The engine is closed.");
     const projected = projectToolAuditInput(this.#board, call.projectId, tool, input);
     const safeInput = maskToolInput(projected);
     const inputHash =
@@ -120,12 +121,13 @@ export class ToolRunner {
 
     let result: AnyToolResult;
     try {
-      result = { ok: true, data: await this.#execute(full, tool, input, signal) };
+      result = { ok: true, data: await this.#execute(full, tool, input) };
     } catch (error) {
       result = { ok: false, error: toToolError(error) };
     }
 
     signal?.throwIfAborted();
+    if (!this.#log.isOpen) throw new Error("The engine is closed.");
     this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -138,12 +140,7 @@ export class ToolRunner {
     return result;
   }
 
-  async #execute(
-    call: ToolCall,
-    tool: string,
-    raw: unknown,
-    signal?: AbortSignal,
-  ): Promise<unknown> {
+  async #execute(call: ToolCall, tool: string, raw: unknown): Promise<unknown> {
     if (!LAYER_TOOLS[call.layer].includes(tool)) {
       throw new ToolFailure("forbidden", `The ${call.layer} cannot use ${tool}.`);
     }
@@ -184,8 +181,10 @@ export class ToolRunner {
       return maskValue(earlier.result.data);
     }
     const save = (data: unknown) => {
-      signal?.throwIfAborted();
       const safe = maskValue(data);
+      // Save completed work before propagating cancellation. Recovery fences
+      // uncertain outcomes that outlive the database and cannot be saved.
+      if (!this.#log.isOpen) return safe;
       this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: safe ?? null });
       return safe;
     };

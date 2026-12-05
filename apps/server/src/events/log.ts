@@ -70,6 +70,10 @@ export class EventLog {
     this.#clock = clock;
   }
 
+  get isOpen(): boolean {
+    return this.#database.sqlite.open;
+  }
+
   /**
    * Runs `fn` in one SQLite transaction. Nested calls join the outer one.
    * Events appended inside are announced once the outer transaction commits,
