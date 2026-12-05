@@ -361,6 +361,107 @@ describe("board HTTP API", () => {
     expect((await s.request(`${path}/activities`, "POST", {})).status).toBe(404);
   });
 
+  it("combines recipient mentions and open project work waiting for a person", async () => {
+    const s = fixture();
+    const requestCard = (projectId: string, title: string, issueId: string | null) => {
+      const thread = s.board.createThread({
+        projectId,
+        title,
+        goal: "Review the work.",
+        orchestratorId: s.engine.system.id,
+        openEventId: s.engine.ids.next("evt"),
+      });
+      return s.board.createDecision({
+        id: s.engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId,
+        request: {
+          question: "Continue?",
+          options: [
+            { label: "Yes", consequence: "Continue." },
+            { label: "No", consequence: "Pause." },
+          ],
+          recommended: 0,
+        },
+        requestEventId: s.engine.ids.next("evt"),
+      });
+    };
+    const issue = s.issue();
+    const comment = s.board.addComment({ issueId: issue.id, body: "Investigate" }, s.meta);
+    const [mention] = s.board.recordMentions(issue.id, comment.id, [s.ownerId], s.meta);
+    s.clock.advance(1_000);
+    const session = s.newSession(issue.id, comment.id);
+    const card = requestCard(s.projectId, "Thread only", null);
+    const other = s.issue({ projectId: s.secondProject.id });
+    const outsideCard = requestCard(s.secondProject.id, "Outsider thread", other.id);
+    const outside = s.newSession(other.id, comment.id);
+    const dormant = s.newSession(issue.id, comment.id);
+    const move = (
+      id: string,
+      state: "active" | "awaitingInput" | "stale",
+      projectId = s.projectId,
+    ) => s.board.setSessionState(id, state, { ...s.meta, projectId });
+    s.clock.advance(1_000);
+    s.board.addActivity({
+      sessionId: session.id,
+      authorId: s.workerId,
+      type: "elicitation",
+      body: "Which format should I use?\nUnneeded follow-up detail.",
+    });
+    move(session.id, "awaitingInput");
+    move(outside.id, "awaitingInput", s.secondProject.id);
+    move(dormant.id, "stale");
+    const path = `/projects/${s.projectId}/inbox?view=all`;
+    const initial = await (await checked(s.request, path)).json();
+    expect(initial.items).toHaveLength(3);
+    expect(initial.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: mention?.id,
+          kind: "mention",
+          issue: { id: issue.id, title: issue.title, key: `APP-${issue.number}` },
+          commentId: comment.id,
+        }),
+        expect.objectContaining({
+          id: card.id,
+          kind: "decision",
+          issue: null,
+          threadTitle: "Thread only",
+        }),
+        expect.objectContaining({
+          id: session.id,
+          kind: "blocked_session",
+          reason: "Which format should I use?",
+        }),
+      ]),
+    );
+    expect(JSON.stringify(initial)).not.toContain(outsideCard.id);
+    expect((await s.request(path, "GET", undefined, s.visitorToken)).status).toBe(403);
+    const first = await (await checked(s.request, `${path}&limit=1`)).json();
+    expect(first.items).toMatchObject([{ kind: "blocked_session", id: session.id }]);
+    expect(typeof first.nextCursor).toBe("string");
+    move(session.id, "active");
+    const next = await (
+      await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`)
+    ).json();
+    expect(next.items).toMatchObject([{ kind: "decision", id: card.id }]);
+    expect(typeof next.nextCursor).toBe("string");
+    s.board.answerDecision(card.id, 0, s.ownerId, "principal");
+    const last = await (
+      await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(next.nextCursor)}`)
+    ).json();
+    expect(last.items).toMatchObject([{ kind: "mention", id: mention?.id }]);
+    expect(last.nextCursor).toBeNull();
+    const malformed = Buffer.from(JSON.stringify([card.createdAt, "mention", card.id])).toString(
+      "base64url",
+    );
+    await checked(s.request, `${path}&cursor=not-an-inbox-cursor`, "GET", 400);
+    await checked(s.request, `${path}&cursor=${malformed}`, "GET", 400);
+    expect((await (await checked(s.request, path)).json()).items).toMatchObject([
+      { kind: "mention" },
+    ]);
+  });
+
   it("opens and reuses Worker sessions when the issue delegate actually changes", async () => {
     const s = fixture();
     const response = await checked(s.request, `/projects/${s.projectId}/issues`, "POST", 201, {

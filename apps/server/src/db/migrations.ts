@@ -476,6 +476,10 @@ CREATE TABLE agent_wake_chain (
   count INTEGER NOT NULL CHECK (count >= 0)
 );
 `,
+  `
+CREATE INDEX IF NOT EXISTS agent_activity_latest_elicitation
+  ON agent_activity(session_id, type, ephemeral, created_at DESC, id DESC);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

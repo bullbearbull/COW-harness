@@ -312,18 +312,30 @@ export const boardDispatch = sqliteTable("board_dispatch", {
   outcome: text("outcome", { mode: "json" }).$type<DispatchOutcome>(),
 });
 
-export const agentActivity = sqliteTable("agent_activity", {
-  id: text("id").primaryKey(),
-  sessionId: text("session_id").notNull(),
-  type: text("type").$type<ActivityKind>().notNull(),
-  body: text("body", { mode: "json" }).$type<Extract<Activity, { body: unknown }>["body"]>(),
-  action: text("action"),
-  parameter: text("parameter"),
-  result: text("result"),
-  ephemeral: integer("ephemeral", { mode: "boolean" }).notNull().default(false),
-  authorId: text("author_id").notNull(),
-  createdAt: text("created_at").notNull(),
-});
+export const agentActivity = sqliteTable(
+  "agent_activity",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    type: text("type").$type<ActivityKind>().notNull(),
+    body: text("body", { mode: "json" }).$type<Extract<Activity, { body: unknown }>["body"]>(),
+    action: text("action"),
+    parameter: text("parameter"),
+    result: text("result"),
+    ephemeral: integer("ephemeral", { mode: "boolean" }).notNull().default(false),
+    authorId: text("author_id").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("agent_activity_latest_elicitation").on(
+      table.sessionId,
+      table.type,
+      table.ephemeral,
+      sql`${table.createdAt} DESC`,
+      sql`${table.id} DESC`,
+    ),
+  ],
+);
 
 export const link = sqliteTable("link", {
   id: text("id").primaryKey(),

@@ -1527,6 +1527,39 @@ export class Board extends BoardData {
       .all();
   }
 
+  listOpenInboxDecisions(projectId: string) {
+    return this.#db
+      .select({ card: t.decision, thread: t.thread })
+      .from(t.decision)
+      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
+      .where(and(eq(t.thread.projectId, projectId), eq(t.decision.status, "open")))
+      .all();
+  }
+
+  listWaitingInboxSessions(projectId: string) {
+    return this.#db
+      .select({ session: t.agentSession, issue: t.issue })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .where(and(eq(t.issue.projectId, projectId), eq(t.agentSession.state, "awaitingInput")))
+      .all();
+  }
+
+  latestInboxElicitation(sessionId: string) {
+    return this.#db
+      .select({ body: t.agentActivity.body, createdAt: t.agentActivity.createdAt })
+      .from(t.agentActivity)
+      .where(
+        and(
+          eq(t.agentActivity.sessionId, sessionId),
+          eq(t.agentActivity.type, "elicitation"),
+          eq(t.agentActivity.ephemeral, false),
+        ),
+      )
+      .orderBy(desc(t.agentActivity.createdAt), desc(t.agentActivity.id))
+      .get();
+  }
+
   /**
    * Answers an open card. The update only touches a card that is still open,
    * so a second answer can never replace the first; it returns undefined then.
