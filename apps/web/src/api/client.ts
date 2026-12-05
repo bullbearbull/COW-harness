@@ -165,6 +165,15 @@ export class ApiClient {
     );
   }
 
+  recheckMergeHostOutcome(decisionId: string, signal?: AbortSignal) {
+    return this.request<{ hostOutcome: MergeHostOutcome; corrected: boolean }>(
+      `/api/decisions/${encodeURIComponent(decisionId)}/host-outcome/recheck`,
+      undefined,
+      signal,
+      "POST",
+    );
+  }
+
   getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
     return this.request(
       `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,

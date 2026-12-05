@@ -7,6 +7,7 @@ import {
   type DecisionRequest,
   DecisionRequestShape,
   type Effort,
+  GitSha,
   type IssueSpec,
   isClosedThread,
   MergeHostOutcome,
@@ -46,7 +47,7 @@ import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
 import { mergeNeedsReconciliation, replacementReviewPending } from "./merge-review.js";
-import { effectKey } from "./repositories/tools.js";
+import { effectKey, projectRepo } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
 
@@ -1847,6 +1848,108 @@ export class Board extends BoardData {
         { decisionId: id, ...detail },
       );
       return { hostOutcome };
+    });
+  }
+
+  canRecheckMergeHostOutcome(card: DecisionRow, personId: string): boolean {
+    const thread = this.getThread(card.threadId);
+    return (
+      thread !== undefined &&
+      this.getProject(thread.projectId)?.ownerId === personId &&
+      observedOwnerOutcome(card) === "not_merged"
+    );
+  }
+
+  mergeHostRecheckTarget(id: string, personId: string) {
+    const card = this.getDecision(id);
+    const thread = card && this.getThread(card.threadId);
+    const project = thread && this.getProject(thread.projectId);
+    if (!card || !thread || !project)
+      throw new ToolFailure("not_found", "The decision card was not found.");
+    if (project.ownerId !== personId)
+      throw new ToolFailure("forbidden", "Only the project owner can recheck the host outcome.");
+    const action = DecisionRequestShape.safeParse(card.request).data?.action;
+    if (action?.type !== "pr.merge")
+      throw new ToolFailure("not_found", "The merge decision was not found.");
+    const detail = card.execution?.detail;
+    if (
+      card.executedAt !== null &&
+      typeof detail === "object" &&
+      detail !== null &&
+      "reason" in detail &&
+      detail.reason === "merge_host_outcome_corrected"
+    )
+      return { alreadyCorrected: true as const };
+    if (!this.canRecheckMergeHostOutcome(card, personId))
+      throw new ToolFailure("conflict", "Only a recorded not-merged outcome can be rechecked.");
+    projectRepo(project, action.repo);
+    const recorded = this.#log.list({
+      projectId: project.id,
+      threadId: thread.id,
+      decisionId: id,
+      types: ["decision.merge_outcome_recorded"],
+      latest: 1,
+    })[0]?.line;
+    if (
+      recorded?.payload.hostOutcome !== "not_merged" ||
+      recorded.payload.repo !== action.repo ||
+      recorded.payload.pr !== action.pr ||
+      recorded.payload.pinnedHeadSha !== action.headSha
+    )
+      throw new ToolFailure("conflict", "The original host outcome record cannot be verified.");
+    return {
+      alreadyCorrected: false as const,
+      thread,
+      project,
+      action,
+      priorRecordId: recorded.id,
+    };
+  }
+
+  correctMergeHostOutcome(
+    decisionId: string,
+    personId: string,
+    priorRecordId: string,
+    evidence: { mergeSha: string; mergedHeadSha: string },
+  ) {
+    return this.#log.transaction(() => {
+      const current = this.mergeHostRecheckTarget(decisionId, personId);
+      if (current.alreadyCorrected) return;
+      if (
+        current.priorRecordId !== priorRecordId ||
+        current.action.headSha !== evidence.mergedHeadSha ||
+        !GitSha.safeParse(evidence.mergeSha).success
+      )
+        throw new ToolFailure("conflict", "Host evidence does not match the approved revision.");
+      const detail = {
+        reason: "merge_host_outcome_corrected",
+        hostOutcome: "merged",
+        previousRecordId: priorRecordId,
+        evidence: {
+          repo: current.action.repo,
+          pr: current.action.pr,
+          mergeSha: evidence.mergeSha,
+          mergedHeadSha: evidence.mergedHeadSha,
+        },
+      };
+      // Correct only the visible decision. The retired approval/effect is never
+      // reopened or sent back to any host write path.
+      this.#db
+        .update(t.decision)
+        .set({ status: "answered", executedAt: this.#clock.iso(), execution: { ok: true, detail } })
+        .where(eq(t.decision.id, decisionId))
+        .run();
+      this.#event(
+        "decision.merge_outcome_corrected",
+        current.project.id,
+        {
+          actor: { kind: "human", id: personId },
+          trust: "principal",
+          threadId: current.thread.id,
+          causedBy: priorRecordId,
+        },
+        { decisionId, ...detail },
+      );
     });
   }
 

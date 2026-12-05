@@ -274,7 +274,13 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       thread: threadView(thread),
       decisions: engine.board
         .listDecisions(thread.id)
-        .map((card) => decisionView(card, engine.board.canRecordMergeHostOutcome(card))),
+        .map((card) =>
+          decisionView(
+            card,
+            engine.board.canRecordMergeHostOutcome(card),
+            engine.board.canRecheckMergeHostOutcome(card, c.get("personId")),
+          ),
+        ),
       messages: messages.map(({ line }) => line.payload),
     });
   });
@@ -306,6 +312,15 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
         hostOutcome,
       ),
     );
+  });
+
+  app.post("/api/decisions/:decisionId/host-outcome/recheck", async (c) => {
+    const result = await engine.recheckMergeHostOutcome(
+      c.req.param("decisionId"),
+      c.get("personId"),
+    );
+    c.header("Cache-Control", "no-store");
+    return c.json(result);
   });
 
   app.post("/api/decisions/:decisionId/answer", async (c) => {
@@ -445,7 +460,11 @@ export function scopedMcpBearer(token: string | undefined): (request: Request) =
   return (request) => knownDigest(hash, bearerDigest(request));
 }
 
-function decisionView(card: DecisionRow, canRecordMergeHostOutcome: boolean) {
+function decisionView(
+  card: DecisionRow,
+  canRecordMergeHostOutcome: boolean,
+  canRecheckMergeHostOutcome: boolean,
+) {
   return {
     id: card.id,
     status: card.status,
@@ -456,5 +475,6 @@ function decisionView(card: DecisionRow, canRecordMergeHostOutcome: boolean) {
     executedAt: card.executedAt,
     execution: card.execution,
     ...(canRecordMergeHostOutcome ? { canRecordMergeHostOutcome } : {}),
+    ...(canRecheckMergeHostOutcome ? { canRecheckMergeHostOutcome } : {}),
   };
 }

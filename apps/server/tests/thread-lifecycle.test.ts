@@ -638,24 +638,20 @@ it("retains the start fence for boot recovery if terminal persistence remains un
 
 function deferThreadWake(f: Awaited<ReturnType<typeof fixture>>, state: "queued" | "running") {
   const { engine, thread } = f;
-  const trigger = engine.log.append({
-    projectId: f.projectId,
-    threadId: thread.id,
-    type: "thread.fixture",
-    actor: f.call.agent,
-    trust: "relay",
-    payload: {},
-  });
-  engine.database.db
-    .insert(agentWake)
-    .values({
-      agentId: thread.orchestratorId,
-      triggerId: trigger.id,
-      state,
-      attempts: state === "running" ? 1 : 0,
-      queuedAt: trigger.ts,
-    })
-    .run();
+  const queue = vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+  const trigger = engine.postThreadMessage(thread.id, f.ownerId, "Fixture queued message.");
+  queue.mockRestore();
+  if (state === "running") {
+    engine.database.db
+      .update(agentWake)
+      .set({
+        state: "running",
+        attempts: 1,
+        startedAt: trigger.ts,
+      })
+      .where(eq(agentWake.triggerId, trigger.id))
+      .run();
+  }
   return () =>
     engine.database.db.select().from(agentWake).where(eq(agentWake.triggerId, trigger.id)).get();
 }
@@ -951,6 +947,61 @@ it.each(["merged", "not_merged"])(
     }
   },
 );
+
+it("corrects only a recorded not-merged decision from same-revision host evidence without resending", async () => {
+  const f = await fixture();
+  try {
+    const card = makeMergeCard(f, { choose: 0 });
+    const key = effectKey("decision", card.id);
+    f.engine.board.claimExternal(key, "fixture");
+    expect((await recordHost(f, card.id, "not_merged")).status).toBe(200);
+    const stored = f.engine.board.getDecision(card.id);
+    const read = vi.spyOn(f.repo, "pullRequestMergeResult").mockResolvedValue(null);
+    const merge = vi.spyOn(f.repo, "mergePullRequest");
+    const recheck = (token = principal) =>
+      f.app.request(`/api/decisions/${card.id}/host-outcome/recheck`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    expect(await (await f.get(`/api/threads/${f.thread.id}`)).json()).toMatchObject({
+      decisions: [{ id: card.id, canRecheckMergeHostOutcome: true }],
+    });
+    expect((await recheck(stranger)).status).toBe(403);
+    expect(read).not.toHaveBeenCalled();
+    expect(await (await recheck()).json()).toEqual({ hostOutcome: "not_merged", corrected: false });
+    read.mockResolvedValueOnce({ mergeSha: "b".repeat(40), mergedHeadSha: "c".repeat(40) });
+    expect(await (await recheck()).json()).toEqual({ hostOutcome: "not_merged", corrected: false });
+    expect(f.engine.board.getDecision(card.id)).toEqual(stored);
+    expect(f.engine.log.list({ types: ["decision.merge_outcome_corrected"] })).toEqual([]);
+    await f.lifecycle("complete");
+    const evidence = { mergeSha: "b".repeat(40), mergedHeadSha: "a".repeat(40) };
+    read.mockResolvedValueOnce(evidence);
+    expect(await (await recheck()).json()).toEqual({ hostOutcome: "merged", corrected: true });
+    expect(await (await recheck()).json()).toEqual({ hostOutcome: "merged", corrected: true });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(merge).not.toHaveBeenCalled();
+    const original = f.engine.log.list({ types: ["decision.merge_outcome_recorded"] })[0]?.line.id;
+    expect(
+      f.engine.log.list({ types: ["decision.merge_outcome_corrected"] }).map(({ line }) => line),
+    ).toMatchObject([
+      {
+        causedBy: original,
+        payload: { decisionId: card.id, previousRecordId: original, evidence },
+      },
+    ]);
+    const corrected = f.engine.board.getDecision(card.id);
+    expect(corrected).toMatchObject({ status: "answered", execution: { ok: true } });
+    expect(corrected?.executedAt).not.toBeNull();
+    expect(f.engine.board.getExternal(key)?.result).toMatchObject({ hostOutcome: "not_merged" });
+    expect((await fails(f, f.call, "decision_execute", { decisionId: card.id })).code).toBe(
+      "conflict",
+    );
+    expect(merge).not.toHaveBeenCalled();
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
 
 it("records legacy uncertain evidence but never replaces a clean answer, refusal, or executed merge", async () => {
   const f = await fixture();
