@@ -49,6 +49,7 @@ const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
   invalid_input: 400,
   not_found: 404,
   forbidden: 403,
+  reserved_subject: 403,
   conflict: 409,
   limit: 429,
   upstream: 502,

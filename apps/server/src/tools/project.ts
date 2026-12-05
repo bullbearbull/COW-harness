@@ -2,6 +2,7 @@ import { checkBoundary, checkSecrets, OPEN_SESSION_STATES } from "@cow-harness/p
 import { MemoryReadInput, MemoryWriteInput, RequestThreadInput } from "@cow-harness/protocol";
 import type { TeamRow } from "../board/data.js";
 import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
+import { isDecisionMemorySubject } from "../decision-memory.js";
 import type { Messages } from "../messages.js";
 import { boundaryConfig } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
@@ -99,6 +100,7 @@ export function projectToolAuditInput(
     }
     if (tool === "memory_write") {
       const parsed = MemoryWriteInput.parse(input);
+      if (isDecisionMemorySubject(parsed.subject)) return { subject: parsed.subject };
       checkMemory(parsed.subject, parsed.content);
       return parsed;
     }
@@ -193,6 +195,11 @@ export function createProjectHandlers(board: Board, messages: Messages): ToolHan
 
     memory_write: ({ subject, content }, call) => {
       requireProject(board, call.projectId);
+      if (isDecisionMemorySubject(subject))
+        throw new ToolFailure(
+          "reserved_subject",
+          "This project memory subject is reserved for the system.",
+        );
       checkMemory(subject, content);
       board.writeMemory(call.projectId, subject, content, meta(call));
       return { subject };

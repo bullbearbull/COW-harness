@@ -73,6 +73,7 @@ export class TrackedProcessJournal {
   private readonly root: string;
   private readonly directory: string;
   private readonly file: string;
+  private readonly recoveryMarker: string;
   private rows = new Map<number, TrackedProcess>();
   private tail: Promise<unknown> = Promise.resolve();
   private needsArchive = false;
@@ -83,6 +84,7 @@ export class TrackedProcessJournal {
   private writeFailed = false;
   private stalledWrite = false;
   private restoredCoverage = true;
+  private recoveryBlocked = false;
   private startupCleanup: "idle" | "pending" | "failed" = "idle";
 
   health() {
@@ -92,7 +94,7 @@ export class TrackedProcessJournal {
   }
 
   canConfirmRuntimeAbsence() {
-    return this.restoredCoverage && !this.stalledWrite;
+    return this.restoredCoverage && !this.recoveryBlocked && !this.stalledWrite;
   }
 
   recoveredIntents(): ReadonlyArray<StartIntent> {
@@ -111,6 +113,7 @@ export class TrackedProcessJournal {
     this.root = path.resolve(root);
     this.directory = path.join(this.root, ".runner-processes");
     this.file = path.join(this.directory, "tracked.json");
+    this.recoveryMarker = path.join(this.directory, "coverage-recovery.pending");
   }
 
   workspace(issue: string) {
@@ -233,6 +236,14 @@ export class TrackedProcessJournal {
       let intentions: unknown[];
       try {
         await this.checkDirectory(false);
+        this.recoveryBlocked = await lstat(this.recoveryMarker).then(
+          () => true,
+          (error: unknown) => {
+            if (errorCode(error) === "ENOENT") return false;
+            throw error;
+          },
+        );
+        if (this.recoveryBlocked) this.restoredCoverage = false;
         const file = await open(
           this.file,
           constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -379,6 +390,56 @@ export class TrackedProcessJournal {
       }
       return restored;
     });
+  }
+
+  /**
+   * Explicit offline operator recovery. Verification must prove a fresh,
+   * isolated runtime after the old namespace was stopped; the caller must
+   * prevent admission for the whole operation. Preserve the old journal.
+   */
+  async recoverCoverage(confirmed: boolean, verifyEmptyNamespace: () => Promise<boolean>) {
+    if (!confirmed || this.canConfirmRuntimeAbsence() || !(await verifyEmptyNamespace()))
+      throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
+    this.recoveryBlocked = true;
+    const syncDirectory = async () => {
+      const fd = await open(
+        this.directory,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      try {
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+    };
+    try {
+      await this.checkDirectory(true);
+      const marker = await open(this.recoveryMarker, "wx", 0o600).catch((error: unknown) => {
+        if (errorCode(error) === "EEXIST") return undefined;
+        throw error;
+      });
+      if (marker !== undefined) {
+        try {
+          await marker.sync();
+        } finally {
+          await marker.close();
+        }
+      }
+      await syncDirectory();
+      await this.write(async (deadline) => {
+        if (!(await verifyEmptyNamespace()))
+          throw new RunnerError("conflict", "Process coverage recovery lost verification.");
+        this.needsArchive = true;
+        this.restoredCoverage = true;
+        await this.commit(new Map(), new Map(), new Set(this.dirtySessions), deadline);
+      });
+      await rm(this.recoveryMarker);
+      await syncDirectory();
+      this.recoveryBlocked = false;
+    } catch (error) {
+      this.restoredCoverage = false;
+      throw error;
+    }
   }
 
   /** A timed-out caller will not launch; wait for the real write before repairing disk. */
