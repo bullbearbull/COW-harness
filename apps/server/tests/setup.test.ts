@@ -687,3 +687,91 @@ describe("first-run API", () => {
     expect(s.engine.board.getProject(s.projectId)?.settings).toEqual(before);
   });
 });
+
+it("opens ready setup independently of a hung protection lookup and coalesces authorized reads", async () => {
+  let finish: (
+    result: Awaited<ReturnType<NonNullable<SetupOptions["defaultBranchProtection"]>>>,
+  ) => void = () => {
+    throw new Error("Missing fixture resolver.");
+  };
+  const lookup = new Promise<
+    Awaited<ReturnType<NonNullable<SetupOptions["defaultBranchProtection"]>>>
+  >((resolve) => {
+    finish = resolve;
+  });
+  const probe = vi.fn<NonNullable<SetupOptions["defaultBranchProtection"]>>(() => lookup);
+  const s = fixture({ branchHead: async () => "a".repeat(40), defaultBranchProtection: probe });
+  expect(
+    (
+      await s.app.request(
+        s.repo,
+        request(OWNER_TOKEN, { repo: "acme/app", baseBranch: "integration" }),
+      )
+    ).status,
+  ).toBe(200);
+  const path = `/api/projects/${s.projectId}/setup/repository-protection`;
+  expect((await s.app.request(path, request(OTHER_TOKEN))).status).toBe(403);
+  expect(probe).not.toHaveBeenCalled();
+
+  const member = vi.spyOn(s.engine, "requireMember");
+  try {
+    const first = s.app.request(path, request());
+    const second = s.app.request(path, request());
+    await vi.waitFor(() => expect(member).toHaveBeenCalledTimes(2));
+    const ready = await s.app.request(s.status, request());
+    expect(ready.status).toBe(200);
+    const status = await ready.json();
+    expect(status).toMatchObject({
+      nextStep: null,
+      repositoryProtectionAvailable: true,
+      repository: { repo: "acme/app", baseBranch: "integration" },
+    });
+    expect(status).not.toHaveProperty("repositoryProtection");
+    expect(probe).toHaveBeenCalledExactlyOnceWith("acme/app");
+
+    const protection = {
+      status: "protected",
+      pullRequestRequired: true,
+      forcePushBlocked: null,
+      bypassVisibility: "exceptions_visible",
+    } as const;
+    const upstream = {
+      ...protection,
+      rules: ["private actor"],
+      privateDiagnostic: "private placeholder",
+    };
+    finish(upstream);
+    for (const response of await Promise.all([first, second])) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.json()).toEqual({ repo: "acme/app", protection });
+    }
+  } finally {
+    finish({ status: "unknown", reason: "host_unavailable" });
+    member.mockRestore();
+  }
+});
+
+it("normalizes unsupported or failed protection responses without exposing raw host diagnostics", async () => {
+  const probe = vi.fn<NonNullable<SetupOptions["defaultBranchProtection"]>>();
+  const s = fixture({ branchHead: async () => "a".repeat(40), defaultBranchProtection: probe });
+  expect(
+    (
+      await s.app.request(
+        s.repo,
+        request(OWNER_TOKEN, { repo: "acme/app", baseBranch: "integration" }),
+      )
+    ).status,
+  ).toBe(200);
+  const path = `/api/projects/${s.projectId}/setup/repository-protection`;
+  probe.mockResolvedValueOnce({ status: "unknown", reason: "access_unavailable" });
+  probe.mockRejectedValueOnce(new Error("Private fixture failure."));
+  for (const reason of ["access_unavailable", "host_unavailable"]) {
+    const result = await s.app.request(path, request());
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({
+      repo: "acme/app",
+      protection: { status: "unknown", reason },
+    });
+  }
+});

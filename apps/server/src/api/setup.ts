@@ -1,6 +1,7 @@
 import { checkSecrets } from "@cow-harness/policy";
 import type { Hono } from "hono";
 import { z } from "zod";
+import type { BranchProtectionStatus } from "../../../../packages/repo-host/src/types.js";
 import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
 import { getAdapter } from "../models/adapters.js";
@@ -19,6 +20,7 @@ export interface SetupOptions {
   credentialStatus?: () => readonly ProviderCredentialStatus[];
   /** An authenticated read on the configured repository host; no write port. */
   branchHead?: RepoHost["branchHead"];
+  defaultBranchProtection?: RepoHost["defaultBranchProtection"];
   workerWriteStatus?: () => { state: WriteRunnerStatus; detail: string };
 }
 
@@ -95,7 +97,70 @@ function credentialSummary(options: SetupOptions): ProviderCredentialStatus[] {
   ].sort((a, b) => a.envName.localeCompare(b.envName));
 }
 
+async function protectionSummary(
+  options: SetupOptions,
+  repo: string,
+): Promise<BranchProtectionStatus> {
+  if (options.defaultBranchProtection === undefined)
+    return { status: "unknown", reason: "unsupported" };
+  try {
+    const result = await options.defaultBranchProtection(repo);
+    if (result.status === "protected" || result.status === "unprotected") {
+      return {
+        status: result.status,
+        pullRequestRequired:
+          typeof result.pullRequestRequired === "boolean" ? result.pullRequestRequired : null,
+        forcePushBlocked:
+          typeof result.forcePushBlocked === "boolean" ? result.forcePushBlocked : null,
+        bypassVisibility:
+          result.bypassVisibility === "exceptions_visible" ? "exceptions_visible" : "unknown",
+      };
+    }
+    if (
+      result.status === "unknown" &&
+      ["access_unavailable", "host_unavailable", "unsupported", "incomplete"].includes(
+        result.reason,
+      )
+    )
+      return { status: "unknown", reason: result.reason };
+  } catch {
+    // Never expose transport errors, URLs, headers or raw host responses.
+  }
+  return { status: "unknown", reason: "host_unavailable" };
+}
+
+function setupRepository(project: { settings: { repo?: unknown; baseBranch?: unknown } }) {
+  const result = RepositoryBody.safeParse({
+    repo: project.settings.repo,
+    baseBranch: project.settings.baseBranch,
+  });
+  return result.success && Object.values(result.data).every((value) => checkSecrets(value).ok)
+    ? result.data
+    : null;
+}
+
 export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options: SetupOptions) {
+  // This mount has a single configured host credential. Every caller still
+  // passes project membership before it can join any repository lookup.
+  const protectionFlights = new Map<string, Promise<BranchProtectionStatus>>();
+  app.get("/api/projects/:projectId/setup/repository-protection", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const projectId = c.req.param("projectId");
+    const personId = c.get("personId");
+    const repository = setupRepository(engine.requireMember(projectId, personId));
+    if (repository === null) throw notFound("The setup repository");
+    const { repo } = repository;
+    let flight = protectionFlights.get(repo);
+    if (flight === undefined) {
+      flight = protectionSummary(options, repo).finally(() => protectionFlights.delete(repo));
+      protectionFlights.set(repo, flight);
+    }
+    const protection = await flight;
+    const updated = setupRepository(engine.requireMember(projectId, personId));
+    if (updated?.repo !== repo) throw notFound("The setup repository");
+    return c.json({ repo, protection });
+  });
+
   app.get("/api/setup/status", (c) => {
     c.header("Cache-Control", "no-store");
     const personId = c.get("personId");
@@ -113,14 +178,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       checkSecrets(owner.displayName).ok
         ? owner.displayName
         : "";
-    const repository = RepositoryBody.safeParse({
-      repo: project.settings.repo,
-      baseBranch: project.settings.baseBranch,
-    });
-    const repo =
-      repository.success && Object.values(repository.data).every((value) => checkSecrets(value).ok)
-        ? repository.data
-        : null;
+    const repo = setupRepository(project);
     const repositoryDeferred = options.branchHead === undefined;
     const providers = credentialSummary(options);
     const models = engine.assignments.list(project.id);
@@ -150,6 +208,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       nextStep: STEPS.find((step) => !steps[step]) ?? null,
       owner: { displayName },
       repository: repo,
+      repositoryProtectionAvailable: repo !== null && options.defaultBranchProtection !== undefined,
       repositoryDeferred,
       providers,
       chatReady,

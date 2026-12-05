@@ -129,6 +129,11 @@ export function configuredRepoHost(
               host.sameRepositoryName?.(expected, observed) === true,
           }),
       branchHead: async (repo, branch) => host.branchHead(name(repo), branch),
+      defaultBranchProtection: async (repo) =>
+        (await host.defaultBranchProtection?.(name(repo))) ?? {
+          status: "unknown",
+          reason: "unsupported",
+        },
       compareBranches: async (repo, base, head) => host.compareBranches(name(repo), base, head),
       pullRequestHead: async (repo, pr) => host.pullRequestHead(name(repo), pr),
       pullRequestIdentity: async (repo, pr) => host.pullRequestIdentity(name(repo), pr),

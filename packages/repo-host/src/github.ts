@@ -8,6 +8,7 @@ import {
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
+  BranchProtectionStatus,
   PullRequestDiff,
   PullRequestFile,
   PullRequestOpened,
@@ -168,7 +169,12 @@ export class GitHubRepoHost implements RepoHost {
       .slice(0, 300);
   }
 
-  private async request(url: string, method: Method, body?: object): Promise<Response> {
+  private async request(
+    url: string,
+    method: Method,
+    body?: object,
+    signal = AbortSignal.timeout(this.timeoutMs),
+  ): Promise<Response> {
     const headers = {
       Authorization: `Bearer ${this.token}`,
       Accept: "application/vnd.github+json",
@@ -182,7 +188,7 @@ export class GitHubRepoHost implements RepoHost {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "error",
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal,
       });
     } catch (error) {
       if (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) {
@@ -370,6 +376,69 @@ export class GitHubRepoHost implements RepoHost {
     const sha = str(data.sha);
     validateSha(sha);
     return { sha };
+  }
+
+  async defaultBranchProtection(repo: string): Promise<BranchProtectionStatus> {
+    try {
+      const prefix = repoPath(repo);
+      const deadline = AbortSignal.timeout(Math.min(4_000, this.timeoutMs));
+      const get = (suffix: string) =>
+        this.request(`${this.apiUrl}${prefix}${suffix}`, "GET", undefined, deadline);
+      const unknown = (response: Response): BranchProtectionStatus => ({
+        status: "unknown",
+        reason: [401, 403, 404].includes(response.status)
+          ? "access_unavailable"
+          : "host_unavailable",
+      });
+
+      // Repository metadata identifies the actual default, which need not
+      // be the base branch selected for this project.
+      const info = await get("");
+      if (!info.ok) return unknown(info);
+      const branch = str(obj(await tryJson(info)).default_branch);
+      validateBranch(branch);
+      if (this.token !== "" && branch.includes(this.token))
+        return { status: "unknown", reason: "incomplete" };
+      const encoded = encodeURIComponent(branch);
+      const branchResponse = await get(`/branches/${encoded}`);
+      if (!branchResponse.ok) return unknown(branchResponse);
+      const branchData = obj(await tryJson(branchResponse));
+      if (typeof branchData.protected !== "boolean" || branchData.name !== branch)
+        return { status: "unknown", reason: "incomplete" };
+
+      // Unlike classic protection details, active rules only require Metadata:read.
+      const rulesResponse = await get(`/rules/branches/${encoded}?per_page=100`);
+      if (!rulesResponse.ok) return unknown(rulesResponse);
+      if (/rel="next"/u.test(rulesResponse.headers.get("link") ?? ""))
+        return { status: "unknown", reason: "incomplete" };
+      const visibleRules = list(await tryJson(rulesResponse)).map(obj);
+      const rules = visibleRules.map((entry) => str(entry.type));
+      const protectedBranch = branchData.protected || rules.length > 0;
+      // Branch endpoints often omit bypass actors. Only report affirmative
+      // evidence, never private identifiers or the absence of exceptions.
+      const visibleBypass = visibleRules.some(
+        ({ bypass_actors }) =>
+          Array.isArray(bypass_actors) &&
+          bypass_actors.some(
+            (actor: unknown) =>
+              actor !== null &&
+              typeof actor === "object" &&
+              "actor_type" in actor &&
+              typeof actor.actor_type === "string" &&
+              actor.actor_type.length > 0,
+          ),
+      );
+      // A protected branch can also have classic rules that this credential
+      // cannot inspect. An unobserved individual rule is not proof of absence.
+      return {
+        status: protectedBranch ? "protected" : "unprotected",
+        pullRequestRequired: rules.includes("pull_request") || (protectedBranch ? null : false),
+        forcePushBlocked: rules.includes("non_fast_forward") || (protectedBranch ? null : false),
+        bypassVisibility: visibleBypass ? "exceptions_visible" : "unknown",
+      };
+    } catch {
+      return { status: "unknown", reason: "host_unavailable" };
+    }
   }
 
   async branchHead(repo: string, branch: string): Promise<string | null> {

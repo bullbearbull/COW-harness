@@ -20,7 +20,11 @@ import { ConnectForm } from "./components/ConnectForm";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
-import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
+import {
+  RepositoryDeferredNotice,
+  RepositoryProtectionNotice,
+  SetupGate,
+} from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
 const MODEL_SETTINGS_FRAGMENT = "#model-settings";
@@ -252,6 +256,7 @@ function Workspace({
         </button>
       </header>
       {setup?.repositoryDeferred && <RepositoryDeferredNotice />}
+      <RepositoryProtectionNotice api={api} setup={setup} />
       {(!chatReady.coordinator || !chatReady.orchestrator) && (
         <p role="note" lang="ko">
           모델이 준비되지 않은 채팅은 사용할 수 없습니다.{" "}
