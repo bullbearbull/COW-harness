@@ -363,6 +363,32 @@ describe("board HTTP API", () => {
     });
   });
 
+  it("keeps the seeded type match when moving to a reordered team", async () => {
+    const s = fixture();
+    const before = s.issue({ statusId: "canceled" });
+    const other = s.board.createTeam(
+      { projectId: s.projectId, key: "TARGET", name: "Target team" },
+      s.meta,
+    );
+    const path = `/teams/${other.id}/statuses`;
+    const order = s.board
+      .listStatuses(s.projectId, other.id)
+      .toReversed()
+      .map(({ id }) => id);
+    const reordered = await written(s, path, "PUT", 200, "issue.team_statuses_updated", {
+      statusIds: order,
+    });
+    const { statuses } = (await reordered.json()) as { statuses: { id: string }[] };
+    expect(statuses.map(({ id }) => id)).toEqual(order);
+    expect(statuses[0]?.id).toBe(`${other.id}:duplicate`);
+    const moved = await written(s, `/issues/${before.id}`, "PATCH", 200, "issue.updated", {
+      teamId: other.id,
+    });
+    expect(await moved.json()).toMatchObject({
+      issue: { id: before.id, teamId: other.id, statusId: `${other.id}:canceled` },
+    });
+  });
+
   it("writes and edits comments and creates and removes relations", async () => {
     const s = fixture();
     const first = s.issue();

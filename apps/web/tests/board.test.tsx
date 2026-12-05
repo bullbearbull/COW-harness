@@ -197,6 +197,14 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       const body = JSON.parse(String(init.body)) as { name: string };
       const id = path.split("/").at(-1);
       statusEdits.push({ method: init.method, path, body });
+      if (teamStatuses.some((row) => row.id !== id && row.name === body.name)) {
+        return Response.json(
+          {
+            error: { code: "conflict", message: "The status name is already in use in this team." },
+          },
+          { status: 409 },
+        );
+      }
       teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name: body.name } : row));
       return Response.json({ status: teamStatuses.find((row) => row.id === id) });
     }
@@ -529,6 +537,27 @@ describe("web project board", () => {
     });
     await waitFor(() => expect(headings()).toEqual(["Reviewing", "Planned"]));
     expect(await screen.findByRole("textbox", { name: "Reviewing status name" })).toBeTruthy();
+  });
+
+  it("clears the previous team status error on edit and shows a new save error", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await screen.findByRole("option", { name: "Design team" });
+    await user.selectOptions(screen.getByLabelText("Team"), "team-design");
+    await user.click(screen.getByText("Edit team statuses"));
+    const editor = screen.getByRole("textbox", { name: "Queued status name" });
+    const save = screen.getByRole("button", { name: "Save Queued name" });
+    const message = "The status name is already in use in this team.";
+    await user.clear(editor);
+    await user.type(editor, "Review");
+    await user.click(save);
+    expect(await screen.findByText(message)).toBeTruthy();
+    await user.clear(editor);
+    expect(screen.queryByText(message)).toBeNull();
+    await user.type(editor, "Review ");
+    await user.click(save);
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(server.statusEdits).toHaveLength(2);
   });
 
   it("uses the selected team and label on the server and clears the label when teams change", async () => {

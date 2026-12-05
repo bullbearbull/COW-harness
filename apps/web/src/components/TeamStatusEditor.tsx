@@ -53,6 +53,7 @@ export function TeamStatusEditor({ team, api, loading, refresh }: EditorProps) {
               key={status.name}
               status={status}
               disabled={disabled}
+              onEdit={() => setError(undefined)}
               onSave={(name) => void save(() => api.renameTeamStatus(team.id, status.id, name))}
             />
             <button
@@ -81,10 +82,12 @@ export function TeamStatusEditor({ team, api, loading, refresh }: EditorProps) {
 function StatusNameForm({
   status,
   disabled,
+  onEdit,
   onSave,
 }: {
   status: BoardStatus;
   disabled: boolean;
+  onEdit: () => void;
   onSave: (name: string) => void;
 }) {
   const [name, setName] = useState(status.name);
@@ -101,7 +104,10 @@ function StatusNameForm({
           value={name}
           maxLength={250}
           disabled={disabled}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => {
+            setName(event.target.value);
+            onEdit();
+          }}
         />
       </label>
       <button
