@@ -140,6 +140,116 @@ async function error(response: Response, status: number, code: string, path: str
 }
 
 describe("board HTTP API", () => {
+  it("renames and reorders team statuses with durable before/after events and preserves issue status", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/teams/${s.team.id}/statuses`;
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const current = statuses.find(({ id }) => id === issue.statusId);
+    if (!current) throw new Error("missing issue status");
+    const changed = await written(
+      s,
+      `${path}/${current.id}`,
+      "PATCH",
+      200,
+      "issue.team_statuses_updated",
+      { name: "   Planned   " },
+    );
+    const renamed = { ...current, name: "Planned" };
+    expect(await changed.json()).toEqual({ status: renamed });
+    const precedingNames = s.engine.log.list().at(-1)?.line.payload;
+    expect(precedingNames).toMatchObject({
+      teamId: s.team.id,
+      before: expect.arrayContaining([
+        { id: current.id, name: current.name, position: current.position },
+      ]),
+      after: expect.arrayContaining([
+        { id: current.id, name: "Planned", position: current.position },
+      ]),
+    });
+
+    const latest = statuses.map((row) => (row.id === current.id ? renamed : row));
+    const ordered = latest.toReversed().map((row, position) => ({ ...row, position }));
+    const order = { statusIds: ordered.map(({ id }) => id) };
+    const result = await written(s, path, "PUT", 200, "issue.team_statuses_updated", order);
+    expect(await result.json()).toEqual({ statuses: ordered });
+    const snapshot = (rows: typeof statuses) =>
+      rows.map(({ id, name, position }) => ({ id, name, position }));
+    expect(s.engine.log.list().at(-1)?.line.payload).toEqual({
+      teamId: s.team.id,
+      before: snapshot(latest),
+      after: snapshot(ordered),
+    });
+    const teams = await checked(s.request, `/projects/${s.projectId}/teams`);
+    expect(await teams.json()).toMatchObject({ teams: [{ id: s.team.id, statuses: ordered }] });
+    expect(s.board.getIssue(issue.id)?.statusId).toBe(current.id);
+
+    // Retries that already match the durable state do not record a second change.
+    const count = s.engine.log.list().length;
+    await checked(s.request, path, "PUT", 200, order);
+    await checked(s.request, `${path}/${current.id}`, "PATCH", 200, { name: "Planned" });
+    expect(s.engine.log.list()).toHaveLength(count);
+  });
+
+  it("rejects duplicate names, invalid permutations and non-owner writes without changing settings", async () => {
+    const s = fixture();
+    const team = s.board.createTeam(
+      { projectId: s.projectId, key: "ALT", name: "Other team" },
+      s.meta,
+    );
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const ids = statuses.map(({ id }) => id);
+    const other = s.board.listStatuses(s.projectId, team.id)[0]?.id;
+    const current = statuses[0];
+    const duplicate = statuses[1];
+    if (!other || !current || !duplicate) throw new Error("missing statuses");
+    const path = `/teams/${s.team.id}/statuses`;
+    const rename = `${path}/${current.id}`;
+    const before = s.engine.log.list().length;
+    await error(
+      await s.request(rename, "PATCH", { name: `   ${duplicate.name}   ` }),
+      409,
+      "conflict",
+      rename,
+    );
+    await error(
+      await s.request(rename, "PATCH", { name: "Name", type: "started" }),
+      400,
+      "invalid_input",
+      rename,
+    );
+    await error(await s.request(rename, "PATCH", { name: "  " }), 400, "invalid_input", rename);
+    const foreign = `${path}/${encodeURIComponent(other)}`;
+    await error(await s.request(foreign, "PATCH", { name: "Name" }), 404, "not_found", foreign);
+    for (const statusIds of [
+      ids.slice(1),
+      [duplicate.id, ...ids.slice(1)],
+      [other, ...ids.slice(1)],
+    ])
+      await error(await s.request(path, "PUT", { statusIds }), 400, "invalid_input", path);
+    await error(
+      await s.request(rename, "PATCH", { name: "Unowned" }, s.visitorToken),
+      403,
+      "forbidden",
+      rename,
+    );
+    await error(
+      await s.request(path, "PUT", { statusIds: ids }, s.visitorToken),
+      403,
+      "forbidden",
+      path,
+    );
+    const foreignPath = `/teams/${s.otherTeam.id}/statuses`;
+    await error(
+      await s.request(foreignPath, "PUT", { statusIds: ids }),
+      403,
+      "forbidden",
+      foreignPath,
+    );
+    expect(s.board.listStatuses(s.projectId, s.team.id)).toEqual(statuses);
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
   it("lists and creates teams and their labels with exactly one principal event for each write", async () => {
     const s = fixture();
     const project = `/projects/${s.projectId}`;
@@ -250,6 +360,32 @@ describe("board HTTP API", () => {
     const target = s.board.statusOfType(s.projectId, "unstarted", other.id);
     expect(await moved.json()).toMatchObject({
       issue: { teamId: other.id, statusId: target?.id, key: issue.key },
+    });
+  });
+
+  it("keeps the seeded type match when moving to a reordered team", async () => {
+    const s = fixture();
+    const before = s.issue({ statusId: "canceled" });
+    const other = s.board.createTeam(
+      { projectId: s.projectId, key: "TARGET", name: "Target team" },
+      s.meta,
+    );
+    const path = `/teams/${other.id}/statuses`;
+    const order = s.board
+      .listStatuses(s.projectId, other.id)
+      .toReversed()
+      .map(({ id }) => id);
+    const reordered = await written(s, path, "PUT", 200, "issue.team_statuses_updated", {
+      statusIds: order,
+    });
+    const { statuses } = (await reordered.json()) as { statuses: { id: string }[] };
+    expect(statuses.map(({ id }) => id)).toEqual(order);
+    expect(statuses[0]?.id).toBe(`${other.id}:duplicate`);
+    const moved = await written(s, `/issues/${before.id}`, "PATCH", 200, "issue.updated", {
+      teamId: other.id,
+    });
+    expect(await moved.json()).toMatchObject({
+      issue: { id: before.id, teamId: other.id, statusId: `${other.id}:canceled` },
     });
   });
 

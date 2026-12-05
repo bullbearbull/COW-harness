@@ -55,6 +55,7 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
       // This event carries only the new labels. A removed label may affect any cached filter.
       return ["issues", ...scoped("issue", issue)];
     case "issue.team_created":
+    case "issue.team_statuses_updated":
       return ["teams"];
     case "issue.label_created":
       return scoped("labels", field(payload, "teamId"));

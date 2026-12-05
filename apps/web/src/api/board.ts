@@ -143,6 +143,24 @@ export class BoardClient extends ApiClient {
     );
   }
 
+  renameTeamStatus(teamId: string, statusId: string, name: string) {
+    return this.request<{ status: BoardStatus }>(
+      `/api/teams/${encodeURIComponent(teamId)}/statuses/${encodeURIComponent(statusId)}`,
+      { name },
+      undefined,
+      "PATCH",
+    );
+  }
+
+  reorderTeamStatuses(teamId: string, statusIds: readonly string[]) {
+    return this.request<{ statuses: BoardStatus[] }>(
+      `/api/teams/${encodeURIComponent(teamId)}/statuses`,
+      { statusIds },
+      undefined,
+      "PUT",
+    );
+  }
+
   listLabels(teamId: string, cursor?: string, signal?: AbortSignal) {
     return this.page<BoardLabel, string, "labels">(
       `/api/teams/${encodeURIComponent(teamId)}/labels`,
