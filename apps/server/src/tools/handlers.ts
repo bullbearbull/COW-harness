@@ -1201,8 +1201,16 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const change = { ...meta(call), projectId: row.id };
         const result = log.transaction(() => {
           const issue = ownIssue(input.issueId, call);
+          const previous = board.pullLink(issue.id, repo, input.pr);
+          const refreshed = observation.refreshed.has(issue.id);
           if (
-            observation.refreshed.has(issue.id) ||
+            observation.refreshChanged.has(issue.id) ||
+            (refreshed &&
+              (previous === undefined ||
+                previous.url !== status.url ||
+                startingLink === undefined ||
+                previous.state !== startingLink.state ||
+                previous.headSha !== startingLink.headSha)) ||
             board.linkRemovedAfter(issue, status.url, startedAfter) ||
             (startingLink !== undefined &&
               board.linkRemovedAfter(issue, startingLink.url, startedAfter))
@@ -1215,7 +1223,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
               "Only the pull request for the issue's paired branch may close it.",
             );
           }
-          const previous = board.pullLink(issue.id, repo, input.pr);
+          // A check-only refresh is newer evidence; apply the relation, not an older
+          // response's state or head.
           const linked = board.linkPull(
             {
               issueId: issue.id,
@@ -1223,8 +1232,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
               pr: input.pr,
               url: status.url,
               relation: input.relation,
-              state: status.state,
-              headSha: status.headSha,
+              state: refreshed && previous !== undefined ? previous.state : status.state,
+              headSha: refreshed && previous !== undefined ? previous.headSha : status.headSha,
             },
             change,
           );

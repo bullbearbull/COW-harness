@@ -198,7 +198,7 @@ export function createIssuePullRefresh({
           true,
         );
 
-      const observations: ReturnType<typeof beginPullObservation>[] = [];
+      const observations = new Map<number, ReturnType<typeof beginPullObservation>>();
       const run = async () => {
         const reads = new Map<number, { evidence: HostStatus; before: string }>();
         // Stage all host evidence before any local change. Register each read
@@ -209,7 +209,7 @@ export function createIssuePullRefresh({
           const current = currentPull === undefined ? undefined : activePull(board, currentPull);
           if (current === undefined || association(current) !== association(start)) throw stale();
           const before = evidenceSnapshot(current);
-          observations.push(beginPullObservation(board, projectId, repo, pr));
+          observations.set(pr, beginPullObservation(board, projectId, repo, pr));
           try {
             const evidence = await host.pullRequestIdentity(repo, pr);
             if (
@@ -228,6 +228,7 @@ export function createIssuePullRefresh({
             );
           }
         }
+        const updatedEvidence = new Set<number>();
         const result = log.transaction(() => {
           const current = scope();
           const currentSettings = projectSettings(current.project);
@@ -237,7 +238,7 @@ export function createIssuePullRefresh({
             currentSettings.baseBranch !== settings.baseBranch ||
             JSON.stringify(active.map(association)) !== associations ||
             active.some((entry) => evidenceSnapshot(entry) !== reads.get(entry.pull.pr)?.before) ||
-            observations.some(({ superseded }) => superseded.has(issueId))
+            [...observations.values()].some(({ superseded }) => superseded.has(issueId))
           )
             throw stale();
           const checkedAt = clock.iso();
@@ -265,11 +266,15 @@ export function createIssuePullRefresh({
             const issue = board.getIssue(issueId);
             const latest = board.pullLink(issueId, pull.repo, pull.pr);
             if (issue === undefined || latest === undefined) throw stale();
+            if (latest.state !== evidence.state || latest.headSha !== evidence.headSha)
+              updatedEvidence.add(latest.pr);
             applyLinkedPullStatus(board, host, issue, latest, evidence, meta, checkedAt);
           }
           return { checkedAt };
         });
-        for (const observation of observations) observation.applied(issueId, "refresh");
+        for (const [pr, observation] of observations) {
+          observation.applied(issueId, updatedEvidence.has(pr) ? "refreshChanged" : "refresh");
+        }
         successes.set(issueId, {
           scope: identity(activePulls(board, issueId, repo)),
           at: clock.now(),
@@ -284,7 +289,7 @@ export function createIssuePullRefresh({
           throw error;
         })
         .finally(() => {
-          for (const observation of observations) observation.finish();
+          for (const observation of observations.values()) observation.finish();
           flights.delete(issueId);
         });
       flights.set(issueId, flight);

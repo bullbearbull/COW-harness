@@ -140,6 +140,7 @@ export function updateLinkedIssue(
   if (id === undefined || id === issue.statusId) return;
   const changed = board.updateIssue(issue.id, { statusId: id }, meta);
   const nextBasis = board.issueStatusRevision(changed);
-  board.advanceClosesPullStatusBases(issue.id, link.repo, expected, nextBasis);
+  if (link.relation === "closes")
+    board.advanceClosesPullStatusBases(issue.id, link.repo, expected, nextBasis);
   board.setPullStatusBasis(issue.id, link.repo, link.pr, nextBasis);
 }

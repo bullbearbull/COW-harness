@@ -727,3 +727,93 @@ it("rechecks after a managed link PATCH and restore but not after an unrelated l
   expect((await f.request(issue.id)).status).toBe(200);
   expect(identity).toHaveBeenCalledTimes(2);
 });
+
+it("limits link check evidence to the indexed project and PR event type", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  const checkedAt = f.clock.iso();
+  f.link(issue, 1, "closes", "open", checkedAt);
+  f.engine.log.transaction(() => {
+    for (let i = 0; i < 3_000; i += 1)
+      f.engine.log.append({ ...f.meta, type: "issue.updated", payload: { counter: i } });
+  });
+  const db = f.engine.database.sqlite;
+  const prepare = vi.spyOn(db, "prepare");
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [{ checkedAt, externalState: { checkedAt } }],
+  });
+  const queries = prepare.mock.calls.filter(([query]) => query.includes("event AS checked"));
+  expect(queries).toHaveLength(1);
+  const query = queries[0]?.[0];
+  if (!query) throw new Error("Missing check-evidence query.");
+  const plan = db
+    .prepare(`EXPLAIN QUERY PLAN ${query}`)
+    .all(...Array.from({ length: query.split("?").length - 1 }, () => issue.id));
+  expect(plan).toContainEqual(
+    expect.objectContaining({
+      detail: expect.stringMatching(
+        /SEARCH checked (?:EXISTS )?USING INDEX .*\(project_id=\? AND type=\?\)/,
+      ),
+    }),
+  );
+});
+
+it.each(["check-only", "state", "head"] as const)(
+  "commits an older relation edit only when refresh is %s evidence",
+  async (mode) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    f.link(issue, 1, "closes");
+    const hold = deferred<ReturnType<typeof f.merged>>();
+    const full = vi.spyOn(f.host, "pullRequestStatus").mockImplementationOnce(() => hold.promise);
+    const newer = fakePullStatus(REPO, 1, {
+      headRef: issue.branch ?? "unpaired",
+      state: mode === "state" ? "closed" : "open",
+      headSha: (mode === "head" ? "b" : "a").repeat(40),
+    });
+    vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(newer);
+    const args = { repo: REPO, pr: 1, issueId: issue.id, relation: "contributes" };
+    const edit =
+      mode === "check-only"
+        ? ok(f, call, "pr_link_issue", args)
+        : fails(f, call, "pr_link_issue", args);
+    await vi.waitFor(() => expect(full).toHaveBeenCalledOnce());
+    expect((await f.request(issue.id)).status).toBe(200);
+    hold.resolve(fakePullStatus(REPO, 1, { state: "merged", headSha: "c".repeat(40) }));
+    if (mode === "check-only")
+      expect(await edit).toMatchObject({
+        relation: "contributes",
+        state: "open",
+        headSha: "a".repeat(40),
+      });
+    else expect(await edit).toMatchObject({ code: "conflict" });
+    expect(managed(f, issue.id, 1)).toMatchObject({
+      relation: mode === "check-only" ? "contributes" : "closes",
+      externalState: { checkedAt: f.clock.iso(), state: newer.state, headSha: newer.headSha },
+    });
+  },
+);
+
+it.each(["contributes", "closes"] as const)(
+  "advances a paired sibling status basis only when %s caused the Review transition",
+  async (relation) => {
+    const f = fixture();
+    const issue = f.makeIssue();
+    f.link(issue, 1, relation, "closed");
+    f.link(issue, 2, "closes");
+    const before = f.board.issueStatusRevision(issue);
+    vi.spyOn(f.host, "pullRequestIdentity").mockImplementation(async (_repo, pr) =>
+      fakePullStatus(REPO, pr, { headRef: issue.branch ?? "unpaired" }),
+    );
+    expect((await f.request(issue.id)).status).toBe(200);
+    const reviewed = f.board.getIssue(issue.id);
+    if (!reviewed) throw new Error("Missing fixture issue.");
+    expect(f.board.getStatus(f.projectId, reviewed.statusId)?.type).toBe("review");
+    const after = f.board.issueStatusRevision(reviewed);
+    expect(after).not.toBe(before);
+    expect(f.board.pullLink(issue.id, REPO, 2)?.statusBasis).toBe(
+      relation === "closes" ? after : before,
+    );
+  },
+);

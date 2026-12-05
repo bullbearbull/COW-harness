@@ -1608,8 +1608,10 @@ export class Board extends BoardData {
             t.link.id,
             candidates.map(({ id }) => id),
           ),
+          // v23's existing (project_id, type, ...) prefix excludes unrelated events
+          // even for legacy check records without a linkId or a recent check time.
           sql`EXISTS (
-            SELECT 1 FROM event AS checked
+            SELECT 1 FROM event AS checked INDEXED BY event_decision_memory_evidence
             WHERE checked.project_id = ${issue.projectId}
               AND checked.type = 'issue.pull_linked'
               AND json_extract(checked.payload, '$.issueId') = ${issue.id}
