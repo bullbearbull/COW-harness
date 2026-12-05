@@ -3,6 +3,7 @@ import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
+import { MessageOutputs } from "./MessageOutputs";
 import { ACTOR_LABELS } from "./ProjectChat";
 import { ThreadLifecycleControls } from "./ThreadLifecycleControls";
 
@@ -109,7 +110,14 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
                   onAccepted={reload}
                 />
               ) : (
-                <p>{messageText(message)}</p>
+                <>
+                  <p>{messageText(message)}</p>
+                  {(message.kind === "chat.message" ||
+                    message.kind === "thread.message" ||
+                    message.kind === "thread.report") && (
+                    <MessageOutputs outputs={message.body.outputs} />
+                  )}
+                </>
               )}
             </li>
           );
