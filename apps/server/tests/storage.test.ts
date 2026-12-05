@@ -79,6 +79,67 @@ describe("database", () => {
     expect(() => migrate(sqlite)).not.toThrow();
   });
 
+  it("adds the latest inbox elicitation index when upgrading from v18", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      for (const sql of MIGRATIONS.slice(0, 18)) sqlite.exec(sql);
+      sqlite.pragma("user_version = 18");
+      const indexName = "agent_activity_latest_elicitation";
+      expect(sqlite.pragma(`index_xinfo(${indexName})`)).toEqual([]);
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+      expect(
+        getTableConfig(schema.agentActivity).indexes.map((entry) => entry.config.name),
+      ).toContain(indexName);
+      const keys = sqlite.pragma(`index_xinfo(${indexName})`) as {
+        name: string;
+        desc: number;
+        key: number;
+      }[];
+      expect(
+        keys.filter((column) => column.key === 1).map(({ name, desc }) => [name, desc]),
+      ).toEqual([
+        ["session_id", 0],
+        ["type", 0],
+        ["ephemeral", 0],
+        ["created_at", 1],
+        ["id", 1],
+      ]);
+      expect(() => migrate(sqlite)).not.toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("adds hidden state in v21 after the inbox and usage indexes", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      for (const sql of MIGRATIONS.slice(0, 20)) sqlite.exec(sql);
+      sqlite.pragma("user_version = 20");
+      expect(sqlite.pragma("index_list(agent_activity)")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: "agent_activity_latest_elicitation" }),
+        ]),
+      );
+      expect(sqlite.pragma("index_list(event)")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: "event_model_usage_history" }),
+          expect.objectContaining({ name: "event_model_error_history" }),
+        ]),
+      );
+      expect(sqlite.pragma("table_info(thread)")).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "hidden" })]),
+      );
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(21);
+      expect(sqlite.pragma("table_info(thread)")).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "hidden", dflt_value: "0" })]),
+      );
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("upgrades a populated board and model database without reapplying its migrations", () => {
     const sqlite = new Database(":memory:");
     try {

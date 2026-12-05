@@ -1,6 +1,8 @@
+import * as policy from "@cow-harness/policy";
 import { MemoryWriteInput } from "@cow-harness/protocol";
-import { afterEach, expect, it } from "vitest";
-import { ok, openThread, setup } from "./helpers.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { memory } from "../src/db/schema.js";
+import { coordinatorCall, fails, ok, openThread, setup } from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
 const wait = { label: "Wait", consequence: "Stop." };
@@ -56,7 +58,7 @@ it("stores literal masked text once and makes the system-audited decision readab
     chosen: 0,
     requestEventId: event.replyTo,
     answerEventId: event.id,
-    question: "Line one?\nConfirm <SECRET>",
+    question: "Line one? Confirm <SECRET>",
     label: "Use <SECRET>",
   });
   expect(f.engine.log.list({ types: ["memory.updated"] }).map(({ line }) => line)).toMatchObject([
@@ -115,7 +117,7 @@ it("keeps references and choice when one oversized masked row must be shortened 
     answerEventId: answer.id,
     truncated: true,
   });
-  expect(row.question).toMatch(/^Status <SECRET>\n(?:🧭)+$/u);
+  expect(row.question).toMatch(/^Status <SECRET> (?:🧭)+$/u);
   expect(row.label).toMatch(/^(?:📚)+$/u);
   expect(JSON.stringify(f.engine.board.getDecision(id)?.request)).toContain(q.slice(-100));
   expect(Buffer.byteLength(String(content))).toBeLessThanOrEqual(16 * 1024);
@@ -153,4 +155,116 @@ it("excludes withdrawn, relay-answered and preserved-ref cards", async () => {
   expect(f.engine.board.answerDecision(discard.id, 0, f.ownerId, "principal")).toBeDefined();
   expect(f.engine.board.listMemorySubjects(f.projectId)).toEqual([]);
   expect(f.engine.log.list({ types: ["memory.updated"] })).toHaveLength(0);
+});
+
+it("normalizes newlines and tabs before serializing and keeps URL fields separate", async () => {
+  const f = fixture();
+  const { call } = await openThread(f);
+  const syntheticIdentifier = "A1b2C3d4E5f6G7h8I9j0Kz";
+  const id = await createCard(
+    f,
+    call,
+    `Confirm:\n${syntheticIdentifier}\t Visit https://example.test`,
+    "@ops",
+  );
+  f.engine.answerDecision(id, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(JSON.parse(String(content))).toMatchObject({
+    decisionId: id,
+    question: `Confirm: ${syntheticIdentifier}  Visit https://example.test`,
+    label: "@ops",
+  });
+  expect(f.engine.log.list({ types: ["decision.memory_skipped"] })).toHaveLength(0);
+});
+
+it("withholds an individually unsafe normalized field without saving its value", async () => {
+  const f = fixture();
+  const { call } = await openThread(f);
+  const syntheticValue = "demoFixture12345";
+  const id = await createCard(f, call, `token\u0000= ${syntheticValue}`, "Safe label");
+  f.engine.answerDecision(id, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(JSON.parse(String(content))).toMatchObject({
+    decisionId: id,
+    question: "[withheld]",
+    label: "Safe label",
+    withheld: ["question"],
+  });
+  expect(String(content)).not.toContain(syntheticValue);
+});
+
+it("commits the answer with one content-free warning when even a new page fails policy", async () => {
+  const f = fixture();
+  const { call } = await openThread(f);
+  const first = await createCard(f, call);
+  f.engine.answerDecision(first, f.ownerId, 0);
+  const original = f.engine.board.readMemory(f.projectId, "decisions")?.content;
+  const second = await createCard(
+    f,
+    call,
+    "Never repeat this question.",
+    "Never repeat this label.",
+  );
+  const actual = policy.checkSecrets;
+  const deny = actual(["AKIA", "ABCDEFGHIJKLMNOP"].join(""));
+  const spy = vi
+    .spyOn(policy, "checkSecrets")
+    .mockImplementation((text) =>
+      text.startsWith("{") && text.includes(second) ? deny : actual(text),
+    );
+  try {
+    const answer = f.engine.answerDecision(second, f.ownerId, 0, "memory-skip");
+    expect(f.engine.answerDecision(second, f.ownerId, 0, "memory-skip")).toEqual(answer);
+    expect(f.engine.board.getDecision(second)?.status).toBe("answered");
+    expect(f.engine.board.readMemory(f.projectId, "decisions")?.content).toBe(original);
+    expect(f.engine.board.readMemory(f.projectId, "decisions-2")).toBeUndefined();
+    const warnings = f.engine.log.list({ types: ["decision.memory_skipped"] });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.line.causedBy).toBe(answer.id);
+    expect(warnings[0]?.line.payload).toEqual({ decisionId: second, reason: "memory_policy" });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("rejects agent writes to reserved topics, permits reads and leaves old agent pages intact", async () => {
+  const f = fixture();
+  const { chat, call } = await openThread(f);
+  const coordinator = coordinatorCall(f, chat.id);
+  f.engine.database.db
+    .insert(memory)
+    .values({
+      id: f.engine.ids.next("mem"),
+      projectId: f.projectId,
+      subject: "decisions",
+      content: "Legacy authored content.",
+      updatedBy: coordinator.agent.id,
+      updatedAt: f.clock.iso(),
+    })
+    .run();
+  for (const actor of [coordinator, call]) {
+    for (const subject of ["decisions", "decisions-2"]) {
+      expect((await fails(f, actor, "memory_write", { subject, content: "Rejected." })).code).toBe(
+        "reserved_subject",
+      );
+    }
+    expect(await ok(f, actor, "memory_read", { subject: "decisions" })).toEqual({
+      subject: "decisions",
+      content: "Legacy authored content.",
+    });
+  }
+  const id = await createCard(f, call);
+  f.engine.answerDecision(id, f.ownerId, 0);
+  expect(f.engine.board.readMemory(f.projectId, "decisions")?.updatedBy).toBe(coordinator.agent.id);
+  expect(f.engine.board.readMemory(f.projectId, "decisions")?.content).toBe(
+    "Legacy authored content.",
+  );
+  expect(
+    JSON.parse(f.engine.board.readMemory(f.projectId, "decisions-2")?.content ?? "{}"),
+  ).toMatchObject({ decisionId: id });
+  expect(
+    f.engine.log
+      .list({ types: ["tool.result"] })
+      .filter(({ line }) => JSON.stringify(line.payload).includes("reserved_subject")),
+  ).toHaveLength(4);
 });

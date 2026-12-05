@@ -1,9 +1,13 @@
 import { checkSecrets } from "@cow-harness/policy";
 import { DecisionRequestShape, MemoryWriteInput, type ThreadId } from "@cow-harness/protocol";
-import type { Board, DecisionRow } from "./board.js";
+import type { Board, ChangeMeta, DecisionRow } from "./board.js";
 import { maskValue } from "./tools/redact.js";
 
 const ROOT_SUBJECT = "decisions";
+
+export function isDecisionMemorySubject(subject: string): boolean {
+  return subject === ROOT_SUBJECT || /^decisions-\d+$/u.test(subject);
+}
 
 function subjectAt(page: number): string {
   return page === 1 ? ROOT_SUBJECT : `${ROOT_SUBJECT}-${page}`;
@@ -64,34 +68,58 @@ export function appendDecisionMemory(
     requestEventId: card.requestEventId,
     answerEventId,
   };
-  const question = maskValue(request.question);
-  const label = maskValue(option.label);
-  let line = JSON.stringify({ ...fields, question, label });
-  if (!fits(line)) {
-    line = shorten(question, label, (q, l) =>
-      JSON.stringify({ ...fields, question: q, label: l, truncated: true }),
-    );
-  }
+  const withheld: Array<"question" | "label"> = [];
+  const safeField = (name: "question" | "label", value: string): string => {
+    const normalized = maskValue(value).replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
+    if (checkSecrets(normalized).ok) return normalized;
+    withheld.push(name);
+    return "[withheld]";
+  };
+  const question = safeField("question", request.question);
+  const label = safeField("label", option.label);
+  const render = (q: string, l: string, truncated = false) => {
+    const row = {
+      ...fields,
+      question: q,
+      label: l,
+      ...(withheld.length === 0 ? {} : { withheld }),
+      ...(truncated ? { truncated: true } : {}),
+    };
+    // Whitespace between JSON properties ends a scanner token at the field
+    // boundary without changing any serialized values or the JSONL format.
+    return `{${Object.entries(row)
+      .map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+      .join(", ")}}`;
+  };
+  let line = render(question, label);
+  if (!fits(line)) line = shorten(question, label, (q, l) => render(q, l, true));
 
   const subjects = new Set(board.listMemorySubjects(projectId));
   let page = 1;
   while (subjects.has(subjectAt(page + 1))) page++;
   let subject = subjectAt(page);
-  const previous = board.readMemory(projectId, subject)?.content;
+  const previous = board.readMemory(projectId, subject);
+  const systemWritten =
+    previous === undefined || board.getActor(previous.updatedBy)?.kind === "system";
   let content =
-    previous === undefined ? line : `${previous}${previous.endsWith("\n") ? "" : "\n"}${line}`;
-  // Don't rewrite or propagate an existing entry that already fails memory policy.
-  if (!fits(content) || !checkSecrets(content).ok) {
+    previous === undefined
+      ? line
+      : `${previous.content}${previous.content.endsWith("\n") ? "" : "\n"}${line}`;
+  // Leave historical agent-authored and policy-invalid pages unmodified.
+  if (!systemWritten || !fits(content) || !checkSecrets(content).ok) {
     subject = subjectAt(page + 1);
     content = line;
   }
-  if (!checkSecrets(content).ok)
-    throw new Error("The masked decision memory is not safe to store.");
-
-  board.writeMemory(projectId, subject, content, {
+  const meta: ChangeMeta = {
     actor: { kind: "system", id: systemId },
     trust: "relay",
     threadId: card.threadId as ThreadId,
     causedBy: answerEventId,
-  });
+  };
+  if (!fits(content) || !checkSecrets(content).ok) {
+    board.recordDecisionMemorySkipped(projectId, card.id, "memory_policy", meta);
+    return;
+  }
+
+  board.writeMemory(projectId, subject, content, meta);
 }

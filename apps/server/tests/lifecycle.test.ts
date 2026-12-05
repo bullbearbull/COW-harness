@@ -12,6 +12,7 @@ import { BuiltinWorkers, Engine, type EngineOptions } from "../src/engine.js";
 import { ModelConnector } from "../src/models/connector.js";
 import { effectKey } from "../src/repositories/tools.js";
 import { prepareWorkerCall } from "../src/tools/worker-dispatch.js";
+import { assertPreservedDiscardRollbackReady } from "../src/workers/discard-rollback.js";
 import {
   counterRandom,
   FakeRepo,
@@ -768,6 +769,93 @@ describe("worker lifecycle recovery", () => {
 });
 
 describe("decision answer outbox", () => {
+  it.each(["live", "restart"])(
+    "records cancellation without starting delivery for a withdrawn queued answer (%s)",
+    async (mode) => {
+      const f = await durable();
+      const { call } = await openThread(f);
+      await f.engine.idle();
+      const card = await ok(f, call, "decision_request", {
+        question: "Proceed?",
+        recommended: 0,
+        options: [
+          { label: "Proceed", consequence: "Continue." },
+          { label: "Wait", consequence: "Pause." },
+        ],
+      });
+      const id = String(card.decisionId);
+      const before = f.model.doGenerateCalls.length;
+      const hold =
+        mode === "restart"
+          ? vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => undefined)
+          : undefined;
+      const answer = f.engine.answerDecision(id, f.ownerId, 0);
+      f.engine.board.withdrawDecision(id);
+      hold?.mockRestore();
+      let engine = f.engine;
+      if (mode === "restart") {
+        close(engine);
+        engine = new Engine(f.options);
+        open.push(engine);
+      }
+      await engine.idle();
+      expect(f.model.doGenerateCalls).toHaveLength(before);
+      expect(engine.log.list({ types: ["decision.answer_started"] })).toHaveLength(0);
+      expect(engine.log.list({ types: ["decision.answer_processed"] })).toEqual([
+        expect.objectContaining({
+          line: expect.objectContaining({
+            causedBy: answer.id,
+            payload: { decisionId: id, outcome: "canceled", reason: "decision_withdrawn" },
+          }),
+        }),
+      ]);
+      close(engine);
+      const next = new Engine(f.options);
+      open.push(next);
+      await next.idle();
+      expect(next.log.list({ types: ["decision.answer_processed"] })).toHaveLength(1);
+      expect(f.model.doGenerateCalls).toHaveLength(before);
+    },
+  );
+
+  it("blocks rollback while an answered merge is pending replacement review", async () => {
+    const f = await durable();
+    const { call, thread } = await openThread(f);
+    await f.engine.idle();
+    const card = await ok(f, call, "decision_request", {
+      question: "Merge the reviewed branch?",
+      options: [
+        { label: "Merge", consequence: "Merge the pinned review.", executes: true },
+        { label: "Wait", consequence: "Leave it open." },
+      ],
+      recommended: 0,
+      action: {
+        type: "pr.merge",
+        repo: "acme/app",
+        pr: 1,
+        headSha: "a".repeat(40),
+        method: "squash",
+      },
+    });
+    const id = String(card.decisionId);
+    f.engine.board.answerDecision(id, 0, f.ownerId, "principal");
+    f.engine.board.recordExecution(
+      id,
+      { ok: false, outcome: "no_effect", detail: { reason: "replacement_review_pending" } },
+      {
+        projectId: f.projectId,
+        threadId: thread.id,
+        actor: { id: f.ownerId, kind: "human" },
+        trust: "principal",
+      },
+    );
+    expect(() => assertPreservedDiscardRollbackReady(f.options.databasePath)).toThrow(
+      /replacement review is still pending/,
+    );
+    f.engine.board.withdrawDecision(id);
+    expect(() => assertPreservedDiscardRollbackReady(f.options.databasePath)).not.toThrow();
+  });
+
   async function unansweredMove(mode: "resume" | "invalid" | "claimed" | "legacy") {
     const f = await durable();
     const { call, thread } = await openThread(f);
@@ -800,6 +888,10 @@ describe("decision answer outbox", () => {
       // Reconstruct the main v11 schema before the lifecycle outbox and
       // publication fields were added, not merely the numeric version.
       f.engine.database.sqlite.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
+        DROP INDEX event_model_usage_history;
+        DROP INDEX event_model_error_history;
+        DROP INDEX agent_activity_latest_elicitation;
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;

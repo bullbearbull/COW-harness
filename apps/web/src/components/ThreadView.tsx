@@ -1,9 +1,10 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 import { ACTOR_LABELS } from "./ProjectChat";
+import { ThreadLifecycleControls } from "./ThreadLifecycleControls";
 
 interface Props {
   detail: ThreadDetail;
@@ -43,11 +44,21 @@ function messageText(message: MessageEnvelope): string {
 export function ThreadView({ detail, api, reload, stale, revision, chatDisabled }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
+  const requestIds = new Set(
+    messages.filter((message) => message.kind === "decision.request").map(({ id }) => id),
+  );
+  const earlierMergeDecisions = decisions.filter(
+    (decision) =>
+      decision.request.action?.type === "pr.merge" &&
+      decision.canRecordMergeHostOutcome === true &&
+      !requestIds.has(decision.requestMessageId),
+  );
 
   return (
     <section aria-label={thread.title}>
       <h2>{thread.title}</h2>
       <p>Status: {thread.status}</p>
+      <ThreadLifecycleControls api={api} thread={thread} reload={reload} stale={stale} />
       <p>{thread.goal}</p>
       {thread.checklist && (
         <section aria-label="Checklist">
@@ -63,6 +74,22 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
               </li>
             ))}
           </ul>
+        </section>
+      )}
+      {earlierMergeDecisions.length > 0 && (
+        <section aria-label="Earlier merge decisions needing confirmation">
+          <h3>Earlier merge decisions needing confirmation</h3>
+          {earlierMergeDecisions.map((decision) => (
+            <WorkspaceDecisionCard
+              key={decision.id}
+              api={api}
+              decision={decision}
+              threadId={thread.id}
+              revision={revision}
+              stale={stale}
+              onAccepted={reload}
+            />
+          ))}
         </section>
       )}
       <ol className="messages">
@@ -90,7 +117,7 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
       </ol>
       <MessageForm
         label="Thread message"
-        disabled={chatDisabled}
+        disabled={chatDisabled || isClosedThread(thread.status)}
         onSend={async (text) => {
           await api.postThreadMessage(thread.id, text);
           reload();

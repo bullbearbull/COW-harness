@@ -5,6 +5,7 @@ import { Text } from "./common.js";
 export const ErrorCode = z.enum([
   "invalid_input", // does not match the schema
   "not_found",
+  "reserved_subject", // system-owned decision memory
   "forbidden", // a policy blocked it (P1-P10); the message names the rule
   "conflict", // head moved, session locked, and so on
   "limit", // quota or rate limit

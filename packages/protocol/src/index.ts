@@ -5,15 +5,18 @@
  * for any tool definition change, even a compatible addition; training samples
  * use it to pick the tool definitions (06 §2).
  */
-export const PROTOCOL_SCHEMA_VERSION = 3;
+export const PROTOCOL_SCHEMA_VERSION = 4;
 
 export { ALIAS_LETTERS, ALIAS_PATTERN, AliasTable, aliasIdPatterns } from "./aliases.js";
 export {
   ActorKind,
   ActorRef,
   GitSha,
+  isClosedThread,
   OutputRef,
   Text,
+  ThreadBlocker,
+  ThreadLifecycleAction,
   ThreadState,
   Timestamp,
   Trust,
@@ -27,6 +30,7 @@ export {
   type DecisionRequestIssue,
   DecisionRequestShape,
   GuardedAction,
+  MergeHostOutcome,
   MergeMethod,
   PreservedRetirement,
 } from "./decisions.js";
@@ -114,6 +118,7 @@ export {
   ThreadOpenResult,
   ThreadReadInput,
   ThreadReplyInput,
+  ThreadStatusInput,
   type ToolInputOf,
   ToolInputs,
   ToolName,

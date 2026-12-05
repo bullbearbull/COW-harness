@@ -41,7 +41,7 @@ erDiagram
 | `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 고칠 수 없다. 2절 |
 | `link` | `id`, `issue_id`, `kind`, `url`, `relation`, `external_state` | PR이면 `relation`은 `closes`, `contributes`, `links` 중 하나. `external_state`에 PR 상태와 head |
 | `document` | `id`, `project_id`, `title`, `body` | 계획, 개요 같은 문서 |
-| `thread` | `id`, `project_id`, `title`, `status`, `orchestrator_id` | 02의 스레드 상태 |
+| `thread` | `id`, `project_id`, `title`, `status`, `hidden`, `orchestrator_id` | 02의 스레드 상태. 저장된 `done`과 숨김 표시를 합쳐 API의 `hidden` 상태로 보여 준다 |
 | `decision` | `id`, `thread_id`, `issue_id`, `request`, `status`, `chosen`, `answered_by`, `answered_at`, `executed_at`, `execution` | 03의 결정 카드. `status`는 `open`, `answered`, `withdrawn` |
 | `memory` | `id`, `project_id`, `subject`, `content`, `updated_by` | 주제 하나에 문서 하나 |
 | `model_assignment` | `id`, `project_id`, `target`, `model`, `effort`, `changed_by`, `changed_at` | 모델 배정(02의 R17). `target`은 `coordinator`, `orchestrator` 또는 역할 id다. Coordinator 배정의 `effort`는 늘 비어 있다. 바꿀 때마다 이전 값과 새 값이 이벤트 기록에 남는다 |
@@ -174,6 +174,8 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | --- | --- | --- |
 | `GET /api/projects/:projectId/teams` | 200 | `teams`, `nextCursor` |
 | `POST /api/projects/:projectId/teams` | 201 | `team` |
+| `PATCH /api/teams/:teamId/statuses/:statusId` | 200 | `status` |
+| `PUT /api/teams/:teamId/statuses` | 200 | `statuses` |
 | `GET /api/teams/:teamId/labels` | 200 | `labels`, `nextCursor` |
 | `POST /api/teams/:teamId/labels` | 201 | `label` |
 | `GET /api/projects/:projectId/issues` | 200 | `issues`, `nextCursor` |
@@ -201,7 +203,7 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | `GET /api/documents/:documentId` | 200 | `document` |
 | `PATCH /api/documents/:documentId` | 200 | `document` |
 | `GET /api/issues/:issueId/mentions` | 200 | `mentions`, `nextCursor` |
-| `GET /api/projects/:projectId/inbox` | 200 | `mentions`, `nextCursor` |
+| `GET /api/projects/:projectId/inbox` | 200 | `mentions`, `nextCursor`; `view=all`이면 통합 `items`, `nextCursor` |
 
 | 객체 | 필드 |
 | --- | --- |
@@ -218,6 +220,8 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | `document` | `id`, `projectId`, `title`, `body`, `createdBy`, `createdAt`, `updatedAt` |
 | `mention` | `id`, `issueId`, `commentId`, `actorId`, `sessionId`, `createdAt` |
 
+팀 상태 이름 변경 본문은 `{ name }`이다. 앞뒤 공백을 제거하며 같은 팀의 중복 이름을 거절한다. 순서 변경 본문은 `{ statusIds }`이며 해당 팀의 모든 상태 ID를 한 번씩 담는다. 이름과 순서를 바꿔도 상태 ID·유형과 이슈의 상태는 유지된다. 표시 순서는 화면에만 영향을 주며, 팀을 옮길 때 같은 유형의 상태는 시드된 기본값을 우선하고, 없으면 상태 ID 순서로 정한다. `issue.team_statuses_updated` 이벤트에는 팀 ID와 변경 전후의 상태 ID·이름·순서를 기록한다.
+
 이슈 목록은 `teamId`, `statusIds`, `labelIds`, `assigneeId`, `delegateId`, `text`를 받는다. 상태와 태그는 반복 매개변수나 쉼표로 구분한다. 상태 변경 본문은 `{ statusId }`, 태그 교체 본문은 `{ labelIds }`다. 관계 조회는 양쪽 방향을 반환하며, 삭제 경로에는 반환된 행의 `issueId`, `relatedId`, `type`을 순서대로 넣는다. 링크 수정 본문은 `{ externalState }`다.
 
 위임으로 새 세션을 만들 때만 이슈와 세션, 처음 지시를 담은 `prompt` 활동을 함께 기록한다. 이미 열린 세션에는 새 세션이나 첫 활동을 만들지 않고, 커밋 뒤 후속 지시를 보내 받아들여지면 `dispatch.status: "prompted"`를 돌려준다. 새 세션의 빈 첫 지시는 허용하지만, 기존 세션에 보낼 지시가 비어 있으면 이슈 수정도 커밋하지 않는다.
@@ -226,7 +230,7 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 
 댓글과 링크는 생성 시각과 ID 순으로 페이지를 나눈다. 링크의 `nextCursor`는 위치를 담은 불투명한 값이며, 마지막으로 읽은 링크가 삭제되어도 다음 페이지에 사용할 수 있다.
 
-받은 알림은 현재 사용자를 대상으로 저장된 멘션만 돌려준다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 세션 조회와 프로젝트 이벤트의 `payload.sessionState`는 같은 시계와 마지막 활동 시각으로 현재 상태를 계산한다. 이벤트의 원래 기록은 그대로 두며, 활동이 없다고 새 이벤트를 만들지는 않는다.
+받은 알림 기본 조회는 현재 사용자를 대상으로 저장된 멘션만 돌려준다. `view=all`은 멘션에 더해 소유자의 열린 결정과 사람이 입력할 때까지 멈춘 Worker 세션을 최신순으로 돌려준다. 각 항목에는 종류, 생성 시각, 연결된 이슈와 스레드, 그리고 해당하는 경우 짧은 대기 사유가 있다. 통합 목록의 커서는 마지막 항목이 사라져도 정렬 경계에서 이어진다. 활동은 기본적으로 임시 항목을 빼며, `includeEphemeral=true`로 포함할 수 있다. 세션과 활동은 사람 API에서 조회만 지원한다. 세션 조회와 프로젝트 이벤트의 `payload.sessionState`는 같은 시계와 마지막 활동 시각으로 현재 상태를 계산한다. 이벤트의 원래 기록은 그대로 두며, 활동이 없다고 새 이벤트를 만들지는 않는다.
 
 이슈·댓글 생성의 같은 요청을 재시도할 때는 처음 보낸 `Idempotency-Key` 헤더를 그대로 보낸다. Orchestrator 도구는 `idempotencyKey`를 사용한다. 동일 작성자와 경로에서 같은 키·입력이면 같은 글과 그 글에 기록된 처리 결과를 돌려주며, 입력이 다르면 409로 거부한다. 키가 없는 별개의 글은 본문이 같아도 합치지 않는다. Worker 응답을 기다리다가 재시도했으면 확인 전 결과는 `unknown`이다. 이 경우에도 같은 글의 세션이나 프롬프트를 다시 보내지 않는다.
 
@@ -249,11 +253,11 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 ## 7. 화면
 
 - 이슈 목록과 칸반(상태별 열). 팀과 태그로 거른다.
-- 이슈 페이지: 본문, 댓글, 세션 타임라인(활동, plan, 사용량), 링크(PR 상태와 head), 관련 결정 카드.
+- 이슈 페이지: 본문, 댓글, 세션 타임라인(활동, plan, 사용량), 링크(PR 상태와 head), 관련 결정 카드. 세션을 펼치면 사용량을 시간순으로 조회하며, 페이지를 모두 읽기 전까지 합계는 읽은 호출 기준으로 표시한다.
 - 프로젝트 채팅: 사람과 Coordinator의 대화.
 - 스레드: 체크리스트, 메시지, 결정 카드. 사람이 카드에서 바로 고른다.
-- 받은 알림: 나를 부른 댓글, 답을 기다리는 결정 카드, 막힌 세션.
-- 모델·사용량: 대상(Coordinator, Orchestrator, 역할)마다 배정된 모델과 effort를 보고 바꾼다. 개별, 그룹, 전체, 특정 모델을 다른 모델로 바꿀 수 있다(02의 R17). effort를 지원하지 않는 모델은 "지원 안 함"으로 보인다. 기간별 사용량과 비용, 공급자별 잔액, 오류 목록을 보여 주고, 오류마다 출처(모델 공급자, Worker 도구, 저장소 호스트, 게시판·엔진)를 붙인다.
+- 받은 알림: 나를 부른 댓글, 소유자 답을 기다리는 열린 결정 카드, 사람의 입력을 기다리는 `awaitingInput` 세션. 이슈가 없는 스레드 결정은 해당 스레드로 연결한다. 단순 지연·동시 실행 한도로 대기하는 세션은 표시하지 않는다.
+- 모델·사용량: 대상(Coordinator, Orchestrator, 역할)마다 배정된 모델과 effort를 보고 바꾼다. 개별, 그룹, 전체, 특정 모델을 다른 모델로 바꿀 수 있다(02의 R17). effort를 지원하지 않는 모델은 "지원 안 함"으로 보인다. 기간별 사용량과 비용, 공급자별 잔액, 오류 목록을 보여 주고, 오류마다 출처(모델 공급자, Worker 도구, 저장소 호스트, 게시판·엔진)를 붙인다. 기간별 집계는 최신 모델 호출 기록 최대 2,048건을 읽고, 초과하면 부분 결과와 기간을 줄이라는 안내를 표시한다.
 
 화면을 어떻게 배치할지(대시보드, 보기 전환)는 따로 정한다. 이 절은 화면에 들어갈 것의 목록이다.
 

@@ -13,10 +13,12 @@ import type {
   IssueRow,
   ProjectRow,
   SessionRow,
+  StatusRow,
 } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import * as t from "../db/schema.js";
+import { isDecisionMemorySubject } from "../decision-memory.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
@@ -147,6 +149,7 @@ export abstract class BoardData {
   abstract getIssue(id: string): IssueRow | undefined;
   abstract getComment(id: string): CommentRow | undefined;
   abstract getSession(id: string): SessionRow | undefined;
+  abstract listStatuses(projectId: string, teamId: string): StatusRow[];
 
   private notify(
     projectId: string,
@@ -233,6 +236,93 @@ export abstract class BoardData {
 
   getTeam(id: string): TeamRow | undefined {
     return this.dataDb.select().from(t.team).where(eq(t.team.id, id)).get();
+  }
+
+  renameTeamStatus(
+    teamId: string,
+    statusId: string,
+    requestedName: string,
+    meta: ChangeMeta,
+  ): StatusRow {
+    return this.dataLog.transaction(() => {
+      const team = this.requireTeam(teamId);
+      const before = this.listStatuses(team.projectId, teamId);
+      const current = before.find(({ id }) => id === statusId);
+      if (!current) throw notFound("The team status");
+      const name = requestedName.trim();
+      if (!name || name.length > 250)
+        throw new ToolFailure("invalid_input", "The status name must contain 1–250 characters.");
+      if (before.some((row) => row.id !== statusId && row.name.trim() === name))
+        throw new ToolFailure("conflict", "The status name is already in use in this team.");
+      if (name === current.name) return current;
+      const after = before.map((row) => (row.id === statusId ? { ...row, name } : row));
+      this.dataDb
+        .update(t.status)
+        .set({ name })
+        .where(
+          and(
+            eq(t.status.projectId, team.projectId),
+            eq(t.status.teamId, teamId),
+            eq(t.status.id, statusId),
+          ),
+        )
+        .run();
+      this.recordTeamStatuses(team, before, after, meta);
+      return { ...current, name };
+    });
+  }
+
+  reorderTeamStatuses(
+    teamId: string,
+    orderedIds: readonly string[],
+    meta: ChangeMeta,
+  ): StatusRow[] {
+    return this.dataLog.transaction(() => {
+      const team = this.requireTeam(teamId);
+      const before = this.listStatuses(team.projectId, teamId);
+      const byId = new Map(before.map((row) => [row.id, row]));
+      if (orderedIds.length !== byId.size || new Set(orderedIds).size !== byId.size)
+        throw new ToolFailure("invalid_input", "Supply every team status exactly once.");
+      const after = orderedIds.map((id, position) => {
+        const row = byId.get(id);
+        if (!row) throw new ToolFailure("invalid_input", "Supply only statuses of this team.");
+        return { ...row, position };
+      });
+      let changed = false;
+      for (const row of after) {
+        if (byId.get(row.id)?.position === row.position) continue;
+        changed = true;
+        this.dataDb
+          .update(t.status)
+          .set({ position: row.position })
+          .where(
+            and(
+              eq(t.status.projectId, team.projectId),
+              eq(t.status.teamId, teamId),
+              eq(t.status.id, row.id),
+            ),
+          )
+          .run();
+      }
+      if (changed) this.recordTeamStatuses(team, before, after, meta);
+      return after;
+    });
+  }
+
+  private recordTeamStatuses(
+    team: TeamRow,
+    before: readonly StatusRow[],
+    after: readonly StatusRow[],
+    meta: ChangeMeta,
+  ) {
+    const snapshot = (rows: readonly StatusRow[]) =>
+      rows.map(({ id, name, position }) => ({ id, name, position }));
+    this.notify(
+      team.projectId,
+      "issue.team_statuses_updated",
+      { teamId: team.id, before: snapshot(before), after: snapshot(after) },
+      meta,
+    );
   }
 
   createLabel(input: Pick<LabelRow, "teamId" | "name" | "color">, meta?: ChangeMeta): LabelRow {
@@ -868,7 +958,22 @@ export abstract class BoardData {
     );
   }
 
+  recordDecisionMemorySkipped(
+    projectId: string,
+    decisionId: string,
+    reason: "memory_policy",
+    meta: ChangeMeta,
+  ): void {
+    this.notify(projectId, "decision.memory_skipped", { decisionId, reason }, meta);
+  }
+
   writeMemory(projectId: string, subject: string, content: string, meta: ChangeMeta): MemoryRow {
+    if (meta.actor.kind !== "system" && isDecisionMemorySubject(subject)) {
+      throw new ToolFailure(
+        "reserved_subject",
+        "This project memory subject is reserved for the system.",
+      );
+    }
     return this.dataLog.transaction(() => {
       this.requireProject(projectId);
       const previous = this.readMemory(projectId, subject);

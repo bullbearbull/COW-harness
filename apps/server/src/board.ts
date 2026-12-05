@@ -8,11 +8,15 @@ import {
   DecisionRequestShape,
   type Effort,
   type IssueSpec,
+  isClosedThread,
+  MergeHostOutcome,
   type ProjectId,
   type RoleId,
   type RoleSpec,
   SessionState,
+  type ThreadBlocker,
   type ThreadId,
+  type ThreadLifecycleAction,
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
@@ -31,8 +35,9 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { BoardData, defaultTeamId } from "./board/data.js";
+import { BoardData, DEFAULT_STATUSES, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
+import { afterInboxBoundary, type InboxPageQuery } from "./board/inbox.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
 import { idempotencyDigest } from "./db/audit.js";
@@ -40,6 +45,7 @@ import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { mergeNeedsReconciliation, replacementReviewPending } from "./merge-review.js";
 import { effectKey } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
@@ -56,12 +62,32 @@ export class RepositoryChangeConflict extends ToolFailure {
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
 export type StatusRow = typeof t.status.$inferSelect;
-export type ThreadRow = typeof t.thread.$inferSelect;
+type StoredThread = typeof t.thread.$inferSelect;
+export type ThreadRow = Omit<StoredThread, "hidden">;
+export type ThreadWorkOperation = "message" | "wake" | "decision_request";
+
+function visibleThread({ hidden, ...row }: StoredThread): ThreadRow {
+  return hidden ? { ...row, status: "hidden" } : row;
+}
 export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type BoardDispatchRow = typeof t.boardDispatch.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
+
+function observedOwnerOutcome(card: DecisionRow): MergeHostOutcome | undefined {
+  const detail = card.execution?.detail;
+  if (
+    card.status !== "withdrawn" ||
+    typeof detail !== "object" ||
+    detail === null ||
+    !("reason" in detail) ||
+    detail.reason !== "merge_host_outcome_recorded" ||
+    !("hostOutcome" in detail)
+  )
+    return undefined;
+  return MergeHostOutcome.safeParse(detail.hostOutcome).data;
+}
 export type IssuePullRow = typeof t.issuePull.$inferSelect;
 export type FinishRow = typeof t.workerFinish.$inferSelect;
 
@@ -382,12 +408,19 @@ export class Board extends BoardData {
       .all();
   }
 
-  /** The first status of a type, by position (05 §5 moves issues by type). */
+  /** Prefer the seeded default of a type; display order does not pick automatic destinations. */
   statusOfType(
     projectId: string,
     type: string,
     teamId = defaultTeamId(projectId),
   ): StatusRow | undefined {
+    const seed = DEFAULT_STATUSES.find((status) => status.type === type);
+    const preferred =
+      seed === undefined
+        ? undefined
+        : teamId === defaultTeamId(projectId)
+          ? seed.id
+          : `${teamId}:${seed.id}`;
     return this.#db
       .select()
       .from(t.status)
@@ -398,7 +431,12 @@ export class Board extends BoardData {
           eq(t.status.teamId, teamId),
         ),
       )
-      .orderBy(asc(t.status.position))
+      .orderBy(
+        ...(preferred === undefined
+          ? []
+          : [sql`CASE WHEN ${t.status.id} = ${preferred} THEN 0 ELSE 1 END`]),
+        asc(t.status.id),
+      )
       .get();
   }
 
@@ -413,53 +451,238 @@ export class Board extends BoardData {
     id?: string;
   }): ThreadRow {
     const now = this.#clock.iso();
-    return this.#db
-      .insert(t.thread)
-      .values({
-        id: input.id ?? this.#ids.next("thr"),
-        projectId: input.projectId,
-        title: input.title,
-        goal: input.goal,
-        status: "working",
-        orchestratorId: input.orchestratorId,
-        openEventId: input.openEventId,
-        checklist: null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
+    return visibleThread(
+      this.#db
+        .insert(t.thread)
+        .values({
+          id: input.id ?? this.#ids.next("thr"),
+          projectId: input.projectId,
+          title: input.title,
+          goal: input.goal,
+          status: "working",
+          orchestratorId: input.orchestratorId,
+          openEventId: input.openEventId,
+          checklist: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get(),
+    );
   }
 
   getThread(id: string): ThreadRow | undefined {
-    return this.#db.select().from(t.thread).where(eq(t.thread.id, id)).get();
+    const row = this.#db.select().from(t.thread).where(eq(t.thread.id, id)).get();
+    return row === undefined ? undefined : visibleThread(row);
   }
 
   threadOfOrchestrator(orchestratorId: string): ThreadRow | undefined {
-    return this.#db
+    const row = this.#db
       .select()
       .from(t.thread)
       .where(eq(t.thread.orchestratorId, orchestratorId))
       .get();
+    return row === undefined ? undefined : visibleThread(row);
   }
 
   listThreads(projectId: string, status?: ThreadState): ThreadRow[] {
-    const where =
-      status === undefined
-        ? eq(t.thread.projectId, projectId)
-        : and(eq(t.thread.projectId, projectId), eq(t.thread.status, status));
     return this.#db
       .select()
       .from(t.thread)
-      .where(where)
+      .where(
+        and(
+          eq(t.thread.projectId, projectId),
+          eq(t.thread.hidden, status === "hidden"),
+          status === undefined || status === "hidden" ? undefined : eq(t.thread.status, status),
+        ),
+      )
       .orderBy(asc(t.thread.createdAt), asc(t.thread.id))
+      .all()
+      .map(visibleThread);
+  }
+
+  changeThreadLifecycle(
+    id: string,
+    action: ThreadLifecycleAction,
+    meta: ChangeMeta,
+  ): { status: string; accepted: boolean; changed: boolean; blockers: ThreadBlocker[] } {
+    return this.#log.transaction(() => {
+      const thread = this.getThread(id);
+      if (thread === undefined) throw new ToolFailure("not_found", "The thread was not found.");
+      const status = action === "complete" ? "done" : action === "hide" ? "hidden" : "working";
+      const auditMeta = { ...meta, threadId: thread.id };
+      if (thread.status === status || (action === "reopen" && thread.status === "blocked")) {
+        // An earlier reopen may have committed before dispatch failed. A
+        // repeated request retries dispatch without moving a blocked thread.
+        if (action === "reopen")
+          this.#event("thread.wake_retry_requested", thread.projectId, auditMeta, { threadId: id });
+        return { status: thread.status, accepted: true, changed: false, blockers: [] };
+      }
+      if (action !== "reopen") {
+        const blockers = this.#threadBlockers(thread);
+        if (blockers.length > 0) {
+          this.#event("thread.lifecycle_rejected", thread.projectId, auditMeta, {
+            action,
+            status: thread.status,
+            blockers,
+          });
+          return { status: thread.status, accepted: false, changed: false, blockers };
+        }
+      }
+      if (
+        (action === "hide" && thread.status !== "done") ||
+        (action === "complete" && thread.status === "hidden") ||
+        (action === "reopen" && !isClosedThread(thread.status))
+      ) {
+        this.#event("thread.lifecycle_rejected", thread.projectId, auditMeta, {
+          action,
+          status: thread.status,
+          reason: "invalid_transition",
+        });
+        return { status: thread.status, accepted: false, changed: false, blockers: [] };
+      }
+      this.#writeThreadStatus(id, status);
+      this.#event("thread.status_changed", thread.projectId, auditMeta, {
+        threadId: id,
+        action,
+        before: thread.status,
+        after: status,
+      });
+      return { status, accepted: true, changed: true, blockers: [] };
+    });
+  }
+
+  #threadBlockers(thread: ThreadRow): ThreadBlocker[] {
+    const blockers: ThreadBlocker[] = [];
+    for (const card of this.listDecisions(thread.id)) {
+      if (card.status === "open") blockers.push({ kind: "decision", id: card.id });
+      const request = DecisionRequestShape.safeParse(card.request);
+      if (
+        request.success &&
+        request.data.action?.type === "pr.merge" &&
+        (this.getExternal(effectKey("decision", card.id))?.result === null ||
+          (card.status === "answered" &&
+            card.answerTrust === "principal" &&
+            card.chosen !== null &&
+            request.data.options[card.chosen]?.executes === true &&
+            card.executedAt === null &&
+            (card.execution?.outcome !== "no_effect" ||
+              replacementReviewPending(card.execution) ||
+              (typeof card.execution.detail === "object" &&
+                card.execution.detail !== null &&
+                "retryable" in card.execution.detail &&
+                card.execution.detail.retryable === true))))
+      ) {
+        blockers.push({ kind: "merge", id: card.id });
+      }
+    }
+    const sessions = this.#db
+      .select({ id: t.agentSession.id })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .where(
+        and(
+          eq(t.issue.projectId, thread.projectId),
+          eq(t.issue.threadId, thread.id),
+          or(
+            inArray(t.agentSession.state, [...OPEN_SESSION_STATES]),
+            and(eq(t.agentSession.writes, true), isNull(t.agentSession.finalizedAt)),
+          ),
+        ),
+      )
+      .orderBy(asc(t.agentSession.id))
       .all();
+    for (const { id } of sessions) blockers.push({ kind: "worker_session", id });
+    const wakes = this.#db
+      .selectDistinct({ id: t.agentWake.triggerId })
+      .from(t.agentWake)
+      .innerJoin(t.event, eq(t.event.id, t.agentWake.triggerId))
+      .where(
+        and(
+          eq(t.event.projectId, thread.projectId),
+          eq(t.event.threadId, thread.id),
+          inArray(t.agentWake.state, ["queued", "running"]),
+        ),
+      )
+      .orderBy(asc(t.agentWake.triggerId))
+      .all();
+    const wakeIds = new Set(wakes.map(({ id }) => id));
+    // Decision answers have a separate durable outbox backed by their event
+    // and completion marker. Read just identifiers, never message bodies.
+    const answers = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .innerJoin(
+        t.decision,
+        eq(t.decision.id, sql`json_extract(${t.event.payload}, '$.body.decisionId')`),
+      )
+      .where(
+        and(
+          eq(t.event.projectId, thread.projectId),
+          eq(t.event.threadId, thread.id),
+          eq(t.event.type, "message.decision.answer"),
+          eq(t.event.trust, "principal"),
+          eq(t.decision.threadId, thread.id),
+          or(
+            and(eq(t.decision.status, "answered"), isNull(t.decision.executedAt)),
+            // The answer has its own lifecycle even after the repository
+            // effect succeeds or the card is withdrawn during the move.
+            sql`EXISTS (
+              SELECT 1 FROM event AS started
+              WHERE started.project_id = ${t.event.projectId}
+                AND started.thread_id = ${t.event.threadId}
+                AND started.caused_by = ${t.event.id}
+                AND started.type = 'decision.answer_started'
+            )`,
+          ),
+          sql`NOT EXISTS (
+          SELECT 1 FROM event AS marker
+          WHERE marker.project_id = ${t.event.projectId}
+            AND marker.thread_id = ${t.event.threadId}
+            AND marker.caused_by = ${t.event.id}
+            AND marker.type = 'decision.answer_processed'
+        )`,
+        ),
+      )
+      .orderBy(asc(t.event.seq))
+      .all();
+    for (const { id } of answers) wakeIds.add(id);
+    for (const id of wakeIds) blockers.push({ kind: "wake", id });
+    return blockers;
+  }
+
+  requireOpenThread(thread: ThreadRow, meta: ChangeMeta, operation: ThreadWorkOperation) {
+    if (!isClosedThread(thread.status)) return;
+    this.recordClosedThreadRejection(thread, meta, operation);
+    throw new ToolFailure("conflict", "Reopen this thread before sending new work.");
+  }
+
+  recordClosedThreadRejection(thread: ThreadRow, meta: ChangeMeta, operation: ThreadWorkOperation) {
+    this.#event(
+      "thread.work_rejected",
+      thread.projectId,
+      { ...meta, threadId: thread.id },
+      {
+        operation,
+        status: thread.status,
+        reason: "thread_closed",
+      },
+    );
   }
 
   setThreadStatus(id: string, status: ThreadState): void {
+    const thread = this.getThread(id);
+    if (thread !== undefined && !isClosedThread(thread.status)) this.#writeThreadStatus(id, status);
+  }
+
+  #writeThreadStatus(id: string, status: ThreadState): void {
     this.#db
       .update(t.thread)
-      .set({ status, updatedAt: this.#clock.iso() })
+      .set({
+        status: status === "hidden" ? "done" : status,
+        hidden: status === "hidden",
+        updatedAt: this.#clock.iso(),
+      })
       .where(eq(t.thread.id, id))
       .run();
   }
@@ -797,6 +1020,9 @@ export class Board extends BoardData {
     return this.#log.transaction(() => {
       const issue = this.getIssue(input.issueId);
       if (issue === undefined) throw new Error("issue disappeared");
+      const thread = issue.threadId === null ? undefined : this.getThread(issue.threadId);
+      if (thread !== undefined && isClosedThread(thread.status))
+        throw new ToolFailure("conflict", "Reopen this thread before starting a Worker.");
       const now = this.#clock.iso();
       const row = this.#db
         .insert(t.agentSession)
@@ -1485,6 +1711,91 @@ export class Board extends BoardData {
 
   // Decisions
 
+  readonly #activeMergeDispatches = new Set<string>();
+
+  async withMergeDispatch<T>(id: string, run: () => Promise<T>): Promise<T> {
+    this.#activeMergeDispatches.add(id);
+    try {
+      return await run();
+    } finally {
+      this.#activeMergeDispatches.delete(id);
+    }
+  }
+
+  canRecordMergeHostOutcome(card: DecisionRow): boolean {
+    if (
+      card.status !== "answered" ||
+      card.executedAt !== null ||
+      this.#activeMergeDispatches.has(card.id)
+    )
+      return false;
+    const request = DecisionRequestShape.safeParse(card.request);
+    if (
+      !request.success ||
+      request.data.action?.type !== "pr.merge" ||
+      card.answerTrust !== "principal" ||
+      card.chosen === null ||
+      request.data.options[card.chosen]?.executes !== true
+    )
+      return false;
+    const prior = this.getExternal(effectKey("decision", card.id));
+    return (
+      (prior === undefined || prior.result === null) &&
+      mergeNeedsReconciliation(card.execution, prior?.result === null)
+    );
+  }
+
+  recordMergeHostOutcome(id: string, personId: string, hostOutcome: MergeHostOutcome) {
+    return this.#log.transaction(() => {
+      const card = this.getDecision(id);
+      const thread = card && this.getThread(card.threadId);
+      const project = thread && this.getProject(thread.projectId);
+      if (card === undefined || thread === undefined || project === undefined)
+        throw new ToolFailure("not_found", "The decision card was not found.");
+      if (project.ownerId !== personId)
+        throw new ToolFailure("forbidden", "Only the project owner can record the host outcome.");
+      const request = DecisionRequestShape.safeParse(card.request);
+      if (!request.success || request.data.action?.type !== "pr.merge")
+        throw new ToolFailure("not_found", "The merge decision was not found.");
+      const { action } = request.data;
+      const prior = observedOwnerOutcome(card);
+      if (prior === hostOutcome) return { hostOutcome };
+      if (prior !== undefined || !this.canRecordMergeHostOutcome(card))
+        throw new ToolFailure(
+          "conflict",
+          "This decision does not have a recordable merge outcome.",
+        );
+      const detail = {
+        reason: "merge_host_outcome_recorded",
+        hostOutcome,
+        repo: action.repo,
+        pr: action.pr,
+        pinnedHeadSha: action.headSha,
+      };
+      // Retire the old approval. An apparent merge at the host is not proof
+      // that this card's pinned revision was merged by the engine.
+      this.#db
+        .update(t.decision)
+        .set({ status: "withdrawn", execution: { ok: false, detail } })
+        .where(eq(t.decision.id, id))
+        .run();
+      const key = effectKey("decision", id);
+      if (this.getExternal(key)?.result === null) this.finishExternal(key, detail);
+      this.#event(
+        "decision.merge_outcome_recorded",
+        project.id,
+        {
+          actor: { kind: "human", id: personId },
+          trust: "principal",
+          threadId: thread.id,
+          causedBy: card.requestEventId,
+        },
+        { decisionId: id, ...detail },
+      );
+      return { hostOutcome };
+    });
+  }
+
   /** The card itself is logged as its `message.decision.request` (03 §3). */
   createDecision(input: {
     id: string;
@@ -1525,6 +1836,102 @@ export class Board extends BoardData {
       .where(eq(t.decision.threadId, threadId))
       .orderBy(asc(t.decision.createdAt), asc(t.decision.id))
       .all();
+  }
+
+  pageInboxMentions(projectId: string, actorId: string, query: InboxPageQuery) {
+    return this.#db
+      .select({
+        id: t.mention.id,
+        issueId: t.mention.issueId,
+        commentId: t.mention.commentId,
+        createdAt: t.mention.createdAt,
+      })
+      .from(t.mention)
+      .innerJoin(t.issue, eq(t.issue.id, t.mention.issueId))
+      .where(
+        and(
+          eq(t.issue.projectId, projectId),
+          eq(t.mention.actorId, actorId),
+          afterInboxBoundary("mention", t.mention.createdAt, t.mention.id, query.boundary),
+        ),
+      )
+      .orderBy(desc(t.mention.createdAt), desc(t.mention.id))
+      .limit(query.take)
+      .all();
+  }
+
+  pageInboxDecisions(projectId: string, query: InboxPageQuery) {
+    return this.#db
+      .select({
+        id: t.decision.id,
+        issueId: t.decision.issueId,
+        threadId: t.decision.threadId,
+        createdAt: t.decision.createdAt,
+      })
+      .from(t.decision)
+      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
+      .where(
+        and(
+          eq(t.thread.projectId, projectId),
+          eq(t.decision.status, "open"),
+          afterInboxBoundary("decision", t.decision.createdAt, t.decision.id, query.boundary),
+        ),
+      )
+      .orderBy(desc(t.decision.createdAt), desc(t.decision.id))
+      .limit(query.take)
+      .all();
+  }
+
+  pageInboxWaitingSessions(projectId: string, query: InboxPageQuery) {
+    // Match the v1 cursor: use the most recent non-ephemeral elicitation time
+    // or the session timestamp when no such record exists. Don't read its body.
+    const latest = this.#db
+      .select({ createdAt: t.agentActivity.createdAt })
+      .from(t.agentActivity)
+      .where(
+        and(
+          eq(t.agentActivity.sessionId, t.agentSession.id),
+          eq(t.agentActivity.type, "elicitation"),
+          eq(t.agentActivity.ephemeral, false),
+        ),
+      )
+      .orderBy(desc(t.agentActivity.createdAt), desc(t.agentActivity.id))
+      .limit(1);
+
+    const waiting = this.#db
+      .select({
+        id: t.agentSession.id,
+        issueId: t.agentSession.issueId,
+        createdAt: sql<string>`coalesce((${latest}), ${t.agentSession.updatedAt})`.as(
+          "inbox_created_at",
+        ),
+      })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .where(and(eq(t.issue.projectId, projectId), eq(t.agentSession.state, "awaitingInput")))
+      .as("inbox_waiting");
+    return this.#db
+      .select()
+      .from(waiting)
+      .where(afterInboxBoundary("blocked_session", waiting.createdAt, waiting.id, query.boundary))
+      .orderBy(desc(waiting.createdAt), desc(waiting.id))
+      .limit(query.take)
+      .all();
+  }
+
+  latestInboxElicitation(sessionId: string) {
+    return this.#db
+      .select({ body: t.agentActivity.body, createdAt: t.agentActivity.createdAt })
+      .from(t.agentActivity)
+      .where(
+        and(
+          eq(t.agentActivity.sessionId, sessionId),
+          eq(t.agentActivity.type, "elicitation"),
+          eq(t.agentActivity.ephemeral, false),
+        ),
+      )
+      .orderBy(desc(t.agentActivity.createdAt), desc(t.agentActivity.id))
+      .get();
   }
 
   /**

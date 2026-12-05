@@ -19,6 +19,7 @@ type Replay = {
   key: string | undefined;
   input: unknown;
   replayLegacy?: (result: Record<string, unknown>) => boolean;
+  writeGate?: { permitted: () => boolean; reject: () => never };
 };
 
 interface ReservedPost<T> {
@@ -33,7 +34,8 @@ export async function runBoardPost<T extends Record<string, unknown>>(
   reserve: () => ReservedPost<T>,
 ): Promise<T> {
   const { board, log } = deps;
-  const { actorId, scope, key, input } = replay;
+  const { actorId, scope, key, input, writeGate } = replay;
+  const writeDenied = () => writeGate?.permitted() === false;
   const hash =
     key === undefined ? undefined : createHash("sha256").update(canonicalJson(input)).digest("hex");
   const attempt = log.transaction(() => {
@@ -47,6 +49,7 @@ export async function runBoardPost<T extends Record<string, unknown>>(
           );
         const { boardPostId, data } = earlier.result;
         if (typeof boardPostId === "string" && typeof data === "object" && data !== null) {
+          if (writeDenied()) return { denied: true } as const;
           return { post: { postId: boardPostId, provisional: data as T }, mode: "retry" as const };
         }
         // Phase-one receipts have no send barrier. Never treat them as unsent.
@@ -70,6 +73,7 @@ export async function runBoardPost<T extends Record<string, unknown>>(
           return { earlier: legacy.result.data as T };
       }
     }
+    if (writeDenied()) return { denied: true } as const;
     const post = reserve();
     if (key !== undefined && hash !== undefined)
       board.saveIdempotent(actorId, scope, key, hash, {
@@ -78,6 +82,12 @@ export async function runBoardPost<T extends Record<string, unknown>>(
       });
     return { post, mode: "original" as const };
   });
+  // Rejection auditing must be outside the reservation transaction so the
+  // error cannot roll it back.
+  if ("denied" in attempt) {
+    if (writeGate === undefined) throw new Error("Missing write gate.");
+    return writeGate.reject();
+  }
   if (!("post" in attempt) || attempt.post === undefined) return attempt.earlier;
 
   const { postId, provisional } = attempt.post;
@@ -105,6 +115,7 @@ type MentionOutcome = { mentionId: string; role: RoleId } & (
 );
 
 const DENIAL_MESSAGES: Record<ErrorCode, string> = {
+  reserved_subject: "The memory subject is reserved for the system.",
   conflict: "The Worker role conflicts with an existing session or branch.",
   forbidden: "The Worker call is not allowed.",
   invalid_input: "The Worker directive is not valid.",

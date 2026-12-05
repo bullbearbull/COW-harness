@@ -687,3 +687,33 @@ it("refuses to reconcile a missing Git vault as a successful discard", async () 
   expect(f.engine.log.list({ types: ["decision.executed"] })).toHaveLength(0);
   expect(f.engine.board.listUnpushed(f.issue.id)).toHaveLength(1);
 });
+
+it.each(["done", "hidden"] as const)(
+  "does not create a discard card on a %s thread",
+  async (status) => {
+    const f = await fixture();
+    const { board } = f.engine;
+    const thread = board.getThread(f.issue.threadId ?? "");
+    expect(thread).toBeDefined();
+    if (thread === undefined) return;
+    expect(board.changeThreadLifecycle(thread.id, "complete", f.meta).accepted).toBe(true);
+    if (status === "hidden")
+      expect(board.changeThreadLifecycle(thread.id, "hide", f.meta).accepted).toBe(true);
+    const denied = await f.request("/decisions", { ref: f.ref, sha: COMMIT });
+    expect(denied.status).toBe(409);
+    expect(await denied.json()).toMatchObject({
+      error: {
+        code: "conflict",
+        message: "Reopen this thread before requesting a preserved work discard.",
+      },
+    });
+    expect(board.listDecisions(thread.id)).toHaveLength(0);
+    expect(await (await f.request()).json()).toMatchObject({
+      refs: [{ ref: f.ref, canDiscard: false, decision: null }],
+    });
+    expect(f.dropExpected).not.toHaveBeenCalled();
+    expect(board.changeThreadLifecycle(thread.id, "reopen", f.meta).accepted).toBe(true);
+    await f.open();
+    expect(board.listDecisions(thread.id)).toHaveLength(1);
+  },
+);

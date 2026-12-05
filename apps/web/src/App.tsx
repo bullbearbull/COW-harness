@@ -96,6 +96,9 @@ function Workspace({
   });
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
+  const [hiddenThreads, setHiddenThreads] = useState(false);
+  const hiddenFilter = useRef(false);
+  const refreshThreads = useRef<(() => void) | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [showModels, setShowModels] = useState(
     () => window.location.hash === MODEL_SETTINGS_FRAGMENT,
@@ -124,19 +127,29 @@ function Workspace({
     let listVersion = 0;
     const list = createRefreshQueue(async () => {
       const version = ++listVersion;
+      const hidden = hiddenFilter.current;
       try {
-        const next = await api.listThreads(undefined, controller.signal);
-        if (!controller.signal.aborted && version === listVersion) {
+        const next = await api.listThreads(hidden ? "hidden" : undefined, controller.signal);
+        if (
+          !controller.signal.aborted &&
+          version === listVersion &&
+          hiddenFilter.current === hidden
+        ) {
           setThreads(next);
           setThreadsError("");
         }
       } catch (error) {
-        if (!controller.signal.aborted && version === listVersion) {
+        if (
+          !controller.signal.aborted &&
+          version === listVersion &&
+          hiddenFilter.current === hidden
+        ) {
           setThreadsError(errorMessage(error));
         }
       }
     });
 
+    refreshThreads.current = list.refresh;
     list.refresh();
     openEventStream({
       connection,
@@ -191,6 +204,7 @@ function Workspace({
     });
     return () => {
       controller.abort();
+      refreshThreads.current = null;
       list.dispose();
       assignments.dispose();
     };
@@ -279,6 +293,20 @@ function Workspace({
             Models
           </button>
           <h2>Threads</h2>
+          <label>
+            <input
+              type="checkbox"
+              checked={hiddenThreads}
+              onChange={(event) => {
+                setThreads([]);
+                setThreadsError("");
+                hiddenFilter.current = event.currentTarget.checked;
+                setHiddenThreads(hiddenFilter.current);
+                refreshThreads.current?.();
+              }}
+            />
+            Show hidden threads only
+          </label>
           {threadsError && <p role="alert">{threadsError}</p>}
           <ul>
             {threads.map((thread) => (
@@ -302,6 +330,7 @@ function Workspace({
           ) : selected === "board" ? (
             <BoardView
               api={api}
+              onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
             />
           ) : (

@@ -23,6 +23,7 @@ export interface DecisionView {
   chosen: number | null;
   answeredAt: string | null;
   executedAt: string | null;
+  canRecordMergeHostOutcome?: boolean;
   execution: {
     ok: boolean;
     outcome?: "no_effect" | "result_unknown";

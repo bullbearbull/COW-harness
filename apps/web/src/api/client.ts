@@ -1,4 +1,9 @@
-import type { ModelAssignmentChange } from "@cow-harness/protocol";
+import {
+  type MergeHostOutcome,
+  type ModelAssignmentChange,
+  ThreadBlocker,
+  type ThreadLifecycleAction,
+} from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
@@ -21,6 +26,7 @@ import type {
 } from "./models";
 import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
+import type { UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
 
 export interface Connection {
   baseUrl: string;
@@ -40,6 +46,7 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly retryable: boolean,
+    readonly blockers: ThreadBlocker[] = [],
   ) {
     super(message);
     this.name = "ApiError";
@@ -55,7 +62,10 @@ export function projectPath(connection: Connection): string {
 }
 
 type MessageReceipt = { messageId: string };
-type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: unknown } };
+type ErrorResponse = {
+  blockers?: unknown;
+  error?: { code?: unknown; message?: unknown; retryable?: unknown };
+};
 
 export class ApiClient {
   private readonly mergeAnswers = new Map<string, MergeAnswerState>();
@@ -119,6 +129,13 @@ export class ApiClient {
     );
   }
 
+  changeThreadLifecycle(
+    threadId: string,
+    action: ThreadLifecycleAction,
+  ): Promise<{ status: string }> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}/lifecycle`, { action });
+  }
+
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, { text });
   }
@@ -134,6 +151,14 @@ export class ApiClient {
       undefined,
       "POST",
       idempotencyKey,
+    );
+  }
+
+  recordMergeHostOutcome(decisionId: string, hostOutcome: MergeHostOutcome, signal?: AbortSignal) {
+    return this.request<{ hostOutcome: MergeHostOutcome }>(
+      `/api/decisions/${encodeURIComponent(decisionId)}/host-outcome`,
+      { hostOutcome },
+      signal,
     );
   }
 
@@ -224,6 +249,17 @@ export class ApiClient {
   /** Merge evidence may contain source code or untrusted provider text. */
   reviewText(value: string): string {
     return reviewDisplayText(value, this.connection.token);
+  }
+
+  usageHistory(period: UsagePeriod, signal?: AbortSignal): Promise<UsageHistory> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    return this.request(this.projectEndpoint(`/usage?${query}`), undefined, signal);
+  }
+
+  usageErrors(period: UsagePeriod, cursor?: string, signal?: AbortSignal): Promise<UsageErrorPage> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    return this.request(this.projectEndpoint(`/usage/errors?${query}`), undefined, signal);
   }
 
   modelCatalog(): Promise<CatalogSettings> {
@@ -339,6 +375,12 @@ export class ApiClient {
       typeof error?.code === "string" ? error.code : "upstream",
       token.length === 0 ? message : message.replaceAll(token, "[redacted]"),
       error?.retryable === true,
+      Array.isArray(result?.blockers)
+        ? result.blockers.flatMap((entry) => {
+            const parsed = ThreadBlocker.safeParse(entry);
+            return parsed.success ? [parsed.data] : [];
+          })
+        : [],
     );
   }
 }
