@@ -128,7 +128,7 @@ export async function withWebUi(
     if (path === undefined)
       return new Response(null, { status: 400, headers: browserSecurityHeaders });
     const parts = path.split("/").filter(Boolean);
-    if (parts[0] === "api") return api(request);
+    if (parts[0] === "api" || path === "/mcp") return api(request);
     if (parts.some((part) => part.startsWith(".")))
       return new Response(null, { status: 404, headers: browserSecurityHeaders });
     const name = parts.join("/") || "index.html";

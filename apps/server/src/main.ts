@@ -28,6 +28,7 @@ import {
  */
 const Env = z.object({
   COW_DATABASE: z.string().min(1).default("data/cow.db"),
+  COW_MCP: z.string().optional(),
   COW_PORT: z.coerce.number().int().positive().default(8787),
   /**
    * The address to listen on. The server speaks plain HTTP and the owner's
@@ -155,6 +156,7 @@ const { owner, project } = (() => {
 const runnerHealth = observeRunnerHealth(probe);
 let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
+  ...(env.COW_MCP === "1" ? { mcp: { listenerPort: env.COW_PORT } } : {}),
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
   setup: {
     credentialStatus: () => providerCredentialStatus(configs),
