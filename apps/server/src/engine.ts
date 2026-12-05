@@ -445,6 +445,11 @@ export class Engine {
 
   // What people do (02 §4: a person's own request is `principal`)
 
+  listProjectsFor(personId: string): Pick<ProjectRow, "id" | "key" | "name">[] {
+    // Keep this query aligned with the owner-only policy in requireMember below.
+    return this.board.listOwnedProjectSummaries(personId);
+  }
+
   /** Until multi-user permissions are designed, only the project's owner may act in it. */
   requireMember(projectId: string, personId: string): ProjectRow {
     const project = this.board.getProject(projectId);

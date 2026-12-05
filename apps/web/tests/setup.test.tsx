@@ -222,7 +222,7 @@ it("still gates the workspace when a Coordinator model is unavailable", async ()
     nextStep: "assignments",
   });
   render(<App fetchImpl={server.fetchImpl} />);
-  expect(await screen.findByText(/Worker role configuration required/)).toBeTruthy();
+  expect(await screen.findByText(/No Worker roles are registered/)).toBeTruthy();
   expect(screen.getByText("Engine.addWorker")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
