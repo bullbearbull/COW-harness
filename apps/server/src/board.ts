@@ -9,6 +9,7 @@ import {
   type Effort,
   type IssueSpec,
   isClosedThread,
+  MergeHostOutcome,
   type ProjectId,
   type RoleId,
   type RoleSpec,
@@ -44,7 +45,7 @@ import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
-import { replacementReviewPending } from "./merge-review.js";
+import { mergeNeedsReconciliation, replacementReviewPending } from "./merge-review.js";
 import { effectKey } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
@@ -63,6 +64,7 @@ export type ActorRow = typeof t.actor.$inferSelect;
 export type StatusRow = typeof t.status.$inferSelect;
 type StoredThread = typeof t.thread.$inferSelect;
 export type ThreadRow = Omit<StoredThread, "hidden">;
+export type ThreadWorkOperation = "message" | "wake" | "decision_request";
 
 function visibleThread({ hidden, ...row }: StoredThread): ThreadRow {
   return hidden ? { ...row, status: "hidden" } : row;
@@ -72,6 +74,20 @@ export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
 export type BoardDispatchRow = typeof t.boardDispatch.$inferSelect;
 export type DecisionRow = typeof t.decision.$inferSelect;
+
+function observedOwnerOutcome(card: DecisionRow): MergeHostOutcome | undefined {
+  const detail = card.execution?.detail;
+  if (
+    card.status !== "withdrawn" ||
+    typeof detail !== "object" ||
+    detail === null ||
+    !("reason" in detail) ||
+    detail.reason !== "merge_host_outcome_recorded" ||
+    !("hostOutcome" in detail)
+  )
+    return undefined;
+  return MergeHostOutcome.safeParse(detail.hostOutcome).data;
+}
 export type IssuePullRow = typeof t.issuePull.$inferSelect;
 export type FinishRow = typeof t.workerFinish.$inferSelect;
 
@@ -495,12 +511,12 @@ export class Board extends BoardData {
       if (thread === undefined) throw new ToolFailure("not_found", "The thread was not found.");
       const status = action === "complete" ? "done" : action === "hide" ? "hidden" : "working";
       const auditMeta = { ...meta, threadId: thread.id };
-      if (thread.status === status) {
-        // An earlier reopen may have committed before the queued-wake lookup
-        // failed. A repeated request retries dispatch without changing state.
+      if (thread.status === status || (action === "reopen" && thread.status === "blocked")) {
+        // An earlier reopen may have committed before dispatch failed. A
+        // repeated request retries dispatch without moving a blocked thread.
         if (action === "reopen")
           this.#event("thread.wake_retry_requested", thread.projectId, auditMeta, { threadId: id });
-        return { status, accepted: true, changed: false, blockers: [] };
+        return { status: thread.status, accepted: true, changed: false, blockers: [] };
       }
       if (action !== "reopen") {
         const blockers = this.#threadBlockers(thread);
@@ -550,7 +566,12 @@ export class Board extends BoardData {
             card.chosen !== null &&
             request.data.options[card.chosen]?.executes === true &&
             card.executedAt === null &&
-            (card.execution?.outcome !== "no_effect" || replacementReviewPending(card.execution))))
+            (card.execution?.outcome !== "no_effect" ||
+              replacementReviewPending(card.execution) ||
+              (typeof card.execution.detail === "object" &&
+                card.execution.detail !== null &&
+                "retryable" in card.execution.detail &&
+                card.execution.detail.retryable === true))))
       ) {
         blockers.push({ kind: "merge", id: card.id });
       }
@@ -630,13 +651,13 @@ export class Board extends BoardData {
     return blockers;
   }
 
-  requireOpenThread(thread: ThreadRow, meta: ChangeMeta, operation: "message" | "wake") {
+  requireOpenThread(thread: ThreadRow, meta: ChangeMeta, operation: ThreadWorkOperation) {
     if (!isClosedThread(thread.status)) return;
     this.recordClosedThreadRejection(thread, meta, operation);
     throw new ToolFailure("conflict", "Reopen this thread before sending new work.");
   }
 
-  recordClosedThreadRejection(thread: ThreadRow, meta: ChangeMeta, operation: "message" | "wake") {
+  recordClosedThreadRejection(thread: ThreadRow, meta: ChangeMeta, operation: ThreadWorkOperation) {
     this.#event(
       "thread.work_rejected",
       thread.projectId,
@@ -1689,6 +1710,91 @@ export class Board extends BoardData {
   }
 
   // Decisions
+
+  readonly #activeMergeDispatches = new Set<string>();
+
+  async withMergeDispatch<T>(id: string, run: () => Promise<T>): Promise<T> {
+    this.#activeMergeDispatches.add(id);
+    try {
+      return await run();
+    } finally {
+      this.#activeMergeDispatches.delete(id);
+    }
+  }
+
+  canRecordMergeHostOutcome(card: DecisionRow): boolean {
+    if (
+      card.status !== "answered" ||
+      card.executedAt !== null ||
+      this.#activeMergeDispatches.has(card.id)
+    )
+      return false;
+    const request = DecisionRequestShape.safeParse(card.request);
+    if (
+      !request.success ||
+      request.data.action?.type !== "pr.merge" ||
+      card.answerTrust !== "principal" ||
+      card.chosen === null ||
+      request.data.options[card.chosen]?.executes !== true
+    )
+      return false;
+    const prior = this.getExternal(effectKey("decision", card.id));
+    return (
+      (prior === undefined || prior.result === null) &&
+      mergeNeedsReconciliation(card.execution, prior?.result === null)
+    );
+  }
+
+  recordMergeHostOutcome(id: string, personId: string, hostOutcome: MergeHostOutcome) {
+    return this.#log.transaction(() => {
+      const card = this.getDecision(id);
+      const thread = card && this.getThread(card.threadId);
+      const project = thread && this.getProject(thread.projectId);
+      if (card === undefined || thread === undefined || project === undefined)
+        throw new ToolFailure("not_found", "The decision card was not found.");
+      if (project.ownerId !== personId)
+        throw new ToolFailure("forbidden", "Only the project owner can record the host outcome.");
+      const request = DecisionRequestShape.safeParse(card.request);
+      if (!request.success || request.data.action?.type !== "pr.merge")
+        throw new ToolFailure("not_found", "The merge decision was not found.");
+      const { action } = request.data;
+      const prior = observedOwnerOutcome(card);
+      if (prior === hostOutcome) return { hostOutcome };
+      if (prior !== undefined || !this.canRecordMergeHostOutcome(card))
+        throw new ToolFailure(
+          "conflict",
+          "This decision does not have a recordable merge outcome.",
+        );
+      const detail = {
+        reason: "merge_host_outcome_recorded",
+        hostOutcome,
+        repo: action.repo,
+        pr: action.pr,
+        pinnedHeadSha: action.headSha,
+      };
+      // Retire the old approval. An apparent merge at the host is not proof
+      // that this card's pinned revision was merged by the engine.
+      this.#db
+        .update(t.decision)
+        .set({ status: "withdrawn", execution: { ok: false, detail } })
+        .where(eq(t.decision.id, id))
+        .run();
+      const key = effectKey("decision", id);
+      if (this.getExternal(key)?.result === null) this.finishExternal(key, detail);
+      this.#event(
+        "decision.merge_outcome_recorded",
+        project.id,
+        {
+          actor: { kind: "human", id: personId },
+          trust: "principal",
+          threadId: thread.id,
+          causedBy: card.requestEventId,
+        },
+        { decisionId: id, ...detail },
+      );
+      return { hostOutcome };
+    });
+  }
 
   /** The card itself is logged as its `message.decision.request` (03 §3). */
   createDecision(input: {

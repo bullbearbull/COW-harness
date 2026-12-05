@@ -149,9 +149,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   /** 02 §3. An Orchestrator works only in its own thread. */
-  function ownThread(call: ToolCall): ThreadRow {
+  function ownThread(call: ToolCall, operation: "wake" | "decision_request" = "wake"): ThreadRow {
     const thread = requireOwnedThread(board, call);
-    board.requireOpenThread(thread, meta(call), "wake");
+    board.requireOpenThread(thread, meta(call), operation);
     return thread;
   }
 
@@ -667,7 +667,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     },
 
     decision_request: (input, call) => {
-      const thread = ownThread(call);
+      const thread = ownThread(call, "decision_request");
       return log.transaction(() => {
         const { idempotencyKey: _key, ...request } = input;
         // 02 P6: an external message leaves the project, so its text is checked
@@ -888,73 +888,76 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           type: action.type,
         };
       };
-      let detail: Record<string, unknown>;
-      try {
-        detail = await perform(deps, action, card.id);
-      } catch (error) {
-        const failure = safeHostError(error).error;
-        const recordFailure = (
-          execution: Parameters<typeof board.recordExecution>[1],
-          releaseClaim = false,
-        ) =>
-          log.transaction(() => {
-            const completed = completedResult();
-            if (completed !== undefined) return completed;
-            board.recordExecution(card.id, execution, changeMeta);
-            if (releaseClaim) board.releaseExternal(key);
-            return undefined;
-          });
-        if (
-          (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
-          (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
-        ) {
-          const replaceReview =
-            action.type === "pr.merge" &&
-            error instanceof MergeNoEffectError &&
-            error.reason === "head_changed";
-          // Write the recovery marker in the same transaction that releases
-          // the effect claim, before any replacement head or diff reads.
-          const preserved = recordFailure(
-            {
-              ok: false,
-              outcome: "no_effect",
-              detail: {
-                ...failure,
-                ...(replaceReview ? { reason: "replacement_review_pending" } : {}),
+      const dispatch = async () => {
+        let detail: Record<string, unknown>;
+        try {
+          detail = await perform(deps, action, card.id);
+        } catch (error) {
+          const failure = safeHostError(error).error;
+          const recordFailure = (
+            execution: Parameters<typeof board.recordExecution>[1],
+            releaseClaim = false,
+          ) =>
+            log.transaction(() => {
+              const completed = completedResult();
+              if (completed !== undefined) return completed;
+              board.recordExecution(card.id, execution, changeMeta);
+              if (releaseClaim) board.releaseExternal(key);
+              return undefined;
+            });
+          if (
+            (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
+            (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
+          ) {
+            const replaceReview =
+              action.type === "pr.merge" &&
+              error instanceof MergeNoEffectError &&
+              error.reason === "head_changed";
+            // Write the recovery marker in the same transaction that releases
+            // the effect claim, before any replacement head or diff reads.
+            const preserved = recordFailure(
+              {
+                ok: false,
+                outcome: "no_effect",
+                detail: {
+                  ...failure,
+                  ...(replaceReview ? { reason: "replacement_review_pending" } : {}),
+                },
               },
+              true,
+            );
+            if (preserved !== undefined) return preserved;
+            if (replaceReview) return finishReplacementReview(call, thread, card, action);
+            throw new ToolFailure(failure.code, failure.message, failure.retryable);
+          }
+          const merge = action.type === "pr.merge";
+          const message = merge ? RECONCILIATION_REQUIRED : UNKNOWN_EFFECT;
+          const preserved = recordFailure({
+            ok: false,
+            outcome: "result_unknown",
+            detail: {
+              code: failure.code,
+              message,
+              adapterMessage: failure.message,
+              ...(merge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
             },
-            true,
-          );
+          });
           if (preserved !== undefined) return preserved;
-          if (replaceReview) return finishReplacementReview(call, thread, card, action);
-          throw new ToolFailure(failure.code, failure.message, failure.retryable);
+          throw new ToolFailure(failure.code, message);
         }
-        const merge = action.type === "pr.merge";
-        const message = merge ? RECONCILIATION_REQUIRED : UNKNOWN_EFFECT;
-        const preserved = recordFailure({
-          ok: false,
-          outcome: "result_unknown",
-          detail: {
-            code: failure.code,
-            message,
-            adapterMessage: failure.message,
-            ...(merge ? { reason: MERGE_OUTCOME_UNKNOWN } : {}),
-          },
+        return log.transaction(() => {
+          const completed = completedResult();
+          if (completed !== undefined) return completed;
+          board.recordExecution(
+            card.id,
+            { ok: true, detail: { type: action.type, ...detail } },
+            changeMeta,
+          );
+          board.finishExternal(key, detail);
+          return { decisionId: card.id, executed: true, type: action.type, ...detail };
         });
-        if (preserved !== undefined) return preserved;
-        throw new ToolFailure(failure.code, message);
-      }
-      return log.transaction(() => {
-        const completed = completedResult();
-        if (completed !== undefined) return completed;
-        board.recordExecution(
-          card.id,
-          { ok: true, detail: { type: action.type, ...detail } },
-          changeMeta,
-        );
-        board.finishExternal(key, detail);
-        return { decisionId: card.id, executed: true, type: action.type, ...detail };
-      });
+      };
+      return action.type === "pr.merge" ? board.withMergeDispatch(card.id, dispatch) : dispatch();
     },
 
     role_list: (_input, call): RoleListResult => {

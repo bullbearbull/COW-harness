@@ -135,6 +135,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     { ...firstComment, id: "comment-final", body: "A third comment." },
   ];
   let decision = { ...DECISION };
+  let failOutcomeReply = false;
   let review: MergeReview = {
     decisionId: CARD,
     pinnedHeadSha: approvedHead,
@@ -374,6 +375,23 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       if (held !== undefined) await held;
       return Response.json(review);
     }
+    if (path === `/api/decisions/${CARD}/host-outcome` && init?.method === "POST") {
+      const { hostOutcome } = JSON.parse(String(init.body));
+      if (
+        decision.canRecordMergeHostOutcome !== true ||
+        !["merged", "not_merged"].includes(hostOutcome)
+      )
+        return new Response(null, { status: 409 });
+      decision = {
+        ...decision,
+        canRecordMergeHostOutcome: false,
+        status: "withdrawn",
+        execution: { ok: false, detail: { reason: "merge_host_outcome_recorded", hostOutcome } },
+      };
+      review = { ...review, reconciliationRequired: false, mergeable: false };
+      if (failOutcomeReply) throw new TypeError("Response lost.");
+      return Response.json({ hostOutcome });
+    }
     if (path === `/api/decisions/${CARD}/answer` && init?.method === "POST") {
       if (holdAnswer !== undefined) await holdAnswer;
       if (loseAnswer === "before-record") {
@@ -482,9 +500,18 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
     },
-    configureMergeDecision() {
+    configureMergeDecision(uncertain = false, loseOutcomeReply = false) {
+      failOutcomeReply = loseOutcomeReply;
       decision = {
         ...DECISION,
+        ...(uncertain
+          ? {
+              status: "answered" as const,
+              chosen: 0,
+              answeredAt: TS,
+              canRecordMergeHostOutcome: true,
+            }
+          : {}),
         request: {
           ...DECISION.request,
           question: "Merge the reviewed change?",
@@ -1112,8 +1139,12 @@ describe("focused board queries and comment submission", () => {
 });
 
 describe("merge review from an issue", () => {
-  async function openReview(server: ReturnType<typeof fakeBoardServer>) {
-    server.configureMergeDecision();
+  async function openReview(
+    server: ReturnType<typeof fakeBoardServer>,
+    uncertain = false,
+    loseOutcomeReply = false,
+  ) {
+    server.configureMergeDecision(uncertain, loseOutcomeReply);
     const user = await openBoard(server);
     await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
     await user.click(await screen.findByRole("button", { name: "Review merge" }));
@@ -1335,6 +1366,37 @@ describe("merge review from an issue", () => {
     await user.click(within(panel).getByRole("button", { name: "Merge" }));
     expect(server.requests().some((url) => url.endsWith("/answer"))).toBe(false);
   });
+
+  it.each([
+    { label: "merged", outcome: "merged", loseReply: false },
+    { label: "not merged", outcome: "not_merged", loseReply: true },
+  ])(
+    "records $label without submitting an approval, even on a lost response",
+    async ({ label, outcome, loseReply }) => {
+      const server = fakeBoardServer();
+      const { user, panel } = await openReview(server, true, loseReply);
+      expect(button(panel, "Merge").disabled && button(panel, "Wait").disabled).toBe(true);
+      await user.click(button(panel, `Host checked: ${label}`));
+      expect(
+        await within(panel).findByText(
+          `Owner checked the host: ${label}. Recording this did not run a merge.`,
+        ),
+      ).toBeTruthy();
+      expect(
+        server.fetchImpl.mock.calls.filter(([path]) => String(path).endsWith("/host-outcome")),
+      ).toEqual([
+        [
+          `/api/decisions/${CARD}/host-outcome`,
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({ hostOutcome: outcome }),
+          }),
+        ],
+      ]);
+      expect(answerRequests(server)).toHaveLength(0);
+      expect(within(panel).queryByRole("button", { name: /Host checked:/ })).toBeNull();
+    },
+  );
 
   it("closes only the panel and sends the nonexecuting choice for Wait", async () => {
     const server = fakeBoardServer();
