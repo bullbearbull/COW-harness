@@ -307,7 +307,11 @@ describe("ToolRunner", () => {
           JSON.stringify({ data: { accepted: true, [FAKE_KEY]: "fixture" } }),
         );
       expect(keys()).toEqual([input.idempotencyKey]);
-      sqlite.exec("DROP TABLE audit_installation; PRAGMA user_version = 13;");
+      sqlite.exec(`
+        DROP TABLE model_turn_input;
+        DROP TABLE audit_installation;
+        PRAGMA user_version = 13;
+      `);
       sqlite
         .prepare(
           "INSERT INTO idempotency SELECT actor_id, tool, ?, input_hash, result, created_at FROM idempotency",

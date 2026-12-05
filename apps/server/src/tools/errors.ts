@@ -1,5 +1,5 @@
-import { type PolicyDenial, toToolError } from "@cow-harness/policy";
-import type { ErrorCode, ToolError } from "@cow-harness/protocol";
+import { type PolicyDenial, redactSecrets, toToolError } from "@cow-harness/policy";
+import type { ActorKind, ErrorCode, ToolError } from "@cow-harness/protocol";
 
 /**
  * Thrown inside the engine to end a tool call (or an API request) with a
@@ -18,6 +18,30 @@ export class ToolFailure extends Error {
   static fromDenial(denial: PolicyDenial): ToolFailure {
     const error = toToolError(denial);
     return new ToolFailure(error.code, error.message, error.retryable);
+  }
+}
+
+const actorKinds: Record<ActorKind, string> = {
+  human: "person",
+  worker: "Worker",
+  coordinator: "Coordinator",
+  orchestrator: "Orchestrator",
+  system: "system actor",
+};
+
+/** Only handle-uniqueness conflicts get this error; other database errors still propagate. */
+export class ActorHandleConflict extends ToolFailure {
+  constructor(
+    handle: string,
+    readonly existingKind: ActorKind,
+    readonly attemptedKind: ActorKind,
+  ) {
+    const label = JSON.stringify(redactSecrets(handle).text).replace(
+      /[\u2028\u2029]/gu,
+      (separator) => (separator === "\u2028" ? "\\u2028" : "\\u2029"),
+    );
+    super("conflict", `Handle ${label} is already used by a ${actorKinds[existingKind]}.`);
+    this.name = "ActorHandleConflict";
   }
 }
 
