@@ -17,7 +17,8 @@ export interface ThreadView {
 
 export interface DecisionView {
   id: string;
-  issueId: string | null;
+  // Older servers omit this field; null explicitly means the decision is thread-wide.
+  issueId?: string | null;
   status: "open" | "answered" | "withdrawn";
   request: DecisionRequest;
   requestMessageId: string;

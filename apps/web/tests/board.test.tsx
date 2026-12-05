@@ -637,7 +637,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
     },
-    configureSharedThreadDecisions() {
+    configureSharedThreadDecisions(legacy = false) {
       const other = (
         id: string,
         issueId: string | null,
@@ -654,6 +654,15 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         other("sibling-decision", second.id, 7, "Decision for issue B?"),
         other("thread-decision", null, 8, "Decision for the whole thread?"),
       ];
+      if (legacy) {
+        const withoutAssociation = (value: DecisionView): DecisionView => {
+          const copy = { ...value };
+          delete copy.issueId;
+          return copy;
+        };
+        decision = withoutAssociation(decision);
+        siblingDecisions = siblingDecisions.map(withoutAssociation);
+      }
     },
     configureMergeDecision(uncertain = false, loseOutcomeReply = false) {
       failOutcomeReply = loseOutcomeReply;
@@ -834,6 +843,8 @@ describe("web project board", () => {
       within(scope).queryByRole("heading", { name: "Decision for the whole thread?" }),
     ).toBeNull();
 
+    expect(within(scope).queryByText(/Showing all thread decisions/)).toBeNull();
+
     await user.click(screen.getByRole("button", { name: "Inbox" }));
     const waiting = (await screen.findByText("Pending decision")).closest("li");
     if (waiting === null) throw new Error("Missing fixture inbox card.");
@@ -846,6 +857,25 @@ describe("web project board", () => {
     ]) {
       expect(within(thread).getByRole("heading", { name: question })).toBeTruthy();
     }
+  });
+
+  it("shows all thread decisions with a notice when an older server omits issue associations", async () => {
+    const server = fakeBoardServer();
+    server.configureSharedThreadDecisions(true);
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const scope = await screen.findByRole("region", { name: "Decisions for this issue" });
+    expect((await within(scope).findByRole("note")).textContent).toBe(
+      "This server does not provide issue associations. Showing all thread decisions.",
+    );
+    for (const question of [
+      DECISION.request.question,
+      "Decision for issue B?",
+      "Decision for the whole thread?",
+    ]) {
+      expect(within(scope).getByRole("heading", { name: question })).toBeTruthy();
+    }
+    expect(within(scope).queryByText("No decisions for this issue.")).toBeNull();
   });
 
   it("lists statuses in Kanban order, loads cursor pages, and can use a list view", async () => {
