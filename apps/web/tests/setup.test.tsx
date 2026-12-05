@@ -56,7 +56,11 @@ function fake(setup: SetupStatus, protection?: () => Promise<RepositoryProtectio
     const path = String(input);
     if (path === STATUS_API) return Response.json(data);
     if (path === PROTECTION_API && protection && data.repository)
-      return Response.json({ repo: data.repository.repo, protection: await protection() });
+      return Response.json({
+        repo: data.repository.repo,
+        protection: await protection(),
+        checkedAt: "2026-12-05T08:09:10.000Z",
+      });
     if (path === `${PROJECT_API}/setup/owner`) {
       const owner = JSON.parse(String(init?.body)) as SetupStatus["owner"];
       update({ owner: true }, { owner });
@@ -490,6 +494,9 @@ it.each([
     if ("branch" in repositoryProtection)
       expect(notice.textContent).toContain(`(${repositoryProtection.branch})`);
     expect(notice.textContent).not.toMatch(/required|are blocked|not protected/i);
+    const checked = notice.querySelector("time");
+    expect(checked?.getAttribute("datetime")).toBe("2026-12-05T08:09:10.000Z");
+    expect(checked?.textContent).toBe("2026-12-05 08:09:10 UTC");
     expect(screen.queryByText("First-run setup")).toBeNull();
   },
 );

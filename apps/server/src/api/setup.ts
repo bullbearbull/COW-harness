@@ -1,6 +1,7 @@
 import { checkSecrets } from "@cow-harness/policy";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { validateBranch } from "../../../../packages/repo-host/src/names.js";
 import type { BranchProtectionStatus } from "../../../../packages/repo-host/src/types.js";
 import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
@@ -108,12 +109,17 @@ async function protectionSummary(
   try {
     const result = await options.defaultBranchProtection(repo);
     if (result.status === "protected" || result.status === "unprotected") {
-      const branch = BranchName.safeParse(result.branch);
-      if (!branch.success || branch.data !== result.branch || !checkSecrets(branch.data).ok)
+      const branch = result.branch;
+      try {
+        // This is the exact host ref, not the separately validated project base input.
+        validateBranch(branch);
+      } catch {
         return { status: "unknown", reason: "incomplete" };
+      }
+      if (!checkSecrets(branch).ok) return { status: "unknown", reason: "incomplete" };
       return {
         status: result.status,
-        branch: branch.data,
+        branch,
         pullRequestRequired:
           typeof result.pullRequestRequired === "boolean" ? result.pullRequestRequired : null,
         forcePushBlocked:
@@ -152,8 +158,9 @@ function setupRepository(project: { settings: { repo?: unknown; baseBranch?: unk
 export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options: SetupOptions) {
   // This mount has a single configured host credential. Every caller still
   // passes project membership before it can join any repository lookup.
-  const protectionFlights = new Map<string, Promise<BranchProtectionStatus>>();
-  const protectionCache = new Map<string, { value: BranchProtectionStatus; expiresAt: number }>();
+  type Reading = { protection: BranchProtectionStatus; checkedAt: string };
+  const protectionFlights = new Map<string, Promise<Reading>>();
+  const protectionCache = new Map<string, { value: Reading; expiresAt: number }>();
   async function protectionFor(repo: string, key: string) {
     const cached = protectionCache.get(key);
     if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
@@ -161,13 +168,15 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     let flight = protectionFlights.get(key);
     if (flight === undefined) {
       flight = protectionSummary(options, repo)
-        .then((value) => {
-          if (value.status !== "unknown") {
+        .then((protection) => {
+          const finishedAt = Date.now();
+          const value = { protection, checkedAt: new Date(finishedAt).toISOString() };
+          if (protection.status !== "unknown") {
             if (protectionCache.size >= PROTECTION_CACHE_SIZE) {
               const oldest = protectionCache.keys().next().value;
               if (oldest !== undefined) protectionCache.delete(oldest);
             }
-            protectionCache.set(key, { value, expiresAt: Date.now() + PROTECTION_CACHE_MS });
+            protectionCache.set(key, { value, expiresAt: finishedAt + PROTECTION_CACHE_MS });
           }
           return value;
         })
@@ -184,10 +193,10 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     if (repository === null) throw notFound("The setup repository");
     const { repo } = repository;
     const key = repo.toLowerCase();
-    const protection = await protectionFor(repo, key);
+    const reading = await protectionFor(repo, key);
     const updated = setupRepository(engine.requireMember(projectId, personId));
     if (updated?.repo.toLowerCase() !== key) throw notFound("The setup repository");
-    return c.json({ repo, protection });
+    return c.json({ repo, ...reading });
   });
 
   app.get("/api/setup/status", (c) => {

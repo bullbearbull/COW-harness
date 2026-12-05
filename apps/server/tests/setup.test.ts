@@ -745,7 +745,11 @@ it("opens ready setup independently of a hung protection lookup and coalesces au
     for (const response of await Promise.all([first, second])) {
       expect(response.status).toBe(200);
       expect(response.headers.get("Cache-Control")).toBe("no-store");
-      expect(await response.json()).toEqual({ repo: "acme/app", protection });
+      expect(await response.json()).toEqual({
+        repo: "acme/app",
+        protection,
+        checkedAt: expect.any(String),
+      });
     }
   } finally {
     finish({ status: "unknown", reason: "host_unavailable" });
@@ -795,20 +799,27 @@ it("shares normalized repository flights and successful results until cache expi
     expect(probe).toHaveBeenCalledExactlyOnceWith("Acme/App");
     lookup.resolve(protection);
     for (const [index, pending] of first.entries())
-      expect(await (await pending).json()).toEqual({ repo: names[index], protection });
+      expect(await (await pending).json()).toEqual({
+        repo: names[index],
+        protection,
+        checkedAt: "2023-11-14T22:13:20.000Z",
+      });
     expect(member).toHaveBeenCalledTimes(4);
 
     time.mockReturnValue(1_700_000_044_999);
     expect(await (await s.app.request(otherEndpoint, request())).json()).toEqual({
       repo: "acme/app",
       protection,
+      checkedAt: "2023-11-14T22:13:20.000Z",
     });
     expect(member).toHaveBeenCalledTimes(6);
     expect((await s.app.request(otherEndpoint, request(OTHER_TOKEN))).status).toBe(403);
     expect(probe).toHaveBeenCalledTimes(1);
 
     time.mockReturnValue(1_700_000_045_000);
-    expect((await s.app.request(otherEndpoint, request())).status).toBe(200);
+    const refreshed = await s.app.request(otherEndpoint, request());
+    expect(refreshed.status).toBe(200);
+    expect((await refreshed.json()).checkedAt).toBe("2023-11-14T22:14:05.000Z");
     expect(probe).toHaveBeenCalledTimes(2);
     expect(probe).toHaveBeenLastCalledWith("acme/app");
   } finally {
@@ -851,6 +862,45 @@ it("normalizes unsupported or failed protection responses without exposing raw h
     expect(await result.json()).toEqual({
       repo: "acme/app",
       protection: { status: "unknown", reason },
+      checkedAt: expect.any(String),
     });
   }
 });
+
+it.each(["release+stable", "릴리스/안정"])(
+  "returns the exact host-valid default branch %s rather than the base configuration",
+  async (branch) => {
+    const protection = {
+      status: "protected",
+      branch,
+      pullRequestRequired: true,
+      forcePushBlocked: null,
+      bypassVisibility: "unknown",
+    } as const;
+    const s = fixture({
+      branchHead: async () => "a".repeat(40),
+      defaultBranchProtection: async () => protection,
+    });
+    expect(
+      (
+        await s.app.request(
+          s.repo,
+          request(OWNER_TOKEN, {
+            repo: "acme/app",
+            baseBranch: "different-base",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const result = await s.app.request(
+      `/api/projects/${s.projectId}/setup/repository-protection`,
+      request(),
+    );
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({
+      repo: "acme/app",
+      protection,
+      checkedAt: expect.any(String),
+    });
+  },
+);
