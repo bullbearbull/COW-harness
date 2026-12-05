@@ -94,10 +94,12 @@ export function ModelsPanel({
   api,
   revision,
   usage,
+  usagePartial = false,
 }: {
   api: ApiClient;
   revision: number;
   usage: ReadonlyMap<string, ModelUsage>;
+  usagePartial?: boolean;
 }) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const catalog = useModelResource(useCallback(() => api.modelCatalog(), [api]));
@@ -249,7 +251,7 @@ export function ModelsPanel({
         api={api}
         revision={[...usage.values()].reduce((revision, row) => revision + row.calls, 0)}
       />
-      <Usage models={usage} />
+      <Usage models={usage} partial={usagePartial} />
       <button
         type="button"
         aria-expanded={historyOpen}

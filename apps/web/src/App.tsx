@@ -123,6 +123,7 @@ function Workspace({
   }, [initialSetup]);
   const chatReady = readChatReady(setup);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
+  const [usagePartial, setUsagePartial] = useState(false);
   const [streamRevision, setStreamRevision] = useState(0);
   const [memoryRevision, setMemoryRevision] = useState(0);
   const [boardRevisions, setBoardRevisions] = useState<Partial<Record<BoardScope, number>>>({});
@@ -133,6 +134,7 @@ function Workspace({
     const controller = new AbortController();
     const seen = new Set<string>();
     let acceptTurn = recentTurnIds();
+    let replayStarted = false;
     function countTurn(line: EventLogLine) {
       if (line.type === "model.turn" && acceptTurn(line.id)) {
         setUsage((previous) => addTurn(previous, line.payload));
@@ -175,6 +177,8 @@ function Workspace({
       fetchImpl,
       onStatus: (state, detail) => {
         setStatus({ state, detail });
+        if (state === "connecting" || state === "closed")
+          setUsagePartial(state === "closed" && replayStarted);
         if (state !== "open") return;
         if (opened) {
           list.refresh();
@@ -184,6 +188,7 @@ function Workspace({
         opened = true;
       },
       onReplayStart: () => {
+        replayStarted = true;
         acceptTurn = recentTurnIds();
         setUsage(new Map());
       },
@@ -355,7 +360,12 @@ function Workspace({
         </nav>
         <main id="model-settings">
           {showModels ? (
-            <ModelsPanel api={api} revision={assignmentRevision} usage={usage} />
+            <ModelsPanel
+              api={api}
+              revision={assignmentRevision}
+              usage={usage}
+              usagePartial={usagePartial}
+            />
           ) : selected === null ? (
             <ProjectChat api={api} messages={chat} chatDisabled={!chatReady.coordinator} />
           ) : selected === "board" ? (
