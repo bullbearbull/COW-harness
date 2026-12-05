@@ -238,6 +238,8 @@ backup and the matching server image before restarting. Do not downgrade the
 schema in place or point the old image at the upgraded database. Restoring the
 backup loses database writes made after it was taken.
 
+On a code-only rollback to a version that does not recognize `session.unresponsive` as a wake trigger, pending wakes of that kind remain queued and do not execute on the older server.
+
 For a code-only rollback that retains a schema-compatible database, restore the
 pre-upgrade database if you need to remove the seeded Explore role and can
 discard the intervening database changes. To retain those changes, pause

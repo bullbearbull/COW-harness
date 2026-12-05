@@ -2,6 +2,7 @@ import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-ha
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../src/clock.js";
+import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
 import {
   unconnectedRepo,
@@ -1325,12 +1326,20 @@ describe("BuiltinWorkers", () => {
   it("reports a slow first activity without stopping the session", async () => {
     vi.useFakeTimers();
     const blocker = gate();
-    const f = fixture(deferredModel(blocker.waiting), { firstActivityMs: 15 });
+    const f = fixture(deferredModel(blocker.waiting), { firstActivityMs: 10_000 });
     await f.start();
-    await vi.advanceTimersByTimeAsync(14);
+    await vi.advanceTimersByTimeAsync(9_999);
     expect(f.matching("session.unresponsive")).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
-    expect(f.matching("session.unresponsive")).toHaveLength(1);
+    const [notice] = f.matching("session.unresponsive");
+    expect(notice?.payload).toEqual({
+      sessionId: f.row.id,
+      issueId: f.issue.id,
+      reason: "first_activity_timeout",
+    });
+    expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject([
+      { agentId: f.orchestrator.id, triggerId: notice?.id },
+    ]);
     expect(f.state()).toBe("pending");
     blocker.open();
     await vi.advanceTimersByTimeAsync(0);

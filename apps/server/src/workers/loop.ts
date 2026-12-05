@@ -754,7 +754,7 @@ export class BuiltinWorkers implements WorkerGateway {
       session.firstTimer = undefined;
       if (!signal.aborted && (!session.closing || session.repairing)) {
         try {
-          this.#event(session, "session.unresponsive", {});
+          this.#event(session, "session.unresponsive", { reason: "first_activity_timeout" });
         } catch {
           console.error("Could not record that a Worker is unresponsive.");
         }
