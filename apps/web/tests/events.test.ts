@@ -248,3 +248,114 @@ it("retries response timeouts, rate limits, server errors and network failures",
   expect(onStatus).toHaveBeenLastCalledWith("open");
   controller.abort();
 });
+
+function invalidResume(): Response {
+  return Response.json(
+    { error: { code: "invalid_input", message: "Fixture wording may change." } },
+    { status: 400 },
+  );
+}
+
+it("reopens once without a lost cursor and does not reapply previously delivered frames", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const onStatus = vi.fn();
+  const [one, two, three] = [chatEvent(1, "One"), chatEvent(2, "Two"), chatEvent(3, "Three")];
+  const encoder = new TextEncoder();
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response(encoder.encode(streamEntry(one) + streamEntry(two))))
+    .mockResolvedValueOnce(invalidResume())
+    .mockResolvedValueOnce(response(encoder.encode(streamEntry(one) + streamEntry(three))))
+    .mockResolvedValueOnce(invalidResume());
+
+  openEventStream({
+    connection,
+    signal: controller.signal,
+    onEvent,
+    onStatus,
+    fetchImpl,
+    retryDelaysMs: [100],
+  });
+
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
+  expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(2));
+  expect(new Headers(fetchImpl.mock.calls[2]?.[1]?.headers).has("Last-Event-ID")).toBe(false);
+  expect(onStatus.mock.calls.filter(([status]) => status === "open")).toHaveLength(2);
+  expect(onEvent.mock.calls).toEqual([[one], [two], [three]]);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetchImpl).toHaveBeenCalledTimes(4);
+  expect(new Headers(fetchImpl.mock.calls[3]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(3));
+  expect(onStatus).toHaveBeenLastCalledWith("closed", "Event stream unavailable (400).");
+  controller.abort();
+});
+
+it.each([400, 503, "network"] as const)(
+  "closes if the one cursor-free recovery attempt fails (%s)",
+  async (failure) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const onStatus = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(invalidResume());
+    if (failure === "network") {
+      fetchImpl.mockRejectedValueOnce(new TypeError("Private failure detail"));
+    } else {
+      fetchImpl.mockResolvedValueOnce(
+        failure === 400 ? invalidResume() : new Response(null, { status: failure }),
+      );
+    }
+    openEventStream({
+      connection,
+      signal: controller.signal,
+      onEvent: vi.fn(),
+      onStatus,
+      fetchImpl,
+      since: eventId(1),
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).has("Last-Event-ID")).toBe(false);
+    expect(onStatus).toHaveBeenLastCalledWith(
+      "closed",
+      failure === "network"
+        ? "Event stream unavailable."
+        : `Event stream unavailable (${failure}).`,
+    );
+    controller.abort();
+  },
+);
+
+it.each([
+  [400, undefined, { error: { code: "invalid_input" } }],
+  [400, eventId(1), { error: { code: "conflict" } }],
+  [400, eventId(1), "invalid JSON"],
+  [401, eventId(1), { error: { code: "invalid_input" } }],
+  [403, eventId(1), { error: { code: "invalid_input" } }],
+  [422, eventId(1), { error: { code: "invalid_input" } }],
+] as const)(
+  "does not reset on status %i, cursor %s and response %j",
+  async (status, since, body) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const onStatus = vi.fn();
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        typeof body === "string" ? new Response(body, { status }) : Response.json(body, { status }),
+      );
+    openEventStream({
+      connection,
+      signal: controller.signal,
+      onEvent: vi.fn(),
+      onStatus,
+      fetchImpl,
+      since,
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(onStatus).toHaveBeenLastCalledWith("closed", `Event stream unavailable (${status}).`);
+    controller.abort();
+  },
+);

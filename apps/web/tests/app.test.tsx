@@ -727,6 +727,47 @@ it("marks thread detail stale after a failed refresh and reconciles on stream re
   expect(screen.queryByText(/Thread data may be out of date/)).toBeNull();
 });
 
+it("refreshes the workspace once when reopening after a lost event cursor", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const eventsPath = `/api/projects/${PROJECT}/events`;
+  const threadsPath = `/api/projects/${PROJECT}/threads`;
+  render(<App fetchImpl={server.fetchImpl} />);
+  await selectThread();
+  const before = count(server, threadsPath);
+  expect(before).toBe(1);
+  const replay = "Previously delivered";
+  await act(async () => server.chat(replay));
+  server.reply(eventsPath, async () =>
+    Response.json({ error: { code: "invalid_input" } }, { status: 400 }),
+  );
+  server.reply(
+    eventsPath,
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(streamEntry(chatEvent(5, replay))));
+          },
+        }),
+      ),
+  );
+
+  vi.useFakeTimers();
+  await act(async () => server.closeStream());
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  const requests = server.fetchImpl.mock.calls.filter(([input]) => String(input) === eventsPath);
+  expect(requests.map(([, init]) => new Headers(init?.headers).get("Last-Event-ID"))).toEqual([
+    null,
+    eventId(5),
+    null,
+  ]);
+  expect(count(server, threadsPath)).toBe(before + 1);
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(count(server, eventsPath)).toBe(3);
+  expect(count(server, threadsPath)).toBe(before + 1);
+});
+
 it("retains an unconfirmed draft without sending again automatically", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
   const server = fakeServer();
