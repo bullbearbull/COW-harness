@@ -35,7 +35,12 @@ import {
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
-import { recordCallIdentity, workerToolObservation } from "./repeated-failures.js";
+import {
+  assertWorkerCallNotRepeated,
+  REPEATED_WORKER_FAILURE_MESSAGE,
+  recordCallIdentity,
+  workerToolObservation,
+} from "./repeated-failures.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -117,6 +122,7 @@ interface Deadline {
 interface QueuedPrompt {
   message: ModelMessage;
   fingerprint?: string;
+  attemptId?: string;
 }
 
 interface Runtime {
@@ -226,7 +232,7 @@ export class BuiltinWorkers implements WorkerGateway {
   async prompt(
     sessionId: string,
     text: string,
-    options?: { requireRuntime?: boolean; fingerprint?: string },
+    options?: { requireRuntime?: boolean; fingerprint?: string; attemptId?: string },
   ): Promise<void> {
     if (this.#shutdown.signal.aborted) throw new WorkerPromptRejected("conflict");
     const { board } = this.#deps;
@@ -246,6 +252,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     const pending: QueuedPrompt = {
       message: { role: "user", content: text },
+      ...(options?.attemptId === undefined ? {} : { attemptId: options.attemptId }),
       ...(options?.fingerprint === undefined ? {} : { fingerprint: options.fingerprint }),
     };
     if (session === undefined) {
@@ -766,7 +773,42 @@ export class BuiltinWorkers implements WorkerGateway {
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
               if (remaining === 0) session.acceptingPrompts = false;
-              const pending = session.prompts.splice(0);
+              const pending = session.prompts.splice(0).filter((entry) => {
+                if (entry === session.repairPrompt) return true;
+                try {
+                  assertWorkerCallNotRepeated(
+                    this.#deps.log,
+                    projectId,
+                    issue.id,
+                    entry.fingerprint,
+                  );
+                  return true;
+                } catch (error) {
+                  if (
+                    !(error instanceof ToolFailure) ||
+                    error.message !== REPEATED_WORKER_FAILURE_MESSAGE
+                  )
+                    throw error;
+                  // The caller already received a queue acknowledgement.
+                  // Record the same conflict as a direct refusal, without
+                  // relaying the directive or counting another failure sample.
+                  this.#deps.log.savepoint(() => {
+                    this.#deps.log.append({
+                      ...this.#meta(session),
+                      type: "session.prompt_rejected",
+                      causedBy: entry.attemptId,
+                      payload: {
+                        issueId: issue.id,
+                        sessionId: row.id,
+                        reason: "repeated_failure",
+                        code: error.error.code,
+                      },
+                    });
+                    this.#emit(session, { type: "error", body: REPEATED_WORKER_FAILURE_MESSAGE });
+                  });
+                  return false;
+                }
+              });
               const submitted = pending.filter((entry) => entry !== session.repairPrompt);
               if (submitted.length > 0) {
                 // Use the directive(s) consumed by this request, never a later

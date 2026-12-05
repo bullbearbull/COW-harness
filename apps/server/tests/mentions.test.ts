@@ -22,6 +22,7 @@ import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
 import { workerPrompt } from "../src/workers/context.js";
+import { callFingerprint } from "../src/workers/repeated-failures.js";
 import {
   counterRandom,
   FakeWorkers,
@@ -1337,6 +1338,97 @@ describe("board posts and Worker mentions", () => {
     expect(claim).toHaveBeenCalledOnce();
     expect(delay).not.toHaveBeenCalled();
     expect(s.workers.started).toEqual([]);
+  });
+
+  it("recovers a repeated-failure refusal as unsent and never resends an ambiguous transmission", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-board-repeated-recovery-"));
+    const databasePath = join(dir, "board.sqlite");
+    const s = fixture(setup({ databasePath }));
+    try {
+      const { first, pending } = await twoSearchIssues(s);
+      const [reservation] = s.board.listBoardDispatches(pending.issue.id);
+      if (reservation?.recipe.kind !== "start") throw new Error("Missing fixture reservation");
+      const request = reservation.recipe.request;
+      const fingerprint = callFingerprint(
+        s.engine.log,
+        s.projectId,
+        pending.issue.id,
+        request.role,
+        request.model,
+        request.effort,
+        "@search queued",
+      );
+      expect(fingerprint).toEqual(expect.any(String));
+      const scopes = { ...s.meta, projectId: s.projectId };
+      for (let index = 0; index < 3; index++)
+        s.engine.log.append({
+          ...scopes,
+          type: "session.failure_sample",
+          payload: {
+            sessionId: reservation.sessionId,
+            issueId: pending.issue.id,
+            fingerprint,
+            key: "model:provider",
+          },
+        });
+      const other = s.issue();
+      const refusedIssue = s.issue();
+      const start = s.workers.start.bind(s.workers);
+      const send = vi.spyOn(s.workers, "start").mockImplementation(async (request) => {
+        if (request.issueId === other.id) throw new Error("Fixture lost response");
+        if (request.issueId === refusedIssue.id) throw new WorkerStartRejected();
+        return start(request);
+      });
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const settle = s.board.settleBoardDispatch.bind(s.board);
+      // This interruption leaves the other request durably in flight.
+      // The queued repetition has not entered the send phase.
+      vi.spyOn(s.board, "settleBoardDispatch").mockImplementation((id, phase, outcome) => {
+        if (phase === "sending") throw new Error("Fixture lost acknowledgement after send");
+        return settle(id, phase, outcome);
+      });
+      const ambiguous = await json(
+        s.request(`/issues/${other.id}/comments`, "POST", {
+          body: "@worker ambiguous fixture",
+        }),
+        201,
+      );
+      const refused = await json(
+        s.request(`/issues/${refusedIssue.id}/comments`, "POST", {
+          body: "@worker definitively refused fixture",
+        }),
+        201,
+      );
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(s.board.listBoardDispatches(refused.comment.id)).toMatchObject([{ phase: "sending" }]);
+      expect(s.board.listBoardDispatches(ambiguous.comment.id)).toMatchObject([
+        { phase: "sending" },
+      ]);
+      expect(s.board.listBoardDispatches(pending.issue.id)).toMatchObject([{ phase: "reserved" }]);
+      const workers = new FakeWorkers();
+      const engine = reopen(s, databasePath, workers);
+      engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", scopes);
+      await engine.recoverBoardDispatches();
+      expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+        {
+          phase: "settled",
+          outcome: {
+            status: "failed",
+            error: { code: "conflict", message: expect.stringContaining("repeatedly failed") },
+          },
+        },
+      ]);
+      expect(engine.board.listBoardDispatches(ambiguous.comment.id)).toMatchObject([
+        { phase: "settled", outcome: { status: "unknown" } },
+      ]);
+      expect(engine.board.listBoardDispatches(refused.comment.id)).toMatchObject([
+        { phase: "settled", outcome: { status: "failed" } },
+      ]);
+      expect(workers.started).toHaveLength(0);
+      expect(workers.prompted).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("uses the same FIFO after restart for mentions and worker_call and releases their queued prompts once", async () => {

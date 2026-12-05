@@ -108,6 +108,57 @@ it("calculates project role budgets, exposes unknown USD and reads legacy allowa
   }
 });
 
+it("keeps 300 ten-cent turns at the exact USD threshold and alerts on the 301st", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const worker = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 32, alertBelow: 2 }),
+    );
+    const ledger = () => engine.log.list({ projectId, types: ["session.budget_alert"] });
+    const app = createApi(engine, { tokens: [{ token: "owner-fixture", personId: s.ownerId }] });
+    const read = async () => {
+      const response = await app.request(`/api/projects/${projectId}/role-budgets`, {
+        headers: { authorization: "Bearer owner-fixture" },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const charge = () => turn(engine, projectId, worker.id, { role: "explore", costUsd: 0.1 });
+    for (let index = 0; index < 300; index++) charge();
+    expect(ledger()).toHaveLength(0);
+    expect(await read()).toMatchObject({
+      budgets: [{ unit: "usd", used: 30, remaining: 2, status: "ok" }],
+    });
+    charge();
+    expect(ledger()).toHaveLength(1);
+    expect(await read()).toMatchObject({
+      budgets: [{ unit: "usd", used: 30.1, remaining: 1.9, status: "below" }],
+    });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("retains configured USD fractions finer than a microdollar", async () => {
+  const { engine, projectId, clock } = setup();
+  try {
+    const worker = engine.addWorker(
+      budgetRole("explore", {
+        unit: "usd",
+        allowance: 1.00000001,
+        alertBelow: 0.00000002,
+      }),
+    );
+    turn(engine, projectId, worker.id, { role: "explore", costUsd: 1 });
+    expect(listRoleBudgets(engine.database.db, engine.board, clock, projectId)).toMatchObject([
+      { unit: "usd", used: 1, remaining: 0.00000001, status: "below" },
+    ]);
+  } finally {
+    await engine.close();
+  }
+});
+
 it("alerts the Owner and relevant Orchestrator exactly once per cycle across engine restart without blocking", async () => {
   const root = mkdtempSync(join(tmpdir(), "cow-worker-budget-"));
   const databasePath = join(root, "cow.sqlite");
@@ -228,6 +279,66 @@ it.each(["done", "hidden"] as const)(
     }
   },
 );
+
+it("retains failure samples, retries an unsaved notice, then deduplicates the successful notice", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { thread, call } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Notice write fixture" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const started = await ok(s, call, "worker_call", {
+      issueId: issue.id,
+      role: "explore",
+      directive: "Inspect fixture",
+      reason: "Fixture",
+    });
+    const sessionId = String(started.sessionId);
+    const failure = () =>
+      turn(
+        engine,
+        projectId,
+        worker.id,
+        {
+          role: "explore",
+          refs: { issueId: issue.id, sessionId },
+          error: "private fixture detail",
+          errorKind: "provider",
+        },
+        thread.id,
+      );
+    const entries = (type: string) => engine.log.list({ projectId, types: [type] });
+    const notices = () =>
+      entries("message.thread.note").filter(({ line }) =>
+        JSON.stringify(line.payload.body).includes("repeatedly failed"),
+      );
+    const post = engine.messages.post.bind(engine.messages);
+    vi.spyOn(engine.messages, "post").mockImplementationOnce((input) => {
+      post(input);
+      throw new Error("Synthetic notice save failure");
+    });
+    failure();
+    failure();
+    failure();
+    expect(entries("session.failure_sample")).toHaveLength(3);
+    expect(notices()).toHaveLength(0);
+    expect(entries("session.failure_notice")).toHaveLength(0);
+    failure();
+    failure();
+    expect(entries("session.failure_sample")).toHaveLength(5);
+    const [notice] = notices();
+    expect(notices()).toHaveLength(1);
+    expect(entries("session.failure_notice")).toMatchObject([
+      { line: { causedBy: notice?.line.id } },
+    ]);
+    expect(JSON.stringify(notice)).not.toContain("private fixture detail");
+  } finally {
+    await engine.close();
+  }
+});
 
 it("does not resend identical recurring model failures, but preserves configured fallback and project isolation", async () => {
   const s = setup();

@@ -27,6 +27,29 @@ function numeric(path: string) {
     AND ${value} BETWEEN 0 AND 1e15 THEN CAST(${value} AS REAL) ELSE NULL END`;
 }
 
+// Model turns normally use millionths of a dollar, but configured limits
+// and older ledger data may carry finer precision. Align decimal scales
+// before adding or comparing; convert back to USD only for the response.
+type Decimal = { units: bigint; places: number };
+function decimal(amount: number): Decimal {
+  const [mantissa = "0", exponent = "0"] = amount.toString().split("e");
+  const [whole = "0", fraction = ""] = mantissa.split(".");
+  const units = BigInt(whole + fraction);
+  const places = fraction.length - Number(exponent);
+  return places < 0 ? { units: units * 10n ** BigInt(-places), places: 0 } : { units, places };
+}
+
+function combine(left: Decimal, right: Decimal, subtract = false): Decimal {
+  const places = Math.max(left.places, right.places);
+  const a = left.units * 10n ** BigInt(places - left.places);
+  const b = right.units * 10n ** BigInt(places - right.places);
+  return { units: subtract ? a - b : a + b, places };
+}
+
+function dollars(amount: Decimal): number {
+  return Number(`${amount.units}e-${amount.places}`);
+}
+
 export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now: number) {
   const budget = spec.limits.budget;
   if (budget === undefined) return undefined;
@@ -84,26 +107,38 @@ export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now:
   const truncated = candidates.length > PROJECT_USAGE_ROW_LIMIT;
   if (truncated) candidates.pop();
   let used = 0;
+  let usdUsed: Decimal = { units: 0n, places: 0 };
   let unknownCalls = 0;
   for (const row of candidates) {
     if (row.actorKind !== "worker" || row.role !== spec.id) continue;
-    used += row.known ?? 0;
+    if (budget.unit === "usd") usdUsed = combine(usdUsed, decimal(row.known ?? 0));
+    else used += row.known ?? 0;
     unknownCalls += row.missing;
   }
-  const upperRemaining = budget.allowance === undefined ? null : budget.allowance - used;
+  const usdRemaining =
+    budget.unit === "usd" && budget.allowance !== undefined
+      ? combine(decimal(budget.allowance), usdUsed, true)
+      : null;
+  if (budget.unit === "usd") used = dollars(usdUsed);
+  const upperRemaining =
+    usdRemaining !== null
+      ? dollars(usdRemaining)
+      : budget.allowance === undefined
+        ? null
+        : budget.allowance - used;
   const remaining = !truncated && unknownCalls === 0 ? upperRemaining : null;
   // Unknown usage is not free: known usage can prove a breach, never a
   // healthy balance, while the true remainder cannot be calculated.
-  const margin =
-    budget.alertBelow === undefined || upperRemaining === null
-      ? 0
-      : Number.EPSILON *
-        Math.max(1, Math.abs(used), Math.abs(budget.alertBelow), Math.abs(upperRemaining)) *
-        4;
+  const below =
+    budget.alertBelow !== undefined &&
+    upperRemaining !== null &&
+    (usdRemaining !== null
+      ? combine(usdRemaining, decimal(budget.alertBelow), true).units < 0n
+      : upperRemaining < budget.alertBelow);
   const status: BudgetStatus =
     truncated || upperRemaining === null
       ? "unknown"
-      : budget.alertBelow !== undefined && upperRemaining < budget.alertBelow - margin
+      : below
         ? "below"
         : remaining === null
           ? "unknown"

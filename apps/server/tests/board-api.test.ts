@@ -777,6 +777,12 @@ describe("board HTTP API", () => {
     expect(prompt).toHaveBeenCalledWith(session.id, "Use the updated issue body.", {
       requireRuntime: true,
       fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      attemptId: s.engine.log.list({
+        projectId: s.projectId,
+        types: ["session.prompt_attempted"],
+        sessionId: session.id,
+        latest: 1,
+      })[0]?.line.id,
     });
     expect(s.board.listSessions(issue.id)).toHaveLength(1);
 

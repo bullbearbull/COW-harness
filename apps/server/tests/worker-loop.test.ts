@@ -966,6 +966,65 @@ describe("BuiltinWorkers", () => {
     ]);
   });
 
+  it("refuses a queued directive whose third matching failure arrives before model consumption", async () => {
+    const { model, prompts } = scriptedModel([
+      { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+      { text: DONE },
+    ]);
+    const f = fixture(model, { spec: { tools: ["read_file"] } });
+    const entered = gate();
+    const release = gate();
+    f.workspace.run = async () => {
+      entered.open();
+      await release.waiting;
+      return { text: "fixture" };
+    };
+    await f.start();
+    await entered.waiting;
+    const rejected = "a".repeat(64);
+    const allowed = "b".repeat(64);
+    const scope = {
+      projectId: f.issue.projectId,
+      threadId: f.issue.threadId,
+      actor: { kind: "orchestrator" as const, id: f.orchestrator.id },
+      trust: "relay" as const,
+    };
+    const ids = { sessionId: f.row.id, issueId: f.issue.id };
+    const attempt = f.engine.log.append({
+      ...scope,
+      type: "session.prompt_attempted",
+      payload: ids,
+    });
+    await f.workers.prompt(f.row.id, "blocked queued directive", {
+      fingerprint: rejected,
+      attemptId: attempt.id,
+    });
+    await f.workers.prompt(f.row.id, "allowed queued directive", { fingerprint: allowed });
+    for (let i = 0; i < 3; i++)
+      f.engine.log.append({
+        ...scope,
+        type: "session.failure_sample",
+        payload: { ...ids, fingerprint: rejected, key: "model:provider" },
+      });
+    release.open();
+    await f.until("complete");
+    expect(prompts[1]).toContain("allowed queued directive");
+    expect(JSON.stringify(prompts)).not.toContain("blocked queued directive");
+    expect(f.matching("model.turn").at(-1)?.payload.callFingerprint).toBe(allowed);
+    expect(f.matching("session.prompt_rejected")).toMatchObject([
+      {
+        causedBy: attempt.id,
+        payload: { ...ids, code: "conflict", reason: "repeated_failure" },
+      },
+    ]);
+    expect(f.activities()).toContainEqual(
+      expect.objectContaining({
+        type: "error",
+        body: expect.stringContaining("repeatedly failed"),
+      }),
+    );
+  });
+
   it("rejects a durable board prompt without a live runtime instead of buffering it", async () => {
     const { model, prompts } = scriptedModel([{ text: DONE }]);
     const f = fixture(model);
