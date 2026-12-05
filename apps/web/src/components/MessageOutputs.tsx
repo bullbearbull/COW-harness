@@ -40,13 +40,7 @@ export function MessageOutputs({ outputs }: { outputs?: readonly OutputRef[] }) 
               label
             ) : link.hostname !== undefined ? (
               <a href={link.href} target="_blank" rel="noopener noreferrer">
-                {title === undefined ? (
-                  ref
-                ) : (
-                  <>
-                    <bdi>{title}</bdi> ({link.hostname})
-                  </>
-                )}
+                <bdi>{label}</bdi> ({link.hostname})
               </a>
             ) : (
               <a href={link.href}>{label}</a>

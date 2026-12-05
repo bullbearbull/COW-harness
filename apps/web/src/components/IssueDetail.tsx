@@ -312,10 +312,21 @@ function IssueDecisions({
     [api, threadId],
   );
   const thread = useBoardRead(load, revision);
-  const decisions = thread.data?.decisions.filter((decision) => decision.issueId === issueId);
+  const threadDecisions = thread.data?.decisions;
+  const missingIssueAssociation = threadDecisions?.some(
+    (decision) => !Object.hasOwn(decision, "issueId"),
+  );
+  const decisions = missingIssueAssociation
+    ? threadDecisions
+    : threadDecisions?.filter((decision) => decision.issueId === issueId);
   return (
     <>
       <BoardReadStatus read={thread} label="decisions" />
+      {missingIssueAssociation && (
+        <p role="note">
+          This server does not provide issue associations. Showing all thread decisions.
+        </p>
+      )}
       {decisions?.length === 0 && <p>No decisions for this issue.</p>}
       {decisions?.map((decision) => (
         <WorkspaceDecisionCard

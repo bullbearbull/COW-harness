@@ -142,7 +142,9 @@ it("renders replies and reports in their respective thread messages and keeps un
     within(reply).getByText("data:text/html,<script>alert(1)</script>").closest("a"),
   ).toBeNull();
   expect(container.querySelector("script")).toBeNull();
-  const untitled = within(report).getByRole("link", { name: "https://example.test/report" });
+  const untitled = within(report).getByRole("link", {
+    name: "https://example.test/report (example.test)",
+  });
   expect(untitled.getAttribute("target")).toBe("_blank");
 });
 
@@ -166,9 +168,24 @@ it("adds the actual external hostname even when the title names a different site
   expect(issue.getAttribute("href")).toBe("https://actual.example.test:8443/item/3");
   expect(issue.getAttribute("rel")).toBe("noopener noreferrer");
   expect(
-    within(outputs).getByRole("link", { name: "https://docs.example.test/guide" }),
+    within(outputs).getByRole("link", {
+      name: "https://docs.example.test/guide (docs.example.test)",
+    }),
   ).toBeDefined();
   expect(
     within(outputs).getByRole("link", { name: "Link somewhere else (link.example.test)" }),
   ).toBeDefined();
+});
+
+it("shows the ASCII destination hostname alongside the original untitled reference", () => {
+  const ref = "https://bücher.example.test/report";
+  render(
+    <ProjectChat
+      api={api}
+      chatDisabled={false}
+      messages={[chat(1, "Read report", [{ kind: "link", ref }])]}
+    />,
+  );
+  const link = screen.getByRole("link", { name: `${ref} (xn--bcher-kva.example.test)` });
+  expect(link.getAttribute("href")).toBe("https://xn--bcher-kva.example.test/report");
 });
