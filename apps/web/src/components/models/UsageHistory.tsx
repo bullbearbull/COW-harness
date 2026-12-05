@@ -1,5 +1,5 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import type { ApiClient } from "../../api/client";
+import { type ApiClient, ApiError } from "../../api/client";
 import {
   type HistoricalUsageRow,
   type UsageHistory as HistoryResult,
@@ -47,6 +47,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
   const [results, setResults] = useState<ErrorResults>();
   const [errorStatus, setErrorStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [reloadErrors, setReloadErrors] = useState(0);
+  const [cursorRestart, setCursorRestart] = useState<Pick<ErrorResults, "period" | "source">>();
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [moreState, setMoreState] = useState<"idle" | "loading" | "failed">("idle");
   const [invalid, setInvalid] = useState(false);
@@ -120,7 +121,14 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
   }
 
   async function loadMore() {
-    if (results?.cursor == null || pageRequest.current !== null) return;
+    if (
+      results?.cursor == null ||
+      results.period !== period ||
+      results.source !== source ||
+      results.reload !== reloadErrors ||
+      pageRequest.current !== null
+    )
+      return;
     const abort = new AbortController();
     pageRequest.current = abort;
     setMoreState("loading");
@@ -139,8 +147,19 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
           : { ...current, errors: [...current.errors, ...page.errors], cursor: page.nextCursor },
       );
       setMoreState("idle");
-    } catch {
-      if (!abort.signal.aborted) setMoreState("failed");
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      if (
+        error instanceof ApiError &&
+        error.status === 400 &&
+        error.code === "invalid_usage_error_cursor"
+      ) {
+        setCursorRestart({ period: requested.period, source: requested.source });
+        setResults(undefined);
+        setErrorStatus("loading");
+        setMoreState("idle");
+        setReloadErrors((current) => current + 1);
+      } else setMoreState("failed");
     } finally {
       if (pageRequest.current === abort) pageRequest.current = null;
     }
@@ -211,6 +230,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
           value={source ?? ""}
           onChange={(change) => {
             const value = change.target.value;
+            setCursorRestart(undefined);
             setSource(
               Object.hasOwn(USAGE_ERROR_SOURCES, value) ? (value as UsageErrorSource) : undefined,
             );
@@ -225,6 +245,9 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
         </select>
       </label>
       {errorStatus === "loading" && <p role="status">Loading usage errors…</p>}
+      {errorStatus === "ready" &&
+        cursorRestart?.period === period &&
+        cursorRestart.source === source && <p role="status">The error list was refreshed.</p>}
       {errorStatus === "failed" && (
         <p role="status">
           Usage errors could not be loaded.{" "}

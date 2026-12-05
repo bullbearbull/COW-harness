@@ -1,7 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { EventId } from "@cow-harness/protocol";
 import { z } from "zod";
-import { ToolFailure } from "../tools/errors.js";
 
 const CursorData = z.tuple([EventId, z.iso.datetime(), z.iso.datetime()]);
 
@@ -33,10 +32,7 @@ export function usageErrorCursors() {
         const [id, from, to] = CursorData.parse(JSON.parse(decoded.toString("utf8")));
         return { id, from, to };
       } catch {
-        throw new ToolFailure(
-          "invalid_input",
-          "This error cursor is not in the selected usage scope. Refresh the error list.",
-        );
+        return undefined;
       }
     },
   };

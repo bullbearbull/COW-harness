@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { ApiError } from "../src/api/client";
 import type { UsageErrorSource, UsagePeriod } from "../src/api/usage";
 import { UsageHistory } from "../src/components/models/UsageHistory";
 
@@ -92,4 +93,31 @@ it("switches the historical period, submits custom UTC values and pages safe err
   expect(await screen.findByText("Repository request timed out.")).toBeTruthy();
   expect(api.usageErrors.mock.lastCall?.[1]).toBe("12");
   expect(api.usageErrors.mock.lastCall?.[3]).toBe("repository_host");
+});
+
+it("discards a rejected cursor, then retries from page one if the refresh fails", async () => {
+  const api = {
+    usageHistory: vi.fn(async (period: UsagePeriod) => ({ ...period, truncated: false, rows: [] })),
+    usageErrors: vi.fn(async (period: UsagePeriod, _cursor?: string) => ({
+      ...period,
+      errors: [],
+      nextCursor: null as string | null,
+    })),
+  };
+  api.usageErrors
+    .mockImplementationOnce(async (period) => ({ ...period, errors: [], nextCursor: "old-cursor" }))
+    .mockRejectedValueOnce(new ApiError(400, "invalid_usage_error_cursor", "fixture", false))
+    .mockRejectedValueOnce(new ApiError(503, "upstream", "fixture", true));
+  const user = userEvent.setup();
+  render(<UsageHistory api={api} />);
+  await user.click(await screen.findByRole("button", { name: "Load more errors" }));
+  await user.click(await screen.findByRole("button", { name: "Retry usage errors" }));
+  expect(await screen.findByText("The error list was refreshed.")).toBeTruthy();
+  expect(api.usageErrors.mock.calls.map(([, cursor]) => cursor)).toEqual([
+    undefined,
+    "old-cursor",
+    undefined,
+    undefined,
+  ]);
+  expect(screen.queryByRole("button", { name: "Load more errors" })).toBeNull();
 });

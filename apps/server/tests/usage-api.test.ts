@@ -1,6 +1,8 @@
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { describe, expect, it } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { PROJECT_USAGE_ROW_LIMIT } from "../src/api/usage.js";
+import { nonModelUsageErrorQuery } from "../src/api/usage-error-source.js";
 import { setup } from "./helpers.js";
 
 const token = "usage-fixture-token";
@@ -493,6 +495,136 @@ describe("project model usage history", () => {
         { source: "repository_host", code: "timeout" },
       ]);
       expect(JSON.parse(raw).errors).toHaveLength(3);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("shows read-only cleanup failure after a successful model turn without its diagnostics", async () => {
+    const s = fixture();
+    try {
+      const ts = "2026-12-01T01:00:00Z";
+      s.turn(ts, { modelName: "Explore", provider: "fixture", step: 1 });
+      s.engine.log.append({
+        ts,
+        projectId: s.projectId,
+        threadId: null,
+        actor: { kind: "worker", id: s.workerId },
+        trust: "relay",
+        type: "session.cleanup_failed",
+        payload: { error: "private fixture diagnostic" },
+      });
+      for (const source of [undefined, "board_engine"]) {
+        const query: Record<string, string> = { from, to };
+        if (source !== undefined) query.source = source;
+        const response = await s.get("/errors", query);
+        expect(response.status).toBe(200);
+        const raw = await response.text();
+        expect(raw).not.toContain("private fixture diagnostic");
+        expect(JSON.parse(raw).errors).toEqual([
+          {
+            source: "board_engine",
+            model: null,
+            provider: null,
+            ts,
+            code: "other",
+            message: "The board or engine operation failed or could not be verified.",
+          },
+        ]);
+      }
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("uses a single non-correlated indexed prior-receipt scan for page-limited source queries", async () => {
+    const s = fixture();
+    try {
+      const statement = nonModelUsageErrorQuery({
+        projectId: s.projectId,
+        source: undefined,
+        start: Date.parse(from) / 1000,
+        end: Date.parse(to) / 1000,
+        limit: 4,
+        anchor: { ts: Date.parse(to) / 1000, seq: 100 },
+      });
+      const { sql, params } = new SQLiteSyncDialect().sqlToQuery(statement);
+      const plan = (
+        s.engine.database.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as {
+          detail: string;
+        }[]
+      ).map(({ detail }) => detail);
+      expect(plan.filter((line) => line.includes("MATERIALIZE usage_receipts"))).toHaveLength(1);
+      expect(
+        plan.filter(
+          (line) =>
+            line.includes("event_decision_memory_evidence") &&
+            line.includes("project_id=? AND type=?"),
+        ).length,
+      ).toBe(4); // One scoped receipt scan and one scoped candidate scan per non-model source.
+      expect(
+        plan.filter((line) => line.includes("usage_receipts") && line.includes("LEFT-JOIN")),
+      ).toHaveLength(3);
+      expect(plan.join("\n")).not.toContain("CORRELATED");
+      expect(sql.match(/LIMIT \?/g)).toHaveLength(3);
+      expect(sql.match(/< \(\?, \?\)/g)).toHaveLength(3);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("paginates busy sources with a global stable order and no lost or repeated entries", async () => {
+    const s = fixture();
+    try {
+      const types = [
+        ["board_engine", "session.cleanup_failed", { error: "fixture" }],
+        ["repository_host", "issue.pull_open_unknown", {}],
+        ["worker_tool", "session.tool_failure_observed", { passed: false }],
+        ["model", "model.turn", {}],
+      ] as const;
+      const expected: { ts: string; source: string }[] = [];
+      // More than one complete page per source, interleaved at tied timestamps.
+      for (let n = 0; n < 44; n++) {
+        const ts = new Date(Date.parse(from) + (Math.floor(n / 4) + 1) * 1000).toISOString();
+        const [source, type, payload] = types[n % types.length] ?? types[0];
+        if (source === "model") s.turn(ts, { modelName: "fixture", error: "fixture" });
+        else
+          s.engine.log.append({
+            ts,
+            projectId: s.projectId,
+            threadId: null,
+            actor: { kind: source === "worker_tool" ? "worker" : "system", id: s.workerId },
+            trust: "relay",
+            type,
+            payload,
+          });
+        expected.unshift({ ts, source });
+      }
+      const found: typeof expected = [];
+      let cursor: string | null = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const response = await s.get("/errors", {
+          from,
+          to,
+          limit: "3",
+          ...(cursor === null ? {} : { cursor }),
+        });
+        expect(response.status).toBe(200);
+        const page = (await response.json()) as {
+          errors: typeof expected;
+          nextCursor: string | null;
+        };
+        found.push(...page.errors.map(({ ts, source }) => ({ ts, source })));
+        cursor = page.nextCursor;
+        if (cursor === null) break;
+      }
+      expect(cursor).toBeNull();
+      expect(found).toEqual(expected);
+      const rejected = await s.get("/errors", { from, to, cursor: "obsolete-cursor" });
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({
+        error: { code: "invalid_usage_error_cursor" },
+      });
     } finally {
       await s.engine.close();
     }

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { event } from "../db/schema.js";
@@ -12,9 +12,8 @@ import { parse } from "./input.js";
 import { usageErrorCursors } from "./usage-error-cursor.js";
 import {
   displayNonModelError,
-  NON_MODEL_ERROR_EVENTS,
-  nonModelErrorCode,
-  nonModelSource,
+  type NonModelUsageErrorRow,
+  nonModelUsageErrorQuery,
   UsageErrorSource,
 } from "./usage-error-source.js";
 import { sessionUsageCursors } from "./usage-session-cursor.js";
@@ -277,44 +276,57 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
       query.cursor === undefined
         ? undefined
         : errorCursors.decode(query.cursor, project.id, source);
+    const invalidCursor = () =>
+      c.json(
+        {
+          error: {
+            code: "invalid_usage_error_cursor",
+            message:
+              "This error cursor is not in the selected usage scope. Refresh the error list.",
+            retryable: false,
+          },
+        },
+        400,
+      );
+    if (query.cursor !== undefined && cursor === undefined) return invalidCursor();
     const requested =
       cursor !== undefined && query.from === undefined && query.to === undefined ? cursor : query;
     const { from, to, start, end } = period(requested, engine.clock.now());
-    const invalidCursor = () =>
-      new ToolFailure("invalid_input", "This error cursor is not in the selected usage period.");
-    if (cursor !== undefined && (cursor.from !== from || cursor.to !== to)) throw invalidCursor();
+    if (cursor !== undefined && (cursor.from !== from || cursor.to !== to)) return invalidCursor();
     const limit = parse(PageSize.optional(), query.limit) ?? 25;
     const modelErrors = and(modelScope(project.id), failed);
-    const nonModelErrors = and(
-      eq(event.projectId, project.id),
-      inArray(event.type, NON_MODEL_ERROR_EVENTS),
-      source === undefined
-        ? sql`${nonModelSource} IS NOT NULL`
-        : eq(nonModelSource, source === "model" ? "" : source),
-    );
     const includeModel = source === undefined || source === "model";
-    const includeOther = source !== "model";
     const bounds = timeRange(start / 1000, end / 1000);
-    const anchor =
-      cursor === undefined
+    const readOther = (size: number, after?: { ts: number; seq: number }, anchorId?: string) =>
+      source === "model"
+        ? []
+        : db.all<NonModelUsageErrorRow>(
+            nonModelUsageErrorQuery({
+              projectId: project.id,
+              source,
+              limit: size,
+              start: start / 1000,
+              end: end / 1000,
+              ...(after === undefined ? {} : { anchor: after }),
+              ...(anchorId === undefined ? {} : { anchorId }),
+            }),
+          );
+    const modelAnchor =
+      cursor === undefined || !includeModel
         ? undefined
         : db
             .select({ ts: timestamp, seq: event.seq })
             .from(event)
-            .where(
-              and(
-                eq(event.projectId, project.id),
-                bounds,
-                eq(event.id, cursor.id),
-                includeModel && includeOther
-                  ? or(modelErrors, nonModelErrors)
-                  : includeModel
-                    ? modelErrors
-                    : nonModelErrors,
-              ),
-            )
+            .where(and(modelErrors, bounds, eq(event.id, cursor.id)))
             .get();
-    if (cursor !== undefined && anchor === undefined) throw invalidCursor();
+    const otherAnchor =
+      cursor === undefined || modelAnchor !== undefined
+        ? undefined
+        : readOther(1, undefined, cursor.id)[0];
+    const anchor =
+      modelAnchor ??
+      (otherAnchor === undefined ? undefined : { ts: otherAnchor.time, seq: otherAnchor.seq });
+    if (cursor !== undefined && anchor === undefined) return invalidCursor();
 
     const readModel = (size: number, boundary: SQL, tied = false) =>
       db
@@ -333,8 +345,8 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
         .limit(size)
         .all();
     // Keep the model-only expression index and its two range seeks. Other
-    // events have no timestamp expression index. The project range and period
-    // remain bounded, and only the top page of each stream leaves SQLite.
+    // events have no timestamp expression index. Each classified stream applies
+    // the keyset and its own limit before the streams leave SQLite.
     const models = !includeModel
       ? []
       : anchor === undefined
@@ -347,33 +359,7 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
     if (includeModel && anchor !== undefined && models.length <= limit) {
       models.push(...readModel(limit + 1 - models.length, timeRange(start / 1000, anchor.ts)));
     }
-    const other = !includeOther
-      ? []
-      : db
-          .select({
-            id: event.id,
-            ts: event.ts,
-            time: timestamp,
-            seq: event.seq,
-            source: nonModelSource,
-            code: nonModelErrorCode,
-          })
-          .from(event)
-          .where(
-            and(
-              nonModelErrors,
-              bounds,
-              anchor === undefined
-                ? undefined
-                : or(
-                    sql`${timestamp} < ${anchor.ts}`,
-                    sql`${timestamp} = ${anchor.ts} AND ${event.seq} < ${anchor.seq}`,
-                  ),
-            ),
-          )
-          .orderBy(desc(timestamp), desc(event.seq))
-          .limit(limit + 1)
-          .all();
+    const other = readOther(limit + 1, anchor);
     const rows = [
       ...models.map((item) => ({
         id: item.id,
@@ -387,24 +373,18 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
           ...fixedError(item.kind),
         },
       })),
-      ...other.flatMap((item) =>
-        item.source === null
-          ? []
-          : [
-              {
-                id: item.id,
-                time: item.time,
-                seq: item.seq,
-                error: {
-                  ts: item.ts,
-                  source: item.source,
-                  model: null,
-                  provider: null,
-                  ...displayNonModelError(item.source, item.code),
-                },
-              },
-            ],
-      ),
+      ...other.map((item) => ({
+        id: item.id,
+        time: item.time,
+        seq: item.seq,
+        error: {
+          ts: item.ts,
+          source: item.source,
+          model: null,
+          provider: null,
+          ...displayNonModelError(item.source, item.code),
+        },
+      })),
     ].sort((left, right) => right.time - left.time || right.seq - left.seq);
     const page = rows.slice(0, limit);
     const last = page.at(-1);

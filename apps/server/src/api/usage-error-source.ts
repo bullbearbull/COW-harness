@@ -1,12 +1,11 @@
 import { ErrorCode } from "@cow-harness/protocol";
 import { type SQL, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { event } from "../db/schema.js";
 import { maskValue } from "../tools/redact.js";
 
 export const UsageErrorSource = z.enum(["model", "worker_tool", "repository_host", "board_engine"]);
-type NonModelSource = Exclude<z.infer<typeof UsageErrorSource>, "model">;
+export type NonModelSource = Exclude<z.infer<typeof UsageErrorSource>, "model">;
 
 const BOARD_FAILURES = [
   "thread.work_rejected",
@@ -17,6 +16,7 @@ const BOARD_FAILURES = [
   "session.prompt_unknown",
   "issue.recovery_cleanup_failed",
   "session.finalize_failed",
+  "session.cleanup_failed",
   "session.terminal_record_failed",
 ];
 const DECISION_FAILURES = ["decision.no_effect", "decision.result_unknown", "decision.refused"];
@@ -26,30 +26,31 @@ const sqlList = (types: readonly string[]) =>
     types.map((type) => sql`${type}`),
     sql`, `,
   );
-export const NON_MODEL_ERROR_EVENTS = [
-  ...DECISION_FAILURES,
-  ...PULL_FAILURES,
-  ...BOARD_FAILURES,
-  "tool.result",
-  "session.tool_failure_observed",
-  "session.push_deferred",
-  "issue.mention_dispatched",
-];
+const sourceEvents: Record<NonModelSource, readonly string[]> = {
+  worker_tool: ["tool.result", "session.tool_failure_observed"],
+  repository_host: [
+    "tool.result",
+    "session.push_deferred",
+    ...PULL_FAILURES,
+    "decision.result_unknown",
+    "decision.no_effect",
+  ],
+  board_engine: [
+    "tool.result",
+    "issue.mention_dispatched",
+    ...BOARD_FAILURES,
+    ...DECISION_FAILURES,
+  ],
+};
 const typedCode = sql<string | null>`json_extract(${event.payload}, '$.result.error.code')`;
 const kind = sql`json_extract(${event.payload}, '$.reason')`;
 const mentionStatus = sql`json_extract(${event.payload}, '$.status')`;
 const tool = sql`json_extract(${event.payload}, '$.tool')`;
-const receipt = alias(event, "error_receipt");
-// A durable failure and the tool result can describe the same call. Suppress
-// only that exact causal duplicate, never infer a match from timestamps.
-const priorReceipt = sql`(${event.causedBy} IS NOT NULL
-  AND COALESCE(${tool}, '') IN ('decision_execute','pr_open')
-  AND EXISTS (
-    SELECT 1 FROM ${event} AS "error_receipt"
-    WHERE ${receipt.projectId} = ${event.projectId}
-      AND ${receipt.causedBy} = ${event.causedBy}
-      AND ${receipt.type} IN (${sqlList([...DECISION_FAILURES, ...PULL_FAILURES])})
-  ))`;
+// A durable failure and the tool result can describe the same call. The join
+// is against one project-scoped, indexed receipt scan shared by all streams,
+// never a correlated project scan for every result row.
+const priorReceipt = sql`(COALESCE("usage_receipts"."first_seq" < ${event.seq}, 0)
+  AND COALESCE(${tool}, '') IN ('decision_execute','pr_open'))`;
 const typedFailure = sql`${event.type} = 'tool.result'
   AND json_type(${event.payload}, '$.result.ok') = 'false'
   AND json_type(${event.payload}, '$.result.error') = 'object'
@@ -62,7 +63,7 @@ const decisionCode = sql<string | null>`json_extract(${event.payload}, '$.code')
 // ambiguous internal runner errors stay under Board / engine. Untyped
 // unknown decision effects also stay there: they can be remote branch
 // deletes or external messages and the event alone does not distinguish.
-export const nonModelSource: SQL<NonModelSource | null> = sql`CASE
+const nonModelSource: SQL<NonModelSource | null> = sql`CASE
   WHEN ${event.actorKind} = 'worker' AND (
     (${event.type} = 'session.tool_failure_observed' AND json_type(${event.payload}, '$.passed') = 'false')
     OR (${typedFailure})
@@ -95,8 +96,64 @@ const suggestedCode = sql<string | null>`CASE
   ELSE NULL END`;
 
 /** Only project an allowlisted code, never raw message text, input, output, or paths. */
-export const nonModelErrorCode: SQL<string | null> = sql`CASE WHEN ${suggestedCode} IN
+const nonModelErrorCode: SQL<string | null> = sql`CASE WHEN ${suggestedCode} IN
   (${sqlList(ErrorCode.options)}) THEN ${suggestedCode} ELSE NULL END`;
+
+interface NonModelUsageErrorRow {
+  id: string;
+  ts: string;
+  time: number;
+  seq: number;
+  source: NonModelSource;
+  code: string | null;
+}
+
+export function nonModelUsageErrorQuery({
+  projectId,
+  source,
+  limit,
+  start,
+  end,
+  anchor,
+  anchorId,
+}: {
+  projectId: string;
+  source: NonModelSource | undefined;
+  limit: number;
+  start: number;
+  end: number;
+  anchor?: { ts: number; seq: number };
+  anchorId?: string;
+}): SQL<NonModelUsageErrorRow> {
+  const timestamp = sql`unixepoch(${event.ts}, 'subsec')`;
+  const sources = source === undefined ? (Object.keys(sourceEvents) as NonModelSource[]) : [source];
+  const branch = (value: NonModelSource) => sql`SELECT * FROM (
+    SELECT ${event.id} AS id, ${event.ts} AS ts, ${timestamp} AS time,
+      ${event.seq} AS seq, ${value} AS source, ${nonModelErrorCode} AS code
+    FROM ${event}
+    LEFT JOIN "usage_receipts" ON ${event.type} = 'tool.result'
+      AND "usage_receipts"."cause" = ${event.causedBy}
+    WHERE ${event.projectId} = ${projectId}
+      AND ${event.type} IN (${sqlList(sourceEvents[value])})
+      AND ${timestamp} >= ${start} AND ${timestamp} < ${end}
+      ${anchor === undefined ? sql`` : sql`AND (${timestamp}, ${event.seq}) < (${anchor.ts}, ${anchor.seq})`}
+      ${anchorId === undefined ? sql`` : sql`AND ${event.id} = ${anchorId}`}
+      AND (${nonModelSource}) = ${value}
+    ORDER BY ${timestamp} DESC, ${event.seq} DESC
+    LIMIT ${limit}
+  )`;
+  return sql`WITH "usage_receipts" AS MATERIALIZED (
+    SELECT ${event.causedBy} AS cause, min(${event.seq}) AS first_seq
+    FROM ${event} INDEXED BY "event_decision_memory_evidence"
+    WHERE ${event.projectId} = ${projectId}
+      AND ${event.type} IN (${sqlList([...DECISION_FAILURES, ...PULL_FAILURES])})
+      AND ${event.causedBy} IS NOT NULL
+    GROUP BY ${event.causedBy}
+  )
+  ${sql.join(sources.map(branch), sql` UNION ALL `)}`;
+}
+
+export type { NonModelUsageErrorRow };
 
 const genericMessages: Record<NonModelSource, string> = {
   worker_tool: "A Worker tool or check failed.",
