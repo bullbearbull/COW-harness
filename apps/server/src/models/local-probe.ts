@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getAdapter, providerBaseURL } from "./adapters.js";
 import {
   CredentialOriginError,
+  type CredentialOriginErrorCode,
   readCredentialOrigins,
   requireCredentialOrigin,
 } from "./credential-origins.js";
@@ -50,6 +51,10 @@ type RequestResult =
   | { ok: false; reason: ProbeFailure; httpStatus?: number };
 type ServerCheck =
   | { status: "responded"; httpStatus: number }
+  | {
+      status: "key_origin";
+      reason: Exclude<CredentialOriginErrorCode, "invalid_allowlist" | "insecure_transport">;
+    }
   | { status: "unreachable" | "timeout" | "invalid_base" | "key_transport" | "missing_api_key" };
 type ListingCheck =
   | { status: "listed" | "not_listed" | "not_run" }
@@ -124,9 +129,12 @@ export async function probeLocalModels(
       try {
         requireCredentialOrigin(base, preset, true, config.apiKeyEnv, approved);
       } catch (error) {
-        if (!(error instanceof CredentialOriginError) || error.code !== "insecure_transport")
+        if (!(error instanceof CredentialOriginError) || error.code === "invalid_allowlist")
           throw error;
-        row.server = { status: "key_transport" };
+        row.server =
+          error.code === "insecure_transport"
+            ? { status: "key_transport" }
+            : { status: "key_origin", reason: error.code };
         continue;
       }
     }

@@ -14,18 +14,30 @@ import {
 
 export const CREDENTIAL_ORIGINS_ENV = "COW_PROVIDER_KEY_ORIGINS";
 
+export type CredentialOriginErrorCode =
+  | "invalid_allowlist"
+  | "private_destination"
+  | "untrusted_origin"
+  | "insecure_transport"
+  | "reserved_credential";
+
+type InvalidAllowlistEntry = {
+  property: number;
+  reason:
+    | "invalid variable name"
+    | "reserved variable name"
+    | "expected an array"
+    | "expected an HTTP(S) origin";
+};
+
 export class CredentialOriginError extends Error {
   override name = "CredentialOriginError";
   constructor(
-    readonly code:
-      | "invalid_allowlist"
-      | "private_destination"
-      | "untrusted_origin"
-      | "insecure_transport"
-      | "reserved_credential",
+    readonly code: CredentialOriginErrorCode,
+    invalidEntry?: InvalidAllowlistEntry,
   ) {
     const messages = {
-      invalid_allowlist: `Set ${CREDENTIAL_ORIGINS_ENV} to a JSON object mapping key environment variable names to arrays of HTTP(S) origins only.`,
+      invalid_allowlist: `${invalidEntry === undefined ? "" : `Invalid ${CREDENTIAL_ORIGINS_ENV} property #${invalidEntry.property} (${invalidEntry.reason}). `}Set ${CREDENTIAL_ORIGINS_ENV} to a JSON object mapping dedicated key environment variable names to arrays of HTTP(S) origins only (scheme, host and port; no paths or key values).`,
       private_destination:
         "Private model destinations require an explicitly local adapter with a dedicated local key. Use the provider’s public API address for remote provider keys.",
       untrusted_origin: `Use the provider’s default API origin or explicitly approve the destination origin for this credential in ${CREDENTIAL_ORIGINS_ENV}, then restart the server.`,
@@ -77,7 +89,8 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
   const raw = env[CREDENTIAL_ORIGINS_ENV]?.trim();
   const result = new Map<string, ReadonlySet<string>>();
   if (!raw) return result;
-  const invalid = () => new CredentialOriginError("invalid_allowlist");
+  const invalid = (entry?: InvalidAllowlistEntry) =>
+    new CredentialOriginError("invalid_allowlist", entry);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -85,8 +98,14 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
     throw invalid();
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw invalid();
-  for (const [name, entries] of Object.entries(parsed)) {
-    if (credentialEnvError(name) !== undefined || !Array.isArray(entries)) throw invalid();
+  for (const [index, [name, entries]] of Object.entries(parsed).entries()) {
+    // Never echo the property name: even a valid variable name may be a pasted key.
+    const property = index + 1;
+    if (!PROVIDER_ENV_PATTERN.test(name))
+      throw invalid({ property, reason: "invalid variable name" });
+    if (credentialEnvError(name) !== undefined)
+      throw invalid({ property, reason: "reserved variable name" });
+    if (!Array.isArray(entries)) throw invalid({ property, reason: "expected an array" });
     const origins = new Set<string>();
     for (const entry of entries) {
       if (
@@ -94,9 +113,10 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
         !/^https?:\/\/[^/\\?#@*\s]+\/?$/i.test(entry) ||
         entry !== entry.trim()
       )
-        throw invalid();
+        throw invalid({ property, reason: "expected an HTTP(S) origin" });
       const url = providerBaseURL(entry);
-      if (url === undefined || url.pathname !== "/") throw invalid();
+      if (url === undefined || url.pathname !== "/")
+        throw invalid({ property, reason: "expected an HTTP(S) origin" });
       origins.add(url.origin);
     }
     result.set(name, origins);
