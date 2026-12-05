@@ -1,4 +1,4 @@
-import { EventLogLine } from "@cow-harness/protocol";
+import { type DiffLineComment, EventLogLine } from "@cow-harness/protocol";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -135,6 +135,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     { ...firstComment, id: "comment-final", body: "A third comment." },
   ];
   let decision = { ...DECISION };
+  let failOutcomeReply = false;
   let review: MergeReview = {
     decisionId: CARD,
     pinnedHeadSha: approvedHead,
@@ -155,6 +156,10 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     ],
     truncated: true,
   };
+  const lineComments: DiffLineComment[] = [];
+  let linePageSize = Infinity;
+  let reviewUnavailable = false;
+  const submittedLineComments: unknown[] = [];
   let appendComment = false;
   let loseComment = false;
   let loseAnswer: "before-record" | "after-record" | undefined;
@@ -368,11 +373,64 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         messages: [],
       } satisfies ThreadDetail);
     }
+    if (path === `/api/decisions/${CARD}/merge-review/comments`) {
+      if (init?.method === "POST") {
+        const input = JSON.parse(String(init.body)) as Omit<
+          DiffLineComment,
+          "id" | "authorId" | "ts" | "decisionId"
+        >;
+        submittedLineComments.push(input);
+        const comment = {
+          ...input,
+          id: eventId(lineComments.length + 2),
+          authorId: ACTOR,
+          decisionId: CARD,
+          ts: TS,
+        };
+        lineComments.push(comment);
+        return Response.json({ comment }, { status: 201 });
+      }
+      const before = query.get("before");
+      const end =
+        before === null ? lineComments.length : lineComments.findIndex(({ id }) => id === before);
+      const start = Math.max(0, end - linePageSize);
+      const page = lineComments.slice(start, end);
+      return Response.json({
+        liveReview: reviewUnavailable ? "unavailable" : "available",
+        baseSha: reviewUnavailable ? null : review.baseSha,
+        headSha: reviewUnavailable ? null : review.currentHeadSha,
+        nextCursor: start > 0 ? page[0]?.id : null,
+        comments: page.map((comment) => ({
+          ...comment,
+          previousRevision: reviewUnavailable
+            ? null
+            : comment.baseSha !== review.baseSha || comment.headSha !== review.currentHeadSha,
+        })),
+      });
+    }
     if (path === `/api/decisions/${CARD}/merge-review`) {
       const held = holdReview;
       holdReview = undefined;
       if (held !== undefined) await held;
+      if (reviewUnavailable) return new Response(null, { status: 502 });
       return Response.json(review);
+    }
+    if (path === `/api/decisions/${CARD}/host-outcome` && init?.method === "POST") {
+      const { hostOutcome } = JSON.parse(String(init.body));
+      if (
+        decision.canRecordMergeHostOutcome !== true ||
+        !["merged", "not_merged"].includes(hostOutcome)
+      )
+        return new Response(null, { status: 409 });
+      decision = {
+        ...decision,
+        canRecordMergeHostOutcome: false,
+        status: "withdrawn",
+        execution: { ok: false, detail: { reason: "merge_host_outcome_recorded", hostOutcome } },
+      };
+      review = { ...review, reconciliationRequired: false, mergeable: false };
+      if (failOutcomeReply) throw new TypeError("Response lost.");
+      return Response.json({ hostOutcome });
     }
     if (path === `/api/decisions/${CARD}/answer` && init?.method === "POST") {
       if (holdAnswer !== undefined) await holdAnswer;
@@ -479,12 +537,44 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     failRecoveryRead() {
       failFreshDecision = true;
     },
+    submittedLineComments() {
+      return submittedLineComments;
+    },
+    pageLineComments(size: number) {
+      linePageSize = size;
+    },
+    markReviewUnavailable() {
+      reviewUnavailable = true;
+    },
+    externalLineComment(body: string) {
+      lineComments.push({
+        id: eventId(lineComments.length + 2),
+        authorId: ACTOR,
+        decisionId: CARD,
+        ts: TS,
+        baseSha: review.baseSha,
+        headSha: review.currentHeadSha,
+        path: "notes.txt",
+        side: "new",
+        line: 21,
+        body,
+      });
+    },
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
     },
-    configureMergeDecision() {
+    configureMergeDecision(uncertain = false, loseOutcomeReply = false) {
+      failOutcomeReply = loseOutcomeReply;
       decision = {
         ...DECISION,
+        ...(uncertain
+          ? {
+              status: "answered" as const,
+              chosen: 0,
+              answeredAt: TS,
+              canRecordMergeHostOutcome: true,
+            }
+          : {}),
         request: {
           ...DECISION.request,
           question: "Merge the reviewed change?",
@@ -574,12 +664,16 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         ),
       );
     },
-    emit(type: string, payload: Record<string, unknown> = { issueId: issue.id }) {
+    emit(
+      type: string,
+      payload: Record<string, unknown> = { issueId: issue.id },
+      thread: string | null = null,
+    ) {
       const line: EventLogLine = {
         id: `evt_01JF3Q2A4B5C6D7E8F9G0H1J${serial++}`,
         ts: TS,
         project: PROJECT,
-        thread: null,
+        thread,
         type,
         schema: 2,
         actor: { kind: "human", id: ACTOR },
@@ -1112,8 +1206,12 @@ describe("focused board queries and comment submission", () => {
 });
 
 describe("merge review from an issue", () => {
-  async function openReview(server: ReturnType<typeof fakeBoardServer>) {
-    server.configureMergeDecision();
+  async function openReview(
+    server: ReturnType<typeof fakeBoardServer>,
+    uncertain = false,
+    loseOutcomeReply = false,
+  ) {
+    server.configureMergeDecision(uncertain, loseOutcomeReply);
     const user = await openBoard(server);
     await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
     await user.click(await screen.findByRole("button", { name: "Review merge" }));
@@ -1121,6 +1219,112 @@ describe("merge review from an issue", () => {
     await within(panel).findByText("Test suite: passed");
     return { user, panel };
   }
+
+  it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {
+    const server = fakeBoardServer();
+    server.updateReview({
+      files: [
+        {
+          path: "notes.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+          patchTruncated: false,
+        },
+      ],
+    });
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByText(/notes.txt/));
+    await user.click(
+      await within(panel).findByRole("button", { name: "Comment on notes.txt new line 21" }),
+    );
+    await user.type(
+      within(panel).getByRole("textbox", { name: "Comment on new line 21" }),
+      "Keep this note short.",
+    );
+    await user.click(within(panel).getByRole("button", { name: "Post comment" }));
+    const line = await within(panel).findByRole("list", { name: "Comments on new line 21" });
+    expect(within(line).getByText("Keep this note short.")).toBeTruthy();
+    expect(server.submittedLineComments()).toEqual([
+      {
+        baseSha: baseHead,
+        headSha: approvedHead,
+        path: "notes.txt",
+        side: "new",
+        line: 21,
+        body: "Keep this note short.",
+      },
+    ]);
+
+    await act(async () => {
+      server.externalLineComment("An SSE-delivered note.");
+      server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+    });
+    expect(await within(panel).findByText("An SSE-delivered note.")).toBeTruthy();
+
+    server.updateReview({ currentHeadSha: "c".repeat(40), headChanged: true, mergeable: false });
+    await user.click(within(panel).getByRole("button", { name: "Refresh review" }));
+    const old = await within(panel).findByRole("region", {
+      name: "Comments on previous revisions",
+    });
+    expect(within(old).getByText("Keep this note short.")).toBeTruthy();
+    expect(within(old).getByText("An SSE-delivered note.")).toBeTruthy();
+    expect(within(panel).queryByRole("list", { name: "Comments on new line 21" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
+  });
+
+  it("keeps only previously loaded line comments when a newer first page arrives", async () => {
+    const server = fakeBoardServer();
+    server.pageLineComments(2);
+    server.updateReview({
+      files: [
+        {
+          path: "notes.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+          patchTruncated: false,
+        },
+      ],
+    });
+    for (const note of ["Unloaded note", "Old one", "Old two", "First one", "First two"])
+      server.externalLineComment(note);
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByText(/notes.txt/));
+    await within(panel).findByText("First one");
+    await user.click(within(panel).getByRole("button", { name: "Load older comments" }));
+    await within(panel).findByText("Old one");
+
+    await act(async () => {
+      server.externalLineComment("Newest note");
+      server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+    });
+    await within(panel).findByText("Newest note");
+    const list = within(panel).getByRole("list", { name: "Comments on new line 21" });
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((row) => row.textContent),
+    ).toEqual(["Old one", "Old two", "First one", "First two", "Newest note"]);
+    expect(within(panel).queryByText("Unloaded note")).toBeNull();
+  });
+
+  it("shows archived line comments even if the initial live review fails", async () => {
+    const server = fakeBoardServer();
+    server.configureMergeDecision();
+    server.externalLineComment("A saved note without a live diff.");
+    server.markReviewUnavailable();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    await user.click(await screen.findByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    const archive = await within(panel).findByRole("region", { name: "Saved diff comments" });
+    expect(within(archive).getByText("A saved note without a live diff.")).toBeTruthy();
+    expect(within(archive).getByText("The current review revision is unavailable.")).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
+  });
 
   it("shows expandable pinned evidence while redacting keys and tokens", async () => {
     const { user, panel } = await openReview(fakeBoardServer());
@@ -1335,6 +1539,37 @@ describe("merge review from an issue", () => {
     await user.click(within(panel).getByRole("button", { name: "Merge" }));
     expect(server.requests().some((url) => url.endsWith("/answer"))).toBe(false);
   });
+
+  it.each([
+    { label: "merged", outcome: "merged", loseReply: false },
+    { label: "not merged", outcome: "not_merged", loseReply: true },
+  ])(
+    "records $label without submitting an approval, even on a lost response",
+    async ({ label, outcome, loseReply }) => {
+      const server = fakeBoardServer();
+      const { user, panel } = await openReview(server, true, loseReply);
+      expect(button(panel, "Merge").disabled && button(panel, "Wait").disabled).toBe(true);
+      await user.click(button(panel, `Host checked: ${label}`));
+      expect(
+        await within(panel).findByText(
+          `Owner checked the host: ${label}. Recording this did not run a merge.`,
+        ),
+      ).toBeTruthy();
+      expect(
+        server.fetchImpl.mock.calls.filter(([path]) => String(path).endsWith("/host-outcome")),
+      ).toEqual([
+        [
+          `/api/decisions/${CARD}/host-outcome`,
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({ hostOutcome: outcome }),
+          }),
+        ],
+      ]);
+      expect(answerRequests(server)).toHaveLength(0);
+      expect(within(panel).queryByRole("button", { name: /Host checked:/ })).toBeNull();
+    },
+  );
 
   it("closes only the panel and sends the nonexecuting choice for Wait", async () => {
     const server = fakeBoardServer();

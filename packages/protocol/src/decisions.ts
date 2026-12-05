@@ -40,6 +40,10 @@ export const GuardedAction = z.discriminatedUnion("type", [
 ]);
 export type GuardedAction = z.infer<typeof GuardedAction>;
 
+/** An owner's observation of a host result, not an instruction to merge. */
+export const MergeHostOutcome = z.enum(["merged", "not_merged"]);
+export type MergeHostOutcome = z.infer<typeof MergeHostOutcome>;
+
 /** 03 §3. */
 export const DecisionOption = z.strictObject({
   label: Text,

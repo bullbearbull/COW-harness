@@ -42,6 +42,8 @@ export interface EventQuery {
   sessionId?: string;
   /** Only events with a matching top-level issue identifier. */
   issueId?: string;
+  /** Only events for a matching top-level decision identifier. */
+  decisionId?: string;
   /** Only events whose dispatch explicitly targeted an external gateway. */
   externalDispatch?: true;
   afterSeq?: number;
@@ -254,6 +256,8 @@ export class EventLog {
       conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
     if (query.issueId !== undefined)
       conditions.push(sql`json_extract(${event.payload}, '$.issueId') = ${query.issueId}`);
+    if (query.decisionId !== undefined)
+      conditions.push(sql`json_extract(${event.payload}, '$.decisionId') = ${query.decisionId}`);
     if (query.externalDispatch)
       conditions.push(sql`json_type(${event.payload}, '$.external') = 'true'`);
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));

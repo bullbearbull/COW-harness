@@ -5,7 +5,7 @@
  * for any tool definition change, even a compatible addition; training samples
  * use it to pick the tool definitions (06 §2).
  */
-export const PROTOCOL_SCHEMA_VERSION = 4;
+export const PROTOCOL_SCHEMA_VERSION = 5;
 
 export { ALIAS_LETTERS, ALIAS_PATTERN, AliasTable, aliasIdPatterns } from "./aliases.js";
 export {
@@ -30,9 +30,17 @@ export {
   type DecisionRequestIssue,
   DecisionRequestShape,
   GuardedAction,
+  MergeHostOutcome,
   MergeMethod,
   PreservedRetirement,
 } from "./decisions.js";
+export {
+  DiffLineAnchor,
+  DiffLineComment,
+  DiffSide,
+  type UnifiedDiffRow,
+  unifiedDiffRows,
+} from "./diff-lines.js";
 export { EventLogLine } from "./events.js";
 export {
   ActivityId,
@@ -95,6 +103,7 @@ export {
   CommentSaveInput,
   CoordinatorToolName,
   DecisionCloseInput,
+  DecisionDiffCommentsInput,
   DecisionExecuteInput,
   DecisionRequestInput,
   IdempotencyKey,

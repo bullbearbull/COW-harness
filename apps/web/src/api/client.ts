@@ -1,4 +1,7 @@
 import {
+  type DiffLineAnchor,
+  type DiffLineComment,
+  type MergeHostOutcome,
   type ModelAssignmentChange,
   ThreadBlocker,
   type ThreadLifecycleAction,
@@ -6,6 +9,7 @@ import {
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
+  type MergeLineCommentPage,
   type MergeReview,
   newMergeAnswerKey,
   reviewDisplayText,
@@ -153,11 +157,46 @@ export class ApiClient {
     );
   }
 
+  recordMergeHostOutcome(decisionId: string, hostOutcome: MergeHostOutcome, signal?: AbortSignal) {
+    return this.request<{ hostOutcome: MergeHostOutcome }>(
+      `/api/decisions/${encodeURIComponent(decisionId)}/host-outcome`,
+      { hostOutcome },
+      signal,
+    );
+  }
+
   getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
     return this.request(
       `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,
       undefined,
       signal,
+    );
+  }
+
+  getMergeLineComments(
+    decisionId: string,
+    before: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<MergeLineCommentPage> {
+    const query = before === undefined ? "" : `?before=${encodeURIComponent(before)}`;
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review/comments${query}`,
+      undefined,
+      signal,
+    );
+  }
+
+  postMergeLineComment(
+    decisionId: string,
+    input: DiffLineAnchor & { body: string },
+    key: string,
+  ): Promise<{ comment: DiffLineComment }> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review/comments`,
+      input,
+      undefined,
+      "POST",
+      key,
     );
   }
 

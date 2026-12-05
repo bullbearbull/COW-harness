@@ -8,7 +8,7 @@ describe("PROTOCOL_SCHEMA_VERSION", () => {
     expect(PROTOCOL_SCHEMA_VERSION).toBeGreaterThanOrEqual(1);
   });
 
-  it("is 3 after keyed board-comment creation", () => {
-    expect(PROTOCOL_SCHEMA_VERSION).toBe(4);
+  it("is 5 after adding revision-pinned diff comment reading", () => {
+    expect(PROTOCOL_SCHEMA_VERSION).toBe(5);
   });
 });
