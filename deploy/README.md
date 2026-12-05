@@ -62,6 +62,31 @@ references one of them. Move the custom adapter's credential to a different
 server environment variable, update its `apiKeyEnv` in `COW_MODELS`, and
 recreate the server container.
 
+## Container hardening
+
+The server and runner both run as `USER node`, drop all Linux capabilities,
+and set `no-new-privileges:true` so processes cannot gain privileges at
+exec. Package installation and creation of node-owned data directories happen
+at image build time; neither runtime command needs root. Existing mounted
+data must be writable by the container's `node` user; fix volume permissions
+from the host if necessary rather than running either service as root.
+
+The server allows at most 128 tasks (processes and threads) for the API,
+database access, and health checks. The runner allows 512 tasks because it
+also needs headroom for concurrent Git and other child processes. Both are
+starting limits, not measured capacity guarantees.
+
+A read-only root filesystem and memory/CPU limits are candidates for a
+separate deployment change after runtime testing. Keep the server's
+`/data` writable for SQLite and its sidecar files. Keep
+`/runner-data/workspaces` writable for the runner's workspaces and
+persistent generation records (`.runner-generations` under that root).
+When using a runner version with the durable process journal, keep
+`/runner-data/workspaces/.runner-processes/` writable on that same volume.
+Do not put either record directory on tmpfs. Plan writable `/tmp` tmpfs mounts
+for both services and verify scratch paths during a container smoke test.
+These filesystem and resource limits are not enabled by this configuration.
+
 ## Network and repository access
 
 The server keeps its default network for provider access and publishes only
