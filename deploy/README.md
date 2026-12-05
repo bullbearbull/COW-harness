@@ -113,10 +113,15 @@ Run the runner under an init process to reap orphaned Git children. Keep
 `init: true` in normal Compose deployments and use `docker run --init`
 when running the container directly. If Node is PID 1, the runner warns once
 and refuses new bundle imports and exports, including seeds and checkpoints,
-with `bundle_init_required`. This also applies after the recovery override
-opens HTTP. After [offline recovery](../docs/design/09-environment.md#쓰기-작업공간-복구),
-remove the recovery override and restart with normal Compose (`init: true`)
-before resuming bundle operations.
+with `bundle_init_required`. The separate [offline recovery](../docs/design/09-environment.md#쓰기-작업공간-복구)
+override (`init: false`, `restart: "no"`) is a one-time run: it does not open
+HTTP and exits after preserving the old journal and writing a receipt for the
+verified empty journal. Confirm successful exit, remove the override, and
+start normal Compose (`init: true`) on the same volume and host boot. Keep
+exclusive use of that volume throughout. The normal runner verifies and
+consumes the receipt once before allowing bundles; missing, changed, or
+unverified evidence leaves writes blocked. Never edit or copy a receipt or
+journal to bypass recovery.
 
 A read-only root filesystem and memory/CPU limits are candidates for a
 separate deployment change after runtime testing. Keep the server's
@@ -272,9 +277,10 @@ incompatible database readable.
    rows, and unverifiable journals fail the check. Reconcile those with the
    current runner before retrying; never remove the journal to make the check
    pass. This does not replace verifying that runner-owned processes stopped.
-   After interrupted destination unpack, complete cleanup and recovery with
-   this runner version or later before downgrading. An older runner's empty
-   namespace check does not verify cleanup of destination temporary packs.
+   After interrupted destination unpack or an unconsumed recovery handoff,
+   complete cleanup and normal startup with this runner version or later
+   before downgrading. An older runner cannot consume the receipt; its empty
+   namespace check also does not verify cleanup of destination temporary packs.
 5. Restore the pre-upgrade database backup and matching server image. Do not
    point the previous version at the migrated database.
 6. Before starting the older engine, compare decisions and settled effects in

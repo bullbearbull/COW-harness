@@ -167,7 +167,9 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         } catch (error) {
           attempt.refused =
             error instanceof RunnerError &&
-            ["conflict", "forbidden", "limit", "invalid_input"].includes(error.error.code);
+            ["conflict", "forbidden", "limit", "invalid_input", "bundle_init_required"].includes(
+              error.error.code,
+            );
           throw error;
         }
       });

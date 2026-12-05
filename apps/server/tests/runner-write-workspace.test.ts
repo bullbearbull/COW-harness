@@ -455,6 +455,35 @@ it.each([
   },
 );
 
+it("reconciles confirmed absence after the runner explicitly requires bundle initialization", async () => {
+  const f = adapterFixture();
+  f.client.prepareBundle.mockRejectedValueOnce(
+    new RunnerError("bundle_init_required", "Private initialization detail."),
+  );
+  await expect(f.prepare()).rejects.toMatchObject({
+    error: {
+      code: "forbidden",
+      message: "The runner could not confirm the scoped workspace operation.",
+    },
+  });
+
+  f.client.status.mockRejectedValue(new RunnerError("not_found", "Fixture status missing."));
+  await expect(f.adapter.inspect(f.session.id)).resolves.toBeNull();
+  await expect(f.adapter.discardPreparation(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(f.client.terminationStatus).not.toHaveBeenCalled();
+
+  f.client.preparationStatus.mockResolvedValueOnce({ state: "absent" });
+  await expect(f.adapter.discardPreparation(f.session.id)).resolves.toBeUndefined();
+  expect(f.client.preparationStatus).toHaveBeenLastCalledWith({
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+  });
+  expect(f.client.terminationStatus).toHaveBeenCalledOnce();
+  expect(f.client.cancelPreparation).not.toHaveBeenCalled();
+});
+
 it("reports an unknown live preparation when a sent request lost its response", async () => {
   const f = adapterFixture();
   f.client.prepareBundle.mockRejectedValueOnce(

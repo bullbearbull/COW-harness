@@ -564,6 +564,7 @@ export class ProcessTracker {
     private readonly inspection: WorkspaceInspection = workspaceInspection,
     private readonly operations: ProcessOperations = processOperations,
     private readonly journal?: TrackedProcessJournal,
+    acceptRecoveryHandoff = false,
   ) {
     this.restored = journal === undefined;
     this.ready =
@@ -571,7 +572,8 @@ export class ProcessTracker {
         ? Promise.resolve()
         : journal
             .restore((pid, start) => this.observeGroup(pid, start))
-            .then((rows) => {
+            .then(async (rows) => {
+              if (acceptRecoveryHandoff) await journal.consumeRecoveryHandoff();
               for (const row of rows) {
                 const groups =
                   this.tracked.get(row.session) ?? new Map<number, string | undefined>();
@@ -664,7 +666,7 @@ export class ProcessTracker {
       }
       return true;
     };
-    await this.journal.recoverCoverage(true, alone);
+    await this.journal.recoverCoverage(true, alone, true);
     this.tracked.clear();
     this.groupGenerations.clear();
     this.recovered.clear();
@@ -792,9 +794,14 @@ export class ProcessTracker {
     await this.journal?.cancelIntent(intent);
   }
 
-  static durable(root: string) {
+  static durable(root: string, acceptRecoveryHandoff = false) {
     if (process.platform !== "linux") return new ProcessTracker();
-    return new ProcessTracker(undefined, undefined, new TrackedProcessJournal(root));
+    return new ProcessTracker(
+      undefined,
+      undefined,
+      new TrackedProcessJournal(root),
+      acceptRecoveryHandoff && process.pid !== 1,
+    );
   }
 
   private async inspectLive<T>(item: LinuxProcess, read: () => Promise<T>): Promise<T | undefined> {

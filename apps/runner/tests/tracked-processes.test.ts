@@ -7,10 +7,12 @@ import { setTimeout as realDelay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { markBundleUnpack } from "../src/bundle-storage.js";
 import { createRunnerHandler, RunnerClient, Workspaces } from "../src/index.js";
+import { runRunner } from "../src/main.js";
 import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
-import { temp } from "./fixture.js";
+import { git, temp } from "./fixture.js";
 
+const failHandoff = vi.hoisted(() => ({ bind: false, publish: false }));
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
 const pauseDirectorySync = vi.hoisted(() => ({
   wait: undefined as (() => Promise<void>) | undefined,
@@ -46,6 +48,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      const dest = path.basename(String(args[1]));
+      if (failHandoff.bind && dest === "tracked.json")
+        throw new Error("Fixture interruption before journal rebinding.");
+      if (failHandoff.publish && dest === "coverage-recovery.handoff")
+        throw new Error("Fixture interruption before handoff publication.");
+      return actual.rename(...args);
+    },
     open: async (...args: Parameters<typeof actual.open>) => {
       const fd = await actual.open(...args);
       if (
@@ -1240,6 +1250,237 @@ it.runIf(process.platform === "linux")(
     expect(restored.canConfirmRuntimeAbsence()).toBe(true);
   },
 );
+
+async function handoffFixture() {
+  const { root } = await temp();
+  const directory = path.join(root, ".runner-processes");
+  await mkdir(directory, { mode: 0o700 });
+  const file = path.join(directory, "tracked.json");
+  const handoff = path.join(directory, "coverage-recovery.handoff");
+  const boot = "fixture-same-boot";
+  const journal = (namespace: string, kernelBoot = boot) =>
+    new TrackedProcessJournal(root, kernelBoot, namespace, vi.fn());
+  await writeFile(
+    file,
+    JSON.stringify({
+      version: 1,
+      boot,
+      namespace: "previous-namespace",
+      entries: [
+        {
+          pid: 123,
+          start: "456",
+          session: "ses_stale",
+          issue: "iss_stale",
+          generation: null,
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  const recovering = journal("one-shot-namespace");
+  const observe = vi.fn(() => "gone" as const);
+  await recovering.restore(observe);
+  expect(observe).not.toHaveBeenCalled();
+  const prepare = async (verify = async () => true) =>
+    recovering.recoverCoverage(true, verify, true);
+  return { root, file, handoff, journal, prepare };
+}
+
+it("the one-shot CLI recovery writes a handoff and never calls the listener", async () => {
+  const f = await handoffFixture();
+  const tracker = new ProcessTracker();
+  vi.spyOn(tracker, "recoverProcessCoverage").mockImplementation(() => f.prepare());
+  const listen = vi.fn();
+  const report = vi.fn();
+  const cfg = { root: f.root, token: "synthetic-recovery-token", host: "127.0.0.1", port: 0 };
+  const trackerFor = vi.fn(() => tracker);
+  await runRunner(cfg, ["--confirm-stopped-runtime-journal-recovery"], {
+    trackerFor,
+    listen,
+    report,
+  });
+  expect(trackerFor).toHaveBeenCalledWith(f.root, false);
+  expect(listen).not.toHaveBeenCalled();
+  expect(report).toHaveBeenCalledOnce();
+  const record = JSON.parse(await readFile(f.handoff, "utf8"));
+  expect(record).toEqual({
+    version: 1,
+    nonce: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+    boot: "fixture-same-boot",
+    namespace: "one-shot-namespace",
+    hash: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    identity: expect.any(String),
+  });
+  expect(JSON.parse(await readFile(f.file, "utf8")).entries).toEqual([]);
+});
+
+it("failed one-shot recovery does not leave a handoff or open HTTP", async () => {
+  const f = await handoffFixture();
+  const tracker = new ProcessTracker();
+  const verify = vi
+    .fn(async () => true)
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(false);
+  vi.spyOn(tracker, "recoverProcessCoverage").mockImplementation(() => f.prepare(verify));
+  const listen = vi.fn();
+  const report = vi.fn();
+  const cfg = { root: f.root, token: "synthetic-recovery-token", host: "127.0.0.1", port: 0 };
+  await expect(
+    runRunner(cfg, ["--confirm-stopped-runtime-journal-recovery"], {
+      trackerFor: () => tracker,
+      listen,
+      report,
+    }),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
+  expect(listen).not.toHaveBeenCalled();
+  expect(report).not.toHaveBeenCalled();
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("an interrupted handoff publication leaves no usable receipt", async () => {
+  const f = await handoffFixture();
+  try {
+    failHandoff.publish = true;
+    await expect(f.prepare()).rejects.toThrow("Fixture interruption before handoff publication.");
+  } finally {
+    failHandoff.publish = false;
+  }
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(
+    (await readdir(path.dirname(f.handoff))).some((name) => name.endsWith(".handoff.tmp")),
+  ).toBe(false);
+  const reader = f.journal("normal-namespace");
+  await reader.restore(() => "gone");
+  await reader.consumeRecoveryHandoff();
+  expect(reader.canConfirmRuntimeAbsence()).toBe(false);
+});
+
+it("normal initialized startup consumes the proof before opening HTTP and only one claimant can win", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  const current = f.journal("normal-namespace");
+  const competitor = f.journal("other-normal-namespace");
+  const first = new ProcessTracker(undefined, undefined, current, true);
+  const second = new ProcessTracker(undefined, undefined, competitor, true);
+  await Promise.all([first.ready, second.ready]);
+  const winner = first.canConfirmRuntimeAbsence() ? first : second;
+  expect([first, second].filter((tracker) => tracker.canConfirmRuntimeAbsence())).toEqual([winner]);
+  const cfg = { root: f.root, token: "synthetic-recovery-token", host: "127.0.0.1", port: 0 };
+  const listen = vi.fn(() => {
+    expect(winner.canConfirmRuntimeAbsence()).toBe(true);
+    return createServer(
+      createRunnerHandler({
+        token: cfg.token,
+        workspaces: new Workspaces({ root: cfg.root }),
+        tracker: winner,
+        runtimePid: 2,
+      }),
+    ).listen(0, cfg.host);
+  });
+  await runRunner(cfg, [], {
+    trackerFor: (_, accept) => {
+      expect(accept).toBe(true);
+      return winner;
+    },
+    listen,
+  });
+  const server = listen.mock.results[0]?.value;
+  if (!server) throw new Error("Missing server.");
+  try {
+    if (!server.listening) await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener.");
+    const client = new RunnerClient({
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      token: cfg.token,
+    });
+    await expect(client.writeHealth()).resolves.toEqual({ ready: true });
+    const persisted = JSON.parse(await readFile(f.file, "utf8"));
+    expect(persisted.entries).toEqual([]);
+    expect(persisted.namespace).toBe(
+      winner === first ? "normal-namespace" : "other-normal-namespace",
+    );
+    const origin = path.join(f.root, "synthetic-origin");
+    await mkdir(origin);
+    git(origin, "init", "--quiet", "--initial-branch=cow/fixture");
+    git(origin, "config", "user.name", "Synthetic Fixture");
+    git(origin, "config", "user.email", "fixture@example.invalid");
+    await writeFile(path.join(origin, "fixture.txt"), "Synthetic seed.\n");
+    git(origin, "add", "fixture.txt");
+    git(origin, "commit", "--quiet", "--message=Seed fixture");
+    const head = git(origin, "rev-parse", "HEAD");
+    const archive = path.join(f.root, "fixture.bundle");
+    git(origin, "update-ref", "refs/cow/seed", head);
+    git(origin, "bundle", "create", archive, "refs/cow/seed");
+    await expect(
+      client.prepareBundle(
+        {
+          issueId: "iss_fixture",
+          sessionId: "ses_fixture",
+          branch: "cow/fixture",
+          head,
+        },
+        await readFile(archive),
+      ),
+    ).resolves.toMatchObject({ head });
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each(["missing", "malformed", "changed", "wrong-boot", "reused"] as const)(
+  "keeps coverage closed when the recovery handoff is %s",
+  async (state) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    if (state === "missing") await rm(f.handoff);
+    if (state === "malformed") await writeFile(f.handoff, "{not-json");
+    if (state === "changed") {
+      const previous = await readFile(f.file, "utf8");
+      await writeFile(f.file, `${previous}\n`);
+    }
+    if (state === "reused") {
+      const receipt = await readFile(f.handoff);
+      const accepted = f.journal("first-normal");
+      await accepted.restore(() => "unknown");
+      await accepted.consumeRecoveryHandoff();
+      expect(accepted.canConfirmRuntimeAbsence()).toBe(true);
+      await writeFile(f.handoff, receipt, { mode: 0o600 });
+    }
+    const current = f.journal("next-normal", state === "wrong-boot" ? "other-boot" : undefined);
+    const observe = vi.fn(() => "gone" as const);
+    await current.restore(observe);
+    await current.consumeRecoveryHandoff();
+    expect(observe).not.toHaveBeenCalled();
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+  },
+);
+
+it("durable claim followed by interrupted binding cannot be used after restart", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  const previous = await readFile(f.file, "utf8");
+  const current = f.journal("first-normal");
+  await current.restore(() => "gone");
+  try {
+    failHandoff.bind = true;
+    await current.consumeRecoveryHandoff();
+  } finally {
+    failHandoff.bind = false;
+  }
+  expect(current.canConfirmRuntimeAbsence()).toBe(false);
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(f.file, "utf8")).resolves.toBe(previous);
+  const restarted = f.journal("next-normal");
+  await restarted.restore(() => "gone");
+  await restarted.consumeRecoveryHandoff();
+  expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
+});
 
 it.runIf(process.platform === "linux")(
   "does not admit termination while an unverified started group still exists",
