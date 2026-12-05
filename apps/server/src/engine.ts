@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
+import { checkDecisionAnswer, type NameDetector, redactSecrets } from "@cow-harness/policy";
 import {
   MessageEnvelope,
   type ModelAssignmentChange,
@@ -20,6 +20,7 @@ import {
 } from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
+import { appendDecisionMemory } from "./decision-memory.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
 import { mergeNeedsReconciliation, observedMerge, reviewChecks } from "./merge-review.js";
@@ -104,6 +105,8 @@ export interface EngineOptions {
   random?: IdSource["random"];
   maxSteps?: number;
   maxAgentChain?: number;
+  /** Optional P5 detector used before persisting decision memory. */
+  decisionMemoryNameDetector?: NameDetector;
 }
 
 const SYSTEM_HANDLE = "engine";
@@ -137,6 +140,7 @@ export class Engine {
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly #decisionMemoryNameDetector: NameDetector | undefined;
   readonly preservedRefs: PreservedRefs;
   readonly #dispatchBootId = randomUUID();
   readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
@@ -154,6 +158,7 @@ export class Engine {
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
+    this.#decisionMemoryNameDetector = options.decisionMemoryNameDetector;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
     this.ids = new IdGenerator({
@@ -849,7 +854,8 @@ export class Engine {
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
       this.#requireAvailableTurn(thread.projectId, "orchestrator");
-      if (this.board.answerDecision(card.id, chosen, personId, "principal") === undefined) {
+      const answered = this.board.answerDecision(card.id, chosen, personId, "principal");
+      if (answered === undefined) {
         throw new ToolFailure("conflict", "The decision card already has an answer.");
       }
       const envelope = this.messages.post({
@@ -862,6 +868,14 @@ export class Engine {
         trust: "principal",
         replyTo: card.requestEventId,
       });
+      appendDecisionMemory(
+        this.board,
+        thread.projectId,
+        answered,
+        this.system.id,
+        envelope.id,
+        this.#decisionMemoryNameDetector,
+      );
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");

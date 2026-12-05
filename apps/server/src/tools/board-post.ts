@@ -115,6 +115,7 @@ type MentionOutcome = { mentionId: string; role: RoleId } & (
 );
 
 const DENIAL_MESSAGES: Record<ErrorCode, string> = {
+  reserved_subject: "The memory subject is reserved for the system.",
   conflict: "The Worker role conflicts with an existing session or branch.",
   forbidden: "The Worker call is not allowed.",
   invalid_input: "The Worker directive is not valid.",

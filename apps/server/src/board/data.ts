@@ -18,6 +18,7 @@ import type {
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import * as t from "../db/schema.js";
+import { isDecisionMemorySubject } from "../decision-memory.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
@@ -957,7 +958,22 @@ export abstract class BoardData {
     );
   }
 
+  recordDecisionMemorySkipped(
+    projectId: string,
+    decisionId: string,
+    reason: "memory_policy",
+    meta: ChangeMeta,
+  ): void {
+    this.notify(projectId, "decision.memory_skipped", { decisionId, reason }, meta);
+  }
+
   writeMemory(projectId: string, subject: string, content: string, meta: ChangeMeta): MemoryRow {
+    if (meta.actor.kind !== "system" && isDecisionMemorySubject(subject)) {
+      throw new ToolFailure(
+        "reserved_subject",
+        "This project memory subject is reserved for the system.",
+      );
+    }
     return this.dataLog.transaction(() => {
       this.requireProject(projectId);
       const previous = this.readMemory(projectId, subject);

@@ -194,7 +194,7 @@ type MergeMethod = "squash" | "merge" | "rebase";
 반환한다. 주제는 영문 소문자와 숫자를 하이픈으로 이은 최대 64자이며,
 본문은 UTF-8 기준 최대 16 KiB다. 같은 주제를 저장하면 덮어쓰고
 `memory.updated`를 남긴다. 비밀값이 있으면 입력·오류에서 그 값을 드러내지
-않고 `invalid_input`으로 거부한다.
+않고 `invalid_input`으로 거부한다. 시스템 전용 결정 기억 주제에 대한 쓰기는 `reserved_subject`로 거부하며 읽기는 허용한다.
 
 `request_thread(text, citeMessageIds?, idempotencyKey?)`는 경계 검사를 통과한 글을
 `thread.request`로 기록하고, Coordinator의 다음 움직임에 글과 인용을
@@ -216,6 +216,7 @@ type ToolResult<T> =
 
 type ErrorCode =
   | "invalid_input"   // 스키마에 맞지 않음
+  | "reserved_subject" // 시스템 전용 기억 주제에 쓰기 요청
   | "not_found"
   | "forbidden"       // 정책이 막음(P1~P10). message에 규칙 번호를 적는다
   | "conflict"        // head가 바뀜, 세션이 잠김 등
