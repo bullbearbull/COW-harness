@@ -62,6 +62,7 @@ export class WakeStore {
       .values({ projectId: projectKey, count })
       .onConflictDoUpdate({ target: agentWakeChain.projectId, set: { count } })
       .run();
+    // The project relay cap also suppresses unresponsive wakes to prevent redispatch loops.
     if (count > maxChain) return "chain_limit";
     this.db
       .insert(agentWake)

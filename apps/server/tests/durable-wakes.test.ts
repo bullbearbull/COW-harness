@@ -150,6 +150,52 @@ describe("durable routing", () => {
     expect(quiet.prompts[0]).not.toContain("fixture-never-render");
   });
 
+  it("logs a chain-limited Worker notice without changing its session or reviving the wake", async () => {
+    const { engine, owner, project, quiet, start } = fixture(1);
+    const { notice } = unresponsiveScope(engine, project.id);
+    const session = engine.board.getSession(notice.payload.sessionId);
+    expect(session?.state).toBe("pending");
+
+    const relay = engine.messages.post({
+      projectId: project.id,
+      from: { kind: "system", id: engine.system.id },
+      to: { kind: "coordinator", id: project.coordinatorId },
+      kind: "chat.message",
+      trust: "relay",
+      body: { text: "Spend the project relay budget." },
+    });
+    await engine.idle();
+    expect(rows(engine)).toMatchObject([{ triggerId: relay.id, state: "done" }]);
+    expect(quiet.prompts).toHaveLength(1);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const limited = engine.log.append(notice);
+    await engine.idle();
+    expect(engine.log.get(limited.id)?.line).toMatchObject({
+      type: "session.unresponsive",
+      payload: notice.payload,
+    });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      `agent chain limit reached in ${project.id}; ${limited.id} wakes nobody`,
+    );
+    expect(rows(engine).some(({ triggerId }) => triggerId === limited.id)).toBe(false);
+    expect(engine.board.getSession(notice.payload.sessionId)).toEqual(session);
+    expect(quiet.prompts).toHaveLength(1);
+
+    const reset = engine.postChat(project.id, owner.id, "Reset the project chain.");
+    await engine.idle();
+    await engine.close();
+    const recovered = start();
+    await recovered.idle();
+    expect(rows(recovered)).toMatchObject([
+      { triggerId: relay.id, state: "done" },
+      { triggerId: reset.id, state: "done" },
+    ]);
+    expect(recovered.log.get(limited.id)?.line.type).toBe("session.unresponsive");
+    expect(recovered.board.getSession(notice.payload.sessionId)).toEqual(session);
+    expect(quiet.prompts).toHaveLength(2);
+  });
+
   it("uses the closed-thread fence for a Worker unresponsive notice", async () => {
     const { engine, project, quiet } = fixture();
     const { thread, notice } = unresponsiveScope(engine, project.id);
