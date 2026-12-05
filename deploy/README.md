@@ -101,6 +101,8 @@ Do not put either record directory on tmpfs. Plan writable `/tmp` tmpfs mounts
 for both services and verify scratch paths during a container smoke test.
 These filesystem and resource limits are not enabled by this configuration.
 
+[Runner execution scope and isolation limits](../docs/design/02-architecture.md#러너-실행-범위와-격리-한계)
+
 ## Network and repository access
 
 The server keeps its default network for provider access and publishes only
