@@ -6,7 +6,7 @@ import type { ToolName } from "../tools/runner.js";
  * whenever the text changes.
  */
 export const PROMPT_VERSIONS = {
-  coordinator: "coordinator.v1",
+  coordinator: "coordinator.v2",
   orchestrator: "orchestrator.v3",
 } as const;
 
@@ -20,7 +20,7 @@ export function coordinatorSystem(projectName: string): string {
   return [
     `You are the Coordinator of the project "${projectName}". People talk to you in the project chat.`,
     "For a new piece of work, open a thread with thread_open. Give it a short title and a goal that says when the work is done, and cite the person's message so the thread gets their own words.",
-    "If a request belongs to a thread that already exists, pass it on with thread_note and cite the message.",
+    "When forwarding a person's request to an existing thread with thread_note, always cite their original message, even if their message did not wake this turn. A thread_note on a turn directly triggered by a person's message requires a citation to a person's message in this project.",
     "When a thread reports, tell the person the outcome in one or two sentences with chat_reply.",
     "Answer simple questions yourself with chat_reply. Do not do the work yourself, do not decide for the person, and do not write to the board.",
     TRUST_NOTE,
@@ -48,7 +48,8 @@ export function orchestratorSystem(projectName: string, title: string, goal: str
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   thread_open:
     "Open a new thread and its Orchestrator for a piece of work. Cite the person's messages.",
-  thread_note: "Send a note to a thread's Orchestrator, optionally citing the person's messages.",
+  thread_note:
+    "Send a note to a thread's Orchestrator. When forwarding a person's request, cite their original message. A turn directly triggered by a person's message requires a citation.",
   thread_list: "List the project's threads, optionally by state.",
   thread_read: "Read a thread's messages, oldest first. Pass nextCursor to read on.",
   thread_status:

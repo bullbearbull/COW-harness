@@ -92,7 +92,7 @@ describe("a request from chat to a Worker", () => {
       role: "coordinator",
       provider: "test",
       model: "coordinator-model",
-      refs: { prompt: "coordinator.v1", trigger: chat.id },
+      refs: { prompt: "coordinator.v2", trigger: chat.id },
       costUsd: null,
     });
     const orchestratorTurns = turns.filter((turn) => turn.role === "orchestrator");
