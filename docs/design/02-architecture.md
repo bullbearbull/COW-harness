@@ -219,3 +219,15 @@ wake, 처리 중인 병합이 있으면 남은 일의 종류와 ID를 돌려주�
 사람의 결정 카드 응답은 카드와 같은 트랜잭션에서 마스킹한 질문·선택지, UTC 시각과 관련 ID를 `decisions`, `decisions-2` 등의 프로젝트 기억에 한 줄씩 추가한다.
 한 줄 자체가 16 KiB를 넘으면 마스킹한 텍스트만 잘라 표시하고, 원문을 찾을 카드 및 요청 이벤트 ID는 남긴다.
 이 주제들의 쓰기는 시스템 전용이다. 필드 검사에 걸린 값은 `[withheld]`로 남기며, 새 페이지도 정책 검사를 통과하지 못하면 답은 저장하고 내용 없는 `decision.memory_skipped` 경고만 남긴다.
+
+### Review history and forward-compatible wakes
+
+Older diff-comment pages use archived events only. The client classifies their
+revision against the latest first page and restarts paging when that page leaves a gap.
+
+A wake for an unknown trigger remains pending. The scheduler records one
+diagnostic per wake ID without loading the trigger content. An existing verified
+completion record settles a running wake without executing it again.
+
+An owner can recheck a recorded not-merged result. Only host evidence of the
+approved revision corrects the decision; the retired approval is never retried.
