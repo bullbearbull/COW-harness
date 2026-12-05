@@ -14,7 +14,7 @@ const STEP_LABELS: Record<SetupStep, string> = {
   assignments: "Role assignments",
 };
 
-const SETUP_TARGETS = new Set(["coordinator", "orchestrator", "worker"]);
+const SETUP_TARGETS = new Set(["coordinator", "orchestrator", "explore", "worker"]);
 
 export function RepositoryDeferredNotice() {
   return (
@@ -209,13 +209,7 @@ function SetupWizard({
             </button>
           </>
         )}
-        {step === "assignments" && (
-          <AssignmentStep
-            api={api}
-            workerRoleConfigured={status.workerRoleConfigured}
-            onSave={reload}
-          />
-        )}
+        {step === "assignments" && <AssignmentStep api={api} status={status} onSave={reload} />}
         {error && <p role="alert">{error}</p>}
       </section>
       <div className="setup-actions">
@@ -322,11 +316,11 @@ function RepositoryStep({
 
 function AssignmentStep({
   api,
-  workerRoleConfigured,
+  status,
   onSave,
 }: {
   api: ApiClient;
-  workerRoleConfigured: boolean;
+  status: SetupStatus;
   onSave: () => Promise<SetupStatus | null>;
 }) {
   const [data, setData] = useState<{ models: CatalogModel[]; assignments: AssignmentRow[] } | null>(
@@ -360,15 +354,24 @@ function AssignmentStep({
   if (data === null) return <p role="status">Loading assignments…</p>;
   return (
     <>
-      <p>Choose a registered model for the Coordinator, Orchestrator and Worker.</p>
-      {!workerRoleConfigured && (
+      <p>Choose a registered model for the Coordinator, Orchestrator and read-only explore role.</p>
+      {status.exploreRoleConfigured === false && (
         <p>
-          The default Worker role is not configured. The native server does not enroll it at
-          startup. If you operate a custom server integration, register an approved role there using{" "}
-          <code>Engine.addWorker</code>, then return here to assign its model. You can continue
-          configuring the Coordinator and Orchestrator without a Worker.
+          The explore role is not registered. Check the Coordinator startup model and server log.
         </p>
       )}
+      {status.exploreRoleConfigured && status.exploreAssignmentReady === false && (
+        <p role="note" lang="ko">
+          explore 모델 지정 필요: 사용 가능한 모델을 선택하세요.
+        </p>
+      )}
+      {!status.workerRoleConfigured && (
+        <p>
+          The default Worker role is not configured for repository writes. A custom integration can
+          register an approved role using <code>Engine.addWorker</code>.
+        </p>
+      )}
+      <p>The search role will be added when web tools are available.</p>
       <Assignments
         models={data.models}
         assignments={data.assignments.filter(({ target }) => SETUP_TARGETS.has(target))}

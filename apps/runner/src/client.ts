@@ -7,9 +7,20 @@ import {
 } from "./bundles.js";
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
-import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
+import {
+  CANCEL_PREPARATION,
+  GUARDED_PREPARE,
+  GUARDED_REMOVE,
+  isGeneration,
+  isRunnerSessionId,
+  PREPARATION_STATUS,
+  type PreparationState,
+  type SessionGeneration,
+  TERMINATION_STATUS,
+} from "./generation.js";
 import { isLoopbackHost, privateRunnerHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
+import type { IdentityState } from "./tracked-processes.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
 
 export function validatedRunnerUrl(
@@ -74,6 +85,7 @@ export interface RunnerToolCall {
 
 export interface RunnerHealth {
   workspaceGenerations?: boolean;
+  sessionOwnership?: boolean;
   ok: true;
   readOnlyDetachedHead?: boolean;
 }
@@ -378,6 +390,7 @@ export class RunnerClient {
         body.ok === true &&
         (body.workspaceGenerations === undefined ||
           typeof body.workspaceGenerations === "boolean") &&
+        (body.sessionOwnership === undefined || typeof body.sessionOwnership === "boolean") &&
         (body.readOnlyDetachedHead === undefined || typeof body.readOnlyDetachedHead === "boolean"),
     );
   }
@@ -407,6 +420,32 @@ export class RunnerClient {
 
   status(issueId: string) {
     return this.request<WorkspaceStatus>("/v1/workspaces/status", "read", { issueId }, statusBody);
+  }
+
+  cancelPreparation(scope: SessionGeneration) {
+    return this.request<Record<string, never>>(CANCEL_PREPARATION, "write", scope, emptyBody);
+  }
+
+  preparationStatus(scope: SessionGeneration) {
+    return this.request<{ state: PreparationState }>(
+      PREPARATION_STATUS,
+      "read",
+      scope,
+      (body) =>
+        record(body) &&
+        (body.state === "present" || body.state === "absent" || body.state === "unknown"),
+    );
+  }
+
+  terminationStatus(scope: SessionGeneration) {
+    return this.request<{ state: IdentityState }>(
+      TERMINATION_STATUS,
+      "read",
+      scope,
+      (body) =>
+        record(body) &&
+        (body.state === "gone" || body.state === "live" || body.state === "unknown"),
+    );
   }
 
   discard(issueId: string) {

@@ -122,3 +122,9 @@ export const DecisionClose = z.strictObject({
   reason: Text,
 });
 export type DecisionClose = z.infer<typeof DecisionClose>;
+
+export const PreservedRetirement = z.strictObject({
+  lastConfirmedStage: z.enum(["not_started", "git_claimed", "git_deleted", "workspace_removed"]),
+  remainingCleanup: z.array(z.enum(["verify_git_ref", "verify_workspace", "reconcile_listing"])),
+});
+export type PreservedRetirement = z.infer<typeof PreservedRetirement>;

@@ -84,8 +84,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-async function fixture() {
-  const { root } = await temp();
+async function fixture(fresh = false) {
+  const { root } = await temp({ freshRoot: fresh });
   const session = "ses_fixture";
   const generation = "87654321-4321-4321-8765-876543218765";
   const warn = vi.fn();
@@ -100,6 +100,7 @@ async function fixture() {
       now,
     );
   const workspace = open().workspace("iss_fixture");
+  if (fresh) await open().restore(() => "gone");
   await mkdir(workspace, { recursive: true });
   let live: LinuxProcess | undefined = {
     pid: 1297023,
@@ -115,14 +116,27 @@ async function fixture() {
   let exitOnMarker = false;
   let unmarkedOutside = false;
   let verifyMarker = false;
+  let cwdUnreadable = false;
+  let envUnreadable = false;
+  let afterEnvironment: (() => void) | undefined;
+  let afterSnapshot: (() => void) | undefined;
   const inspection = {
-    table: async () =>
-      new Map(
+    table: async () => {
+      const table = new Map(
         [live, survivingMember, secondLeader].flatMap((item) =>
           item ? [[item.pid, item] as const] : [],
         ),
-      ),
+      );
+      const hook = afterSnapshot;
+      afterSnapshot = undefined;
+      hook?.();
+      return table;
+    },
     readEnvironment: async () => {
+      const hook = afterEnvironment;
+      afterEnvironment = undefined;
+      hook?.();
+      if (envUnreadable) throw Object.assign(new Error("fixture"), { code: "EACCES" });
       if (unmarkedOutside) return "";
       if (verifyMarker) return `COW_SESSION=${session}\0COW_WORKSPACE=${workspace}\0`;
       if (exitOnMarker) {
@@ -131,10 +145,12 @@ async function fixture() {
       }
       throw Object.assign(new Error("fixture"), { code: "EACCES" });
     },
-    readCwd: async () =>
-      unmarkedOutside
+    readCwd: async () => {
+      if (cwdUnreadable) throw Object.assign(new Error("fixture"), { code: "EACCES" });
+      return unmarkedOutside
         ? { directory: root, identity: undefined, outsideByPath: true as const }
-        : { directory: workspace, identity: await stat(workspace, { bigint: true }) },
+        : { directory: workspace, identity: await stat(workspace, { bigint: true }) };
+    },
     readUid: async () => process.geteuid?.() ?? 1000,
     readIdentity: async (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
@@ -175,6 +191,18 @@ async function fixture() {
     leaveMember(outside = false) {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
+    },
+    leaveIndependentProcess(outside: boolean, unreadable: boolean, unreadableEnv = false) {
+      unmarkedOutside = outside;
+      cwdUnreadable = unreadable;
+      envUnreadable = unreadableEnv;
+      secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
+    },
+    afterEnvironment(hook: () => void) {
+      afterEnvironment = hook;
+    },
+    afterSnapshot(hook: () => void) {
+      afterSnapshot = hook;
     },
     keepSecondGroup() {
       secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
@@ -962,5 +990,202 @@ it.runIf(process.platform === "linux")(
       expect(persisted.entries).toEqual([]);
       expect(f.deliver).not.toHaveBeenCalled();
     }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "reports only an exactly scoped verified group live and never guesses unknown as gone",
+  async () => {
+    const f = await fixture();
+    const generation = "87654321-4321-4321-8765-876543218765";
+    await f.register();
+    const restored = f.tracker();
+    await expect(restored.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "live",
+    );
+    await expect(restored.terminationState(f.session, f.workspace, "old-generation")).resolves.toBe(
+      "unknown",
+    );
+    f.markUnknown();
+    await expect(restored.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+    const reloadWhileUnknown = f.tracker();
+    await expect(
+      reloadWhileUnknown.terminationState(f.session, f.workspace, generation),
+    ).resolves.toBe("unknown");
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform !== "win32")(
+  "does not turn a published journal result into a deadline rejection",
+  async () => {
+    const f = await fixture();
+    let syncing = false;
+    let publicationCheck = false;
+    const journal = f.open(5_000, () => {
+      if (!syncing) return 0;
+      if (publicationCheck) return 5_001;
+      publicationCheck = true;
+      return 0;
+    });
+    try {
+      pauseDirectorySync.wait = async () => {
+        syncing = true;
+      };
+      const intent = await journal.begin(f.session, f.workspace, null, () => "gone");
+      expect(publicationCheck).toBe(true);
+      expect(intent).toEqual(expect.any(String));
+      expect(journal.recoveredIntents()).toEqual([expect.objectContaining({ id: intent })]);
+      expect(journal.health()).toBeUndefined();
+    } finally {
+      pauseDirectorySync.wait = undefined;
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "restores the failed-start mutation fence after a timeout between rename and directory sync",
+  async () => {
+    const f = await fixture();
+    let clock = 0;
+    const journal = f.open(5_000, () => clock);
+    const tracker = f.withJournal(journal);
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const entered = latch();
+    const release = latch();
+    pauseDirectorySync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const registration = tracker.track(f.session, 1297023, null, intent);
+    if (registration === undefined) throw new Error("Missing fixture registration.");
+    void registration.saved.catch(() => {});
+    let restarted: ProcessTracker;
+    try {
+      await waitForSync(entered.promise, registration.saved);
+      clock = 5_001;
+      await vi.advanceTimersByTimeAsync(clock);
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "timeout" } });
+      const renamed = JSON.parse(await readFile(f.journal, "utf8"));
+      expect(renamed.intents).toBeUndefined();
+      expect(renamed.entries).toEqual([expect.objectContaining({ registrationPending: true })]);
+      restarted = f.tracker();
+      await restarted.ready;
+      expect(() => restarted.commandAdmission(f.session, f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+    } finally {
+      vi.useRealTimers();
+      pauseDirectorySync.wait = undefined;
+      release.resolve();
+      await journal.afterWritesDrain(async () => {});
+    }
+    const token = "fixture-runner-restart-token";
+    const server = createServer(
+      createRunnerHandler({
+        workspaces: new Workspaces({ root: f.root }),
+        tracker: restarted,
+        token,
+      }),
+    );
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Missing fixture port.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      for (const mutation of [
+        client.reset("iss_fixture", "1".repeat(40)),
+        client.discard("iss_fixture"),
+      ])
+        await expect(mutation).rejects.toMatchObject({ error: { code: "conflict" } });
+      f.vanished();
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(() => restarted.commandAdmission(f.session, f.workspace)).not.toThrow();
+      expect(f.deliver).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "does not certify termination with an unobservable candidate outside its tracked process group",
+  async () => {
+    const f = await fixture(true);
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const tracker = f.tracker();
+    await f.register(tracker);
+    f.vanished();
+    f.leaveIndependentProcess(false, true);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+    f.leaveIndependentProcess(true, false);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "gone",
+    );
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "requires readable ownership evidence and a second observation to certify termination",
+  async () => {
+    const f = await fixture(true);
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const tracker = f.tracker();
+    await f.register(tracker);
+    f.vanished();
+    f.leaveIndependentProcess(true, false, true);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+
+    f.leaveIndependentProcess(true, false);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "gone",
+    );
+
+    f.leaveIndependentProcess(false, false);
+    f.markVerified();
+    f.afterEnvironment(() => f.vanished());
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+
+    f.afterSnapshot(() => f.leaveIndependentProcess(false, false));
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "does not establish journal coverage from a pre-existing empty root or later writes",
+  async () => {
+    const { root } = await temp({ freshRoot: true });
+    await mkdir(root, { mode: 0o700 });
+    const open = () => new TrackedProcessJournal(root, "fixture", "fixture", vi.fn());
+    const journal = open();
+    await journal.restore(() => "gone");
+    expect(journal.canConfirmRuntimeAbsence()).toBe(false);
+    const workspace = journal.workspace("iss_fixture");
+    const intent = await journal.begin("ses_fixture", workspace, null, () => "gone");
+    await journal.cancelIntent(intent);
+    const restarted = open();
+    await restarted.restore(() => "gone");
+    expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
   },
 );

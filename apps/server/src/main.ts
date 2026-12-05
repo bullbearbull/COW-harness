@@ -12,6 +12,7 @@ import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./mo
 import { configuredRepoHost } from "./repositories/configured-host.js";
 import { ActorHandleConflict } from "./tools/errors.js";
 import { type WebUiHealth, withWebUi } from "./web-static.js";
+import { registerDefaultWorkerRoles } from "./workers/default-roles.js";
 import {
   configureRunner,
   missingRunnerCredentialGateway,
@@ -71,6 +72,10 @@ function parseModels(json: string) {
   return parsed.data;
 }
 
+if (!process.env.COW_COORDINATOR_MODEL?.trim()) {
+  console.error("COW_COORDINATOR_MODEL is required; the default explore role was not registered.");
+  process.exit(1);
+}
 const env = Env.parse(process.env);
 const { repo, repository } = configuredRepoHost(process.env);
 const { client, probe, writes } = configureRunner(process.env);
@@ -131,6 +136,7 @@ function initializeProject() {
       ownerId: owner.id,
       ...(repository === undefined ? {} : { settings: { repo: repository } }),
     });
+  registerDefaultWorkerRoles(engine, env.COW_COORDINATOR_MODEL, console.warn);
   return { owner, project };
 }
 

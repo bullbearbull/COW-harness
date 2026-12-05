@@ -293,6 +293,7 @@ export async function verifyBundleWorkspace(
   workspaces: Workspaces,
   input: BundleTarget,
   expected: string,
+  reconcile?: () => Promise<void>,
 ) {
   const { issueId, sessionId, generation, branch, base, head } = input;
   validateGeneration(generation);
@@ -301,6 +302,7 @@ export async function verifyBundleWorkspace(
   validateSha(head);
   if (base.length !== head.length || base === head) throw invalid();
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
+  await reconcile?.();
   const state = await workspaces.status(issueId, true);
   if (state.branch !== branch || state.head !== expected || !state.clean) throw conflict();
 }

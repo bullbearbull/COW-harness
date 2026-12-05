@@ -272,12 +272,18 @@ function Workspace({
           </button>
         </p>
       )}
-      {setup?.workerAssignmentReady === false && (
+      {setup?.exploreRoleConfigured && setup.exploreAssignmentReady === false && (
         <p role="note" lang="ko">
-          사용 가능한 Worker 모델이 배정되지 않았습니다.{" "}
-          <a href={MODEL_SETTINGS_FRAGMENT}>Models 설정으로 이동</a>
+          explore 모델 지정 필요. <a href={MODEL_SETTINGS_FRAGMENT}>모델 배정 확인</a>
         </p>
       )}
+      {setup?.workerAssignmentReady === false &&
+        (setup.exploreRoleConfigured === undefined || setup.workerRoleConfigured) && (
+          <p role="note" lang="ko">
+            사용 가능한 Worker 모델이 배정되지 않았습니다.{" "}
+            <a href={MODEL_SETTINGS_FRAGMENT}>Models 설정으로 이동</a>
+          </p>
+        )}
       <div className="workspace">
         <nav aria-label="Threads">
           <button

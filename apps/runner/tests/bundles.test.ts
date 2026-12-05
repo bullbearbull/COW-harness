@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { type ClientRequest, createServer, request } from "node:http";
@@ -12,7 +12,13 @@ import {
   tidyBundles,
   workspaceBundle,
 } from "../src/bundles.js";
-import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from "../src/index.js";
+import {
+  createRunnerHandler,
+  ProcessTracker,
+  RunnerClient,
+  RunnerError,
+  Workspaces,
+} from "../src/index.js";
 import { currentStat, stillRunning } from "../src/processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
@@ -795,3 +801,128 @@ exec git "$@"
     expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
   },
 );
+
+it("preserves the admitted owner's bundle across a rejected stale removal", async () => {
+  const { ws, issueId, branch, repo, first: base, second: head } = await makeFixture();
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  const sessionId = "ses_bundle";
+  const token = "fixture-admission-token";
+  const tracker = new ProcessTracker();
+  const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing listener.");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const client = new RunnerClient({ baseUrl, token });
+  try {
+    const source = await client.prepare({ issueId, sessionId, branch, start: head });
+    const exported = await client.exportBundle({
+      issueId,
+      sessionId,
+      generation: source.generation,
+      branch,
+      base,
+      head,
+    });
+    const receiverId = "iss_bundleOwned";
+    const receiverRepo = (await client.ensureRepo(receiverId, "sha1")).path;
+    git(origin, "push", "--quiet", receiverRepo, `${base}:refs/heads/main`);
+    const { generation } = await client.prepare({
+      issueId: receiverId,
+      sessionId,
+      branch,
+      start: base,
+    });
+    const input = { issueId: receiverId, sessionId, generation, branch, base, head };
+    const gate = vi.spyOn(tracker, "requireReconciledWorkspace");
+    gate.mockRejectedValueOnce(new RunnerError("conflict", "Fixture command start is unresolved."));
+    await expect(client.importBundle(input, exported)).rejects.toMatchObject({
+      error: { code: "conflict", message: "Fixture command start is unresolved." },
+    });
+    const admission = vi.spyOn(tracker, "requireWorkspaceAdmission");
+    admission.mockImplementationOnce(() => {
+      throw new RunnerError("conflict", "Fixture workspace admission is closed.");
+    });
+    await expect(
+      client.exportBundle({
+        ...input,
+        issueId,
+        generation: source.generation,
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "Fixture workspace admission is closed." },
+    });
+    await expect(client.status(receiverId)).resolves.toMatchObject({ head: base, clean: true });
+    const startUpload = () => {
+      let req: ClientRequest | undefined;
+      const status = new Promise<number | undefined>((resolve, reject) => {
+        req = request(
+          `${baseUrl}${IMPORT_BUNDLE}`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/octet-stream",
+              "content-length": exported.length,
+              "cow-issue": receiverId,
+              "cow-session": sessionId,
+              "cow-generation": generation,
+              "cow-base": base,
+              "cow-head": head,
+              "cow-branch": encodeURIComponent(branch),
+            },
+          },
+          (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          },
+        );
+        req.on("error", reject);
+        req.write(exported.subarray(0, 20));
+      });
+      void status.catch(() => {});
+      if (!req) throw new Error("Missing upload request.");
+      return { req, status };
+    };
+    const upload = startUpload();
+    const awaitAdmitted = () =>
+      vi.waitFor(async () => {
+        expect((await readdir(root)).some((name) => name.startsWith(".runner-bundle-"))).toBe(true);
+      });
+    try {
+      await awaitAdmitted();
+      gate.mockRejectedValueOnce(
+        new RunnerError("conflict", "Fixture reconciliation after upload."),
+      );
+      upload.req.end(exported.subarray(20));
+      await expect(upload.status).resolves.toBe(409);
+      expect(await client.status(receiverId)).toMatchObject({ head: base, clean: true });
+    } finally {
+      upload.req.destroy();
+    }
+    await vi.waitFor(async () => {
+      expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
+        [],
+      );
+    });
+    const current = startUpload();
+    try {
+      await awaitAdmitted();
+      await expect(client.remove(receiverId, randomUUID(), sessionId)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      current.req.end(exported.subarray(20));
+      await expect(current.status).resolves.toBe(200);
+      expect(await client.status(receiverId)).toMatchObject({ head, clean: true });
+    } finally {
+      current.req.destroy();
+    }
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+});

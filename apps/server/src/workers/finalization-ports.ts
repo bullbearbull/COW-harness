@@ -67,7 +67,11 @@ export interface FinalizationGit {
     head: string;
     bundle: Uint8Array;
   }): Promise<Quarantine>;
-  retained(projectId: string, ref: string): Promise<string | null>;
+  retained(
+    projectId: string,
+    ref: string,
+    options?: { requireVault?: boolean },
+  ): Promise<string | null>;
   seed(projectId: string, ref: string, sha: string): Promise<Uint8Array>;
   drop(projectId: string, ref: string): Promise<void>;
   /** Compare and delete one local ref atomically; never delete a moved ref. */

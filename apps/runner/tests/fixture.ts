@@ -11,12 +11,13 @@ afterEach(async () => {
   tempRoots.clear();
 });
 
-export async function temp() {
-  const root = await mkdtemp(path.join(tmpdir(), "cow-runner-test-"));
-  tempRoots.add(root);
+export async function temp({ freshRoot = false } = {}) {
+  const parent = await mkdtemp(path.join(tmpdir(), "cow-runner-test-"));
+  tempRoots.add(parent);
+  const root = freshRoot ? path.join(parent, "runner") : parent;
   const work = path.join(root, "work");
   const home = path.join(root, "home");
-  await Promise.all([mkdir(work), mkdir(home)]);
+  if (!freshRoot) await Promise.all([mkdir(work), mkdir(home)]);
   return { root, work, home };
 }
 
