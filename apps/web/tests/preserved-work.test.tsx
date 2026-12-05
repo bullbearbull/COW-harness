@@ -116,3 +116,29 @@ it.each([
       expect(screen.queryByText(/^(?:Review this decision|Retry the approved discard)/)).toBeNull();
   },
 );
+
+it("can retire without write ports and then shows the inert recovery listing", async () => {
+  const api = new BoardClient({ baseUrl: "", token: "fixture", projectId: "p" });
+  const entry = {
+    issueId: "issue",
+    ref,
+    sha,
+    branch: "cow/work",
+    reason: "push_not_confirmed",
+    canDiscard: false,
+  } as const;
+  vi.spyOn(api, "listPreservedRefs")
+    .mockResolvedValueOnce([{ ...entry, decision: { id: "decision", status: "answered" } }])
+    .mockResolvedValue([{ ...entry, retired: true, decision: null }]);
+  const retire = vi.spyOn(api, "retirePreservedRefDiscard").mockResolvedValue({ retired: true });
+  const execute = vi.spyOn(api, "executePreservedRefDiscard");
+  render(<PreservedWork api={api} id="issue" revision={0} />);
+  const button = await screen.findByRole("button", {
+    name: "Retire discard without deleting anything",
+  });
+  expect(screen.queryByRole("button", { name: "Retry approved discard" })).toBeNull();
+  await userEvent.click(button);
+  await screen.findByText(/Listed for manual recovery/);
+  expect(retire).toHaveBeenCalledExactlyOnceWith("issue", "decision");
+  expect(execute).not.toHaveBeenCalled();
+});

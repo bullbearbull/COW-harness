@@ -51,6 +51,7 @@ export class PreservedRefs {
     const cards =
       issue.threadId === null || !owner ? [] : this.board.listDecisions(issue.threadId).reverse();
     return this.board.listUnpushed(issue.id).map(({ ref, sha }) => {
+      const discard = this.board.preservedDiscardState(issue.projectId, issue.id, ref, sha);
       const sessionId = sessionIdOf(ref);
       const session = sessionId === undefined ? undefined : this.board.getSession(sessionId);
       const reason =
@@ -78,7 +79,11 @@ export class PreservedRefs {
         sha,
         branch: session?.issueId === issue.id ? session.branch : null,
         reason: reasons.find((value) => value === reason) ?? "retained_without_publication",
-        canDiscard: owner && issue.threadId !== null && this.ports?.git.dropExpected !== undefined,
+        canDiscard:
+          owner &&
+          (discard === "none" || discard === "pending") &&
+          this.ports?.git.dropExpected !== undefined,
+        ...(discard === "retired" ? { retired: true as const } : {}),
         decision: decision === undefined ? null : { id: decision.id, status: decision.status },
       };
     });
@@ -86,14 +91,20 @@ export class PreservedRefs {
 
   request(issue: IssueRow, personId: string, ref: string, sha: GitSha) {
     this.#requireOwner(issue, personId);
-    const threadId = issue.threadId;
-    if (threadId === null) throw conflict("The preserved work's issue has no decision thread.");
     this.#requirePorts();
     return this.log.transaction(() => {
-      const row = this.#retained(issue, ref);
+      const current = this.board.getIssue(issue.id) ?? issue;
+      const row = this.#retained(current, ref);
       if (row?.sha !== sha) throw conflict("The recorded preserved commit changed.");
+      const discard = this.board.preservedDiscardState(issue.projectId, issue.id, ref, sha);
+      if (discard === "retired")
+        throw conflict("This preserved ref was retired and is listed only for recovery.");
+      if (discard === "discarded") throw conflict("This preserved ref was already discarded.");
       this.#session(issue, ref);
-      const open = this.list(issue, personId).find((entry) => entry.ref === ref)?.decision;
+      const threadId = current.threadId ?? this.#openDecisionThread(current, personId);
+      const open = this.list({ ...current, threadId }, personId).find(
+        (entry) => entry.ref === ref,
+      )?.decision;
       if (open !== null && open !== undefined) return open.id;
       const action: PreservedAction = {
         type: "preserved_ref.discard",
@@ -194,6 +205,8 @@ export class PreservedRefs {
       const previous = this.board.getExternal(key);
       if (previous !== undefined && previous.inputHash !== hash)
         throw conflict("Another decision already claimed this exact preserved commit.");
+      if (previous?.result?.retired === true)
+        throw conflict("This discard was retired and can no longer be executed.");
       if (previous?.result?.discarded === true) {
         result = { discarded: true };
         return;
@@ -216,19 +229,23 @@ export class PreservedRefs {
       projectRepo(this.#requireOwner(issue, personId), action.repo);
       const ports = this.#requirePorts();
       const session = this.#session(issue, action.ref);
-      if (this.board.listSessions(issue.id).some((row) => row.writes && row.finalizedAt === null))
-        throw conflict("Wait for this issue's write sessions to finish first.");
-      const live = await ports.git.retained(projectId, action.ref);
-      const reconcile = live === null && previous?.result === null;
-      if ((!reconcile && live !== action.sha) || (recorded === undefined && !reconcile))
+      const live = await ports.git.retained(projectId, action.ref, { requireVault: true });
+      const reconcile = live === null && previous !== undefined;
+      const gitDeleted = previous?.result?.phase === "git_deleted";
+      if (
+        (!reconcile && live !== action.sha) ||
+        (recorded === undefined && !reconcile) ||
+        (gitDeleted && live !== null)
+      )
         throw conflict("The preserved Git ref moved or is no longer present.");
 
-      // Reconcile a crash after Git CAS but before the SQL commit. The durable
-      // claim was written only after verifying the exact ref; no alternate ref is tried.
-      if (live !== null) {
+      const guardWrites = () => {
+        if (this.board.listSessions(issue.id).some((row) => row.writes && row.finalizedAt === null))
+          throw conflict("Wait for this issue's write sessions to finish first.");
+      };
+      const checkWorkspace = async () => {
         const state = await ports.workspace.inspect(session.id);
-        const finish = this.board.getFinish(session.id);
-        const reset = finish?.plan?.resetHead;
+        const reset = this.board.getFinish(session.id)?.plan?.resetHead;
         if (
           state !== null &&
           (state.branch !== session.branch ||
@@ -238,27 +255,38 @@ export class PreservedRefs {
         ) {
           throw conflict("The recorded session workspace is no longer safe to remove.");
         }
+        return state;
+      };
+
+      // A durable claim precedes the exact CAS; an authoritative missing ref
+      // reconciles response loss. The deletion phase never attempts CAS again.
+      if (live !== null) {
+        guardWrites();
+        await checkWorkspace();
         projectRepo(this.#requireOwner(issue, personId), action.repo);
-        if ((await ports.git.retained(projectId, action.ref)) !== action.sha)
-          throw conflict("The preserved Git ref moved before cleanup.");
-        if (state !== null) {
-          await ports.workspace.discardPreparation(session.id);
-          if ((await ports.workspace.inspect(session.id)) !== null)
-            throw conflict("The runner did not verify removal of the recorded session workspace.");
-        }
-        // Only the Git operation is in this receipt's uncertainty window.
-        // A crash during workspace removal retries by inspecting the same session.
-        projectRepo(this.#requireOwner(issue, personId), action.repo);
-        if ((await ports.git.retained(projectId, action.ref)) !== action.sha)
-          throw conflict("The preserved Git ref moved before deletion.");
         this.board.claimExternal(key, hash);
         try {
           await ports.dropExpected(projectId, action.ref, action.sha);
         } catch (error) {
-          if (error instanceof ToolFailure && error.error.code === "conflict")
+          if (
+            previous === undefined &&
+            error instanceof ToolFailure &&
+            error.error.code === "conflict"
+          )
             this.board.releaseExternal(key);
           throw error;
         }
+      }
+
+      // Leave the journal pending until both cleanup and SQL recording settle.
+      // If the workspace is already absent, this is a DB-only retry and does
+      // not need to wait for a newly started write session.
+      this.board.finishExternal(key, { phase: "git_deleted" });
+      if ((await checkWorkspace()) !== null) {
+        guardWrites();
+        await ports.workspace.discardPreparation(session.id);
+        if ((await ports.workspace.inspect(session.id)) !== null)
+          throw conflict("The runner did not verify removal of the recorded session workspace.");
       }
       this.log.transaction(() => {
         const current = this.#retained(issue, action.ref);
@@ -280,6 +308,91 @@ export class PreservedRefs {
 
     if (result === undefined) throw conflict("Another cleanup or workspace preparation is active.");
     return result;
+  }
+
+  async retire(issue: IssueRow, personId: string, decisionId: string) {
+    this.#requireOwner(issue, personId);
+    let retired = false;
+    await this.board.withClosedRecovery(issue.id, async () => {
+      this.log.transaction(() => {
+        const { card, action } = this.#card(issue, decisionId);
+        const key = effectKey(
+          "preserved-ref-discard",
+          issue.projectId,
+          issue.id,
+          action.ref,
+          action.sha,
+        );
+        const hash = effectKey("approved-card", decisionId);
+        const previous = this.board.getExternal(key);
+        if (previous?.inputHash === hash && previous.result?.retired === true) {
+          retired = true;
+          return;
+        }
+        if (
+          card.status !== "answered" ||
+          card.answerTrust !== "principal" ||
+          card.answeredBy !== personId ||
+          card.chosen !== 1 ||
+          card.executedAt !== null ||
+          (previous !== undefined &&
+            (previous.inputHash !== hash || previous.result?.discarded === true))
+        )
+          throw conflict("Only an unfinished discard approved by the owner can be retired.");
+        const recorded = this.#retained(issue, action.ref);
+        if (recorded === undefined) this.board.recordUnpushed(issue.id, action.ref, action.sha);
+        this.board.claimExternal(key, hash);
+        this.board.finishExternal(key, { retired: true });
+        // Retain evidence as-listed; never touch Git or the workspace on retirement.
+        this.board.withdrawDecision(card.id);
+        this.board.recordExecution(
+          card.id,
+          {
+            ok: false,
+            outcome: "no_effect",
+            detail: {
+              reason: "preserved_discard_retired",
+              issueId: issue.id,
+              ref: action.ref,
+              sha: action.sha,
+            },
+          },
+          this.#meta(issue, personId),
+        );
+        this.board.unblockThreadWithoutOpenDecisions(card.threadId);
+        retired = true;
+      });
+    });
+    if (!retired) throw conflict("Another cleanup or workspace preparation is active.");
+    return { retired: true as const };
+  }
+
+  #openDecisionThread(issue: IssueRow, personId: string): ThreadId {
+    const id = this.ids.next("thr");
+    const title = `Preserved work: ${issue.title}`;
+    const goal = "Record the owner's local preserved work decisions.";
+    const meta = { ...this.#meta(issue, personId), threadId: id };
+    const actor = this.board.createActor({
+      kind: "orchestrator",
+      handle: `orchestrator-${id.slice(4).toLowerCase()}`,
+      displayName: "Orchestrator",
+    });
+    // A decision-only thread should not signal an autonomous thread.open wake.
+    const event = this.log.append({
+      ...meta,
+      type: "issue.decision_thread_opened",
+      payload: { issueId: issue.id, title, goal },
+    });
+    const thread = this.board.createThread({
+      id,
+      projectId: issue.projectId,
+      title,
+      goal,
+      orchestratorId: actor.id,
+      openEventId: event.id,
+    });
+    this.board.linkIssueDecisionThread(issue, thread, meta);
+    return id;
   }
 
   #retained(issue: IssueRow, ref: string) {

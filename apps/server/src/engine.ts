@@ -294,7 +294,7 @@ export class Engine {
               const remote = await hostCall(() =>
                 this.#repo.branchHead(projectRepo(project), branch),
               );
-              const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
+              const unpushedRefs = this.board.listWorkerCheckpoints(issue).map(({ ref }) => ref);
               return {
                 ...(remote === null ? {} : { resumeFrom: remote }),
                 ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),

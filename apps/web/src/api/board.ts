@@ -100,6 +100,7 @@ export interface PreservedRef {
     | "repository_mismatch"
     | "retained_without_publication";
   canDiscard: boolean;
+  retired?: true;
   decision: { id: string; status: "open" | "answered" } | null;
 }
 
@@ -183,6 +184,13 @@ export class BoardClient extends ApiClient {
   executePreservedRefDiscard(id: string, decisionId: string) {
     return this.request<{ discarded: true } | { discarded: false; alreadyCleared: true }>(
       `${issuePath(id)}/preserved-refs/decisions/${encodeURIComponent(decisionId)}/execute`,
+      {},
+    );
+  }
+
+  retirePreservedRefDiscard(id: string, decisionId: string) {
+    return this.request<{ retired: true }>(
+      `${issuePath(id)}/preserved-refs/decisions/${encodeURIComponent(decisionId)}/retire`,
       {},
     );
   }

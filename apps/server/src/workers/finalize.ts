@@ -364,7 +364,7 @@ export class WorkerFinalizer {
         signal?.throwIfAborted();
         const issue = eligible();
         if (issue === undefined) return;
-        if (board.hasPendingPreservedDiscard(issue.projectId, issueId, ref, sha)) continue;
+        if (board.preservedDiscardState(issue.projectId, issueId, ref, sha) !== "none") continue;
         await git.drop(issue.projectId, ref);
         // A confirmed deletion can settle beyond the local recovery budget,
         // but not after this Engine has released ownership of the board.
@@ -613,12 +613,12 @@ export class WorkerFinalizer {
         const current = await git.retained(target.project.id, retained.ref);
         control.signal?.throwIfAborted();
         if (
-          board.hasPendingPreservedDiscard(
+          board.preservedDiscardState(
             target.project.id,
             target.issue.id,
             retained.ref,
             retained.sha,
-          )
+          ) !== "none"
         )
           continue;
         const proof = plan.consumedProof ?? [];

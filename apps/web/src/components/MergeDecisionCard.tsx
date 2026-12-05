@@ -38,6 +38,8 @@ export function WorkspaceDecisionCard(props: Props) {
 function preservedDecisionStatus(decision: DecisionView): string {
   if (decision.execution?.detail.reason === "preserved_ref_already_cleared")
     return "The preserved work was already cleared; no discard was performed.";
+  if (decision.execution?.detail.reason === "preserved_discard_retired")
+    return "The discard was retired without deleting anything further.";
   if (decision.execution?.ok === true) return "The local copy was discarded.";
   if (decision.status === "open")
     return "Review this decision in the issue’s preserved work section.";

@@ -110,6 +110,18 @@ function PreservedEntry({
             </button>
           </section>
         ))}
+      {decision?.status === "answered" && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run(() => api.retirePreservedRefDiscard(issueId, decision.id))}
+        >
+          Retire discard without deleting anything
+        </button>
+      )}
+      {entry.retired && (
+        <p>Discard retired. Listed for manual recovery; local availability is unverified.</p>
+      )}
       {error && <p role="alert">{error}</p>}
     </li>
   );
