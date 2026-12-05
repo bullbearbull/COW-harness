@@ -126,7 +126,15 @@ it("reads bounded sequence-keyset pages chronologically without gaps or duplicat
 });
 
 it("checks ownership before the cursor, masks inaccessible threads, and rejects invalid scoped cursors", async () => {
-  const { thread, chat } = await openThread(s);
+  const { thread, chat, call } = await openThread(s);
+  const marker = s.engine.log.append({
+    projectId: s.projectId,
+    threadId: thread.id,
+    type: "thread.fixture_marker",
+    actor: call.agent,
+    trust: "relay",
+    payload: {},
+  });
   const outsider = s.engine.addPerson({ handle: "outside", displayName: "Outside" });
   const project = s.engine.createProject({ key: "OTHER", name: "Other", ownerId: outsider.id });
   const foreign = await openThread({ ...s, projectId: project.id, ownerId: outsider.id });
@@ -146,6 +154,7 @@ it("checks ownership before the cursor, masks inaccessible threads, and rejects 
     "?cursor=",
     "?cursor=a&cursor=b",
     historyPath(chat.id),
+    historyPath(marker.id),
     historyPath(foreign.thread.openEventId),
   ]) {
     const report = await get(thread.id, invalid);

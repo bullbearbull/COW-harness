@@ -14,7 +14,8 @@ interface Props {
   stale: boolean;
   revision: number;
   chatDisabled: boolean;
-  olderMessages?: { load: () => void; loading: boolean; error: string };
+  olderMessages?: { load: () => void; disabled: boolean; error: string };
+  onHostOutcomeRecording?: ((pending: boolean) => void) | undefined;
 }
 
 const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
@@ -51,6 +52,7 @@ export function ThreadView({
   revision,
   chatDisabled,
   olderMessages,
+  onHostOutcomeRecording,
 }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
@@ -98,13 +100,14 @@ export function ThreadView({
               revision={revision}
               stale={stale}
               onAccepted={reload}
+              onHostOutcomeRecording={onHostOutcomeRecording}
             />
           ))}
         </section>
       )}
       {detail.nextCursor !== undefined && olderMessages !== undefined && (
         <>
-          <button type="button" disabled={olderMessages.loading} onClick={olderMessages.load}>
+          <button type="button" disabled={olderMessages.disabled} onClick={olderMessages.load}>
             이전 메시지 보기
           </button>
           {olderMessages.error !== "" && <p role="alert">{olderMessages.error}</p>}
@@ -125,6 +128,7 @@ export function ThreadView({
                   revision={revision}
                   stale={stale}
                   onAccepted={reload}
+                  onHostOutcomeRecording={onHostOutcomeRecording}
                 />
               ) : (
                 <>

@@ -313,11 +313,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       const value = cursors[0];
       const cursor =
         cursors.length === 1 && value && value.length <= 2048 ? engine.log.get(value) : undefined;
-      // Like thread_read, event IDs are only valid within their own thread.
+      // Only a message event in this exact thread and project can bound history.
       if (
         cursor === undefined ||
         cursor.line.thread !== thread.id ||
-        cursor.line.project !== thread.projectId
+        cursor.line.project !== thread.projectId ||
+        !MESSAGE_TYPES.includes(cursor.line.type)
       )
         throw new ToolFailure("invalid_input", "The cursor is not a message of this thread.");
       beforeSeq = cursor.seq;
