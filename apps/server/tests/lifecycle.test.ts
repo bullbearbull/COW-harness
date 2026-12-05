@@ -1289,6 +1289,13 @@ describe("decision answer outbox", () => {
       "This idempotency key was used with a different decision choice.",
     );
     expect(f.next.log.list({ types: ["message.decision.answer"] })).toHaveLength(1);
+    expect(f.next.log.list({ types: ["memory.updated"] })).toHaveLength(1);
+    const ledger = f.next.board.readMemory(f.projectId, "decisions")?.content;
+    expect(String(ledger).split("\n")).toHaveLength(1);
+    expect(JSON.parse(String(ledger))).toMatchObject({
+      decisionId: f.id,
+      answerEventId: f.answer.id,
+    });
     const outsider = f.next.addPerson({ handle: "outsider", displayName: "Outside owner" });
     expect(() => f.next.answerDecision(f.id, outsider.id, 0, "durable-answer")).toThrow(
       "Only the project's owner can act in this project.",
@@ -1315,11 +1322,15 @@ describe("decision answer outbox", () => {
       "Fixture storage was unavailable.",
     );
     expect(f.engine.board.getDecision(cardId)?.status).toBe("open");
-    expect(f.engine.log.list({ types: ["message.decision.answer"] })).toHaveLength(0);
+    expect(
+      f.engine.log.list({ types: ["message.decision.answer", "memory.updated"] }),
+    ).toHaveLength(0);
+    expect(f.engine.board.listMemorySubjects(f.projectId)).toEqual([]);
     fail.mockRestore();
     f.engine.answerDecision(cardId, f.ownerId, 0, "durable-answer");
     await f.engine.idle();
     expect(f.engine.log.list({ types: ["message.decision.answer"] })).toHaveLength(1);
+    expect(f.engine.log.list({ types: ["memory.updated"] })).toHaveLength(1);
   });
 
   it("retires an unexecutable merge with an audit record without touching the host", async () => {

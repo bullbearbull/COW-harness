@@ -20,6 +20,7 @@ import {
 } from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
+import { appendDecisionMemory } from "./decision-memory.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
 import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
@@ -834,7 +835,8 @@ export class Engine {
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
       this.#requireAvailableTurn(thread.projectId, "orchestrator");
-      if (this.board.answerDecision(card.id, chosen, personId, "principal") === undefined) {
+      const answered = this.board.answerDecision(card.id, chosen, personId, "principal");
+      if (answered === undefined) {
         throw new ToolFailure("conflict", "The decision card already has an answer.");
       }
       const envelope = this.messages.post({
@@ -847,6 +849,7 @@ export class Engine {
         trust: "principal",
         replyTo: card.requestEventId,
       });
+      appendDecisionMemory(this.board, thread.projectId, answered, this.system.id, envelope.id);
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");
