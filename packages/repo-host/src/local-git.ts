@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
 import { MergeNoEffectError, PullOpenNoEffectError, RepoHostError } from "./errors.js";
@@ -197,6 +199,16 @@ function parseCommits(output: string): BranchComparison["commits"] {
   return commits;
 }
 
+function canonicalGitDirectory(directory: string): string {
+  try {
+    return realpathSync.native(directory);
+  } catch {
+    // The directory may not have been provisioned yet; Git will report that
+    // separately if used. Still detect duplicate normalized configured paths.
+    return resolve(directory);
+  }
+}
+
 export class LocalGitRepoHost implements RepoHost {
   private readonly paths: Readonly<Record<string, string>>;
   private readonly git: string;
@@ -239,6 +251,17 @@ export class LocalGitRepoHost implements RepoHost {
     }
     const path = this.paths[repo];
     if (!path) throw new RepoHostError("not_found", "The local repository was not found.");
+    const aliases = Object.entries(this.paths).filter(
+      ([name, directory]) => name !== repo && directory,
+    );
+    if (aliases.length > 0) {
+      const canonical = canonicalGitDirectory(path);
+      if (aliases.some(([, directory]) => canonicalGitDirectory(directory) === canonical))
+        throw new RepoHostError(
+          "invalid_input",
+          "Local repository names must use distinct Git directories.",
+        );
+    }
     return path;
   }
 

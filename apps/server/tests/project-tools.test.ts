@@ -398,6 +398,18 @@ describe("request_thread", () => {
     expect(s.board.listThreads(s.projectId)).toHaveLength(1);
   });
 
+  it("replays a request thread result without posting a second message", async () => {
+    const s = fixture();
+    const { call } = await openThread(s);
+    const input = { text: "Consider a follow-up.", idempotencyKey: "request-follow-up" };
+    const { messageId } = await ok(s, call, "request_thread", input);
+    expect(await ok(s, call, "request_thread", input)).toEqual({ messageId });
+    expect(
+      (await fails(s, call, "request_thread", { ...input, text: "A different request." })).code,
+    ).toBe("conflict");
+    expect(s.engine.log.list({ types: ["message.thread.request"] })).toHaveLength(1);
+  });
+
   it("rejects foreign citations, non-principal text, wrong layers, and protected text without waking", async () => {
     const coordinator = scriptedModel([]);
     const s = fixture({
