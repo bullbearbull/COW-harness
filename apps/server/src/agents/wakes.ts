@@ -213,12 +213,9 @@ export class WakeStore {
         .all();
       const ready: Wake[] = [];
       for (const { wake, projectId, threadId, triggerSeq, triggerType } of pending) {
-        if (!knownWakeTrigger(triggerType)) {
-          this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
-          continue;
-        }
         if (wake.state === "queued") {
-          ready.push(wake);
+          if (knownWakeTrigger(triggerType)) ready.push(wake);
+          else this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
           continue;
         }
         const sameTrigger = and(
@@ -243,6 +240,12 @@ export class WakeStore {
           .get()?.state;
         if (completed === "done" || completed === "failed") {
           this.finish(wake.agentId, wake.triggerId, wake.attempts, completed);
+          continue;
+        }
+        // The old runtime may have completed a now-unknown trigger. An
+        // exact durable completion settles it without restoring execution.
+        if (!knownWakeTrigger(triggerType)) {
+          this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
           continue;
         }
         const toolCall = this.db

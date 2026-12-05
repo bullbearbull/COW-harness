@@ -246,6 +246,89 @@ describe("durable routing", () => {
     );
   });
 
+  it("settles only durably completed unknown running wakes, without trying to rerun them", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const store = new WakeStore(engine.database.db, clock, {
+      log: engine.log,
+      systemActorId: engine.system.id,
+    });
+    function running() {
+      const event = engine.log.append({
+        projectId: project.id,
+        threadId: null,
+        actor: { kind: "human", id: owner.id },
+        trust: "principal",
+        type: "decision.future_running_wake",
+        payload: { text: "Unknown fixture body." },
+      });
+      engine.database.db
+        .insert(agentWake)
+        .values({
+          agentId: project.coordinatorId,
+          triggerId: event.id,
+          state: "running",
+          attempts: 1,
+          queuedAt: event.ts,
+          startedAt: event.ts,
+        })
+        .run();
+      return event;
+    }
+    const done = running();
+    const failed = running();
+    const unconfirmed = running();
+    store.recordCompletion(project.coordinatorId, done.id, 1, "done");
+    store.recordCompletion(project.coordinatorId, failed.id, 1, "failed");
+    // A different attempt or a principal's asserted outcome is not trusted.
+    store.recordCompletion(project.coordinatorId, unconfirmed.id, 2, "done");
+    engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      actor: { kind: "human", id: owner.id },
+      trust: "principal",
+      type: "agent.wake_completed",
+      causedBy: unconfirmed.id,
+      payload: { agentId: project.coordinatorId, attempts: 1, state: "done" },
+    });
+    await engine.close();
+    for (let boot = 0; boot < 2; boot++) {
+      const next = start();
+      await next.idle();
+      expect(rows(next)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            triggerId: done.id,
+            state: "done",
+            attempts: 1,
+            finishedAt: expect.any(String),
+          }),
+          expect.objectContaining({
+            triggerId: failed.id,
+            state: "failed",
+            attempts: 1,
+            finishedAt: expect.any(String),
+          }),
+          expect.objectContaining({
+            triggerId: unconfirmed.id,
+            state: "running",
+            attempts: 1,
+            finishedAt: null,
+          }),
+        ]),
+      );
+      expect(
+        next.log.list({ types: ["agent.wake_interrupted"] }).map(({ line }) => line.payload),
+      ).toEqual([
+        {
+          wakeId: `${project.coordinatorId}:${unconfirmed.id}`,
+          triggerType: "decision.future_running_wake",
+        },
+      ]);
+      expect(quiet.prompts).toHaveLength(0);
+      await next.close();
+    }
+  });
+
   it("rolls the trigger and its prepared wake back together, before scheduling either", async () => {
     const { engine, owner, project, quiet } = fixture();
     const unsubscribe = engine.log.subscribeBeforeCommit(({ line }) => {

@@ -11,9 +11,11 @@ import type {
   BoardSession,
   BoardTeam,
 } from "../src/api/board";
+import { ApiClient } from "../src/api/client";
 import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
+import { ReviewDiff } from "../src/components/ReviewDiff";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
 const issue: BoardIssue = {
@@ -1240,6 +1242,43 @@ describe("merge review from an issue", () => {
     await within(panel).findByText("Test suite: passed");
     return { user, panel };
   }
+
+  it("reloads review comments for the first and next concrete revision but not undefined to undefined", async () => {
+    const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token: "fixture" });
+    const comments = vi.spyOn(api, "getMergeLineComments").mockResolvedValue({
+      liveReview: "unavailable",
+      headSha: null,
+      baseSha: null,
+      nextCursor: null,
+      comments: [],
+    });
+    const initial = { api, decisionId: CARD, revision: 0, stale: false };
+    const { rerender } = render(<ReviewDiff {...initial} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      rerender(<ReviewDiff {...initial} />);
+    });
+    expect(comments).toHaveBeenCalledTimes(1);
+
+    const review: MergeReview = {
+      decisionId: CARD,
+      pinnedHeadSha: approvedHead,
+      currentHeadSha: approvedHead,
+      baseSha: baseHead,
+      headChanged: false,
+      mergeable: null,
+      checks: [],
+      files: [],
+      truncated: false,
+    };
+    rerender(<ReviewDiff {...initial} review={review} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(2));
+    rerender(<ReviewDiff {...initial} review={{ ...review, currentHeadSha: "f".repeat(40) }} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(3));
+    expect(comments.mock.calls.every(([id, before]) => id === CARD && before === undefined)).toBe(
+      true,
+    );
+  });
 
   it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {
     const server = fakeBoardServer();

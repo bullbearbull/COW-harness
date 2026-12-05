@@ -49,7 +49,7 @@ export function ReviewDiff({
   useEffect(() => {
     const prior = observedReview.current;
     observedReview.current = reviewKey;
-    if (prior !== undefined && prior !== reviewKey) latest.reload();
+    if (prior !== reviewKey) latest.reload();
   }, [reviewKey, latest.reload]);
   const [older, setOlder] = useState<DiffLineComment[]>([]);
   const [seenFirst, setSeenFirst] = useState<DiffLineComment[]>([]);

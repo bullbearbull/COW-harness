@@ -226,7 +226,8 @@ Older diff-comment pages use archived events only. The client classifies their
 revision against the latest first page and restarts paging when that page leaves a gap.
 
 A wake for an unknown trigger remains pending. The scheduler records one
-diagnostic per wake ID without loading the trigger content.
+diagnostic per wake ID without loading the trigger content. An existing verified
+completion record settles a running wake without executing it again.
 
 An owner can recheck a recorded not-merged result. Only host evidence of the
 approved revision corrects the decision; the retired approval is never retried.
