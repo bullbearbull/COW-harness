@@ -4,7 +4,7 @@ import {
   type DiffSide,
   unifiedDiffRows,
 } from "@cow-harness/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
 import type { ApiClient } from "../api/client";
 import {
@@ -31,11 +31,26 @@ function mergeCommentPages(...pages: DiffLineComment[][]): DiffLineComment[] {
 }
 
 export function useReviewLineComments(api: ApiClient, decisionId: string, revision: number) {
+  const committedRevision = useRef(revision);
+  const startedRevision = useRef(revision);
+  useLayoutEffect(() => {
+    committedRevision.current = revision;
+  }, [revision]);
+
   const load = useCallback(
-    (signal: AbortSignal) => api.getMergeLineComments(decisionId, undefined, signal),
+    async (signal: AbortSignal) => {
+      const requestedRevision = committedRevision.current;
+      startedRevision.current = requestedRevision;
+      const page = await api.getMergeLineComments(decisionId, undefined, signal);
+      return { page, revision: requestedRevision };
+    },
     [api, decisionId],
   );
-  return useBoardRead(load, revision);
+  const read = useBoardRead(load, revision);
+  // Invalidate the old page for approval before useBoardRead's effect queues its refresh.
+  // Tag the request at start, so an older in-flight response cannot validate a newer revision.
+  const settledRevision = read.error === undefined ? read.data?.revision : startedRevision.current;
+  return { ...read, data: read.data?.page, loading: read.loading || settledRevision !== revision };
 }
 
 export function visibleReview(review?: MergeReview, page?: MergeLineCommentPage) {

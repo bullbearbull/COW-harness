@@ -241,8 +241,8 @@ function MergeReviewPanel({
           setNeedsRead(true);
           return;
         }
-        // The comments hook retains the last page during refresh and on failure.
-        // A matching old page is not enough to send an approval.
+        // The comments hook keeps the last page for display but marks it pending
+        // from revision invalidation through any queued or in-flight refresh.
         const latest = currentComments.current;
         if (
           latest.loading ||

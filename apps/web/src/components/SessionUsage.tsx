@@ -19,10 +19,20 @@ function message(failure: unknown) {
 }
 
 type Page = BoardPage<SessionModelUsage, string>;
+type UsageClient = Pick<BoardClient, "listSessionUsage">;
+
+interface UsageRead {
+  abort: AbortController;
+  pending: boolean;
+  trailing: boolean;
+  visiblePages: number;
+  refresh: () => void;
+  settle: () => void;
+}
 
 // Like the activity pager, start refreshes at page one and follow only fresh
 // cursors. Keep the old complete window visible until its replacement arrives.
-async function readWindow(api: BoardClient, id: string, pages: number, signal: AbortSignal) {
+async function readWindow(api: UsageClient, id: string, pages: number, signal: AbortSignal) {
   const rows = new Map<string, SessionModelUsage>();
   const seen = new Set<string>();
   let nextCursor: string | null = null;
@@ -43,65 +53,86 @@ export function SessionUsage({
   id,
   revision,
 }: {
-  api: BoardClient;
+  api: UsageClient;
   id: string;
   revision: number;
 }) {
   const [page, setPage] = useState<Page>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
-  const [refresh, setRefresh] = useState(0);
-  const lifecycle = useRef<AbortController | null>(null);
-  const pending = useRef(false);
-  const visiblePages = useRef(1);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: revision and refresh intentionally refresh the visible page window
+  const lifecycle = useRef<UsageRead | null>(null);
+  // Keep a revision burst in a single lifecycle for this session. Changing
+  // sessions (or API clients) still invalidates every outstanding response.
   useEffect(() => {
     const abort = new AbortController();
-    lifecycle.current = abort;
-    pending.current = true;
-    setLoading(true);
-    setError(undefined);
-    readWindow(api, id, visiblePages.current, abort.signal).then(
-      (result) => {
+    const read: UsageRead = {
+      abort,
+      pending: false,
+      trailing: false,
+      visiblePages: 1,
+      refresh() {
         if (abort.signal.aborted) return;
-        pending.current = false;
-        setLoading(false);
-        setPage(result);
+        if (read.pending) {
+          read.trailing = true;
+          return;
+        }
+        read.pending = true;
+        setLoading(true);
+        setError(undefined);
+        void readWindow(api, id, read.visiblePages, abort.signal)
+          .then(
+            (result) => {
+              if (!abort.signal.aborted) setPage(result);
+            },
+            (failure: unknown) => {
+              if (!abort.signal.aborted) setError(message(failure));
+            },
+          )
+          .finally(read.settle);
       },
-      (failure: unknown) => {
+      settle() {
         if (abort.signal.aborted) return;
-        pending.current = false;
-        setLoading(false);
-        setError(message(failure));
+        read.pending = false;
+        if (read.trailing) {
+          read.trailing = false;
+          read.refresh();
+        } else setLoading(false);
       },
-    );
+    };
+    lifecycle.current = read;
+    setPage(undefined);
     return () => abort.abort();
-  }, [api, id, revision, refresh]);
+  }, [api, id]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh on initial read and every new window identity or revision
+  useEffect(() => {
+    lifecycle.current?.refresh();
+  }, [api, id, revision]);
+
   async function more() {
-    const abort = lifecycle.current;
-    if (abort === null || pending.current || page?.nextCursor == null) return;
-    pending.current = true;
+    const read = lifecycle.current;
+    if (read === null || read.abort.signal.aborted || read.pending || page?.nextCursor == null)
+      return;
+    const { signal } = read.abort;
+    read.pending = true;
     setLoading(true);
     setError(undefined);
     try {
-      const next = await api.listSessionUsage(id, page.nextCursor, abort.signal);
-      if (!abort.signal.aborted) {
+      const next = await api.listSessionUsage(id, page.nextCursor, signal);
+      if (!signal.aborted) {
         if (next.nextCursor === page.nextCursor)
           throw new Error("The server repeated a session usage cursor.");
-        visiblePages.current++;
+        read.visiblePages++;
         const rows = new Map([...page.rows, ...next.rows].map((row) => [row.id, row]));
         setPage({ rows: [...rows.values()], nextCursor: next.nextCursor });
       }
     } catch (failure) {
-      if (!abort.signal.aborted) setError(message(failure));
+      if (!signal.aborted) setError(message(failure));
     } finally {
-      if (!abort.signal.aborted) {
-        pending.current = false;
-        setLoading(false);
-      }
+      read.settle();
     }
   }
-  const read = { data: page, loading, error, reload: () => setRefresh(refresh + 1), more };
+  const read = { data: page, loading, error, reload: () => lifecycle.current?.refresh(), more };
   const rows = read.data?.rows;
   const partial = read.data?.nextCursor != null;
   const totals = rows?.reduce(
