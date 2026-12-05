@@ -15,7 +15,9 @@ import { z } from "zod";
 import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
+import { browserSecurityHeaders } from "../security-headers.js";
 import { ToolFailure } from "../tools/errors.js";
+import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
@@ -59,6 +61,15 @@ const ModelGroupBody = z.strictObject({
 });
 const ProviderAccountBody = z.strictObject({ balanceSource: z.enum(["provider_api", "counted"]) });
 const PAGE = 500;
+// Keep synchronous secret detection on short error messages only.
+const MAX_HTTP_ERROR_BYTES = 2 * 1024;
+const OMITTED_HTTP_ERROR = "Error details were omitted.";
+
+function auditErrorMessage(message: string): string {
+  if (message.length > MAX_HTTP_ERROR_BYTES || Buffer.byteLength(message) > MAX_HTTP_ERROR_BYTES)
+    return OMITTED_HTTP_ERROR;
+  return maskValue(message);
+}
 
 export type ApiEnv = { Variables: { personId: string } };
 
@@ -75,13 +86,25 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.onError((error, c) => {
     if (error instanceof ToolFailure)
-      return c.json({ error: error.error }, STATUS[error.error.code]);
+      return c.json(
+        { error: { ...error.error, message: auditErrorMessage(error.error.message) } },
+        STATUS[error.error.code],
+      );
     if (error instanceof HTTPException) return error.getResponse();
-    console.error("api request failed", error);
+    // Keep exception objects, stacks and attached context out of diagnostics.
+    console.error(
+      "api request failed",
+      auditErrorMessage(error instanceof Error ? error.message : ""),
+    );
     return c.json(
       { error: { code: "upstream", message: "The engine failed.", retryable: false } },
       500,
     );
+  });
+
+  app.use("*", async (c, next) => {
+    await next();
+    for (const [name, value] of Object.entries(browserSecurityHeaders)) c.header(name, value);
   });
 
   app.get("/api/health", (c) => c.json({ ok: true, ...options.serviceHealth?.() }, 200));
