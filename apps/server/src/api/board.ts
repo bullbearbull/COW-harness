@@ -64,7 +64,7 @@ const LinkInput = z.strictObject({
 });
 const LinkStateInput = z.strictObject({ externalState: ExternalState });
 function withoutPullCheck(state: Record<string, unknown> | null | undefined) {
-  if (state == null) return state ?? null;
+  if (state == null) return state;
   const { checkedAt: _reserved, ...rest } = state;
   return rest;
 }
@@ -511,7 +511,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   app.get("/api/issues/:issueId/links", (c) => {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const { rows: links, nextCursor } = board.pageLinks(issue.id, storedPage(c));
-    const refreshable = refreshablePullLinkIds(board, issue, project);
+    const refreshable = refreshablePullLinkIds(board, issue, project, links);
     return c.json({
       links: links.map((link) => ({
         ...link,
@@ -534,11 +534,12 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const input = await body(c, LinkInput);
     const { link, exists } = engine.log.transaction(() => {
       const exists = board.hasLink(issue.id, input.url);
+      const externalState = withoutPullCheck(input.externalState);
       const link = board.upsertLink(
         issue.id,
         {
           ...input,
-          externalState: withoutPullCheck(input.externalState),
+          ...(externalState === undefined ? {} : { externalState }),
         },
         meta(c, issue.threadId),
       );

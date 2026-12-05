@@ -1,5 +1,5 @@
 import { GitSha } from "@cow-harness/protocol";
-import type { Board, ChangeMeta, IssuePullRow, IssueRow, ProjectRow } from "../board.js";
+import type { Board, ChangeMeta, IssuePullRow, IssueRow, LinkRow, ProjectRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { RepoHost } from "../ports.js";
@@ -70,19 +70,34 @@ function issuePullRefreshScope(
 function activePulls(board: Board, issueId: string, repo: string) {
   // Handle only repository-backed associations, never parse or follow a
   // user-supplied board URL. Removed/replaced mirrors are not resurrected.
-  const visible = new Map(board.listLinks(issueId).map((link) => [link.url, link]));
-  return board.listIssuePulls(issueId).flatMap((pull) => {
-    const link = visible.get(pull.url);
-    return pull.repo === repo && link?.kind === "pull_request" && link.relation === pull.relation
-      ? [{ pull, link }]
-      : [];
+  return board.listIssuePulls(issueId, repo).flatMap((pull) => {
+    const link = board.findIssueLink(issueId, pull.url);
+    return link?.kind === "pull_request" && link.relation === pull.relation ? [{ pull, link }] : [];
   });
 }
 
-export function refreshablePullLinkIds(board: Board, issue: IssueRow, project: ProjectRow) {
+export function refreshablePullLinkIds(
+  board: Board,
+  issue: IssueRow,
+  project: ProjectRow,
+  page: readonly LinkRow[],
+) {
   const repo = projectSettings(project).repo;
+  if (repo === undefined) return new Set<string>();
+  const candidates = page.filter(
+    (link) => link.kind === "pull_request" && link.relation !== "links",
+  );
+  const pulls = new Map(
+    board
+      .listIssuePulls(
+        issue.id,
+        repo,
+        candidates.map((link) => link.url),
+      )
+      .map((pull) => [pull.url, pull.relation]),
+  );
   return new Set(
-    repo === undefined ? [] : activePulls(board, issue.id, repo).map(({ link }) => link.id),
+    candidates.filter((link) => pulls.get(link.url) === link.relation).map(({ id }) => id),
   );
 }
 
@@ -104,6 +119,7 @@ export function createIssuePullRefresh({
   requireMember: (projectId: string, personId: string) => ProjectRow;
 }) {
   const flights = new Map<string, Promise<{ checkedAt: string | null }>>();
+  const successes = new Map<string, { scope: string; at: number; checkedAt: string }>();
 
   return async (projectId: string, issueId: string, personId: string) => {
     const scope = () =>
@@ -118,14 +134,16 @@ export function createIssuePullRefresh({
     let flight = flights.get(issueId);
     if (flight === undefined) {
       const snapshot = JSON.stringify(started);
-      const dates = started.map(({ link }) => {
-        const at = link.externalState?.checkedAt;
-        return typeof at === "string" ? Date.parse(at) : Number.NaN;
-      });
-      const oldest = Math.min(...dates);
-      const since = clock.now() - oldest;
-      if (since >= 0 && since < REFRESH_COOLDOWN_MS)
-        return { checkedAt: new Date(oldest).toISOString() };
+      const identity = JSON.stringify([
+        repo,
+        settings.baseBranch,
+        started.map(({ pull, link }) => [pull.pr, link.id, pull.relation]),
+      ]);
+      const now = clock.now();
+      for (const [key, entry] of successes)
+        if (now < entry.at || now - entry.at >= REFRESH_COOLDOWN_MS) successes.delete(key);
+      const previous = successes.get(issueId);
+      if (previous?.scope === identity) return { checkedAt: previous.checkedAt };
 
       const run = async () => {
         const statuses: HostStatus[] = [];
@@ -150,7 +168,7 @@ export function createIssuePullRefresh({
             true,
           );
         }
-        return log.transaction(() => {
+        const result = log.transaction(() => {
           const current = scope();
           const currentSettings = projectSettings(current.project);
           if (
@@ -166,9 +184,19 @@ export function createIssuePullRefresh({
             trust: "principal",
             threadId: current.issue.threadId,
           };
-          for (const [index, { pull }] of started.entries()) {
+          const batch = started.map(({ pull }, index) => {
             const evidence = statuses[index];
             if (evidence === undefined) throw stale();
+            const closesMerged =
+              pull.relation === "closes" &&
+              evidence.state === "merged" &&
+              pairedPullHead(host, repo, current.issue, evidence);
+            return { pull, evidence, closesMerged };
+          });
+          // A paired merged closes PR takes precedence over any Review move
+          // from another PR. The shared status revision check still applies.
+          batch.sort((a, b) => Number(b.closesMerged) - Number(a.closesMerged));
+          for (const { pull, evidence } of batch) {
             // An earlier PR in the batch can update the issue. Re-read before
             // every application instead of reusing its prior status.
             const issue = board.getIssue(issueId);
@@ -177,6 +205,8 @@ export function createIssuePullRefresh({
           }
           return { checkedAt };
         });
+        successes.set(issueId, { scope: identity, at: clock.now(), checkedAt: result.checkedAt });
+        return result;
       };
       flight = run().finally(() => flights.delete(issueId));
       flights.set(issueId, flight);

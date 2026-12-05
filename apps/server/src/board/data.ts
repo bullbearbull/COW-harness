@@ -750,14 +750,22 @@ export abstract class BoardData {
     return { rows, nextCursor: items.length > limit ? (rows.at(-1)?.id ?? null) : null };
   }
 
-  upsertLink(issueId: string, input: NewLink, meta?: ChangeMeta): LinkRow {
+  upsertLink(issueId: string, input: NewLink, meta?: ChangeMeta, checkedAt?: string): LinkRow {
     return this.dataLog.transaction(() => {
       const issue = this.requireIssue(issueId);
       const now = this.dataClock.iso();
+      const externalState = this.linkExternalState(undefined, input.externalState, checkedAt);
+      const keepStoredCheck = sql`CASE
+        WHEN json_type(${t.link.externalState}, '$.checkedAt') = 'text'
+          THEN json_set(${JSON.stringify(externalState ?? {})}, '$.checkedAt',
+            json_extract(${t.link.externalState}, '$.checkedAt'))
+        ELSE ${externalState === null ? null : JSON.stringify(externalState)}
+        END`;
       const row = this.dataDb
         .insert(t.link)
         .values({
           ...input,
+          externalState,
           issueId,
           id: this.dataIds.next("lnk"),
           createdAt: now,
@@ -768,7 +776,11 @@ export abstract class BoardData {
           set: {
             kind: input.kind,
             relation: input.relation,
-            externalState: input.externalState,
+            ...(input.externalState === undefined && checkedAt === undefined
+              ? {}
+              : {
+                  externalState: checkedAt === undefined ? keepStoredCheck : externalState,
+                }),
             updatedAt: now,
           },
         })
@@ -784,6 +796,14 @@ export abstract class BoardData {
     });
   }
 
+  findIssueLink(issueId: string, url: string): LinkRow | undefined {
+    return this.dataDb
+      .select()
+      .from(t.link)
+      .where(and(eq(t.link.issueId, issueId), eq(t.link.url, url)))
+      .get();
+  }
+
   hasLink(issueId: string, url: string): boolean {
     return (
       this.dataDb
@@ -792,6 +812,19 @@ export abstract class BoardData {
         .where(and(eq(t.link.issueId, issueId), eq(t.link.url, url)))
         .get() !== undefined
     );
+  }
+
+  private linkExternalState(
+    previous: LinkRow | undefined,
+    requested: NewLink["externalState"],
+    checkedAt?: string,
+  ): LinkRow["externalState"] {
+    if (requested === undefined && checkedAt === undefined) return previous?.externalState ?? null;
+    const { checkedAt: _untrusted, ...next } = requested ?? {};
+    const lastCheck = checkedAt ?? previous?.externalState?.checkedAt;
+    // An explicit null clears caller-managed state, never the server timestamp.
+    if (typeof lastCheck === "string") return { ...next, checkedAt: lastCheck };
+    return requested == null ? null : next;
   }
 
   getLink(id: string): LinkRow | undefined {
@@ -806,7 +839,10 @@ export abstract class BoardData {
     return this.dataLog.transaction(() => {
       const row = this.dataDb
         .update(t.link)
-        .set({ externalState, updatedAt: this.dataClock.iso() })
+        .set({
+          externalState: this.linkExternalState(this.getLink(linkId), externalState),
+          updatedAt: this.dataClock.iso(),
+        })
         .where(eq(t.link.id, linkId))
         .returning()
         .get();
@@ -862,6 +898,11 @@ export abstract class BoardData {
     this.dataLog.transaction(() => {
       const row = this.dataDb.delete(t.link).where(eq(t.link.id, linkId)).returning().get();
       if (!row) throw notFound("The link");
+      // A human link later added at the same URL does not revive this relation.
+      this.dataDb
+        .delete(t.issuePull)
+        .where(and(eq(t.issuePull.issueId, row.issueId), eq(t.issuePull.url, row.url)))
+        .run();
       const issue = this.requireIssue(row.issueId);
       this.notify(
         issue.projectId,
