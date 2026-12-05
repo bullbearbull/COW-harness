@@ -4,6 +4,7 @@ import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import { isGeneration } from "./generation.js";
+import { isSessionId } from "./session-id.js";
 
 export interface TrackedProcess {
   pid: number;
@@ -26,8 +27,7 @@ function validIntent(value: unknown): value is StartIntent {
   return (
     Object.keys(item).length === 4 &&
     isGeneration(item.id) &&
-    typeof item.session === "string" &&
-    SESSION.test(item.session) &&
+    isSessionId(item.session) &&
     typeof item.issue === "string" &&
     ISSUE.test(item.issue) &&
     (item.generation === null || isGeneration(item.generation))
@@ -45,7 +45,6 @@ class JournalWriteError extends RunnerError {
 
 const JOURNAL_LIMIT = 4 * 1024 * 1024;
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
-const SESSION = /^ses_[0-9A-Za-z_]{1,128}$/u;
 
 function validEntry(value: unknown): value is TrackedProcess {
   if (value === null || typeof value !== "object") return false;
@@ -57,8 +56,7 @@ function validEntry(value: unknown): value is TrackedProcess {
     row.pid > 1 &&
     typeof row.start === "string" &&
     /^\d{1,24}$/u.test(row.start) &&
-    typeof row.session === "string" &&
-    SESSION.test(row.session) &&
+    isSessionId(row.session) &&
     typeof row.issue === "string" &&
     ISSUE.test(row.issue) &&
     (row.generation === null || isGeneration(row.generation))

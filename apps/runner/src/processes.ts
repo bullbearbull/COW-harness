@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside } from "./paths.js";
+import { checkSessionId } from "./session-id.js";
 import { type IdentityState, TrackedProcessJournal } from "./tracked-processes.js";
 
 export interface LinuxProcess {
@@ -519,12 +520,6 @@ function traceDescendants(
     }
   }
   return descendants;
-}
-
-export function checkSessionId(sessionId: string): void {
-  if (!sessionId.trim() || sessionId.includes("\0")) {
-    throw new RunnerError("invalid_input", "The session ID is invalid.");
-  }
 }
 
 export class ProcessTracker {

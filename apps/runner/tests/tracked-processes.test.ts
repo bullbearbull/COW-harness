@@ -45,13 +45,18 @@ async function fixture() {
     start: "4001",
   };
   let survivingMember: LinuxProcess | undefined;
+  let secondLeader: LinuxProcess | undefined;
   const deliver = vi.fn(() => false);
   let unknown = false;
   let exitOnMarker = false;
   let unmarkedOutside = false;
   const inspection = {
     table: async () =>
-      new Map([live, survivingMember].flatMap((item) => (item ? [[item.pid, item] as const] : []))),
+      new Map(
+        [live, survivingMember, secondLeader].flatMap((item) =>
+          item ? [[item.pid, item] as const] : [],
+        ),
+      ),
     readEnvironment: async () => {
       if (unmarkedOutside) return "";
       if (exitOnMarker) {
@@ -67,7 +72,9 @@ async function fixture() {
     readUid: async () => process.geteuid?.() ?? 1000,
     readIdentity: async (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
-      const item = [live, survivingMember].find((candidate) => candidate?.pid === pid);
+      const item = [live, survivingMember, secondLeader].find(
+        (candidate) => candidate?.pid === pid,
+      );
       if (!item) throw Object.assign(new Error("fixture"), { code: "ENOENT" });
       return item;
     },
@@ -76,7 +83,7 @@ async function fixture() {
     signal: deliver,
     readIdentity: (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
-      return [live, survivingMember].find((candidate) => candidate?.pid === pid);
+      return [live, survivingMember, secondLeader].find((candidate) => candidate?.pid === pid);
     },
   };
   const journal = path.join(root, ".runner-processes", "tracked.json");
@@ -96,6 +103,10 @@ async function fixture() {
     leaveMember(outside = false) {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
+    },
+    keepSecondGroup() {
+      secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
+      return secondLeader;
     },
     session,
     warn,
@@ -240,10 +251,22 @@ it.runIf(process.platform === "linux")(
   "removes only the matching durable row on confirmed close",
   async () => {
     const f = await fixture();
-    const child = await f.register();
+    const tracker = f.tracker();
+    const child = await f.register(tracker);
+    const second = f.keepSecondGroup();
+    const registration = tracker.track(f.session, second.pid);
+    if (registration === undefined) throw new Error("Fixture registration is missing.");
+    await registration.saved;
+    const initial = JSON.parse(await readFile(f.journal, "utf8")).entries;
+    expect(initial).toHaveLength(2);
+    expect(initial).toContainEqual(
+      expect.objectContaining({ pid: second.pid, start: second.start, session: f.session }),
+    );
     f.vanished();
     await child.closed();
-    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual(
+      initial.filter((row: { pid: number }) => row.pid === second.pid),
+    );
   },
 );
 

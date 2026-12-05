@@ -2,13 +2,8 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside, resolveWorkspacePath, withWorkspaceDirectory } from "./paths.js";
-import {
-  checkSessionId,
-  currentStat,
-  type ProcessTracker,
-  stillRunning,
-  workspaceKey,
-} from "./processes.js";
+import { currentStat, type ProcessTracker, stillRunning, workspaceKey } from "./processes.js";
+import { checkSessionId } from "./session-id.js";
 
 export interface CommandRule {
   program: string;

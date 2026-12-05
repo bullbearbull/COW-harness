@@ -1,8 +1,9 @@
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { observedCommandExit, verifyLinuxChildCwd } from "../src/commands.js";
+import { observedCommandExit, startCommand, verifyLinuxChildCwd } from "../src/commands.js";
 import { ProcessTracker, runCommand } from "../src/index.js";
+import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { temp } from "./fixture.js";
 
 async function context() {
@@ -92,18 +93,61 @@ it("returns a timed-out result rather than throwing", async () => {
   expect((await ctx.tracker.stopAll(ctx.sessionId, ctx.worktree)).stopped).toBe(0);
 });
 
-it("rejects an empty session before requesting command admission", async () => {
+it("rejects invalid session IDs before requesting command admission", async () => {
   const ctx = await context();
-  const start = vi.spyOn(ctx.tracker, "commandAdmission");
-  await expect(
-    runCommand(
-      { ...ctx, sessionId: "" },
-      { allow: [{ program: "node" }] },
-      { argv: ["node", "--version"] },
-    ),
-  ).rejects.toMatchObject({ error: { code: "invalid_input" } });
-  expect(start).not.toHaveBeenCalled();
+  const admit = vi.spyOn(ctx.tracker, "commandAdmission");
+  for (const sessionId of ["", " \t", "bad\0id", "\ud800", "가".repeat(2731)]) {
+    await expect(
+      runCommand(
+        { ...ctx, sessionId },
+        { allow: [{ program: "node" }] },
+        { argv: ["node", "--version"] },
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "invalid_input", message: expect.stringContaining("session ID") },
+    });
+  }
+  expect(admit).not.toHaveBeenCalled();
 });
+
+it.runIf(process.platform === "linux").each(["session-local", 'legacy/../값\next="owner"'])(
+  "launches and restores a durable command with an opaque session ID %j",
+  async (sessionId) => {
+    const { root, home } = await temp();
+    const journal = new TrackedProcessJournal(root);
+    const worktree = journal.workspace("iss_commands");
+    await mkdir(worktree, { recursive: true });
+    const tracker = ProcessTracker.durable(root);
+    // The child stays live until the test finishes reading its durable identity.
+    const command = await startCommand(
+      { sessionId, tracker, worktree, home },
+      { allow: [{ program: "node" }] },
+      {
+        argv: [
+          "node",
+          "-e",
+          "const { existsSync } = require('node:fs'); const check = setInterval(() => { if (existsSync('release')) { clearInterval(check); process.stdout.write(process.env.COW_SESSION); } }, 10);",
+        ],
+        timeoutMs: 3000,
+      },
+    );
+    try {
+      const restarted = ProcessTracker.durable(root);
+      await restarted.ready;
+      expect(await restarted.alive(sessionId, worktree)).toHaveLength(1);
+      await expect(journal.restore(() => "live")).resolves.toEqual([
+        expect.objectContaining({ session: sessionId, issue: "iss_commands" }),
+      ]);
+    } finally {
+      await writeFile(path.join(worktree, "release"), "");
+      await expect(command.completion).resolves.toMatchObject({ stdout: sessionId, exitCode: 0 });
+      await vi.waitFor(async () => {
+        const saved = await readFile(path.join(root, ".runner-processes", "tracked.json"), "utf8");
+        expect(JSON.parse(saved).entries).toEqual([]);
+      });
+    }
+  },
+);
 
 it("uses the verified launch directory for an ordinary subdirectory command", async () => {
   const ctx = await context();
