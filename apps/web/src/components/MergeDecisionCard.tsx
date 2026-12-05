@@ -154,9 +154,11 @@ function MergeReviewPanel({
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
   const displayedReview = useRef(approvalReview);
+  const currentComments = useRef(comments);
   useLayoutEffect(() => {
     displayedReview.current = approvalReview;
-  }, [approvalReview]);
+    currentComments.current = comments;
+  });
   const pending = useRef(false);
   const readController = useRef<AbortController | null>(null);
   useEffect(() => () => readController.current?.abort(), []);
@@ -237,6 +239,17 @@ function MergeReviewPanel({
           fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
         ) {
           setNeedsRead(true);
+          return;
+        }
+        // The comments hook retains the last page during refresh and on failure.
+        // A matching old page is not enough to send an approval.
+        const latest = currentComments.current;
+        if (
+          latest.loading ||
+          latest.error !== undefined ||
+          visibleReview(fresh, latest.data) === undefined
+        ) {
+          setError("The diff comments could not be verified. No answer was sent.");
           return;
         }
       }
