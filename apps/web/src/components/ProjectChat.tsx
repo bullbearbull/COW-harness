@@ -33,10 +33,14 @@ export function ProjectChat({ messages, api, chatDisabled }: Props) {
           </li>
         ))}
       </ol>
+      {chatDisabled && (
+        <p role="note">New messages cannot be sent while the Coordinator is unavailable.</p>
+      )}
       <MessageForm
         label="Project message"
         disabled={chatDisabled}
         useSubmissionKey
+        allowUnconfirmedRetry
         onSend={async (text, key) => {
           const receipt = await api.postChat(text, key);
           if (!EventId.safeParse(receipt?.messageId).success)

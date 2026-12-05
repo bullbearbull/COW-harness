@@ -1,5 +1,5 @@
 import { type MessageEnvelope, PROTOCOL_SCHEMA_VERSION } from "@cow-harness/protocol";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -153,6 +153,10 @@ function fakeServer(status: DecisionView["status"] = "open") {
       overrides.set(path, pending);
     },
     closeStream: () => stream?.close(),
+    assignmentChanged: () => {
+      const line = { ...chatEvent(6, ""), type: "model.assignment", payload: {} };
+      stream?.enqueue(new TextEncoder().encode(streamEntry(line)));
+    },
     finishAnswer: () => resolveAnswer?.(),
     chat: (text: string) => {
       const chunk = new TextEncoder().encode(streamEntry(chatEvent(5, text)));
@@ -798,6 +802,69 @@ it("reuses the key only when retrying an unconfirmed project message", async () 
   expect(keys[2]).toMatch(/^[0-9a-f-]{36}$/i);
   expect(keys[2]).not.toBe(keys[0]);
 });
+
+it.each([true, false])(
+  "only retries the existing project chat key when Coordinator becomes unavailable (receipt accepted: %s)",
+  async (accepted) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    const stored = new Map<string, { messageId: string }>();
+    server.reply(CHAT_PATH, async () => {
+      const request = server.fetchImpl.mock.lastCall?.[1];
+      const key = new Headers(request?.headers).get("Idempotency-Key");
+      if (!key) throw new Error("Missing fixture submission key.");
+      stored.set(key, { messageId: eventId(7) });
+      throw new TypeError("Network unavailable");
+    });
+    const retry = deferredResponse();
+    server.reply(CHAT_PATH, () => retry.pending);
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = userEvent.setup();
+    const message = await screen.findByLabelText<HTMLTextAreaElement>("Project message");
+    await user.type(message, "Exact unconfirmed draft");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText(/Delivery could not be confirmed/)).toBeTruthy();
+    server.reply(`/api/setup/status?projectId=${PROJECT}`, async () =>
+      Response.json({
+        ...COMPLETE_SETUP,
+        chatReady: { coordinator: false, orchestrator: true },
+      }),
+    );
+    await act(async () => server.assignmentChanged());
+    await screen.findByText(/모델이 준비되지 않은 채팅은 사용할 수 없습니다/);
+    expect(
+      screen.getByText("New messages cannot be sent while the Coordinator is unavailable."),
+    ).toBeTruthy();
+    const form = message.form;
+    if (!form) throw new Error("Missing chat form.");
+    expect(message.disabled).toBe(true);
+    const resend = screen.getByRole<HTMLButtonElement>("button", { name: "Send again" });
+    expect(resend.disabled).toBe(false);
+    await user.click(resend);
+    fireEvent.submit(form);
+    const requests = server.fetchImpl.mock.calls.filter(([path]) => path === CHAT_PATH);
+    expect(requests).toHaveLength(2);
+    const retryRequest = requests[1]?.[1];
+    expect(retryRequest?.body).toBe(requests[0]?.[1]?.body);
+    const retryKey = new Headers(retryRequest?.headers).get("Idempotency-Key");
+    expect(retryKey).toBe(new Headers(requests[0]?.[1]?.headers).get("Idempotency-Key"));
+    const existingReceipt = retryKey === null ? undefined : stored.get(retryKey);
+    expect(existingReceipt).toBeDefined();
+    expect(stored.size).toBe(1);
+    await act(async () =>
+      retry.release(
+        accepted
+          ? Response.json(existingReceipt, { status: 201 })
+          : Response.json({ error: { message: "Retry was refused." } }, { status: 409 }),
+      ),
+    );
+    await waitFor(() => expect(message.value).toBe(accepted ? "" : "Exact unconfirmed draft"));
+    if (!accepted) expect(screen.getByText("Retry was refused.")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(count(server, CHAT_PATH)).toBe(2);
+  },
+);
 
 it("uses a rejection error instead of an unknown outcome for a refused message", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
