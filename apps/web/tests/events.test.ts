@@ -292,6 +292,48 @@ it("reopens once without a lost cursor and does not reapply previously delivered
   controller.abort();
 });
 
+it("retains exactly the last 5,000 applied IDs for cursor-free replay", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onEvent = vi.fn<(line: EventLogLine) => void>();
+  const encoder = new TextEncoder();
+  const numberedEvent = (n: number, message: string): EventLogLine => {
+    const fixture = chatEvent(1, message);
+    const id = `evt_01JF3Q2A4B5C6D7E8F9G0H${String(n).padStart(4, "0")}`;
+    return { ...fixture, id, payload: { ...(fixture.payload as object), id } };
+  };
+  const initial = Array.from({ length: 5_001 }, (_, i) => numberedEvent(i + 1, "Initial"));
+  const replayed = [numberedEvent(2, "Oldest retained"), numberedEvent(5_001, "Newest retained")];
+  const evicted = numberedEvent(1, "Beyond the replay window");
+  const fresh = numberedEvent(5_002, "Fresh");
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response(encoder.encode(initial.map(streamEntry).join(""))))
+    .mockResolvedValueOnce(invalidResume())
+    .mockResolvedValueOnce(
+      response(encoder.encode([evicted, ...replayed, fresh].map(streamEntry).join(""))),
+    );
+
+  openEventStream({
+    connection,
+    signal: controller.signal,
+    onEvent,
+    fetchImpl,
+    retryDelaysMs: [100],
+  });
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onEvent).toHaveBeenCalledTimes(5_001);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchImpl).toHaveBeenCalledTimes(3);
+  expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(
+    initial.at(-1)?.id,
+  );
+  expect(new Headers(fetchImpl.mock.calls[2]?.[1]?.headers).has("Last-Event-ID")).toBe(false);
+  expect(onEvent.mock.calls.slice(5_001)).toEqual([[evicted], [fresh]]);
+  controller.abort();
+});
+
 it.each([400, 503, "network"] as const)(
   "closes if the one cursor-free recovery attempt fails (%s)",
   async (failure) => {

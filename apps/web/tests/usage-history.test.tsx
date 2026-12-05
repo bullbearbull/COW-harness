@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiError } from "../src/api/client";
@@ -153,4 +153,226 @@ it("does not present source-less legacy errors as non-model results", async () =
   expect(await screen.findByText("Legacy model event.")).toBeTruthy();
   expect(screen.getByRole("cell", { name: "Model provider" })).toBeTruthy();
   expect(screen.queryByText(/does not support filtering/)).toBeNull();
+});
+
+function deferredUsageRead<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const historyFixture = (period: UsagePeriod, model: string) => ({
+  ...period,
+  truncated: false,
+  rows: [
+    {
+      model,
+      provider: "Fixture",
+      calls: 1,
+      inputTokens: 2,
+      outputTokens: 3,
+      costUsd: null,
+      errors: 0,
+    },
+  ],
+});
+
+const errorFixture = (
+  period: UsagePeriod,
+  message: string,
+  nextCursor: string | null = null,
+  source: UsageErrorSource = "model",
+) => ({
+  ...period,
+  errors: [{ ts: period.from, source, model: null, provider: null, code: "timeout", message }],
+  nextCursor,
+});
+
+async function expireUsageRead() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(15_000);
+  });
+}
+
+it("times out historical totals, retries only totals, and ignores the late result", async () => {
+  vi.useFakeTimers();
+  try {
+    const held = deferredUsageRead<ReturnType<typeof historyFixture>>();
+    const api = {
+      usageHistory: vi
+        .fn(async (period: UsagePeriod, _signal?: AbortSignal) =>
+          historyFixture(period, "Retry totals"),
+        )
+        .mockImplementationOnce(() => held.promise),
+      usageErrors: vi.fn(async (period: UsagePeriod) => errorFixture(period, "Visible error")),
+    };
+    await act(async () => {
+      render(<UsageHistory api={api} />);
+    });
+    expect(screen.getByText("Visible error")).toBeTruthy();
+    await expireUsageRead();
+    expect(api.usageHistory.mock.calls[0]?.[1]?.aborted).toBe(true);
+    expect(screen.queryByText("Loading usage history…")).toBeNull();
+    expect(screen.getByText("Visible error")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry usage history" }));
+    });
+    expect(screen.getByText("Retry totals")).toBeTruthy();
+    const period = api.usageHistory.mock.lastCall?.[0];
+    if (!period) throw new Error("Retry period missing.");
+    await act(async () => {
+      held.resolve(historyFixture(period, "Late totals"));
+    });
+    expect(screen.queryByText("Late totals")).toBeNull();
+    expect(api.usageHistory).toHaveBeenCalledTimes(2);
+    expect(api.usageErrors).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("times out a first error page, keeps summaries and never mixes results from the old filter", async () => {
+  vi.useFakeTimers();
+  try {
+    const held = deferredUsageRead<ReturnType<typeof errorFixture>>();
+    const api = {
+      usageHistory: vi.fn(async (period: UsagePeriod) => historyFixture(period, "Visible totals")),
+      usageErrors: vi.fn(
+        async (
+          period: UsagePeriod,
+          _cursor?: string,
+          _signal?: AbortSignal,
+          source?: UsageErrorSource,
+        ) =>
+          errorFixture(
+            period,
+            source === "repository_host" ? "Repository retry" : "Previous source",
+            null,
+            source,
+          ),
+      ),
+    };
+    api.usageErrors
+      .mockImplementationOnce(async (period) => errorFixture(period, "Previous source"))
+      .mockImplementationOnce(() => held.promise);
+    await act(async () => {
+      render(<UsageHistory api={api} />);
+    });
+    expect(screen.getByText("Previous source")).toBeTruthy();
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Error source"), {
+        target: { value: "repository_host" },
+      });
+    });
+    expect(screen.queryByText("Previous source")).toBeNull();
+    await expireUsageRead();
+    expect(api.usageErrors.mock.calls[1]?.[2]?.aborted).toBe(true);
+    expect(screen.queryByText("Loading usage errors…")).toBeNull();
+    expect(screen.getByText("Visible totals")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry usage errors" }));
+    });
+    expect(screen.getByText("Repository retry")).toBeTruthy();
+    const period = api.usageErrors.mock.lastCall?.[0];
+    if (!period) throw new Error("Retry period missing.");
+    await act(async () => {
+      held.resolve(errorFixture(period, "Late repository result", null, "repository_host"));
+    });
+    expect(screen.queryByText("Late repository result")).toBeNull();
+    expect(api.usageHistory).toHaveBeenCalledTimes(1);
+    expect(api.usageErrors.mock.lastCall?.[3]).toBe("repository_host");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("times out the next error page, retains visible rows, and retries only the same cursor", async () => {
+  vi.useFakeTimers();
+  try {
+    const held = deferredUsageRead<ReturnType<typeof errorFixture>>();
+    const api = {
+      usageHistory: vi.fn(async (period: UsagePeriod) => historyFixture(period, "Visible totals")),
+      usageErrors: vi.fn(async (period: UsagePeriod, cursor?: string, _signal?: AbortSignal) =>
+        cursor === undefined
+          ? errorFixture(period, "First page", "next")
+          : errorFixture(period, "Retry page"),
+      ),
+    };
+    api.usageErrors
+      .mockImplementationOnce(async (period) => errorFixture(period, "First page", "next"))
+      .mockImplementationOnce(() => held.promise);
+    await act(async () => {
+      render(<UsageHistory api={api} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more errors" }));
+    });
+    await expireUsageRead();
+    expect(api.usageErrors.mock.calls[1]?.[2]?.aborted).toBe(true);
+    expect(screen.getByText("First page")).toBeTruthy();
+    expect(screen.getByText("More usage errors could not be loaded.")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry loading more errors" }));
+    });
+    expect(screen.getByText("Retry page")).toBeTruthy();
+    const period = api.usageErrors.mock.lastCall?.[0];
+    if (!period) throw new Error("Retry period missing.");
+    await act(async () => {
+      held.resolve(errorFixture(period, "Late next page"));
+    });
+    expect(screen.getByText("First page")).toBeTruthy();
+    expect(screen.queryByText("Late next page")).toBeNull();
+    expect(api.usageHistory).toHaveBeenCalledTimes(1);
+    expect(api.usageErrors.mock.calls.map(([, cursor]) => cursor)).toEqual([
+      undefined,
+      "next",
+      "next",
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("preserves the same-scope error list when its cursor reset's first-page read times out", async () => {
+  vi.useFakeTimers();
+  try {
+    const held = deferredUsageRead<ReturnType<typeof errorFixture>>();
+    const api = {
+      usageHistory: vi.fn(async (period: UsagePeriod) => historyFixture(period, "Visible totals")),
+      usageErrors: vi.fn(async (period: UsagePeriod, _cursor?: string, _signal?: AbortSignal) =>
+        errorFixture(period, "Fresh first page"),
+      ),
+    };
+    api.usageErrors
+      .mockImplementationOnce(async (period) => errorFixture(period, "Saved first page", "old"))
+      .mockRejectedValueOnce(new ApiError(400, "invalid_usage_error_cursor", "fixture", false))
+      .mockImplementationOnce(() => held.promise);
+    await act(async () => {
+      render(<UsageHistory api={api} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more errors" }));
+    });
+    expect(screen.queryByRole("button", { name: "Load more errors" })).toBeNull();
+    expect(screen.getByText("Saved first page")).toBeTruthy();
+    await expireUsageRead();
+    expect(api.usageErrors.mock.calls[2]?.[2]?.aborted).toBe(true);
+    expect(screen.getByText("Saved first page")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry usage errors" }));
+    });
+    expect(screen.getByText("Fresh first page")).toBeTruthy();
+    expect(screen.queryByText("Saved first page")).toBeNull();
+    expect(api.usageHistory).toHaveBeenCalledTimes(1);
+    expect(api.usageErrors.mock.calls.map(([, cursor]) => cursor)).toEqual([
+      undefined,
+      "old",
+      undefined,
+      undefined,
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

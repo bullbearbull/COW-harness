@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
+import { agentWake } from "../src/db/schema.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
@@ -122,6 +123,110 @@ describe("HTTP API", () => {
       body: JSON.stringify({ text: "Hi.", trust: "principal" }),
     });
     expect(extra.status).toBe(400);
+  });
+
+  it("replays a project's keyed chat receipt without posting or waking the Coordinator twice", async () => {
+    const s = setup();
+    try {
+      const app = api(s);
+      const project = s.engine.board.getProject(s.projectId);
+      const sibling = s.engine.createProject({ key: "ALT", name: "Other", ownerId: s.ownerId });
+      const key = "same-submission";
+      const post = (projectId: string, text: string, token = TOKEN) =>
+        app.request(`/api/projects/${projectId}/chat`, {
+          method: "POST",
+          headers: { ...headers(token), "Idempotency-Key": key },
+          body: JSON.stringify({ text }),
+        });
+
+      const [first, replay] = await Promise.all([
+        post(s.projectId, "Please review."),
+        post(s.projectId, "Please review."),
+      ]);
+      expect(first.status).toBe(201);
+      expect(replay.status).toBe(201);
+      const receipt = (await first.json()) as { messageId: string };
+      expect(await replay.json()).toEqual(receipt);
+      const conflict = await post(s.projectId, "Different message.");
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toEqual({
+        error: {
+          code: "conflict",
+          message: "This idempotency key was used with a different input.",
+          retryable: false,
+        },
+      });
+      expect((await post(s.projectId, "Please review.", OTHER_TOKEN)).status).toBe(403);
+      const outside = await post(sibling.id, "Different message.");
+      expect(outside.status).toBe(201);
+      expect(await outside.json()).not.toEqual(receipt);
+
+      await s.engine.idle();
+      const chat = s.engine.log.list({
+        projectId: s.projectId,
+        types: ["message.chat.message"],
+      });
+      expect(chat.map(({ line }) => line.id)).toEqual([receipt.messageId]);
+      const wakes = s.engine.database.db
+        .select()
+        .from(agentWake)
+        .all()
+        .filter(({ agentId }) => agentId === project?.coordinatorId);
+      expect(wakes).toMatchObject([{ triggerId: receipt.messageId, state: "done", attempts: 1 }]);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("keeps chat requests without a key independent", async () => {
+    const s = setup();
+    try {
+      const app = api(s);
+      const post = () =>
+        app.request(`/api/projects/${s.projectId}/chat`, {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ text: "The same text may be intentional." }),
+        });
+      const [first, second] = await Promise.all([post(), post()]);
+      expect(first.status).toBe(201);
+      expect(second.status).toBe(201);
+      expect(await first.json()).not.toEqual(await second.json());
+      await s.engine.idle();
+      expect(
+        s.engine.log.list({ projectId: s.projectId, types: ["message.chat.message"] }),
+      ).toHaveLength(2);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("rolls back the chat and wake when the keyed receipt cannot be stored", async () => {
+    const s = setup();
+    try {
+      const app = api(s);
+      const save = vi.spyOn(s.engine.board, "saveIdempotent").mockImplementationOnce(() => {
+        throw new Error("Fixture receipt failure.");
+      });
+      const post = () =>
+        app.request(`/api/projects/${s.projectId}/chat`, {
+          method: "POST",
+          headers: { ...headers(), "Idempotency-Key": "recoverable-send" },
+          body: JSON.stringify({ text: "Store this only when the receipt commits." }),
+        });
+      expect((await post()).status).toBe(500);
+      await s.engine.idle();
+      expect(
+        s.engine.log.list({ projectId: s.projectId, types: ["message.chat.message"] }),
+      ).toEqual([]);
+      expect(s.engine.database.db.select().from(agentWake).all()).toEqual([]);
+      save.mockRestore();
+      expect((await post()).status).toBe(201);
+      await s.engine.idle();
+      expect(s.engine.database.db.select().from(agentWake).all()).toHaveLength(1);
+    } finally {
+      await s.engine.close();
+    }
   });
 
   it.each(["default", "saved"] as const)(

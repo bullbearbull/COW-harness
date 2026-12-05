@@ -14,6 +14,7 @@ interface EventStreamOptions {
   retryDelaysMs?: number[];
 }
 
+const MAX_APPLIED_IDS = 5_000;
 const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 
 export function openEventStream(options: EventStreamOptions): void {
@@ -23,7 +24,8 @@ export function openEventStream(options: EventStreamOptions): void {
   let attempt = 0;
   let didResetCursor = false;
   let openingWithoutCursor = false;
-  // A cursor-free connection replays the backlog, not just the last frame.
+  // Remember the most recent successful applications across reconnects. Older IDs
+  // may be applied again if a cursor-free replay reaches beyond this window.
   const appliedIds = new Set<string>();
 
   async function connect() {
@@ -74,6 +76,10 @@ export function openEventStream(options: EventStreamOptions): void {
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
 
+        // During the one cursor-free response, replay is oldest-first. Freeze the
+        // bounded pre-recovery window so old frames cannot evict newer duplicates
+        // before they arrive. The resume cursor still advances on applied frames.
+        const recovering = openingWithoutCursor;
         openingWithoutCursor = false;
         // Reuse the regular reopen notification so the workspace refreshes once.
         onStatus?.("open");
@@ -98,7 +104,13 @@ export function openEventStream(options: EventStreamOptions): void {
             retryDetail = "Could not apply event. Reconnecting from the last applied event.";
             throw new Error(retryDetail);
           }
-          appliedIds.add(parsed.data.id);
+          if (!recovering) {
+            if (appliedIds.size === MAX_APPLIED_IDS) {
+              const oldest = appliedIds.values().next();
+              if (!oldest.done) appliedIds.delete(oldest.value);
+            }
+            appliedIds.add(parsed.data.id);
+          }
           lastId = parsed.data.id;
           attempt = 0;
         });

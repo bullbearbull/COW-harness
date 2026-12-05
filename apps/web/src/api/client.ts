@@ -119,8 +119,14 @@ export class ApiClient {
     return this.request(this.projectEndpoint("/setup/repository"), settings, undefined, "PUT");
   }
 
-  postChat(text: string): Promise<MessageReceipt> {
-    return this.request(`${projectPath(this.connection)}/chat`, { text });
+  postChat(text: string, idempotencyKey?: string): Promise<MessageReceipt> {
+    return this.request(
+      `${projectPath(this.connection)}/chat`,
+      { text },
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
   }
 
   async listThreads(status?: string, signal?: AbortSignal): Promise<ThreadView[]> {

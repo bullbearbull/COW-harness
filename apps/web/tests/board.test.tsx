@@ -584,6 +584,14 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         ...(legacyCheck ? { externalState: { ...currentLink.externalState, checkedAt: TS } } : {}),
       };
     },
+    blockPullCompletion() {
+      currentLink = {
+        ...currentLink,
+        relation: "closes",
+        externalState: { state: "merged" },
+        completionBlocked: "issue_status_changed",
+      };
+    },
     statusEdits,
     updateStatusName(id: string, name: string) {
       teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name } : row));
@@ -1019,6 +1027,19 @@ describe("web project board", () => {
     const links = within(screen.getByRole("region", { name: "Links" }));
     expect(links.getByText(TS, { selector: "time" }).getAttribute("datetime")).toBe(TS);
     expect(screen.queryByText("Linked pull request status could not be verified.")).toBeNull();
+  });
+
+  it("shows a fixed explanation on the issue when the paired PR could not complete it", async () => {
+    const server = fakeBoardServer();
+    server.blockPullCompletion();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const links = within(screen.getByRole("region", { name: "Links" }));
+    expect(
+      await links.findByText(
+        "Automatic issue completion was blocked because the issue status changed.",
+      ),
+    ).toBeTruthy();
   });
 
   it("shows issue details, posts comments, opens activity, and reuses decisions", async () => {

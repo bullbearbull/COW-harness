@@ -18,11 +18,17 @@ export function beginPullObservation(board: Board, projectId: string, repo: stri
   const observation: PullObservation = {
     superseded: new Set(),
     refreshed: new Set(),
+    relationEdited: new Set(),
+    refreshChanged: new Set(),
     applied(issueId, source) {
       for (const older of active) {
         if (older === observation) break;
         older.superseded.add(issueId);
-        if (source === "refresh") older.refreshed.add(issueId);
+        if (source === "relationEdit") older.relationEdited.add(issueId);
+        if (source === "refresh" || source === "refreshChanged") {
+          older.refreshed.add(issueId);
+          if (source === "refreshChanged") older.refreshChanged.add(issueId);
+        }
       }
     },
     finish() {
@@ -36,8 +42,11 @@ export function beginPullObservation(board: Board, projectId: string, repo: stri
 
 interface PullObservation {
   superseded: Set<string>;
-  /** Linking retains its existing concurrent link semantics but cannot overwrite a refresh. */
+  /** Links may edit the relation after a check-only refresh, but keep its evidence. */
   refreshed: Set<string>;
-  applied(issueId: string, source?: "refresh"): void;
+  relationEdited: Set<string>;
+  /** Sticky for the life of a read, even if an overlapping refresh restored the old values. */
+  refreshChanged: Set<string>;
+  applied(issueId: string, source?: "refresh" | "refreshChanged" | "relationEdit"): void;
   finish(): void;
 }
