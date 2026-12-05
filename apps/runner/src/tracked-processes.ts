@@ -1,30 +1,20 @@
 import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { constants, readFileSync, statSync } from "node:fs";
+import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import { isGeneration } from "./generation.js";
 
-interface TrackedProcess {
+export interface TrackedProcess {
   pid: number;
   start: string;
   session: string;
   issue: string;
   generation: string | null;
 }
+
+export type IdentityState = "live" | "gone" | "unknown";
+type Observe = (pid: number, start: string) => IdentityState | Promise<IdentityState>;
 
 const JOURNAL_LIMIT = 4 * 1024 * 1024;
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
@@ -53,13 +43,17 @@ export class TrackedProcessJournal {
   private readonly root: string;
   private readonly directory: string;
   private readonly file: string;
-  private readonly rows = new Map<number, TrackedProcess>();
+  private rows = new Map<number, TrackedProcess>();
+  private tail: Promise<unknown> = Promise.resolve();
+  private needsArchive = false;
+  private dirty = false;
 
   constructor(
     root: string,
     private readonly boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
     private readonly namespace = String(statSync("/proc/self/ns/pid", { bigint: true }).ino),
     private readonly warn = (message: string) => console.warn(message),
+    private readonly limit = JOURNAL_LIMIT,
   ) {
     this.root = path.resolve(root);
     this.directory = path.join(this.root, ".runner-processes");
@@ -70,16 +64,20 @@ export class TrackedProcessJournal {
     return path.join(this.root, "issues", issue, "work");
   }
 
-  private checkDirectory(create: boolean) {
+  private serial<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(operation);
+    this.tail = next.catch(() => {});
+    return next;
+  }
+
+  private async checkDirectory(create: boolean) {
     if (create) {
-      mkdirSync(this.root, { recursive: true, mode: 0o700 });
-      try {
-        mkdirSync(this.directory, { mode: 0o700 });
-      } catch (error) {
+      await mkdir(this.root, { recursive: true, mode: 0o700 });
+      await mkdir(this.directory, { mode: 0o700 }).catch((error: unknown) => {
         if (errorCode(error) !== "EEXIST") throw error;
-      }
+      });
     }
-    const directory = lstatSync(this.directory);
+    const directory = await lstat(this.directory);
     const uid = process.geteuid?.();
     if (
       !directory.isDirectory() ||
@@ -89,88 +87,110 @@ export class TrackedProcessJournal {
       throw new Error("Unsafe journal directory.");
   }
 
-  restore(isLive: (pid: number, start: string) => boolean): TrackedProcess[] {
-    let entries: unknown[];
-    try {
-      this.checkDirectory(false);
-      const fd = openSync(
-        this.file,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      );
+  restore(observe: Observe): Promise<TrackedProcess[]> {
+    return this.serial(async () => {
+      let entries: unknown[];
       try {
-        const info = fstatSync(fd);
-        const uid = process.geteuid?.();
-        if (
-          !info.isFile() ||
-          info.size > JOURNAL_LIMIT ||
-          (info.mode & 0o077) !== 0 ||
-          (uid !== undefined && info.uid !== uid)
-        )
-          throw new Error("Unsafe journal file.");
-        const content = Buffer.alloc(info.size + 1);
-        let offset = 0;
-        while (offset < content.length) {
-          const size = readSync(fd, content, offset, content.length - offset, offset);
-          if (size === 0) break;
-          offset += size;
-        }
-        if (offset !== info.size) throw new Error("Process journal changed while reading.");
-        const document: unknown = JSON.parse(content.subarray(0, offset).toString("utf8"));
-        if (document === null || typeof document !== "object") throw new Error("Invalid journal.");
-        const body = document as {
-          version?: unknown;
-          boot?: unknown;
-          namespace?: unknown;
-          entries?: unknown;
-        };
-        if (
-          body.version !== 1 ||
-          typeof body.boot !== "string" ||
-          typeof body.namespace !== "string" ||
-          !Array.isArray(body.entries)
-        )
-          throw new Error("Invalid journal.");
-        if (body.boot !== this.boot || body.namespace !== this.namespace) {
-          this.warn(
-            "The runner process journal belongs to another boot or PID namespace; its entries were discarded.",
-          );
-          return [];
-        }
-        entries = body.entries;
-      } finally {
-        closeSync(fd);
-      }
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT")
-        this.warn(
-          "The runner process journal could not be read; starting with no restored entries.",
+        await this.checkDirectory(false);
+        const file = await open(
+          this.file,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
         );
-      return [];
-    }
-    let discarded = 0;
-    const owners = new Map<string, string>();
-    for (const entry of entries) {
-      if (
-        !validEntry(entry) ||
-        this.rows.has(entry.pid) ||
-        (owners.has(entry.session) && owners.get(entry.session) !== entry.issue) ||
-        !isLive(entry.pid, entry.start)
-      ) {
-        discarded += 1;
-        continue;
+        try {
+          const info = await file.stat();
+          const uid = process.geteuid?.();
+          if (
+            !info.isFile() ||
+            info.size > this.limit ||
+            (info.mode & 0o077) !== 0 ||
+            (uid !== undefined && info.uid !== uid)
+          )
+            throw new Error("Unsafe journal file.");
+          const content = Buffer.alloc(info.size + 1);
+          let offset = 0;
+          while (offset < content.length) {
+            const { bytesRead } = await file.read(content, offset, content.length - offset, offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          if (offset !== info.size) throw new Error("Process journal changed while reading.");
+          const document: unknown = JSON.parse(content.subarray(0, offset).toString("utf8"));
+          if (document === null || typeof document !== "object")
+            throw new Error("Invalid journal.");
+          const body = document as {
+            version?: unknown;
+            boot?: unknown;
+            namespace?: unknown;
+            entries?: unknown;
+          };
+          if (
+            body.version !== 1 ||
+            typeof body.boot !== "string" ||
+            typeof body.namespace !== "string" ||
+            !Array.isArray(body.entries)
+          )
+            throw new Error("Invalid journal.");
+          if (body.boot !== this.boot || body.namespace !== this.namespace) {
+            this.warn(
+              "The runner process journal belongs to another boot or PID namespace; its entries were discarded.",
+            );
+            return [];
+          }
+          entries = body.entries;
+        } finally {
+          await file.close();
+        }
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") {
+          this.needsArchive = true;
+          this.warn(
+            "The runner process journal could not be read; starting with no restored entries.",
+          );
+        }
+        return [];
       }
-      owners.set(entry.session, entry.issue);
-      this.rows.set(entry.pid, entry);
-    }
-    if (discarded) {
-      this.warn("The runner discarded stale or unverifiable process journal entries.");
-      try {
-        this.save();
-      } catch {
-        this.warn("The runner could not rewrite its pruned process journal.");
+      const owners = new Map<string, string>();
+      const keep = new Map<number, TrackedProcess>();
+      const live: TrackedProcess[] = [];
+      let discarded = false;
+      let unknown = false;
+      for (const entry of entries) {
+        if (
+          !validEntry(entry) ||
+          this.rows.has(entry.pid) ||
+          (owners.has(entry.session) && owners.get(entry.session) !== entry.issue)
+        ) {
+          this.needsArchive = true;
+          this.warn(
+            "The runner found a malformed process journal entry; the original file will be preserved.",
+          );
+          continue;
+        }
+        owners.set(entry.session, entry.issue);
+        this.rows.set(entry.pid, entry);
+        const state = await observe(entry.pid, entry.start);
+        if (state === "gone") {
+          discarded = true;
+          continue;
+        }
+        keep.set(entry.pid, entry);
+        // Unknown entries remain as no-signal verification fences until
+        // their exact identity can be established (or absence confirmed).
+        if (state === "unknown") unknown = true;
+        live.push(entry);
       }
-    }
-    return [...this.rows.values()];
+      if (unknown)
+        this.warn("The runner retained process journal entries with unknown identities.");
+      if (discarded) {
+        this.warn("The runner discarded stale process journal entries.");
+        try {
+          await this.commit(keep);
+        } catch {
+          this.warn("The runner could not rewrite its pruned process journal.");
+        }
+      }
+      return live;
+    });
   }
 
   record(
@@ -179,67 +199,97 @@ export class TrackedProcessJournal {
     pid: number,
     start: string,
     generation: string | null,
-  ) {
-    const relative = path.relative(this.root, workspace).split(path.sep);
-    const issue = relative[1];
-    const entry = { pid, start, session, issue, generation };
-    if (!validEntry(entry) || workspace !== this.workspace(entry.issue))
-      throw new RunnerError("upstream", "The runner could not scope the process journal entry.");
-    this.rows.set(pid, entry);
-    this.save();
-  }
-
-  remove(session: string) {
-    let changed = false;
-    for (const [pid, row] of this.rows) {
-      if (row.session === session) {
-        this.rows.delete(pid);
-        changed = true;
+    observe: Observe,
+  ): Promise<void> {
+    return this.serial(async () => {
+      const issue = path.relative(this.root, workspace).split(path.sep)[1];
+      const entry = { pid, start, session, issue, generation };
+      if (!validEntry(entry) || workspace !== this.workspace(entry.issue))
+        throw new RunnerError("upstream", "The runner could not scope the process journal entry.");
+      const next = new Map(this.rows);
+      next.set(pid, entry);
+      if (Buffer.byteLength(this.serialize(next)) > this.limit) {
+        for (const [key, row] of next) {
+          if (key !== pid && (await observe(row.pid, row.start)) === "gone") next.delete(key);
+        }
       }
-    }
-    if (changed) this.save();
+      await this.commit(next);
+    });
   }
 
-  private save() {
+  remove(session: string, closed?: { pid: number; start: string }): Promise<void> {
+    return this.serial(async () => {
+      const next = new Map(this.rows);
+      for (const [pid, row] of next) {
+        if (
+          row.session === session &&
+          (closed === undefined || (row.pid === closed.pid && row.start === closed.start))
+        )
+          next.delete(pid);
+      }
+      if (next.size !== this.rows.size || this.dirty) await this.commit(next);
+    });
+  }
+
+  private serialize(rows: ReadonlyMap<number, TrackedProcess>) {
+    return JSON.stringify({
+      version: 1,
+      boot: this.boot,
+      namespace: this.namespace,
+      entries: [...rows.values()],
+    });
+  }
+
+  private async commit(next: Map<number, TrackedProcess>) {
     let temporary: string | undefined;
     try {
-      const contents = JSON.stringify({
-        version: 1,
-        boot: this.boot,
-        namespace: this.namespace,
-        entries: [...this.rows.values()],
-      });
-      if (Buffer.byteLength(contents) > JOURNAL_LIMIT) throw new Error("Runner journal is full.");
-      this.checkDirectory(true);
+      const contents = this.serialize(next);
+      if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
+      await this.checkDirectory(true);
+      if (this.needsArchive) {
+        await rename(
+          this.file,
+          path.join(this.directory, `tracked.unreadable-${randomUUID()}.json`),
+        ).catch((error: unknown) => {
+          if (errorCode(error) !== "ENOENT") throw error;
+        });
+        this.needsArchive = false;
+        this.warn(
+          "The runner preserved the unreadable process journal before writing new entries.",
+        );
+      }
       const candidate = path.join(this.directory, `${randomUUID()}.tmp`);
-      const fd = openSync(candidate, "wx", 0o600);
+      const fd = await open(candidate, "wx", 0o600);
       temporary = candidate;
       try {
-        writeFileSync(fd, contents);
-        fsyncSync(fd);
+        await fd.writeFile(contents);
+        await fd.sync();
       } finally {
-        closeSync(fd);
+        await fd.close();
       }
-      renameSync(candidate, this.file);
+      await rename(temporary, this.file);
       temporary = undefined;
-      const directory = openSync(
+      const directory = await open(
         this.directory,
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
       );
       try {
-        fsyncSync(directory);
+        await directory.sync();
       } finally {
-        closeSync(directory);
+        await directory.close();
       }
+      this.rows = next;
+      this.dirty = false;
     } catch {
+      // Keep prior rows until a complete commit. If rename succeeded but
+      // directory sync failed, the next write must reconcile the disk.
+      this.dirty = true;
       throw new RunnerError("upstream", "The runner could not persist its process journal.");
     } finally {
       if (temporary !== undefined) {
-        try {
-          rmSync(temporary, { force: true });
-        } catch {
+        await rm(temporary, { force: true }).catch(() => {
           this.warn("The runner could not clear a temporary process journal file.");
-        }
+        });
       }
     }
   }

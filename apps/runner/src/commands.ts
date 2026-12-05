@@ -161,15 +161,14 @@ export async function startCommand(
     throw new RunnerError("invalid_input", "The command limits are invalid.");
   }
   const timeout = Math.min(requestedTimeout, 600_000);
+  await ctx.tracker.ready;
   const checkAdmission = ctx.tracker.commandAdmission(ctx.sessionId, ctx.worktree);
   const cwd = await resolveWorkspacePath(ctx.worktree, input.cwd ?? ".");
   try {
     const launched = await withWorkspaceDirectory(cwd.root, cwd.physical, false, async (bound) => {
       checkAdmission();
       ctx.tracker.bindWorkspace(ctx.sessionId, ctx.worktree);
-      // Box the running command so the cwd descriptor is released immediately
-      // after synchronous spawn/track, not held until command completion.
-      const completion = launch(
+      const started = launch(
         ctx,
         options,
         program,
@@ -180,12 +179,14 @@ export async function startCommand(
         maxOutputBytes,
         onChildClose,
       );
-      // The directory handle closes asynchronously; keep an early launch
-      // rejection handled until the caller receives the completion promise.
-      void completion.catch(() => {});
-      return { completion };
+      // The descriptor closes before awaiting storage; neither early
+      // rejection should become unhandled while it closes.
+      void started.completion.catch(() => {});
+      void started.registered.catch(() => {});
+      return started;
     });
-    return launched;
+    await launched.registered;
+    return { completion: launched.completion };
   } catch (error) {
     if (error instanceof RunnerError) throw error;
     const code = errorCode(error);
@@ -209,13 +210,14 @@ function launch(
   timeout: number,
   maxOutputBytes: number,
   onChildClose?: (closed: Promise<void>) => void,
-): Promise<CommandResult> {
+) {
   const out = new Tail(maxOutputBytes);
   const err = new Tail(maxOutputBytes);
   const start = performance.now();
   // The runner container supplies OS isolation. A cwd and an allow-list alone
   // do not constrain the filesystem or network access of an allowed program.
-  return new Promise((resolve, reject) => {
+  let registered = Promise.resolve();
+  const completion = new Promise<CommandResult>((resolve, reject) => {
     const child = spawn(program, args, {
       shell: false,
       cwd,
@@ -277,18 +279,27 @@ function launch(
     };
 
     if (child.pid !== undefined) {
-      try {
-        ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation);
-      } catch (error) {
-        // The freshly launched child is still tracked in this process. Do
-        // not report successful admission if its recovery record failed.
-        settled = true;
-        void signalGroup("SIGKILL").finally(() => {
-          child.stdout.destroy();
-          child.stderr.destroy();
-          reject(error);
+      const registration = ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation);
+      if (registration !== undefined) {
+        child.once("close", (code, signal) => {
+          if (code !== null || signal !== null) {
+            void registration.closed().catch(() => {
+              console.warn(
+                "The runner could not remove a confirmed closed process from its journal.",
+              );
+            });
+          }
         });
-        return;
+        registered = registration.saved.catch((error: unknown) => {
+          settled = true;
+          clear();
+          void signalGroup("SIGKILL").finally(() => {
+            child.stdout.destroy();
+            child.stderr.destroy();
+            reject(error);
+          });
+          throw error;
+        });
       }
     }
 
@@ -343,4 +354,5 @@ function launch(
       }, 5_000);
     }, timeout);
   });
+  return { completion, registered };
 }

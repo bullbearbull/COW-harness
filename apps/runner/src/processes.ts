@@ -4,7 +4,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside } from "./paths.js";
-import { TrackedProcessJournal } from "./tracked-processes.js";
+import { type IdentityState, TrackedProcessJournal } from "./tracked-processes.js";
 
 export interface LinuxProcess {
   pid: number;
@@ -529,25 +529,38 @@ export class ProcessTracker {
   private readonly workspaceAdmissions = new Map<string, WorkspaceAdmission>();
   private readonly recovered = new Map<number, string>();
 
+  readonly ready: Promise<void>;
+
   constructor(
     private readonly inspection: WorkspaceInspection = workspaceInspection,
     private readonly operations: ProcessOperations = processOperations,
     private readonly journal?: TrackedProcessJournal,
   ) {
-    if (journal === undefined) return;
-    for (const row of journal.restore((pid, start) => {
-      if (pid === process.pid || pid === process.ppid) return false;
-      try {
-        return sameLiveIdentity(this.operations.readIdentity(pid), start);
-      } catch {
-        return false;
-      }
-    })) {
-      const groups = this.tracked.get(row.session) ?? new Map<number, string | undefined>();
-      groups.set(row.pid, row.start);
-      this.tracked.set(row.session, groups);
-      this.workspaceOwners.set(row.session, journal.workspace(row.issue));
-      this.recovered.set(row.pid, row.start);
+    this.ready =
+      journal === undefined
+        ? Promise.resolve()
+        : journal
+            .restore((pid, start) => this.observe(pid, start))
+            .then((rows) => {
+              for (const row of rows) {
+                const groups =
+                  this.tracked.get(row.session) ?? new Map<number, string | undefined>();
+                groups.set(row.pid, row.start);
+                this.tracked.set(row.session, groups);
+                this.workspaceOwners.set(row.session, journal.workspace(row.issue));
+                this.recovered.set(row.pid, row.start);
+              }
+            });
+  }
+
+  private async observe(pid: number, start: string): Promise<IdentityState> {
+    if (pid === process.pid || pid === process.ppid || pid <= 1) return "unknown";
+    try {
+      const current = await this.inspection.readIdentity(pid);
+      if (current === undefined) return "unknown";
+      return sameLiveIdentity(current, start) ? "live" : "gone";
+    } catch (error) {
+      return hasExited(error) ? "gone" : "unknown";
     }
   }
 
@@ -620,32 +633,41 @@ export class ProcessTracker {
     this.workspaceOwners.set(sessionId, workspace);
   }
 
-  track(sessionId: string, pgid: number, generation: string | null = null): void {
+  track(sessionId: string, pgid: number, generation: string | null = null) {
     checkSessionId(sessionId);
     if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) {
       throw new RunnerError("invalid_input", "The session process group is invalid.");
     }
     const groups = this.tracked.get(sessionId) ?? new Map<number, string | undefined>();
     let start: string | undefined;
+    let unknown = false;
     if (process.platform === "linux") {
       try {
         start = this.operations.readIdentity(pgid)?.start;
       } catch {
-        // The command may already have exited; an unverified PID is not a
-        // safe identity for later signaling.
+        unknown = true;
       }
     }
     this.recovered.delete(pgid);
     groups.set(pgid, start);
     this.tracked.set(sessionId, groups);
     const owner = this.workspaceOwners.get(sessionId);
-    if (this.journal !== undefined && owner !== undefined && start !== undefined) {
-      this.journal.record(sessionId, owner, pgid, start, generation);
-    }
+    const journal = this.journal;
+    if (journal === undefined || owner === undefined) return undefined;
+    if (unknown) return { saved: Promise.reject(verificationError()), closed: async () => {} };
+    if (start === undefined) return undefined; // Confirmed quick exit.
+    const identity = { pid: pgid, start };
+    return {
+      saved: journal.record(sessionId, owner, pgid, start, generation, (pid, ticks) =>
+        this.observe(pid, ticks),
+      ),
+      // A registered child's close does not erase live group tracking.
+      closed: () => journal.remove(sessionId, identity),
+    };
   }
 
-  private forgetTracked(sessionId: string) {
-    this.journal?.remove(sessionId);
+  private async forgetTracked(sessionId: string) {
+    await this.journal?.remove(sessionId);
     for (const pid of this.tracked.get(sessionId)?.keys() ?? []) this.recovered.delete(pid);
     this.tracked.delete(sessionId);
   }
@@ -657,6 +679,7 @@ export class ProcessTracker {
     snapshot: () => Promise<Map<number, LinuxProcess>> = () => processTable(true),
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
+    await this.ready;
     const workspace = workspaceKey(worktree);
     const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {
@@ -892,7 +915,11 @@ export class ProcessTracker {
                 ),
           ))
         ) {
-          if (this.recovered.get(item.pid) === item.start && tracked.get(item.pid) === item.start)
+          if (
+            this.recovered.get(item.pid) === item.start &&
+            tracked.get(item.pid) === item.start &&
+            (await this.recheckSessionIdentity(item.pid, item.start)) !== undefined
+          )
             throw verificationError();
           continue;
         }
@@ -1250,6 +1277,7 @@ export class ProcessTracker {
   }
 
   async alive(sessionId: string, worktree: string): Promise<number[]> {
+    await this.ready;
     return (await this.find(sessionId, worktree)).pids;
   }
 
@@ -1258,6 +1286,7 @@ export class ProcessTracker {
     worktree: string,
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
+    await this.ready;
     checkSessionId(sessionId);
     const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
@@ -1278,26 +1307,30 @@ export class ProcessTracker {
     admission.cleanups.set(workspace, cleanup);
     this.admissions.set(sessionId, admission);
     admission.closed = true;
-    cleanup.cleaning = this.stopSelection(
-      () => this.find(sessionId, worktree, undefined, cleanup),
-      grace,
-      cleanup.confirmed,
-    );
-    try {
-      const result = await cleanup.cleaning;
-      admission.cleanups.delete(workspace);
-      if (owner === workspace || admission.cleanups.size === 0) this.forgetTracked(sessionId);
-      // A later stop for another worktree cannot reopen a failed session cleanup.
-      if (admission.cleanups.size === 0) this.admissions.delete(sessionId);
-      return result;
-    } finally {
-      cleanup.cleaning = undefined;
-    }
+    cleanup.cleaning = (async () => {
+      try {
+        const result = await this.stopSelection(
+          () => this.find(sessionId, worktree, undefined, cleanup),
+          grace,
+          cleanup.confirmed,
+        );
+        if (owner === workspace || admission.cleanups.size === 1)
+          await this.forgetTracked(sessionId);
+        admission.cleanups.delete(workspace);
+        // A later stop for another worktree cannot reopen a failed session cleanup.
+        if (admission.cleanups.size === 0) this.admissions.delete(sessionId);
+        return result;
+      } finally {
+        cleanup.cleaning = undefined;
+      }
+    })();
+    return cleanup.cleaning;
   }
 
   /** Stop and verify all commands for a workspace before its queued removal. */
   async stopWorkspace(worktree: string): Promise<{ skippedOutsideWorkspace: number }> {
     if (process.platform !== "linux") throw unsupportedWorkspace();
+    await this.ready;
     const workspace = workspaceKey(worktree);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;
@@ -1334,7 +1367,7 @@ export class ProcessTracker {
     }
     for (const [session, owner] of this.workspaceOwners) {
       if (owner === workspace) {
-        this.forgetTracked(session);
+        await this.forgetTracked(session);
         this.workspaceOwners.delete(session);
         const sessionAdmission = this.admissions.get(session);
         sessionAdmission?.cleanups.delete(workspace);
