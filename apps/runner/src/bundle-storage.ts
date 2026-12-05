@@ -43,7 +43,7 @@ export async function markBundleUnpack(
   };
 }
 
-async function readStorage(root: string) {
+async function readStorage(root: string, propagateReadErrors = false) {
   const entries = await readdir(root, { withFileTypes: true }).catch((error: unknown) => {
     if (errorCode(error) === "ENOENT") return [];
     throw error;
@@ -53,21 +53,22 @@ async function readStorage(root: string) {
       .filter((entry) => entry.isDirectory() && isPrivateBundleDirectory(entry.name))
       .map(async ({ name }) => {
         const dir = path.join(root, name);
+        const isLegacy = legacy(name);
+        const unreadable = { dir, legacy: isLegacy, identity: undefined, markers: undefined };
         try {
           const identity = await lstat(dir, { bigint: true });
-          if (!identity.isDirectory()) return { dir, legacy: legacy(name) };
-          const markers = legacy(name)
-            ? []
-            : (await readdir(dir)).flatMap((name) => {
-                const match = markerName.exec(name);
-                if (!name.startsWith("unpack-")) return [];
-                if (!match || (match[2] !== "untracked" && !isGeneration(match[2])))
-                  throw new Error("Unrecognized unpack marker.");
-                return [{ scope: match[1], intent: match[2] }];
-              });
-          return { dir, legacy: legacy(name), identity, markers };
-        } catch {
-          return { dir, legacy: legacy(name) };
+          if (!identity.isDirectory()) return unreadable;
+          const markers = [];
+          for (const name of isLegacy ? [] : await readdir(dir)) {
+            if (!name.startsWith("unpack-")) continue;
+            const match = markerName.exec(name);
+            if (!match || (match[2] !== "untracked" && !isGeneration(match[2]))) return unreadable;
+            markers.push({ scope: match[1], intent: match[2] });
+          }
+          return { dir, legacy: isLegacy, identity, markers };
+        } catch (error) {
+          if (propagateReadErrors) throw error;
+          return unreadable;
         }
       }),
   );
@@ -75,7 +76,8 @@ async function readStorage(root: string) {
 
 /** No destination pack cleanup can be reconstructed after restart. */
 export async function canRecoverBundleCoverage(root: string, uncertain: boolean) {
-  return !(await readStorage(root)).some(
+  // Recovery distinguishes an unreadable store from a known cleanup blocker.
+  return !(await readStorage(root, true)).some(
     (item) =>
       item.markers === undefined ||
       (uncertain && item.legacy) ||

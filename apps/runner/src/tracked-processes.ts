@@ -52,6 +52,8 @@ const HANDOFF_LIMIT = 4 * 1024;
 const sha256 = (contents: Buffer) => createHash("sha256").update(contents).digest("hex");
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
 const RECOVERY_GUIDANCE = {
+  recovery_receipt_check_required:
+    "After stopping the runner, check the recovery receipt: if present, retry normal startup with init; if absent, repeat documented offline recovery.",
   recovery_startup_retry:
     "Retry normal startup of the current runner with init; the recovery receipt was not claimed.",
   recovery_receipt_not_regular:
@@ -554,13 +556,18 @@ export class TrackedProcessJournal {
   /** Only the next normal, initialized runner may bind a verified empty journal. */
   async consumeRecoveryHandoff() {
     if (this.canConfirmRuntimeAbsence() || this.recoveryBlocked) return;
+    let unlinkStarted = false;
     let claimed = false;
     let storagePhase = false;
     let storageError = false;
     let bundleBlocked = false;
+    let bundleCheckFailed = false;
     let nonRegularReceipt = false;
     const checkBundleStorage = async () => {
-      bundleBlocked = !(await canRecoverBundleCoverage(this.root, true));
+      bundleBlocked = !(await canRecoverBundleCoverage(this.root, true).catch((error: unknown) => {
+        bundleCheckFailed = true;
+        throw error;
+      }));
       if (bundleBlocked) throw new Error("Unresolved bundle storage.");
     };
     try {
@@ -630,6 +637,7 @@ export class TrackedProcessJournal {
         // Only one process can remove the source path. The durable unlink
         // precedes the journal binding, so an interrupted claim cannot be replayed.
         storagePhase = true;
+        unlinkStarted = true;
         await unlink(this.recoveryHandoff);
         claimed = true;
         await this.syncJournalDirectory();
@@ -644,17 +652,21 @@ export class TrackedProcessJournal {
     } catch (error) {
       this.restoredCoverage = false;
       const code = errorCode(error);
-      if (nonRegularReceipt) {
+      const timedOut = error instanceof RunnerError && error.error.code === "timeout";
+      if (timedOut && unlinkStarted && !claimed) {
+        this.adviseRecovery("recovery_receipt_check_required");
+      } else if (nonRegularReceipt) {
         this.adviseRecovery("recovery_receipt_not_regular");
       } else if (
         storageError ||
+        bundleCheckFailed ||
         (storagePhase && code !== "ENOENT") ||
         (this.incompleteEmptyJournal && isRecoveryStorageError(code))
       ) {
         this.adviseRecovery("recovery_storage_check_required");
       } else if (bundleBlocked) {
         this.adviseRecovery("recovery_bundle_cleanup_required");
-      } else if (!claimed && error instanceof RunnerError && error.error.code === "timeout") {
+      } else if (!unlinkStarted && timedOut) {
         this.adviseRecovery("recovery_startup_retry");
       } else if (claimed || this.incompleteEmptyJournal) {
         this.adviseRecovery("offline_recovery_required");

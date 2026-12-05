@@ -21,6 +21,8 @@ const failHandoff = vi.hoisted(() => ({
   relatch: false,
   cleared: false,
   readFailure: false,
+  bundleReadPath: undefined as string | undefined,
+  beforeUnlink: undefined as (() => Promise<void>) | undefined,
   beforeRead: undefined as (() => void) | undefined,
 }));
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
@@ -58,7 +60,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      if (String(args[0]) === failHandoff.bundleReadPath)
+        return Promise.reject(
+          Object.assign(new Error("Synthetic bundle read error"), {
+            code: "EMFILE",
+          }),
+        );
+      return actual.readdir(...args);
+    },
     unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      if (path.basename(String(args[0])) === "coverage-recovery.handoff")
+        await failHandoff.beforeUnlink?.();
       await actual.unlink(...args);
       if (failHandoff.clear && path.basename(String(args[0])) === "coverage-recovery.pending") {
         failHandoff.cleared = true;
@@ -1528,6 +1541,65 @@ it("advises a normal retry when verification times out before claiming the recei
   await retry.consumeRecoveryHandoff();
   expect(retry.canConfirmRuntimeAbsence()).toBe(true);
 });
+
+it("guides operators to check the receipt when unlink is still pending at timeout", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  const receipt = await readFile(f.handoff);
+  const beforeJournal = await readFile(f.file);
+  const current = f.journal("normal-start");
+  await current.restore(() => "gone");
+  const entered = latch();
+  const release = latch();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  failHandoff.beforeUnlink = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  try {
+    const consumed = current.consumeRecoveryHandoff();
+    await waitForSync(entered.promise, consumed);
+    await vi.advanceTimersByTimeAsync(5_001);
+    await consumed;
+    expect(current.health()).toMatchObject({ recovery: "recovery_receipt_check_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    await expect(readFile(f.handoff)).resolves.toEqual(receipt);
+  } finally {
+    failHandoff.beforeUnlink = undefined;
+    release.resolve();
+    await current.afterWritesDrain(async () => {});
+    vi.useRealTimers();
+  }
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(f.file)).resolves.toEqual(beforeJournal);
+  expect(current.health()).toMatchObject({ recovery: "recovery_receipt_check_required" });
+});
+
+it.each([
+  { withReceipt: true, nested: false },
+  { withReceipt: false, nested: false },
+  { withReceipt: true, nested: true },
+])(
+  "requires a storage check on bundle read failure (receipt: $withReceipt, nested: $nested)",
+  async ({ withReceipt, nested }) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    if (!withReceipt) await rm(f.handoff);
+    const current = f.journal("normal-start");
+    await current.restore(() => "gone");
+    try {
+      const storage = path.join(f.root, ".runner-bundle-v2-Abc123");
+      await mkdir(storage);
+      failHandoff.bundleReadPath = nested ? storage : f.root;
+      await current.consumeRecoveryHandoff();
+    } finally {
+      failHandoff.bundleReadPath = undefined;
+    }
+    expect(current.health()).toMatchObject({ recovery: "recovery_storage_check_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    if (withReceipt) await expect(readFile(f.handoff)).resolves.toBeInstanceOf(Buffer);
+  },
+);
 
 it.each([true, false])(
   "classifies verifyJournal storage errors regardless of restore success (%s)",
