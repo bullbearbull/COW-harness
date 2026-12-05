@@ -1,3 +1,5 @@
+import type { DiffLineComment } from "@cow-harness/protocol";
+
 export interface MergeReviewFile {
   path: string;
   previousPath?: string;
@@ -19,6 +21,14 @@ export interface MergeReview {
   checks: { name: string; state: "passed" | "failed" | "pending" }[];
   files: MergeReviewFile[];
   truncated: boolean;
+}
+
+export interface MergeLineCommentPage {
+  liveReview: "available" | "unavailable";
+  baseSha: string | null;
+  headSha: string | null;
+  comments: (DiffLineComment & { previousRevision: boolean | null })[];
+  nextCursor: string | null;
 }
 
 export interface MergeAnswerState {

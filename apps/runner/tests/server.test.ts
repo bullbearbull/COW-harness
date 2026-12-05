@@ -1139,6 +1139,18 @@ describe("runner HTTP service", () => {
       error: { code: "conflict", message: "The workspace is stopping its commands." },
     });
 
+    const source = path.join(fixture.root, "source");
+    const seedFile = path.join(fixture.root, "admission-fixture.bundle");
+    git(source, "bundle", "create", seedFile, "HEAD");
+    await expect(
+      fixture.client.prepareBundle(
+        { issueId, sessionId, branch, head: start },
+        await readFile(seedFile),
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "The workspace is stopping its commands." },
+    });
+
     // No scan or cwd evidence remains; only the preserved identity can be verified.
     discovered = false;
     deletedCwd = path.dirname(work);

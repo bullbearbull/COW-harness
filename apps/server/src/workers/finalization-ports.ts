@@ -23,6 +23,10 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
   inspect(
     sessionId: string,
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
+  /** An authenticated generation-aware check; status/404 alone is not proof. */
+  preparationAbsent?(sessionId: string): Promise<boolean>;
+  /** Cancel only a runner-confirmed pending preparation during restart recovery. */
+  recoverInterruptedPreparation?(sessionId: string): Promise<boolean>;
   /** Process identity is checked independently of the delivery of stop signals. */
   running(sessionId: string): Promise<number>;
   discard(sessionId: string): Promise<string[]>;

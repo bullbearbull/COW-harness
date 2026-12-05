@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
-import { agentWake, agentWakeChain, event } from "../db/schema.js";
+import { agentWake, agentWakeChain, event, thread } from "../db/schema.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 
 export type Wake = typeof agentWake.$inferSelect;
@@ -54,6 +54,23 @@ export class WakeStore {
       .all();
   }
 
+  queuedForThread(projectId: string, threadId: string): Wake[] {
+    return this.db
+      .select({ wake: agentWake })
+      .from(agentWake)
+      .innerJoin(event, eq(event.id, agentWake.triggerId))
+      .where(
+        and(
+          eq(agentWake.state, "queued"),
+          eq(event.projectId, projectId),
+          eq(event.threadId, threadId),
+        ),
+      )
+      .orderBy(asc(event.seq), asc(agentWake.agentId))
+      .all()
+      .map(({ wake }) => wake);
+  }
+
   start(agentId: string, triggerId: string): number | undefined {
     return this.db
       .update(agentWake)
@@ -62,7 +79,20 @@ export class WakeStore {
         startedAt: this.clock.iso(),
         attempts: sql`${agentWake.attempts} + 1`,
       })
-      .where(and(key(agentId, triggerId), eq(agentWake.state, "queued")))
+      .where(
+        and(
+          key(agentId, triggerId),
+          eq(agentWake.state, "queued"),
+          // A pre-existing queued row only takes its running lease once the
+          // thread is open. No attempt or completion is recorded while hidden.
+          sql`NOT EXISTS (
+          SELECT 1 FROM ${event}
+          JOIN ${thread} ON ${thread.id} = ${event.threadId}
+            AND ${thread.projectId} = ${event.projectId}
+          WHERE ${event.id} = ${triggerId} AND ${thread.status} = 'done'
+        )`,
+        ),
+      )
       .returning({ attempts: agentWake.attempts })
       .get()?.attempts;
   }

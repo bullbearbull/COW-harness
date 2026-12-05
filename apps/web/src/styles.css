@@ -202,3 +202,28 @@ fieldset label {
 .merge-review dd {
   overflow-wrap: anywhere;
 }
+
+.review-diff-patch {
+  overflow-x: auto;
+}
+
+.review-diff-line {
+  display: grid;
+  grid-template-columns: 3.5rem 3.5rem minmax(0, 1fr);
+  align-items: baseline;
+}
+
+.review-diff-line code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-diff-gutter {
+  font-variant-numeric: tabular-nums;
+  margin-inline-end: 0.2rem;
+  text-align: end;
+}
+
+.review-diff-row :is(ul, form) {
+  margin-inline-start: 7rem;
+}

@@ -311,6 +311,31 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     };
   }
 
+  async preparationAbsent(sessionId: string) {
+    const { issue, session } = this.#load(sessionId);
+    if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;
+    const current = await this.#status(issue.id);
+    const scope =
+      current?.sessionId === session.id
+        ? this.#scope(current, issue.id, sessionId)
+        : { issueId: issue.id, sessionId };
+    return (await checked(() => this.deps.client.preparationStatus(scope))).state === "absent";
+  }
+
+  async recoverInterruptedPreparation(sessionId: string) {
+    const { issue, session } = this.#load(sessionId);
+    if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;
+    const current = await this.#status(issue.id);
+    // Never cancel a completed or unrelated workspace when resuming an
+    // interrupted pre-session import. Incomplete successful work stays locked.
+    if (current?.sessionId !== sessionId || current.prepareComplete !== false) return false;
+    const scope = this.#scope(current, issue.id, sessionId);
+    if ((await checked(() => this.deps.client.preparationStatus(scope))).state !== "present")
+      return false;
+    await this.discardPreparation(sessionId);
+    return this.preparationAbsent(sessionId);
+  }
+
   async running(sessionId: string) {
     const { session, issue } = this.#load(sessionId);
     const status = await this.#status(issue.id);

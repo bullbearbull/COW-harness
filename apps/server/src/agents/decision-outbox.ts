@@ -1,4 +1,4 @@
-import { type ActorRef, MessageEnvelope } from "@cow-harness/protocol";
+import { type ActorRef, isClosedThread, MessageEnvelope } from "@cow-harness/protocol";
 import type { Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import type { Messages } from "../messages.js";
@@ -8,7 +8,7 @@ import { ToolFailure } from "../tools/errors.js";
 import { decisionRecord } from "../tools/handlers.js";
 
 export function threadClosed(thread: ThreadRow): boolean {
-  return ["done", "failed", "stopped"].includes(thread.status);
+  return isClosedThread(thread.status) || ["failed", "stopped"].includes(thread.status);
 }
 
 /** The fence is durable before the first model call can dispatch any tool. */

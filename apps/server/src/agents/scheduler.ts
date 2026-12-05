@@ -1,6 +1,7 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
+import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
 import type { WakeStore } from "./wakes.js";
 
@@ -140,6 +141,30 @@ export class Scheduler {
     this.#tails.set(agentId, next);
   }
 
+  /** Retry only a read of queued wake IDs; actual claims still happen in enqueue. */
+  async retryQueuedLookup(lookup: () => void): Promise<void> {
+    if (this.#closing) return;
+    this.#pending++;
+    try {
+      for (let retry = 0; !this.#closing; retry++) {
+        try {
+          lookup();
+          return;
+        } catch (error) {
+          const delay = WAKE_RETRY_DELAYS_MS[retry];
+          if (delay === undefined || !retryableWakeError(error)) {
+            this.#logError(error);
+            return;
+          }
+          await this.#waitToRetry(this.#cancelClaims, delay);
+        }
+      }
+    } finally {
+      this.#pending--;
+      if (this.#pending === 0) this.#notifyIdle();
+    }
+  }
+
   idle(): Promise<void> {
     if (this.#pending === 0 || this.#lifetime.signal.aborted) return Promise.resolve();
     return new Promise((resolve) => this.#waiters.push(resolve));
@@ -207,6 +232,8 @@ export class Scheduler {
  * alone; a person's message resets the count for the project.
  */
 export class Router {
+  readonly #queuedLookups = new Set<string>();
+
   constructor(
     private readonly board: Board,
     private readonly scheduler: Scheduler,
@@ -217,9 +244,28 @@ export class Router {
   attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
     const chainLimited = new WeakSet<StoredEvent>();
     const prepareWake = log.subscribeBeforeCommit((stored) => {
-      if (!stored.line.type.startsWith("message.")) return;
-      const target = this.#target(stored.line.payload as MessageEnvelope);
+      const { line } = stored;
+      if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
+      const target =
+        line.type === DIFF_COMMENT_CREATED
+          ? this.#diffCommentTarget(line)
+          : this.#target(line.payload as MessageEnvelope);
       if (target === undefined) return;
+      const thread =
+        stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
+      if (thread !== undefined && isClosedThread(thread.status)) {
+        this.board.recordClosedThreadRejection(
+          thread,
+          {
+            actor: { kind: "system", id: systemActorId },
+            trust: "relay",
+            threadId: thread.id,
+            causedBy: stored.line.id,
+          },
+          "wake",
+        );
+        return;
+      }
       // Owner answers already have an atomic outbox, including their own
       // model-unavailable retry and first-call fence. Do not journal them twice.
       if (stored.line.type === "message.decision.answer") {
@@ -244,6 +290,9 @@ export class Router {
     const dispatch = log.subscribe((stored) => this.route(stored));
     try {
       for (const wake of this.store.recover(log, systemActorId)) {
+        const trigger = log.get(wake.triggerId)?.line;
+        const thread = trigger?.thread == null ? undefined : this.board.getThread(trigger.thread);
+        if (thread !== undefined && isClosedThread(thread.status)) continue;
         this.scheduler.enqueue(wake.agentId, wake.triggerId);
       }
     } catch (error) {
@@ -256,7 +305,29 @@ export class Router {
 
   /** The notification is only a hint; duplicate delivery cannot create a wake. */
   route({ line }: StoredEvent): void {
-    if (!line.type.startsWith("message.")) return;
+    if (
+      line.thread !== null &&
+      (line.type === "thread.wake_retry_requested" ||
+        (line.type === "thread.status_changed" &&
+          line.payload.action === "reopen" &&
+          line.payload.after === "working"))
+    ) {
+      const threadId = line.thread;
+      if (this.#queuedLookups.has(threadId)) return;
+      this.#queuedLookups.add(threadId);
+      void this.scheduler
+        .retryQueuedLookup(() => {
+          const reopened = this.board.getThread(threadId);
+          if (reopened?.projectId !== line.project || isClosedThread(reopened.status)) return;
+          for (const wake of this.store.queuedForThread(line.project, threadId))
+            this.scheduler.enqueue(wake.agentId, wake.triggerId);
+        })
+        .finally(() => this.#queuedLookups.delete(threadId));
+      return;
+    }
+    if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
+    const thread = line.thread === null ? undefined : this.board.getThread(line.thread);
+    if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {
       const target = this.#target(line.payload as MessageEnvelope);
       if (target !== undefined) this.scheduler.enqueue(target, line.id, false);
@@ -265,6 +336,18 @@ export class Router {
     for (const wake of this.store.forTrigger(line.id)) {
       this.scheduler.enqueue(wake.agentId, wake.triggerId);
     }
+  }
+
+  #diffCommentTarget(line: StoredEvent["line"]): string | undefined {
+    if (line.thread === null || line.actor.kind !== "human" || line.trust !== "principal")
+      return undefined;
+    const thread = this.board.getThread(line.thread);
+    if (thread?.projectId !== line.project || ["failed", "stopped"].includes(thread.status))
+      return undefined;
+    // Completed and hidden threads reach the shared rejection audit in prepareWake.
+    return this.board.getProject(line.project)?.ownerId === line.actor.id
+      ? thread.orchestratorId
+      : undefined;
   }
 
   #target(envelope: MessageEnvelope): string | undefined {

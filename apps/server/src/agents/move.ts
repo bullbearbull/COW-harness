@@ -1,7 +1,7 @@
-import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
+import { AliasTable, isClosedThread, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
-import type { EventLog } from "../events/log.js";
+import type { AppendInput, EventLog } from "../events/log.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
 import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
@@ -52,6 +52,20 @@ export async function runMove(
     return;
   }
 
+  if (thread !== undefined && isClosedThread(thread.status)) {
+    deps.board.recordClosedThreadRejection(
+      thread,
+      {
+        actor,
+        trust: "relay",
+        threadId: thread.id,
+        causedBy: trigger.line.id,
+      },
+      "wake",
+    );
+    return;
+  }
+
   const aliases = new AliasTable();
   const input: MoveInput =
     thread === undefined
@@ -93,41 +107,79 @@ export async function runMove(
     trigger.line.type !== "message.decision.answer" || deps.models.isAvailable(assignment.model),
   );
   if (answer === false) return;
-  await deps.models.run({
-    role: layer,
-    ...assignment,
-    system: input.system,
-    prompt: input.prompt,
-    tools,
-    maxSteps: deps.maxSteps,
-    ...(signal === undefined ? {} : { signal }),
-    captureInput: true,
-    record: (entry, snapshot, captureFailed) => {
-      if (signal?.aborted) return;
-      deps.log.appendModelTurn(
+  let succeeded = false;
+  try {
+    await deps.models.run({
+      role: layer,
+      ...assignment,
+      system: input.system,
+      prompt: input.prompt,
+      tools,
+      maxSteps: deps.maxSteps,
+      ...(signal === undefined ? {} : { signal }),
+      captureInput: true,
+      record: (entry, snapshot, captureFailed) => {
+        if (signal?.aborted) return;
+        deps.log.appendModelTurn(
+          {
+            projectId,
+            threadId,
+            actor,
+            trust: "relay",
+            payload: { role: layer, refs: input.refs, ...entry },
+            causedBy: triggerEventId,
+          },
+          snapshot,
+          captureFailed,
+        );
+      },
+    });
+    signal?.throwIfAborted();
+    succeeded = true;
+  } finally {
+    // A live terminal failure must settle the answer without allowing its
+    // already-fenced model move to run again. An abort during engine shutdown
+    // is recovered by the durable started marker on the next boot.
+    if (answer !== undefined && !signal?.aborted) {
+      await persistAnswerSettlement(
+        deps.log,
         {
           projectId,
           threadId,
           actor,
           trust: "relay",
-          payload: { role: layer, refs: input.refs, ...entry },
+          type: "decision.answer_processed",
+          payload: succeeded ? { decisionId: answer } : { decisionId: answer, reason: "failed" },
           causedBy: triggerEventId,
         },
-        snapshot,
-        captureFailed,
+        signal,
       );
-    },
-  });
-  signal?.throwIfAborted();
-  if (answer !== undefined) {
-    deps.log.append({
-      projectId,
-      threadId,
-      actor,
-      trust: "relay",
-      type: "decision.answer_processed",
-      payload: { decisionId: answer },
-      causedBy: triggerEventId,
-    });
+    }
   }
+}
+
+// Retry only the terminal marker, never the fenced model move. Check the
+// durable evidence every time in case a write committed before an error was
+// observed. Exhaustion retains answer_started for startup recovery.
+async function persistAnswerSettlement(log: EventLog, input: AppendInput, signal?: AbortSignal) {
+  const { threadId, causedBy } = input;
+  if (threadId === null || causedBy === undefined) return;
+  let failure: unknown;
+  for (const delay of [0, 25, 50]) {
+    if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    if (signal?.aborted || !log.isOpen) return;
+    try {
+      if (
+        !log.hasDecisionAnswerMarker(input.projectId, threadId, causedBy, [
+          "decision.answer_processed",
+        ])
+      ) {
+        log.append(input);
+      }
+      return;
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
 }

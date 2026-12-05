@@ -692,6 +692,8 @@ export function createRunnerHandler({
             privateBundle(root, async (dir, file) => {
               await receiveBundle(req, file);
               return queue(issueId, async () => {
+                if (!checkpoint && !upload.removalRequested)
+                  tracker.requireWorkspaceAdmission(work);
                 if (upload.removalRequested || !tracker.canConfirmRuntimeAbsence())
                   throw new RunnerError(
                     "conflict",

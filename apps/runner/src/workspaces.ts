@@ -69,7 +69,15 @@ export interface PendingWorkspaceStatus {
   changed?: never;
 }
 
-export type WorkspaceStatus = ExistingWorkspaceStatus | PendingWorkspaceStatus;
+export interface IncompleteWorkspaceStatus extends Omit<PendingWorkspaceStatus, "prepareComplete"> {
+  prepareComplete: true;
+  incomplete: true;
+}
+
+export type WorkspaceStatus =
+  | ExistingWorkspaceStatus
+  | PendingWorkspaceStatus
+  | IncompleteWorkspaceStatus;
 
 const MAX_GENERATION_BYTES = 384;
 const fileIdentityPattern = /^[0-9]{1,20}:[0-9]{1,20}:-?[0-9]{1,25}$/u;
@@ -695,12 +703,19 @@ export class Workspaces {
     if (state !== undefined) await rm(state, { force: true });
   }
 
-  async prepareBranch(input: {
-    issueId: string;
-    sessionId: string;
-    branch: string;
-    start: string;
-  }): Promise<PreparedWorktree> {
+  /** Reserve the new seed's generation before its first destination write. */
+  async beginBundlePreparation(issueId: string, sessionId: string): Promise<string> {
+    if (!isRunnerSessionId(sessionId))
+      throw new RunnerError("invalid_input", "The session ID is invalid.");
+    await this.checkedIssue(issueId, true);
+    if (await directoryIdentity(this.worktreePath(issueId))) throw staleGeneration();
+    return (await this.beginGeneration(issueId, sessionId)).generation;
+  }
+
+  async prepareBranch(
+    input: { issueId: string; sessionId: string; branch: string; start: string },
+    pending?: string,
+  ): Promise<PreparedWorktree> {
     const { issueId, sessionId, branch, start } = input;
     if (!isRunnerSessionId(sessionId))
       throw new RunnerError("invalid_input", "The session ID is invalid.");
@@ -716,6 +731,7 @@ export class Workspaces {
     const home = this.homePath(issueId);
     if (!(await exists(home))) await mkdir(home, { mode: 0o700 });
     if (await exists(work)) {
+      if (pending !== undefined) throw staleGeneration();
       const current = await this.status(issueId);
       if (current.branch !== branch) {
         throw new RunnerError("conflict", "The worktree is on another branch.");
@@ -739,7 +755,15 @@ export class Workspaces {
       "--format=%(refname)",
       ref,
     ]);
-    const record = await this.beginGeneration(issueId, sessionId);
+    const record =
+      pending === undefined
+        ? await this.beginGeneration(issueId, sessionId)
+        : (await this.verifyGeneration(issueId, pending, sessionId)).record;
+    if (
+      pending !== undefined &&
+      (record.prepareComplete !== false || record.worktreeIdentity !== undefined)
+    )
+      throw staleGeneration();
     if (refs.toString().split("\n").includes(ref)) {
       await this.git(issueId, repo, ["branch", "-f", branch, start]);
       await this.git(issueId, repo, ["worktree", "add", work, branch]);
@@ -751,8 +775,16 @@ export class Workspaces {
   }
 
   async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
+    return this.readWorktreeStatus(issueId, includeIgnored, includeIgnored);
+  }
+
+  private async readWorktreeStatus(
+    issueId: string,
+    includeIgnored: boolean,
+    enforceCleanIndex: boolean,
+  ) {
     let submodules: string[] = [];
-    if (includeIgnored) {
+    if (enforceCleanIndex) {
       // A clean status alone is insufficient if Git is told not to inspect
       // some tracked paths. NUL-delimit so path content cannot forge a tag.
       const { stdout: indexed } = await this.runWorktreeGit(issueId, GUARDED_INDEX, {
@@ -894,6 +926,15 @@ export class Workspaces {
           prepareComplete: false,
         };
       }
+      if (verified?.prepareComplete === true && verified.sessionId !== undefined) {
+        return {
+          worktreeMissing: true,
+          incomplete: true,
+          generation: verified.generation,
+          sessionId: verified.sessionId,
+          prepareComplete: true,
+        };
+      }
       throw new RunnerError("not_found", "The workspace worktree does not exist.");
     }
     if (verified === undefined) return status;
@@ -907,12 +948,46 @@ export class Workspaces {
   }
 
   async discardChanges(issueId: string, includeIgnored = false): Promise<string[]> {
-    const { changed } = await this.status(issueId, includeIgnored);
-    await this.runWorktreeGit(issueId, ["reset", "--hard", "HEAD"]);
-    await this.runWorktreeGit(issueId, ["clean", includeIgnored ? "-fdx" : "-fd"]);
-    if (includeIgnored && !(await this.status(issueId, true)).clean)
-      throw new RunnerError("conflict", "The scoped workspace still contains changes.");
+    // Before reset this is a report, not an index attestation. In particular,
+    // a merge conflict has non-zero index stages that reset is meant to clear.
+    const { changed } = await this.readWorktreeStatus(issueId, includeIgnored, false);
+    const options = { guarded: includeIgnored };
+    await this.runWorktreeGit(issueId, ["reset", "--hard", "HEAD"], options);
+    await this.runWorktreeGit(issueId, ["clean", includeIgnored ? "-fdx" : "-fd"], options);
+    if (includeIgnored) {
+      await this.cleanNestedOutputs(issueId);
+      if (!(await this.status(issueId, true)).clean)
+        throw new RunnerError("conflict", "The scoped workspace still contains changes.");
+    }
     return changed.map((entry) => entry.path);
+  }
+
+  private async cleanNestedOutputs(issueId: string) {
+    const work = await realpath(await this.requireWorktree(issueId));
+    const { changed } = await this.readWorktreeStatus(issueId, true, false);
+    for (const entry of changed) {
+      if (entry.kind !== "untracked") continue;
+      const relative = entry.path.replace(/\/$/u, "");
+      const candidate = path.resolve(work, relative);
+      if (!isInside(work, candidate) || candidate === work) continue;
+      const actual = await realpath(candidate);
+      if (actual !== candidate || !(await lstat(candidate)).isDirectory()) continue;
+      // Only remove ordinary .git directories rooted in this worktree. A
+      // linked worktree/gitfile, symlink or tracked gitlink is not disposable.
+      const metadata = path.join(candidate, ".git");
+      try {
+        if (!(await lstat(metadata)).isDirectory() || (await realpath(metadata)) !== metadata)
+          continue;
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") continue;
+        throw error;
+      }
+      const tracked = await this.runWorktreeGit(issueId, ["ls-files", "-z", "--", relative], {
+        guarded: true,
+      });
+      if (tracked.stdout.length !== 0) continue;
+      await this.runWorktreeGit(issueId, ["clean", "-ffdx", "--", relative], { guarded: true });
+    }
   }
 
   async resetBranch(issueId: string, sha: string): Promise<void> {

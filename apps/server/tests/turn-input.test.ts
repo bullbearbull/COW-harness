@@ -110,6 +110,10 @@ describe("recorded model inputs", () => {
       const before = auditKey();
       expect(before).toBeInstanceOf(Buffer);
       sqlite.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
+        DROP INDEX event_model_usage_history;
+        DROP INDEX event_model_error_history;
+        DROP INDEX agent_activity_latest_elicitation;
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;
@@ -134,6 +138,10 @@ describe("recorded model inputs", () => {
     try {
       const { sqlite } = s.engine.database;
       sqlite.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
+        DROP INDEX event_model_usage_history;
+        DROP INDEX event_model_error_history;
+        DROP INDEX agent_activity_latest_elicitation;
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;

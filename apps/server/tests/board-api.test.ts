@@ -598,6 +598,125 @@ describe("board HTTP API", () => {
     ]);
   });
 
+  it("reads only bounded source pages and preserves exhaustive Inbox ordering", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const thread = s.board.createThread({
+      projectId: s.projectId,
+      title: "Inbox review",
+      goal: "Review all three sources.",
+      orchestratorId: s.engine.system.id,
+      openEventId: s.engine.ids.next("evt"),
+    });
+    const expected: { createdAt: string; kind: string; id: string }[] = [];
+    for (let i = 0; i < 212; i++) {
+      // Groups share a timestamp across kinds and IDs; exercise all tiebreakers.
+      if (i % 4 === 0) s.clock.advance(1_000);
+      const comment = s.board.addComment({ issueId: issue.id, body: "Review this entry." }, s.meta);
+      const [mention] = s.board.recordMentions(issue.id, comment.id, [s.ownerId], s.meta);
+      if (mention === undefined) throw new Error("missing mention fixture");
+      expected.push({ createdAt: mention.createdAt, kind: "mention", id: mention.id });
+      const card = s.board.createDecision({
+        id: s.engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId: issue.id,
+        request: {
+          question: "Continue?",
+          options: [
+            { label: "Yes", consequence: "Continue." },
+            { label: "No", consequence: "Pause." },
+          ],
+          recommended: 0,
+        },
+        requestEventId: s.engine.ids.next("evt"),
+      });
+      expected.push({ createdAt: card.createdAt, kind: "decision", id: card.id });
+      const session = s.newSession(issue.id, comment.id);
+      const elicitationAt = s.clock.iso();
+      if (i % 2 === 0) {
+        s.board.addActivity({
+          sessionId: session.id,
+          authorId: s.workerId,
+          type: "elicitation",
+          body: "Choose a format.",
+        });
+      }
+      if (i === 0) s.clock.advance(500);
+      s.board.setSessionState(session.id, "awaitingInput", {
+        ...s.meta,
+        projectId: s.projectId,
+      });
+      expected.push({
+        createdAt: i % 2 === 0 ? elicitationAt : s.clock.iso(),
+        kind: "blocked_session",
+        id: session.id,
+      });
+    }
+    expected.sort(
+      (a, b) =>
+        b.createdAt.localeCompare(a.createdAt) ||
+        b.kind.localeCompare(a.kind) ||
+        b.id.localeCompare(a.id),
+    );
+    const mentions = vi.spyOn(s.board, "pageInboxMentions");
+    const decisions = vi.spyOn(s.board, "pageInboxDecisions");
+    const sessions = vi.spyOn(s.board, "pageInboxWaitingSessions");
+    const legacy = vi.spyOn(s.board, "listInboxMentions");
+    const issueReads = vi.spyOn(s.board, "getIssue");
+    const threadReads = vi.spyOn(s.board, "getThread");
+    const evidenceReads = vi.spyOn(s.board, "latestInboxElicitation");
+    const path = `/projects/${s.projectId}/inbox?view=all`;
+
+    await checked(s.request, `${path}&cursor=not-an-inbox-cursor`, "GET", 400);
+    for (const read of [
+      mentions,
+      decisions,
+      sessions,
+      legacy,
+      issueReads,
+      threadReads,
+      evidenceReads,
+    ]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+    const first = await (await checked(s.request, `${path}&limit=7`)).json();
+    expect(first.items).toHaveLength(7);
+    for (const source of [mentions, decisions, sessions]) {
+      expect(source).toHaveBeenCalledTimes(1);
+      expect(source.mock.results[0]?.value).toHaveLength(8);
+    }
+    expect(issueReads).toHaveBeenCalledTimes(7);
+    expect(threadReads).toHaveBeenCalledTimes(
+      first.items.filter((row: { kind: string }) => row.kind === "decision").length,
+    );
+    expect(evidenceReads).toHaveBeenCalledTimes(
+      first.items.filter((row: { kind: string }) => row.kind === "blocked_session").length,
+    );
+    expect(legacy).not.toHaveBeenCalled();
+
+    type Key = (typeof expected)[number];
+    const rows: Key[] = first.items;
+    const cursors = new Set<string>();
+    let cursor: string | null = first.nextCursor;
+    while (cursor !== null) {
+      expect(cursors.has(cursor)).toBe(false);
+      cursors.add(cursor);
+      const page = await (
+        await checked(s.request, `${path}&limit=31&cursor=${encodeURIComponent(cursor)}`)
+      ).json();
+      expect(page.items.length).toBeLessThanOrEqual(31);
+      rows.push(...page.items);
+      cursor = page.nextCursor;
+      expect(rows.length).toBeLessThanOrEqual(expected.length);
+    }
+    expect(rows.map(({ createdAt, kind, id }) => ({ createdAt, kind, id }))).toEqual(expected);
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(expected.length);
+    for (const source of [mentions, decisions, sessions]) {
+      expect(source).toHaveBeenCalledTimes(cursors.size + 1);
+      for (const result of source.mock.results) expect(result.value.length).toBeLessThanOrEqual(32);
+    }
+  });
+
   it("opens and reuses Worker sessions when the issue delegate actually changes", async () => {
     const s = fixture();
     const response = await checked(s.request, `/projects/${s.projectId}/issues`, "POST", 201, {

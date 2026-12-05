@@ -154,11 +154,13 @@ function statusBody(body: unknown): boolean {
       !Object.hasOwn(body, "changed") &&
       isGeneration(body.generation) &&
       isRunnerSessionId(body.sessionId) &&
-      body.prepareComplete === false
+      ((body.prepareComplete === false && !Object.hasOwn(body, "incomplete")) ||
+        (body.prepareComplete === true && body.incomplete === true))
     );
   }
   return (
     !Object.hasOwn(body, "worktreeMissing") &&
+    !Object.hasOwn(body, "incomplete") &&
     (body.branch === null || populated(body.branch)) &&
     commitId(body.head) &&
     typeof body.clean === "boolean" &&

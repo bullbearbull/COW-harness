@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { OutputRef, Text, ThreadState } from "./common.js";
+import { OutputRef, Text, ThreadLifecycleAction, ThreadState } from "./common.js";
 import { checkDecisionRequest, DecisionRequestShape } from "./decisions.js";
 import {
   ActorId,
@@ -68,6 +68,12 @@ export const ThreadReadInput = z.strictObject({
   cursor: Text.optional(),
 });
 export type ThreadReadInput = z.infer<typeof ThreadReadInput>;
+
+export const ThreadStatusInput = z.strictObject({
+  threadId: ThreadId,
+  action: ThreadLifecycleAction,
+});
+export type ThreadStatusInput = z.infer<typeof ThreadStatusInput>;
 
 export const ChatReplyInput = z.strictObject({
   text: Text,
@@ -317,6 +323,12 @@ export const PrStatusInput = z.strictObject({
 });
 export type PrStatusInput = z.infer<typeof PrStatusInput>;
 
+export const DecisionDiffCommentsInput = z.strictObject({
+  decisionId: DecisionId,
+  before: EventId.optional(),
+});
+export type DecisionDiffCommentsInput = z.infer<typeof DecisionDiffCommentsInput>;
+
 export const DecisionExecuteInput = z.strictObject({
   decisionId: DecisionId,
 });
@@ -328,6 +340,7 @@ export const CoordinatorToolName = z.enum([
   "thread_note",
   "thread_list",
   "thread_read",
+  "thread_status",
   "chat_reply",
   "memory_read",
   "memory_write",
@@ -355,6 +368,7 @@ export const OrchestratorToolName = z.enum([
   "pr_link_issue",
   "pr_status",
   "decision_execute",
+  "decision_diff_comments",
   "memory_read",
   "memory_write",
 ]);
@@ -373,6 +387,7 @@ export const ToolInputs = z.strictObject({
   thread_note: ThreadNoteInput,
   thread_list: ThreadListInput,
   thread_read: ThreadReadInput,
+  thread_status: ThreadStatusInput,
   chat_reply: ChatReplyInput,
   memory_read: MemoryReadInput,
   memory_write: MemoryWriteInput,
@@ -396,6 +411,7 @@ export const ToolInputs = z.strictObject({
   pr_link_issue: PrLinkIssueInput,
   pr_status: PrStatusInput,
   decision_execute: DecisionExecuteInput,
+  decision_diff_comments: DecisionDiffCommentsInput,
 });
 export type ToolInputs = z.infer<typeof ToolInputs>;
 

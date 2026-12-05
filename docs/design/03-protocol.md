@@ -133,7 +133,8 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | --- | --- |
 | `thread_open(title, goal, citeMessageIds, constraints?)` | 새 스레드와 Orchestrator를 만든다 |
 | `thread_note(threadId, text, citeMessageIds?)` | 스레드에 메모를 보낸다 |
-| `thread_list(state?)`, `thread_read(threadId, cursor?)` | 스레드 목록과 내용을 읽는다 |
+| `thread_list(state?)`, `thread_read(threadId, cursor?)` | 스레드 목록과 내용을 읽는다. 기본 목록은 숨김 스레드를 제외한다 |
+| `thread_status(threadId, action)` | 스레드를 완료(`complete`), 숨김(`hide`), 다시 열기(`reopen`)한다. 거절 시 남은 일의 종류와 ID를 돌려준다 |
 | `chat_reply(text, outputs?)` | 사람에게 답한다 |
 | `memory_read(subject?)`, `memory_write(subject, content)` | 기억을 읽고 쓴다 |
 | `board_query(filter)` | 게시판을 읽는다(쓰기는 없다) |
@@ -146,6 +147,7 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | `checklist_update(title, steps)` | 체크리스트를 통째로 바꾼다 | 예 |
 | `decision_request(DecisionRequest)` | 결정 카드를 올린다 | 예 |
 | `decision_close(decisionId, reason)` | 필요 없어진 카드를 거둔다 | 예 |
+| `decision_diff_comments(decisionId, before?)` | 내 스레드의 커밋 고정 줄 댓글을 읽는다. 댓글은 병합 승인으로 취급하지 않는다 | 예 |
 | `report(outcome, summary, outputs)` | Coordinator에 보고한다 | 예 |
 | `request_thread(text, citeMessageIds?, idempotencyKey?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |

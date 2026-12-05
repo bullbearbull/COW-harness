@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,13 +69,35 @@ function git(directory: string, ...args: string[]) {
   }).trim();
 }
 
-it.runIf(process.platform === "linux")(
-  "runs a fake-model write Worker through real runner HTTP and retains the verified commit without publishing",
-  async () => {
+it.runIf(process.platform === "linux").each(["success", "failed", "killed"] as const)(
+  "settles a real runner HTTP write Worker after a %s destination import",
+  async (mode) => {
     const root = await mkdtemp(join(tmpdir(), "cow-write-adapter-"));
     const runnerRoot = join(root, "runner");
     const tracker = ProcessTracker.durable(runnerRoot);
-    const workspaces = new Workspaces({ root: runnerRoot });
+    const wrapper = join(root, "git-seed-fixture");
+    const pendingRecord = join(root, "observed-generation");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case "$PWD" in
+  '${runnerRoot}'/issues/*/repo.git)
+    case " $* " in
+      *" bundle unbundle "*)
+        for marker in '${runnerRoot}'/.runner-generations/*.json; do
+          test -f "$marker" || continue
+          cat "$marker" > '${pendingRecord}'
+        done
+        ${mode === "failed" ? "exit 9" : mode === "killed" ? "kill -KILL $$" : ":"}
+        ;;
+    esac
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const workspaces = new Workspaces({ root: runnerRoot, git: wrapper });
     await tracker.ready;
     expect(tracker.canConfirmRuntimeAbsence()).toBe(true);
     const server = createServer(createRunnerHandler({ workspaces, tracker, token }));
@@ -180,6 +202,30 @@ it.runIf(process.platform === "linux")(
       await s.engine.idle();
       if (typeof issueId !== "string" || typeof sessionId !== "string")
         throw new Error("Fixture IDs missing.");
+      if (mode !== "success") {
+        await vi.waitFor(
+          () => {
+            const session = s.engine.board.getSession(sessionId);
+            expect(session?.state).toBe("error");
+            expect(session?.finalizedAt).not.toBeNull();
+          },
+          { timeout: 15_000 },
+        );
+        const record = JSON.parse(await readFile(pendingRecord, "utf8"));
+        expect(record).toMatchObject({
+          sessionId,
+          prepareComplete: false,
+          generation: expect.any(String),
+        });
+        expect(
+          await client.preparationStatus({ sessionId, issueId, generation: record.generation }),
+        ).toEqual({ state: "absent" });
+        await expect(client.status(issueId)).rejects.toMatchObject({
+          error: { code: "not_found" },
+        });
+        expect(worker.remaining()).toBe(3);
+        return;
+      }
       await vi.waitFor(
         () => {
           const session = s.engine.board.getSession(sessionId);
@@ -312,6 +358,8 @@ function adapterFixture() {
     prepareBundle: vi.fn(async () => ({ head: base, generation })),
     importCheckpoint: vi.fn(async () => ({})),
     preparationStatus: vi.fn(async () => ({ state: "present" })),
+    stopAll: vi.fn(async () => ({ stopped: 0 })),
+    cancelPreparation: vi.fn(async () => ({})),
     terminationStatus: vi.fn(async () => ({ state: "gone" })),
   };
   const repo = new FakeRepo();
@@ -414,6 +462,42 @@ it("requires affirmative runner absence before calling a missing preparation dis
   f.client.preparationStatus.mockResolvedValueOnce({ state: "absent" });
   await expect(f.adapter.discardPreparation(f.session.id)).resolves.toBeUndefined();
   expect(f.client.terminationStatus).toHaveBeenCalledOnce();
+});
+
+it("leaves a completed preparation with a missing worktree locked", async () => {
+  const f = adapterFixture();
+  f.client.status.mockResolvedValue({
+    ...(await f.client.status()),
+    worktreeMissing: true,
+    incomplete: true,
+  } as Awaited<ReturnType<typeof f.client.status>>);
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(false);
+  await expect(f.adapter.preparationAbsent(f.session.id)).resolves.toBe(false);
+  expect(f.client.cancelPreparation).not.toHaveBeenCalled();
+});
+
+it("recovers an exact pending preparation after losing engine memory", async () => {
+  const f = adapterFixture();
+  f.client.status.mockResolvedValue({
+    ...(await f.client.status()),
+    prepareComplete: false,
+    worktreeMissing: true,
+  } as Awaited<ReturnType<typeof f.client.status>>);
+  f.client.cancelPreparation.mockImplementation(async () => {
+    f.client.status.mockRejectedValue(new RunnerError("not_found", "The fixture was removed."));
+    f.client.preparationStatus.mockResolvedValue({ state: "absent" });
+    return {};
+  });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(true);
+  expect(f.client.cancelPreparation).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      sessionId: f.session.id,
+      generation: expect.any(String),
+    }),
+  );
 });
 
 it("audits an authorized checkpoint upload even when the runner acknowledgment is lost", async () => {

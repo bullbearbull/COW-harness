@@ -2,6 +2,7 @@ import {
   DecisionRequest,
   DecisionRequestShape,
   type GitSha,
+  isClosedThread,
   PreservedRetirement,
   type ThreadId,
 } from "@cow-harness/protocol";
@@ -73,6 +74,8 @@ export class PreservedRefs {
     const owner = this.board.getProject(issue.projectId)?.ownerId === personId;
     const cards =
       issue.threadId === null || !owner ? [] : this.board.listDecisions(issue.threadId).reverse();
+    const thread = issue.threadId === null ? undefined : this.board.getThread(issue.threadId);
+    const closed = thread !== undefined && isClosedThread(thread.status);
     return this.board.listUnpushed(issue.id).map(({ ref, sha }) => {
       const discard = this.board.preservedDiscardState(issue.projectId, issue.id, ref, sha);
       const retired =
@@ -112,6 +115,7 @@ export class PreservedRefs {
         reason: reasons.find((value) => value === reason) ?? "retained_without_publication",
         canDiscard:
           owner &&
+          (!closed || decision !== undefined) &&
           (discard === "none" || discard === "pending") &&
           this.ports?.git.dropExpected !== undefined,
         ...(discard === "retired" ? { retired: true as const } : {}),
@@ -123,10 +127,17 @@ export class PreservedRefs {
 
   request(issue: IssueRow, personId: string, ref: string, sha: GitSha) {
     this.#requireOwner(issue, personId);
-    this.#requirePorts();
     return this.log.transaction(() => {
-      this.board.assertPreservedDiscardRequestAvailable(issue.id);
       const current = this.board.getIssue(issue.id) ?? issue;
+      if (current.threadId !== null) {
+        const thread = this.board.getThread(current.threadId);
+        if (thread === undefined || thread.projectId !== current.projectId)
+          throw conflict("The issue's thread is unavailable.");
+        if (isClosedThread(thread.status))
+          throw conflict("Reopen this thread before requesting a preserved work discard.");
+      }
+      this.#requirePorts();
+      this.board.assertPreservedDiscardRequestAvailable(issue.id);
       const row = this.#retained(current, ref);
       if (row?.sha !== sha) throw conflict("The recorded preserved commit changed.");
       const discard = this.board.preservedDiscardState(issue.projectId, issue.id, ref, sha);
@@ -324,6 +335,8 @@ export class PreservedRefs {
           if ((await checkWorkspace()) !== null)
             throw conflict("The runner did not verify removal of the recorded session workspace.");
         }
+        if ((await ports.workspace.preparationAbsent?.(session.id)) !== true)
+          throw conflict("The runner did not confirm absence of the recorded session preparation.");
         this.board.finishExternal(key, { phase: "workspace_removed" });
       }
       this.log.transaction(() => {

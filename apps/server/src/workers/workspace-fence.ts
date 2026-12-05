@@ -31,6 +31,20 @@ export function fenceFinalizationWorkspace(
   return {
     ...fenceWorkspace(workspace, signal),
     inspect: (...args) => run(() => workspace.inspect(...args)),
+    ...(workspace.preparationAbsent === undefined
+      ? {}
+      : {
+          preparationAbsent: (sessionId: string) =>
+            run(() => workspace.preparationAbsent?.(sessionId) ?? Promise.resolve(false)),
+        }),
+    ...(workspace.recoverInterruptedPreparation === undefined
+      ? {}
+      : {
+          recoverInterruptedPreparation: (sessionId: string) =>
+            run(
+              () => workspace.recoverInterruptedPreparation?.(sessionId) ?? Promise.resolve(false),
+            ),
+        }),
     running: (...args) => run(() => workspace.running(...args)),
     discard: (...args) => run(() => workspace.discard(...args)),
     bundle: (...args) => run(() => workspace.bundle(...args)),

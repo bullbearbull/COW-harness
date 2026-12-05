@@ -488,6 +488,10 @@ CREATE INDEX IF NOT EXISTS event_model_error_history
   ON event(project_id, unixepoch(ts, 'subsec') DESC, seq DESC)
   WHERE type = 'model.turn' AND json_type(payload, '$.error') = 'text';
 `,
+  `
+ALTER TABLE thread ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0
+  CHECK (hidden IN (0, 1) AND (hidden = 0 OR status = 'done'));
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

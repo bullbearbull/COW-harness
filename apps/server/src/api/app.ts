@@ -4,16 +4,16 @@ import {
   Effort,
   type ErrorCode,
   IdempotencyKey,
+  MergeHostOutcome,
   MessageKind,
   ModelAssignmentChange,
   Text,
-  ThreadState,
 } from "@cow-harness/protocol";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
-import type { DecisionRow, ThreadRow } from "../board.js";
+import type { DecisionRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { browserSecurityHeaders } from "../security-headers.js";
@@ -24,8 +24,10 @@ import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
+import { registerMergeLineCommentRoutes } from "./merge-line-comments.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
+import { registerThreadRoutes, threadView } from "./threads.js";
 import { registerUsageRoutes } from "./usage.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
@@ -55,6 +57,7 @@ const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
 const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
 const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
+const HostOutcomeBody = z.strictObject({ hostOutcome: MergeHostOutcome });
 const AssignmentChangeBody = z.strictObject({
   change: ModelAssignmentChange,
   confirm: z
@@ -151,12 +154,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     return c.json({ messageId: envelope.id }, 201);
   });
 
-  app.get("/api/projects/:projectId/threads", (c) => {
-    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
-    const status = c.req.query("status");
-    const parsed = status === undefined ? undefined : parse(ThreadState, status);
-    return c.json({ threads: engine.board.listThreads(project.id, parsed).map(threadView) });
-  });
+  registerThreadRoutes(app, engine);
 
   app.get("/api/projects/:projectId/models", (c) => {
     engine.requireMember(c.req.param("projectId"), c.get("personId"));
@@ -239,7 +237,9 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     const messages = engine.log.list({ threadId: thread.id, types: MESSAGE_TYPES, latest: 100 });
     return c.json({
       thread: threadView(thread),
-      decisions: engine.board.listDecisions(thread.id).map(decisionView),
+      decisions: engine.board
+        .listDecisions(thread.id)
+        .map((card) => decisionView(card, engine.board.canRecordMergeHostOutcome(card))),
       messages: messages.map(({ line }) => line.payload),
     });
   });
@@ -254,10 +254,23 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     return c.json({ messageId: envelope.id }, 201);
   });
 
+  registerMergeLineCommentRoutes(app, engine);
+
   app.get("/api/decisions/:decisionId/merge-review", async (c) => {
     const review = await engine.mergeReview(c.req.param("decisionId"), c.get("personId"));
     c.header("Cache-Control", "no-store");
     return c.json(review);
+  });
+
+  app.post("/api/decisions/:decisionId/host-outcome", async (c) => {
+    const { hostOutcome } = parse(HostOutcomeBody, await readJson(c.req.raw));
+    return c.json(
+      engine.board.recordMergeHostOutcome(
+        c.req.param("decisionId"),
+        c.get("personId"),
+        hostOutcome,
+      ),
+    );
   });
 
   app.post("/api/decisions/:decisionId/answer", async (c) => {
@@ -374,19 +387,7 @@ function digest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
-function threadView(thread: ThreadRow) {
-  return {
-    id: thread.id,
-    title: thread.title,
-    goal: thread.goal,
-    status: thread.status,
-    checklist: thread.checklist,
-    createdAt: thread.createdAt,
-    updatedAt: thread.updatedAt,
-  };
-}
-
-function decisionView(card: DecisionRow) {
+function decisionView(card: DecisionRow, canRecordMergeHostOutcome: boolean) {
   return {
     id: card.id,
     status: card.status,
@@ -396,5 +397,6 @@ function decisionView(card: DecisionRow) {
     answeredAt: card.answeredAt,
     executedAt: card.executedAt,
     execution: card.execution,
+    ...(canRecordMergeHostOutcome ? { canRecordMergeHostOutcome } : {}),
   };
 }

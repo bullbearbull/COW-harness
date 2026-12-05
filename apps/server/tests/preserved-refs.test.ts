@@ -58,6 +58,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     present = false;
   });
   const running = vi.fn(async () => 0);
+  const preparationAbsent = vi.fn(async () => !present);
   const workspace: FinalizationWorkspace = {
     prepare: async () => ({ head: COMMIT }),
     discardPreparation,
@@ -65,6 +66,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     stopAll: async () => ({ stopped: 0 }),
     inspect: async () => (present ? { branch: BRANCH, head: COMMIT, dirtyPaths: [] } : null),
     running,
+    preparationAbsent,
     discard: async () => [],
     bundle: async () => new Uint8Array(),
     restore: noOperation,
@@ -181,6 +183,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     drop,
     dropExpected,
     discardPreparation,
+    preparationAbsent,
   };
 }
 
@@ -519,6 +522,21 @@ it("permits only DB-only retries during a write session, even across a lost clea
   expect(f.discardPreparation).toHaveBeenCalledTimes(1);
 });
 
+it("does not record workspace_removed on a missing worktree without runner generation proof", async () => {
+  const f = await fixture();
+  const card = await f.open();
+  expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+  f.removeFixtureWorkspace();
+  f.preparationAbsent.mockResolvedValueOnce(false);
+  expect((await f.request(`${card}/execute`, {})).status).toBe(409);
+  expect(() => assertPreservedDiscardRollbackReady(f.databasePath)).toThrow(/unresolved/);
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+  expect(f.preparationAbsent).toHaveBeenCalledExactlyOnceWith(f.session.id);
+  expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
+  expect(f.dropExpected).toHaveBeenCalledOnce();
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+});
+
 it("preserves the workspace when an absent Git ref has only a pending claim", async () => {
   const f = await fixture();
   const card = await f.open();
@@ -707,3 +725,33 @@ it("refuses to reconcile a missing Git vault as a successful discard", async () 
   expect(f.engine.log.list({ types: ["decision.executed"] })).toHaveLength(0);
   expect(f.engine.board.listUnpushed(f.issue.id)).toHaveLength(1);
 });
+
+it.each(["done", "hidden"] as const)(
+  "does not create a discard card on a %s thread",
+  async (status) => {
+    const f = await fixture();
+    const { board } = f.engine;
+    const thread = board.getThread(f.issue.threadId ?? "");
+    expect(thread).toBeDefined();
+    if (thread === undefined) return;
+    expect(board.changeThreadLifecycle(thread.id, "complete", f.meta).accepted).toBe(true);
+    if (status === "hidden")
+      expect(board.changeThreadLifecycle(thread.id, "hide", f.meta).accepted).toBe(true);
+    const denied = await f.request("/decisions", { ref: f.ref, sha: COMMIT });
+    expect(denied.status).toBe(409);
+    expect(await denied.json()).toMatchObject({
+      error: {
+        code: "conflict",
+        message: "Reopen this thread before requesting a preserved work discard.",
+      },
+    });
+    expect(board.listDecisions(thread.id)).toHaveLength(0);
+    expect(await (await f.request()).json()).toMatchObject({
+      refs: [{ ref: f.ref, canDiscard: false, decision: null }],
+    });
+    expect(f.dropExpected).not.toHaveBeenCalled();
+    expect(board.changeThreadLifecycle(thread.id, "reopen", f.meta).accepted).toBe(true);
+    await f.open();
+    expect(board.listDecisions(thread.id)).toHaveLength(1);
+  },
+);

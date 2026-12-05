@@ -271,25 +271,27 @@ async function streamGit(
   program: string,
   args: string[],
   consume: (chunk: Buffer) => void | Promise<void>,
-  allowNoMatch = false,
+  options: { index?: string; input?: Buffer } = {},
 ) {
   const child = spawn(program, gitArgs(...args), {
     cwd,
-    env: gitEnv(home),
-    stdio: ["ignore", "pipe", "ignore"],
+    env: { ...gitEnv(home), ...(options.index ? { GIT_INDEX_FILE: options.index } : {}) },
+    stdio: [options.input ? "pipe" : "ignore", "pipe", "ignore"],
   });
   child.on("error", () => {});
+  child.stdin?.on("error", () => {});
+  child.stdin?.end(options.input);
   const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
   let expired = false;
   const timer = setTimeout(() => {
     expired = true;
-    child.stdout.destroy();
+    child.stdout?.destroy();
     child.kill("SIGKILL");
   }, GIT_TIMEOUT_MS);
   try {
-    for await (const chunk of child.stdout) await consume(chunk);
+    for await (const chunk of child.stdout ?? []) await consume(chunk);
     const status = await closed;
-    if ((status !== 0 && !(allowNoMatch && status === 1)) || expired) throw upstream();
+    if (status !== 0 || expired) throw upstream();
   } catch (error) {
     child.kill("SIGKILL");
     await closed;
@@ -321,8 +323,106 @@ function scanRecords(
   };
 }
 
-/** Measure new checkout blobs before repository or worktree mutation.
- * Count duplicate blob references once per changed path, not once per object. */
+const MAX_CHECKOUT_PATH_BYTES = 4096;
+const MAX_CHECKOUT_PATH_SET = 32 * 1024 * 1024;
+const ATTRIBUTE_BATCH = 512;
+const TRAILER = Buffer.from([0]);
+const attributes = ["ident", "working-tree-encoding", "filter", "text", "eol", "crlf"];
+
+function nulRecords(
+  inspect: (record: Buffer, index: number) => void,
+  max = MAX_CHECKOUT_PATH_BYTES + 160,
+) {
+  let index = 0;
+  let rest = Buffer.alloc(0);
+  return (chunk: Buffer) => {
+    for (let start = 0; start < chunk.length; ) {
+      const boundary = chunk.indexOf(0, start);
+      const part = chunk.subarray(start, boundary === -1 ? chunk.length : boundary);
+      if (rest.length + part.length > max) throw checkoutLimit();
+      const record = rest.length ? Buffer.concat([rest, part]) : part;
+      if (boundary === -1) {
+        rest = Buffer.from(record);
+        return;
+      }
+      rest = Buffer.alloc(0);
+      inspect(record, index++);
+      start = boundary + 1;
+    }
+  };
+}
+
+type CheckoutEntry = {
+  path: Buffer;
+  size: bigint;
+  mode: string;
+  crlf: boolean;
+  ident: boolean;
+};
+
+async function measureAttributes(
+  cwd: string,
+  home: string,
+  program: string,
+  tree: string,
+  index: string,
+  entries: CheckoutEntry[],
+) {
+  // Debian Bookworm's Git does not have check-attr --source. Populate an
+  // isolated index (never the real worktree's) and read attributes from it.
+  await streamGit(cwd, home, program, ["read-tree", tree], () => {}, { index });
+  for (let offset = 0; offset < entries.length; offset += ATTRIBUTE_BATCH) {
+    const batch = entries.slice(offset, offset + ATTRIBUTE_BATCH);
+    const input = Buffer.concat(batch.flatMap((entry) => [entry.path, TRAILER]));
+    let count = 0;
+    let textStatus = "unspecified";
+    let endOfLine = "unspecified";
+    await streamGit(
+      cwd,
+      home,
+      program,
+      ["check-attr", "--cached", "-z", "--stdin", ...attributes],
+      nulRecords((data, position) => {
+        count++;
+        const field = Math.floor(position / 3);
+        const entry = batch[Math.floor(field / attributes.length)];
+        const attr = attributes[field % attributes.length];
+        if (entry === undefined || attr === undefined) throw invalid();
+        if (position % 3 === 0) {
+          if (!entry.path.equals(data)) throw invalid();
+          return;
+        }
+        const value = data.toString("latin1");
+        if (position % 3 === 1) {
+          if (value !== attr) throw invalid();
+          return;
+        }
+        if (entry.mode === "120000") return;
+        if (attr === "text") textStatus = value;
+        if (attr === "eol") endOfLine = value;
+        if (attr === "crlf") {
+          // Match Git's legacy crlf fallback only when text is unspecified.
+          const text = textStatus === "unspecified" ? value : textStatus;
+          entry.crlf ||= text !== "unset" && (text !== "unspecified" || endOfLine === "crlf");
+          textStatus = "unspecified";
+          endOfLine = "unspecified";
+        }
+        if (value === "unspecified" || value === "unset") return;
+        if (attr === "working-tree-encoding" || attr === "filter") {
+          throw new RunnerError(
+            "conflict",
+            "The workspace checkout uses an unsupported path conversion.",
+          );
+        }
+        if (attr === "ident" && value === "set") entry.ident = true;
+      }),
+      { index, input },
+    );
+    if (count !== batch.length * attributes.length * 3) throw invalid();
+  }
+}
+
+/** Measure expanded checkout by path, not by object: one blob can have many attributes. */
 async function checkoutFootprint(
   cwd: string,
   home: string,
@@ -332,86 +432,79 @@ async function checkoutFootprint(
   budget = CHECKOUT_LIMIT,
 ) {
   let remaining = budget;
-  const added = new Map<string, bigint>();
+  let retainedPaths = 0;
+  const added = new Set<string>();
   if (base !== null) {
+    let existsInTarget = false;
     await streamGit(
       cwd,
       home,
       program,
       ["diff-tree", "-r", "--raw", "--no-abbrev", "-z", "--no-renames", base, head],
-      scanRecords(
-        0,
-        (entry, index) => {
-          if (index % 2 !== 0) return;
-          if (index >= MAX_CHECKOUT_ENTRIES * 2) throw checkoutLimit();
-          const fields = /^:([0-9]{6}) ([0-9]{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]/u.exec(entry);
-          if (!fields) throw invalid();
-          if (fields[1] === "160000" || fields[2] === "160000") {
-            throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
+      nulRecords((entry, index) => {
+        if (index >= MAX_CHECKOUT_ENTRIES * 2) throw checkoutLimit();
+        if (index % 2 !== 0) {
+          if (existsInTarget) {
+            retainedPaths += entry.length;
+            if (retainedPaths > MAX_CHECKOUT_PATH_SET) throw checkoutLimit();
+            added.add(entry.toString("latin1"));
           }
-          const object = fields[3];
-          if (object && fields[2] !== "000000") added.set(object, (added.get(object) ?? 0n) + 1n);
-        },
-        160,
-      ),
+          return;
+        }
+        const fields = /^:([0-9]{6}) ([0-9]{6}) [0-9a-f]+ [0-9a-f]+ [A-Z]/u.exec(
+          entry.toString("latin1"),
+        );
+        if (!fields) throw invalid();
+        if (fields[1] === "160000" || fields[2] === "160000")
+          throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
+        existsInTarget = fields[2] !== "000000";
+      }),
     );
   }
-  let transforms = false;
-  for (const tree of [head, ...(base === null ? [] : [base])]) {
-    // The active attributes during Git's update can come from either tree.
-    await streamGit(
-      cwd,
-      home,
-      program,
-      [
-        "grep",
-        "--text",
-        "-l",
-        "-e",
-        "working-tree-encoding",
-        "-e",
-        "ident",
-        tree,
-        "--",
-        ".gitattributes",
-        ":(glob)**/.gitattributes",
-      ],
-      () => {
-        transforms = true;
-      },
-      true,
-    );
-  }
+  const entries: CheckoutEntry[] = [];
+  retainedPaths = 0;
   await streamGit(
     cwd,
     home,
     program,
     ["ls-tree", "-r", "-l", "-z", head],
-    scanRecords(
-      0,
-      (entry, index) => {
-        if (index >= MAX_CHECKOUT_ENTRIES) throw checkoutLimit();
-        const fields = /^([0-9]{6}) (blob|commit) ([0-9a-f]+) +([0-9]+|-)$/u.exec(
-          entry.split("\t", 1)[0] ?? "",
-        );
-        if (!fields) throw invalid();
-        if (fields[2] !== "blob") return;
-        const object = fields[3];
-        const size = fields[4];
-        if (!object || !size || size === "-") throw invalid();
-        const count = base === null ? 1n : (added.get(object) ?? 0n);
-        if (base !== null) added.delete(object);
-        // Include a conservative per-path allowance for filesystem block and metadata use.
-        // CRLF can double a blob. Attributes can also request ident expansion or
-        // an output encoding, so conservatively allow both for attributed trees.
-        const factor = transforms ? 1024n : 2n;
-        remaining -= (BigInt(size) * factor + 4096n) * count;
-        if (remaining < 0n) throw checkoutLimit();
-      },
-      160,
-    ),
+    nulRecords((entry, index) => {
+      if (index >= MAX_CHECKOUT_ENTRIES) throw checkoutLimit();
+      const tab = entry.indexOf(9);
+      const fields = /^([0-9]{6}) (blob|commit) [0-9a-f]+ +([0-9]+|-)$/u.exec(
+        entry.toString("latin1", 0, tab),
+      );
+      if (tab < 0 || !fields) throw invalid();
+      if (fields[2] !== "blob") return;
+      const name = entry.subarray(tab + 1);
+      if (base !== null && !added.delete(name.toString("latin1"))) return;
+      const [mode, size] = [fields[1], fields[3]];
+      if (!mode || !size || size === "-") throw invalid();
+      const bytes = BigInt(size);
+      retainedPaths += name.length;
+      remaining -= bytes + 4096n;
+      if (retainedPaths > MAX_CHECKOUT_PATH_SET || remaining < 0n) throw checkoutLimit();
+      entries.push({ path: Buffer.from(name), mode, size: bytes, crlf: false, ident: false });
+    }),
   );
   if (added.size !== 0) throw invalid();
+  if (entries.length === 0) return 0n;
+  const temp = await mkdtemp(path.join(home, "checkout-index-"));
+  try {
+    await measureAttributes(cwd, home, program, head, path.join(temp, "head"), entries);
+    // read-tree/worktree checkout may begin with checkout attributes from the
+    // previous index. Price either tree's transformation for each affected path.
+    if (base !== null)
+      await measureAttributes(cwd, home, program, base, path.join(temp, "base"), entries);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+  for (const { size, crlf, ident } of entries) {
+    // Replacing "$Id$" with the expanded SHA-256 form grows by less than 20x.
+    const factor = (ident ? 20n : 1n) * (crlf ? 2n : 1n);
+    remaining -= size * (factor - 1n);
+    if (remaining < 0n) throw checkoutLimit();
+  }
   return budget - remaining;
 }
 
@@ -680,17 +773,16 @@ export async function workspaceBundle(
   ).catch(() => {
     throw invalid();
   });
-  const release = await reserveCheckoutVolume(
-    worktree,
-    await checkoutFootprint(quarantine, dir, program, base, head),
-  );
+  const footprint = await checkoutFootprint(quarantine, dir, program, base, head);
+  await verifyWorkspace(base);
+  // Import the pack first: statfs must account for the real objects already
+  // written to disk before the shared volume grants a checkout reservation.
+  await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
+    isolatedGroup: true,
+    ...unbundleOptions,
+  });
+  const release = await reserveCheckoutVolume(worktree, footprint);
   try {
-    await verifyWorkspace(base);
-    // Only verified objects enter the real repository; unbundle does not move refs.
-    await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
-      isolatedGroup: true,
-      ...unbundleOptions,
-    });
     await verifyWorkspace(base);
     const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
     try {
@@ -812,10 +904,8 @@ export async function prepareWorkspaceBundle(
   const { issueId, branch, head } = input;
   validateBranch(branch);
   const { format, quarantine } = await verifySeedBundle(head, dir, file, program, unbundleOptions);
-  const release = await reserveCheckoutVolume(
-    dir,
-    await checkoutFootprint(quarantine, dir, program, null, head),
-  );
+  const footprint = await checkoutFootprint(quarantine, dir, program, null, head);
+  let release: (() => void) | undefined;
   try {
     // If an earlier import was interrupted after writing the index or files
     // but before moving the ref, never overwrite its residual changes.
@@ -833,6 +923,10 @@ export async function prepareWorkspaceBundle(
       (existing.branch !== branch || !(await workspaces.status(issueId, true)).clean)
     )
       throw conflict();
+    const pending =
+      existing === undefined
+        ? await workspaces.beginBundlePreparation(issueId, input.sessionId)
+        : undefined;
     await workspaces.ensureRepo(issueId, format);
     await gitBundleNoOutput(
       workspaces.repoPath(issueId),
@@ -844,12 +938,11 @@ export async function prepareWorkspaceBundle(
         ...unbundleOptions,
       },
     );
-    const prepared = await workspaces.prepareBranch({
-      issueId,
-      sessionId: input.sessionId,
-      branch,
-      start: head,
-    });
+    release = await reserveCheckoutVolume(workspaces.repoPath(issueId), footprint);
+    const prepared = await workspaces.prepareBranch(
+      { issueId, sessionId: input.sessionId, branch, start: head },
+      pending,
+    );
     const refs = await git(
       workspaces.repoPath(issueId),
       dir,
@@ -881,7 +974,7 @@ export async function prepareWorkspaceBundle(
     }
     return prepared;
   } finally {
-    release();
+    release?.();
   }
 }
 

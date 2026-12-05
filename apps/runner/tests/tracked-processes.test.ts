@@ -1235,11 +1235,18 @@ it.runIf(process.platform === "linux")(
     const generation = "87654321-4321-4321-8765-876543218765";
     const tracker = f.tracker();
     await tracker.ready;
+    f.leaveIndependentProcess(true, false);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "gone",
+    );
     const intent = await tracker.beginCommand(f.session, f.workspace, generation);
     tracker.fenceUnverifiedBundleGroup(f.workspace, f.session, 1297023, intent);
     expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("unknown");
     f.vanished();
     expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("gone");
     expect(f.deliver).not.toHaveBeenCalled();
+    const restarted = f.open();
+    await restarted.restore(() => "gone");
+    expect(restarted.recoveredIntents()).toEqual([]);
   },
 );

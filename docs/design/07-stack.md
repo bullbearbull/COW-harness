@@ -82,4 +82,5 @@ Worker 루프는 엔진 안(`apps/server`)에 둔다. 러너와 함께 쓸 코�
 4. 사람이 결정 카드에서 병합을 고르면 엔진이 head를 고정해 병합한다.
 5. Coordinator가 결과를 요약한다.
 
-기본 explore 역할과 게시판 칸반은 이미 제공한다. search와 demo tester 역할, 바깥 에이전트 연결, diff 줄 댓글, 로컬 Coordinator 학습은 후속 범위다.
+기본 explore 역할과 게시판 칸반은 이미 제공한다. search와 demo tester 역할, 바깥 에이전트 연결과 로컬 Coordinator 학습은 후속 범위다. 병합 검토의
+diff 줄 댓글은 내부에만 저장하며 Git 호스트에는 올리지 않는다.

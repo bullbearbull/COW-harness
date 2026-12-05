@@ -13,6 +13,7 @@ import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
 import { projectToolAuditInput } from "./project.js";
 import { maskToolInput, maskValue } from "./redact.js";
+import { requireOwnedIssue, requireOwnedThread } from "./thread-ownership.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -171,6 +172,17 @@ export class ToolRunner {
     const key = input.idempotencyKey;
     if (key === undefined) return maskValue(await handler(input, call));
 
+    const decisionThread =
+      tool === "decision_request" ? requireOwnedThread(this.#board, call) : undefined;
+
+    if (tool === "issue_save") {
+      // Issue updates can carry old and new tool receipts. Replay after
+      // checking both scope and ownership, not after checking thread status.
+      requireOwnedThread(this.#board, call);
+      if ("id" in input && typeof input.id === "string")
+        requireOwnedIssue(this.#board, input.id, call);
+    }
+
     // 03 §6. A repeated key returns the first result instead of acting again.
     const { idempotencyKey: _ignored, ...rest } = input;
     const hash = createHash("sha256").update(canonicalJson(rest)).digest("hex");
@@ -181,6 +193,15 @@ export class ToolRunner {
       }
       return maskValue(earlier.result.data);
     }
+    // Rejection must commit independently of the receipt transaction. A
+    // successful keyed creation below still commits its card and receipt together.
+    if (decisionThread !== undefined)
+      this.#board.requireOpenThread(
+        decisionThread,
+        { actor: call.agent, threadId: call.threadId, trust: "relay", causedBy: call.callEventId },
+        "decision_request",
+      );
+
     const save = (data: unknown) => {
       const safe = maskValue(data);
       // Save completed work before propagating cancellation. Recovery fences
