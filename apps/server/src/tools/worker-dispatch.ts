@@ -203,7 +203,6 @@ export function prepareWorkerCall(
   const spec = roleSpec(worker);
   if (spec === undefined) throw new ToolFailure("forbidden", "The role has no usable settings.");
   if (
-    source === "mention" &&
     spec.limits.maxDirectiveChars !== undefined &&
     input.directive.length > spec.limits.maxDirectiveChars
   ) {

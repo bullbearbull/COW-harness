@@ -1154,6 +1154,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         checks: checked.map((entry) => ({
           ok: entry.ok,
           nameCheck: entry.nameCheck,
+          nameCoverage: entry.nameCoverage,
           findings: entry.ok
             ? []
             : entry.findings.map(({ category, line }) => ({ category, line })),
