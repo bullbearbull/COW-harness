@@ -3,6 +3,15 @@ import type { ProjectRow } from "../board.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { WorkerWorkspace } from "./workspace.js";
 
+export class PreservationLimit extends ToolFailure {
+  constructor() {
+    super(
+      "limit",
+      "Preservation limit exceeded. Operator review required; the worktree and branch remain locked.",
+    );
+  }
+}
+
 export type TerminalOutcome = "done" | "error" | "canceled";
 
 export interface FinalizationWorkspace extends WorkerWorkspace {
@@ -14,6 +23,10 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
   inspect(
     sessionId: string,
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
+  /** An authenticated generation-aware check; status/404 alone is not proof. */
+  preparationAbsent?(sessionId: string): Promise<boolean>;
+  /** Cancel only a runner-confirmed pending preparation during restart recovery. */
+  recoverInterruptedPreparation?(sessionId: string): Promise<boolean>;
   /** Process identity is checked independently of the delivery of stop signals. */
   running(sessionId: string): Promise<number>;
   discard(sessionId: string): Promise<string[]>;

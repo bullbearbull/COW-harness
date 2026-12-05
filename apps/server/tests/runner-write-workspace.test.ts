@@ -1,0 +1,520 @@
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { devNull, tmpdir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
+import { expect, it, vi } from "vitest";
+import { checkpointAlias } from "../../runner/src/bundles.js";
+import { RunnerClient } from "../../runner/src/client.js";
+import { RunnerError } from "../../runner/src/errors.js";
+import { ProcessTracker } from "../../runner/src/processes.js";
+import { createRunnerHandler } from "../../runner/src/server.js";
+import { Workspaces } from "../../runner/src/workspaces.js";
+import { ManualClock } from "../src/clock.js";
+import { Engine } from "../src/engine.js";
+import { EngineGit } from "../src/workers/engine-git.js";
+import { configureWriteRunner } from "../src/workers/runner-workspace.js";
+import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
+import { unconnectedWorkspace } from "../src/workers/workspace.js";
+import { FakeRepo, FakeWorkers, ok, openThread, scriptedModel, testRole } from "./helpers.js";
+
+const token = "fixture-runner-only-test-token";
+const repoName = "acme/app";
+const runnerEnv = { COW_RUNNER_URL: "http://127.0.0.1:8788", COW_RUNNER_TOKEN: token };
+
+it("keeps writes off by default and requires authenticated, advertised runner features", async () => {
+  const calls: string[] = [];
+  let advertised = false;
+  let authorized = false;
+  const respond: typeof fetch = async (input, init) => {
+    const route = new URL(String(input)).pathname;
+    calls.push(route);
+    if (route === "/v1/health") {
+      return Response.json({
+        ok: true,
+        workspaceGenerations: true,
+        sessionOwnership: true,
+        writeWorkspaces: advertised,
+      });
+    }
+    expect(init?.headers).toMatchObject({ authorization: `Bearer ${token}` });
+    return authorized ? Response.json({ ready: true }) : Response.json({}, { status: 403 });
+  };
+  const off = configureWriteRunner(runnerEnv, true, respond);
+  expect(await off.check()).toBe("disabled");
+  expect(() => off.requireStart(true)).toThrow(/disabled/);
+  expect(calls).toEqual([]);
+  const on = configureWriteRunner({ ...runnerEnv, COW_WORKER_WRITES: "1" }, true, respond);
+  expect(await on.check()).toBe("runner_capabilities_missing");
+  expect(() => on.requireStart(true)).toThrow(/does not advertise/);
+  advertised = true;
+  expect(await on.check()).toBe("runner_unavailable");
+  expect(() => on.requireStart(true)).toThrow(/did not confirm/);
+  authorized = true;
+  expect(await on.check()).toBe("ready");
+  expect(on.requireStart(true)).toBeUndefined();
+});
+
+function git(directory: string, ...args: string[]) {
+  return execFileSync("git", ["-c", `core.hooksPath=${devNull}`, ...args], {
+    cwd: directory,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: devNull,
+    },
+  }).trim();
+}
+
+it.runIf(process.platform === "linux").each(["success", "failed", "killed"] as const)(
+  "settles a real runner HTTP write Worker after a %s destination import",
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), "cow-write-adapter-"));
+    const runnerRoot = join(root, "runner");
+    const tracker = ProcessTracker.durable(runnerRoot);
+    const wrapper = join(root, "git-seed-fixture");
+    const pendingRecord = join(root, "observed-generation");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case "$PWD" in
+  '${runnerRoot}'/issues/*/repo.git)
+    case " $* " in
+      *" bundle unbundle "*)
+        for marker in '${runnerRoot}'/.runner-generations/*.json; do
+          test -f "$marker" || continue
+          cat "$marker" > '${pendingRecord}'
+        done
+        ${mode === "failed" ? "exit 9" : mode === "killed" ? "kill -KILL $$" : ":"}
+        ;;
+    esac
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const workspaces = new Workspaces({ root: runnerRoot, git: wrapper });
+    await tracker.ready;
+    expect(tracker.canConfirmRuntimeAbsence()).toBe(true);
+    const server = createServer(createRunnerHandler({ workspaces, tracker, token }));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing fixture address");
+    const listenerUrl = `http://127.0.0.1:${address.port}`;
+    const client = new RunnerClient({ baseUrl: listenerUrl, token, timeoutMs: 8_000 });
+    const gate = configureWriteRunner(
+      { ...runnerEnv, COW_RUNNER_URL: listenerUrl, COW_WORKER_WRITES: "1" },
+      true,
+    );
+    expect(await gate.check()).toBe("ready");
+    git(root, "init", "-q", "-b", "main");
+    git(root, "config", "user.name", "Fixture");
+    git(root, "config", "user.email", "fixture@example.test");
+    await writeFile(join(root, "fixture.txt"), "original\n");
+    git(root, "add", "fixture.txt");
+    git(root, "commit", "-qm", "Initial fixture");
+    const base = git(root, "rev-parse", "HEAD");
+    const repo = new FakeRepo();
+    repo.branches.set(`${repoName}:main`, base);
+    const worker = scriptedModel([
+      {
+        calls: [
+          { name: "write_file", input: { path: "generated.txt", content: "ordinary fixture\n" } },
+        ],
+      },
+      { calls: [{ name: "git_commit", input: { message: "Create the sample document" } }] },
+      { text: JSON.stringify({ status: "done", summary: "Created a sample document." }) },
+    ]);
+    const coord = scriptedModel([]).model;
+    const storage = new EngineGit({ dataRoot: join(root, "engine-git") });
+    const clock = new ManualClock("2026-12-04T06:00:00Z");
+    const engine = new Engine({
+      databasePath: ":memory:",
+      clock,
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      models: {
+        coordinator: { model: coord },
+        orchestrator: { model: coord },
+        "test-model": { model: worker.model },
+      },
+      repo,
+      finalization: {
+        publicationEnabled: false,
+        requireStart: gate.requireStart,
+        git: storage,
+        workspace: (board) =>
+          new RunnerWriteWorkspace({
+            board,
+            client,
+            git: storage,
+            repo,
+            read: unconnectedWorkspace,
+            source: () => ({ source: join(root, ".git") }),
+            admit: gate.canStart,
+          }),
+      },
+    });
+    const owner = engine.addPerson({ handle: "fixture-owner", displayName: "Fixture owner" });
+    const project = engine.createProject({
+      key: "DOC",
+      name: "Documents",
+      ownerId: owner.id,
+      settings: { repo: repoName },
+    });
+    const role = engine.addWorker(testRole("worker", { tools: ["write_file", "git_commit"] }));
+    const s = {
+      engine,
+      clock,
+      workers: new FakeWorkers(),
+      repo,
+      ownerId: owner.id,
+      projectId: project.id,
+      workerId: role.id,
+    };
+    try {
+      for (const method of ["openPullRequest", "mergePullRequest", "deleteBranch"] as const)
+        vi.spyOn(repo, method).mockImplementation(async () => {
+          throw new Error("No host mutations allowed.");
+        });
+      const { call } = await openThread(s);
+      const issue = engine.board.createIssue(
+        { projectId: project.id, title: "Write sample document", threadId: call.threadId },
+        {
+          threadId: call.threadId,
+          actor: call.agent,
+          trust: "principal",
+        },
+      );
+      const issueId = issue.id;
+      const { sessionId } = await ok(s, call, "worker_call", {
+        issueId,
+        role: "worker",
+        model: "test-model",
+        branchSlug: "sample",
+        directive: "Create the sample document.",
+        reason: "Fixture.",
+      });
+      await s.engine.idle();
+      if (typeof issueId !== "string" || typeof sessionId !== "string")
+        throw new Error("Fixture IDs missing.");
+      if (mode !== "success") {
+        await vi.waitFor(
+          () => {
+            const session = s.engine.board.getSession(sessionId);
+            expect(session?.state).toBe("error");
+            expect(session?.finalizedAt).not.toBeNull();
+          },
+          { timeout: 15_000 },
+        );
+        const record = JSON.parse(await readFile(pendingRecord, "utf8"));
+        expect(record).toMatchObject({
+          sessionId,
+          prepareComplete: false,
+          generation: expect.any(String),
+        });
+        expect(
+          await client.preparationStatus({ sessionId, issueId, generation: record.generation }),
+        ).toEqual({ state: "absent" });
+        await expect(client.status(issueId)).rejects.toMatchObject({
+          error: { code: "not_found" },
+        });
+        expect(worker.remaining()).toBe(3);
+        return;
+      }
+      await vi.waitFor(
+        () => {
+          const session = s.engine.board.getSession(sessionId);
+          expect(session).toMatchObject({ state: "complete", headSha: null });
+          expect(session?.finalizedAt).not.toBeNull();
+        },
+        { timeout: 15_000 },
+      );
+      const [retained] = s.engine.board.listUnpushed(issueId);
+      expect(retained).toMatchObject({ ref: `refs/cow/unpushed/${sessionId}` });
+      expect(retained?.sha).not.toBe(base);
+      if (!retained) throw new Error("Missing retained work.");
+      expect(await storage.retained(s.projectId, retained.ref)).toBe(retained.sha);
+      expect(await client.status(issueId)).toMatchObject({
+        head: base,
+        clean: true,
+        branch: "cow/sample",
+      });
+      expect(repo.branches.size).toBe(1);
+      expect(worker.remaining()).toBe(0);
+
+      // Simulate an interrupted update with an ordinary fixture tree.
+      // The ref remains at base even though staged checkout files changed.
+      const worktree = workspaces.worktreePath(issueId);
+      git(worktree, "read-tree", "-m", "-u", base, retained.sha);
+      const seed = await storage.checkoutSeed({
+        branch: "main",
+        head: base,
+        source: join(root, ".git"),
+      });
+      await expect(
+        client.prepareBundle(
+          {
+            issueId,
+            sessionId: "ses_replacement",
+            branch: "cow/sample",
+            head: base,
+          },
+          seed,
+        ),
+      ).rejects.toMatchObject({ error: { code: "conflict" } });
+      expect(await client.status(issueId)).toMatchObject({ head: base, clean: false, sessionId });
+      expect(await storage.retained(s.projectId, retained.ref)).toBe(retained.sha);
+      git(worktree, "reset", "--hard", base);
+      const next = await client.prepareBundle(
+        { issueId, sessionId, branch: "cow/sample", head: base },
+        seed,
+      );
+      const reference = checkpointAlias(sessionId, 0);
+      const refSeed = await storage.seed(s.projectId, retained.ref, retained.sha, reference);
+      const scope = {
+        issueId,
+        sessionId,
+        generation: next.generation,
+        head: retained.sha,
+        reference,
+      };
+      await expect(client.importCheckpoint({ ...scope, slot: 1 }, refSeed)).rejects.toMatchObject({
+        error: { code: "invalid_input" },
+      });
+      await expect(client.importCheckpoint({ ...scope, slot: 0 }, refSeed)).resolves.toEqual({});
+      expect(git(workspaces.repoPath(issueId), "rev-parse", reference)).toBe(retained.sha);
+      const retainedIssue = s.engine.board.getIssue(issueId);
+      if (!retainedIssue) throw new Error("Missing issue");
+      for (const phase of ["authorized", "authorized", "verified", "verified"] as const)
+        s.engine.board.recordRunnerCheckpointAlias(
+          retainedIssue,
+          sessionId,
+          retained.ref,
+          reference,
+          retained.sha,
+          phase,
+        );
+      const audit = s.engine.log.list({ sessionId, types: ["session.checkpoint_alias"] });
+      expect(audit.map(({ line }) => line.payload.state)).toEqual(["authorized", "verified"]);
+      expect(await storage.retained(s.projectId, retained.ref)).toBe(retained.sha);
+    } finally {
+      await s.engine.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  },
+  30_000,
+);
+
+function adapterFixture() {
+  const base = "a".repeat(40);
+  const sha = "b".repeat(40);
+  const alternate = "c".repeat(40);
+  const issue = { id: "iss_fixture", branch: "cow/sample", projectId: "prj_fixture" };
+  const session = {
+    id: "ses_fixture",
+    issueId: issue.id,
+    branch: issue.branch,
+    writes: true,
+    finalizedAt: null,
+  };
+  const project = { id: issue.projectId, settings: { repo: repoName } };
+  const generation = "87654321-4321-4321-8765-876543218765";
+  const ref = "refs/cow/unpushed/ses_previous";
+  const other = "refs/cow/unpushed/ses_another";
+  const board = {
+    getSession: vi.fn(() => session),
+    getIssue: vi.fn(() => issue),
+    getProject: vi.fn(() => project),
+    listWorkerCheckpoints: vi.fn(() => [
+      { ref, sha },
+      { ref: other, sha: alternate },
+    ]),
+    recordRunnerCheckpointAlias: vi.fn(),
+  };
+  const git = {
+    checkoutSeed: vi.fn(async () => new Uint8Array([1])),
+    retained: vi.fn(async (_project: string, requested: string) =>
+      requested === ref ? sha : alternate,
+    ),
+    seed: vi.fn(async () => new Uint8Array([2])),
+  };
+  const status = vi.fn(async () => ({
+    sessionId: session.id,
+    head: base,
+    branch: issue.branch,
+    generation,
+    clean: true,
+    prepareComplete: true,
+  }));
+  const client = {
+    status,
+    prepareBundle: vi.fn(async () => ({ head: base, generation })),
+    importCheckpoint: vi.fn(async () => ({})),
+    preparationStatus: vi.fn(async () => ({ state: "present" })),
+    stopAll: vi.fn(async () => ({ stopped: 0 })),
+    cancelPreparation: vi.fn(async () => ({})),
+    terminationStatus: vi.fn(async () => ({ state: "gone" })),
+  };
+  const repo = new FakeRepo();
+  repo.branches.set(`${repoName}:main`, base);
+  const adapter = new RunnerWriteWorkspace({
+    board,
+    client,
+    git,
+    repo,
+    read: unconnectedWorkspace,
+    source: () => ({}),
+    admit: () => true,
+  } as unknown as ConstructorParameters<typeof RunnerWriteWorkspace>[0]);
+  const prepare = (unpushedRefs: string[] = []) =>
+    adapter.prepare(
+      {
+        sessionId: session.id,
+        issueId: issue.id,
+        branch: issue.branch,
+        baseRef: "main",
+        unpushedRefs,
+      },
+      new AbortController().signal,
+    );
+  return { board, client, git, adapter, session, issue, prepare, ref, other, sha, alternate };
+}
+
+it("aliases each same-issue checked SHA in its exact slot and audits the verified import", async () => {
+  const f = adapterFixture();
+  await f.prepare([f.ref, f.other]);
+  expect(f.client.importCheckpoint.mock.calls).toHaveLength(2);
+  expect(f.client.importCheckpoint).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({
+      reference: checkpointAlias(f.session.id, 0),
+      slot: 0,
+      head: f.sha,
+    }),
+    new Uint8Array([2]),
+  );
+  expect(f.client.importCheckpoint).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      reference: checkpointAlias(f.session.id, 1),
+      slot: 1,
+      head: f.alternate,
+    }),
+    new Uint8Array([2]),
+  );
+  expect(f.board.recordRunnerCheckpointAlias).toHaveBeenNthCalledWith(
+    4,
+    f.issue,
+    f.session.id,
+    f.other,
+    checkpointAlias(f.session.id, 1),
+    f.alternate,
+    "verified",
+  );
+});
+
+it("does not import a foreign ref, an unverified SHA, or a list beyond its slot budget", async () => {
+  const f = adapterFixture();
+  await expect(f.prepare(["refs/cow/unpushed/ses_foreign"])).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  f.git.retained.mockResolvedValueOnce(f.alternate);
+  await expect(f.prepare([f.ref])).rejects.toMatchObject({ error: { code: "conflict" } });
+  await expect(f.prepare(Array(33).fill(f.ref))).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  expect(f.client.prepareBundle).not.toHaveBeenCalled();
+  expect(f.client.importCheckpoint).not.toHaveBeenCalled();
+  expect(f.board.recordRunnerCheckpointAlias).not.toHaveBeenCalled();
+});
+
+it("reports an unknown live preparation when a sent request lost its response", async () => {
+  const f = adapterFixture();
+  f.client.prepareBundle.mockRejectedValueOnce(
+    new RunnerError("upstream", "Fixture response lost."),
+  );
+  await expect(f.prepare()).rejects.toMatchObject({ error: { code: "upstream" } });
+  f.client.status.mockRejectedValueOnce(new RunnerError("not_found", "Fixture status missing."));
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  f.client.status.mockResolvedValueOnce({ ...(await f.client.status()), sessionId: "ses_other" });
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+});
+
+it("requires affirmative runner absence before calling a missing preparation discarded", async () => {
+  const f = adapterFixture();
+  const missing = new RunnerError("not_found", "Fixture worktree is missing.");
+  f.client.status.mockRejectedValue(missing);
+  await expect(f.adapter.discardPreparation(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(f.client.terminationStatus).not.toHaveBeenCalled();
+  f.client.preparationStatus.mockResolvedValueOnce({ state: "absent" });
+  await expect(f.adapter.discardPreparation(f.session.id)).resolves.toBeUndefined();
+  expect(f.client.terminationStatus).toHaveBeenCalledOnce();
+});
+
+it("leaves a completed preparation with a missing worktree locked", async () => {
+  const f = adapterFixture();
+  f.client.status.mockResolvedValue({
+    ...(await f.client.status()),
+    worktreeMissing: true,
+    incomplete: true,
+  } as Awaited<ReturnType<typeof f.client.status>>);
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(false);
+  await expect(f.adapter.preparationAbsent(f.session.id)).resolves.toBe(false);
+  expect(f.client.cancelPreparation).not.toHaveBeenCalled();
+});
+
+it("recovers an exact pending preparation after losing engine memory", async () => {
+  const f = adapterFixture();
+  f.client.status.mockResolvedValue({
+    ...(await f.client.status()),
+    prepareComplete: false,
+    worktreeMissing: true,
+  } as Awaited<ReturnType<typeof f.client.status>>);
+  f.client.cancelPreparation.mockImplementation(async () => {
+    f.client.status.mockRejectedValue(new RunnerError("not_found", "The fixture was removed."));
+    f.client.preparationStatus.mockResolvedValue({ state: "absent" });
+    return {};
+  });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(true);
+  expect(f.client.cancelPreparation).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      sessionId: f.session.id,
+      generation: expect.any(String),
+    }),
+  );
+});
+
+it("audits an authorized checkpoint upload even when the runner acknowledgment is lost", async () => {
+  const f = adapterFixture();
+  f.client.importCheckpoint.mockRejectedValueOnce(
+    new RunnerError("upstream", "Fixture response lost."),
+  );
+  await expect(f.prepare([f.ref])).rejects.toMatchObject({ error: { code: "upstream" } });
+  expect(f.board.recordRunnerCheckpointAlias).toHaveBeenCalledExactlyOnceWith(
+    f.issue,
+    f.session.id,
+    f.ref,
+    checkpointAlias(f.session.id, 0),
+    f.sha,
+    "authorized",
+  );
+  expect(f.board.recordRunnerCheckpointAlias.mock.invocationCallOrder[0]).toBeLessThan(
+    f.client.importCheckpoint.mock.invocationCallOrder[0] ?? 0,
+  );
+});

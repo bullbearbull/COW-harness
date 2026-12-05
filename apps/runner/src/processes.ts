@@ -621,13 +621,46 @@ export class ProcessTracker {
     this.requireNoStartFence(worktree);
   }
 
+  /** Only before the HTTP listener starts, as PID 1 in a dedicated namespace. */
+  async recoverProcessCoverage() {
+    await this.ready;
+    if (process.platform !== "linux" || process.pid !== 1 || this.journal === undefined)
+      throw new RunnerError(
+        "forbidden",
+        "Process journal recovery requires the stopped runner's dedicated PID namespace replacement.",
+      );
+    const alone = async () => {
+      for (let pass = 0; pass < 2; pass++) {
+        const members = await this.inspection.table();
+        if (
+          members.get(process.pid) === undefined ||
+          [...members.values()].some((item) => item.pid !== process.pid && stillRunning(item))
+        )
+          return false;
+      }
+      return true;
+    };
+    await this.journal.recoverCoverage(true, alone);
+    this.tracked.clear();
+    this.groupGenerations.clear();
+    this.recovered.clear();
+    this.linkedIntents.clear();
+    this.failedStarts.clear();
+    this.workspaceOwners.clear();
+    this.fencedWorkspaces.clear();
+  }
+
+  canConfirmRuntimeAbsence() {
+    return this.restored && this.journal?.canConfirmRuntimeAbsence() === true;
+  }
+
   journalHealth() {
     return this.journal?.health();
   }
 
   /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */
-  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number) {
-    this.fenceFailedStart(workspaceKey(worktree), { session, pid });
+  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number, intent?: string) {
+    this.fenceFailedStart(workspaceKey(worktree), { session, pid, ...(intent ? { intent } : {}) });
   }
 
   private fenceFailedStart(workspace: string, failed: FailedStart) {
@@ -888,13 +921,18 @@ export class ProcessTracker {
   async terminationState(
     session: string,
     worktree: string,
-    generation: string,
+    generation: string | undefined,
   ): Promise<IdentityState> {
     try {
       await this.ready;
       const workspace = workspaceKey(worktree);
       const owner = this.workspaceOwners.get(session);
       if (process.platform !== "linux" || (owner !== undefined && owner !== workspace))
+        return "unknown";
+      await this.releaseAbsentStarts(workspace, session);
+      if (
+        [...(this.failedStarts.get(workspace) ?? [])].some((failed) => failed.session === session)
+      )
         return "unknown";
       let unknown =
         this.journal?.canConfirmRuntimeAbsence() !== true || this.fencedWorkspaces.has(workspace);

@@ -144,6 +144,8 @@ export type IssuePatch = Partial<
   >
 > & { teamId?: string | undefined };
 
+export const ENGINE_SYSTEM_HANDLE = "engine";
+
 /**
  * The board and thread tables (05 §1). Every change that 06 §1 lists
  * (`issue.*`, `comment.*`, `session.*`, `decision.*`) writes its event in the
@@ -1580,6 +1582,58 @@ export class Board extends BoardData {
 
   hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
     return this.preservedDiscardState(projectId, issueId, ref, sha) === "pending";
+  }
+
+  recordRunnerCheckpointAlias(
+    issue: IssueRow,
+    sessionId: string,
+    source: string,
+    alias: string,
+    sha: string,
+    state: "authorized" | "verified",
+  ) {
+    this.#log.transaction(() => {
+      const system = this.getActorByHandle(ENGINE_SYSTEM_HANDLE);
+      if (system?.kind !== "system") throw new Error("The engine system actor is unavailable.");
+      const session = this.getSession(sessionId);
+      if (session?.issueId !== issue.id || !session.writes)
+        throw new ToolFailure("conflict", "The checkpoint does not belong to the Worker issue.");
+      const records = this.#log.list({
+        projectId: issue.projectId,
+        sessionId,
+        types: ["session.checkpoint_alias"],
+      });
+      const matches = (record: (typeof records)[number], phase: typeof state) => {
+        const data = record.line.payload;
+        return (
+          data.issueId === issue.id &&
+          data.source === source &&
+          data.alias === alias &&
+          data.sha === sha &&
+          data.state === phase
+        );
+      };
+      if (
+        state === "authorized" &&
+        !this.listWorkerCheckpoints(issue).some(
+          (entry) => entry.ref === source && entry.sha === sha,
+        )
+      )
+        throw new ToolFailure("conflict", "The retained checkpoint is no longer available.");
+      if (state === "verified" && !records.some((record) => matches(record, "authorized")))
+        throw new ToolFailure("conflict", "The checkpoint transfer was not authorized.");
+      if (records.some((record) => matches(record, state))) return;
+      this.#event(
+        "session.checkpoint_alias",
+        issue.projectId,
+        {
+          threadId: issue.threadId,
+          actor: { kind: "system", id: system.id },
+          trust: "relay",
+        },
+        { issueId: issue.id, sessionId, source, alias, sha, state },
+      );
+    });
   }
 
   listWorkerCheckpoints(issue: Pick<IssueRow, "id" | "projectId">) {
