@@ -310,11 +310,9 @@ export class Router {
     if (line.thread === null || line.actor.kind !== "human" || line.trust !== "principal")
       return undefined;
     const thread = this.board.getThread(line.thread);
-    if (
-      thread?.projectId !== line.project ||
-      ["done", "hidden", "failed", "stopped"].includes(thread.status)
-    )
+    if (thread?.projectId !== line.project || ["failed", "stopped"].includes(thread.status))
       return undefined;
+    // Completed and hidden threads reach the shared rejection audit in prepareWake.
     return this.board.getProject(line.project)?.ownerId === line.actor.id
       ? thread.orchestratorId
       : undefined;

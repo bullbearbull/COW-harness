@@ -5,7 +5,7 @@
  * for any tool definition change, even a compatible addition; training samples
  * use it to pick the tool definitions (06 §2).
  */
-export const PROTOCOL_SCHEMA_VERSION = 4;
+export const PROTOCOL_SCHEMA_VERSION = 5;
 
 export { ALIAS_LETTERS, ALIAS_PATTERN, AliasTable, aliasIdPatterns } from "./aliases.js";
 export {

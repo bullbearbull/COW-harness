@@ -7,6 +7,7 @@ import {
   unifiedDiffRows,
 } from "@cow-harness/protocol";
 import type { Hono } from "hono";
+import type { ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import {
   DIFF_COMMENT_CREATED,
@@ -28,6 +29,17 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
     const thread = engine.threadFor(card.threadId, personId);
     requireMergeDecision(card);
     return thread;
+  }
+
+  function requireWritableThread(thread: ThreadRow, personId: string) {
+    // Audit outside the comment transaction so the rejection is not rolled back.
+    engine.board.requireOpenThread(
+      thread,
+      { actor: { kind: "human", id: personId }, threadId: thread.id, trust: "principal" },
+      "message",
+    );
+    if (thread.status === "failed" || thread.status === "stopped")
+      throw new ToolFailure("conflict", "Reopen the thread before posting a review comment.");
   }
 
   app.get(ROUTE, async (c) => {
@@ -71,7 +83,17 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
     // Same authored comment remains recoverable even if the host head moved.
     const saved = replay();
     if (saved !== undefined) return c.json({ comment: saved }, 201);
-    const review = await engine.mergeReview(decisionId, personId);
+    requireWritableThread(scope(decisionId, personId), personId);
+    const review = await engine.mergeReview(decisionId, personId).catch((error: unknown) => {
+      requireWritableThread(scope(decisionId, personId), personId);
+      throw error;
+    });
+    // Revalidate after the host reads before examining the diff or writing. No
+    // asynchronous step follows this check; the receipt/write remain atomic.
+    const thread = scope(decisionId, personId);
+    const already = replay();
+    if (already !== undefined) return c.json({ comment: already }, 201);
+    requireWritableThread(thread, personId);
     if (review.baseSha !== input.baseSha || review.currentHeadSha !== input.headSha)
       throw new ToolFailure(
         "conflict",
@@ -90,11 +112,6 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
       throw new ToolFailure("invalid_input", "That line is not available in this revision's diff.");
     }
     const comment = engine.log.transaction(() => {
-      const thread = scope(decisionId, personId);
-      const already = replay();
-      if (already !== undefined) return already;
-      if (["done", "hidden", "failed", "stopped"].includes(thread.status))
-        throw new ToolFailure("conflict", "Reopen the thread before posting a review comment.");
       const line = engine.log.append({
         projectId: thread.projectId,
         threadId: thread.id,
