@@ -71,6 +71,22 @@ export interface FinalizationGit {
   purge?(sessionId: string): Promise<void>;
 }
 
+export type PublicationRefusal =
+  | "repository_mismatch"
+  | "push_outcome_unknown"
+  | "checkpoint_missing";
+
+export function publicationRefusalMessage(reason: PublicationRefusal): string {
+  switch (reason) {
+    case "repository_mismatch":
+      return "Publication refused: the push URL does not match the repository host.";
+    case "push_outcome_unknown":
+      return "Publication was not confirmed; the push was not sent again.";
+    case "checkpoint_missing":
+      return "Publication refused: a required Git checkpoint is missing or changed.";
+  }
+}
+
 export interface FinishResult {
   branch: string;
   headSha: string | null;
@@ -79,7 +95,7 @@ export interface FinishResult {
   verificationRejected?: true;
   correctionFailed?: true;
   remoteConflict?: boolean;
-  publicationRefused?: "repository_mismatch";
+  publicationRefused?: PublicationRefusal;
   unpushedRef?: string;
 }
 
@@ -99,6 +115,12 @@ export interface FinishControl {
 }
 
 /** Distinguishes unconfirmed tool cleanup from a failed correction model response. */
+export class CheckpointMissing extends ToolFailure {
+  constructor() {
+    super("conflict", publicationRefusalMessage("checkpoint_missing"));
+  }
+}
+
 export class RepairCleanupFailure extends ToolFailure {
   constructor() {
     super("timeout", "Could not verify that Worker correction tools stopped.");

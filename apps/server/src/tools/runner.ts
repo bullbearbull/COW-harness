@@ -167,6 +167,7 @@ export class ToolRunner {
       return maskValue(await handler(input, call));
     }
 
+    if (tool === "pr_open") return maskValue(await handler(input, call));
     const key = input.idempotencyKey;
     if (key === undefined) return maskValue(await handler(input, call));
 

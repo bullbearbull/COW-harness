@@ -797,11 +797,17 @@ describe("decision answer outbox", () => {
       f.engine.board.claimExternal(effectKey("decision", id), "unknown attempt");
     const before = f.model.doGenerateCalls.length;
     if (mode === "legacy") {
+      // Reconstruct the main v11 schema before the lifecycle outbox and
+      // publication fields were added, not merely the numeric version.
       f.engine.database.sqlite.exec(`
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;
         DROP INDEX event_decision_answer_marker;
+        ALTER TABLE agent_session DROP COLUMN publication_anchor;
+        ALTER TABLE external_effect DROP COLUMN attempt;
+        ALTER TABLE worker_finish DROP COLUMN publication_refusal;
+        ALTER TABLE external_effect DROP COLUMN expected_head;
         DROP TABLE model_turn_input;
         DROP TABLE audit_installation;
         PRAGMA user_version = 11;

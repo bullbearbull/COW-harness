@@ -296,6 +296,17 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
 
     // Production writer/publish is not available on this main. Start the already
     // implemented local PR/approval path with a separately prepared fixture ref.
+    const issue = engine.board.listIssuesOfThread(thread.id)[0];
+    if (!issue) throw new Error("No publication fixture issue");
+    engine.board.updateIssue(
+      issue.id,
+      { branch: request.head },
+      {
+        actor: { kind: "human", id: owner.id },
+        trust: "principal",
+        threadId: thread.id,
+      },
+    );
     await post(`/api/threads/${thread.id}/messages`, {
       text: "Review the independently prepared fixture ref.",
     });

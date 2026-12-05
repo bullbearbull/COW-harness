@@ -50,6 +50,79 @@ describe("merging the mentions migration history after main", () => {
     }
   });
 
+  it.each([
+    { version: 8, hasExpected: false, audited: false },
+    { version: 9, hasExpected: true, audited: false },
+    { version: 14, hasExpected: false, audited: false },
+    { version: 15, hasExpected: true, audited: false },
+    { version: 15, hasExpected: false, audited: true },
+    { version: 16, hasExpected: true, audited: true },
+  ])(
+    "integrates an unmerged publication v$version DB (audited=$audited) preserving its receipt",
+    ({ version, hasExpected, audited }) => {
+      const db = new Database(":memory:");
+      try {
+        db.exec(MIGRATIONS.slice(0, version < 10 ? 7 : audited ? 14 : 13).join("\n"));
+        db.exec(MIGRATIONS[15] ?? "");
+        if (hasExpected) db.exec(MIGRATIONS[16] ?? "");
+        const storedKey = audited ? `sha256-utf16le-hex:${"b".repeat(64)}` : "raw-key-fixture";
+        const auditKey = () =>
+          db.prepare("SELECT key FROM audit_installation WHERE singleton = 1").pluck().get();
+        const oldAuditKey = audited ? auditKey() : undefined;
+        db.prepare(
+          "INSERT INTO idempotency(actor_id, tool, key, input_hash, result, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          "actor-fixture",
+          "pr_open",
+          storedKey,
+          "digest-fixture",
+          "{}",
+          "2000-01-01T00:00:00Z",
+        );
+        db.prepare(
+          "INSERT INTO external_effect (key, input_hash, created_at, attempt) VALUES (?, ?, ?, ?)",
+        ).run("publication-fixture", "input-fixture", "2000-01-01T00:00:00Z", "attempt-fixture");
+        if (hasExpected)
+          db.prepare(
+            "UPDATE external_effect SET expected_head = ? WHERE key = 'publication-fixture'",
+          ).run("head-fixture");
+        db.pragma(`user_version = ${version}`);
+        migrate(db);
+        migrate(db);
+        expect(db.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+        expect(
+          db
+            .prepare(
+              "SELECT attempt, expected_head FROM external_effect WHERE key = 'publication-fixture'",
+            )
+            .get(),
+        ).toEqual({
+          attempt: "attempt-fixture",
+          expected_head: hasExpected ? "head-fixture" : null,
+        });
+        expect(db.prepare("SELECT key FROM idempotency").pluck().get()).toMatch(
+          /sha256-utf16le-hex:[a-f0-9]{64}$/u,
+        );
+        if (audited) {
+          expect(auditKey()).toEqual(oldAuditKey);
+          expect(db.prepare("SELECT key FROM idempotency").pluck().get()).toEqual(storedKey);
+        }
+        expect(auditKey()).toHaveLength(32);
+        expect(db.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([]);
+        expect(db.prepare("SELECT sending_boot_id FROM board_dispatch").all()).toEqual([]);
+        const names = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .pluck()
+          .all();
+        expect(names).toEqual(
+          expect.arrayContaining(["event_decision_answer_marker", "idempotency_board_post"]),
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   it.each([8, 9])(
     "integrates an unmerged lifecycle v%s DB without skipping any main schema",
     (version) => {

@@ -20,7 +20,6 @@ import {
 import {
   BranchDeleteNoEffectError,
   MergeNoEffectError,
-  PullOpenNoEffectError,
 } from "../../../../packages/repo-host/src/errors.js";
 import {
   type Board,
@@ -45,6 +44,7 @@ import {
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
+import { openPublicationPull } from "../repositories/publication.js";
 import {
   allowedFile,
   assertProjectBase,
@@ -1046,31 +1046,24 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         throw new ToolFailure("forbidden", "A pull request cannot use the base as its head.");
       checkOutbound(board, log, row, input.title, "pr_title", meta(call));
       checkOutbound(board, log, row, input.body, "pr_body", meta(call));
-      const key = effectKey("pull-open", row.id, repo, input.head, input.base);
-      const prior = effectClaim(
+      const issue = board.issueOfBranch(input.head);
+      if (
+        issue?.branch !== input.head ||
+        issue.projectId !== row.id ||
+        issue.threadId !== call.threadId
+      ) {
+        throw new ToolFailure("forbidden", "The branch is not paired to an issue in this thread.");
+      }
+      return openPublicationPull({
         board,
-        key,
-        { title: input.title, body: input.body },
-        { projectId: row.id, repo, baseBranch: input.base },
-      );
-      if (prior !== null) return prior;
-      const opened = await hostCall(async () => {
-        try {
-          return await deps.repo.openPullRequest({
-            repo,
-            head: input.head,
-            base: input.base,
-            title: input.title,
-            body: input.body,
-          });
-        } catch (error) {
-          if (error instanceof PullOpenNoEffectError) board.releaseExternal(key);
-          throw error;
-        }
+        log,
+        host: deps.repo,
+        call,
+        input: { ...input, repo },
+        projectId: row.id,
+        issueId: issue.id,
+        legacyRepo: input.repo,
       });
-      const result = { number: opened.number, url: opened.url, headSha: opened.headSha };
-      board.finishExternal(key, result);
-      return result;
     },
 
     pr_link_issue: async (input, call) => {

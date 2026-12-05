@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { generateText, jsonSchema, tool } from "ai";
 import { describe, expect, it } from "vitest";
 import { ManualClock } from "../src/clock.js";
-import { migrate } from "../src/db/migrations.js";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
 import { coordinatorCall, scriptedModel, setup } from "./helpers.js";
@@ -114,12 +114,43 @@ describe("recorded model inputs", () => {
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;
         DROP TABLE model_turn_input;
+        ALTER TABLE agent_session DROP COLUMN publication_anchor;
+        ALTER TABLE external_effect DROP COLUMN attempt;
+        ALTER TABLE worker_finish DROP COLUMN publication_refusal;
+        ALTER TABLE external_effect DROP COLUMN expected_head;
         PRAGMA user_version = 14;
       `);
       migrate(sqlite);
-      expect(sqlite.pragma("user_version", { simple: true })).toBe(16);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
       expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([]);
       expect(auditKey()).toEqual(before);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("preserves a main v15 snapshot when adding publication fields", () => {
+    const s = setup();
+    try {
+      const { sqlite } = s.engine.database;
+      sqlite.exec(`
+        DROP TABLE agent_wake;
+        DROP TABLE agent_wake_chain;
+        DROP INDEX event_wake_tool_call;
+        ALTER TABLE agent_session DROP COLUMN publication_anchor;
+        ALTER TABLE external_effect DROP COLUMN attempt;
+        ALTER TABLE worker_finish DROP COLUMN publication_refusal;
+        ALTER TABLE external_effect DROP COLUMN expected_head;
+        PRAGMA user_version = 15;
+      `);
+      const snapshot = { sha: "a".repeat(64), json: '{"messages":[]}' };
+      sqlite.prepare("INSERT INTO model_turn_input (sha, json) VALUES (@sha, @json)").run(snapshot);
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+      expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([snapshot]);
+      expect(sqlite.prepare("SELECT attempt, expected_head FROM external_effect").all()).toEqual(
+        [],
+      );
     } finally {
       s.engine.close();
     }

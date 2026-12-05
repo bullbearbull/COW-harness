@@ -356,8 +356,12 @@ describe("ToolRunner", () => {
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;
-        DROP TABLE model_turn_input;
         DROP TABLE audit_installation;
+        ALTER TABLE agent_session DROP COLUMN publication_anchor;
+        ALTER TABLE external_effect DROP COLUMN attempt;
+        ALTER TABLE worker_finish DROP COLUMN publication_refusal;
+        ALTER TABLE external_effect DROP COLUMN expected_head;
+        DROP TABLE model_turn_input;
         PRAGMA user_version = 13;
       `);
       sqlite
@@ -472,6 +476,8 @@ describe("issues", () => {
 
 describe("decision cards", () => {
   async function mergeCard(s: Setup, call: Call) {
+    await pairPrIssue(s, call, "coder/fix-export");
+    s.repo.branches.set(`${REPO}:coder/fix-export`, "a".repeat(40));
     const pr = await ok(s, call, "pr_open", {
       repo: REPO,
       head: "coder/fix-export",
@@ -1725,6 +1731,15 @@ describe("worker_call", () => {
   });
 });
 
+async function pairPrIssue(s: Setup, call: Call, branch: string) {
+  const meta = { actor: call.agent, trust: "relay" as const, threadId: call.threadId };
+  const issue = s.engine.board.createIssue(
+    { projectId: s.projectId, threadId: call.threadId, title: "Publication fixture" },
+    meta,
+  );
+  s.engine.board.updateIssue(issue.id, { branch }, meta);
+}
+
 describe("pr_open", () => {
   const base = {
     repo: REPO,
@@ -1744,6 +1759,8 @@ describe("pr_open", () => {
 
       const denied = await fails(s, call, "pr_open", { ...base, body: blockedBody });
       expect(denied.code).toBe("forbidden");
+      await pairPrIssue(s, call, base.head);
+      s.repo.branches.set(`${REPO}:${base.head}`, "a".repeat(40));
       await ok(s, call, "pr_open", { ...base, body: allowedBody });
 
       const checks = s.engine.log
@@ -1790,6 +1807,8 @@ describe("pr_open", () => {
     expect(mention.message).toMatch(/^P5:/);
     expect(s.repo.opened).toEqual([]);
 
+    await pairPrIssue(s, call, base.head);
+    s.repo.branches.set(`${REPO}:${base.head}`, "a".repeat(40));
     const opened = await ok(s, call, "pr_open", {
       ...base,
       body: "The button now saves the file.",

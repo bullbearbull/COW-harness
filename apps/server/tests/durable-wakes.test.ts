@@ -54,7 +54,7 @@ function fixture(maxAgentChain?: number) {
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
 describe("durable routing", () => {
-  it("migrates main v15 to wake schema v16 without changing audit or stored model input", () => {
+  it("migrates main v17 to wakes v18 without changing publication receipts, audit or model input", () => {
     const { engine } = fixture();
     const { sqlite } = engine.database;
     const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
@@ -63,16 +63,38 @@ describe("durable routing", () => {
     sqlite
       .prepare("INSERT INTO model_turn_input (sha, json) VALUES (?, ?)")
       .run(snapshot.sha, snapshot.json);
+    const receipt = {
+      key: "publication-fixture",
+      input_hash: "b".repeat(64),
+      result: JSON.stringify({ pullNumber: 42 }),
+      created_at: "2026-12-04T06:00:00Z",
+      attempt: "fixture-attempt",
+      expected_head: "c".repeat(40),
+    };
+    sqlite
+      .prepare(`
+      INSERT INTO external_effect (key, input_hash, result, created_at, attempt, expected_head)
+      VALUES (@key, @input_hash, @result, @created_at, @attempt, @expected_head)
+    `)
+      .run(receipt);
     sqlite.exec(`
       DROP TABLE agent_wake;
       DROP TABLE agent_wake_chain;
       DROP INDEX event_wake_tool_call;
-      PRAGMA user_version = 15;
+      PRAGMA user_version = 17;
     `);
     migrate(sqlite);
-    expect(sqlite.pragma("user_version", { simple: true })).toBe(16);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(18);
     expect(rows(engine)).toEqual([]);
     expect(auditKey()).toEqual(originalKey);
+    expect(
+      sqlite
+        .prepare(`
+        SELECT key, input_hash, result, created_at, attempt, expected_head
+        FROM external_effect WHERE key = ?
+      `)
+        .get(receipt.key),
+    ).toEqual(receipt);
     expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([snapshot]);
   });
 

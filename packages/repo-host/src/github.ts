@@ -1,5 +1,10 @@
 import { DiffPreview, MAX_DIFF_FILES } from "./diff.js";
-import { BranchDeleteNoEffectError, MergeNoEffectError, RepoHostError } from "./errors.js";
+import {
+  BranchDeleteNoEffectError,
+  MergeNoEffectError,
+  PullOpenNoEffectError,
+  RepoHostError,
+} from "./errors.js";
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
@@ -256,15 +261,59 @@ export class GitHubRepoHost implements RepoHost {
     validateBranch(input.head);
     validateBranch(input.base);
     const { title, head, base, body } = input;
-    const data = obj(
-      await this.rest(
-        `${prefix}/pulls`,
-        "POST",
-        { title, head, base, body },
-        { privateFields: [title, body] },
-      ),
-    );
+    const response = await this.request(`${this.apiUrl}${prefix}/pulls`, "POST", {
+      title,
+      head,
+      base,
+      body,
+    });
+    if (!response.ok) {
+      const error = await this.httpError(response, false, [title, body]);
+      // These client-side refusals convey no successful mutation. Conflict and
+      // validation errors can indicate a request already exists and stay unknown.
+      if ([400, 401, 403, 404, 405, 429].includes(response.status)) {
+        throw new PullOpenNoEffectError(
+          error.error.code,
+          error.error.message,
+          error.error.retryable,
+        );
+      }
+      throw error;
+    }
+    const data = obj(await tryJson(response));
     return { number: num(data.number), url: str(data.html_url), headSha: str(obj(data.head).sha) };
+  }
+
+  async findOpenPullRequest(input: Parameters<RepoHost["openPullRequest"]>[0]) {
+    const prefix = repoPath(input.repo);
+    validateBranch(input.head);
+    validateBranch(input.base);
+    const query = new URLSearchParams({
+      head: `${input.repo.split("/")[0]}:${input.head}`,
+      base: input.base,
+      state: "open",
+      per_page: "100",
+    });
+    const data = list(await this.rest(`${prefix}/pulls?${query.toString()}`));
+    // An incomplete page cannot prove uniqueness.
+    if (data.length >= 100) return null;
+    const matches = data.map(obj).filter((pull) => {
+      if (pull.state !== "open" || pull.title !== input.title || (pull.body ?? "") !== input.body)
+        return false;
+      const head = obj(pull.head);
+      const base = obj(pull.base);
+      if (head.repo === null || base.repo === null) return false;
+      return (
+        head.ref === input.head &&
+        base.ref === input.base &&
+        this.sameRepositoryName(input.repo, str(obj(head.repo).full_name)) &&
+        this.sameRepositoryName(input.repo, str(obj(base.repo).full_name))
+      );
+    });
+    const row = matches.length === 1 ? matches[0] : undefined;
+    return row === undefined
+      ? null
+      : { number: num(row.number), url: str(row.html_url), headSha: str(obj(row.head).sha) };
   }
 
   async pullRequestHead(repo: string, pr: number): Promise<string> {
@@ -545,21 +594,12 @@ export class GitHubRepoHost implements RepoHost {
     };
   }
 
-  async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
-    const prefix = repoPath(repo);
-    validatePullRequestNumber(pr);
-    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+  private parsePullIdentity(
+    data: Record<string, unknown>,
+  ): Awaited<ReturnType<RepoHost["pullRequestIdentity"]>> {
     const head = obj(data.head);
-    const headSha = str(head.sha);
     const headRepo = head.repo == null ? null : str(obj(head.repo).full_name);
     if (headRepo !== null) validateRepo(headRepo);
-    const commit = `${prefix}/commits/${encodeURIComponent(headSha)}`;
-    const [runs, combined, reviews, comments] = await Promise.all([
-      this.rest(`${commit}/check-runs?per_page=100`),
-      this.rest(`${commit}/status`),
-      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
-      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
-    ]);
     const state = data.merged === true ? "merged" : data.state;
     if (state !== "open" && state !== "closed" && state !== "merged") {
       throw new RepoHostError("upstream", "GitHub returned an unexpected pull request state.");
@@ -571,7 +611,30 @@ export class GitHubRepoHost implements RepoHost {
       headRef: str(head.ref),
       headRepo,
       baseRef: str(obj(data.base).ref),
-      headSha,
+      headSha: str(head.sha),
+    };
+  }
+
+  async pullRequestIdentity(repo: string, pr: number): ReturnType<RepoHost["pullRequestIdentity"]> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    return this.parsePullIdentity(obj(await this.rest(`${prefix}/pulls/${pr}`)));
+  }
+
+  async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
+    const prefix = repoPath(repo);
+    validatePullRequestNumber(pr);
+    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+    const identity = this.parsePullIdentity(data);
+    const commit = `${prefix}/commits/${encodeURIComponent(identity.headSha)}`;
+    const [runs, combined, reviews, comments] = await Promise.all([
+      this.rest(`${commit}/check-runs?per_page=100`),
+      this.rest(`${commit}/status`),
+      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
+      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
+    ]);
+    return {
+      ...identity,
       mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
       checks: [
         ...list(obj(runs).check_runs).map((item) => {

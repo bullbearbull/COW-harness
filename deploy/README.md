@@ -130,7 +130,28 @@ The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
 
-Before rolling back the engine, reconcile all unresolved claims for decision
-effects with their external outcomes. An older engine cannot open the new
-schema; to roll back, restore a compatible database backup from before the
-upgrade. Do not point the older engine at the upgraded volume.
+## Roll back an upgrade
+
+Before upgrading, stop the server and take a consistent backup of its SQLite
+volume. Keep the backup and record the corresponding server image version.
+Finishing or canceling Worker sessions alone does not make a migrated database
+readable by an older server.
+
+1. Stop the upgraded server and pause Worker dispatch. Stop and reconcile
+   runner-owned processes and workspaces created after the backup; the restored
+   database cannot know about them.
+2. Reconcile unresolved decision effects and changes since the backup with their
+   actual outside outcomes, including PRs, branch pushes, and channel messages.
+   Restoring SQLite does not reverse those effects. Do not replay uncertain
+   effects without operator confirmation.
+3. Take a separate consistent backup of the stopped upgraded database and record
+   its matching image. Keep it as a recovery point if the rollback fails.
+4. Restore the pre-upgrade database backup and matching server image. Do not
+   point the previous version at the migrated database.
+5. Before starting the older engine, compare decisions and settled effects in
+   the separately saved upgraded database with the restored database and the
+   actual PR merges, branch pushes, and channel messages. A settled decision
+   missing from the restored database may otherwise be sent again. Record each
+   verified disposition in the restored database using the supported recovery
+   procedure, or verify that no such decisions are missing, before enabling
+   the older engine or resuming Workers.

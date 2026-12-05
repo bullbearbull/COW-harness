@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { BranchDeleteNoEffectError, MergeNoEffectError } from "../src/errors.js";
+import {
+  BranchDeleteNoEffectError,
+  MergeNoEffectError,
+  PullOpenNoEffectError,
+} from "../src/errors.js";
 import { GitHubRepoHost, RepoHostError } from "../src/index.js";
 
 const REPO = "owner/repository";
@@ -66,6 +70,48 @@ it("identifies the repository host from the configured API, not a project push U
   expect(enterprise.repositoryIdentity("acme/app")).toEqual({
     host: "git.example.test:8443",
     name: "acme/app",
+  });
+});
+
+describe("GitHub publication recovery", () => {
+  const input = {
+    repo: REPO,
+    head: "cow/fixture",
+    base: "main",
+    title: "Fixture",
+    body: "Checked.",
+  };
+  function pull(number: number, headRepo = REPO, baseRepo = REPO, baseRef = input.base) {
+    return {
+      number,
+      state: "open",
+      title: input.title,
+      body: input.body,
+      html_url: `https://github.com/${REPO}/pull/${number}`,
+      head: { ref: input.head, sha: HEAD, repo: { full_name: headRepo } },
+      base: { ref: baseRef, repo: { full_name: baseRepo } },
+    };
+  }
+  it("reads only and excludes duplicate and mismatched repository/head/base results", async () => {
+    const { adapter, fetch } = host(
+      json([
+        pull(1, "fork/fixture"),
+        pull(2, REPO, "other/base"),
+        pull(3, REPO, REPO, "other"),
+        pull(4),
+      ]),
+      json([pull(4), pull(5)]),
+    );
+    expect(await adapter.findOpenPullRequest(input)).toMatchObject({ number: 4, headSha: HEAD });
+    expect(await adapter.findOpenPullRequest(input)).toBeNull();
+    const [url, request] = fetch.mock.calls[0] ?? [];
+    expect(String(url)).toContain("/pulls?head=owner%3Acow%2Ffixture");
+    expect(request?.method).toBe("GET");
+  });
+  it("distinguishes definitive refusal from an ambiguous upstream response", async () => {
+    const { adapter } = host(json({}, { status: 403 }), json({}, { status: 502 }));
+    await expect(adapter.openPullRequest(input)).rejects.toBeInstanceOf(PullOpenNoEffectError);
+    await expect(adapter.openPullRequest(input)).rejects.not.toBeInstanceOf(PullOpenNoEffectError);
   });
 });
 
@@ -523,6 +569,26 @@ describe("GitHub repo host", () => {
       error: { code: "not_found", message: "Branch missing was not found." },
     });
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads scoped pull identity without requesting checks, reviews or comments", async () => {
+    const { adapter, fetch } = host(
+      json({
+        number: 5,
+        html_url: "https://host.invalid/pr",
+        merged: true,
+        state: "closed",
+        head: { ref: "cow/change", sha: HEAD, repo: { full_name: REPO } },
+        base: { ref: "main" },
+      }),
+    );
+    await expect(adapter.pullRequestIdentity(REPO, 5)).resolves.toMatchObject({
+      number: 5,
+      state: "merged",
+      headRepo: REPO,
+      headSha: HEAD,
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([`${ROOT}/pulls/5`]);
   });
 
   it("collects pull request state, two check sources, reviews, and review comments", async () => {

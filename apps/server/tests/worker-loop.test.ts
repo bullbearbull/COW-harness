@@ -10,7 +10,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { readWorkerResult } from "../src/workers/context.js";
-import { RepairCleanupFailure } from "../src/workers/finalization-ports.js";
+import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
 import { inputSummary } from "../src/workers/records.js";
 import type { WorkerToolName } from "../src/workers/tools.js";
@@ -1114,6 +1114,23 @@ describe("BuiltinWorkers", () => {
     await f.until("complete");
     expect(f.workspace.order).toEqual(["stopAll", "finalize:done"]);
     expect(f.rowNow()?.finalizedAt).not.toBeNull();
+  });
+
+  it("records checkpoint refusal as an error without finalizing or returning a response", async () => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model, {
+      finalizer: {
+        finalize: async () => {
+          throw new CheckpointMissing();
+        },
+      },
+    });
+    await f.start();
+    await f.until("error");
+    expect(f.rowNow()).toMatchObject({ state: "error", finalizedAt: null });
+    expect(f.matching("session.finalized")).toHaveLength(0);
+    expect(f.matching("session.finalize_failed")[0]?.payload).toMatchObject({
+      error: "Publication refused: a required Git checkpoint is missing or changed.",
+    });
   });
 
   it("holds the branch if finalization fails, is missing, or cannot prove cleanup", async () => {
