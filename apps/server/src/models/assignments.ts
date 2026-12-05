@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RoleChoices } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
@@ -31,9 +32,12 @@ export interface Assignment {
   effort: Effort | null;
 }
 
-export interface AssignmentChangeRecord {
+export interface AssignmentConfirmation {
   target: AssignmentTarget;
   from: Assignment;
+}
+
+export interface AssignmentChangeRecord extends AssignmentConfirmation {
   to: Assignment;
 }
 
@@ -174,7 +178,7 @@ export class ModelAssignments {
     projectId: string,
     personId: string,
     change: ModelAssignmentChange,
-    confirm?: AssignmentTarget[],
+    confirm?: AssignmentConfirmation[],
   ): { applied: boolean; changes: AssignmentChangeRecord[] } {
     const { db, log, ids, clock } = this.#deps;
     return log.transaction(() => {
@@ -184,6 +188,16 @@ export class ModelAssignments {
           : change.scope === "group"
             ? this.#groupTargets(projectId, change.groupId)
             : this.targets(projectId);
+      const previewConflict = () =>
+        new ToolFailure(
+          "conflict",
+          "The affected assignments changed since the preview; preview again.",
+        );
+      const agreed =
+        confirm === undefined
+          ? undefined
+          : new Map(confirm.map(({ target, from }) => [target, from]));
+      if (agreed && agreed.size !== confirm?.length) throw previewConflict();
       const changes: AssignmentChangeRecord[] = [];
       const invalidEfforts: string[] = [];
       for (const target of targets) {
@@ -197,6 +211,12 @@ export class ModelAssignments {
                 model: change.model ?? from.model,
                 effort: target === "coordinator" ? null : (change.effort ?? from.effort),
               };
+        if (from.model !== to.model || from.effort !== to.effort) {
+          const expected = agreed?.get(target);
+          if (agreed && (expected?.model !== from.model || expected.effort !== from.effort))
+            throw previewConflict();
+          changes.push({ target, from, to });
+        }
         if (!this.#isRegistered(to.model)) {
           throw new ToolFailure(
             "invalid_input",
@@ -211,21 +231,11 @@ export class ModelAssignments {
         ) {
           invalidEfforts.push(`Role ${target} does not allow effort ${to.effort}.`);
         }
-        if (from.model !== to.model || from.effort !== to.effort)
-          changes.push({ target, from, to });
       }
+      if (agreed && agreed.size !== changes.length) throw previewConflict();
       if (invalidEfforts.length > 0)
         throw new ToolFailure("invalid_input", invalidEfforts.join(" "));
       if (change.scope === "model" && confirm === undefined) return { applied: false, changes };
-      if (confirm !== undefined) {
-        const agreed = new Set(confirm);
-        if (agreed.size !== changes.length || changes.some(({ target }) => !agreed.has(target))) {
-          throw new ToolFailure(
-            "conflict",
-            "The affected assignments changed since the preview; preview again.",
-          );
-        }
-      }
       const changedAt = clock.iso();
       for (const { target, to } of changes) {
         const values = { ...to, changedAt, changedBy: personId };
@@ -280,26 +290,65 @@ export class ModelAssignments {
     return group;
   }
 
-  createGroup(projectId: string, { name, targets }: GroupInput) {
-    const group = { id: this.#deps.ids.next("grp"), name, targets: [...new Set(targets)] };
-    this.#deps.db
-      .insert(modelGroup)
-      .values({ projectId, ...group })
-      .run();
-    return { ...group, builtIn: false };
+  #groupName(projectId: string, input: string, exceptId?: string): string {
+    const name = input.trim();
+    if (name === "") throw new ToolFailure("invalid_input", "A model group name is required.");
+    if (
+      this.groups(projectId).some(
+        (group) => group.id !== exceptId && group.name.trim().toLowerCase() === name.toLowerCase(),
+      )
+    ) {
+      throw new ToolFailure("conflict", "A model group with this name already exists.");
+    }
+    return name;
+  }
+
+  createGroup(projectId: string, personId: string, { name, targets }: GroupInput, key?: string) {
+    const { db, board, log, ids } = this.#deps;
+    const input = { name: name.trim(), targets: [...new Set(targets)] };
+    const scope = `api.model-group.create:${projectId}`;
+    const hash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    return log.transaction(() => {
+      const earlier = key === undefined ? undefined : board.findIdempotent(personId, scope, key);
+      if (earlier !== undefined) {
+        if (earlier.inputHash !== hash)
+          throw new ToolFailure(
+            "conflict",
+            "This idempotency key was used for a different model group.",
+          );
+        const id = earlier.result.groupId;
+        if (typeof id !== "string")
+          throw new ToolFailure("upstream", "The saved model group is unavailable.");
+        return { id, ...input, builtIn: false as const };
+      }
+      const group = {
+        id: ids.next("grp"),
+        name: this.#groupName(projectId, input.name),
+        targets: input.targets,
+      };
+      db.insert(modelGroup)
+        .values({ projectId, ...group })
+        .run();
+      const result = { ...group, builtIn: false as const };
+      if (key !== undefined)
+        board.saveIdempotent(personId, scope, key, hash, { groupId: group.id });
+      return result;
+    });
   }
 
   updateGroup(projectId: string, id: string, { name, targets }: GroupInput) {
     if (id === DEFAULT_GROUP_ID)
       throw new ToolFailure("forbidden", "The built-in model group cannot be changed.");
-    this.#storedGroup(projectId, id);
-    const values = { name, targets: [...new Set(targets)] };
-    this.#deps.db
-      .update(modelGroup)
-      .set(values)
-      .where(and(eq(modelGroup.projectId, projectId), eq(modelGroup.id, id)))
-      .run();
-    return { id, ...values, builtIn: false };
+    return this.#deps.log.transaction(() => {
+      this.#storedGroup(projectId, id);
+      const values = { name: this.#groupName(projectId, name, id), targets: [...new Set(targets)] };
+      this.#deps.db
+        .update(modelGroup)
+        .set(values)
+        .where(and(eq(modelGroup.projectId, projectId), eq(modelGroup.id, id)))
+        .run();
+      return { id, ...values, builtIn: false };
+    });
   }
 
   deleteGroup(projectId: string, id: string): void {

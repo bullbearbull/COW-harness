@@ -195,3 +195,22 @@ it("seeds explore across real native restarts without replacing existing role se
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it.each(["", "   "])(
+  "reports the required Coordinator model for a blank setting %j",
+  async (value) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
+      cwd: new URL("../", import.meta.url),
+      stdio: ["ignore", "ignore", "pipe"],
+      env: { ...process.env, COW_COORDINATOR_MODEL: value },
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const [exitCode] = await once(child, "close");
+    expect(exitCode).toBe(1);
+    expect(stderr.trim()).toBe("COW_COORDINATOR_MODEL is required and must not be blank");
+  },
+);

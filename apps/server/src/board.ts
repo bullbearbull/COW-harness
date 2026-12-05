@@ -31,7 +31,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { BoardData, defaultTeamId } from "./board/data.js";
+import { BoardData, DEFAULT_STATUSES, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
@@ -382,12 +382,19 @@ export class Board extends BoardData {
       .all();
   }
 
-  /** The first status of a type, by position (05 §5 moves issues by type). */
+  /** Prefer the seeded default of a type; display order does not pick automatic destinations. */
   statusOfType(
     projectId: string,
     type: string,
     teamId = defaultTeamId(projectId),
   ): StatusRow | undefined {
+    const seed = DEFAULT_STATUSES.find((status) => status.type === type);
+    const preferred =
+      seed === undefined
+        ? undefined
+        : teamId === defaultTeamId(projectId)
+          ? seed.id
+          : `${teamId}:${seed.id}`;
     return this.#db
       .select()
       .from(t.status)
@@ -398,7 +405,12 @@ export class Board extends BoardData {
           eq(t.status.teamId, teamId),
         ),
       )
-      .orderBy(asc(t.status.position))
+      .orderBy(
+        ...(preferred === undefined
+          ? []
+          : [sql`CASE WHEN ${t.status.id} = ${preferred} THEN 0 ELSE 1 END`]),
+        asc(t.status.id),
+      )
       .get();
   }
 
@@ -1525,6 +1537,39 @@ export class Board extends BoardData {
       .where(eq(t.decision.threadId, threadId))
       .orderBy(asc(t.decision.createdAt), asc(t.decision.id))
       .all();
+  }
+
+  listOpenInboxDecisions(projectId: string) {
+    return this.#db
+      .select({ card: t.decision, thread: t.thread })
+      .from(t.decision)
+      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
+      .where(and(eq(t.thread.projectId, projectId), eq(t.decision.status, "open")))
+      .all();
+  }
+
+  listWaitingInboxSessions(projectId: string) {
+    return this.#db
+      .select({ session: t.agentSession, issue: t.issue })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .where(and(eq(t.issue.projectId, projectId), eq(t.agentSession.state, "awaitingInput")))
+      .all();
+  }
+
+  latestInboxElicitation(sessionId: string) {
+    return this.#db
+      .select({ body: t.agentActivity.body, createdAt: t.agentActivity.createdAt })
+      .from(t.agentActivity)
+      .where(
+        and(
+          eq(t.agentActivity.sessionId, sessionId),
+          eq(t.agentActivity.type, "elicitation"),
+          eq(t.agentActivity.ephemeral, false),
+        ),
+      )
+      .orderBy(desc(t.agentActivity.createdAt), desc(t.agentActivity.id))
+      .get();
   }
 
   /**

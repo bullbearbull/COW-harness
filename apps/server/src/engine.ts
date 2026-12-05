@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
-  type AssignmentTarget,
   MessageEnvelope,
   type ModelAssignmentChange,
   RoleSpec,
@@ -26,6 +25,7 @@ import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
 import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
+  type AssignmentConfirmation,
   type AssignmentDefaults,
   type BalanceSource,
   type GroupInput,
@@ -649,15 +649,20 @@ export class Engine {
     projectId: string,
     personId: string,
     change: ModelAssignmentChange,
-    confirm?: AssignmentTarget[],
+    confirm?: AssignmentConfirmation[],
   ) {
     this.requireMember(projectId, personId);
     return this.assignments.change(projectId, personId, change, confirm);
   }
 
-  createModelGroup(projectId: string, personId: string, input: GroupInput) {
+  createModelGroup(
+    projectId: string,
+    personId: string,
+    input: GroupInput,
+    idempotencyKey?: string,
+  ) {
     this.requireMember(projectId, personId);
-    return this.assignments.createGroup(projectId, input);
+    return this.assignments.createGroup(projectId, personId, input, idempotencyKey);
   }
 
   updateModelGroup(projectId: string, personId: string, groupId: string, input: GroupInput) {

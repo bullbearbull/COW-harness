@@ -1,9 +1,15 @@
 import { MessageEnvelope } from "@cow-harness/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { normalizeApiAddress } from "./api/address";
 import { BoardClient } from "./api/board";
 import { type BoardScope, boardScopes } from "./api/board-events";
 import type { ApiClient, Connection } from "./api/client";
+import {
+  clearStoredConnection,
+  persistConnection,
+  restoreConnection,
+  type TokenStorageMode,
+  writeStorageMode,
+} from "./api/connection-storage";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
 import type { SetupStatus } from "./api/setup";
@@ -17,71 +23,40 @@ import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
 import { RepositoryDeferredNotice, SetupGate } from "./components/Setup";
 import { ThreadView } from "./components/ThreadView";
 
-const CONNECTION_KEY = "cow.connection";
 const MODEL_SETTINGS_FRAGMENT = "#model-settings";
 
-interface ConnectionState {
-  connection: Connection | null;
-  error?: string;
-}
-
-function storedConnection(): ConnectionState {
-  try {
-    const raw = sessionStorage.getItem(CONNECTION_KEY);
-    if (raw === null) return { connection: null };
-    const value = JSON.parse(raw) as Partial<Connection> | null;
-    if (
-      value &&
-      typeof value.baseUrl === "string" &&
-      typeof value.token === "string" &&
-      typeof value.projectId === "string"
-    ) {
-      try {
-        return {
-          connection: {
-            baseUrl: normalizeApiAddress(value.baseUrl),
-            token: value.token,
-            projectId: value.projectId,
-          },
-        };
-      } catch (failure) {
-        return {
-          connection: null,
-          error: failure instanceof Error ? failure.message : "Invalid API address.",
-        };
-      }
-    }
-  } catch {
-    // Storage can be unavailable; the connection form still works.
-  }
-  return { connection: null };
-}
-
 export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
-  const [{ connection, error }, setConnection] = useState(storedConnection);
+  const [{ connection, error, mode, memoryNotice }, setConnection] = useState(restoreConnection);
+  const currentMode = useRef(mode);
+
+  function selectMode(next: TokenStorageMode) {
+    currentMode.current = next;
+    writeStorageMode(next);
+    setConnection((previous) => ({ ...previous, mode: next, memoryNotice: false }));
+  }
 
   function connect(value: Connection) {
-    try {
-      sessionStorage.setItem(CONNECTION_KEY, JSON.stringify(value));
-    } catch {
-      // Use the connection in memory when storage is unavailable.
-    }
-    setConnection({ connection: value });
+    const chosen = currentMode.current;
+    persistConnection(value, chosen);
+    setConnection({ connection: value, mode: chosen });
   }
 
   function disconnect() {
-    try {
-      sessionStorage.removeItem(CONNECTION_KEY);
-    } catch {
-      // The in-memory connection is cleared even if storage is unavailable.
-    }
-    setConnection({ connection: null });
+    clearStoredConnection();
+    setConnection({ connection: null, mode: currentMode.current });
   }
 
   return connection ? (
     <ConnectedWorkspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
-    <ConnectForm onConnect={connect} initialError={error} fetchImpl={fetchImpl} />
+    <ConnectForm
+      onConnect={connect}
+      initialError={error}
+      fetchImpl={fetchImpl}
+      storageMode={mode}
+      onStorageMode={selectMode}
+      memoryNotice={memoryNotice}
+    />
   );
 }
 
@@ -327,6 +302,7 @@ function Workspace({
           ) : selected === "board" ? (
             <BoardView
               api={api}
+              onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
             />
           ) : (

@@ -1048,3 +1048,29 @@ describe("runner-backed read-only Workspaces", () => {
     });
   });
 });
+
+it("warns about customized plaintext runner configuration without logging its contents", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const enabled = {
+      ...runnerEnv,
+      COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
+    };
+    configureRunner({ ...enabled, COW_RUNNER_URL: "http://runner:8788" });
+    configureRunner({
+      ...enabled,
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "0",
+      COW_RUNNER_URL: "https://custom-fixture.invalid",
+    });
+    expect(warn).not.toHaveBeenCalled();
+    configureRunner({ ...enabled, COW_RUNNER_URL: "http://custom-runner:8788" });
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0]?.[0]).toMatch(
+      /Switch the runner URL to HTTPS before setting COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0/u,
+    );
+    expect(warn.mock.calls[0]?.[0]).not.toMatch(/custom-runner|fixture-token/u);
+  } finally {
+    warn.mockRestore();
+  }
+});

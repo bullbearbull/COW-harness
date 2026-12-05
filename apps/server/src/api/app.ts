@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AssignmentTarget,
+  Effort,
   type ErrorCode,
   IdempotencyKey,
   MessageKind,
@@ -21,9 +22,11 @@ import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
+import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
+import { registerUsageRoutes } from "./usage.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -54,7 +57,14 @@ const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
 const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
 const AssignmentChangeBody = z.strictObject({
   change: ModelAssignmentChange,
-  confirm: z.array(AssignmentTarget).optional(),
+  confirm: z
+    .array(
+      z.strictObject({
+        target: AssignmentTarget,
+        from: z.strictObject({ model: Text, effort: Effort.nullable() }),
+      }),
+    )
+    .optional(),
 });
 const ModelGroupBody = z.strictObject({
   name: Text.max(100),
@@ -133,6 +143,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
+  registerUsageRoutes(app, engine);
 
   app.post("/api/projects/:projectId/chat", async (c) => {
     const body = parse(TextBody, await readJson(c.req.raw));
@@ -182,7 +193,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.post("/api/projects/:projectId/model-groups", async (c) => {
     const body = parse(ModelGroupBody, await readJson(c.req.raw));
-    const group = engine.createModelGroup(c.req.param("projectId"), c.get("personId"), body);
+    const group = engine.createModelGroup(
+      c.req.param("projectId"),
+      c.get("personId"),
+      body,
+      parse(IdempotencyKey.optional(), c.req.header("Idempotency-Key")),
+    );
     return c.json({ group }, 201);
   });
 
@@ -350,6 +366,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   registerBoardApi(app, engine);
+  registerInboxRoutes(app, engine);
   return app;
 }
 

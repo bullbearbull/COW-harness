@@ -79,6 +79,38 @@ describe("database", () => {
     expect(() => migrate(sqlite)).not.toThrow();
   });
 
+  it("adds the latest inbox elicitation index when upgrading from v18", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      for (const sql of MIGRATIONS.slice(0, 18)) sqlite.exec(sql);
+      sqlite.pragma("user_version = 18");
+      const indexName = "agent_activity_latest_elicitation";
+      expect(sqlite.pragma(`index_xinfo(${indexName})`)).toEqual([]);
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
+      expect(
+        getTableConfig(schema.agentActivity).indexes.map((entry) => entry.config.name),
+      ).toContain(indexName);
+      const keys = sqlite.pragma(`index_xinfo(${indexName})`) as {
+        name: string;
+        desc: number;
+        key: number;
+      }[];
+      expect(
+        keys.filter((column) => column.key === 1).map(({ name, desc }) => [name, desc]),
+      ).toEqual([
+        ["session_id", 0],
+        ["type", 0],
+        ["ephemeral", 0],
+        ["created_at", 1],
+        ["id", 1],
+      ]);
+      expect(() => migrate(sqlite)).not.toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("upgrades a populated board and model database without reapplying its migrations", () => {
     const sqlite = new Database(":memory:");
     try {

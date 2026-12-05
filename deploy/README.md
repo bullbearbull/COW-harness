@@ -169,9 +169,11 @@ does not use the runner's full-token bundle routes.
 On server restart, the engine closes only sessions recorded as belonging to its
 ephemeral read runtime. Older or unverified reservations are left untouched.
 `COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
-The server refuses write sessions regardless of that flag until it supports
-cancelable preparation, exact session ownership, independent process
-verification, and archive-based finalization. The flag does not change credential selection.
+An explicitly approved deployment can opt in by supplying the already
+configured full runner credential to the server, with a verified checkout
+source and a runner that supports cancelable preparation, exact session
+ownership, independent process verification, and bundle finalization.
+Verified results are retained on the server without host publication.
 
 Prefer prebuilt or offline inputs. If outbound access is approved, use a
 separate, restricted egress network or proxy in a deployment override rather
@@ -188,19 +190,34 @@ volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
 readable by an older server.
 
+For a code-only rollback that retains a schema-compatible database, restore the
+pre-upgrade database if you need to remove the seeded Explore role and can
+discard the intervening database changes. To retain those changes, pause
+dispatch, stop the server, and back up SQLite. There is no role-disable API.
+After verifying the Explore actor was automatically seeded rather than created
+by an operator, use SQLite maintenance on the stopped database to set the
+existing `actor.disabled` field to `1` for that exact actor ID, constrained to
+`kind = 'worker'` and `handle = 'explore'`. Confirm only the intended row
+changed. Keep the row, role ID, assignments and history intact. The disabled
+row prevents reseeding and new dispatch when booting a version that seeds
+Explore. Do not use this procedure to cancel active sessions or to make an
+incompatible database readable.
+
 1. Pause Worker dispatch and stop the upgraded server. Stop and reconcile
    runner-owned processes and workspaces created after the backup; the restored
    database cannot know about them.
 2. Reconcile unresolved decision effects and changes since the backup with their
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
-   effects without operator confirmation. If preserved-work discards need
-   attention, restart only the upgraded API with dispatch still paused.
-   Set `COW_WORKER_WRITES=0` so queued write Workers cannot start; keep the
-   already configured runner credential for scoped cleanup, and block new
-   Worker requests while the owner retries or retires every outstanding discard there. Do not let an older finalizer
-   process the affected workspace or ref. Stop the upgraded server again,
-   then run this read-only gate using the **upgraded image**, before
+   effects without operator confirmation. If preserved-work discards or pending
+   replacement reviews need attention, restart only the upgraded API with
+   dispatch still paused. Keep the existing runner credential for scoped cleanup,
+   set `COW_WORKER_WRITES=0` so queued write Workers cannot start, and block new
+   Worker requests. Using that upgraded API, retry or retire every outstanding
+   discard and resolve pending replacement reviews so superseded approvals are
+   withdrawn. Do not let an older finalizer process the affected workspace or
+   ref. Stop the upgraded server again, then run this read-only gate using the
+   **upgraded image**, before
    restoring the database or starting any older engine:
 
    ```sh

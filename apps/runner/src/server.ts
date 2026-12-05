@@ -48,7 +48,8 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
-  bundleExportWriteTimeoutMs?: number;
+  bundleUnpackDeadlines?: { timeoutMs?: number; stopTimeoutMs?: number };
+  scheduleBundleExportDeadline?: (expire: () => void) => () => void;
 }
 
 const TOOLS = [
@@ -192,6 +193,10 @@ async function readBody(req: IncomingMessage): Promise<Fields> {
 }
 
 const BUNDLE_EXPORT_WRITE_TIMEOUT_MS = 30_000;
+const scheduleExportDeadline = (expire: () => void) => {
+  const timer = setTimeout(expire, BUNDLE_EXPORT_WRITE_TIMEOUT_MS);
+  return () => clearTimeout(timer);
+};
 
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed) return;
@@ -206,7 +211,8 @@ export function createRunnerHandler({
   token,
   readToken,
   commandPath,
-  bundleExportWriteTimeoutMs = BUNDLE_EXPORT_WRITE_TIMEOUT_MS,
+  scheduleBundleExportDeadline = scheduleExportDeadline,
+  bundleUnpackDeadlines,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
   const admittedBundles = { import: 0, export: 0 };
@@ -220,6 +226,11 @@ export function createRunnerHandler({
   const pendingUploads = new Map<string, Set<{ removalRequested: boolean }>>();
   const pendingTools = new Map<string, Set<{ removed: boolean }>>();
   const runningChildren = new Map<string, number>();
+
+  const runnerUnpackOptions = (work: string, session: string) => ({
+    ...bundleUnpackDeadlines,
+    fenceUnverifiedGroup: (pid: number) => tracker.fenceUnverifiedBundleGroup(work, session, pid),
+  });
 
   function trackCommand(issueId: string, closed: Promise<void>) {
     runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
@@ -680,6 +691,7 @@ export function createRunnerHandler({
                     dir,
                     file,
                     git,
+                    runnerUnpackOptions(work, session),
                   );
                   return {};
                 }
@@ -690,6 +702,7 @@ export function createRunnerHandler({
                   dir,
                   file,
                   git,
+                  runnerUnpackOptions(work, session),
                 );
               });
             }),
@@ -777,15 +790,11 @@ export function createRunnerHandler({
               if (importing) await receiveBundle(req, file);
               return queue(target.issueId, async () => {
                 await requireReady();
-                return workspaceBundle(
-                  workspaces,
-                  target,
-                  dir,
-                  file,
-                  mode,
-                  git,
-                  input.selfContained === true,
-                );
+                return workspaceBundle(workspaces, target, dir, file, mode, git, {
+                  ...runnerUnpackOptions(work, target.sessionId),
+                  selfContained:
+                    !importing && "selfContained" in input && input.selfContained === true,
+                });
               });
             }),
           );
@@ -799,9 +808,9 @@ export function createRunnerHandler({
             await new Promise<void>((resolve) => {
               // Bound time spent holding a slot when the HTTP peer stops
               // reading. Upload receipt has its own separate deadline.
-              const timer = setTimeout(() => res.destroy(), bundleExportWriteTimeoutMs);
+              const cancelDeadline = scheduleBundleExportDeadline(() => res.destroy());
               const done = () => {
-                clearTimeout(timer);
+                cancelDeadline();
                 res.off("close", done);
                 resolve();
               };

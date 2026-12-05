@@ -105,6 +105,17 @@ export interface PreservedRef {
   decision: { id: string; status: "open" | "answered" } | null;
 }
 
+export type InboxEntry = {
+  id: string;
+  createdAt: string;
+  issue: { id: string; key: string | null; title: string | null } | null;
+  threadId: string | null;
+} & (
+  | { kind: "mention"; commentId: string | null }
+  | { kind: "decision"; threadTitle: string }
+  | { kind: "blocked_session"; reason: string }
+);
+
 export interface BoardMention {
   id: string;
   issueId: string;
@@ -129,6 +140,24 @@ export class BoardClient extends ApiClient {
       "teams",
       cursor,
       signal,
+    );
+  }
+
+  renameTeamStatus(teamId: string, statusId: string, name: string) {
+    return this.request<{ status: BoardStatus }>(
+      `/api/teams/${encodeURIComponent(teamId)}/statuses/${encodeURIComponent(statusId)}`,
+      { name },
+      undefined,
+      "PATCH",
+    );
+  }
+
+  reorderTeamStatuses(teamId: string, statusIds: readonly string[]) {
+    return this.request<{ statuses: BoardStatus[] }>(
+      `/api/teams/${encodeURIComponent(teamId)}/statuses`,
+      { statusIds },
+      undefined,
+      "PUT",
     );
   }
 
@@ -237,13 +266,28 @@ export class BoardClient extends ApiClient {
     return this.page<BoardLink, string, "links">(`${issuePath(id)}/links`, "links", cursor, signal);
   }
 
-  listInbox(cursor?: string, signal?: AbortSignal) {
-    return this.page<BoardMention, string, "mentions">(
-      `${projectPath(this.connection)}/inbox`,
-      "mentions",
-      cursor,
-      signal,
-    );
+  async listInbox(cursor?: string, signal?: AbortSignal): Promise<BoardPage<InboxEntry, string>> {
+    const query = new URLSearchParams({ view: "all" });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    const { items, mentions, nextCursor } = await this.request<{
+      items?: InboxEntry[];
+      mentions?: BoardMention[];
+      nextCursor: string | null;
+    }>(`${projectPath(this.connection)}/inbox?${query}`, undefined, signal);
+    const rows =
+      items ??
+      mentions?.map(
+        (mention): InboxEntry => ({
+          id: mention.id,
+          kind: "mention",
+          createdAt: mention.createdAt,
+          issue: { id: mention.issueId, key: null, title: null },
+          threadId: null,
+          commentId: mention.commentId,
+        }),
+      ) ??
+      [];
+    return { rows, nextCursor };
   }
 
   private async page<Row, C extends Cursor, Key extends string>(

@@ -658,6 +658,11 @@ export class ProcessTracker {
     return this.journal?.health();
   }
 
+  /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */
+  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number) {
+    this.fenceFailedStart(workspaceKey(worktree), { session, pid });
+  }
+
   private fenceFailedStart(workspace: string, failed: FailedStart) {
     const starts = this.failedStarts.get(workspace) ?? new Set<FailedStart>();
     starts.add(failed);

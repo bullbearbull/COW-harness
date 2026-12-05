@@ -1,4 +1,4 @@
-import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
+import type { ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
@@ -8,6 +8,7 @@ import {
   storedMergeAnswer,
 } from "./merge-review";
 import type {
+  AssignmentChangeRecord,
   AssignmentChangeResult,
   AssignmentRow,
   AssignmentSettings,
@@ -20,6 +21,7 @@ import type {
 } from "./models";
 import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
+import type { UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
 
 export interface Connection {
   baseUrl: string;
@@ -225,6 +227,17 @@ export class ApiClient {
     return reviewDisplayText(value, this.connection.token);
   }
 
+  usageHistory(period: UsagePeriod, signal?: AbortSignal): Promise<UsageHistory> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    return this.request(this.projectEndpoint(`/usage?${query}`), undefined, signal);
+  }
+
+  usageErrors(period: UsagePeriod, cursor?: string, signal?: AbortSignal): Promise<UsageErrorPage> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    return this.request(this.projectEndpoint(`/usage/errors?${query}`), undefined, signal);
+  }
+
   modelCatalog(): Promise<CatalogSettings> {
     return this.request(this.projectEndpoint("/models"));
   }
@@ -243,7 +256,7 @@ export class ApiClient {
 
   changeAssignments(
     change: ModelAssignmentChange,
-    confirm?: AssignmentTarget[],
+    confirm?: Pick<AssignmentChangeRecord, "target" | "from">[],
   ): Promise<AssignmentChangeResult> {
     return this.request(this.projectEndpoint("/model-assignments"), { change, confirm });
   }
@@ -253,10 +266,13 @@ export class ApiClient {
       .groups;
   }
 
-  async createGroup(input: GroupInput): Promise<ModelGroup> {
+  async createGroup(input: GroupInput, idempotencyKey?: string): Promise<ModelGroup> {
     const result = await this.request<{ group: ModelGroup }>(
       this.projectEndpoint("/model-groups"),
       input,
+      undefined,
+      "POST",
+      idempotencyKey,
     );
     return result.group;
   }

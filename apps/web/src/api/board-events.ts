@@ -48,12 +48,14 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
           field(teamChange, "to"),
         ]),
         ...scoped("issue", issue),
+        "inbox",
       ];
     }
     case "issue.labels_set":
       // This event carries only the new labels. A removed label may affect any cached filter.
       return ["issues", ...scoped("issue", issue)];
     case "issue.team_created":
+    case "issue.team_statuses_updated":
       return ["teams"];
     case "issue.label_created":
       return scoped("labels", field(payload, "teamId"));
@@ -66,19 +68,25 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
     case "activity.created":
       if ((field(payload, "ephemeral") ?? field(field(payload, "activity"), "ephemeral")) === true)
         return [];
-      return scoped("activities", session);
+      return [
+        ...scoped("activities", session),
+        ...(field(field(payload, "activity"), "type") === "elicitation" ||
+        field(payload, "type") === "elicitation"
+          ? ["inbox" as const]
+          : []),
+      ];
     case "session.action_completed":
       return scoped("activities", session);
     case "session.created":
     case "session.updated":
     case "session.finalized":
-      return scoped("sessions", issue);
+      return [...scoped("sessions", issue), "inbox"];
     default:
       if (type.startsWith("link.") || type === "issue.pull_linked") {
         return [...scoped("links", issue), ...scoped("decisions", thread)];
       }
       if (type.startsWith("decision.") || type.startsWith("message.decision.")) {
-        return scoped("decisions", thread);
+        return [...scoped("decisions", thread), "inbox"];
       }
       return [];
   }

@@ -140,6 +140,116 @@ async function error(response: Response, status: number, code: string, path: str
 }
 
 describe("board HTTP API", () => {
+  it("renames and reorders team statuses with durable before/after events and preserves issue status", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/teams/${s.team.id}/statuses`;
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const current = statuses.find(({ id }) => id === issue.statusId);
+    if (!current) throw new Error("missing issue status");
+    const changed = await written(
+      s,
+      `${path}/${current.id}`,
+      "PATCH",
+      200,
+      "issue.team_statuses_updated",
+      { name: "   Planned   " },
+    );
+    const renamed = { ...current, name: "Planned" };
+    expect(await changed.json()).toEqual({ status: renamed });
+    const precedingNames = s.engine.log.list().at(-1)?.line.payload;
+    expect(precedingNames).toMatchObject({
+      teamId: s.team.id,
+      before: expect.arrayContaining([
+        { id: current.id, name: current.name, position: current.position },
+      ]),
+      after: expect.arrayContaining([
+        { id: current.id, name: "Planned", position: current.position },
+      ]),
+    });
+
+    const latest = statuses.map((row) => (row.id === current.id ? renamed : row));
+    const ordered = latest.toReversed().map((row, position) => ({ ...row, position }));
+    const order = { statusIds: ordered.map(({ id }) => id) };
+    const result = await written(s, path, "PUT", 200, "issue.team_statuses_updated", order);
+    expect(await result.json()).toEqual({ statuses: ordered });
+    const snapshot = (rows: typeof statuses) =>
+      rows.map(({ id, name, position }) => ({ id, name, position }));
+    expect(s.engine.log.list().at(-1)?.line.payload).toEqual({
+      teamId: s.team.id,
+      before: snapshot(latest),
+      after: snapshot(ordered),
+    });
+    const teams = await checked(s.request, `/projects/${s.projectId}/teams`);
+    expect(await teams.json()).toMatchObject({ teams: [{ id: s.team.id, statuses: ordered }] });
+    expect(s.board.getIssue(issue.id)?.statusId).toBe(current.id);
+
+    // Retries that already match the durable state do not record a second change.
+    const count = s.engine.log.list().length;
+    await checked(s.request, path, "PUT", 200, order);
+    await checked(s.request, `${path}/${current.id}`, "PATCH", 200, { name: "Planned" });
+    expect(s.engine.log.list()).toHaveLength(count);
+  });
+
+  it("rejects duplicate names, invalid permutations and non-owner writes without changing settings", async () => {
+    const s = fixture();
+    const team = s.board.createTeam(
+      { projectId: s.projectId, key: "ALT", name: "Other team" },
+      s.meta,
+    );
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const ids = statuses.map(({ id }) => id);
+    const other = s.board.listStatuses(s.projectId, team.id)[0]?.id;
+    const current = statuses[0];
+    const duplicate = statuses[1];
+    if (!other || !current || !duplicate) throw new Error("missing statuses");
+    const path = `/teams/${s.team.id}/statuses`;
+    const rename = `${path}/${current.id}`;
+    const before = s.engine.log.list().length;
+    await error(
+      await s.request(rename, "PATCH", { name: `   ${duplicate.name}   ` }),
+      409,
+      "conflict",
+      rename,
+    );
+    await error(
+      await s.request(rename, "PATCH", { name: "Name", type: "started" }),
+      400,
+      "invalid_input",
+      rename,
+    );
+    await error(await s.request(rename, "PATCH", { name: "  " }), 400, "invalid_input", rename);
+    const foreign = `${path}/${encodeURIComponent(other)}`;
+    await error(await s.request(foreign, "PATCH", { name: "Name" }), 404, "not_found", foreign);
+    for (const statusIds of [
+      ids.slice(1),
+      [duplicate.id, ...ids.slice(1)],
+      [other, ...ids.slice(1)],
+    ])
+      await error(await s.request(path, "PUT", { statusIds }), 400, "invalid_input", path);
+    await error(
+      await s.request(rename, "PATCH", { name: "Unowned" }, s.visitorToken),
+      403,
+      "forbidden",
+      rename,
+    );
+    await error(
+      await s.request(path, "PUT", { statusIds: ids }, s.visitorToken),
+      403,
+      "forbidden",
+      path,
+    );
+    const foreignPath = `/teams/${s.otherTeam.id}/statuses`;
+    await error(
+      await s.request(foreignPath, "PUT", { statusIds: ids }),
+      403,
+      "forbidden",
+      foreignPath,
+    );
+    expect(s.board.listStatuses(s.projectId, s.team.id)).toEqual(statuses);
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
   it("lists and creates teams and their labels with exactly one principal event for each write", async () => {
     const s = fixture();
     const project = `/projects/${s.projectId}`;
@@ -253,6 +363,32 @@ describe("board HTTP API", () => {
     });
   });
 
+  it("keeps the seeded type match when moving to a reordered team", async () => {
+    const s = fixture();
+    const before = s.issue({ statusId: "canceled" });
+    const other = s.board.createTeam(
+      { projectId: s.projectId, key: "TARGET", name: "Target team" },
+      s.meta,
+    );
+    const path = `/teams/${other.id}/statuses`;
+    const order = s.board
+      .listStatuses(s.projectId, other.id)
+      .toReversed()
+      .map(({ id }) => id);
+    const reordered = await written(s, path, "PUT", 200, "issue.team_statuses_updated", {
+      statusIds: order,
+    });
+    const { statuses } = (await reordered.json()) as { statuses: { id: string }[] };
+    expect(statuses.map(({ id }) => id)).toEqual(order);
+    expect(statuses[0]?.id).toBe(`${other.id}:duplicate`);
+    const moved = await written(s, `/issues/${before.id}`, "PATCH", 200, "issue.updated", {
+      teamId: other.id,
+    });
+    expect(await moved.json()).toMatchObject({
+      issue: { id: before.id, teamId: other.id, statusId: `${other.id}:canceled` },
+    });
+  });
+
   it("writes and edits comments and creates and removes relations", async () => {
     const s = fixture();
     const first = s.issue();
@@ -359,6 +495,107 @@ describe("board HTTP API", () => {
       nextCursor: null,
     });
     expect((await s.request(`${path}/activities`, "POST", {})).status).toBe(404);
+  });
+
+  it("combines recipient mentions and open project work waiting for a person", async () => {
+    const s = fixture();
+    const requestCard = (projectId: string, title: string, issueId: string | null) => {
+      const thread = s.board.createThread({
+        projectId,
+        title,
+        goal: "Review the work.",
+        orchestratorId: s.engine.system.id,
+        openEventId: s.engine.ids.next("evt"),
+      });
+      return s.board.createDecision({
+        id: s.engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId,
+        request: {
+          question: "Continue?",
+          options: [
+            { label: "Yes", consequence: "Continue." },
+            { label: "No", consequence: "Pause." },
+          ],
+          recommended: 0,
+        },
+        requestEventId: s.engine.ids.next("evt"),
+      });
+    };
+    const issue = s.issue();
+    const comment = s.board.addComment({ issueId: issue.id, body: "Investigate" }, s.meta);
+    const [mention] = s.board.recordMentions(issue.id, comment.id, [s.ownerId], s.meta);
+    s.clock.advance(1_000);
+    const session = s.newSession(issue.id, comment.id);
+    const card = requestCard(s.projectId, "Thread only", null);
+    const other = s.issue({ projectId: s.secondProject.id });
+    const outsideCard = requestCard(s.secondProject.id, "Outsider thread", other.id);
+    const outside = s.newSession(other.id, comment.id);
+    const dormant = s.newSession(issue.id, comment.id);
+    const move = (
+      id: string,
+      state: "active" | "awaitingInput" | "stale",
+      projectId = s.projectId,
+    ) => s.board.setSessionState(id, state, { ...s.meta, projectId });
+    s.clock.advance(1_000);
+    s.board.addActivity({
+      sessionId: session.id,
+      authorId: s.workerId,
+      type: "elicitation",
+      body: "Which format should I use?\nUnneeded follow-up detail.",
+    });
+    move(session.id, "awaitingInput");
+    move(outside.id, "awaitingInput", s.secondProject.id);
+    move(dormant.id, "stale");
+    const path = `/projects/${s.projectId}/inbox?view=all`;
+    const initial = await (await checked(s.request, path)).json();
+    expect(initial.items).toHaveLength(3);
+    expect(initial.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: mention?.id,
+          kind: "mention",
+          issue: { id: issue.id, title: issue.title, key: `APP-${issue.number}` },
+          commentId: comment.id,
+        }),
+        expect.objectContaining({
+          id: card.id,
+          kind: "decision",
+          issue: null,
+          threadTitle: "Thread only",
+        }),
+        expect.objectContaining({
+          id: session.id,
+          kind: "blocked_session",
+          reason: "Which format should I use?",
+        }),
+      ]),
+    );
+    expect(JSON.stringify(initial)).not.toContain(outsideCard.id);
+    expect((await s.request(path, "GET", undefined, s.visitorToken)).status).toBe(403);
+    const first = await (await checked(s.request, `${path}&limit=1`)).json();
+    expect(first.items).toMatchObject([{ kind: "blocked_session", id: session.id }]);
+    expect(typeof first.nextCursor).toBe("string");
+    move(session.id, "active");
+    const next = await (
+      await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`)
+    ).json();
+    expect(next.items).toMatchObject([{ kind: "decision", id: card.id }]);
+    expect(typeof next.nextCursor).toBe("string");
+    s.board.answerDecision(card.id, 0, s.ownerId, "principal");
+    const last = await (
+      await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(next.nextCursor)}`)
+    ).json();
+    expect(last.items).toMatchObject([{ kind: "mention", id: mention?.id }]);
+    expect(last.nextCursor).toBeNull();
+    const malformed = Buffer.from(JSON.stringify([card.createdAt, "mention", card.id])).toString(
+      "base64url",
+    );
+    await checked(s.request, `${path}&cursor=not-an-inbox-cursor`, "GET", 400);
+    await checked(s.request, `${path}&cursor=${malformed}`, "GET", 400);
+    expect((await (await checked(s.request, path)).json()).items).toMatchObject([
+      { kind: "mention" },
+    ]);
   });
 
   it("opens and reuses Worker sessions when the issue delegate actually changes", async () => {

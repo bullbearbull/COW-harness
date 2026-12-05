@@ -18,6 +18,7 @@ export function decisionAnswerFence(
   actor: ActorRef,
   thread: ThreadRow | undefined,
   board: Board,
+  modelReady = true,
 ): string | false | undefined {
   const { line } = trigger;
   if (line.type !== "message.decision.answer") return undefined;
@@ -30,7 +31,8 @@ export function decisionAnswerFence(
     line.project !== thread.projectId
   )
     return false;
-  const decisionId = parsed.data.body.decisionId;
+  const { decisionId, chosen } = parsed.data.body;
+  const senderId = parsed.data.from.id;
   return log.transaction(() => {
     if (
       log.hasDecisionAnswerMarker(line.project, thread.id, line.id, [
@@ -39,8 +41,17 @@ export function decisionAnswerFence(
       ])
     )
       return false;
+    const card = board.getDecision(decisionId);
+    if (
+      card?.threadId === thread.id &&
+      card.status === "withdrawn" &&
+      card.answeredBy === senderId &&
+      card.chosen === chosen
+    ) {
+      recordWithdrawnDelivery(log, line, actor, thread.id, decisionId);
+      return false;
+    }
     if (threadClosed(thread)) {
-      const card = board.getDecision(decisionId);
       if (card?.threadId === thread.id && card.status === "answered" && card.executedAt === null) {
         const record = decisionRecord(card);
         if (
@@ -72,6 +83,7 @@ export function decisionAnswerFence(
       });
       return false;
     }
+    if (!modelReady) throw new DecisionAnswerModelUnavailable();
     log.append({
       projectId: line.project,
       threadId: thread.id,
@@ -82,6 +94,25 @@ export function decisionAnswerFence(
       causedBy: line.id,
     });
     return decisionId;
+  });
+}
+
+/** A terminal outbox outcome; reuse the processed marker so queued and older readers dedupe it. */
+function recordWithdrawnDelivery(
+  log: EventLog,
+  line: StoredEvent["line"],
+  actor: ActorRef,
+  threadId: string,
+  decisionId: string,
+): void {
+  log.append({
+    projectId: line.project,
+    threadId,
+    actor,
+    trust: "relay",
+    type: "decision.answer_processed",
+    payload: { decisionId, outcome: "canceled", reason: "decision_withdrawn" },
+    causedBy: line.id,
   });
 }
 
@@ -163,6 +194,18 @@ function inspectDecisionOutbox(
           trust: "relay",
           causedBy: line.id,
         });
+      });
+      continue;
+    }
+    if (card.status === "withdrawn") {
+      log.transaction(() => {
+        if (
+          !log.hasDecisionAnswerMarker(line.project, thread.id, line.id, [
+            "decision.answer_started",
+            "decision.answer_processed",
+          ])
+        )
+          recordWithdrawnDelivery(log, line, actor, thread.id, card.id);
       });
       continue;
     }

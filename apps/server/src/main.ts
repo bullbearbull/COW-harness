@@ -79,7 +79,7 @@ function parseModels(json: string) {
 }
 
 if (!process.env.COW_COORDINATOR_MODEL?.trim()) {
-  console.error("COW_COORDINATOR_MODEL is required; the default explore role was not registered.");
+  console.error("COW_COORDINATOR_MODEL is required and must not be blank");
   process.exit(1);
 }
 const env = Env.parse(process.env);

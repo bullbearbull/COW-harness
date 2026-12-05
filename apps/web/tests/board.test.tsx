@@ -1,4 +1,4 @@
-import type { EventLogLine } from "@cow-harness/protocol";
+import { EventLogLine } from "@cow-harness/protocol";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,6 +123,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let setup = initialSetup;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let currentIssue = { ...issue };
+  let teamStatuses = teams[0]?.statuses ?? [];
+  const statusEdits: { method: string; path: string; body: unknown }[] = [];
   let currentLink = { ...link };
   let issueCursor: number | string = 2;
   let commentCursorVersion = 1;
@@ -162,6 +164,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   const submissions = new Map<string, BoardComment>();
   let serial = 10;
   let issueFailure = false;
+  let inboxDecision = true;
+  let inboxSession = true;
+  let inboxMentions = true;
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${token}`);
     const url = new URL(String(input), "http://localhost");
@@ -187,7 +192,33 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       if (path === `/api/projects/${PROJECT}/${endpoint}`) return Response.json({ [key]: [] });
     }
     if (path === `/api/projects/${PROJECT}/teams`) {
-      return more ? withPage("teams", [teams[1]]) : withPage("teams", [teams[0]], "team-design");
+      return more
+        ? withPage("teams", [teams[1]])
+        : withPage("teams", [{ ...teams[0], statuses: teamStatuses }], "team-design");
+    }
+    if (path.startsWith("/api/teams/team-design/statuses/") && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body)) as { name: string };
+      const id = path.split("/").at(-1);
+      statusEdits.push({ method: init.method, path, body });
+      if (teamStatuses.some((row) => row.id !== id && row.name === body.name)) {
+        return Response.json(
+          {
+            error: { code: "conflict", message: "The status name is already in use in this team." },
+          },
+          { status: 409 },
+        );
+      }
+      teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name: body.name } : row));
+      return Response.json({ status: teamStatuses.find((row) => row.id === id) });
+    }
+    if (path === "/api/teams/team-design/statuses" && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as { statusIds: string[] };
+      statusEdits.push({ method: init.method, path, body });
+      teamStatuses = teamStatuses.map((row) => ({
+        ...row,
+        position: body.statusIds.indexOf(row.id),
+      }));
+      return Response.json({ statuses: teamStatuses });
     }
     if (path === "/api/teams/team-design/labels") {
       return withPage("labels", [
@@ -280,10 +311,19 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     if (path === `/api/threads/${THREAD}`) {
       if (init?.cache === "no-store" && failFreshDecision)
         return new Response(null, { status: 503 });
-      return Response.json({ decisions: [decision], messages: [] } satisfies Omit<
-        ThreadDetail,
-        "thread"
-      >);
+      return Response.json({
+        thread: {
+          id: THREAD,
+          title: "Draft thread",
+          goal: "Review the draft",
+          status: "working",
+          checklist: null,
+          createdAt: TS,
+          updatedAt: TS,
+        },
+        decisions: [decision],
+        messages: [],
+      } satisfies ThreadDetail);
     }
     if (path === `/api/decisions/${CARD}/merge-review`) {
       const held = holdReview;
@@ -307,15 +347,61 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       return Response.json({ messageId: eventId(9) }, { status: 201 });
     }
     if (path === `/api/projects/${PROJECT}/inbox`) {
-      return withPage("mentions", [
-        { id: "mention-first", issueId: issue.id, commentId: "comment-mention", createdAt: TS },
-        { id: "mention-body", issueId: second.id, commentId: null, createdAt: TS },
-      ]);
+      const linkTo = ({ id, key, title }: BoardIssue) => ({ id, key, title });
+      const mentions = inboxMentions
+        ? [
+            {
+              id: "mention-first",
+              kind: "mention",
+              issue: linkTo(issue),
+              threadId: THREAD,
+              commentId: "comment-mention",
+              createdAt: TS,
+            },
+            {
+              id: "mention-body",
+              kind: "mention",
+              issue: linkTo(second),
+              threadId: null,
+              commentId: null,
+              createdAt: TS,
+            },
+          ]
+        : [];
+      const waitingDecision = inboxDecision
+        ? [
+            {
+              id: CARD,
+              kind: "decision",
+              issue: null,
+              threadId: THREAD,
+              threadTitle: "Draft thread",
+              createdAt: TS,
+            },
+          ]
+        : [];
+      const waitingSession = inboxSession
+        ? [
+            {
+              id: "session-waiting",
+              kind: "blocked_session",
+              issue: linkTo(issue),
+              threadId: THREAD,
+              reason: "Which theme should I use?",
+              createdAt: TS,
+            },
+          ]
+        : [];
+      return withPage("items", [...mentions, ...waitingDecision, ...waitingSession]);
     }
     return new Response(null, { status: 404 });
   });
   return {
     fetchImpl,
+    statusEdits,
+    updateStatusName(id: string, name: string) {
+      teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name } : row));
+    },
     requests: () => fetchImpl.mock.calls.map(([path]) => String(path)),
     completeSetup() {
       setup = COMPLETE_SETUP;
@@ -384,6 +470,48 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     },
     failIssues(fail: boolean) {
       issueFailure = fail;
+    },
+    setInbox(mentions: boolean, decision: boolean, session: boolean) {
+      inboxMentions = mentions;
+      inboxDecision = decision;
+      inboxSession = session;
+    },
+    emitDecision(kind: "decision.answer" | "decision.request") {
+      const id = `evt_01JF3Q2A4B5C6D7E8F9G0H1J${serial++}`;
+      const human = { kind: "human", id: ACTOR } as const;
+      const orchestrator = { kind: "orchestrator", id: ACTOR } as const;
+      const answer = kind === "decision.answer";
+      const from = answer ? human : orchestrator;
+      const to = answer ? orchestrator : human;
+      const trust = answer ? "principal" : "relay";
+      const payload = {
+        id,
+        ts: TS,
+        projectId: PROJECT,
+        threadId: THREAD,
+        from,
+        to,
+        trust,
+        kind,
+        body: answer ? { decisionId: CARD, chosen: 0 } : decision.request,
+      };
+      stream?.enqueue(
+        new TextEncoder().encode(
+          streamEntry(
+            EventLogLine.parse({
+              id,
+              ts: TS,
+              project: PROJECT,
+              thread: THREAD,
+              type: `message.${kind}`,
+              schema: 2,
+              actor: from,
+              trust,
+              payload,
+            }),
+          ),
+        ),
+      );
     },
     emit(type: string, payload: Record<string, unknown> = { issueId: issue.id }) {
       const line: EventLogLine = {
@@ -463,6 +591,71 @@ describe("web project board", () => {
     expect(screen.queryByRole("button", { name: "Load more issues" })).toBeNull();
   });
 
+  it("edits the selected team's statuses, reorders columns and refreshes from SSE", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await screen.findByRole("option", { name: "Design team" });
+    await user.selectOptions(screen.getByLabelText("Team"), "team-design");
+    const team = screen.getByRole("region", { name: "Design team" });
+    const headings = () =>
+      within(team)
+        .getAllByRole("heading", { level: 4 })
+        .map(({ textContent }) => textContent);
+    expect(headings()).toEqual(["Queued", "Review"]);
+    await user.click(screen.getByText("Edit team statuses"));
+    const name = screen.getByRole("textbox", { name: "Queued status name" });
+    await user.clear(name);
+    await user.type(name, "Planned");
+    await user.click(screen.getByRole("button", { name: "Save Queued name" }));
+    await waitFor(() => expect(headings()).toEqual(["Planned", "Review"]));
+    await user.click(screen.getByRole("button", { name: "Move Planned down" }));
+    await waitFor(() => expect(headings()).toEqual(["Review", "Planned"]));
+    expect(server.statusEdits).toEqual([
+      {
+        method: "PATCH",
+        path: "/api/teams/team-design/statuses/design-queued",
+        body: { name: "Planned" },
+      },
+      {
+        method: "PUT",
+        path: "/api/teams/team-design/statuses",
+        body: { statusIds: ["design-review", "design-queued"] },
+      },
+    ]);
+    const column = within(team).getByRole("region", { name: "Planned" });
+    expect(
+      await within(column).findByRole("button", { name: /Write the first draft/ }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      server.updateStatusName("design-review", "Reviewing");
+      server.emit("issue.team_statuses_updated", { teamId: "team-design" });
+    });
+    await waitFor(() => expect(headings()).toEqual(["Reviewing", "Planned"]));
+    expect(await screen.findByRole("textbox", { name: "Reviewing status name" })).toBeTruthy();
+  });
+
+  it("clears the previous team status error on edit and shows a new save error", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await screen.findByRole("option", { name: "Design team" });
+    await user.selectOptions(screen.getByLabelText("Team"), "team-design");
+    await user.click(screen.getByText("Edit team statuses"));
+    const editor = screen.getByRole("textbox", { name: "Queued status name" });
+    const save = screen.getByRole("button", { name: "Save Queued name" });
+    const message = "The status name is already in use in this team.";
+    await user.clear(editor);
+    await user.type(editor, "Review");
+    await user.click(save);
+    expect(await screen.findByText(message)).toBeTruthy();
+    await user.clear(editor);
+    expect(screen.queryByText(message)).toBeNull();
+    await user.type(editor, "Review ");
+    await user.click(save);
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(server.statusEdits).toHaveLength(2);
+  });
+
   it("uses the selected team and label on the server and clears the label when teams change", async () => {
     const server = fakeBoardServer();
     const user = await openBoard(server);
@@ -522,12 +715,14 @@ describe("web project board", () => {
     );
   });
 
-  it("follows inbox mentions to the exact comment and labels unavailable categories", async () => {
+  it("follows inbox mentions to the exact comment and renders both waiting categories", async () => {
     const server = fakeBoardServer();
     const user = await openBoard(server);
     await user.click(screen.getByRole("button", { name: "Inbox" }));
-    expect(screen.getByText("Pending decisions are not available from the API.")).toBeTruthy();
-    expect(screen.getByText("Blocked sessions are not available from the API.")).toBeTruthy();
+    expect(await screen.findByText("Pending decision")).toBeTruthy();
+    expect(screen.getByText("Blocked session")).toBeTruthy();
+    expect(screen.getByText("No linked issue")).toBeTruthy();
+    expect(screen.getByText("Which theme should I use?")).toBeTruthy();
     await user.click(await screen.findByRole("button", { name: "Open mentioned comment" }));
     expect(await screen.findByText("Mentioned comment.")).toBeTruthy();
     expect(screen.getByText("The mention is on the second page.")).toBeTruthy();
@@ -536,6 +731,36 @@ describe("web project board", () => {
     await user.click(screen.getByRole("button", { name: "Back to inbox" }));
     await user.click(await screen.findByRole("button", { name: "Open mentioned issue" }));
     expect(await screen.findByText("This issue is not in a thread.")).toBeTruthy();
+  });
+
+  it("refreshes waiting notifications on project events and renders an empty state", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await user.click(screen.getByRole("button", { name: "Inbox" }));
+    expect(await screen.findByText("Pending decision")).toBeTruthy();
+    await act(async () => {
+      server.setInbox(false, false, true);
+      server.emitDecision("decision.answer");
+    });
+    await waitFor(() => expect(screen.queryByText("Pending decision")).toBeNull());
+    expect(screen.getByText("Blocked session")).toBeTruthy();
+    await act(async () => {
+      server.setInbox(false, false, false);
+      server.emit("session.updated");
+    });
+    expect(await screen.findByText("No inbox items.")).toBeTruthy();
+    expect(screen.queryByText("Pending decision")).toBeNull();
+    expect(screen.queryByText("Blocked session")).toBeNull();
+    await act(async () => {
+      server.setInbox(false, true, false);
+      server.emitDecision("decision.request");
+    });
+    expect(await screen.findByText("Pending decision")).toBeTruthy();
+    const card = screen.getByText("Pending decision").closest("li");
+    if (card === null) throw new Error("missing decision list item");
+    await user.click(within(card).getByRole("button", { name: "Open thread" }));
+    expect(screen.queryByRole("heading", { name: "Inbox" })).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Draft thread" })).toBeTruthy();
   });
 
   it("refreshes visible issue, comment, and link data from the project event stream", async () => {
