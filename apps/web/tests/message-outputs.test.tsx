@@ -49,6 +49,8 @@ it("renders project outputs directly under their message without changing messag
       { kind: "pr", ref: "https://example.test/pull/17", title: htmlTitle },
       { kind: "issue", ref: "COW-108", title: "Local issue identifier" },
       { kind: "file", ref: "docs/notes.md" },
+      { kind: "file", ref: "/private/notes.md" },
+      { kind: "file", ref: "https://example.test/fake-file.md" },
     ]),
     chat(2, "No outputs"),
     chat(3, "Empty outputs", []),
@@ -58,13 +60,15 @@ it("renders project outputs directly under their message without changing messag
   if (!firstMessage) throw new Error("Missing message wrapper");
   const list = within(firstMessage).getByRole("list", { name: "Message outputs" });
   expect(list.previousElementSibling?.textContent).toBe("Coordinator message");
-  const external = within(list).getByRole("link", { name: htmlTitle });
+  const external = within(list).getByRole("link", { name: `${htmlTitle} (example.test)` });
   expect(external.getAttribute("href")).toBe("https://example.test/pull/17");
   expect(external.getAttribute("target")).toBe("_blank");
   expect(external.getAttribute("rel")?.split(" ")).toEqual(["noopener", "noreferrer"]);
   expect(container.querySelector("img")).toBeNull();
   expect(within(list).getByText("Local issue identifier").closest("a")).toBeNull();
-  expect(within(list).getByText("docs/notes.md").closest("a")).toBeNull();
+  for (const file of ["docs/notes.md", "/private/notes.md", "https://example.test/fake-file.md"]) {
+    expect(within(list).getByText(file).closest("a")).toBeNull();
+  }
   expect(screen.getAllByRole("list", { name: "Message outputs" })).toHaveLength(1);
 });
 
@@ -84,6 +88,13 @@ it("renders replies and reports in their respective thread messages and keeps un
           { kind: "link", ref: "//external.test/path" },
           { kind: "link", ref: String.raw`/\external.test/path` },
           { kind: "link", ref: "/%2Fexternal.test/path" },
+          { kind: "doc", ref: "/%5cexternal.test/path" },
+          { kind: "doc", ref: "//external.test/doc" },
+          { kind: "doc", ref: String.raw`/\external.test/doc` },
+          { kind: "doc", ref: "/doc/../%252fexternal.test/doc" },
+          { kind: "issue", ref: "/issues/COW-108" },
+          { kind: "pr", ref: "/pull/23" },
+          { kind: "link", ref: "/settings" },
           { kind: "link", ref: "https://fixture-user@external.test/path" },
           { kind: "link", ref: "java\tscript:alert(1)", title: "Embedded control" },
           { kind: "link", ref: "\nhttps://external.test/path", title: "Leading control" },
@@ -131,5 +142,33 @@ it("renders replies and reports in their respective thread messages and keeps un
     within(reply).getByText("data:text/html,<script>alert(1)</script>").closest("a"),
   ).toBeNull();
   expect(container.querySelector("script")).toBeNull();
-  expect(within(report).getByRole("link").getAttribute("target")).toBe("_blank");
+  const untitled = within(report).getByRole("link", { name: "https://example.test/report" });
+  expect(untitled.getAttribute("target")).toBe("_blank");
+});
+
+it("adds the actual external hostname even when the title names a different site", () => {
+  const title = "Trusted issues";
+  render(
+    <ProjectChat
+      api={api}
+      chatDisabled={false}
+      messages={[
+        chat(1, "External references", [
+          { kind: "issue", ref: "https://ACTUAL.example.test:8443/item/3", title },
+          { kind: "doc", ref: "https://docs.example.test/guide" },
+          { kind: "link", ref: "https://link.example.test/foo", title: "Link somewhere else" },
+        ]),
+      ]}
+    />,
+  );
+  const outputs = screen.getByRole("list", { name: "Message outputs" });
+  const issue = within(outputs).getByRole("link", { name: `${title} (actual.example.test)` });
+  expect(issue.getAttribute("href")).toBe("https://actual.example.test:8443/item/3");
+  expect(issue.getAttribute("rel")).toBe("noopener noreferrer");
+  expect(
+    within(outputs).getByRole("link", { name: "https://docs.example.test/guide" }),
+  ).toBeDefined();
+  expect(
+    within(outputs).getByRole("link", { name: "Link somewhere else (link.example.test)" }),
+  ).toBeDefined();
 });
