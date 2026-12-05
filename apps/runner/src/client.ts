@@ -1,3 +1,10 @@
+import {
+  BUNDLE_LIMIT,
+  BUNDLE_TYPE,
+  type BundleTarget,
+  EXPORT_BUNDLE,
+  IMPORT_BUNDLE,
+} from "./bundles.js";
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
@@ -204,6 +211,7 @@ export class RunnerClient {
     access: Access,
     input: object | undefined,
     validResult: (body: unknown) => boolean,
+    bundle?: { upload?: Uint8Array; download?: boolean; headers?: Record<string, string> },
   ): Promise<T> {
     const signal = AbortSignal.timeout(this.timeoutMs);
     const options: RequestInit = { signal, redirect: "error" };
@@ -220,6 +228,14 @@ export class RunnerClient {
       }
     }
 
+    if (bundle?.upload !== undefined) {
+      options.headers = {
+        authorization: `Bearer ${this.token}`,
+        "content-type": BUNDLE_TYPE,
+        ...bundle.headers,
+      };
+      options.body = new Uint8Array(bundle.upload);
+    }
     const timeout = () =>
       access === "read"
         ? new RunnerError("timeout", "The runner request timed out.", true)
@@ -255,6 +271,31 @@ export class RunnerClient {
       throw timeout();
     }
 
+    if (bundle?.download && response.ok) {
+      if (response.headers.get("content-type") !== BUNDLE_TYPE || response.body === null)
+        throw invalidResponse();
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const item = await reader.read();
+          if (item.done) break;
+          size += item.value.byteLength;
+          if (size > BUNDLE_LIMIT) throw new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+          chunks.push(item.value);
+        }
+        if (size === 0) throw invalidResponse();
+        return Buffer.concat(chunks, size) as T;
+      } catch (error) {
+        void reader.cancel().catch(() => {});
+        if (timedOut(error, signal)) throw timeout();
+        if (error instanceof RunnerError) throw error;
+        throw invalidResponse();
+      } finally {
+        reader.releaseLock();
+      }
+    }
     let body: unknown;
     try {
       body = await response.json();
@@ -279,6 +320,32 @@ export class RunnerClient {
     }
     if (!validResult(body)) throw invalidResponse();
     return body as T;
+  }
+
+  importBundle(target: BundleTarget, upload: Uint8Array) {
+    if (upload.byteLength > BUNDLE_LIMIT)
+      throw new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+    return this.request<{ head: string }>(
+      IMPORT_BUNDLE,
+      "write",
+      {},
+      (body) => record(body) && body.head === target.head,
+      {
+        upload,
+        headers: {
+          "cow-issue": target.issueId,
+          "cow-session": target.sessionId,
+          "cow-generation": target.generation,
+          "cow-branch": encodeURIComponent(target.branch),
+          "cow-base": target.base,
+          "cow-head": target.head,
+        },
+      },
+    );
+  }
+
+  exportBundle(target: BundleTarget) {
+    return this.request<Buffer>(EXPORT_BUNDLE, "write", target, () => false, { download: true });
   }
 
   health() {

@@ -4,6 +4,14 @@
 // from other containers; it does not provide isolation inside this container.
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
+import {
+  BUNDLE_TYPE,
+  EXPORT_BUNDLE,
+  IMPORT_BUNDLE,
+  privateBundle,
+  receiveBundle,
+  workspaceBundle,
+} from "./bundles.js";
 import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import {
@@ -54,6 +62,8 @@ const readTools = new Set<RunnerTool>([
 
 const paths = new Set([
   "/v1/health",
+  IMPORT_BUNDLE,
+  EXPORT_BUNDLE,
   "/v1/repos/ensure",
   GUARDED_PREPARE,
   "/v1/workspaces/status",
@@ -454,6 +464,65 @@ export function createRunnerHandler({
       }
       if (!full && (tool === undefined || !readTools.has(tool))) {
         throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      if (path === IMPORT_BUNDLE || path === EXPORT_BUNDLE) {
+        const input =
+          path === IMPORT_BUNDLE
+            ? {
+                issueId: req.headers["cow-issue"],
+                sessionId: req.headers["cow-session"],
+                generation: req.headers["cow-generation"],
+                branch: req.headers["cow-branch"],
+                base: req.headers["cow-base"],
+                head: req.headers["cow-head"],
+              }
+            : await readBody(req);
+        let branch = requiredString(input.branch);
+        if (path === IMPORT_BUNDLE) {
+          try {
+            branch = decodeURIComponent(branch);
+          } catch {
+            return invalid();
+          }
+        }
+        const target = {
+          issueId: requiredString(input.issueId),
+          sessionId: sessionId(input.sessionId),
+          generation: requiredString(input.generation),
+          branch,
+          base: requiredString(input.base),
+          head: requiredString(input.head),
+        };
+        const work = workspaces.worktreePath(target.issueId);
+        const result = await workspaces.withBundleStorage((root, git) =>
+          privateBundle(root, async (dir, file) => {
+            if (path === IMPORT_BUNDLE) await receiveBundle(req, file);
+            return queue(target.issueId, async () => {
+              requireNotRemoving(target.issueId);
+              if (runningChildren.has(target.issueId))
+                throw new RunnerError("conflict", "A workspace command is still running.");
+              await tracker.requireStoppedWorkspaceGroups(work);
+              return workspaceBundle(
+                workspaces,
+                target,
+                dir,
+                file,
+                path === IMPORT_BUNDLE ? "import" : "export",
+                git,
+              );
+            });
+          }),
+        );
+        if (result === undefined) send(res, 200, { head: target.head });
+        else {
+          res.writeHead(200, {
+            "content-type": BUNDLE_TYPE,
+            "content-length": result.length,
+            "cache-control": "no-store",
+          });
+          res.end(result);
+        }
+        return;
       }
       const data = await readBody(req);
       if (!full && data.expectedDetachedHead === undefined) {
