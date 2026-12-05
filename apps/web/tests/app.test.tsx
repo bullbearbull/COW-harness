@@ -68,6 +68,8 @@ const messages: MessageEnvelope[] = [
 function fakeServer(status: DecisionView["status"] = "open") {
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   const history = [...messages];
+  let threadCurrent = thread;
+  let lifecycleCalls = 0;
   let decision = {
     ...card,
     status,
@@ -96,10 +98,36 @@ function fakeServer(status: DecisionView["status"] = "open") {
         }),
       );
     }
-    if (path.endsWith("/threads")) return Response.json({ threads: [thread] });
+    if (path.endsWith("/threads"))
+      return Response.json({ threads: threadCurrent.status === "hidden" ? [] : [threadCurrent] });
+    if (path.endsWith("/threads?status=hidden"))
+      return Response.json({ threads: threadCurrent.status === "hidden" ? [threadCurrent] : [] });
+    if (path.endsWith(`/threads/${THREAD}/lifecycle`)) {
+      const { action } = JSON.parse(String(init?.body));
+      const status = action === "complete" ? "done" : action === "hide" ? "hidden" : "working";
+      const next = ++lifecycleCalls;
+      const before = threadCurrent.status;
+      threadCurrent = {
+        ...threadCurrent,
+        status,
+        updatedAt: new Date(Date.parse(TS) + next * 1000).toISOString(),
+      };
+      stream?.enqueue(
+        new TextEncoder().encode(
+          streamEntry({
+            ...chatEvent(next + 5, ""),
+            schema: 4,
+            thread: THREAD,
+            type: "thread.status_changed",
+            payload: { action, before, after: status, threadId: THREAD },
+          }),
+        ),
+      );
+      return Response.json({ status, changed: true, accepted: true, blockers: [] });
+    }
     if (path.endsWith(`/threads/${THREAD}`)) {
       return Response.json({
-        thread,
+        thread: threadCurrent,
         messages: history,
         decisions: [decision],
       } satisfies ThreadDetail);
@@ -163,6 +191,60 @@ async function selectThread() {
 }
 
 describe("minimal web client", () => {
+  it("shows lifecycle blockers and follows SSE through complete, hidden and reopened states", async () => {
+    const server = fakeServer("answered");
+    server.reply(`/api/threads/${THREAD}/lifecycle`, async () =>
+      Response.json(
+        {
+          error: {
+            code: "conflict",
+            message: "This thread still has unfinished work.",
+            retryable: false,
+          },
+          blockers: [
+            { kind: "decision", id: CARD },
+            { kind: "worker_session", id: "fixture-session" },
+          ],
+        },
+        { status: 409 },
+      ),
+    );
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const complete = screen.getByRole("button", { name: "Complete thread" });
+    await user.click(complete);
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText(`Open decision: ${CARD}`)).toBeTruthy();
+    expect(within(alert).getByText("Worker session: fixture-session")).toBeTruthy();
+    await user.click(complete);
+    expect(await screen.findByRole("button", { name: "Review notes (done)" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Thread message" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    await user.click(screen.getByRole("button", { name: "Hide thread" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Review notes (done)" })).toBeNull(),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Show hidden threads only" }));
+    expect(await screen.findByRole("button", { name: "Review notes (hidden)" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Reopen thread" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Review notes (hidden)" })).toBeNull(),
+    );
+    await user.click(screen.getByRole("checkbox", { name: "Show hidden threads only" }));
+    expect(await screen.findByRole("button", { name: "Review notes (working)" })).toBeTruthy();
+    expect(screen.getByText("The notes are ready.")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Thread message" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(
+      server.fetchImpl.mock.calls.filter(([input]) => String(input).endsWith("/events")),
+    ).toHaveLength(1);
+  });
+
   it.each(["", window.location.origin])(
     "connects, persists, reloads and disconnects with same-origin address %j",
     async (baseUrl) => {

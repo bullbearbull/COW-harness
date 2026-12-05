@@ -6,6 +6,7 @@ import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 import { PreservedWork } from "./PreservedWork";
+import { SessionUsage } from "./SessionUsage";
 
 interface IssueProps {
   api: BoardClient;
@@ -169,6 +170,7 @@ function IssueSessions({
             <SessionActivity
               api={api}
               revision={revisionFor(`activities:${session.id}`)}
+              usageRevision={revisionFor(`sessionUsage:${session.id}`)}
               session={session}
             />
           </li>
@@ -182,8 +184,9 @@ function IssueSessions({
 function SessionActivity({
   api,
   revision,
+  usageRevision,
   session,
-}: Omit<IssueProps, "id"> & { session: BoardSession }) {
+}: Omit<IssueProps, "id"> & { session: BoardSession; usageRevision: number }) {
   const [open, setOpen] = useState(false);
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -193,9 +196,13 @@ function SessionActivity({
       </summary>
       {session.model && <p>Model: {session.model}</p>}
       {session.effort && <p>Effort: {session.effort}</p>}
-      <p>Plan: Not available from the API.</p>
-      <p>Usage: Not available from the API.</p>
-      {open && <ActivityList api={api} revision={revision} id={session.id} />}
+      <p>실행 계획 없음</p>
+      {open && (
+        <>
+          <SessionUsage api={api} revision={revision + usageRevision} id={session.id} />
+          <ActivityList api={api} revision={revision} id={session.id} />
+        </>
+      )}
     </details>
   );
 }

@@ -1,4 +1,4 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { describeError } from "../models/connector.js";
@@ -220,6 +220,21 @@ export class Router {
       if (!stored.line.type.startsWith("message.")) return;
       const target = this.#target(stored.line.payload as MessageEnvelope);
       if (target === undefined) return;
+      const thread =
+        stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
+      if (thread !== undefined && isClosedThread(thread.status)) {
+        this.board.recordClosedThreadRejection(
+          thread,
+          {
+            actor: { kind: "system", id: systemActorId },
+            trust: "relay",
+            threadId: thread.id,
+            causedBy: stored.line.id,
+          },
+          "wake",
+        );
+        return;
+      }
       // Owner answers already have an atomic outbox, including their own
       // model-unavailable retry and first-call fence. Do not journal them twice.
       if (stored.line.type === "message.decision.answer") {
@@ -244,6 +259,9 @@ export class Router {
     const dispatch = log.subscribe((stored) => this.route(stored));
     try {
       for (const wake of this.store.recover(log, systemActorId)) {
+        const trigger = log.get(wake.triggerId)?.line;
+        const thread = trigger?.thread == null ? undefined : this.board.getThread(trigger.thread);
+        if (thread !== undefined && isClosedThread(thread.status)) continue;
         this.scheduler.enqueue(wake.agentId, wake.triggerId);
       }
     } catch (error) {
@@ -256,7 +274,23 @@ export class Router {
 
   /** The notification is only a hint; duplicate delivery cannot create a wake. */
   route({ line }: StoredEvent): void {
+    if (
+      line.thread !== null &&
+      (line.type === "thread.wake_retry_requested" ||
+        (line.type === "thread.status_changed" &&
+          line.payload.action === "reopen" &&
+          line.payload.after === "working"))
+    ) {
+      const reopened = this.board.getThread(line.thread);
+      if (reopened?.projectId === line.project && reopened.status === "working") {
+        for (const wake of this.store.queuedForThread(line.project, reopened.id))
+          this.scheduler.enqueue(wake.agentId, wake.triggerId);
+      }
+      return;
+    }
     if (!line.type.startsWith("message.")) return;
+    const thread = line.thread === null ? undefined : this.board.getThread(line.thread);
+    if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {
       const target = this.#target(line.payload as MessageEnvelope);
       if (target !== undefined) this.scheduler.enqueue(target, line.id, false);

@@ -139,6 +139,7 @@ function fakeServer(
                 alertBelow: 10,
                 cycleStart: TS,
                 unknownCalls: 0,
+                truncated: false,
                 status: "below",
               },
               {
@@ -150,6 +151,19 @@ function fakeServer(
                 alertBelow: null,
                 cycleStart: null,
                 unknownCalls: 1,
+                truncated: false,
+                status: "unknown",
+              },
+              {
+                role: "search",
+                unit: "usd",
+                used: 4,
+                remaining: null,
+                allowance: 5,
+                alertBelow: 2,
+                cycleStart: TS,
+                unknownCalls: 0,
+                truncated: true,
                 status: "unknown",
               },
             ]
@@ -364,6 +378,11 @@ describe("models", () => {
     const explore = within(table).getByRole("row", { name: /explore/ });
     expect(within(explore).getByText(/USD 2.*1 calls with unknown usage/)).toBeTruthy();
     expect(within(explore).getAllByText("Unknown")).toHaveLength(2);
+    const search = within(table).getByRole("row", { name: /search/ });
+    expect(
+      within(search).getByText(/USD 4.*Partial usage: aggregation limit reached/),
+    ).toBeTruthy();
+    expect(within(search).getAllByText("Unknown")).toHaveLength(2);
   });
 
   it("loads history and errors only when usage history is expanded", async () => {

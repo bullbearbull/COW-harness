@@ -13,6 +13,7 @@ import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
 import { projectToolAuditInput } from "./project.js";
 import { maskToolInput, maskValue } from "./redact.js";
+import { requireOwnedIssue, requireOwnedThread } from "./thread-ownership.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -170,6 +171,14 @@ export class ToolRunner {
     if (tool === "pr_open") return maskValue(await handler(input, call));
     const key = input.idempotencyKey;
     if (key === undefined) return maskValue(await handler(input, call));
+
+    if (tool === "issue_save") {
+      // Issue updates can carry old and new tool receipts. Replay after
+      // checking both scope and ownership, not after checking thread status.
+      requireOwnedThread(this.#board, call);
+      if ("id" in input && typeof input.id === "string")
+        requireOwnedIssue(this.#board, input.id, call);
+    }
 
     // 03 §6. A repeated key returns the first result instead of acting again.
     const { idempotencyKey: _ignored, ...rest } = input;

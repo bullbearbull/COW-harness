@@ -7,6 +7,17 @@ export const MERGE_OUTCOME_UNKNOWN = "merge_outcome_unknown";
 export const RECONCILIATION_REQUIRED =
   "The previous merge outcome is still unknown. It requires confirmation before another review. Reconcile it before retrying.";
 
+export function replacementReviewPending(execution: Record<string, unknown> | null): boolean {
+  const detail = execution?.detail;
+  return (
+    execution?.outcome === "no_effect" &&
+    typeof detail === "object" &&
+    detail !== null &&
+    "reason" in detail &&
+    detail.reason === "replacement_review_pending"
+  );
+}
+
 export function mergeNeedsReconciliation(
   execution: Record<string, unknown> | null,
   unfinishedEffect: boolean,

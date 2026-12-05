@@ -888,6 +888,10 @@ describe("decision answer outbox", () => {
       // Reconstruct the main v11 schema before the lifecycle outbox and
       // publication fields were added, not merely the numeric version.
       f.engine.database.sqlite.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
+        DROP INDEX event_model_usage_history;
+        DROP INDEX event_model_error_history;
+        DROP INDEX agent_activity_latest_elicitation;
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;

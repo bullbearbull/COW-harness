@@ -5,7 +5,9 @@ import type { RoleBudget } from "@cow-harness/protocol";
 import { expect, it } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
+import { PROJECT_USAGE_ROW_LIMIT } from "../src/models/usage-limits.js";
 import { budgetCycle } from "../src/workers/budget-cron.js";
 import { listRoleBudgets } from "../src/workers/budgets.js";
 import { workerToolObservation } from "../src/workers/repeated-failures.js";
@@ -152,6 +154,78 @@ it("alerts the Owner and relevant Orchestrator exactly once per cycle across eng
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("marks a capped current-cycle rollup as partial and suppresses its budget alert", async () => {
+  const s = setup();
+  const { engine, projectId, clock } = s;
+  try {
+    const filler = engine.addWorker(testRole("search"));
+    const billed = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 10, alertBelow: 2 }),
+    );
+    engine.log.transaction(() => {
+      for (let index = 0; index < PROJECT_USAGE_ROW_LIMIT - 1; index++) {
+        turn(engine, projectId, filler.id, { role: "search", costUsd: 1 });
+      }
+    });
+    turn(engine, projectId, billed.id, { role: "explore", costUsd: 8 });
+    const budget = () => listRoleBudgets(engine.database.db, engine.board, clock, projectId)[0];
+    expect(budget()).toMatchObject({ used: 8, remaining: 2, status: "ok", truncated: false });
+    turn(engine, projectId, billed.id, { role: "explore", costUsd: 1 });
+    expect(budget()).toMatchObject({
+      used: 9,
+      remaining: null,
+      status: "unknown",
+      truncated: true,
+    });
+    expect(engine.log.list({ projectId, types: ["session.budget_alert"] })).toEqual([]);
+  } finally {
+    await engine.close();
+  }
+});
+
+it.each(["done", "hidden"] as const)(
+  "notifies the Owner but audits and skips the Orchestrator wake on a %s thread",
+  async (status) => {
+    const s = setup();
+    const { engine, projectId } = s;
+    try {
+      const { thread } = await openThread(s);
+      const meta = {
+        actor: { kind: "human" as const, id: s.ownerId },
+        threadId: thread.id,
+        trust: "principal" as const,
+      };
+      expect(engine.board.changeThreadLifecycle(thread.id, "complete", meta).accepted).toBe(true);
+      if (status === "hidden") {
+        expect(engine.board.changeThreadLifecycle(thread.id, "hide", meta).accepted).toBe(true);
+      }
+      const wakes = () => engine.database.db.select().from(agentWake).all();
+      const before = wakes();
+      const worker = engine.addWorker(
+        budgetRole("explore", { unit: "usd", allowance: 10, alertBelow: 2 }),
+      );
+      turn(engine, projectId, worker.id, { role: "explore", costUsd: 9 }, thread.id);
+      const [alert] = engine.log.list({ projectId, types: ["session.budget_alert"] });
+      expect(alert).toBeDefined();
+      const causedByAlert = (types: string[]) =>
+        engine.log
+          .list({ projectId, types })
+          .filter(({ line }) => line.causedBy === alert?.line.id);
+      expect(
+        causedByAlert(["message.chat.message", "message.thread.note"]).map(
+          ({ line }) => line.payload.to,
+        ),
+      ).toEqual([{ kind: "human", id: s.ownerId }]);
+      expect(causedByAlert(["thread.work_rejected"]).map(({ line }) => line.payload)).toEqual([
+        { operation: "wake", reason: "thread_closed", status },
+      ]);
+      expect(wakes()).toEqual(before);
+    } finally {
+      await engine.close();
+    }
+  },
+);
 
 it("does not resend identical recurring model failures, but preserves configured fallback and project isolation", async () => {
   const s = setup();

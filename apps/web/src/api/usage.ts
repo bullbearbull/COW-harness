@@ -64,6 +64,7 @@ export interface HistoricalUsageRow extends Omit<ModelUsage, "modelName"> {
 
 export interface UsageHistory extends UsagePeriod {
   rows: HistoricalUsageRow[];
+  truncated: boolean;
 }
 
 export interface UsageError {
@@ -89,4 +90,17 @@ export interface RoleBudgetView {
   unknownCalls: number;
   remaining: number | null;
   status: "ok" | "below" | "unknown" | "invalid_schedule";
+  truncated: boolean;
+}
+
+export interface SessionModelUsage {
+  id: string;
+  ts: string;
+  role: string;
+  model: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number | null;
+  failed: boolean;
+  error: Pick<UsageError, "code" | "message"> | null;
 }

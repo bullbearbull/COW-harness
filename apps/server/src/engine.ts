@@ -713,6 +713,15 @@ export class Engine {
 
   postThreadMessage(threadId: string, personId: string, text: string): MessageEnvelope {
     const thread = this.threadFor(threadId, personId);
+    this.board.requireOpenThread(
+      thread,
+      {
+        actor: { kind: "human", id: personId },
+        trust: "principal",
+        threadId: thread.id,
+      },
+      "message",
+    );
     this.#requireAvailableTurn(thread.projectId, "orchestrator");
     return this.log.transaction(() => {
       const envelope = this.messages.post({

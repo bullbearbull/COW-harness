@@ -36,6 +36,7 @@ export function RoleBudgets({ api, revision }: { api: ApiClient; revision: numbe
                   <td>
                     {measure(row.used, row.unit)}
                     {row.unknownCalls > 0 && ` (${row.unknownCalls} calls with unknown usage)`}
+                    {row.truncated && " (Partial usage: aggregation limit reached)"}
                   </td>
                   <td>{measure(row.remaining, row.unit)}</td>
                   <td>

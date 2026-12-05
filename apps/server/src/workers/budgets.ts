@@ -1,11 +1,12 @@
-import { RoleId, type RoleSpec } from "@cow-harness/protocol";
-import { and, eq, sql } from "drizzle-orm";
+import { isClosedThread, RoleId, type RoleSpec } from "@cow-harness/protocol";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Board } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import { event } from "../db/schema.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import type { Messages } from "../messages.js";
+import { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
 import { roleSpec } from "../settings.js";
 import { budgetCycle } from "./budget-cron.js";
 
@@ -44,6 +45,7 @@ export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now:
       cycleStart: null,
       used: null,
       unknownCalls: 0,
+      truncated: false,
       remaining: null,
       status: "invalid_schedule" as BudgetStatus,
     };
@@ -52,31 +54,44 @@ export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now:
   const cost = numeric("$.costUsd");
   const input = numeric("$.inputTokens");
   const output = numeric("$.outputTokens");
-  const reading =
-    budget.unit === "usd" ? cost : sql`COALESCE(${input}, 0) + COALESCE(${output}, 0)`;
+  const reading: ReturnType<typeof numeric> =
+    budget.unit === "usd"
+      ? cost
+      : sql<number | null>`COALESCE(${input}, 0) + COALESCE(${output}, 0)`;
   const missing =
     budget.unit === "usd" ? sql`${cost} IS NULL` : sql`${input} IS NULL OR ${output} IS NULL`;
-  const result = db
+  // Like project usage history, bound the raw project turn window before
+  // grouping. A capped window cannot prove a role's current cycle total.
+  const candidates = db
     .select({
-      known: sql<number>`COALESCE(SUM(${reading}), 0)`,
-      unknownCalls: sql<number>`COALESCE(SUM(CASE WHEN ${missing} THEN 1 ELSE 0 END), 0)`,
+      actorKind: event.actorKind,
+      role: sql<string | null>`json_extract(${event.payload}, '$.role')`,
+      known: reading,
+      missing: sql<number>`CASE WHEN ${missing} THEN 1 ELSE 0 END`,
     })
     .from(event)
     .where(
       and(
         eq(event.projectId, projectId),
         sql`${event.type} = 'model.turn'`,
-        eq(event.actorKind, "worker"),
-        sql`json_extract(${event.payload}, '$.role') = ${spec.id}`,
         sql`${ts} <= ${now / 1000}`,
         cycleStart === null ? undefined : sql`${ts} >= ${Date.parse(cycleStart) / 1000}`,
       ),
     )
-    .get();
-  const used = result?.known ?? 0;
-  const unknownCalls = result?.unknownCalls ?? 0;
+    .orderBy(desc(ts), desc(event.seq))
+    .limit(PROJECT_USAGE_ROW_LIMIT + 1)
+    .all();
+  const truncated = candidates.length > PROJECT_USAGE_ROW_LIMIT;
+  if (truncated) candidates.pop();
+  let used = 0;
+  let unknownCalls = 0;
+  for (const row of candidates) {
+    if (row.actorKind !== "worker" || row.role !== spec.id) continue;
+    used += row.known ?? 0;
+    unknownCalls += row.missing;
+  }
   const upperRemaining = budget.allowance === undefined ? null : budget.allowance - used;
-  const remaining = unknownCalls === 0 ? upperRemaining : null;
+  const remaining = !truncated && unknownCalls === 0 ? upperRemaining : null;
   // Unknown usage is not free: known usage can prove a breach, never a
   // healthy balance, while the true remainder cannot be calculated.
   const margin =
@@ -86,14 +101,14 @@ export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now:
         Math.max(1, Math.abs(used), Math.abs(budget.alertBelow), Math.abs(upperRemaining)) *
         4;
   const status: BudgetStatus =
-    upperRemaining === null
+    truncated || upperRemaining === null
       ? "unknown"
       : budget.alertBelow !== undefined && upperRemaining < budget.alertBelow - margin
         ? "below"
         : remaining === null
           ? "unknown"
           : "ok";
-  return { ...base, cycleStart, used, unknownCalls, remaining, status };
+  return { ...base, cycleStart, used, unknownCalls, truncated, remaining, status };
 }
 
 export function listRoleBudgets(db: Db, board: Board, clock: Clock, projectId: string) {
@@ -164,17 +179,25 @@ export function attachBudgetMonitoring(deps: BudgetContext): () => void {
           causedBy: alert.id,
           body: { text },
         });
-        if (thread?.projectId === project.id)
-          messages.post({
-            projectId: project.id,
-            threadId: thread.id,
-            from,
-            to: { kind: "orchestrator", id: thread.orchestratorId },
-            kind: "thread.note",
-            trust: "relay",
-            causedBy: alert.id,
-            body: { text },
-          });
+        if (thread?.projectId !== project.id) return;
+        if (isClosedThread(thread.status)) {
+          board.recordClosedThreadRejection(
+            thread,
+            { actor: from, trust: "relay", threadId: thread.id, causedBy: alert.id },
+            "wake",
+          );
+          return;
+        }
+        messages.post({
+          projectId: project.id,
+          threadId: thread.id,
+          from,
+          to: { kind: "orchestrator", id: thread.orchestratorId },
+          kind: "thread.note",
+          trust: "relay",
+          causedBy: alert.id,
+          body: { text },
+        });
       });
     } catch {
       // A malformed schedule or failed notice must not cancel a Worker turn.
