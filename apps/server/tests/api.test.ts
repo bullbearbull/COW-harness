@@ -589,6 +589,56 @@ describe("HTTP API", () => {
     expect(view.messages.map((message) => message.kind)).toContain("thread.open");
   });
 
+  it("returns issue IDs and explicit null for all decisions in an authorized thread", async () => {
+    const s = setup();
+    try {
+      const app = api(s);
+      const { thread, call } = await openThread(s);
+      const meta = {
+        projectId: s.projectId,
+        threadId: thread.id,
+        actor: call.agent,
+        trust: "principal" as const,
+      };
+      const issueIds = ["Issue A", "Issue B"].map(
+        (title) =>
+          s.engine.board.createIssue({ projectId: s.projectId, threadId: thread.id, title }, meta)
+            .id,
+      );
+      const expected = [...issueIds, null].map((issueId) => {
+        const id = s.engine.ids.next("dec");
+        s.engine.board.createDecision({
+          id,
+          threadId: thread.id,
+          issueId,
+          request: {
+            question: "Choose a draft.",
+            options: [
+              { label: "Keep", consequence: "Keep this draft." },
+              { label: "Revise", consequence: "Revise this draft." },
+            ],
+            recommended: 0,
+          },
+          requestEventId: s.engine.ids.next("evt"),
+        });
+        return { id, issueId };
+      });
+      const path = `/api/threads/${thread.id}`;
+      const visible = await app.request(path, { headers: headers() });
+      expect(visible.status).toBe(200);
+      const { decisions } = (await visible.json()) as {
+        decisions: { id: string; issueId: string | null }[];
+      };
+      expect(decisions.map(({ id, issueId }) => ({ id, issueId }))).toEqual(expected);
+
+      const denied = await app.request(path, { headers: headers(OTHER_TOKEN) });
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).not.toHaveProperty("decisions");
+    } finally {
+      await s.engine.close();
+    }
+  });
+
   it("takes one answer per decision card", async () => {
     const s = setup();
     const app = api(s);

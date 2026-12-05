@@ -36,6 +36,7 @@ const thread: ThreadView = {
 };
 const card: DecisionView = {
   id: CARD,
+  issueId: null,
   status: "open",
   request: {
     question: "Which draft should we use?",

@@ -488,6 +488,7 @@ function decisionView(
 ) {
   return {
     id: card.id,
+    issueId: card.issueId,
     status: card.status,
     request: card.request,
     requestMessageId: card.requestEventId,
