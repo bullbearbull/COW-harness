@@ -165,6 +165,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let inboxDecision = true;
   let inboxSession = true;
   let inboxMentions = true;
+  let inboxPaging: { failures: number; pageOnes: number } | undefined;
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${token}`);
     const url = new URL(String(input), "http://localhost");
@@ -364,7 +365,18 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
             },
           ]
         : [];
-      return withPage("items", [...mentions, ...waitingDecision, ...waitingSession]);
+      const items = [...mentions, ...waitingDecision, ...waitingSession];
+      if (inboxPaging === undefined) return withPage("items", items);
+      if (!more) return withPage("items", items.slice(0, 2), `inbox-${++inboxPaging.pageOnes}`);
+      if (inboxPaging.failures > 0) {
+        inboxPaging.failures--;
+        return Response.json(
+          { error: { code: "invalid_input", message: "Inbox cursor rejected." } },
+          { status: 400 },
+        );
+      }
+      expect(query.get("cursor")).toBe(`inbox-${inboxPaging.pageOnes}`);
+      return withPage("items", items.slice(2));
     }
     return new Response(null, { status: 404 });
   });
@@ -438,6 +450,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     },
     failIssues(fail: boolean) {
       issueFailure = fail;
+    },
+    pageInboxWithCursorFailures(failures: number) {
+      inboxPaging = { failures, pageOnes: 0 };
     },
     setInbox(mentions: boolean, decision: boolean, session: boolean) {
       inboxMentions = mentions;
@@ -665,6 +680,33 @@ describe("web project board", () => {
     expect(screen.queryByRole("heading", { name: "Inbox" })).toBeNull();
     expect(await screen.findByRole("heading", { name: "Draft thread" })).toBeTruthy();
   });
+
+  it.each([1, 2])(
+    "restarts Inbox once after a rejected cursor (%i rejections)",
+    async (failures) => {
+      const server = fakeBoardServer();
+      server.pageInboxWithCursorFailures(failures);
+      const user = await openBoard(server);
+      await user.click(screen.getByRole("button", { name: "Inbox" }));
+      await user.click(await screen.findByRole("button", { name: "Load more inbox items" }));
+      if (failures === 1) {
+        expect(await screen.findByText("Pending decision")).toBeTruthy();
+        expect(screen.getByText("Blocked session")).toBeTruthy();
+        expect(screen.queryByText("Inbox cursor rejected.")).toBeNull();
+      } else {
+        expect(await screen.findByText("Inbox cursor rejected.")).toBeTruthy();
+        expect(screen.queryByText("Pending decision")).toBeNull();
+      }
+      const path = `/api/projects/${PROJECT}/inbox?view=all`;
+      expect(server.requests().filter((request) => request.startsWith(path))).toEqual([
+        path,
+        path,
+        `${path}&cursor=inbox-2`,
+        path,
+        `${path}&cursor=inbox-3`,
+      ]);
+    },
+  );
 
   it("refreshes visible issue, comment, and link data from the project event stream", async () => {
     const server = fakeBoardServer();

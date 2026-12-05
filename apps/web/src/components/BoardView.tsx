@@ -286,7 +286,7 @@ function Inbox({
     (cursor: string | undefined, signal: AbortSignal) => api.listInbox(cursor, signal),
     [api],
   );
-  const inbox = useBoardPages(load, revisionFor("inbox"));
+  const inbox = useBoardPages(load, revisionFor("inbox"), { restartOnInvalidCursor: true });
 
   return (
     <section aria-label="Inbox">
