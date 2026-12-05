@@ -744,6 +744,34 @@ describe("HTTP API", () => {
     }
   });
 
+  it("bounds reflected error details before redaction without changing HTTP status", async () => {
+    const s = setup();
+    const app = api(s);
+    const find = (id: string) =>
+      app.request(`/api/threads/${encodeURIComponent(id)}`, { headers: headers() });
+    try {
+      for (const longId of ["q".repeat(4096), "가".repeat(1000)]) {
+        const response = await find(longId);
+        expect(response.status).toBe(404);
+        const body = await response.json();
+        expect(body).toEqual({
+          error: { code: "not_found", message: "Error details were omitted.", retryable: false },
+        });
+        expect(JSON.stringify(body)).not.toContain(longId.slice(0, 16));
+      }
+      const secret = ["ghp", "a1B2".repeat(9)].join("_");
+      const short = await find(secret);
+      expect(short.status).toBe(404);
+      const body = await short.json();
+      expect(body).toMatchObject({
+        error: { code: "not_found", message: "Thread <SECRET> was not found." },
+      });
+      expect(JSON.stringify(body)).not.toContain(secret);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("redacts tool audit, receipts and HTTP errors using the existing secret detector", async () => {
     const s = setup();
     const app = api(s);
