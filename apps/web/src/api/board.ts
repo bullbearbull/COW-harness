@@ -72,6 +72,14 @@ export interface BoardComment {
   editedAt: string | null;
 }
 
+export interface BoardCommentWriteResponse {
+  comment: BoardComment;
+  mentionDispatches?: readonly {
+    status: "started" | "prompted" | "pending" | "denied" | "failed" | "unknown";
+    error?: { code: string };
+  }[];
+}
+
 export interface BoardSession {
   noticeBlocked?: "agent_chain_limit";
   id: string;
@@ -233,6 +241,16 @@ export class BoardClient extends ApiClient {
     return result.issue;
   }
 
+  async setIssueStatus(id: string, statusId: string, signal?: AbortSignal) {
+    const { issue } = await this.request<BoardIssueResponse>(
+      `${issuePath(id)}/status`,
+      { statusId },
+      signal,
+      "PATCH",
+    );
+    return issue;
+  }
+
   async listPreservedRefs(id: string, signal?: AbortSignal) {
     const result = await this.request<{ refs: PreservedRef[] }>(
       `${issuePath(id)}/preserved-refs`,
@@ -280,7 +298,7 @@ export class BoardClient extends ApiClient {
   }
 
   postComment(id: string, body: string, idempotencyKey: string) {
-    return this.request<{ comment: BoardComment }>(
+    return this.request<BoardCommentWriteResponse>(
       `${issuePath(id)}/comments`,
       { body },
       undefined,
