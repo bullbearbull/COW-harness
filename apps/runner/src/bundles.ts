@@ -4,9 +4,9 @@ import type { IncomingMessage } from "node:http";
 import { devNull } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { bundlePrefix, isPrivateBundleDirectory, markBundleUnpack } from "./bundle-storage.js";
 import { errorCode, RunnerError } from "./errors.js";
 import { validateGeneration } from "./generation.js";
-import { readLinuxProcessTable, stillRunning } from "./processes.js";
 import { validateBranch, validateSha, type Workspaces } from "./workspaces.js";
 
 export const BUNDLE_LIMIT = 64 * 1024 * 1024;
@@ -56,8 +56,13 @@ export type BundleUnpackOptions = {
   stopTimeoutMs?: number;
   beginUnpack?: () => Promise<string | undefined> | undefined;
   settleUnpack?: (intent: string | undefined) => Promise<void>;
+  destinationUnpack?: boolean;
   unpackScope?: { session: string; workspace: string };
-  fenceUnverifiedGroup?: (pid: number, intent?: string) => void;
+  fenceUnverifiedGroup?: (
+    pid: number,
+    intent: string | undefined,
+    cleanup: () => Promise<void>,
+  ) => void;
 };
 
 class UnverifiedUnbundle extends RunnerError {
@@ -66,29 +71,13 @@ class UnverifiedUnbundle extends RunnerError {
   }
 }
 
-/** A killed orphan can remain as a zombie until the host reaps it. */
+/** Only the kernel group query can authorize pack and upload cleanup. */
 async function waitForUnbundleGroup(pid: number, signal: AbortSignal): Promise<boolean> {
   while (!signal.aborted) {
     try {
       process.kill(-pid, 0);
     } catch (error) {
       if (errorCode(error) === "ESRCH") return true;
-    }
-    if (process.platform === "linux") {
-      try {
-        const table = await readLinuxProcessTable(
-          () => readdir("/proc"),
-          (member) => {
-            signal.throwIfAborted();
-            return readFile(`/proc/${member}/stat`, "utf8");
-          },
-          true,
-        );
-        if (![...table.values()].some((member) => member.pgrp === pid && stillRunning(member)))
-          return true;
-      } catch {
-        // An unreadable snapshot is not evidence of termination.
-      }
     }
     await delay(10, undefined, { signal }).catch(() => {});
   }
@@ -120,6 +109,7 @@ async function gitBundleNoOutput(
     beginUnpack,
     settleUnpack,
     unpackScope,
+    destinationUnpack,
     fenceUnverifiedGroup,
   }: BundleUnpackOptions & { isolatedGroup?: boolean; rejectInput?: boolean } = {},
 ): Promise<void> {
@@ -128,7 +118,27 @@ async function gitBundleNoOutput(
   // The caller holds the issue queue and admits only a stopped workspace.
   // Quarantine has its own pack directory, isolated from other imports.
   const before = isolatedGroup ? new Set(await temporaryPacks(packs)) : undefined;
+  const cleanupPacks = async () => {
+    if (before === undefined) return;
+    for (const name of await temporaryPacks(packs)) {
+      if (!before.has(name)) await rm(path.join(packs, name), { force: true });
+    }
+  };
+  const cleanupFencedBundle = async () => {
+    await cleanupPacks();
+    if (isPrivateBundleDirectory(path.basename(home))) {
+      await rm(home, { recursive: true, force: true });
+    }
+  };
   const intent = isolatedGroup ? await beginUnpack?.() : undefined;
+  const clearMarker = isolatedGroup
+    ? await markBundleUnpack(home, destinationUnpack ? "destination" : "quarantine", intent).catch(
+        async () => {
+          await settleUnpack?.(intent);
+          throw upstream();
+        },
+      )
+    : undefined;
   const child = (() => {
     try {
       return spawn(program, gitArgs(...args), {
@@ -148,6 +158,7 @@ async function gitBundleNoOutput(
   })();
   if ("error" in child) {
     if (isolatedGroup) await settleUnpack?.(intent);
+    await clearMarker?.().catch(cleanupWarning);
     throw upstream();
   }
   let failedToStart = false;
@@ -179,26 +190,21 @@ async function gitBundleNoOutput(
         delay(stopTimeoutMs, false, { signal: stop.signal }),
       ]).finally(() => stop.abort());
       if (!confirmed) {
-        fenceUnverifiedGroup?.(pid, intent);
+        fenceUnverifiedGroup?.(pid, intent, cleanupFencedBundle);
         throw new UnverifiedUnbundle();
       }
     } else if (code === expired && isolatedGroup) {
       await closed;
     }
     try {
+      if (isolatedGroup && code !== 0) await cleanupPacks();
       if (isolatedGroup) await settleUnpack?.(intent);
     } catch {
-      if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent);
+      if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent, cleanupFencedBundle);
       throw new UnverifiedUnbundle();
     }
+    await clearMarker?.().catch(cleanupWarning);
     if (code === expired) {
-      if (before !== undefined) {
-        await (async () => {
-          for (const name of await temporaryPacks(packs)) {
-            if (!before.has(name)) await rm(path.join(packs, name), { force: true });
-          }
-        })().catch(cleanupWarning);
-      }
       throw isolatedGroup ? unbundleTimeout() : upstream();
     }
     if (failedToStart || code === null) throw upstream();
@@ -251,11 +257,13 @@ function git(cwd: string, home: string, program: string, ...args: string[]): Pro
         else if (
           args[0] === "bundle" &&
           args[1] === "list-heads" &&
-          error.code === 1 &&
           !error.killed &&
-          /(?:does not look like a v2 or v3 bundle file|unrecognized header:|unrecognized bundle hash algorithm:|unknown capability)/iu.test(
-            stderr,
-          )
+          ((error.code === 1 &&
+            /(?:does not look like a v2 or v3 bundle file|unrecognized header:|unrecognized bundle hash algorithm:|unknown capability)/iu.test(
+              stderr,
+            )) ||
+            (error.code === 128 &&
+              /(?:^|\n)(?:fatal: )?invalid filter-spec(?:[ :]|$)/iu.test(stderr)))
         )
           reject(invalid());
         else reject(upstream());
@@ -613,30 +621,8 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
   }
 }
 
-const bundlePrefix = ".runner-bundle-";
 const cleanupWarning = () =>
   console.warn("The runner could not remove temporary Git bundle storage.");
-
-export async function tidyBundles(root: string): Promise<void> {
-  try {
-    const folders = await readdir(root, { withFileTypes: true });
-    await Promise.all(
-      folders
-        .filter((dir) => dir.isDirectory() && /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(dir.name))
-        .map((dir) =>
-          rm(path.join(root, dir.name), { recursive: true, force: true }).catch(cleanupWarning),
-        ),
-    );
-  } catch (error) {
-    if (
-      typeof error !== "object" ||
-      error === null ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      cleanupWarning();
-  }
-}
 
 export async function verifyBundleWorkspace(
   workspaces: Workspaces,
@@ -780,6 +766,7 @@ export async function workspaceBundle(
   await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
     ...unbundleOptions,
+    destinationUnpack: true,
   });
   const release = await reserveCheckoutVolume(worktree, footprint);
   try {
@@ -936,6 +923,7 @@ export async function prepareWorkspaceBundle(
       {
         isolatedGroup: true,
         ...unbundleOptions,
+        destinationUnpack: true,
       },
     );
     release = await reserveCheckoutVolume(workspaces.repoPath(issueId), footprint);
@@ -1009,6 +997,7 @@ export async function importWorkspaceCheckpoint(
   await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
     ...unbundleOptions,
+    destinationUnpack: true,
   });
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
   await destination("update-ref", "--no-deref", reference, head, "0".repeat(head.length));

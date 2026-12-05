@@ -2008,12 +2008,14 @@ it("retries only the exact orphaned marker with independent termination evidence
     error: { code: "conflict" },
   });
   expect(await readFile(marker)).toEqual(original);
-  const termination = vi.spyOn(tracker, "terminationState").mockResolvedValue("unknown");
+  const termination = vi
+    .spyOn(tracker, "terminationResult")
+    .mockResolvedValue({ state: "unknown" });
   await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
     error: { code: "conflict" },
   });
   expect(await readFile(marker)).toEqual(original);
-  termination.mockResolvedValue("gone");
+  termination.mockResolvedValue({ state: "gone" });
   await expect(client.cancelPreparation(scope)).resolves.toEqual({});
   await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
 

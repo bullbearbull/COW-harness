@@ -21,8 +21,8 @@ import {
   TERMINATION_STATUS,
 } from "./generation.js";
 import { isLoopbackHost, privateRunnerHost } from "./network.js";
+import type { TerminationResult } from "./processes.js";
 import type { RunnerTool } from "./server.js";
-import type { IdentityState } from "./tracked-processes.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
 
 export function validatedRunnerUrl(
@@ -114,6 +114,9 @@ const errorCodes = new Set<string>([
   "limit",
   "timeout",
   "upstream",
+  "absence_unverified",
+  "cleanup_failed",
+  "bundle_init_required",
 ]);
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -495,13 +498,16 @@ export class RunnerClient {
   }
 
   terminationStatus(scope: Omit<SessionGeneration, "generation"> & { generation?: string }) {
-    return this.request<{ state: IdentityState }>(
+    return this.request<TerminationResult>(
       TERMINATION_STATUS,
       "read",
       scope,
       (body) =>
         record(body) &&
-        (body.state === "gone" || body.state === "live" || body.state === "unknown"),
+        (body.state === "gone" || body.state === "live" || body.state === "unknown") &&
+        (body.reason === undefined ||
+          (body.state === "unknown" &&
+            (body.reason === "absence_unverified" || body.reason === "cleanup_failed"))),
     );
   }
 

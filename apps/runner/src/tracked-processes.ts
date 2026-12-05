@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants, readFileSync, statSync } from "node:fs";
 import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { canRecoverBundleCoverage } from "./bundle-storage.js";
 import { errorCode, RunnerError } from "./errors.js";
 import { isGeneration } from "./generation.js";
 import { isSessionId } from "./session-id.js";
@@ -398,8 +399,21 @@ export class TrackedProcessJournal {
    * prevent admission for the whole operation. Preserve the old journal.
    */
   async recoverCoverage(confirmed: boolean, verifyEmptyNamespace: () => Promise<boolean>) {
-    if (!confirmed || this.canConfirmRuntimeAbsence() || !(await verifyEmptyNamespace()))
+    if (
+      !confirmed ||
+      (this.canConfirmRuntimeAbsence() && this.intents.size === 0) ||
+      !(await verifyEmptyNamespace())
+    )
       throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
+    const uncertainStorage = !this.canConfirmRuntimeAbsence() || this.intents.size > 0;
+    const requireBundleRecoverySafe = async () => {
+      if (!(await canRecoverBundleCoverage(this.root, uncertainStorage).catch(() => false)))
+        throw new RunnerError(
+          "conflict",
+          "Unresolved bundle storage requires offline reconciliation before runner recovery.",
+        );
+    };
+    await requireBundleRecoverySafe();
     this.recoveryBlocked = true;
     const syncDirectory = async () => {
       const fd = await open(
@@ -429,6 +443,7 @@ export class TrackedProcessJournal {
       await this.write(async (deadline) => {
         if (!(await verifyEmptyNamespace()))
           throw new RunnerError("conflict", "Process coverage recovery lost verification.");
+        await requireBundleRecoverySafe();
         this.needsArchive = true;
         this.restoredCoverage = true;
         await this.commit(new Map(), new Map(), new Set(this.dirtySessions), deadline);

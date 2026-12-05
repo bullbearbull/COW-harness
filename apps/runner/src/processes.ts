@@ -522,7 +522,27 @@ function traceDescendants(
   return descendants;
 }
 
-type FailedStart = { session: string; pid: number; start?: string; intent?: string };
+type FailedStart = {
+  session: string;
+  pid: number;
+  start?: string;
+  intent?: string;
+  bundle?: { cleanup: () => Promise<void> };
+};
+
+export type TerminationResult = {
+  state: IdentityState;
+  reason?: "absence_unverified" | "cleanup_failed";
+};
+
+const bundleAbsenceUnverified = () =>
+  new RunnerError("absence_unverified", "The previous bundle process group could not be verified.");
+const bundleCleanupFailed = () =>
+  new RunnerError(
+    "cleanup_failed",
+    "The runner could not finish temporary Git bundle cleanup.",
+    true,
+  );
 
 export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
@@ -534,6 +554,8 @@ export class ProcessTracker {
   private readonly recovered = new Map<number, string>();
   private readonly fencedWorkspaces = new Set<string>();
   private readonly failedStarts = new Map<string, Set<FailedStart>>();
+
+  private bundleFenceReleased?: () => Promise<void>;
 
   readonly ready: Promise<void>;
   private restored = false;
@@ -617,7 +639,9 @@ export class ProcessTracker {
 
   async requireReconciledWorkspace(worktree: string) {
     if (!this.restored) await this.ready;
-    await this.releaseAbsentStarts(workspaceKey(worktree));
+    const workspace = workspaceKey(worktree);
+    const unresolved = await this.releaseAbsentStarts(workspace);
+    if (unresolved) throw bundleAbsenceUnverified();
     this.requireNoStartFence(worktree);
   }
 
@@ -659,8 +683,50 @@ export class ProcessTracker {
   }
 
   /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */
-  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number, intent?: string) {
-    this.fenceFailedStart(workspaceKey(worktree), { session, pid, ...(intent ? { intent } : {}) });
+  fenceUnverifiedBundleGroup(
+    worktree: string,
+    session: string,
+    pid: number,
+    intent?: string,
+    cleanup: () => Promise<void> = async () => {},
+  ) {
+    this.fenceFailedStart(workspaceKey(worktree), {
+      session,
+      pid,
+      ...(intent ? { intent } : {}),
+      bundle: { cleanup },
+    });
+  }
+
+  bundleStorageState() {
+    const intents = this.journal?.recoveredIntents() ?? [];
+    return {
+      covered: this.canConfirmRuntimeAbsence(),
+      intents: new Set(intents.map(({ id }) => id)),
+    };
+  }
+
+  onBundleFenceReleased(sweep: () => Promise<void>) {
+    this.bundleFenceReleased = sweep;
+  }
+
+  private async failedStartState(failed: FailedStart): Promise<IdentityState> {
+    if (failed.bundle === undefined) return this.observeGroup(failed.pid, failed.start);
+    // A proc snapshot (even a strict or repeated one) is not an atomic group
+    // query. Do not use the synthetic inspection fallback for bundle cleanup.
+    if (
+      process.platform === "linux" &&
+      failed.pid > 1 &&
+      failed.pid !== process.pid &&
+      failed.pid !== process.ppid
+    ) {
+      try {
+        if (this.operations.groupExists?.(failed.pid) === false) return "gone";
+      } catch {
+        // Unavailable kernel evidence leaves the fence in place.
+      }
+    }
+    return "unknown";
   }
 
   private fenceFailedStart(workspace: string, failed: FailedStart) {
@@ -671,14 +737,28 @@ export class ProcessTracker {
 
   private async releaseAbsentStarts(workspace: string, sessionId?: string) {
     const starts = this.failedStarts.get(workspace);
-    if (starts === undefined) return;
+    if (starts === undefined) return false;
+    let bundleReleased = false;
+    let bundleUnresolved = false;
     for (const failed of starts) {
       if (sessionId !== undefined && failed.session !== sessionId) continue;
-      if ((await this.observeGroup(failed.pid, failed.start)) !== "gone") continue;
-      await this.journal?.cancelIntent(failed.intent);
-      if (failed.start !== undefined) {
-        await this.journal?.remove(failed.session, { pid: failed.pid, start: failed.start });
+      if ((await this.failedStartState(failed)) !== "gone") {
+        bundleUnresolved ||= failed.bundle !== undefined;
+        continue;
       }
+      // Keep the durable intent and live fence if storage cleanup fails; a
+      // later reconciliation can retry only after proving absence again.
+      try {
+        await failed.bundle?.cleanup();
+        await this.journal?.cancelIntent(failed.intent);
+        if (failed.start !== undefined) {
+          await this.journal?.remove(failed.session, { pid: failed.pid, start: failed.start });
+        }
+      } catch (error) {
+        if (failed.bundle !== undefined) throw bundleCleanupFailed();
+        throw error;
+      }
+      bundleReleased ||= failed.bundle !== undefined;
       if (failed.intent !== undefined) {
         const links = this.linkedIntents.get(failed.session);
         links?.delete(failed.intent);
@@ -697,6 +777,8 @@ export class ProcessTracker {
     }
     if (starts.size === 0 && this.failedStarts.get(workspace) === starts)
       this.failedStarts.delete(workspace);
+    if (bundleReleased) await this.bundleFenceReleased?.();
+    return bundleUnresolved;
   }
 
   beginCommand(session: string, worktree: string, generation: string | null) {
@@ -838,7 +920,9 @@ export class ProcessTracker {
       if (!recoveryScheduled) {
         recoveryScheduled = true;
         void journal
-          .afterWritesDrain(() => this.releaseAbsentStarts(owner, sessionId))
+          .afterWritesDrain(async () => {
+            await this.releaseAbsentStarts(owner, sessionId);
+          })
           .catch(() => {
             console.warn("The runner could not reconcile a timed-out command registration.");
           });
@@ -918,22 +1002,27 @@ export class ProcessTracker {
 
   /** Caller serializes this read with command admission for the issue and
    * verifies the workspace's session and generation separately. */
-  async terminationState(
+  async terminationState(session: string, worktree: string, generation: string | undefined) {
+    return (await this.terminationResult(session, worktree, generation)).state;
+  }
+
+  async terminationResult(
     session: string,
     worktree: string,
     generation: string | undefined,
-  ): Promise<IdentityState> {
+  ): Promise<TerminationResult> {
     try {
       await this.ready;
       const workspace = workspaceKey(worktree);
       const owner = this.workspaceOwners.get(session);
       if (process.platform !== "linux" || (owner !== undefined && owner !== workspace))
-        return "unknown";
-      await this.releaseAbsentStarts(workspace, session);
+        return { state: "unknown" };
+      if (await this.releaseAbsentStarts(workspace, session))
+        return { state: "unknown", reason: "absence_unverified" };
       if (
         [...(this.failedStarts.get(workspace) ?? [])].some((failed) => failed.session === session)
       )
-        return "unknown";
+        return { state: "unknown" };
       let unknown =
         this.journal?.canConfirmRuntimeAbsence() !== true || this.fencedWorkspaces.has(workspace);
       for (const [pid, start] of this.tracked.get(session) ?? []) {
@@ -944,10 +1033,10 @@ export class ProcessTracker {
           continue;
         }
         const state = await this.observeGroup(pid, start);
-        if (state === "live" && start !== undefined) return "live";
+        if (state === "live" && start !== undefined) return { state: "live" };
         if (state !== "gone") unknown = true;
       }
-      if (unknown) return "unknown";
+      if (unknown) return { state: "unknown" };
       // Existing session discovery additionally detects processes owned by
       // the session but outside the original tracked process group.
       // Catch children that appeared after the first snapshot. A potentially
@@ -960,12 +1049,22 @@ export class ProcessTracker {
           { cleaning: undefined, confirmed: new Map(), unresolvedCwd: new Map() },
           true,
         );
-        if (remaining.pids.length > 0) return "unknown";
+        if (remaining.pids.length > 0) return { state: "unknown" };
       }
-      return "gone";
-    } catch {
-      return "unknown";
+      return { state: "gone" };
+    } catch (error) {
+      if (error instanceof RunnerError && error.error.code === "cleanup_failed")
+        return { state: "unknown", reason: "cleanup_failed" };
+      return { state: "unknown" };
     }
+  }
+
+  async requirePreparationTermination(session: string, worktree: string, generation: string) {
+    const result = await this.terminationResult(session, worktree, generation);
+    if (result.state === "gone") return;
+    if (result.reason === "absence_unverified") throw bundleAbsenceUnverified();
+    if (result.reason === "cleanup_failed") throw bundleCleanupFailed();
+    throw new RunnerError("conflict", "The preparation's commands may still be running.");
   }
 
   async requireIdleWorkspaceForCancellation(worktree: string) {
@@ -1633,10 +1732,7 @@ export class ProcessTracker {
     const { pids } = await this.find(sessionId, worktree);
     if (pids.length === 0) {
       for (const failed of this.failedStarts.get(workspaceKey(worktree)) ?? []) {
-        if (
-          failed.session === sessionId &&
-          (await this.observeGroup(failed.pid, failed.start)) !== "gone"
-        )
+        if (failed.session === sessionId && (await this.failedStartState(failed)) !== "gone")
           throw verificationError();
       }
       for (const [group, start] of this.tracked.get(sessionId) ?? []) {
