@@ -559,7 +559,13 @@ export class TrackedProcessJournal {
     // This is diagnostics only: a clear store is not proof of process absence.
     // A stalled filesystem read must not hold the tracking/startup barrier.
     this.adviseRecovery("recovery_storage_check_required");
-    this.missingReceiptStorageCheck = canRecoverBundleCoverage(this.root, true)
+    this.missingReceiptStorageCheck = this.checkedHandoffDirectory()
+      .then(() => canRecoverBundleCoverage(this.root, true, "diagnostic"))
+      .then(async (clear) => {
+        // A lost root or journal directory is not an absent bundle child.
+        await this.checkedHandoffDirectory();
+        return clear;
+      })
       .then((clear) => {
         if (!this.recoveryBlocked && !this.canConfirmRuntimeAbsence())
           this.adviseRecovery(

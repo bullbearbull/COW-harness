@@ -22,7 +22,9 @@ const failHandoff = vi.hoisted(() => ({
   cleared: false,
   readFailure: false,
   bundleReadPath: undefined as string | undefined,
-  pauseBundleRead: undefined as { path: string; wait: () => Promise<void> } | undefined,
+  pauseBundleRead: undefined as
+    | { path: string; method: "lstat" | "readdir"; wait: () => Promise<void> }
+    | undefined,
   beforeUnlink: undefined as (() => Promise<void>) | undefined,
   beforeRead: undefined as (() => void) | undefined,
 }));
@@ -61,6 +63,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    lstat: (...args: Parameters<typeof actual.lstat>) => {
+      const pause = failHandoff.pauseBundleRead;
+      if (pause?.method !== "lstat" || String(args[0]) !== pause.path) return actual.lstat(...args);
+      failHandoff.pauseBundleRead = undefined;
+      return pause.wait().then(() => actual.lstat(...args));
+    },
     readdir: (...args: Parameters<typeof actual.readdir>) => {
       if (String(args[0]) === failHandoff.bundleReadPath)
         return Promise.reject(
@@ -69,9 +77,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           }),
         );
       const pause = failHandoff.pauseBundleRead;
-      return String(args[0]) === pause?.path
-        ? pause.wait().then(() => actual.readdir(...args))
-        : actual.readdir(...args);
+      if (pause?.method !== "readdir" || String(args[0]) !== pause.path)
+        return actual.readdir(...args);
+      failHandoff.pauseBundleRead = undefined;
+      return pause.wait().then(() => actual.readdir(...args));
     },
     unlink: async (...args: Parameters<typeof actual.unlink>) => {
       if (path.basename(String(args[0])) === "coverage-recovery.handoff")
@@ -1671,40 +1680,58 @@ it.each([true, false])(
 );
 
 it.each([
-  { marker: false, recovery: "offline_recovery_required" },
-  { marker: true, recovery: "recovery_bundle_cleanup_required" },
+  { scenario: "lstat race", recovery: "offline_recovery_required" },
+  { scenario: "readdir race", recovery: "offline_recovery_required" },
+  { scenario: "destination marker", recovery: "recovery_bundle_cleanup_required" },
+  { scenario: "EIO", recovery: "recovery_storage_check_required" },
+  { scenario: "missing root", recovery: "recovery_storage_check_required" },
+  { scenario: "missing journal directory", recovery: "recovery_storage_check_required" },
 ])(
-  "opens HTTP while bundle storage is unread and updates recovery guidance to $recovery",
-  async ({ marker, recovery }) => {
+  "opens HTTP with bundles blocked and reports $recovery for $scenario",
+  async ({ scenario, recovery }) => {
     const f = await handoffFixture();
     await f.prepare();
     await rm(f.handoff);
     const bundle = path.join(f.root, ".runner-bundle-v2-Abc123");
     await mkdir(bundle);
-    if (marker) await markBundleUnpack(bundle, "destination");
+    const swept = scenario === "lstat race" || scenario === "readdir race";
+    if (!swept) await markBundleUnpack(bundle, "destination");
     const entered = latch();
     const release = latch();
+    const sweepFinished = latch();
     failHandoff.pauseBundleRead = {
       path: bundle,
+      method: scenario === "lstat race" ? "lstat" : "readdir",
       wait: async () => {
         entered.resolve();
         await release.promise;
+        if (scenario === "EIO")
+          throw Object.assign(new Error("Synthetic diagnostic I/O failure"), { code: "EIO" });
       },
     };
-    const tracker = new ProcessTracker(undefined, undefined, f.journal("normal-start"), true);
+    const journal = f.journal("normal-start");
+    const tracker = new ProcessTracker(undefined, undefined, journal, true);
     const token = "synthetic-recovery-token";
     const config = { root: f.root, token, host: "127.0.0.1", port: 0 };
     let server: ReturnType<typeof createServer> | undefined;
     const started = runRunner(config, [], {
       trackerFor: () => tracker,
       listen: () => {
-        server = createServer(
-          createRunnerHandler({
-            token,
-            workspaces: new Workspaces({ root: f.root }),
-            tracker,
-            runtimePid: 2,
+        const workspaces = new Workspaces({ root: f.root });
+        const withStorage = workspaces.withBundleStorage.bind(workspaces);
+        vi.spyOn(workspaces, "withBundleStorage").mockImplementation((use) =>
+          withStorage(async (...args) => {
+            // Let the diagnostic list the child first, then run the real sweep.
+            await entered.promise;
+            try {
+              return await use(...args);
+            } finally {
+              sweepFinished.resolve();
+            }
           }),
+        );
+        server = createServer(
+          createRunnerHandler({ token, workspaces, tracker, runtimePid: 2 }),
         ).listen(0, config.host);
         return server;
       },
@@ -1749,13 +1776,41 @@ it.each([
           base: "b".repeat(40),
         }),
       ).rejects.toMatchObject({ error: { code: "absence_unverified" } });
-      release.resolve();
-      await expect.poll(() => health(true)).toMatchObject({ processJournal: { recovery } });
-      expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
-      await expectSeedBlocked();
+      await sweepFinished.promise;
+      if (swept) await expect(stat(bundle)).rejects.toMatchObject({ code: "ENOENT" });
+      const removedDirectory =
+        scenario === "missing root"
+          ? f.root
+          : scenario === "missing journal directory"
+            ? path.dirname(f.file)
+            : undefined;
+      const movedDirectory =
+        removedDirectory === undefined ? undefined : `${removedDirectory}-moved`;
+      if (removedDirectory !== undefined && movedDirectory !== undefined)
+        await rename(removedDirectory, movedDirectory);
+      try {
+        const check = journal["missingReceiptStorageCheck"];
+        expect(check).toBeDefined();
+        release.resolve();
+        await check;
+        expect(await health(true)).toMatchObject({ processJournal: { recovery } });
+        expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
+        await expectSeedBlocked();
+        await expect(
+          client.exportBundle({
+            ...bundleInput,
+            generation: "12345678-1234-4234-8234-123456789abc",
+            base: "b".repeat(40),
+          }),
+        ).rejects.toMatchObject({ error: { code: "absence_unverified" } });
+      } finally {
+        if (removedDirectory !== undefined && movedDirectory !== undefined)
+          await rename(movedDirectory, removedDirectory);
+      }
     } finally {
       failHandoff.pauseBundleRead = undefined;
       release.resolve();
+      entered.resolve();
       await started.catch(() => {});
       if (server !== undefined) {
         const listening = server;
