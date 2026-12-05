@@ -1,10 +1,15 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
+import { Engine } from "../src/engine.js";
+import { FakeRepo, scriptedModel, testRole } from "./helpers.js";
 
 async function localPort(): Promise<number> {
   const listener = createServer().listen(0, "127.0.0.1");
@@ -23,7 +28,7 @@ const PAYGO_FIXTURES = [
   ["qwencloud", "QWENCLOUD_API_KEY", "qwen4-max"],
 ] as const;
 
-it("starts the real server with missing generic and PAYGO keys, without creating a Worker role", async () => {
+it("starts the real server with missing generic and PAYGO keys, without enabling the write Worker", async () => {
   const port = await localPort();
   const ownerToken = randomUUID();
   const paygo = Object.fromEntries(
@@ -72,6 +77,8 @@ it("starts the real server with missing generic and PAYGO keys, without creating
         repositoryDeferred: true,
         nextStep: "providers",
         workerRoleConfigured: false,
+        exploreRoleConfigured: true,
+        exploreAssignmentReady: false,
       });
       expect(data.providers).toEqual(
         ["MISSING_FIXTURE_KEY", ...Object.keys(missingEnv)].sort().map((envName) => ({
@@ -85,3 +92,106 @@ it("starts the real server with missing generic and PAYGO keys, without creating
     await ended;
   }
 }, 12_000);
+
+it("seeds explore across real native restarts without replacing existing role settings", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cow-native-roles-"));
+  const databasePath = join(directory, "cow.db");
+  const ownerToken = randomUUID();
+  const model = scriptedModel([]).model;
+  const boot = async (initialModel: string) => {
+    const port = await localPort();
+    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
+      cwd: new URL("../", import.meta.url),
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        COW_DATABASE: databasePath,
+        COW_HOST: "127.0.0.1",
+        COW_PORT: String(port),
+        COW_OWNER_TOKEN: ownerToken,
+        COW_OWNER_HANDLE: "owner",
+        COW_PROJECT_KEY: "APP",
+        COW_MODELS: JSON.stringify({
+          initial: { adapter: "anthropic", modelId: "fixture", apiKeyEnv: "MISSING_FIXTURE_KEY" },
+          changed: { adapter: "anthropic", modelId: "fixture", apiKeyEnv: "MISSING_FIXTURE_KEY" },
+        }),
+        MISSING_FIXTURE_KEY: "",
+        COW_COORDINATOR_MODEL: initialModel,
+      },
+    });
+    const ended = once(child, "close");
+    try {
+      await expect
+        .poll(
+          async () => {
+            const response = await fetch(`http://127.0.0.1:${port}/api/setup/status`, {
+              headers: { Authorization: `Bearer ${ownerToken}` },
+            }).catch(() => undefined);
+            return response?.status;
+          },
+          { timeout: 8_000, interval: 50 },
+        )
+        .toBe(200);
+    } finally {
+      child.kill();
+      await ended;
+    }
+  };
+  const inspect = async (check: (engine: Engine) => void) => {
+    const engine = new Engine({
+      databasePath,
+      repo: new FakeRepo(),
+      models: { initial: { model }, changed: { model } },
+      defaults: { coordinator: "initial", orchestrator: "initial" },
+    });
+    try {
+      check(engine);
+    } finally {
+      await engine.close();
+    }
+  };
+  try {
+    await boot("initial");
+    let roleId: string | undefined;
+    await inspect((engine) => {
+      const actors = engine.board.listActors("worker");
+      expect(actors).toHaveLength(1);
+      const explore = actors[0];
+      roleId = explore?.id;
+      expect(explore).toMatchObject({
+        handle: "explore",
+        workerSpec: {
+          defaultModel: "initial",
+          fallbackModels: [],
+          writesBranch: false,
+          tools: ["read_file", "list_dir", "search_code", "git_status", "git_diff", "git_log"],
+          limits: { maxRunMinutes: 20, maxSteps: 40, maxConcurrent: 2 },
+          effort: { default: "medium", allowed: ["low", "medium", "high"] },
+        },
+      });
+    });
+    await boot("changed");
+    await inspect((engine) => {
+      expect(engine.board.listActors("worker")).toMatchObject([
+        { id: roleId, handle: "explore", workerSpec: { defaultModel: "initial" } },
+      ]);
+    });
+    // A separate DB with an existing custom role must keep its whole spec.
+    await rm(databasePath);
+    const custom = testRole("explore", {
+      defaultModel: "changed",
+      displayName: "Custom reader",
+      tools: ["git_log"],
+      rules: "Report the current branch history.",
+    });
+    await inspect((engine) => engine.addWorker(custom));
+    await boot("initial");
+    await inspect((engine) => {
+      const actors = engine.board.listActors("worker");
+      expect(actors).toHaveLength(1);
+      expect(actors[0]?.workerSpec).toEqual(custom);
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

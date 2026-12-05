@@ -120,11 +120,13 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     const repositoryDeferred = options.branchHead === undefined;
     const providers = credentialSummary(options);
     const models = engine.assignments.list(project.id);
-    const workerRoleConfigured = models.some(({ target }) => target === "worker");
-    const workerAssignmentReady = models.some(
-      ({ target, model, registered }) =>
-        target === "worker" && registered && engine.connector.isAvailable(model),
-    );
+    const roleConfigured = (role: "worker" | "explore") =>
+      models.some(({ target }) => target === role);
+    const assignmentReady = (role: "worker" | "explore") =>
+      models.some(
+        ({ target, model, registered }) =>
+          target === role && registered && engine.connector.isAvailable(model),
+      );
     const chatReady = {
       coordinator: engine.connector.isAvailable(
         engine.assignments.forTurn(project.id, "coordinator").model,
@@ -147,8 +149,10 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       repositoryDeferred,
       providers,
       chatReady,
-      workerRoleConfigured,
-      workerAssignmentReady,
+      workerRoleConfigured: roleConfigured("worker"),
+      workerAssignmentReady: assignmentReady("worker"),
+      exploreRoleConfigured: roleConfigured("explore"),
+      exploreAssignmentReady: assignmentReady("explore"),
     });
   });
 
