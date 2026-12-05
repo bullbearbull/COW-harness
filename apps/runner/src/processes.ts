@@ -907,11 +907,17 @@ export class ProcessTracker {
       if (unknown) return "unknown";
       // Existing session discovery additionally detects processes owned by
       // the session but outside the original tracked process group.
-      const remaining = await this.find(session, worktree, undefined, {
-        cleaning: undefined,
-        confirmed: new Map(),
-        unresolvedCwd: new Map(),
-      });
+      const remaining = await this.find(
+        session,
+        worktree,
+        undefined,
+        {
+          cleaning: undefined,
+          confirmed: new Map(),
+          unresolvedCwd: new Map(),
+        },
+        true,
+      );
       return remaining.pids.length === 0 ? "gone" : "unknown";
     } catch {
       return "unknown";
@@ -1032,6 +1038,7 @@ export class ProcessTracker {
     worktree: string,
     admission?: WorkspaceAdmission,
     sessionCleanup?: SessionCleanup,
+    strictAbsence = false,
   ): Promise<Selection> {
     const workspace = workspaceKey(worktree);
     const workspaceWide = sessionId === undefined;
@@ -1186,6 +1193,7 @@ export class ProcessTracker {
                   resolved ?? workspace,
                   tracked.get(item.pid) === item.start,
                   sessionCleanup.unresolvedCwd,
+                  strictAbsence,
                 ),
           ))
         ) {
@@ -1237,6 +1245,7 @@ export class ProcessTracker {
     workspace: string,
     exactTracked: boolean,
     unresolved: Map<number, string>,
+    strictAbsence = false,
   ): Promise<boolean> {
     const pending = unresolved.get(item.pid) === item.start;
     const uncertain = async (): Promise<false> => {
@@ -1252,6 +1261,7 @@ export class ProcessTracker {
       observed = await this.inspection.readCwd(item.pid, exactTracked ? undefined : workspace);
     } catch (error) {
       const possible =
+        strictAbsence ||
         pending ||
         exactTracked ||
         (error instanceof CwdObservationChanged &&
@@ -1262,8 +1272,13 @@ export class ProcessTracker {
     }
     const possible = inWorkspacePath(workspace, observed.directory);
     if (!possible && !exactTracked) {
-      if (pending && observed.identity === undefined && observed.outsideByPath !== true)
+      if (
+        (pending || strictAbsence) &&
+        observed.identity === undefined &&
+        observed.outsideByPath !== true
+      )
         return uncertain();
+      if (strictAbsence) await this.recheckSessionIdentity(item.pid, item.start);
       unresolved.delete(item.pid);
       return false;
     }

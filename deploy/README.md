@@ -195,9 +195,16 @@ readable by an older server.
    effects without operator confirmation.
 3. Take a separate consistent backup of the stopped upgraded database and record
    its matching image. Keep it as a recovery point if the rollback fails.
-4. Restore the pre-upgrade database backup and matching server image. Do not
+4. Before starting an older runner, stop the current runner and run the
+   read-only rollback preflight on the mounted runner root, using this version's
+   script: `node scripts/check-runner-journal-rollback.mjs /path/to/runner-root`.
+   The check must pass before rollback. Unresolved intents, marked process
+   rows, and unverifiable journals fail the check. Reconcile those with the
+   current runner before retrying; never remove the journal to make the check
+   pass. This does not replace verifying that runner-owned processes stopped.
+5. Restore the pre-upgrade database backup and matching server image. Do not
    point the previous version at the migrated database.
-5. Before starting the older engine, compare decisions and settled effects in
+6. Before starting the older engine, compare decisions and settled effects in
    the separately saved upgraded database with the restored database and the
    actual PR merges, branch pushes, and channel messages. A settled decision
    missing from the restored database may otherwise be sent again. Record each

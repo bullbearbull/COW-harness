@@ -633,7 +633,10 @@ export class Workspaces {
     try {
       const issueExists = await this.checkedIssue(issueId);
       const stored = await this.readGeneration(issueId);
-      if (!issueExists) return stored === undefined ? "absent" : "unknown";
+      if (!issueExists) {
+        if (stored === undefined) return "absent";
+        return this.isOrphanedPreparation(stored, generation, sessionId) ? "present" : "unknown";
+      }
       if (stored === undefined) return "unknown";
       if (!(await this.matchesGenerationDirectory(issueId, stored))) return "unknown";
       if (stored.record.sessionId === undefined) return "unknown";
@@ -643,6 +646,31 @@ export class Workspaces {
     } catch {
       return "unknown";
     }
+  }
+
+  private isOrphanedPreparation(stored: StoredGeneration, generation: string, sessionId: string) {
+    const { record, source } = stored;
+    return (
+      source === "state" &&
+      record.issueIdentity !== undefined &&
+      record.generation === generation &&
+      record.sessionId === sessionId
+    );
+  }
+
+  /** Retry only an exact generation marker when its issue directory is gone. */
+  async recoverRemovedPreparation({ issueId, generation, sessionId }: SessionGeneration) {
+    if (await this.checkedIssue(issueId)) return false;
+    const stored = await this.readGeneration(issueId);
+    if (stored === undefined) return false;
+    if (!this.isOrphanedPreparation(stored, generation, sessionId)) throw staleGeneration();
+    if (await this.checkedIssue(issueId)) throw staleGeneration();
+    // The issue queue prevents another request from preparing between checks.
+    // This path never touches the issue directory or process state.
+    await this.discardGeneration(issueId).catch(() => {
+      throw new RunnerError("upstream", "The workspace generation could not be removed.");
+    });
+    return true;
   }
 
   async requirePreparationOwner(scope: SessionGeneration): Promise<void> {

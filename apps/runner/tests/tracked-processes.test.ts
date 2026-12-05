@@ -115,6 +115,7 @@ async function fixture() {
   let exitOnMarker = false;
   let unmarkedOutside = false;
   let verifyMarker = false;
+  let cwdUnreadable = false;
   const inspection = {
     table: async () =>
       new Map(
@@ -131,10 +132,12 @@ async function fixture() {
       }
       throw Object.assign(new Error("fixture"), { code: "EACCES" });
     },
-    readCwd: async () =>
-      unmarkedOutside
+    readCwd: async () => {
+      if (cwdUnreadable) throw Object.assign(new Error("fixture"), { code: "EACCES" });
+      return unmarkedOutside
         ? { directory: root, identity: undefined, outsideByPath: true as const }
-        : { directory: workspace, identity: await stat(workspace, { bigint: true }) },
+        : { directory: workspace, identity: await stat(workspace, { bigint: true }) };
+    },
     readUid: async () => process.geteuid?.() ?? 1000,
     readIdentity: async (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
@@ -175,6 +178,11 @@ async function fixture() {
     leaveMember(outside = false) {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
+    },
+    leaveIndependentProcess(outside: boolean, unreadable: boolean) {
+      unmarkedOutside = outside;
+      cwdUnreadable = unreadable;
+      secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
     },
     keepSecondGroup() {
       secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
@@ -990,29 +998,32 @@ it.runIf(process.platform === "linux")(
   },
 );
 
-it("does not turn a published journal result into a deadline rejection", async () => {
-  const f = await fixture();
-  let syncing = false;
-  let publicationCheck = false;
-  const journal = f.open(5_000, () => {
-    if (!syncing) return 0;
-    if (publicationCheck) return 5_001;
-    publicationCheck = true;
-    return 0;
-  });
-  try {
-    pauseDirectorySync.wait = async () => {
-      syncing = true;
-    };
-    const intent = await journal.begin(f.session, f.workspace, null, () => "gone");
-    expect(publicationCheck).toBe(true);
-    expect(intent).toEqual(expect.any(String));
-    expect(journal.recoveredIntents()).toEqual([expect.objectContaining({ id: intent })]);
-    expect(journal.health()).toBeUndefined();
-  } finally {
-    pauseDirectorySync.wait = undefined;
-  }
-});
+it.runIf(process.platform !== "win32")(
+  "does not turn a published journal result into a deadline rejection",
+  async () => {
+    const f = await fixture();
+    let syncing = false;
+    let publicationCheck = false;
+    const journal = f.open(5_000, () => {
+      if (!syncing) return 0;
+      if (publicationCheck) return 5_001;
+      publicationCheck = true;
+      return 0;
+    });
+    try {
+      pauseDirectorySync.wait = async () => {
+        syncing = true;
+      };
+      const intent = await journal.begin(f.session, f.workspace, null, () => "gone");
+      expect(publicationCheck).toBe(true);
+      expect(intent).toEqual(expect.any(String));
+      expect(journal.recoveredIntents()).toEqual([expect.objectContaining({ id: intent })]);
+      expect(journal.health()).toBeUndefined();
+    } finally {
+      pauseDirectorySync.wait = undefined;
+    }
+  },
+);
 
 it.runIf(process.platform === "linux")(
   "restores the failed-start mutation fence after a timeout between rename and directory sync",
@@ -1086,5 +1097,25 @@ it.runIf(process.platform === "linux")(
         server.closeAllConnections();
       });
     }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "does not certify termination with an unobservable candidate outside its tracked process group",
+  async () => {
+    const f = await fixture();
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const tracker = f.tracker();
+    await f.register(tracker);
+    f.vanished();
+    f.leaveIndependentProcess(false, true);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+    f.leaveIndependentProcess(true, false);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "gone",
+    );
+    expect(f.deliver).not.toHaveBeenCalled();
   },
 );

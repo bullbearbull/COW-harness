@@ -1975,3 +1975,35 @@ it.runIf(process.platform === "linux")(
     expect(await readFile(path.join(occupied, "tracked.txt"), "utf8")).toBe("Initial content\n");
   },
 );
+
+it("retries the exact orphaned preparation marker without removing a new workspace", async () => {
+  const { client, root, workspaces } = await setup();
+  const first = await prepare({ client, root });
+  const scope = { issueId, sessionId, generation: first.generation };
+  const directory = path.dirname(workspaces.worktreePath(issueId));
+  const marker = path.join(root, ".runner-generations", `${issueId}.json`);
+  const original = await readFile(marker);
+  // Model the durable state after directory removal with the sidecar retained.
+  await rm(directory, { recursive: true });
+  await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "present" });
+  await expect(
+    client.cancelPreparation({ ...scope, sessionId: "ses_Other" }),
+  ).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(await readFile(marker)).toEqual(original);
+  await expect(client.cancelPreparation(scope)).resolves.toEqual({});
+  await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
+
+  const nextRepo = (await client.ensureRepo(issueId, "sha1")).path;
+  git(path.join(root, "source"), "push", "--quiet", nextRepo, "HEAD:refs/heads/main");
+  const next = await client.prepare({ issueId, sessionId, branch, start: first.start });
+  await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(client.status(issueId)).resolves.toMatchObject({
+    generation: next.generation,
+    head: first.start,
+    clean: true,
+  });
+});

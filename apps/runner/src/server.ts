@@ -415,6 +415,7 @@ export function createRunnerHandler({
             return { state: await tracker.terminationState(session, work, generation) };
           }
           requireNotRemoving(issueId);
+          if (await workspaces.recoverRemovedPreparation(scope)) return {};
           // Validate before touching commands, directories or journal state.
           await workspaces.requirePreparationOwner(scope);
           if ((await tracker.terminationState(session, work, generation)) !== "gone") {
@@ -455,13 +456,24 @@ export function createRunnerHandler({
         }
         const generation = path === GUARDED_REMOVE ? requiredString(data.generation) : undefined;
         const removalSession = data.sessionId === undefined ? undefined : sessionId(data.sessionId);
-        requireNotRemoving(issueId);
-        removing.add(issueId);
-        for (const upload of pendingUploads.get(issueId) ?? []) upload.removalRequested = true;
+        let ownsRemoval = false;
+        const markRemoval = () => {
+          requireNotRemoving(issueId);
+          removing.add(issueId);
+          ownsRemoval = true;
+          for (const upload of pendingUploads.get(issueId) ?? []) upload.removalRequested = true;
+        };
+        // Unguarded removal has no ownership to verify. Guarded removal must
+        // first validate its generation in the same queue as bundle commits.
+        if (generation === undefined) markRemoval();
         return queue(issueId, async () => {
-          const { skippedOutsideWorkspace } = await tracker.stopWorkspace(
-            await workspaces.workspaceForRemoval(issueId, generation, removalSession),
+          const workspace = await workspaces.workspaceForRemoval(
+            issueId,
+            generation,
+            removalSession,
           );
+          if (generation !== undefined) markRemoval();
+          const { skippedOutsideWorkspace } = await tracker.stopWorkspace(workspace);
           const outcome = await workspaces.remove(issueId, generation, removalSession);
           return {
             ...(generation === undefined
@@ -472,7 +484,7 @@ export function createRunnerHandler({
             ...(skippedOutsideWorkspace > 0 ? { skippedOutsideWorkspace } : {}),
           };
         }).finally(() => {
-          removing.delete(issueId);
+          if (ownsRemoval) removing.delete(issueId);
         });
       }
       case "/v1/sessions/stop": {
@@ -569,8 +581,16 @@ export function createRunnerHandler({
           requireNoRemoval();
           if (runningChildren.has(target.issueId))
             throw new RunnerError("conflict", "A workspace command is still running.");
-          await tracker.requireStoppedWorkspaceGroups(work);
-          await verifyBundleWorkspace(workspaces, target, importing ? target.base : target.head);
+          await verifyBundleWorkspace(
+            workspaces,
+            target,
+            importing ? target.base : target.head,
+            async () => {
+              await tracker.requireReconciledWorkspace(work);
+              tracker.requireWorkspaceAdmission(work);
+              await tracker.requireStoppedWorkspaceGroups(work);
+            },
+          );
           requireNoRemoval();
         };
         try {
