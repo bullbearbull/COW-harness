@@ -42,12 +42,17 @@ function issueSummary(
   issue: IssueRow,
   project: ProjectRow,
   teams: readonly TeamRow[],
+  callingThreadId: string | null,
 ) {
+  const thread = issue.threadId === null ? undefined : board.getThread(issue.threadId);
+  const owningThreadId = thread?.projectId === project.id ? thread.id : null;
   const status = board.getStatus(project.id, issue.statusId);
   const team = teams.find((row) => row.id === issue.teamId);
   return {
     key: `${project.key}-${issue.number}`,
     title: issue.title,
+    owningThreadId,
+    isOwnThread: owningThreadId !== null && owningThreadId === callingThreadId,
     status: status === undefined ? null : { id: status.id, name: status.name, type: status.type },
     team: team === undefined ? null : teamView(team),
     labels: board
@@ -172,7 +177,7 @@ export function createProjectHandlers(
           });
           const shown = page.slice(0, limit);
           return {
-            issues: shown.map((issue) => issueSummary(board, issue, project, teams)),
+            issues: shown.map((issue) => issueSummary(board, issue, project, teams, call.threadId)),
             nextCursor: page.length > limit ? (shown.at(-1)?.number ?? null) : null,
           };
         }
@@ -180,7 +185,7 @@ export function createProjectHandlers(
           const issue = getIssue(board, project, filter.issue);
           return {
             issue: {
-              ...issueSummary(board, issue, project, teams),
+              ...issueSummary(board, issue, project, teams, call.threadId),
               id: issue.id,
               description: issue.description,
               comments: board.listComments(issue.id, RECENT_COMMENTS),

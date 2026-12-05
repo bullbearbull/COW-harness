@@ -48,6 +48,8 @@ describe("board_query", () => {
     expect((page.issues as unknown[])[0]).toEqual({
       key: "APP-53",
       title: "Issue 53",
+      owningThreadId: null,
+      isOwnThread: false,
       status: { id: "backlog", name: "Backlog", type: "backlog" },
       team: { id: `tem_${s.projectId}`, key: "APP", name: "Example App" },
       labels: [],
@@ -188,6 +190,83 @@ describe("board_query", () => {
     expect(await ok(s, call, "board_query", { filter: { kind: "issue", issue: "APP-1" } })).toEqual(
       result,
     );
+  });
+
+  it("marks issue ownership without disclosing thread content or changing mutation fences", async () => {
+    const s = fixture();
+    const { call, thread, chat } = await openThread(s);
+    const foreign = s.other();
+    const threadTitle = "Sensitive sibling thread title";
+    const privateThreadText = "Sensitive sibling thread conversation";
+    const { threadId: siblingId } = await ok(s, coordinatorCall(s, chat.id), "thread_open", {
+      title: threadTitle,
+      goal: "Separate work",
+      citeMessageIds: [chat.id],
+    });
+    if (typeof siblingId !== "string") throw new Error("Sibling thread was not created.");
+    s.engine.postThreadMessage(siblingId, s.ownerId, privateThreadText);
+    await s.engine.idle();
+    const { thread: foreignThread } = await openThread(
+      { ...s, projectId: foreign.id },
+      "Another project's private request",
+    );
+    const own = s.issue({ title: "Own issue", threadId: thread.id });
+    const sibling = s.issue({ title: "Sibling issue", threadId: siblingId });
+    const unowned = s.issue({ title: "Unowned issue" });
+    const outside = s.issue({
+      title: "Foreign issue",
+      projectId: foreign.id,
+      threadId: foreignThread.id,
+    });
+    const wrongProjectLink = s.issue({ title: "Invalid legacy link", threadId: foreignThread.id });
+
+    const cases = [
+      { issue: own, owningThreadId: thread.id, isOwnThread: true },
+      { issue: sibling, owningThreadId: siblingId, isOwnThread: false },
+      { issue: unowned, owningThreadId: null, isOwnThread: false },
+      { issue: wrongProjectLink, owningThreadId: null, isOwnThread: false },
+    ];
+    const page = await ok(s, call, "board_query", { filter: { kind: "issues" } });
+    expect(page.issues).toHaveLength(cases.length);
+    expect(page.issues).toEqual(
+      expect.arrayContaining(
+        cases.map(({ issue, ...owner }) =>
+          expect.objectContaining({ key: s.board.issueKey(issue), ...owner }),
+        ),
+      ),
+    );
+    const assertNoThreadContent = (result: unknown) => {
+      const json = JSON.stringify(result);
+      expect(json).not.toContain(threadTitle);
+      expect(json).not.toContain(privateThreadText);
+      expect(json).not.toContain(foreignThread.id);
+    };
+    assertNoThreadContent(page);
+    for (const { issue, ...owner } of cases) {
+      const details = await ok(s, call, "board_query", {
+        filter: { kind: "issue", issue: issue.id },
+      });
+      expect(details.issue).toMatchObject({ id: issue.id, ...owner });
+      assertNoThreadContent(details);
+    }
+    expect(
+      (await fails(s, call, "board_query", { filter: { kind: "issue", issue: outside.id } })).code,
+    ).toBe("not_found");
+    expect(
+      (await fails(s, call, "issue_save", { id: sibling.id, title: "Must not change" })).code,
+    ).toBe("forbidden");
+    expect(
+      (
+        await fails(s, call, "worker_call", {
+          issueId: sibling.id,
+          role: "worker",
+          directive: "Must not start",
+          reason: "Ownership regression check",
+        })
+      ).code,
+    ).toBe("forbidden");
+    expect(s.board.getIssue(sibling.id)?.title).toBe("Sibling issue");
+    expect(s.workers.started).toHaveLength(0);
   });
 
   it("keeps other projects' issue ids, keys, teams and labels out of results", async () => {
