@@ -1381,6 +1381,28 @@ describe("HTTP API", () => {
     }
   });
 
+  it("returns the same invalid_input for missing and out-of-project event cursors", async () => {
+    const s = setup();
+    const app = api(s);
+    try {
+      const other = s.engine.createProject({ ownerId: s.ownerId, key: "NEW", name: "New" });
+      const foreign = s.engine.log.list({ projectId: other.id })[0];
+      if (foreign === undefined) throw new Error("Expected an event in the other project.");
+      const path = `/api/projects/${s.projectId}/events`;
+      const request = (cursor: string) =>
+        app.request(path, { headers: { ...headers(), "Last-Event-ID": cursor } });
+      const missing = await request(s.engine.ids.next("evt"));
+      const outside = await request(foreign.line.id);
+      expect(missing.status).toBe(400);
+      expect(outside.status).toBe(400);
+      const body = await missing.text();
+      expect(JSON.parse(body)).toMatchObject({ error: { code: "invalid_input" } });
+      expect(await outside.text()).toBe(body);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("streams project events and resumes after the last one seen", async () => {
     const s = setup();
     const app = api(s);
