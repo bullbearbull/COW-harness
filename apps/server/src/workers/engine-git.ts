@@ -455,13 +455,23 @@ export class EngineGit implements FinalizationGit {
     await rm(this.#sessionPath(sessionId), { recursive: true, force: true });
   }
 
-  async retained(project: string, reference: string): Promise<string | null> {
+  async retained(
+    project: string,
+    reference: string,
+    options: { requireVault?: boolean } = {},
+  ): Promise<string | null> {
     const name = ref(reference);
     const vault = this.#vault(project);
     try {
       await readFile(path.join(vault, "HEAD"));
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+      if (
+        !options.requireVault &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      )
+        return null;
       throw new ToolFailure("upstream", "The engine recovery vault is not accessible.");
     }
     const result = await this.#run(vault, ["rev-parse", "--verify", "--quiet", name], {

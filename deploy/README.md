@@ -192,7 +192,20 @@ readable by an older server.
 2. Reconcile unresolved decision effects and changes since the backup with their
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
-   effects without operator confirmation.
+   effects without operator confirmation. Use the upgraded server to retry or
+   retire every outstanding preserved-work discard. Do not let an older
+   finalizer process the affected workspace or ref. With the upgraded server
+   stopped, run this read-only gate using the **upgraded image**, before
+   restoring the database or starting any older engine:
+
+   ```sh
+   docker compose run --rm --no-deps server node --import tsx src/workers/discard-rollback.ts
+   ```
+
+   A nonzero exit blocks rollback. Retirement does not delete any remaining
+   files or refs; retain the upgraded vault and workspace for manual recovery.
+   Do not reuse the affected post-backup vault or workspace with an older
+   finalizer without reconciling it against the restored database.
 3. Take a separate consistent backup of the stopped upgraded database and record
    its matching image. Keep it as a recovery point if the rollback fails.
 4. Restore the pre-upgrade database backup and matching server image. Do not

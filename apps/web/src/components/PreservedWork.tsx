@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import type { BoardClient, PreservedRef } from "../api/board";
 import { useBoardRead } from "../api/board-read";
 import { BoardReadStatus } from "./BoardReadStatus";
+import { PreservedRetirementDetails } from "./PreservedRetirementDetails";
 
 const labels: Record<PreservedRef["reason"], string> = {
   push_not_confirmed: "The push was not confirmed.",
@@ -110,6 +111,22 @@ function PreservedEntry({
             </button>
           </section>
         ))}
+      {decision?.status === "answered" && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run(() => api.retirePreservedRefDiscard(issueId, decision.id))}
+        >
+          Retire discard without deleting anything
+        </button>
+      )}
+      {entry.retired && (
+        <p>
+          Discard retired. Listed for manual recovery
+          {entry.retirement === undefined ? "; local availability is unverified." : "."}
+        </p>
+      )}
+      {entry.retirement && <PreservedRetirementDetails retirement={entry.retirement} />}
       {error && <p role="alert">{error}</p>}
     </li>
   );
