@@ -231,6 +231,11 @@ export class ModelConnector {
     let started = this.#clock.now();
     let snapshot: StoredTurnInput | undefined;
     let captureFailed = false;
+    // When there is no snapshot metadata, retain the established single-argument callback.
+    const recordTurn = (entry: ModelRecord, input?: StoredTurnInput, failed = false) => {
+      if (input !== undefined || failed) request.record(entry, input, failed);
+      else request.record(entry);
+    };
     try {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
@@ -289,7 +294,7 @@ export class ModelConnector {
         },
         onStepFinish: (step) => {
           if (request.signal?.aborted) return;
-          request.record(
+          recordTurn(
             {
               step: step.stepNumber,
               provider: step.model.provider,
@@ -315,7 +320,7 @@ export class ModelConnector {
       const cause = RetryError.isInstance(error) ? error.lastError : error;
       const canceled =
         request.signal?.aborted || (cause instanceof Error && cause.name === "AbortError");
-      request.record(
+      recordTurn(
         {
           provider: entry.model.provider,
           model: entry.model.modelId,
