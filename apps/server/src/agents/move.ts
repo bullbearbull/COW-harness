@@ -6,11 +6,7 @@ import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
 import type { Layer, ToolName, ToolRunner } from "../tools/runner.js";
 import { coordinatorInput, type MoveInput, orchestratorInput } from "./context.js";
-import {
-  DecisionAnswerModelUnavailable,
-  decisionAnswerFence,
-  threadClosed,
-} from "./decision-outbox.js";
+import { decisionAnswerFence, threadClosed } from "./decision-outbox.js";
 import { TOOL_DESCRIPTIONS } from "./prompts.js";
 
 export interface MoveDeps {
@@ -102,13 +98,14 @@ export async function runMove(
   // A failed run ends the move; what already ran stays in the log, and the
   // connector records the failure next to the turns so the board can show
   // that the agent stopped.
-  if (
-    trigger.line.type === "message.decision.answer" &&
-    !deps.models.isAvailable(assignment.model)
-  ) {
-    throw new DecisionAnswerModelUnavailable();
-  }
-  const answer = decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
+  const answer = decisionAnswerFence(
+    deps.log,
+    trigger,
+    actor,
+    thread,
+    deps.board,
+    trigger.line.type !== "message.decision.answer" || deps.models.isAvailable(assignment.model),
+  );
   if (answer === false) return;
   await deps.models.run({
     role: layer,

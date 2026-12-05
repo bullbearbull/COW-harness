@@ -539,13 +539,4 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const { rows: mentions, nextCursor } = keyed(c, board.listMentions(issue.id));
     return c.json({ mentions, nextCursor });
   });
-
-  app.get("/api/projects/:projectId/inbox", (c) => {
-    const project = member(engine, c, c.req.param("projectId"));
-    const { rows: mentions, nextCursor } = keyed(
-      c,
-      board.listInboxMentions(project.id, c.get("personId")),
-    );
-    return c.json({ mentions, nextCursor });
-  });
 }

@@ -1,6 +1,7 @@
 import type { AssignmentTarget } from "@cow-harness/protocol";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
+import { newMergeAnswerKey } from "../../api/merge-review";
 import type { GroupInput, ModelGroup } from "../../api/models";
 import { errorMessage } from "../MessageForm";
 import { TARGETS } from "./Inputs";
@@ -52,6 +53,7 @@ export function Groups({
   const [edited, setEdited] = useState<ModelGroup | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const createAttempt = useRef<{ input: string; key: string } | null>(null);
   const [unconfirmed, setUnconfirmed] = useState<UnconfirmedCreate | null>(null);
 
   async function save(input: GroupInput) {
@@ -71,7 +73,10 @@ export function Groups({
           return false;
         }
         setUnconfirmed(null);
-        if (outcome === "match") return true;
+        if (outcome === "match") {
+          createAttempt.current = null;
+          return true;
+        }
       }
       if (edited === null) {
         sent = {
@@ -79,7 +84,11 @@ export function Groups({
           targets: [...input.targets],
           existing: new Set(currentGroups.map(({ id }) => id)),
         };
-        onSave(await api.createGroup(input));
+        const request = JSON.stringify(input);
+        if (createAttempt.current?.input !== request)
+          createAttempt.current = { input: request, key: newMergeAnswerKey() };
+        onSave(await api.createGroup(input, createAttempt.current.key));
+        createAttempt.current = null;
       } else {
         onSave(await api.updateGroup(edited.id, input));
       }
@@ -89,7 +98,10 @@ export function Groups({
       if (sent !== null) {
         try {
           const outcome = groupReconciliation(await reloadGroups(), sent, input);
-          if (outcome === "match") return true;
+          if (outcome === "match") {
+            createAttempt.current = null;
+            return true;
+          }
           if (outcome === "conflict") {
             setUnconfirmed(sent);
             setError(TARGETS_CONFLICT);

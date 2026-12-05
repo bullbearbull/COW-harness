@@ -296,7 +296,8 @@ export class RunnerClient {
     let body: unknown;
     if (bundle?.download) {
       if (
-        (response.ok && response.headers.get("content-type") !== BUNDLE_TYPE) ||
+        (response.ok &&
+          (response.status !== 200 || response.headers.get("content-type") !== BUNDLE_TYPE)) ||
         response.body === null
       ) {
         cancelResponse();
@@ -376,7 +377,7 @@ export class RunnerClient {
   }
 
   exportBundle(target: BundleTarget) {
-    return this.request<Buffer>(EXPORT_BUNDLE, "write", target, () => false, { download: true });
+    return this.request<Buffer>(EXPORT_BUNDLE, "read", target, () => false, { download: true });
   }
 
   health() {

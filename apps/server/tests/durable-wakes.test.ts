@@ -64,7 +64,7 @@ function fixture(maxAgentChain?: number) {
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
 describe("durable routing", () => {
-  it("migrates main v17 to wakes v18 without changing publication receipts, audit or model input", () => {
+  it("migrates main v17 through durable wakes without changing publication receipts, audit or model input", () => {
     const { engine } = fixture();
     const { sqlite } = engine.database;
     const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();

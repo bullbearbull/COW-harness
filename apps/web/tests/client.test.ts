@@ -1,5 +1,6 @@
 // @vitest-environment-options {"url":"http://localhost:8787/"}
 import { expect, it, vi } from "vitest";
+import { BoardClient } from "../src/api/board";
 import { ApiClient, ApiError } from "../src/api/client";
 
 it("uses the bearer header and exact paths and bodies", async () => {
@@ -85,4 +86,40 @@ it("uses upstream for non-JSON failures and never reflects the token in an error
   await expect(api.listThreads()).rejects.toMatchObject({
     message: "Rejected credential [redacted]",
   });
+});
+
+it("keeps mentions and their pagination when an older inbox server omits items", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () =>
+    Response.json({
+      mentions: [
+        {
+          id: "mention",
+          issueId: "issue",
+          commentId: "comment",
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      nextCursor: "next-mention",
+    }),
+  );
+  const api = new BoardClient(
+    { baseUrl: "http://localhost:8787/", token: "example", projectId: "p" },
+    fetchImpl,
+  );
+  await expect(api.listInbox("prior-mention")).resolves.toEqual({
+    rows: [
+      {
+        id: "mention",
+        kind: "mention",
+        issue: { id: "issue", key: null, title: null },
+        commentId: "comment",
+        threadId: null,
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ],
+    nextCursor: "next-mention",
+  });
+  expect(fetchImpl.mock.calls[0]?.[0]).toBe(
+    "http://localhost:8787/api/projects/p/inbox?view=all&cursor=prior-mention",
+  );
 });
