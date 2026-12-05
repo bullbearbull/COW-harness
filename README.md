@@ -38,3 +38,38 @@ Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입
 COW_SMOKE_RUN=1 COW_SMOKE_MODEL='{"adapter":"anthropic","modelId":"YOUR_TEST_MODEL"}' \
   pnpm --filter @cow-harness/server exec node --import tsx src/flow-smoke-cli.ts
 ```
+
+## 모델 API 키와 신뢰할 수 있는 주소
+
+모델마다 `COW_MODELS`의 `apiKeyEnv`에 서버 환경 변수 **이름**을 지정합니다.
+키 값은 서버 환경에만 두세요. 기본 공급자 키는 프리셋이 정한 HTTPS
+origin(스킴, 호스트, 포트)에만 기본으로 전송됩니다. 예를 들어
+`ANTHROPIC_API_KEY`의 기본 origin은 `https://api.anthropic.com`입니다.
+다른 HTTPS 주소를 쓰려면 서버 환경의 `COW_PROVIDER_KEY_ORIGINS`에
+**해당 키 변수 이름별로** 신뢰하는 origin을 추가한 뒤 서버를 다시 시작하세요.
+
+```dotenv
+COW_PROVIDER_KEY_ORIGINS='{"CUSTOM_MODEL_API_KEY":["https://models.example.test:8443"]}'
+```
+
+위 목록에는 경로, 쿼리, 인증 정보, 와일드카드를 넣지 않습니다.
+예시의 주소를 쓴다면 `baseURL`에는 API 경로까지 포함한
+`https://models.example.test:8443/v1`을 넣고, `apiKeyEnv`는
+`CUSTOM_MODEL_API_KEY`로 지정합니다. 같은 호스트라도 스킴이나 포트가 다르면
+별도 origin입니다. 잘못된 설정은 키 값을 출력하지 않고 요청 전에 거부됩니다.
+
+- 주소 우선순위: 모델의 `baseURL`, 레거시 Anthropic 설정에 한해
+  `ANTHROPIC_BASE_URL`, 그다음 프리셋 기본 주소입니다. 명시한 주소가
+  있어도 키 전송 권한이 자동으로 추가되지는 않습니다.
+- StepFun Step Plan, MiniMax M Plan, Qwen Token Plan, Z.AI Coding Plan과
+  고정 종량제 프리셋은 기존 공식 API 주소와 전용 키 변수만 씁니다.
+  추가 origin 목록으로 고정 프리셋을 변경할 수 없습니다.
+- Ollama, llama.cpp, vLLM, LM Studio, MLX 및 SGLang으로 명시한 로컬
+  서빙은 키 없이 기존대로 사용할 수 있습니다. 키를 쓰는 경우 전용 로컬
+  키를 사용하고, 로컬 프리셋의 기본 주소가 아니면 origin도 따로 승인하세요.
+  사설·루프백·링크 로컬 IP 리터럴과 명시적 로컬 호스트 이름에는 알려진
+  원격 공급자 키를 보내지 않습니다. 평문 HTTP 키 전송은 루프백에서만
+  허용하며, LAN에서 키를 쓸 때는 HTTPS가 필요합니다.
+- 인증 요청은 리디렉션을 따라가지 않습니다. 이 검사는 URL 기반입니다.
+  승인된 호스트의 DNS 결과나 실제 접속 IP를 검사하지 않으므로 IP 기반
+  접근 제한이 필요하면 서버 네트워크에서 별도로 적용해야 합니다.

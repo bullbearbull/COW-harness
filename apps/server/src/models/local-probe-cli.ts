@@ -1,4 +1,5 @@
 import process from "node:process";
+import { CredentialOriginError } from "./credential-origins.js";
 import { type LocalProbeRow, probeLocalModels } from "./local-probe.js";
 import { ModelCatalogConfig } from "./providers.js";
 
@@ -66,8 +67,10 @@ async function run(): Promise<number> {
 
 try {
   process.exitCode = await run();
-} catch {
-  // Do not expose configuration, exceptions, credentials, or response bodies.
-  console.error("The local model probe could not run.");
+} catch (error) {
+  // CredentialOriginError messages are fixed and do not include configuration values.
+  console.error(
+    error instanceof CredentialOriginError ? error.message : "The local model probe could not run.",
+  );
   process.exitCode = 2;
 }

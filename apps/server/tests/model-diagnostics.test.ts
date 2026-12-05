@@ -311,7 +311,10 @@ describe("loopback adapter benchmark", () => {
         const rows = await runLiveDiagnostics({
           env: {
             COW_ADAPTER_LIVE_OPENAI_API_KEY: randomUUID(),
-            COW_ADAPTER_LIVE_OPENAI_BASE_URL: baseURL,
+            COW_ADAPTER_LIVE_OPENAI_BASE_URL: "https://fixture.example.test/v1",
+            COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+              COW_ADAPTER_LIVE_OPENAI_API_KEY: ["https://fixture.example.test"],
+            }),
             COW_ADAPTER_LIVE_OPENAI_MODEL: "fixture",
           },
           adapter: "openai-compatible",
@@ -387,7 +390,10 @@ describe("loopback adapter benchmark", () => {
         const rows = await runLiveDiagnostics({
           env: {
             COW_ADAPTER_LIVE_OPENAI_API_KEY: randomUUID(),
-            COW_ADAPTER_LIVE_OPENAI_BASE_URL: baseURL,
+            COW_ADAPTER_LIVE_OPENAI_BASE_URL: "https://fixture.example.test/v1",
+            COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+              COW_ADAPTER_LIVE_OPENAI_API_KEY: ["https://fixture.example.test"],
+            }),
             COW_ADAPTER_LIVE_OPENAI_MODEL: modelId,
           },
           adapter: "openai-compatible",
