@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createApi } from "../src/api/app.js";
+import { PROJECT_USAGE_ROW_LIMIT } from "../src/api/usage.js";
 import { setup } from "./helpers.js";
 
 const token = "usage-fixture-token";
@@ -21,9 +22,54 @@ function fixture() {
       { token: outsideToken, personId: outside.id },
     ],
   });
+  const ownerChange = {
+    actor: { kind: "human" as const, id: s.ownerId },
+    trust: "principal" as const,
+    threadId: null,
+  };
+  const newSession = (projectId = s.projectId) => {
+    const issue = s.engine.board.createIssue(
+      { projectId, title: "Fixture issue", threadId: null },
+      ownerChange,
+    );
+    const session = s.engine.board.createSession(
+      {
+        issueId: issue.id,
+        workerId: s.workerId,
+        roleId: "worker",
+        model: "Explore+",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: null,
+        writes: false,
+        branch: null,
+        state: "pending",
+      },
+      ownerChange,
+    );
+    return { session, issue };
+  };
   return {
     ...s,
     outsideProject,
+    newSession,
+    sessionTurn: (
+      target: ReturnType<typeof newSession>,
+      ts: string,
+      payload: Record<string, unknown>,
+    ) =>
+      s.engine.log.appendModelTurn({
+        projectId: target.issue.projectId,
+        threadId: null,
+        actor: { kind: "worker", id: target.session.workerId },
+        trust: "relay",
+        ts,
+        payload: { refs: { sessionId: target.session.id, issueId: target.issue.id }, ...payload },
+      }),
+    sessionUsage: (id: string, query?: Record<string, string>, bearer = token) =>
+      app.request(`/api/sessions/${id}/usage?${new URLSearchParams(query)}`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+      }),
     turn: (ts: string, payload: Record<string, unknown>, projectId = s.projectId) =>
       s.engine.log.appendModelTurn({
         projectId,
@@ -66,6 +112,7 @@ describe("project model usage history", () => {
       expect(await response.json()).toEqual({
         from: "2026-12-01T00:00:00.000Z",
         to,
+        truncated: false,
         rows: [
           {
             model: "Main model",
@@ -252,9 +299,24 @@ describe("project model usage history", () => {
       expect(
         plan(`SELECT count(*) FROM event WHERE ${range}`, s.projectId, start, end).join(" "),
       ).toContain("USING INDEX event_model_usage_history");
-      const scope =
-        "project_id = ? AND type = 'model.turn' AND json_type(payload, '$.error') = 'text'";
+      const modelScope = "project_id = ? AND type = 'model.turn'";
+      const scope = `${modelScope} AND json_type(payload, '$.error') = 'text'`;
       const time = "unixepoch(ts, 'subsec')";
+      for (const [bounds, sort, values] of [
+        [`${time} >= ?`, `${time} ASC, seq ASC`, [start]],
+        [`${time} = ? AND seq > ?`, "seq ASC", [start, 1]],
+        [`${time} > ?`, `${time} ASC, seq ASC`, [start]],
+        [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end]],
+      ] as const) {
+        const details = plan(
+          `SELECT id FROM event WHERE ${modelScope} AND ${bounds} ORDER BY ${sort} LIMIT ?`,
+          s.projectId,
+          ...values,
+          5,
+        ).join(" ");
+        expect(details).toContain("USING INDEX event_model_usage_history");
+        expect(details).not.toContain("TEMP B-TREE");
+      }
       for (const [bounds, sort, values] of [
         [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end]],
         [`${time} = ? AND seq < ?`, "seq DESC", [start, 15]],
@@ -269,6 +331,126 @@ describe("project model usage history", () => {
         expect(details).toContain("USING INDEX event_model_error_history");
         expect(details).not.toContain("TEMP B-TREE");
       }
+    } finally {
+      await s.engine.close();
+    }
+  });
+});
+
+describe("worker session usage", () => {
+  it("pages in chronological order across ties and sparse siblings without exposing sibling metadata", async () => {
+    const s = fixture();
+    try {
+      const wanted = s.newSession();
+      const sibling = s.newSession();
+      const start = wanted.session.createdAt;
+      const later = "2026-12-04T06:00:00.010Z";
+      const first = {
+        modelName: "Explore+",
+        role: "worker",
+        step: 1,
+        inputTokens: 9,
+        outputTokens: 4,
+        costUsd: 0.2,
+      };
+      const err = {
+        modelName: "Review+",
+        role: "worker",
+        error: "private opaque provider string",
+        errorKind: "auth",
+      };
+      s.sessionTurn(wanted, later, err);
+      s.sessionTurn(wanted, start, first);
+      const hidden = [];
+      for (let i = 0; i < 4; i++)
+        hidden.push(
+          s.sessionTurn(sibling, start, { ...first, modelName: "other-session-label" }).id,
+        );
+      s.sessionTurn(wanted, start, { ...first, modelName: "Other step" });
+
+      const get = (cursor?: string) =>
+        s.sessionUsage(wanted.session.id, { limit: "1", ...(cursor ? { cursor } : {}) });
+      const one = await (await get()).json();
+      expect(one.rows).toMatchObject([
+        {
+          ts: start,
+          model: "Explore+",
+          role: "worker",
+          inputTokens: 9,
+          outputTokens: 4,
+          costUsd: 0.2,
+          failed: false,
+        },
+      ]);
+      const twoRes = await get(one.nextCursor);
+      const two = await twoRes.json();
+      expect(two.rows).toEqual([]);
+      expect(two.nextCursor).toMatch(/^s1\.[A-Za-z0-9_-]{78}$/u);
+      const cipher = Buffer.from(two.nextCursor.slice(3), "base64url").toString("utf8");
+      for (const id of hidden) expect(cipher).not.toContain(id);
+      expect((await s.sessionUsage(sibling.session.id, { cursor: two.nextCursor })).status).toBe(
+        400,
+      );
+      expect(
+        (await get(`s1.${two.nextCursor[3] === "A" ? "B" : "A"}${two.nextCursor.slice(4)}`)).status,
+      ).toBe(400);
+      const three = await (await get(two.nextCursor)).json();
+      expect(three.rows).toMatchObject([{ ts: start, model: "Other step" }]);
+      const fourRes = await get(three.nextCursor);
+      const fourRaw = await fourRes.text();
+      expect(fourRaw).not.toContain("private opaque provider string");
+      expect(JSON.parse(fourRaw)).toMatchObject({
+        rows: [
+          {
+            ts: later,
+            model: "Review+",
+            failed: true,
+            error: { code: "auth", message: "The provider rejected authentication." },
+          },
+        ],
+        nextCursor: null,
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("uses the existing owner-only session visibility", async () => {
+    const s = fixture();
+    try {
+      const own = s.newSession();
+      const other = s.newSession(s.outsideProject.id);
+      expect((await s.sessionUsage(own.session.id, {}, outsideToken)).status).toBe(403);
+      expect((await s.sessionUsage(other.session.id)).status).toBe(403);
+      expect((await s.sessionUsage(own.session.id, { cursor: "1" })).status).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("caps period aggregation and exposes only the bounded, most recent results", async () => {
+    const s = fixture();
+    try {
+      const model = { provider: "sample", modelName: "Explore+", step: 0, inputTokens: 1 };
+      s.engine.database.sqlite.transaction(() => {
+        s.turn(from, { ...model, modelName: "Excluded older row" });
+        for (let i = 0; i < PROJECT_USAGE_ROW_LIMIT; i++) s.turn("2026-12-01T12:00:00Z", model);
+      })();
+      const result = await (await s.get("", { from, to })).json();
+      expect(result).toMatchObject({
+        truncated: true,
+        rows: [
+          {
+            calls: PROJECT_USAGE_ROW_LIMIT,
+            inputTokens: PROJECT_USAGE_ROW_LIMIT,
+            model: "Explore+",
+          },
+        ],
+      });
+      expect(result.rows).toHaveLength(1);
+      expect(await (await s.get("", { from: "2026-12-01T12:00:00Z", to })).json()).toMatchObject({
+        truncated: false,
+      });
     } finally {
       await s.engine.close();
     }

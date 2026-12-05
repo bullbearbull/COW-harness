@@ -1,5 +1,6 @@
 import type { Activity, PreservedRetirement } from "@cow-harness/protocol";
 import { ApiClient, projectPath } from "./client";
+import type { SessionModelUsage } from "./usage";
 
 /** An opaque server token; current issue lists may still return a JSON number. */
 export type Cursor = string | number;
@@ -230,6 +231,15 @@ export class BoardClient extends ApiClient {
     return this.page<BoardSession, string, "sessions">(
       `${issuePath(id)}/sessions`,
       "sessions",
+      cursor,
+      signal,
+    );
+  }
+
+  listSessionUsage(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<SessionModelUsage, string, "rows">(
+      `/api/sessions/${encodeURIComponent(id)}/usage`,
+      "rows",
       cursor,
       signal,
     );

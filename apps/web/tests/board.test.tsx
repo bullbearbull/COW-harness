@@ -278,6 +278,42 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     }
     if (path.endsWith("/sessions"))
       return withPage("sessions", path.includes(issue.id) ? [session] : []);
+    if (path === `/api/sessions/${session.id}/usage`) {
+      if (url.searchParams.get("cursor") === "next-usage") {
+        return Response.json({
+          rows: [
+            {
+              id: "usage-later",
+              ts: TS,
+              model: "Review+",
+              role: "worker",
+              inputTokens: null,
+              outputTokens: null,
+              costUsd: null,
+              failed: true,
+              error: { code: "auth", message: "The provider rejected authentication." },
+            },
+          ],
+          nextCursor: null,
+        });
+      }
+      return Response.json({
+        rows: [
+          {
+            id: "usage-start",
+            ts: TS,
+            model: "Explore+",
+            role: "worker",
+            inputTokens: 9,
+            outputTokens: 4,
+            costUsd: 0.2,
+            failed: false,
+            error: null,
+          },
+        ],
+        nextCursor: "next-usage",
+      });
+    }
     if (path === `/api/sessions/${session.id}/activities`)
       return withPage("activities", [firstPrompt, activity]);
     if (path === `/api/threads/${THREAD}`) {
@@ -588,11 +624,24 @@ describe("web project board", () => {
     expect(screen.getByText(/Stored head: draft-tip/)).toBeTruthy();
     expect(screen.getByText(/Stored head: Not recorded/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: "javascript:void(0)" })).toBeNull();
-    expect(await screen.findByText("Plan: Not available from the API.")).toBeTruthy();
-    expect(screen.getByText("Usage: Not available from the API.")).toBeTruthy();
+    expect(await screen.findByText("실행 계획 없음")).toBeTruthy();
+    expect(
+      server.requests().filter((path) => path.startsWith(`/api/sessions/${session.id}/usage`)),
+    ).toEqual([]);
     const sessions = screen.getByRole("region", { name: "Session timeline" });
     await user.click(within(sessions).getByText(/worker: active/));
     expect(await screen.findByText("Drafting first.")).toBeTruthy();
+    const usage = within(sessions).getByRole("region", { name: "Session model usage" });
+    expect(await within(usage).findByText(/Partial total .*9 input tokens/)).toBeTruthy();
+    await user.click(within(usage).getByRole("button", { name: "Load more session usage" }));
+    expect(await within(usage).findByText(/Session total: 2 calls.*1 errors/)).toBeTruthy();
+    expect(within(usage).getByText(/provider rejected authentication/)).toBeTruthy();
+    expect(
+      server.requests().filter((path) => path.startsWith(`/api/sessions/${session.id}/usage`)),
+    ).toEqual([
+      `/api/sessions/${session.id}/usage`,
+      `/api/sessions/${session.id}/usage?cursor=next-usage`,
+    ]);
     const prompt = within(sessions).getByText(firstPrompt.body);
     const timeline = prompt.closest("ol");
     if (timeline === null) throw new Error("Missing activity timeline.");

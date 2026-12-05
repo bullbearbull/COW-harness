@@ -1,0 +1,128 @@
+import { useEffect, useRef, useState } from "react";
+import type { BoardClient, BoardPage } from "../api/board";
+import { ApiError } from "../api/client";
+import type { SessionModelUsage } from "../api/usage";
+import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
+
+function add(sum: number | null, value: number | null) {
+  return value === null ? sum : (sum ?? 0) + value;
+}
+
+function cost(value: number | null): string {
+  return value === null
+    ? "—"
+    : `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+}
+
+function message(failure: unknown) {
+  return failure instanceof ApiError ? failure.message : "Session usage could not be loaded.";
+}
+
+export function SessionUsage({
+  api,
+  id,
+  revision,
+}: {
+  api: BoardClient;
+  id: string;
+  revision: number;
+}) {
+  type Page = BoardPage<SessionModelUsage, string>;
+  const [page, setPage] = useState<Page>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string>();
+  const [refresh, setRefresh] = useState(0);
+  const lifecycle = useRef<AbortController | null>(null);
+  const pending = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revision and refresh intentionally refetch the first page
+  useEffect(() => {
+    const abort = new AbortController();
+    lifecycle.current = abort;
+    pending.current = true;
+    setLoading(true);
+    setError(undefined);
+    api.listSessionUsage(id, undefined, abort.signal).then(
+      (result) => {
+        if (abort.signal.aborted) return;
+        pending.current = false;
+        setLoading(false);
+        setPage(result);
+      },
+      (failure: unknown) => {
+        if (abort.signal.aborted) return;
+        pending.current = false;
+        setLoading(false);
+        setError(message(failure));
+      },
+    );
+    return () => abort.abort();
+  }, [api, id, revision, refresh]);
+  async function more() {
+    const abort = lifecycle.current;
+    if (abort === null || pending.current || page?.nextCursor == null) return;
+    pending.current = true;
+    setLoading(true);
+    setError(undefined);
+    try {
+      const next = await api.listSessionUsage(id, page.nextCursor, abort.signal);
+      if (!abort.signal.aborted)
+        setPage({ rows: [...page.rows, ...next.rows], nextCursor: next.nextCursor });
+    } catch (failure) {
+      if (!abort.signal.aborted) setError(message(failure));
+    } finally {
+      if (!abort.signal.aborted) {
+        pending.current = false;
+        setLoading(false);
+      }
+    }
+  }
+  const read = { data: page, loading, error, reload: () => setRefresh(refresh + 1), more };
+  const rows = read.data?.rows;
+  const partial = read.data?.nextCursor != null;
+  const totals = rows?.reduce(
+    (total, row) => ({
+      inputTokens: add(total.inputTokens, row.inputTokens),
+      outputTokens: add(total.outputTokens, row.outputTokens),
+      costUsd: add(total.costUsd, row.costUsd),
+      errors: total.errors + Number(row.failed),
+    }),
+    { inputTokens: null, outputTokens: null, costUsd: null, errors: 0 } as {
+      inputTokens: number | null;
+      outputTokens: number | null;
+      costUsd: number | null;
+      errors: number;
+    },
+  );
+  return (
+    <section aria-label="Session model usage">
+      <h4>Session model usage</h4>
+      <BoardReadStatus read={read} label="session usage" />
+      {totals !== undefined && (
+        <p>
+          {partial ? "Partial total (loaded calls only)" : "Session total"}: {rows?.length} calls,{" "}
+          {totals.inputTokens ?? "—"} input tokens, {totals.outputTokens ?? "—"} output tokens,{" "}
+          {cost(totals.costUsd)}, {totals.errors} errors.
+        </p>
+      )}
+      {rows?.length === 0 && (
+        <p>
+          {partial
+            ? "No session calls in the part scanned so far."
+            : "No model calls for this session."}
+        </p>
+      )}
+      {rows !== undefined && rows.length > 0 && (
+        <ol>
+          {rows.map((row) => (
+            <li key={row.id}>
+              <time dateTime={row.ts}>{row.ts}</time> {row.role} · {row.model}:{" "}
+              {row.inputTokens ?? "—"} input, {row.outputTokens ?? "—"} output, {cost(row.costUsd)}
+              {row.failed && row.error !== null ? ` · ${row.error.message}` : ""}
+            </li>
+          ))}
+        </ol>
+      )}
+      <LoadMore read={read} label="session usage" />
+    </section>
+  );
+}
