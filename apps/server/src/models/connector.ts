@@ -53,7 +53,6 @@ export interface ModelStepRecord {
   model: string;
   modelName: string;
   effort: Effort | null;
-  inputSha?: string;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens: number | null;
@@ -86,7 +85,6 @@ export interface ModelErrorRecord {
   model: string;
   modelName: string;
   effort: Effort | null;
-  inputSha?: string;
   error: string;
   errorKind: ModelErrorKind;
   statusCode?: number;
@@ -105,10 +103,10 @@ export interface ModelRun {
   /** Model calls in this run. */
   maxSteps: number;
   workerGenerate?: typeof generateText<ToolSet>;
-  /** Persists only the canonical, already-redacted snapshot before dispatch. */
-  storeInput?: (input: StoredTurnInput) => void;
+  captureInput?: boolean;
+  signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
-  record: (entry: ModelRecord) => void;
+  record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
 }
 
 const ERROR_TEXT_LIMIT = 500;
@@ -231,22 +229,22 @@ export class ModelConnector {
     const mask = entry.maskCredential ?? ((text: string) => text);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
-    let inputSha: string | undefined;
+    let snapshot: StoredTurnInput | undefined;
+    let captureFailed = false;
     try {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
         throw new PlanPresetDisabled(entry.plan);
-      const storeInput = request.storeInput;
-      const model =
-        storeInput === undefined
-          ? entry.model
-          : wrapLanguageModel({
-              model: entry.model,
-              middleware: {
-                transformParams: async ({ params }) => {
-                  // At this boundary SDK preparation (including any Worker override)
-                  // has run; the adapter has not yet added transport credentials.
-                  const snapshot = turnInputSnapshot(
+      const model = !request.captureInput
+        ? entry.model
+        : wrapLanguageModel({
+            model: entry.model,
+            middleware: {
+              transformParams: async ({ params }) => {
+                // At this boundary SDK preparation (including any Worker override)
+                // has run; the adapter has not yet added transport credentials.
+                try {
+                  snapshot = turnInputSnapshot(
                     {
                       provider: entry.model.provider,
                       model: entry.model.modelId,
@@ -267,51 +265,67 @@ export class ModelConnector {
                     },
                     mask,
                   );
-                  storeInput(snapshot);
-                  inputSha = snapshot.sha;
-                  return params;
-                },
+                  captureFailed = false;
+                } catch {
+                  snapshot = undefined;
+                  captureFailed = true;
+                }
+                return params;
               },
-            });
+            },
+          });
       await (request.workerGenerate ?? generateText)({
         model,
+        ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
         ...(effort === null ? {} : { reasoning: effort }),
         system: request.system,
         prompt: request.prompt,
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
         onStepStart: () => {
-          inputSha = undefined;
+          snapshot = undefined;
+          captureFailed = false;
           started = this.#clock.now();
         },
         onStepFinish: (step) => {
-          request.record({
-            step: step.stepNumber,
-            provider: step.model.provider,
-            model: step.model.modelId,
-            modelName: request.model,
-            effort,
-            ...(inputSha === undefined ? {} : { inputSha }),
-            ...tokens(step.usage),
-            costUsd: costUsd(step.usage, entry.price),
-            durationMs: this.#clock.now() - started,
-            finishReason: step.finishReason,
-            toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
-            ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
-          });
+          if (request.signal?.aborted) return;
+          request.record(
+            {
+              step: step.stepNumber,
+              provider: step.model.provider,
+              model: step.model.modelId,
+              modelName: request.model,
+              effort,
+              ...tokens(step.usage),
+              costUsd: costUsd(step.usage, entry.price),
+              durationMs: this.#clock.now() - started,
+              finishReason: step.finishReason,
+              toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
+              ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
+            },
+            snapshot,
+            captureFailed,
+          );
+          snapshot = undefined;
+          captureFailed = false;
         },
       });
     } catch (error) {
       const failure = describeError(error, mask);
-      request.record({
-        provider: entry.model.provider,
-        model: entry.model.modelId,
-        modelName: request.model,
-        effort,
-        ...(inputSha === undefined ? {} : { inputSha }),
-        ...failure,
-      });
       const cause = RetryError.isInstance(error) ? error.lastError : error;
+      const canceled =
+        request.signal?.aborted || (cause instanceof Error && cause.name === "AbortError");
+      request.record(
+        {
+          provider: entry.model.provider,
+          model: entry.model.modelId,
+          modelName: request.model,
+          effort,
+          ...failure,
+        },
+        canceled ? undefined : snapshot,
+        !canceled && captureFailed,
+      );
       if (
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||

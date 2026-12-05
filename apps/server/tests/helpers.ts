@@ -241,7 +241,12 @@ export function setup(options: Partial<EngineOptions> = {}): Setup {
   const quiet = scriptedModel([]).model;
   const engine = new Engine({
     databasePath: ":memory:",
-    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    models: {
+      coordinator: { model: quiet },
+      orchestrator: { model: quiet },
+      "test-model": { model: quiet },
+      "test-model-small": { model: quiet },
+    },
     defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
     workers,
     repo,

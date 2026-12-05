@@ -213,6 +213,7 @@ export const CommentSaveInput = z.strictObject({
   issueId: IssueId,
   body: Text,
   parentId: CommentId.optional(),
+  idempotencyKey: IdempotencyKey.optional(),
 });
 export type CommentSaveInput = z.infer<typeof CommentSaveInput>;
 

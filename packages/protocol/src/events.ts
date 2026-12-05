@@ -46,7 +46,7 @@ const MESSAGE_KINDS = [
 ] as const;
 
 const EVENT_TYPE_PATTERN = new RegExp(
-  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|policy\\.boundary_checked|model\\.(?:turn|assignment)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
+  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|tool\\.call|tool\\.result|policy\\.boundary_checked|model\\.(?:turn|assignment|input_snapshot_warning)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
 );
 
 /**

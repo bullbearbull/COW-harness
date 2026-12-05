@@ -4,6 +4,12 @@ import { canonicalJson } from "../tools/runner.js";
 
 const OMITTED_METADATA =
   /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
+const SENSITIVE_KEY =
+  /token|auth|secret|password|passwd|cookie|session|credential|apikey|accesskey|privatekey|bearer/i;
+// Preserve the established handling for quoted cookies (including JSON
+// fields), but remove an unquoted cookie header through the end of its line.
+const COOKIE_HEADER =
+  /\b(?:set[-_ ]?)?cookie["']?[ \t]*:[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^"'\r\n][^\r\n]*)/gi;
 const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
 const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
 const INLINE_AUTH =
@@ -35,6 +41,7 @@ function stripUrlMetadata(input: string, mask: (text: string) => string): string
 function redact(value: unknown, mask: (text: string) => string, stack: Set<object>): unknown {
   const redactText = (text: string) => {
     const transportSafe = text
+      .replace(COOKIE_HEADER, "<SECRET>")
       .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask))
       .replace(DATA_URL, "<DATA>")
       .replace(INLINE_AUTH, "<SECRET>");
@@ -58,7 +65,11 @@ function redact(value: unknown, mask: (text: string) => string, stack: Set<objec
       const sanitized = redactText(key);
       let unique = sanitized;
       for (let ordinal = 2; result.has(unique); ordinal++) unique = `${sanitized}~${ordinal}`;
-      result.set(unique, redact((value as Record<string, unknown>)[key], mask, stack));
+      const sensitive = SENSITIVE_KEY.test(key.replace(/[^a-z0-9]/gi, ""));
+      result.set(
+        unique,
+        sensitive ? "<SECRET>" : redact((value as Record<string, unknown>)[key], mask, stack),
+      );
     }
     return Object.fromEntries(result);
   } finally {

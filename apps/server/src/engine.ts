@@ -1,11 +1,13 @@
+import { createHash, randomUUID } from "node:crypto";
 import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
 import {
   type AssignmentTarget,
-  type MessageEnvelope,
+  MessageEnvelope,
   type ModelAssignmentChange,
   RoleSpec,
   ToolError,
 } from "@cow-harness/protocol";
+import { DecisionAnswerModelUnavailable, recoverDecisionOutbox } from "./agents/decision-outbox.js";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
 import {
@@ -35,17 +37,36 @@ import {
   type RepoHost,
   unconnectedWorkers,
   type WorkerGateway,
+  WorkerStartRejected,
 } from "./ports.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
+import {
+  drainBoardDispatches,
+  recoverInterruptedBoardDispatches,
+  recoverReservedBoardDispatches,
+} from "./tools/board-dispatch.js";
+import { preparePostMentions } from "./tools/board-post.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
 import { createHandlers, decisionRecord } from "./tools/handlers.js";
 import { ToolRunner } from "./tools/runner.js";
-import { prepareWorkerCall, type WorkerResume } from "./tools/worker-dispatch.js";
+import {
+  prepareWorkerCall,
+  type WorkerCallDeps,
+  type WorkerResume,
+} from "./tools/worker-dispatch.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
+import {
+  type LegacyWriteWorkspaceAbsent,
+  type RecoveredReadStop,
+  recoverInterruptedDispatches,
+  recoverLostReadRuntimes,
+} from "./workers/unstarted.js";
+import type { WorkerWorkspace } from "./workers/workspace.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -58,6 +79,17 @@ export interface EngineOptions {
   enabledPlans?: ReadonlySet<PlanId>;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
+  /** Authenticated runner stop for an owned read session after engine restart. */
+  stopRecoveredRead?: RecoveredReadStop;
+  /** True only if authenticated inspection confirms neither workspace nor process exists. */
+  legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent;
+  /** Single engine deployment: retire borrowed read sessions from its previous process. */
+  recoverEphemeralReadRuntime?: boolean;
+  /** Only for deployment adapters that cannot safely prepare writable workspaces. */
+  readOnlyWorkers?: {
+    workspace(board: Board): WorkerWorkspace;
+    requireStart(writes: boolean): void;
+  };
   finalization?: {
     workspace: FinalizationWorkspace;
     git: FinalizationGit | EngineGitOptions;
@@ -72,6 +104,8 @@ export interface EngineOptions {
 }
 
 const SYSTEM_HANDLE = "engine";
+const DISPATCH_RECOVERY_RETRY_MIN_MS = 100;
+const DISPATCH_RECOVERY_RETRY_MAX_MS = 5000;
 
 /**
  * The engine core (02 §2): the event log, the board tables, messages with
@@ -95,8 +129,20 @@ export class Engine {
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
+  readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly #dispatchBootId = randomUUID();
+  readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
+  #dispatchRecovery: Promise<void> | undefined;
+  #dispatchRecovered = false;
+  #dispatchReservationsScanned = false;
+  readonly #dispatchRecoveryAbort = new AbortController();
+  #dispatchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  #dispatchRecoveryBackoff = DISPATCH_RECOVERY_RETRY_MIN_MS;
+  #drain: Promise<void> | undefined;
+  #drainRequested = false;
+  #dispatchClosed = false;
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
@@ -112,125 +158,214 @@ export class Engine {
         throw new Error(`The default ${target} model is not registered with the model connector.`);
       }
     }
-    this.database = openDatabase(options.databasePath);
-    this.log = new EventLog(this.database, this.ids, this.clock);
-    this.board = new Board(this.database.db, this.log, this.ids, this.clock);
-    this.messages = new Messages(this.log, this.ids, this.clock);
-    this.assignments = new ModelAssignments({
-      db: this.database.db,
-      log: this.log,
-      board: this.board,
-      ids: this.ids,
-      clock: this.clock,
-      catalog: options.models,
-      defaults: options.defaults,
-    });
-    for (const { target, model } of this.assignments.staleTurnAssignments()) {
-      const name = JSON.stringify(redactSecrets(model).text);
-      console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
-    }
-    this.system =
-      this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
-      this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
-    const finalization = options.finalization;
-    const finish =
-      finalization === undefined
-        ? undefined
-        : new WorkerFinalizer({
-            board: this.board,
-            log: this.log,
-            ids: this.ids,
-            repo: options.repo,
-            messages: this.messages,
-            workspace: finalization.workspace,
-            systemActorId: this.system.id,
-            git: "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
-          });
-    this.#recovery =
-      finish?.recover().catch(() => {
-        console.error("Worker finalization recovery remains pending.");
-      }) ?? Promise.resolve();
-    const workers =
-      options.workers ??
-      (finish === undefined || finalization === undefined
-        ? unconnectedWorkers
-        : new BuiltinWorkers({
-            board: this.board,
-            log: this.log,
-            ids: this.ids,
-            clock: this.clock,
-            connector: this.connector,
-            workspace: finalization.workspace,
-            finalizer: finish,
-          }));
-    this.#workers = workers;
-    this.#resumeWorker =
-      finish === undefined
-        ? undefined
-        : async (project, issue, branch) => {
-            const remote = await hostCall(() =>
-              this.#repo.branchHead(projectRepo(project), branch),
-            );
-            const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
-            return {
-              ...(remote === null ? {} : { resumeFrom: remote }),
-              ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
-            };
-          };
-    this.tools = new ToolRunner(
-      this.log,
-      this.board,
-      createHandlers({
+    this.database = openDatabase(options.databasePath, { engineLease: true });
+    try {
+      this.log = new EventLog(this.database, this.ids, this.clock);
+      this.board = new Board(this.database.db, this.log, this.ids, this.clock);
+      this.messages = new Messages(this.log, this.ids, this.clock);
+      this.assignments = new ModelAssignments({
+        db: this.database.db,
         log: this.log,
         board: this.board,
-        messages: this.messages,
-        assignments: this.assignments,
         ids: this.ids,
+        clock: this.clock,
+        catalog: options.models,
+        defaults: options.defaults,
+      });
+      for (const { target, model } of this.assignments.staleTurnAssignments()) {
+        const name = JSON.stringify(redactSecrets(model).text);
+        console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
+      }
+      this.system =
+        this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
+        this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+      const finalization = options.finalization;
+      const finish =
+        finalization === undefined
+          ? undefined
+          : new WorkerFinalizer({
+              board: this.board,
+              log: this.log,
+              ids: this.ids,
+              repo: options.repo,
+              messages: this.messages,
+              workspace: finalization.workspace,
+              systemActorId: this.system.id,
+              git:
+                "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
+            });
+      if (options.recoverEphemeralReadRuntime)
+        recoverEphemeralReads(this.board, this.log, this.system.id);
+      const readRecovery = recoverLostReadRuntimes(
+        this.board,
+        this.log,
+        this.system.id,
+        options.stopRecoveredRead,
+      );
+      this.registerRecoveredReadStop = readRecovery.registerStop;
+      recoverInterruptedDispatches(this.board, this.log, this.system.id);
+      const finalizationRecovery = finish?.recover().catch(() => {
+        console.error("Worker finalization recovery remains pending.");
+      });
+      this.#recovery = Promise.all([readRecovery.firstPass, finalizationRecovery]).then(() => {});
+      const legacyWriteWorkspaceAbsent =
+        options.legacyWriteWorkspaceAbsent ??
+        (finalization === undefined
+          ? undefined
+          : async (sessionId: string) =>
+              (await finalization.workspace.inspect(sessionId)) === null &&
+              (await finalization.workspace.running(sessionId)) === 0);
+      const readOnly = options.readOnlyWorkers;
+      const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
+      const builtin =
+        workspace === undefined
+          ? undefined
+          : new BuiltinWorkers({
+              board: this.board,
+              log: this.log,
+              ids: this.ids,
+              clock: this.clock,
+              connector: this.connector,
+              workspace,
+              ...(legacyWriteWorkspaceAbsent === undefined ? {} : { legacyWriteWorkspaceAbsent }),
+              ...(finish === undefined ? {} : { finalizer: finish }),
+            });
+      const workers: WorkerGateway =
+        options.workers ??
+        (readOnly !== undefined && builtin !== undefined && finalization === undefined
+          ? {
+              ephemeralReadRuntime: true,
+              durableStartEvents: true,
+              cancel: (sessionId, reason) => builtin.cancel(sessionId, reason),
+              requireStart: (writes) => readOnly.requireStart(writes),
+              start: async (request) => {
+                const session = this.board.getSession(request.sessionId);
+                if (request.branch !== null || session?.writes !== false)
+                  throw new WorkerStartRejected();
+                return builtin.start(request);
+              },
+              prompt: (sessionId, text, options) => builtin.prompt(sessionId, text, options),
+            }
+          : (builtin ?? unconnectedWorkers));
+      this.#workers = workers;
+      // A fresh database has nothing for a startup scan to reconcile. Any
+      // existing reservations must be classified before event-driven draining.
+      this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
+      this.#dispatchReservationsScanned = this.#dispatchRecovered;
+      this.#resumeWorker =
+        finish === undefined
+          ? undefined
+          : async (project, issue, branch) => {
+              const remote = await hostCall(() =>
+                this.#repo.branchHead(projectRepo(project), branch),
+              );
+              const unpushedRefs = this.board.listUnpushed(issue.id).map(({ ref }) => ref);
+              return {
+                ...(remote === null ? {} : { resumeFrom: remote }),
+                ...(unpushedRefs.length === 0 ? {} : { unpushedRefs }),
+              };
+            };
+      this.tools = new ToolRunner(
+        this.log,
+        this.board,
+        createHandlers({
+          log: this.log,
+          board: this.board,
+          messages: this.messages,
+          assignments: this.assignments,
+          ids: this.ids,
+          systemActorId: this.system.id,
+          workers,
+          resumeWorker: this.#resumeWorker,
+          modelAvailable: (name) => this.connector.isAvailable(name),
+          legacyWriteWorkspaceAbsent,
+          dispatchCanSend: this.#dispatchCanSend,
+          dispatchBootId: this.#dispatchBootId,
+          workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
+          repo: options.repo,
+          external: options.external,
+        }),
+      );
+      const moveDeps = {
+        log: this.log,
+        board: this.board,
+        tools: this.tools,
+        models: this.connector,
+        assignments: this.assignments,
+        maxSteps: options.maxSteps ?? 8,
+      };
+      let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
+      this.scheduler = new Scheduler(async (agentId, triggerId) => {
+        try {
+          await runMove(moveDeps, agentId, triggerId);
+        } catch (error) {
+          if (
+            !(error instanceof DecisionAnswerModelUnavailable) ||
+            decisionRecovery?.modelUnavailable(triggerId) !== true
+          )
+            throw error;
+        } finally {
+          decisionRecovery?.moveSettled(triggerId);
+        }
+      });
+      const router = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20);
+      const detachRouter = router.attach(this.log);
+      decisionRecovery = recoverDecisionOutbox({
+        board: this.board,
+        log: this.log,
+        messages: this.messages,
         systemActorId: this.system.id,
-        workers,
-        resumeWorker: this.#resumeWorker,
-        workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
-        repo: options.repo,
-        external: options.external,
-      }),
-    );
-    const moveDeps = {
-      log: this.log,
-      board: this.board,
-      tools: this.tools,
-      models: this.connector,
-      assignments: this.assignments,
-      maxSteps: options.maxSteps ?? 8,
-    };
-    this.scheduler = new Scheduler((agentId, triggerId) => runMove(moveDeps, agentId, triggerId));
-    const detachRouter = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20).attach(
-      this.log,
-    );
-    const detachRecovery =
-      finish === undefined
-        ? undefined
-        : this.log.subscribe(({ line }) => {
-            let cleanup: Promise<void>;
-            if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
-              cleanup = finish.cleanupClosed(line.payload.issueId);
-            } else if (
-              line.type === "session.finalized" &&
-              line.actor.kind === "worker" &&
-              typeof line.payload.sessionId === "string"
-            ) {
-              cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
-            } else return;
-            const task = cleanup
-              .catch(() => {
-                console.error("Retained Worker cleanup remains pending.");
-              })
-              .finally(() => this.#cleanup.delete(task));
-            this.#cleanup.add(task);
-          });
-    this.#detach = () => {
-      detachRouter();
-      detachRecovery?.();
-    };
+        hasExternal: options.external !== undefined,
+        modelReady: (projectId) =>
+          this.connector.isAvailable(this.assignments.forTurn(projectId, "orchestrator").model),
+        route: (stored) => router.route(stored),
+      });
+      const detachRecovery =
+        finish === undefined
+          ? undefined
+          : this.log.subscribe(({ line }) => {
+              let cleanup: Promise<void>;
+              if (line.type === "issue.updated" && typeof line.payload.issueId === "string") {
+                cleanup = finish.cleanupClosed(line.payload.issueId);
+              } else if (
+                line.type === "session.finalized" &&
+                line.actor.kind === "worker" &&
+                typeof line.payload.sessionId === "string"
+              ) {
+                cleanup = finish.cleanupReleasedSession(line.payload.sessionId);
+              } else return;
+              const task = cleanup
+                .catch(() => {
+                  console.error("Retained Worker cleanup remains pending.");
+                })
+                .finally(() => this.#cleanup.delete(task));
+              this.#cleanup.add(task);
+            });
+      const detachDispatch = this.log.subscribe(({ line }) => {
+        if (
+          line.type === "session.finalized" ||
+          (line.type === "session.updated" && changesDrainReadiness(line.payload.state))
+        )
+          this.#requestDrain();
+      });
+      const detachWorkerReady = workers.onReady?.(() => {
+        void this.recoverBoardDispatches().catch(() => {
+          console.error("The engine could not resume Worker dispatch recovery.");
+        });
+      });
+      this.#detach = () => {
+        this.#dispatchClosed = true;
+        readRecovery.close();
+        decisionRecovery?.close();
+        detachWorkerReady?.();
+        detachDispatch();
+        detachRouter();
+        detachRecovery?.();
+      };
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
   }
 
   // Setup
@@ -289,7 +424,123 @@ export class Engine {
     return project;
   }
 
-  prepareIssueDelegate(issue: IssueRow, delegateId: string, meta: ChangeMeta) {
+  get boardCalls(): WorkerCallDeps {
+    return {
+      board: this.board,
+      log: this.log,
+      assignments: this.assignments,
+      modelAvailable: (name) => this.connector.isAvailable(name),
+      ids: this.ids,
+      workers: this.#workers,
+      resumeWorker: this.#resumeWorker,
+      dispatchBootId: this.#dispatchBootId,
+      dispatchCanSend: this.#dispatchCanSend,
+      dispatchRecoverySignal: this.#dispatchRecoveryAbort.signal,
+    };
+  }
+
+  async recoverBoardDispatches(): Promise<void> {
+    if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+    if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {
+      clearTimeout(this.#dispatchRecoveryTimer);
+      this.#dispatchRecoveryTimer = undefined;
+      this.#dispatchRecovery ??= (async () => {
+        await this.#recovery;
+        if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+        if (!this.#dispatchRecovered) {
+          const settled = await recoverInterruptedBoardDispatches(this.boardCalls);
+          if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+          this.#dispatchRecovered = true;
+        }
+        this.#dispatchReservationsScanned = await recoverReservedBoardDispatches(this.boardCalls);
+      })()
+        .catch(() => {
+          if (!this.#dispatchClosed)
+            console.error("The engine could not resume Worker dispatch recovery.");
+        })
+        .finally(() => {
+          this.#dispatchRecovery = undefined;
+          if (!this.#dispatchReservationsScanned) this.#scheduleDispatchRecovery();
+        });
+      await this.#dispatchRecovery;
+    }
+    if (!this.#dispatchRecovered) return;
+    this.#requestDrain();
+    await this.#drain;
+  }
+
+  #scheduleDispatchRecovery(): void {
+    if (this.#dispatchClosed || this.#workers.isReady?.() === false || this.#dispatchRecoveryTimer)
+      return;
+    this.#dispatchRecoveryTimer = setTimeout(() => {
+      this.#dispatchRecoveryTimer = undefined;
+      void this.recoverBoardDispatches();
+    }, this.#dispatchRecoveryBackoff);
+    this.#dispatchRecoveryTimer.unref();
+    this.#dispatchRecoveryBackoff = Math.min(
+      this.#dispatchRecoveryBackoff * 2,
+      DISPATCH_RECOVERY_RETRY_MAX_MS,
+    );
+  }
+
+  #requestDrain(): void {
+    if (this.#dispatchClosed) return;
+    this.#drainRequested = true;
+    if (!this.#dispatchRecovered || this.#workers.isReady?.() === false || this.#drain) return;
+    this.#drain = Promise.resolve()
+      .then(async () => {
+        while (
+          this.#drainRequested &&
+          !this.#dispatchClosed &&
+          this.#workers.isReady?.() !== false
+        ) {
+          this.#drainRequested = false;
+          await drainBoardDispatches(this.boardCalls);
+        }
+      })
+      .catch(() => {
+        console.error("The engine could not drain Worker reservations.");
+      })
+      .finally(() => {
+        this.#drain = undefined;
+        if (this.#drainRequested && !this.#dispatchClosed) this.#requestDrain();
+      });
+  }
+
+  preparePostMentions(
+    project: ProjectRow,
+    issue: IssueRow,
+    directive: string,
+    commentId: string | null,
+    meta: ChangeMeta,
+    delegate?: { workerId: string; call: ReturnType<typeof prepareWorkerCall> },
+  ) {
+    return preparePostMentions(
+      {
+        board: this.board,
+        log: this.log,
+        assignments: this.assignments,
+        modelAvailable: (name) => this.connector.isAvailable(name),
+        ids: this.ids,
+        workers: this.#workers,
+        resumeWorker: this.#resumeWorker,
+        dispatchCanSend: this.#dispatchCanSend,
+      },
+      project,
+      issue,
+      directive,
+      commentId,
+      meta,
+      delegate,
+    );
+  }
+
+  prepareIssueDelegate(
+    issue: IssueRow,
+    delegateId: string,
+    meta: ChangeMeta,
+    persistQueued = false,
+  ) {
     const project = this.requireMember(issue.projectId, meta.actor.id);
     const worker = this.board.getActor(delegateId);
     if (worker?.kind !== "worker") throw notFound("The worker");
@@ -300,9 +551,11 @@ export class Engine {
         board: this.board,
         log: this.log,
         assignments: this.assignments,
+        modelAvailable: (name) => this.connector.isAvailable(name),
         ids: this.ids,
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
+        dispatchCanSend: this.#dispatchCanSend,
       },
       project,
       issue,
@@ -310,6 +563,8 @@ export class Engine {
       meta,
       "delegate",
       worker.id,
+      null,
+      persistQueued,
     );
   }
 
@@ -463,13 +718,47 @@ export class Engine {
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */
-  answerDecision(decisionId: string, personId: string, chosen: number): MessageEnvelope {
+  answerDecision(
+    decisionId: string,
+    personId: string,
+    chosen: number,
+    idempotencyKey?: string,
+  ): MessageEnvelope {
     // The read, the check and the write share one transaction, and the write
     // only answers a card that is still open.
     return this.log.transaction(() => {
       const card = this.board.getDecision(decisionId);
       if (card === undefined) throw notFound(`Decision ${decisionId}`);
       const thread = this.threadFor(card.threadId, personId);
+      const scope = `decision.answer:${card.id}`;
+      const hash = createHash("sha256").update(String(chosen)).digest("hex");
+      if (idempotencyKey !== undefined) {
+        const earlier = this.board.findIdempotent(personId, scope, idempotencyKey);
+        if (earlier !== undefined) {
+          if (earlier.inputHash !== hash) {
+            throw new ToolFailure(
+              "conflict",
+              "This idempotency key was used with a different decision choice.",
+            );
+          }
+          const id = earlier.result.messageId;
+          const saved = typeof id === "string" ? this.log.get(id)?.line : undefined;
+          const result = MessageEnvelope.safeParse(saved?.payload);
+          if (
+            !result.success ||
+            result.data.kind !== "decision.answer" ||
+            result.data.body.decisionId !== card.id ||
+            result.data.body.chosen !== chosen ||
+            result.data.from.kind !== "human" ||
+            result.data.from.id !== personId ||
+            result.data.threadId !== thread.id ||
+            result.data.projectId !== thread.projectId
+          ) {
+            throw new ToolFailure("upstream", "The saved decision response is unavailable.");
+          }
+          return result.data;
+        }
+      }
       const check = checkDecisionAnswer(decisionRecord(card), { chosen, trust: "principal" });
       if (!check.ok) throw ToolFailure.fromDenial(check);
       this.#requireAvailableTurn(thread.projectId, "orchestrator");
@@ -489,6 +778,11 @@ export class Engine {
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");
+      if (idempotencyKey !== undefined) {
+        this.board.saveIdempotent(personId, scope, idempotencyKey, hash, {
+          messageId: envelope.id,
+        });
+      }
       return envelope;
     });
   }
@@ -498,10 +792,26 @@ export class Engine {
     await this.#recovery;
     await this.scheduler.idle();
     await Promise.all(this.#cleanup);
+    while (this.#drain) await this.#drain;
   }
 
   close(): void {
     this.#detach();
-    this.database.sqlite.close();
+    this.#dispatchRecoveryAbort.abort();
+    clearTimeout(this.#dispatchRecoveryTimer);
+    this.#dispatchRecoveryTimer = undefined;
+    this.database.close();
   }
+}
+
+function changesDrainReadiness(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || !("to" in value)) return false;
+  return (
+    value.to === "complete" ||
+    value.to === "error" ||
+    value.to === "canceled" ||
+    ("from" in value &&
+      value.from === "pending" &&
+      (value.to === "active" || value.to === "awaitingInput"))
+  );
 }

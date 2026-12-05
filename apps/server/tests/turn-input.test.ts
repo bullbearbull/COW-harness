@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { ManualClock } from "../src/clock.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
-import { scriptedModel, setup } from "./helpers.js";
+import { coordinatorCall, scriptedModel, setup } from "./helpers.js";
 
 const fixtureToken = `ghp_${"a".repeat(36)}`;
 const fixtureCredential = "local-low";
@@ -50,6 +50,183 @@ describe("recorded model inputs", () => {
     expect(a.json).not.toMatch(/test-user|local-low|signature|tiny|Basic|ghp_|%67%68/);
   });
 
+  it("masks low-entropy credentials selected by key and all unquoted cookie pairs", () => {
+    const keys = [
+      "aUtH-token",
+      "session.id",
+      "PASS_WD",
+      "private.Key",
+      "api KEY",
+      "bearerValue",
+      "CredentialX",
+    ];
+    const input = Object.fromEntries(keys.map((key, i) => [key, { opaque: `tiny-${i}` }]));
+    const result = turnInputSnapshot(
+      {
+        input,
+        messages: [
+          "Cookie: first=one; second=two\r\nAllowed line",
+          "Set-Cookie: a=foo; another=bar; Secure",
+        ],
+      },
+      identity,
+    );
+    expect(JSON.parse(result.json)).toEqual({
+      input: Object.fromEntries(keys.map((key) => [key, "<SECRET>"])),
+      messages: ["<SECRET>\r\nAllowed line", "<SECRET>"],
+    });
+  });
+
+  it("records no orphan on save failure, warns, and leaves the model call intact", async () => {
+    const { model } = scriptedModel([{ text: "Still ran" }]);
+    const s = setup({ models: { coordinator: { model }, orchestrator: { model } } });
+    try {
+      s.engine.database.sqlite.exec(`
+        CREATE TRIGGER fail_snapshot BEFORE INSERT ON model_turn_input
+        BEGIN SELECT RAISE(ABORT, 'private fixture failure'); END;
+      `);
+      const chat = s.engine.postChat(s.projectId, s.ownerId, "Continue on failure.");
+      await s.engine.idle();
+      expect(model.doGenerateCalls).toHaveLength(1);
+      const events = s.engine.log
+        .list({ types: ["model.turn", "model.input_snapshot_warning"] })
+        .map(({ line }) => line)
+        .filter((line) => line.causedBy === chat.id);
+      expect(events.map((line) => line.type)).toEqual([
+        "model.input_snapshot_warning",
+        "model.turn",
+      ]);
+      expect(events[0]?.payload).toEqual({});
+      expect(events[1]?.payload).toMatchObject({ text: "Still ran" });
+      expect(events[1]?.payload).not.toHaveProperty("inputSha");
+      expect(s.engine.database.sqlite.prepare("SELECT * FROM model_turn_input").all()).toEqual([]);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("rolls back an inserted snapshot when its referring event fails", () => {
+    const s = setup();
+    try {
+      s.engine.database.sqlite.exec(`
+        CREATE TRIGGER fail_referring_turn BEFORE INSERT ON event
+        WHEN NEW.type = 'model.turn' AND json_extract(NEW.payload, '$.inputSha') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;
+      `);
+      const project = s.engine.board.getProject(s.projectId);
+      if (project === undefined) throw new Error("missing fixture project");
+      const snapshot = turnInputSnapshot({ fixture: "saved only with the event" }, identity);
+      const event = s.engine.log.appendModelTurn(
+        {
+          projectId: s.projectId,
+          threadId: null,
+          actor: { kind: "coordinator", id: project.coordinatorId },
+          trust: "relay",
+          payload: {},
+        },
+        snapshot,
+      );
+      expect(event.payload).not.toHaveProperty("inputSha");
+      expect(s.engine.log.getModelTurnInput(snapshot.sha)).toBeUndefined();
+      expect(s.engine.log.list({ types: ["model.input_snapshot_warning"] })).toHaveLength(1);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("does not store a canceled call; masks capture failures and keeps later calls working", async () => {
+    const { model } = scriptedModel([{ text: "Completed" }]);
+    const controller = new AbortController();
+    const connector = new ModelConnector(
+      {
+        fixture: {
+          model,
+          maskCredential: (text) => {
+            if (text === "capture-failure") throw new Error("private fixture failure");
+            return text;
+          },
+        },
+      },
+      new ManualClock(0),
+    );
+    const s = setup();
+    try {
+      const chat = s.engine.postChat(s.projectId, s.ownerId, "Setup.");
+      await s.engine.idle();
+      const call = coordinatorCall(s, chat.id);
+      const total = () =>
+        s.engine.database.sqlite.prepare("SELECT count(*) FROM model_turn_input").pluck().get();
+      const count = total();
+      await connector.run({
+        role: "coordinator",
+        model: "fixture",
+        effort: null,
+        system: "capture-failure",
+        prompt: "Fixture",
+        tools: {},
+        maxSteps: 1,
+        captureInput: true,
+        record: (entry, snapshot, failed) => {
+          expect(failed).toBe(true);
+          expect(snapshot).toBeUndefined();
+          s.engine.log.appendModelTurn(
+            {
+              projectId: s.projectId,
+              threadId: null,
+              actor: call.agent,
+              trust: "relay",
+              payload: { ...entry },
+            },
+            snapshot,
+            failed,
+          );
+        },
+      });
+      expect(total()).toBe(count);
+      const { model: aborted } = scriptedModel([]);
+      aborted.doGenerate = async () => {
+        controller.abort();
+        throw new DOMException("Canceled", "AbortError");
+      };
+      const canceledConnector = new ModelConnector(
+        { fixture: { model: aborted } },
+        new ManualClock(0),
+      );
+      await expect(
+        canceledConnector.run({
+          role: "coordinator",
+          model: "fixture",
+          effort: null,
+          system: "Preview",
+          prompt: "Canceled",
+          tools: {},
+          maxSteps: 1,
+          captureInput: true,
+          signal: controller.signal,
+          workerGenerate: (options) =>
+            generateText({ ...options, maxRetries: 0, abortSignal: controller.signal }),
+          record: (entry, snapshot, failed) => {
+            expect(snapshot).toBeUndefined();
+            s.engine.log.appendModelTurn(
+              {
+                projectId: s.projectId,
+                threadId: null,
+                actor: call.agent,
+                trust: "relay",
+                payload: { ...entry },
+              },
+              snapshot,
+              failed,
+            );
+          },
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(total()).toBe(count);
+    } finally {
+      s.engine.close();
+    }
+  });
+
   it("records actual prepared messages, system and tool schemas without transport data", async () => {
     const { model } = scriptedModel([
       { calls: [{ name: "echo", input: { value: fixtureToken } }] },
@@ -67,7 +244,7 @@ describe("recorded model inputs", () => {
     );
     const s = setup();
     const inputs: string[] = [];
-    const records: ModelRecord[] = [];
+    const records: (ModelRecord & { inputSha?: string })[] = [];
     try {
       await connector.run({
         role: "orchestrator",
@@ -99,11 +276,23 @@ describe("recorded model inputs", () => {
               ],
             }),
           }),
-        storeInput: (input) => {
-          s.engine.log.storeModelTurnInput(input);
-          inputs.push(input.json);
+        captureInput: true,
+        record: (record, input) => {
+          if (input !== undefined) inputs.push(input.json);
+          records.push({ ...record, ...(input === undefined ? {} : { inputSha: input.sha }) });
+          const project = s.engine.board.getProject(s.projectId);
+          if (project === undefined) throw new Error("fixture project missing");
+          s.engine.log.appendModelTurn(
+            {
+              projectId: s.projectId,
+              threadId: null,
+              actor: { kind: "coordinator", id: project.coordinatorId },
+              trust: "relay",
+              payload: { ...record },
+            },
+            input,
+          );
         },
-        record: (record) => records.push(record),
       });
       const hashes = records.map((record) => record.inputSha);
       expect(hashes).toHaveLength(2);
@@ -154,8 +343,16 @@ describe("recorded model inputs", () => {
         s.engine.database.sqlite
           .prepare("SELECT count(*) AS n FROM model_turn_input WHERE sha = ?")
           .get(sha);
-      s.engine.log.storeModelTurnInput(turnInputSnapshot(snapshot ?? {}, identity));
-      s.engine.log.storeModelTurnInput({ sha, json: '{"cannot":"replace"}' });
+      const actor = coordinatorCall(s, posted.id).agent;
+      const inProject = {
+        projectId: s.projectId,
+        threadId: null,
+        actor,
+        trust: "relay" as const,
+        payload: {},
+      };
+      s.engine.log.appendModelTurn(inProject, turnInputSnapshot(snapshot ?? {}, identity));
+      s.engine.log.appendModelTurn(inProject, { sha, json: '{"cannot":"replace"}' });
       expect(rowCount()).toEqual({ n: 1 });
       s.engine.postChat(s.projectId, s.ownerId, "Entirely different board state.");
       await s.engine.idle();

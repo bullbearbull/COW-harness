@@ -59,11 +59,21 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import {
+  cancelUnstartedWorker,
+  isReadStopPending,
+  type LegacyWriteWorkspaceAbsent,
+} from "../workers/unstarted.js";
+import { preparePostMentions, runBoardPost } from "./board-post.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
-import { prepareWorkerCall, type WorkerResume } from "./worker-dispatch.js";
+import {
+  assertStoredWorkerModel,
+  prepareWorkerCall,
+  type WorkerResume,
+} from "./worker-dispatch.js";
 
 const UNKNOWN_EFFECT = "The first attempt's result is unknown. Reconcile it before retrying.";
 
@@ -85,12 +95,16 @@ export interface HandlerDeps {
   board: Board;
   messages: Messages;
   assignments: ModelAssignments;
+  modelAvailable: (model: string) => boolean;
   ids: IdGenerator;
   /** The engine's own actor; `thread.open` is addressed to it (03 §7). */
   systemActorId: string;
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
+  dispatchCanSend?: () => boolean;
+  dispatchBootId?: string;
   workerReady?: ((issueId: string) => Promise<void>) | undefined;
+  legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent | undefined;
   repo: RepoHost;
   external?: ExternalMessenger | undefined;
 }
@@ -155,6 +169,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       );
     }
     return row;
+  }
+
+  function ownSession(sessionId: string, call: ToolCall) {
+    ownThread(call);
+    const session = board.getSession(sessionId);
+    if (session === undefined) throw notFound("The Worker session");
+    ownIssue(session.issueId, call);
+    return session;
   }
 
   function ownDecision(decisionId: string, call: ToolCall): DecisionRow {
@@ -463,73 +485,134 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         return { messageId: envelope.id };
       }),
 
-    issue_save: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
-        const row = project(call);
-        if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
-          throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
-        }
-        if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
-          throw notFound(`Person ${input.assigneeId}`);
-        }
-        if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
-          throw notFound(`Worker ${input.delegateId}`);
-        }
-        if (input.parentId !== undefined) issueInProject(input.parentId, call);
+    issue_save: async (input, call) => {
+      const thread = ownThread(call);
+      const row = project(call);
+      if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
+        throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
+      }
+      if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
+        throw notFound(`Person ${input.assigneeId}`);
+      }
+      if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
+        throw notFound(`Worker ${input.delegateId}`);
+      }
+      if (input.parentId !== undefined) issueInProject(input.parentId, call);
 
-        if (input.id === undefined) {
-          const created = board.createIssue(
-            {
-              projectId: row.id,
-              title: input.title ?? "",
-              description: input.description,
-              statusId: input.statusId,
-              priority: input.priority,
-              assigneeId: input.assigneeId,
-              delegateId: input.delegateId,
-              parentId: input.parentId,
-              threadId: thread.id,
-              spec: input.spec,
+      if (input.id === undefined) {
+        const changeMeta = meta(call);
+        const { idempotencyKey, ...payload } = input;
+        return runBoardPost(
+          deps,
+          {
+            actorId: call.agent.id,
+            scope: `tool.issue.create:${row.id}:${thread.id}`,
+            key: idempotencyKey,
+            input: payload,
+            replayLegacy: (data) => {
+              const created = typeof data.id === "string" ? board.getIssue(data.id) : undefined;
+              return created?.projectId === row.id && created.threadId === thread.id;
             },
-            meta(call),
-          );
-          return issueView(created, row.key);
-        }
-
-        const existing = ownIssue(input.id, call);
-        if (input.parentId === existing.id) {
-          throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
-        }
-        const patch: IssuePatch = {
-          title: input.title,
-          description: input.description,
-          statusId: input.statusId,
-          priority: input.priority,
-          assigneeId: input.assigneeId,
-          delegateId: input.delegateId,
-          parentId: input.parentId,
-          ...(input.spec === undefined ? {} : { spec: { ...input.spec } }),
-        };
-        return issueView(board.updateIssue(existing.id, patch, meta(call)), row.key);
-      }),
-
-    comment_save: (input, call) =>
-      log.transaction(() => {
-        ownThread(call);
-        const issue = ownIssue(input.issueId, call);
-        if (
-          input.parentId !== undefined &&
-          board.getComment(input.parentId)?.issueId !== issue.id
-        ) {
-          throw notFound(`Comment ${input.parentId}`);
-        }
-        const comment = board.addComment(
-          { issueId: issue.id, body: input.body, parentId: input.parentId },
-          meta(call),
+          },
+          () => {
+            const created = board.createIssue(
+              {
+                projectId: row.id,
+                title: input.title ?? "",
+                description: input.description,
+                statusId: input.statusId,
+                priority: input.priority,
+                assigneeId: input.assigneeId,
+                delegateId: input.delegateId,
+                parentId: input.parentId,
+                threadId: thread.id,
+                spec: input.spec,
+              },
+              changeMeta,
+            );
+            const mentions = preparePostMentions(
+              deps,
+              row,
+              created,
+              created.description,
+              null,
+              changeMeta,
+            );
+            return {
+              postId: mentions.postId,
+              provisional: {
+                ...issueView(board.getIssue(created.id) ?? created, row.key),
+                ...(mentions.provisional.length === 0
+                  ? {}
+                  : { mentionDispatches: mentions.provisional }),
+              },
+            };
+          },
         );
-        return { commentId: comment.id };
-      }),
+      }
+
+      const existing = ownIssue(input.id, call);
+      if (input.parentId === existing.id) {
+        throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
+      }
+      const patch: IssuePatch = {
+        title: input.title,
+        description: input.description,
+        statusId: input.statusId,
+        priority: input.priority,
+        assigneeId: input.assigneeId,
+        delegateId: input.delegateId,
+        parentId: input.parentId,
+        ...(input.spec === undefined ? {} : { spec: { ...input.spec } }),
+      };
+      return issueView(board.updateIssue(existing.id, patch, meta(call)), row.key);
+    },
+
+    comment_save: async (input, call) => {
+      ownThread(call);
+      const issue = ownIssue(input.issueId, call);
+      const row = project(call);
+      const changeMeta = meta(call);
+      const { idempotencyKey, ...payload } = input;
+      return runBoardPost(
+        deps,
+        {
+          actorId: call.agent.id,
+          scope: `tool.comment.create:${issue.id}`,
+          key: idempotencyKey,
+          input: payload,
+        },
+        () => {
+          if (
+            input.parentId !== undefined &&
+            board.getComment(input.parentId)?.issueId !== issue.id
+          ) {
+            throw notFound(`Comment ${input.parentId}`);
+          }
+          const comment = board.addComment(
+            { issueId: issue.id, body: input.body, parentId: input.parentId },
+            changeMeta,
+          );
+          const mentions = preparePostMentions(
+            deps,
+            row,
+            issue,
+            comment.body,
+            comment.id,
+            changeMeta,
+          );
+          return {
+            postId: mentions.postId,
+            provisional: {
+              commentId: comment.id,
+              ...(mentions.provisional.length === 0
+                ? {}
+                : { mentionDispatches: mentions.provisional }),
+            },
+          };
+        },
+      );
+    },
 
     decision_request: (input, call) =>
       log.transaction(() => {
@@ -786,9 +869,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const limit = spec.limits.maxConcurrent;
         const detail = worker.disabled
           ? "The role is disabled."
-          : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
-            ? `All ${limit} session slots are in use; a new call waits for one to end.`
-            : undefined;
+          : !deps.modelAvailable(assignment.model)
+            ? "The selected Worker model is unavailable."
+            : board.countSessions(worker.id, OPEN_SESSION_STATES) >= limit
+              ? `All ${limit} session slots are in use; a new call waits for one to end.`
+              : undefined;
         roles.push({
           role,
           displayName: spec.displayName,
@@ -815,7 +900,91 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         input,
         meta(call),
         "worker_call",
-      )();
+      ).run();
+    },
+
+    worker_prompt: async (input, call) => {
+      const initial = ownSession(input.sessionId, call);
+      await deps.workerReady?.(initial.issueId);
+      const session = ownSession(input.sessionId, call);
+      if (isReadStopPending(log, call.projectId, session.id)) {
+        throw new ToolFailure(
+          "conflict",
+          "The interrupted read Worker is waiting for runner cleanup.",
+        );
+      }
+      if (input.text.trim() === "")
+        throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
+      if (!OPEN_SESSION_STATES.some((state) => state === session.state)) {
+        throw new ToolFailure("conflict", "The Worker session is closed.");
+      }
+      assertStoredWorkerModel(session, deps.modelAvailable);
+      await deps.workers.prompt(session.id, input.text);
+      return { sessionId: session.id };
+    },
+
+    worker_cancel: async (input, call) => {
+      let session = ownSession(input.sessionId, call);
+      await deps.workerReady?.(session.issueId);
+      session = ownSession(input.sessionId, call);
+      if (isReadStopPending(log, call.projectId, session.id)) {
+        throw new ToolFailure(
+          "conflict",
+          "The interrupted read Worker is waiting for runner cleanup.",
+        );
+      }
+      if (session.state === "canceled") return { sessionId: session.id, state: session.state };
+      if (deps.workers.cancel !== undefined) {
+        await deps.workers.cancel(session.id, input.reason);
+      } else if (
+        !(await cancelUnstartedWorker(
+          board,
+          log,
+          session,
+          {
+            ...meta(call),
+            projectId: call.projectId,
+          },
+          deps.legacyWriteWorkspaceAbsent,
+          true,
+        ))
+      ) {
+        throw new ToolFailure(
+          "upstream",
+          "The Worker runner could not verify this session can be canceled.",
+        );
+      }
+      return { sessionId: session.id, state: board.getSession(session.id)?.state ?? session.state };
+    },
+
+    checks_run: async (input, call) => {
+      ownThread(call);
+      const row = project(call);
+      const repo = projectRepo(row, input.repo);
+      if (deps.workers.checks === undefined) {
+        throw new ToolFailure("upstream", "The Worker runner does not support on-demand checks.");
+      }
+      const config = projectSettings(row);
+      if (config.checkProfile !== input.profile) {
+        throw new ToolFailure("forbidden", "The check profile is not configured for this project.");
+      }
+      const issue = board.issueOfBranch(input.ref);
+      if (
+        input.ref !== (config.baseBranch ?? "main") &&
+        (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
+      ) {
+        throw new ToolFailure(
+          "forbidden",
+          "The ref is not the project base or a branch owned by this thread.",
+        );
+      }
+      const checked = await deps.workers.checks({ repo, ref: input.ref, profile: input.profile });
+      return {
+        checks: checked.checks.map(({ exitCode, outputTail }) => ({
+          exitCode,
+          outputTail: maskValue(outputTail).slice(-4000),
+        })),
+      };
     },
 
     repo_branch_verify: async (input, call) => {
@@ -908,7 +1077,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const row = project(call);
       const repo = projectRepo(row, input.repo);
-      ownIssue(input.issueId, call);
+      const startingIssue = ownIssue(input.issueId, call);
+      const firstBasis = board.issueStatusRevision(startingIssue);
+      const startingLink = board.pullLink(startingIssue.id, repo, input.pr);
       const status = await hostCall(() => deps.repo.pullRequestStatus(repo, input.pr));
       assertProjectBase(row, status.baseRef);
       const change = { ...meta(call), projectId: row.id };
@@ -920,6 +1091,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             "Only the pull request for the issue's paired branch may close it.",
           );
         }
+        const previous = board.pullLink(issue.id, repo, input.pr);
         const linked = board.linkPull(
           {
             issueId: issue.id,
@@ -932,7 +1104,15 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           },
           change,
         );
-        updateLinkedIssue(board, issue, status, input.relation, change);
+        updateLinkedIssue(
+          board,
+          issue,
+          linked,
+          previous,
+          firstBasis,
+          change,
+          startingLink === undefined,
+        );
         return linked;
       });
     },
@@ -949,11 +1129,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           const issue = board.getIssue(link.issueId);
           if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
             continue;
-          if (link.headSha !== status.headSha || link.state !== status.state) {
-            board.linkPull({ ...link, state: status.state, headSha: status.headSha }, change);
-          }
+          if (link.headSha === status.headSha && link.state === status.state) continue;
+          const updated = board.linkPull(
+            { ...link, state: status.state, headSha: status.headSha },
+            change,
+          );
           if (link.relation !== "closes" || pairedPullHead(deps.repo, repo, issue, status)) {
-            updateLinkedIssue(board, issue, status, link.relation, change);
+            updateLinkedIssue(board, issue, updated, link, undefined, change);
           }
         }
       });
