@@ -85,6 +85,7 @@ export interface RepositoryIdentity {
 export type BranchProtectionStatus =
   | {
       status: "protected" | "unprotected";
+      branch: string;
       /** Null means existing read permissions cannot attest that particular rule. */
       pullRequestRequired: boolean | null;
       forcePushBlocked: boolean | null;
@@ -93,7 +94,12 @@ export type BranchProtectionStatus =
     }
   | {
       status: "unknown";
-      reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
+      reason:
+        | "access_unavailable"
+        | "host_unavailable"
+        | "unsupported"
+        | "incomplete"
+        | "default_branch_changed";
     };
 
 export interface RepoHost {

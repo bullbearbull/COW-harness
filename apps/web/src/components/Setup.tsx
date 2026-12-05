@@ -37,9 +37,11 @@ export function RepositoryProtectionNotice({
   setup: SetupStatus | null;
 }) {
   const repo = setup?.repositoryProtectionAvailable ? setup.repository?.repo : undefined;
-  const [summary, setSummary] = useState<{ repo: string; protection: RepositoryProtection } | null>(
-    null,
-  );
+  const [summary, setSummary] = useState<{
+    repo: string;
+    protection: RepositoryProtection;
+    checkedAt?: string;
+  } | null>(null);
   useEffect(() => {
     if (repo === undefined) return;
     const controller = new AbortController();
@@ -56,22 +58,45 @@ export function RepositoryProtectionNotice({
   }, [api, repo]);
 
   if (repo === undefined || summary?.repo !== repo) return null;
-  const { protection } = summary;
+  const { protection, checkedAt } = summary;
+  const timestamp =
+    typeof checkedAt === "string" && Number.isFinite(Date.parse(checkedAt))
+      ? new Date(checkedAt).toISOString()
+      : undefined;
+  const when =
+    timestamp === undefined ? null : (
+      <>
+        {" "}
+        Last checked:{" "}
+        <time dateTime={timestamp}>{timestamp.slice(0, 19).replace("T", " ")} UTC</time>.
+      </>
+    );
   if (protection.status === "unknown")
     return (
       <p role="note">
-        Default branch visible rules: Could not verify. Bypass exceptions are unknown.
+        Default branch visible rules: Could not verify.
+        {protection.reason === "default_branch_changed" &&
+          " The default branch changed during the check."}
+        {" Bypass exceptions are unknown."}
+        {when}
       </p>
     );
   return (
     <p role="note">
-      Default branch visible rules:{" "}
-      {protection.status === "protected" ? "Protection reported" : "No protection reported"}.
+      Default branch visible rules
+      {protection.branch && (
+        <>
+          {" "}
+          (<bdi>{protection.branch}</bdi>)
+        </>
+      )}
+      : {protection.status === "protected" ? "Protection reported" : "No protection reported"}.
       {protection.pullRequestRequired === true && " A pull request rule is visible."}
       {protection.forcePushBlocked === true && " A force-push restriction is visible."}
       {protection.bypassVisibility === "exceptions_visible"
         ? " Bypass exceptions are visible."
         : " Bypass exceptions are unknown."}
+      {when}
     </p>
   );
 }

@@ -56,7 +56,11 @@ function fake(setup: SetupStatus, protection?: () => Promise<RepositoryProtectio
     const path = String(input);
     if (path === STATUS_API) return Response.json(data);
     if (path === PROTECTION_API && protection && data.repository)
-      return Response.json({ repo: data.repository.repo, protection: await protection() });
+      return Response.json({
+        repo: data.repository.repo,
+        protection: await protection(),
+        checkedAt: "2026-12-05T08:09:10.000Z",
+      });
     if (path === `${PROJECT_API}/setup/owner`) {
       const owner = JSON.parse(String(init?.body)) as SetupStatus["owner"];
       update({ owner: true }, { owner });
@@ -452,6 +456,7 @@ it.each([
   [
     {
       status: "protected",
+      branch: "actual/default",
       pullRequestRequired: true,
       forcePushBlocked: true,
       bypassVisibility: "exceptions_visible",
@@ -461,6 +466,7 @@ it.each([
   [
     {
       status: "unprotected",
+      branch: "actual/default",
       pullRequestRequired: false,
       forcePushBlocked: false,
       bypassVisibility: "unknown",
@@ -470,6 +476,10 @@ it.each([
   [
     { status: "unknown", reason: "access_unavailable" },
     /Could not verify\. Bypass exceptions are unknown\./,
+  ],
+  [
+    { status: "unknown", reason: "default_branch_changed" },
+    /Could not verify\. The default branch changed during the check\. Bypass exceptions are unknown\./,
   ],
 ] as const)(
   "describes visible rules and bypass evidence without claiming enforcement (%j)",
@@ -481,7 +491,12 @@ it.each([
     render(<App fetchImpl={mock.fetchImpl} />);
     const notice = await screen.findByText(expected);
     expect(notice.textContent).toMatch(/Default branch visible rules/);
+    if ("branch" in repositoryProtection)
+      expect(notice.textContent).toContain(`(${repositoryProtection.branch})`);
     expect(notice.textContent).not.toMatch(/required|are blocked|not protected/i);
+    const checked = notice.querySelector("time");
+    expect(checked?.getAttribute("datetime")).toBe("2026-12-05T08:09:10.000Z");
+    expect(checked?.textContent).toBe("2026-12-05 08:09:10 UTC");
     expect(screen.queryByText("First-run setup")).toBeNull();
   },
 );

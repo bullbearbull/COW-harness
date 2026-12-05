@@ -107,7 +107,7 @@ export class ApiClient {
 
   repositoryProtection(
     signal?: AbortSignal,
-  ): Promise<{ repo: string; protection: RepositoryProtection }> {
+  ): Promise<{ repo: string; protection: RepositoryProtection; checkedAt?: string }> {
     return this.request(this.projectEndpoint("/setup/repository-protection"), undefined, signal);
   }
 
