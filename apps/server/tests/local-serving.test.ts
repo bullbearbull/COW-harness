@@ -44,7 +44,19 @@ function model(
   });
   const catalog = modelCatalog(
     { active: config },
-    { env: options.key === undefined ? {} : { [KEY_ENV]: options.key }, fetch: request },
+    {
+      env: {
+        ...(options.key === undefined ? {} : { [KEY_ENV]: options.key }),
+        ...(options.baseURL === undefined
+          ? {}
+          : {
+              COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+                [KEY_ENV]: [new URL(options.baseURL).origin],
+              }),
+            }),
+      },
+      fetch: request,
+    },
   );
   const active = catalog.active;
   if (active === undefined) throw new Error("Missing test model.");

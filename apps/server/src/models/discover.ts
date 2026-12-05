@@ -1,13 +1,12 @@
 import process from "node:process";
 import { z } from "zod";
 import { ToolFailure } from "../tools/errors.js";
+import { getAdapter, type ProviderAdapter, providerBaseURL } from "./adapters.js";
 import {
-  getAdapter,
-  KEY_TRANSPORT_ERROR,
-  type ProviderAdapter,
-  permitsProviderKey,
-  providerBaseURL,
-} from "./adapters.js";
+  CredentialOriginError,
+  readCredentialOrigins,
+  requireCredentialOrigin,
+} from "./credential-origins.js";
 import {
   type CredentialEnvironment,
   credentialEnvError,
@@ -52,16 +51,6 @@ function discoveryKey(
       );
     }
   }
-  // A server-wide default credential belongs to the preset's official origin.
-  // A caller that deliberately chooses another origin must supply its own key.
-  if (
-    apiKey === undefined &&
-    apiKeyEnv === undefined &&
-    adapter.apiKeyEnv !== undefined &&
-    base.origin !== providerBaseURL(adapter.defaultBaseURL)?.origin
-  ) {
-    throw new ToolFailure("forbidden", "An explicit provider key is required for this API origin.");
-  }
   const keyEnv = apiKeyEnv ?? adapter.apiKeyEnv;
   if (keyEnv !== undefined) {
     if (isPlanCredentialEnv(keyEnv))
@@ -72,12 +61,18 @@ function discoveryKey(
     const error = credentialEnvError(keyEnv);
     if (error !== undefined) throw new ToolFailure("invalid_input", error);
   }
+  const usesEnvironment = apiKeyEnv !== undefined || apiKey === undefined;
+  if (keyEnv !== undefined || apiKey !== undefined)
+    requireCredentialOrigin(
+      base,
+      adapter,
+      adapter.local,
+      usesEnvironment ? keyEnv : undefined,
+      readCredentialOrigins(env),
+    );
   // Explicit environment credentials cannot silently fall back to a supplied
   // raw key or to unauthenticated discovery.
-  const key =
-    apiKeyEnv !== undefined || apiKey === undefined
-      ? readModelKey(keyEnv, env)
-      : apiKey.trim() || undefined;
+  const key = usesEnvironment ? readModelKey(keyEnv, env) : apiKey.trim() || undefined;
   if ((!adapter.local || keyEnv !== undefined || apiKey !== undefined) && key === undefined) {
     throw new ToolFailure("forbidden", MISSING_PROVIDER_KEY);
   }
@@ -113,11 +108,21 @@ export async function discoverModels(
   if (adapter.modelsPath === null)
     throw new ToolFailure("invalid_input", "This preset has no documented model list endpoint.");
 
-  const key = discoveryKey(adapter, baseURL, base, options);
+  let key: string | undefined;
+  try {
+    key = discoveryKey(adapter, baseURL, base, options);
+  } catch (error) {
+    if (error instanceof CredentialOriginError) {
+      // ToolFailure codes are stable for consumers; do not disclose endpoint or key.
+      throw new ToolFailure(
+        error.code === "untrusted_origin" ? "forbidden" : "invalid_input",
+        error.message,
+      );
+    }
+    throw error;
+  }
   const endpoint = URL.parse(`${base.href.replace(/\/$/, "")}${adapter.modelsPath ?? "/models"}`);
   if (endpoint === null) throw unavailable();
-  if (key !== undefined && !permitsProviderKey(endpoint))
-    throw new ToolFailure("invalid_input", KEY_TRANSPORT_ERROR);
 
   try {
     const headers = new Headers({ Accept: "application/json" });

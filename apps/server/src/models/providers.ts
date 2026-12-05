@@ -2,13 +2,13 @@ import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
-import {
-  getAdapter,
-  KEY_TRANSPORT_ERROR,
-  permitsProviderKey,
-  providerBaseURL,
-} from "./adapters.js";
+import { getAdapter, providerBaseURL } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
+import {
+  CredentialOriginError,
+  readCredentialOrigins,
+  requireCredentialOrigin,
+} from "./credential-origins.js";
 import {
   type CredentialEnvironment,
   credentialEnvError,
@@ -118,11 +118,13 @@ export function modelCatalog(
   configs: Record<string, ModelConfig>,
   options: CatalogOptions = {},
 ): ModelCatalog {
-  const enabled = enabledPlanPresets(options.env ?? process.env);
+  const env = options.env ?? process.env;
+  const enabled = enabledPlanPresets(env);
+  const approved = readCredentialOrigins(env);
   return Object.fromEntries(
     Object.entries(configs).map(([name, config]) => [
       name,
-      modelEntry(name, config, options, enabled),
+      modelEntry(name, config, options, enabled, approved),
     ]),
   );
 }
@@ -132,6 +134,7 @@ function modelEntry(
   config: ModelConfig,
   { env = process.env, fetch: customFetch }: CatalogOptions,
   enabled: ReadonlySet<PlanId>,
+  approved: ReturnType<typeof readCredentialOrigins>,
 ): ModelEntry {
   const adapterId = "adapter" in config ? config.adapter : config.provider;
   const adapter = getAdapter(adapterId);
@@ -169,7 +172,7 @@ function modelEntry(
     "provider" in config && config.provider === "anthropic" ? env.ANTHROPIC_BASE_URL : undefined;
   const base = providerBaseURL(config.baseURL ?? legacyBaseURL ?? adapter.defaultBaseURL);
   if (base === undefined) throw new Error(`Model "${name}" needs a valid API baseURL.`);
-  if (keyEnv !== undefined && !permitsProviderKey(base)) throw new Error(KEY_TRANSPORT_ERROR);
+  if (keyEnv !== undefined) requireCredentialOrigin(base, adapter, local, keyEnv, approved);
 
   const apiKey = readModelKey(keyEnv, env);
   if (plan !== undefined && apiKey !== undefined && !acceptsPlanKey(plan, apiKey))
@@ -211,9 +214,9 @@ function modelEntry(
   const providerFetch: typeof fetch = (input, init) => {
     if (apiKey !== undefined) {
       const destination = URL.parse(input instanceof Request ? input.url : input);
-      if (destination === null || !permitsProviderKey(destination)) {
-        throw new Error(KEY_TRANSPORT_ERROR);
-      }
+      if (destination === null || destination.origin !== base.origin)
+        throw new CredentialOriginError("untrusted_origin");
+      requireCredentialOrigin(destination, adapter, local, keyEnv, approved);
     }
     return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
   };

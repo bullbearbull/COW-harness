@@ -153,7 +153,10 @@ describe("manual local model probe", () => {
         const rows = await probeLocalModels(
           { [`local-${credential}`]: config(baseURL, AUTH_ENV) },
           {
-            env: { [AUTH_ENV]: credential },
+            env: {
+              [AUTH_ENV]: credential,
+              COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [AUTH_ENV]: [new URL(baseURL).origin] }),
+            },
             capabilities: true,
           },
         );
@@ -226,7 +229,10 @@ describe("manual local model probe", () => {
         const rows = await probeLocalModels(
           { local: config(baseURL, AUTH_ENV) },
           {
-            env: { [AUTH_ENV]: credential },
+            env: {
+              [AUTH_ENV]: credential,
+              COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [AUTH_ENV]: [new URL(baseURL).origin] }),
+            },
             capabilities: true,
           },
         );
