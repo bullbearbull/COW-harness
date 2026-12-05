@@ -1203,12 +1203,15 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           const issue = ownIssue(input.issueId, call);
           const previous = board.pullLink(issue.id, repo, input.pr);
           const refreshed = observation.refreshed.has(issue.id);
+          const relationEdited = previous?.relation !== input.relation;
           if (
             observation.refreshChanged.has(issue.id) ||
             (refreshed &&
-              (previous === undefined ||
+              (observation.relationEdited.has(issue.id) ||
+                previous === undefined ||
                 previous.url !== status.url ||
                 startingLink === undefined ||
+                previous.relation !== startingLink.relation ||
                 previous.state !== startingLink.state ||
                 previous.headSha !== startingLink.headSha)) ||
             board.linkRemovedAfter(issue, status.url, startedAfter) ||
@@ -1216,6 +1219,22 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
               board.linkRemovedAfter(issue, startingLink.url, startedAfter))
           ) {
             throw new ToolFailure("conflict", "The pull request link changed during the read.");
+          }
+          if (
+            refreshed &&
+            relationEdited &&
+            previous !== undefined &&
+            (status.state !== previous.state || status.headSha !== previous.headSha) &&
+            (status.state === "open" ||
+              previous.state === "open" ||
+              (input.relation === "closes" &&
+                (status.state === "merged" || previous.state === "merged")))
+          ) {
+            throw new ToolFailure(
+              "conflict",
+              "The pull request observation differs from the refreshed state or head. Try again.",
+              true,
+            );
           }
           if (input.relation === "closes" && !pairedPullHead(deps.repo, repo, issue, status)) {
             throw new ToolFailure(
@@ -1246,10 +1265,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             change,
             startingLink === undefined,
           );
-          return linked;
+          return { linked, relationEdited };
         });
-        observation.applied(startingIssue.id);
-        return result;
+        observation.applied(startingIssue.id, result.relationEdited ? "relationEdit" : undefined);
+        return result.linked;
       } finally {
         observation.finish();
       }

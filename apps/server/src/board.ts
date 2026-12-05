@@ -1637,6 +1637,59 @@ export class Board extends BoardData {
     return new Set(matches.map(({ id }) => id));
   }
 
+  recordPullCompletionBlocked(
+    issue: IssueRow,
+    url: string,
+    revision: string,
+    meta: ChangeMeta,
+  ): void {
+    const link = this.findIssueLink(issue.id, url);
+    if (link === undefined) return;
+    const recorded = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(
+        and(
+          eq(t.event.projectId, issue.projectId),
+          eq(t.event.type, "link.completion_blocked"),
+          sql`json_extract(${t.event.payload}, '$.linkId') = ${link.id}`,
+          sql`json_extract(${t.event.payload}, '$.statusRevision') = ${revision}`,
+        ),
+      )
+      .get();
+    if (recorded === undefined)
+      this.#event("link.completion_blocked", issue.projectId, meta, {
+        issueId: issue.id,
+        linkId: link.id,
+        statusRevision: revision,
+        reason: "issue_status_changed",
+      });
+  }
+
+  blockedPullCompletionIds(issue: IssueRow, links: readonly LinkRow[]): Set<string> {
+    const ids = links
+      .filter(
+        ({ relation, externalState }) => relation === "closes" && externalState?.state === "merged",
+      )
+      .map(({ id }) => id);
+    if (ids.length === 0) return new Set();
+    const linkId = sql<string>`json_extract(${t.event.payload}, '$.linkId')`;
+    const rows = this.#db
+      .selectDistinct({ linkId })
+      .from(t.event)
+      .where(
+        and(
+          eq(t.event.projectId, issue.projectId),
+          eq(t.event.type, "link.completion_blocked"),
+          sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+          sql`json_extract(${t.event.payload}, '$.reason') = 'issue_status_changed'`,
+          inArray(linkId, ids),
+        ),
+      )
+      .all();
+    return new Set(rows.map((row) => row.linkId));
+  }
+
   linkPull(
     input: Omit<IssuePullRow, "statusBasis">,
     meta: ChangeMeta & { projectId: string },

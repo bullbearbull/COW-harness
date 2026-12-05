@@ -123,8 +123,6 @@ export function updateLinkedIssue(
   if (expected === undefined) return;
   if (previous === undefined) board.setPullStatusBasis(issue.id, link.repo, link.pr, expected);
   if (previous?.state === link.state && previous.relation === link.relation) return;
-  if (board.issueStatusRevision(issue) !== expected) return;
-
   const current = board.getStatus(issue.projectId, issue.statusId)?.type;
   if (current === "completed" || current === "canceled") return;
   const next =
@@ -138,6 +136,11 @@ export function updateLinkedIssue(
       ? undefined
       : board.statusOfType(issue.projectId, next, issue.teamId ?? undefined)?.id;
   if (id === undefined || id === issue.statusId) return;
+  const revision = board.issueStatusRevision(issue);
+  if (revision !== expected) {
+    if (next === "completed") board.recordPullCompletionBlocked(issue, link.url, revision, meta);
+    return;
+  }
   const changed = board.updateIssue(issue.id, { statusId: id }, meta);
   const nextBasis = board.issueStatusRevision(changed);
   if (link.relation === "closes")
