@@ -93,6 +93,15 @@ database access, and health checks. The runner allows 512 tasks because it
 also needs headroom for concurrent Git and other child processes. Both are
 starting limits, not measured capacity guarantees.
 
+Run the runner under an init process to reap orphaned Git children. Keep
+`init: true` in normal Compose deployments and use `docker run --init`
+when running the container directly. If Node is PID 1, the runner warns once
+and refuses new bundle imports and exports, including seeds and checkpoints,
+with `bundle_init_required`. This also applies after the recovery override
+opens HTTP. After [offline recovery](../docs/design/09-environment.md#쓰기-작업공간-복구),
+remove the recovery override and restart with normal Compose (`init: true`)
+before resuming bundle operations.
+
 A read-only root filesystem and memory/CPU limits are candidates for a
 separate deployment change after runtime testing. Keep the server's
 `/data` writable for SQLite and its sidecar files. Keep
@@ -244,6 +253,9 @@ incompatible database readable.
    rows, and unverifiable journals fail the check. Reconcile those with the
    current runner before retrying; never remove the journal to make the check
    pass. This does not replace verifying that runner-owned processes stopped.
+   After interrupted destination unpack, complete cleanup and recovery with
+   this runner version or later before downgrading. An older runner's empty
+   namespace check does not verify cleanup of destination temporary packs.
 5. Restore the pre-upgrade database backup and matching server image. Do not
    point the previous version at the migrated database.
 6. Before starting the older engine, compare decisions and settled effects in

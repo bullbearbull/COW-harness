@@ -48,6 +48,7 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
+  runtimePid?: number;
   bundleUnpackDeadlines?: { timeoutMs?: number; stopTimeoutMs?: number };
   scheduleBundleExportDeadline?: (expire: () => void) => () => void;
 }
@@ -107,6 +108,7 @@ const statusFor: Record<RunnerErrorCode, number> = {
   upstream: 502,
   absence_unverified: 409,
   cleanup_failed: 502,
+  bundle_init_required: 403,
 };
 const bodyLimit = 2 * 1024 * 1024;
 
@@ -215,7 +217,10 @@ export function createRunnerHandler({
   commandPath,
   scheduleBundleExportDeadline = scheduleExportDeadline,
   bundleUnpackDeadlines,
+  runtimePid = process.pid,
 }: RunnerHandlerOptions): RequestListener {
+  const bundleInitRequired = runtimePid === 1;
+  if (bundleInitRequired) console.warn("Runner startup: bundle_init_required.");
   const bundleStorageReady = workspaces.withBundleStorage(async (root) => {
     await tracker.ready;
     const sweep = await bundleStartupSweep(root, () => tracker.bundleStorageState());
@@ -513,15 +518,12 @@ export function createRunnerHandler({
             (await workspaces.preparationState(scope)) === "present" &&
             (await workspaces.isPreparationDirectoryAbsent(issueId))
           ) {
-            if ((await tracker.terminationState(session, work, generation)) !== "gone")
-              throw new RunnerError("conflict", "The preparation's commands may still be running.");
+            await tracker.requirePreparationTermination(session, work, generation);
             if (await workspaces.recoverRemovedPreparation(scope)) return {};
           }
           // Validate before touching commands, directories or journal state.
           await workspaces.requirePreparationOwner(scope);
-          if ((await tracker.terminationState(session, work, generation)) !== "gone") {
-            throw new RunnerError("conflict", "The preparation's commands may still be running.");
-          }
+          await tracker.requirePreparationTermination(session, work, generation);
           await tracker.requireIdleWorkspaceForCancellation(work);
           invalidatePendingTools(issueId);
           await workspaces.remove(issueId, generation, session);
@@ -661,6 +663,21 @@ export function createRunnerHandler({
         await readBody(req);
         send(res, 200, { ready: tracker.canConfirmRuntimeAbsence() });
         return;
+      }
+      if (
+        full &&
+        bundleInitRequired &&
+        (path === PREPARE_BUNDLE ||
+          path === CHECKPOINT_BUNDLE ||
+          path === IMPORT_BUNDLE ||
+          path === EXPORT_BUNDLE)
+      ) {
+        // Also covers post-recovery HTTP started as PID 1. Refuse before
+        // reading any body, admitting work, or touching bundle storage.
+        throw new RunnerError(
+          "bundle_init_required",
+          "Git bundle operations require an init process.",
+        );
       }
       if (path === PREPARE_BUNDLE || path === CHECKPOINT_BUNDLE) {
         if (!full)

@@ -116,6 +116,7 @@ const errorCodes = new Set<string>([
   "upstream",
   "absence_unverified",
   "cleanup_failed",
+  "bundle_init_required",
 ]);
 
 function record(value: unknown): value is Record<string, unknown> {

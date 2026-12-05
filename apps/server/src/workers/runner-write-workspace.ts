@@ -46,7 +46,13 @@ async function checked<T>(invoke: () => Promise<T>): Promise<T> {
       const { code, retryable } = error.error;
       throw new ToolFailure(
         // Keep runner-only diagnostics out of the public tool protocol.
-        code === "absence_unverified" ? "conflict" : code === "cleanup_failed" ? "upstream" : code,
+        code === "absence_unverified"
+          ? "conflict"
+          : code === "cleanup_failed"
+            ? "upstream"
+            : code === "bundle_init_required"
+              ? "forbidden"
+              : code,
         "The runner could not confirm the scoped workspace operation.",
         retryable,
       );

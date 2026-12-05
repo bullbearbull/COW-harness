@@ -1059,6 +1059,14 @@ export class ProcessTracker {
     }
   }
 
+  async requirePreparationTermination(session: string, worktree: string, generation: string) {
+    const result = await this.terminationResult(session, worktree, generation);
+    if (result.state === "gone") return;
+    if (result.reason === "absence_unverified") throw bundleAbsenceUnverified();
+    if (result.reason === "cleanup_failed") throw bundleCleanupFailed();
+    throw new RunnerError("conflict", "The preparation's commands may still be running.");
+  }
+
   async requireIdleWorkspaceForCancellation(worktree: string) {
     await this.requireReconciledWorkspace(worktree);
     await this.requireStoppedWorkspaceGroups(worktree);

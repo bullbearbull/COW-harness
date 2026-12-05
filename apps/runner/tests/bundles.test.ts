@@ -7,16 +7,19 @@ import { expect, it, vi } from "vitest";
 import { bundleStartupSweep } from "../src/bundle-storage.js";
 import {
   BUNDLE_LIMIT,
+  CHECKPOINT_BUNDLE,
   checkCheckoutBudget,
   checkpointAlias,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   importWorkspaceCheckpoint,
+  PREPARE_BUNDLE,
   prepareWorkspaceBundle,
   privateBundle,
   reserveCheckoutVolume,
   workspaceBundle,
 } from "../src/bundles.js";
+import { CANCEL_PREPARATION } from "../src/generation.js";
 import {
   createRunnerHandler,
   ProcessTracker,
@@ -87,13 +90,91 @@ it("preserves success when temp cleanup fails and removes the remainder on resta
   }
 });
 
+it("warns once at PID 1 and rejects every bundle route before reading an unfinished body", async () => {
+  const { ws, issueId, branch, first, second } = await makeFixture();
+  const tracker = new ProcessTracker();
+  const storage = vi.spyOn(ws, "withBundleStorage");
+  const begin = vi.spyOn(tracker, "beginCommand");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const token = "fixture-bundle-init-token";
+  const readToken = "fixture-bundle-init-read-token";
+  const server = createServer(
+    createRunnerHandler({ workspaces: ws, tracker, token, readToken, runtimePid: 1 }),
+  );
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("Missing listener.");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const unauthenticated = await fetch(`${origin}${IMPORT_BUNDLE}`, { method: "POST" });
+    expect(unauthenticated.status).toBe(401);
+    expect(await unauthenticated.json()).toMatchObject({ error: { code: "forbidden" } });
+    const readOnly = await fetch(`${origin}${IMPORT_BUNDLE}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readToken}` },
+    });
+    expect(readOnly.status).toBe(403);
+    expect(await readOnly.json()).toMatchObject({ error: { code: "forbidden" } });
+    const payload = {
+      error: {
+        code: "bundle_init_required",
+        message: "Git bundle operations require an init process.",
+        retryable: false,
+      },
+    };
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "cow-issue": issueId,
+      "cow-session": "ses_initTest",
+      "cow-branch": encodeURIComponent(branch),
+      "cow-base": first,
+      "cow-head": second,
+      "content-length": "100",
+    };
+    for (const route of [PREPARE_BUNDLE, CHECKPOINT_BUNDLE, IMPORT_BUNDLE, EXPORT_BUNDLE]) {
+      await new Promise<void>((resolve, reject) => {
+        const req = request(`${origin}${route}`, { method: "POST", headers }, (response) => {
+          void (async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of response) chunks.push(chunk as Buffer);
+            expect(response.statusCode).toBe(403);
+            expect(JSON.parse(Buffer.concat(chunks).toString("utf8"))).toEqual(payload);
+            resolve();
+          })().catch(reject);
+        });
+        req.once("error", reject);
+        req.setTimeout(2_000, () => req.destroy(new Error("Runner waited for the body.")));
+        req.flushHeaders(); // Advertise an unfinished body; the guard must not consume it.
+      });
+    }
+    const client = new RunnerClient({ baseUrl: origin, token });
+    await expect(client.health()).resolves.toMatchObject({ ok: true });
+    await expect(
+      client.prepareBundle(
+        { issueId, sessionId: "ses_initTest", branch, head: second },
+        Buffer.alloc(0),
+      ),
+    ).rejects.toMatchObject(payload);
+    expect(storage).toHaveBeenCalledTimes(1); // Ordinary startup sweep only.
+    expect(begin).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("Runner startup: bundle_init_required.");
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    warn.mockRestore();
+  }
+});
+
 it("transfers only a validated Git branch across the authenticated generation boundary", async () => {
   const fixture = await makeFixture();
   const { ws, issueId, branch, repo, first, second } = fixture;
   const sessionId = "ses_bundle";
   const token = "fixture-bundle-token";
   const server = createServer(
-    createRunnerHandler({ workspaces: ws, tracker: new ProcessTracker(), token }),
+    createRunnerHandler({ workspaces: ws, tracker: new ProcessTracker(), token, runtimePid: 2 }),
   );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -923,6 +1004,30 @@ exec git "$@"
         state: "unknown",
         reason: "absence_unverified",
       });
+      const scope = { issueId, sessionId, generation };
+      const cancel = () =>
+        fetch(`http://127.0.0.1:${address.port}${CANCEL_PREPARATION}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify(scope),
+        });
+      await expect(
+        client.cancelPreparation({ ...scope, sessionId: "ses_wrong" }),
+      ).rejects.toMatchObject({
+        error: { code: "conflict", retryable: false },
+      });
+      const absentResponse = await cancel();
+      expect(absentResponse.status).toBe(409);
+      expect(await absentResponse.json()).toMatchObject({
+        error: { code: "absence_unverified", retryable: false },
+      });
+      await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
+        error: {
+          code: "absence_unverified",
+          message: "The previous bundle process group could not be verified.",
+          retryable: false,
+        },
+      });
       failedCleanup.procUnavailable = false;
       failedCleanup.path = path.join(root, dirs[0] ?? "");
       await expect(client.reset(issueId, first)).rejects.toMatchObject({
@@ -935,6 +1040,19 @@ exec git "$@"
         state: "unknown",
         reason: "cleanup_failed",
       });
+      const failedResponse = await cancel();
+      expect(failedResponse.status).toBe(502);
+      expect(await failedResponse.json()).toMatchObject({
+        error: { code: "cleanup_failed", retryable: true },
+      });
+      await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
+        error: {
+          code: "cleanup_failed",
+          message: "The runner could not finish temporary Git bundle cleanup.",
+          retryable: true,
+        },
+      });
+      await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "present" });
       failedCleanup.path = "";
       await expect(client.reset(issueId, first)).resolves.toBeDefined();
       expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
