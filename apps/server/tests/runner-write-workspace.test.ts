@@ -533,12 +533,13 @@ it("exposes only current approved and verified retained checkpoint aliases as pr
 });
 
 it("only offers checkpoint tools to an authorized write role with corresponding permission", () => {
-  expect([...workerToolNames(testRole("worker", { tools: ["git_diff"] }), true)]).toEqual([
-    "git_diff",
-    "inspect_checkpoint",
-  ]);
-  expect([...workerToolNames(testRole("worker", { tools: ["git_commit"] }), true)]).toEqual([
-    "git_commit",
+  expect([
+    ...workerToolNames(testRole("worker", { tools: ["git_diff", "git_commit"] }), true),
+  ]).toEqual(["git_diff", "git_commit"]);
+  expect([...workerToolNames(testRole("worker", { tools: ["inspect_checkpoint"] }), true)]).toEqual(
+    ["inspect_checkpoint"],
+  );
+  expect([...workerToolNames(testRole("worker", { tools: ["apply_checkpoint"] }), true)]).toEqual([
     "apply_checkpoint",
   ]);
   expect([

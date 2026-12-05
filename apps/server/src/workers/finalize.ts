@@ -920,6 +920,16 @@ export class WorkerFinalizer {
         refused = undefined;
       }
       if (state.head === base && !rejectedPreviously) {
+        // Even a no-change release must attest the index, not just see a clean status.
+        const verified = await workspace.inspect(target.row.id, true);
+        control.signal?.throwIfAborted();
+        if (verified === null || verified.head !== base || verified.dirtyPaths.length > 0) {
+          throw new ToolFailure(
+            "conflict",
+            "The Worker workspace could not be verified at its base.",
+          );
+        }
+        this.#paired(target, verified.branch);
         return {
           headSha: retainOnly || refused !== undefined ? null : remote,
           filesChanged: [],

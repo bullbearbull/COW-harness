@@ -116,7 +116,7 @@ class TestWorkspace implements FinalizationWorkspace {
     this.operations.push("running");
     return this.active;
   }
-  async inspect() {
+  async inspect(_sessionId?: string, _attestIndex?: boolean) {
     this.operations.push("inspect");
     return this.missing
       ? null
@@ -1116,6 +1116,43 @@ describe("Worker finalization", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(f.git.pushes).toEqual([]);
   });
+
+  it.each(["clean", "dirty", "unverified", "moved"] as const)(
+    "attests the exact clean index before releasing a no-change workspace (%s)",
+    async (result) => {
+      const f = await fixture();
+      f.workspace.head = BASE;
+      f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+      f.engine.board.pinSessionPublication(f.session, { expected: BASE, base: BASE });
+      const plain = f.workspace.inspect.bind(f.workspace);
+      const inspect = vi.spyOn(f.workspace, "inspect").mockImplementation(async (id, strict) => {
+        if (strict === true) {
+          if (result === "unverified") throw new ToolFailure("conflict", "Fixture index failure.");
+          if (result === "dirty") return { branch: BRANCH, head: BASE, dirtyPaths: ["new-file"] };
+          if (result === "moved") return { branch: BRANCH, head: OTHER, dirtyPaths: [] };
+        }
+        return plain(id, strict);
+      });
+      if (result === "clean") {
+        await expect(f.finalizer.finalize(f.session, "done")).resolves.toMatchObject({
+          headSha: BASE,
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+      } else {
+        await expect(f.finalizer.finalize(f.session, "done")).rejects.toMatchObject({
+          error: { code: "conflict" },
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(f.engine.board.getFinish(f.session)?.plan).toBeNull();
+      }
+      expect(inspect.mock.calls).toEqual([
+        [f.session, false],
+        [f.session, true],
+      ]);
+      expect(f.workspace.operations).not.toContain("bundle");
+      expect(f.git.pushes).toEqual([]);
+    },
+  );
 
   it("keeps a checked candidate and never records the stale expected head after divergence", async () => {
     const f = await fixture();

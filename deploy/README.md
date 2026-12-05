@@ -206,6 +206,10 @@ ownership, independent process verification, and bundle finalization.
 Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
 server's existing full runner credential needed for recovery and cleanup.
 Verified results are retained on the server without host publication.
+Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
+`apply_checkpoint` to the intended write Worker's saved role tools. Neither
+the default role nor existing `git_diff` or `git_commit` permissions grant
+them. They are available only for that session's verified retained checkpoints.
 Write Workers currently require the complete Git history to fit within a
 64 MiB self-contained bundle. If the export exceeds that limit, the exact
 head stays locked in the runner for operator review.

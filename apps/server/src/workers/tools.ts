@@ -86,10 +86,8 @@ export function workerToolNames(spec: RoleSpec, canAccessCheckpoints = false): S
     if (!isCheckpointTool(name) && (spec.writesBranch || !WRITES.has(name))) names.add(name);
   }
   if (spec.writesBranch && canAccessCheckpoints) {
-    if (names.has("git_diff") || spec.tools.includes("inspect_checkpoint"))
-      names.add("inspect_checkpoint");
-    if (names.has("git_commit") || spec.tools.includes("apply_checkpoint"))
-      names.add("apply_checkpoint");
+    if (spec.tools.includes("inspect_checkpoint")) names.add("inspect_checkpoint");
+    if (spec.tools.includes("apply_checkpoint")) names.add("apply_checkpoint");
   }
   return names;
 }
