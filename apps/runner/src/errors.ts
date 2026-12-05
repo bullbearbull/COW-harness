@@ -5,7 +5,9 @@ export type RunnerErrorCode =
   | "conflict"
   | "limit"
   | "timeout"
-  | "upstream";
+  | "upstream"
+  | "absence_unverified"
+  | "cleanup_failed";
 
 export class RunnerError extends Error {
   readonly error: { code: RunnerErrorCode; message: string; retryable: boolean };

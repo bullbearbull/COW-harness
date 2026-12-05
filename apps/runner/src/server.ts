@@ -4,6 +4,7 @@
 // from other containers; it does not provide isolation inside this container.
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
+import { bundleStartupSweep } from "./bundle-storage.js";
 import {
   BUNDLE_TYPE,
   CHECKPOINT_BUNDLE,
@@ -14,7 +15,6 @@ import {
   prepareWorkspaceBundle,
   privateBundle,
   receiveBundle,
-  tidyBundles,
   verifyBundleWorkspace,
   workspaceBundle,
 } from "./bundles.js";
@@ -105,6 +105,8 @@ const statusFor: Record<RunnerErrorCode, number> = {
   limit: 413,
   timeout: 504,
   upstream: 502,
+  absence_unverified: 409,
+  cleanup_failed: 502,
 };
 const bodyLimit = 2 * 1024 * 1024;
 
@@ -215,9 +217,10 @@ export function createRunnerHandler({
   bundleUnpackDeadlines,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage(async (root) => {
-    // A restored start intent can own an upload even though its PID was
-    // never registered. Do not sweep those directories on boot.
-    if (await tracker.canTidyBundleStorage()) await tidyBundles(root);
+    await tracker.ready;
+    const sweep = await bundleStartupSweep(root, () => tracker.bundleStorageState());
+    tracker.onBundleFenceReleased(sweep);
+    await sweep();
   });
   const admittedBundles = { import: 0, export: 0 };
   const expectedToken = digest(token);
@@ -486,7 +489,7 @@ export function createRunnerHandler({
                 throw error;
               });
             if (current?.sessionId === session) return { state: "unknown" };
-            return { state: await tracker.terminationState(session, work, undefined) };
+            return tracker.terminationResult(session, work, undefined);
           }
           if (path === PREPARATION_STATUS) {
             if (pendingUploads.has(issueId)) return { state: "unknown" };
@@ -503,7 +506,7 @@ export function createRunnerHandler({
           if (path === TERMINATION_STATUS) {
             if ((await workspaces.preparationState(scope)) !== "present")
               return { state: "unknown" };
-            return { state: await tracker.terminationState(session, work, generation) };
+            return tracker.terminationResult(session, work, generation);
           }
           requireNotRemoving(issueId);
           if (

@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { type ClientRequest, createServer, request } from "node:http";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { bundleStartupSweep } from "../src/bundle-storage.js";
 import {
   BUNDLE_LIMIT,
   checkCheckoutBudget,
@@ -14,7 +15,6 @@ import {
   prepareWorkspaceBundle,
   privateBundle,
   reserveCheckoutVolume,
-  tidyBundles,
   workspaceBundle,
 } from "../src/bundles.js";
 import {
@@ -79,7 +79,7 @@ it("preserves success when temp cleanup fails and removes the remainder on resta
     expect(warn).toHaveBeenCalledOnce();
     expect(await readdir(root)).toContain(folder);
     failedCleanup.path = "";
-    await tidyBundles(root);
+    await (await bundleStartupSweep(root, () => ({ covered: true, intents: new Set<string>() })))();
     expect(await readdir(root)).not.toContain(folder);
   } finally {
     failedCleanup.path = "";
@@ -798,10 +798,8 @@ case " $* " in
   *" bundle unbundle "*)
     if test "$PWD" = '${repo}'; then
       touch objects/pack/tmp_pack_new123
-      sleep 20 &
-      printf '%s\\n' "$!" > '${participant}'
-      wait
-      exit $?
+      printf '%s\\n' "$$" > '${participant}'
+      exec sleep 20
     fi
     ;;
 esac
@@ -913,20 +911,37 @@ exec git "$@"
         readFile(path.join(root, dirs[0] ?? "", "quarantine/objects/pack/tmp_pack_new123")),
       ).resolves.toEqual(Buffer.alloc(0));
       await expect(client.importBundle(input, bytes)).rejects.toMatchObject({
-        error: { code: "conflict" },
+        error: { code: "absence_unverified" },
       });
       await expect(client.reset(issueId, first)).rejects.toMatchObject({
-        error: { code: "conflict" },
+        error: { code: "absence_unverified" },
       });
       expect(
         tracker.beginCommand.bind(tracker, sessionId, ws.worktreePath(issueId), generation),
       ).toThrow("could not be verified");
+      await expect(client.terminationStatus({ issueId, sessionId, generation })).resolves.toEqual({
+        state: "unknown",
+        reason: "absence_unverified",
+      });
       failedCleanup.procUnavailable = false;
+      failedCleanup.path = path.join(root, dirs[0] ?? "");
+      await expect(client.reset(issueId, first)).rejects.toMatchObject({
+        error: {
+          code: "cleanup_failed",
+          message: "The runner could not finish temporary Git bundle cleanup.",
+        },
+      });
+      await expect(client.terminationStatus({ issueId, sessionId, generation })).resolves.toEqual({
+        state: "unknown",
+        reason: "cleanup_failed",
+      });
+      failedCleanup.path = "";
       await expect(client.reset(issueId, first)).resolves.toBeDefined();
       expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
         [],
       );
     } finally {
+      failedCleanup.path = "";
       kill.mockRestore();
       failedCleanup.procUnavailable = false;
       configureGit.mockRestore();

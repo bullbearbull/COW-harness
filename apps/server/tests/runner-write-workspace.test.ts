@@ -435,6 +435,26 @@ it("does not import a foreign ref, an unverified SHA, or a list beyond its slot 
   expect(f.board.recordRunnerCheckpointAlias).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["absence_unverified", "conflict", false],
+  ["cleanup_failed", "upstream", true],
+] as const)(
+  "maps runner-only %s without widening the public error protocol",
+  async (code, mapped, retryable) => {
+    const f = adapterFixture();
+    f.client.prepareBundle.mockRejectedValueOnce(
+      new RunnerError(code, "Private fixture detail.", retryable),
+    );
+    await expect(f.prepare()).rejects.toMatchObject({
+      error: {
+        code: mapped,
+        message: "The runner could not confirm the scoped workspace operation.",
+        retryable,
+      },
+    });
+  },
+);
+
 it("reports an unknown live preparation when a sent request lost its response", async () => {
   const f = adapterFixture();
   f.client.prepareBundle.mockRejectedValueOnce(

@@ -4,9 +4,9 @@ import type { IncomingMessage } from "node:http";
 import { devNull } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { bundlePrefix, isPrivateBundleDirectory, markBundleUnpack } from "./bundle-storage.js";
 import { errorCode, RunnerError } from "./errors.js";
 import { validateGeneration } from "./generation.js";
-import { readLinuxProcessTable, stillRunning } from "./processes.js";
 import { validateBranch, validateSha, type Workspaces } from "./workspaces.js";
 
 export const BUNDLE_LIMIT = 64 * 1024 * 1024;
@@ -56,6 +56,7 @@ export type BundleUnpackOptions = {
   stopTimeoutMs?: number;
   beginUnpack?: () => Promise<string | undefined> | undefined;
   settleUnpack?: (intent: string | undefined) => Promise<void>;
+  destinationUnpack?: boolean;
   unpackScope?: { session: string; workspace: string };
   fenceUnverifiedGroup?: (
     pid: number,
@@ -70,29 +71,13 @@ class UnverifiedUnbundle extends RunnerError {
   }
 }
 
-/** A killed orphan can remain as a zombie until the host reaps it. */
+/** Only the kernel group query can authorize pack and upload cleanup. */
 async function waitForUnbundleGroup(pid: number, signal: AbortSignal): Promise<boolean> {
   while (!signal.aborted) {
     try {
       process.kill(-pid, 0);
     } catch (error) {
       if (errorCode(error) === "ESRCH") return true;
-    }
-    if (process.platform === "linux") {
-      try {
-        const table = await readLinuxProcessTable(
-          () => readdir("/proc"),
-          (member) => {
-            signal.throwIfAborted();
-            return readFile(`/proc/${member}/stat`, "utf8");
-          },
-          true,
-        );
-        if (![...table.values()].some((member) => member.pgrp === pid && stillRunning(member)))
-          return true;
-      } catch {
-        // An unreadable snapshot is not evidence of termination.
-      }
     }
     await delay(10, undefined, { signal }).catch(() => {});
   }
@@ -124,6 +109,7 @@ async function gitBundleNoOutput(
     beginUnpack,
     settleUnpack,
     unpackScope,
+    destinationUnpack,
     fenceUnverifiedGroup,
   }: BundleUnpackOptions & { isolatedGroup?: boolean; rejectInput?: boolean } = {},
 ): Promise<void> {
@@ -145,6 +131,14 @@ async function gitBundleNoOutput(
     }
   };
   const intent = isolatedGroup ? await beginUnpack?.() : undefined;
+  const clearMarker = isolatedGroup
+    ? await markBundleUnpack(home, destinationUnpack ? "destination" : "quarantine", intent).catch(
+        async () => {
+          await settleUnpack?.(intent);
+          throw upstream();
+        },
+      )
+    : undefined;
   const child = (() => {
     try {
       return spawn(program, gitArgs(...args), {
@@ -164,6 +158,7 @@ async function gitBundleNoOutput(
   })();
   if ("error" in child) {
     if (isolatedGroup) await settleUnpack?.(intent);
+    await clearMarker?.().catch(cleanupWarning);
     throw upstream();
   }
   let failedToStart = false;
@@ -202,13 +197,14 @@ async function gitBundleNoOutput(
       await closed;
     }
     try {
+      if (isolatedGroup && code !== 0) await cleanupPacks();
       if (isolatedGroup) await settleUnpack?.(intent);
     } catch {
       if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent, cleanupFencedBundle);
       throw new UnverifiedUnbundle();
     }
+    await clearMarker?.().catch(cleanupWarning);
     if (code === expired) {
-      await cleanupPacks().catch(cleanupWarning);
       throw isolatedGroup ? unbundleTimeout() : upstream();
     }
     if (failedToStart || code === null) throw upstream();
@@ -625,31 +621,8 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
   }
 }
 
-const bundlePrefix = ".runner-bundle-";
-const isPrivateBundleDirectory = (name: string) => /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(name);
 const cleanupWarning = () =>
   console.warn("The runner could not remove temporary Git bundle storage.");
-
-export async function tidyBundles(root: string): Promise<void> {
-  try {
-    const folders = await readdir(root, { withFileTypes: true });
-    await Promise.all(
-      folders
-        .filter((dir) => dir.isDirectory() && isPrivateBundleDirectory(dir.name))
-        .map((dir) =>
-          rm(path.join(root, dir.name), { recursive: true, force: true }).catch(cleanupWarning),
-        ),
-    );
-  } catch (error) {
-    if (
-      typeof error !== "object" ||
-      error === null ||
-      !("code" in error) ||
-      error.code !== "ENOENT"
-    )
-      cleanupWarning();
-  }
-}
 
 export async function verifyBundleWorkspace(
   workspaces: Workspaces,
@@ -793,6 +766,7 @@ export async function workspaceBundle(
   await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
     ...unbundleOptions,
+    destinationUnpack: true,
   });
   const release = await reserveCheckoutVolume(worktree, footprint);
   try {
@@ -949,6 +923,7 @@ export async function prepareWorkspaceBundle(
       {
         isolatedGroup: true,
         ...unbundleOptions,
+        destinationUnpack: true,
       },
     );
     release = await reserveCheckoutVolume(workspaces.repoPath(issueId), footprint);
@@ -1022,6 +997,7 @@ export async function importWorkspaceCheckpoint(
   await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
     ...unbundleOptions,
+    destinationUnpack: true,
   });
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
   await destination("update-ref", "--no-deref", reference, head, "0".repeat(head.length));

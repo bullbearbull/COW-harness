@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import { markBundleUnpack } from "../src/bundle-storage.js";
 import { createRunnerHandler, RunnerClient, Workspaces } from "../src/index.js";
 import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
@@ -1243,7 +1244,8 @@ it.runIf(process.platform === "linux")(
 it.runIf(process.platform === "linux")(
   "does not admit termination while an unverified started group still exists",
   async () => {
-    const f = await fixture(true);
+    const groupExists = vi.fn(() => true);
+    const f = await fixture(true, groupExists);
     const generation = "87654321-4321-4321-8765-876543218765";
     const tracker = f.tracker();
     await tracker.ready;
@@ -1255,6 +1257,7 @@ it.runIf(process.platform === "linux")(
     tracker.fenceUnverifiedBundleGroup(f.workspace, f.session, 1297023, intent);
     expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("unknown");
     f.vanished();
+    groupExists.mockReturnValue(false);
     expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("gone");
     expect(f.deliver).not.toHaveBeenCalled();
     const restarted = f.open();
@@ -1264,7 +1267,7 @@ it.runIf(process.platform === "linux")(
 );
 
 it.runIf(process.platform === "linux")(
-  "releases zombie-only bundle fences after complete inspection but not live or unreadable groups",
+  "retains bundle fences on empty snapshots without atomic group absence and sanitizes cleanup failures",
   async () => {
     const groupExists = vi.fn(() => true);
     const f = await fixture(true, groupExists);
@@ -1285,12 +1288,31 @@ it.runIf(process.platform === "linux")(
       /could not be verified/,
     );
     expect(cleanup).not.toHaveBeenCalled();
-    // A zombie still answers signal 0; a complete process snapshot distinguishes it.
     f.unreadableSnapshot(false);
-    cleanup.mockRejectedValueOnce(new Error("Fixture cleanup failure"));
-    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
-      /cleanup failure/,
-    );
+    f.vanished();
+    expect(await f.snapshot()).toEqual(new Map());
+    expect(await f.snapshot()).toEqual(new Map());
+    await expect(tracker.terminationResult(f.session, f.workspace, undefined)).resolves.toEqual({
+      state: "unknown",
+      reason: "absence_unverified",
+    });
+    groupExists.mockImplementationOnce(() => {
+      throw new Error("probe unavailable");
+    });
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+      error: { code: "absence_unverified" },
+    });
+    expect(cleanup).not.toHaveBeenCalled();
+    const before = JSON.parse(await readFile(f.journal, "utf8"));
+    expect(before.intents).toEqual([expect.objectContaining({ id: intent })]);
+    groupExists.mockReturnValue(false);
+    cleanup.mockRejectedValueOnce(new Error("Fixture cleanup failure at private path"));
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+      error: {
+        code: "cleanup_failed",
+        message: "The runner could not finish temporary Git bundle cleanup.",
+      },
+    });
     const saved = JSON.parse(await readFile(f.journal, "utf8"));
     expect(saved.intents).toEqual([expect.objectContaining({ id: intent })]);
     await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
@@ -1308,11 +1330,14 @@ it.runIf(process.platform === "linux")(
     await before.ready;
     const active = await before.beginCommand(f.session, f.workspace, null);
     expect(active).toEqual(expect.any(String));
-    await expect(before.canTidyBundleStorage()).resolves.toBe(false);
-    const dir = path.join(f.root, ".runner-bundle-fixt01");
+    if (active === undefined) throw new Error("Missing test intent");
+    const dir = path.join(f.root, ".runner-bundle-v2-fixt01");
     await mkdir(dir);
     const file = path.join(dir, "transfer.bundle");
     await writeFile(file, "fixture");
+    await markBundleUnpack(dir, "quarantine", active);
+    const unrelated = path.join(f.root, ".runner-bundle-v2-stale1");
+    await mkdir(unrelated);
     const callStartup = async (tracker: ProcessTracker) => {
       const workspaces = new Workspaces({ root: f.root });
       const original = workspaces.withBundleStorage.bind(workspaces);
@@ -1328,6 +1353,7 @@ it.runIf(process.platform === "linux")(
     };
     const restarted = f.tracker();
     await callStartup(restarted);
+    expect(await readdir(f.root)).not.toContain(path.basename(unrelated));
     await expect(readFile(file, "utf8")).resolves.toBe("fixture");
     await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
       /could not be verified/,
@@ -1341,5 +1367,62 @@ it.runIf(process.platform === "linux")(
     await journal.recoverCoverage(true, async () => true);
     await callStartup(f.tracker());
     await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "refuses offline recovery of destination unpack cleanup even across PID namespace replacement",
+  async () => {
+    const f = await fixture(true);
+    const tracker = f.tracker();
+    await tracker.ready;
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const dir = path.join(f.root, ".runner-bundle-v2-fixt01");
+    await mkdir(dir);
+    await markBundleUnpack(dir, "destination", intent);
+    const before = await readFile(f.journal, "utf8");
+    const replacement = new TrackedProcessJournal(f.root, "new-boot", "new-namespace", f.warn);
+    for (const journal of [f.open(), replacement]) {
+      await journal.restore(() => "gone");
+      await expect(journal.recoverCoverage(true, async () => true)).rejects.toMatchObject({
+        error: { code: "conflict", message: expect.stringContaining("bundle storage") },
+      });
+      expect(await readFile(f.journal, "utf8")).toBe(before);
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "reruns startup cleanup after the last relevant fence clears without sweeping fresh uploads",
+  async () => {
+    let exists = true;
+    const f = await fixture(true, () => exists);
+    const tracker = f.tracker();
+    await tracker.ready;
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const held = path.join(f.root, ".runner-bundle-v2-held01");
+    const stale = path.join(f.root, ".runner-bundle-v2-stale1");
+    const fresh = path.join(f.root, ".runner-bundle-v2-fresh1");
+    await mkdir(held);
+    await markBundleUnpack(held, "quarantine", intent);
+    await mkdir(stale);
+    tracker.fenceUnverifiedBundleGroup(f.workspace, f.session, 1297023, intent);
+    const ws = new Workspaces({ root: f.root });
+    const original = ws.withBundleStorage.bind(ws);
+    let started: Promise<unknown> | undefined;
+    vi.spyOn(ws, "withBundleStorage").mockImplementation((use) => {
+      const result = original(use);
+      started = result;
+      return result;
+    });
+    createRunnerHandler({ workspaces: ws, tracker, token: "synthetic-fixture-token" });
+    await started;
+    expect(await readdir(f.root)).toContain(path.basename(held));
+    expect(await readdir(f.root)).not.toContain(path.basename(stale));
+    await mkdir(fresh);
+    exists = false;
+    await tracker.requireReconciledWorkspace(f.workspace);
+    expect(await readdir(f.root)).not.toContain(path.basename(held));
+    expect(await readdir(f.root)).toContain(path.basename(fresh));
   },
 );
