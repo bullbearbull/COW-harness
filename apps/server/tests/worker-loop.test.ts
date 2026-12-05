@@ -966,7 +966,13 @@ describe("BuiltinWorkers", () => {
     ]);
   });
 
-  it.each(["none", "session.prompt_rejected", "activity.created"] as const)(
+  it.each([
+    "none",
+    "session.prompt_rejected",
+    "activity.created",
+    "lookup_once",
+    "lookup_persistent",
+  ] as const)(
     "refuses the queued directive and forwards the allowed directive once (failing write: %s)",
     async (fault) => {
       const { model, prompts } = scriptedModel([
@@ -995,13 +1001,15 @@ describe("BuiltinWorkers", () => {
       const attempt = f.engine.log.append({
         ...scope,
         type: "session.prompt_attempted",
-        payload: ids,
+        payload: { ...ids, source: "delegate" },
       });
       await f.workers.prompt(f.row.id, "blocked queued directive", {
         fingerprint: rejected,
         attemptId: attempt.id,
       });
       await f.workers.prompt(f.row.id, "allowed queued directive", { fingerprint: allowed });
+      expect(JSON.stringify(f.activities())).not.toContain("blocked queued directive");
+      expect(JSON.stringify(f.activities())).not.toContain("allowed queued directive");
       for (let i = 0; i < 3; i++)
         f.engine.log.append({
           ...scope,
@@ -1022,12 +1030,44 @@ describe("BuiltinWorkers", () => {
         }
         return append(input);
       });
+      const list = f.engine.log.list.bind(f.engine.log);
+      let lookups = 0;
+      if (fault === "lookup_once" || fault === "lookup_persistent") {
+        vi.spyOn(f.engine.log, "list").mockImplementation((query) => {
+          if (
+            query?.issueId === f.issue.id &&
+            query.types?.includes("session.failure_sample") &&
+            query.types.includes("session.failure_clear")
+          ) {
+            lookups++;
+            if (fault === "lookup_persistent" || lookups === 2)
+              throw new Error("Private fixture lookup failure");
+          }
+          return list(query);
+        });
+      }
       release.open();
+      if (fault === "lookup_persistent") {
+        await f.until("error");
+        expect(lookups).toBe(3);
+        expect(JSON.stringify(prompts)).not.toContain("queued directive");
+        expect(f.matching("session.prompt_refused")).toEqual([]);
+        return;
+      }
       await f.until("complete");
       expect(JSON.stringify(prompts).split("allowed queued directive")).toHaveLength(2);
       expect(JSON.stringify(prompts)).not.toContain("blocked queued directive");
       expect(f.matching("model.turn").at(-1)?.payload.callFingerprint).toBe(allowed);
-      if (fault !== "none") {
+      expect(JSON.stringify(f.activities()).split("allowed queued directive")).toHaveLength(2);
+      expect(JSON.stringify(f.activities())).not.toContain("blocked queued directive");
+      expect(f.matching("session.prompt_refused")).toMatchObject([
+        {
+          causedBy: attempt.id,
+          payload: { ...ids, reason: "repeated_failure" },
+        },
+      ]);
+      if (fault === "lookup_once") expect(lookups).toBeGreaterThanOrEqual(4);
+      if (fault === "session.prompt_rejected" || fault === "activity.created") {
         expect(failed).toBe(1);
         expect(f.matching("session.prompt_rejected")).toEqual([]);
         expect(warn).toHaveBeenCalledWith(

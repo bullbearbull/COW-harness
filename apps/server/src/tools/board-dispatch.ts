@@ -150,6 +150,42 @@ function finish(
       });
     }
     if (
+      phase === "sending" &&
+      row.recipe.kind === "start" &&
+      row.source === "delegate" &&
+      outcome.status === "failed" &&
+      (reason === "confirmed_refusal" || storedRefusal(deps, row, post) !== undefined)
+    ) {
+      const recordRetry = () => {
+        const scope = {
+          projectId: issue.projectId,
+          issueId: issue.id,
+          sessionId: row.sessionId,
+          causedBy: row.postEventId,
+        };
+        if (log.list({ ...scope, types: ["session.start_rejected"], latest: 1 }).length === 0) {
+          log.append({
+            ...meta,
+            causedBy: row.postEventId,
+            type: "session.start_rejected",
+            payload: ids,
+          });
+        }
+      };
+      if (reason === "confirmed_refusal") {
+        // On recovery, the definitive settlement and retry marker commit together.
+        recordRetry();
+      } else {
+        // Live refusal already has independent causal evidence. A failed
+        // optional marker may not undo the lease release or failed receipt.
+        try {
+          log.savepoint(recordRetry);
+        } catch {
+          console.warn("The engine could not record the Worker start refusal.");
+        }
+      }
+    }
+    if (
       phase === "reserved" &&
       row.recipe.kind === "prompt" &&
       row.source === "delegate" &&

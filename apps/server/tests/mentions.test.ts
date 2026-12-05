@@ -1532,6 +1532,96 @@ describe("board posts and Worker mentions", () => {
     }
   });
 
+  it.each(["restart", "live"] as const)(
+    "retries the same delegate PATCH after a definitive start refusal recovered through %s",
+    async (mode) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-delegate-start-retry-"));
+      const databasePath = join(dir, "board.sqlite");
+      const s = fixture(setup({ databasePath }));
+      try {
+        const input = { delegateId: s.workerId };
+        const gateway = vi
+          .spyOn(s.workers, "start")
+          .mockRejectedValueOnce(new WorkerStartRejected());
+        const append = s.engine.log.append.bind(s.engine.log);
+        let refuseRetryMarker = true;
+        vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+          if (refuseRetryMarker && event.type === "session.start_rejected")
+            throw new Error("Private synthetic retry marker failure");
+          return append(event);
+        });
+        vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        vi.spyOn(console, "error").mockImplementation(() => undefined);
+        if (mode === "restart")
+          vi.spyOn(s.board, "settleBoardDispatch").mockImplementationOnce(() => {
+            throw new Error("Synthetic crash after causal state committed");
+          });
+        const { issue } = await json(
+          s.request(s.issues, "POST", {
+            ...input,
+            title: "Delegated fixture",
+            description: "Fixture delegated directive.",
+          }),
+          201,
+        );
+        const path = `/issues/${issue.id}`;
+        const failed = s.board.listSessions(issue.id)[0];
+        if (failed === undefined) throw new Error("Missing refused session");
+        expect(failed).toMatchObject({ state: "error", finalizedAt: expect.any(String) });
+        expect(
+          s.engine.log.list({
+            projectId: s.projectId,
+            sessionId: failed.id,
+            types: ["session.start_rejected"],
+          }),
+        ).toHaveLength(0);
+        expect(
+          s.engine.log
+            .list({
+              projectId: s.projectId,
+              sessionId: failed.id,
+              types: ["session.updated"],
+            })
+            .some(({ line }) => line.payload.confirmedStartRefusal === true),
+        ).toBe(true);
+
+        let current = s.engine;
+        let request = s.request;
+        const workers = new FakeWorkers();
+        if (mode === "restart") {
+          current = reopen(s, databasePath, workers);
+          await current.recoverBoardDispatches();
+          await current.recoverBoardDispatches();
+          expect(workers.started).toHaveLength(0);
+          const api = createApi(current, {
+            tokens: [{ token: "board-test", personId: s.ownerId }],
+          });
+          request = (path, method = "GET", body) =>
+            api.request(`/api${path}`, {
+              method,
+              headers: { Authorization: "Bearer board-test" },
+              ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+            });
+        }
+        refuseRetryMarker = false;
+        const reply = await json(request(path, "PATCH", input), 200);
+        expect(reply.dispatch).toMatchObject({ status: "started" });
+        expect(current.board.listSessions(issue.id)).toHaveLength(2);
+        if (mode === "restart") expect(workers.started).toHaveLength(1);
+        else expect(gateway).toHaveBeenCalledTimes(2);
+        expect(
+          current.log.list({
+            projectId: s.projectId,
+            sessionId: failed.id,
+            types: ["session.start_rejected"],
+          }),
+        ).toHaveLength(1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("uses the same FIFO after restart for mentions and worker_call and releases their queued prompts once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cow-board-drain-"));
     const databasePath = join(dir, "board.sqlite");

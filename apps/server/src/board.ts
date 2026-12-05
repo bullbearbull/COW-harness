@@ -1128,13 +1128,52 @@ export class Board extends BoardData {
       sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
     );
     if (latest.trigger === "delegate" && latest.state === "error") {
-      return (
-        this.#db
-          .select({ id: t.event.id })
-          .from(t.event)
-          .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
-          .get() !== undefined
-      );
+      const canonical = this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
+        .get();
+      if (canonical !== undefined) return true;
+      const refusal = this.#db
+        .select({ id: t.event.id, postEventId: t.boardDispatch.postEventId })
+        .from(t.event)
+        .innerJoin(
+          t.boardDispatch,
+          and(
+            eq(t.boardDispatch.sessionId, latest.id),
+            eq(t.boardDispatch.source, "delegate"),
+            eq(t.boardDispatch.postEventId, t.event.causedBy),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+          ),
+        )
+        .where(
+          and(
+            eventScope,
+            eq(t.event.type, "session.updated"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_type(${t.event.payload}, '$.confirmedStartRefusal') = 'true'`,
+            sql`json_extract(${t.event.payload}, '$.state.to') = 'error'`,
+          ),
+        )
+        .get();
+      const proven = refusal === undefined ? undefined : this.#log.get(refusal.id)?.line;
+      if (proven === undefined || refusal === undefined) return false;
+      try {
+        this.#log.savepoint(() => {
+          this.#log.append({
+            projectId: issue.projectId,
+            threadId: proven.thread,
+            actor: proven.actor,
+            trust: proven.trust,
+            type: "session.start_rejected",
+            causedBy: refusal.postEventId,
+            payload: { sessionId: latest.id, issueId: issue.id },
+          });
+        });
+      } catch {
+        console.warn("The engine could not backfill a confirmed Worker start refusal.");
+      }
+      return true;
     }
     const state = SessionState.safeParse(latest.state);
     if (!state.success || !isOpenSession(state.data)) return false;
@@ -1167,15 +1206,45 @@ export class Board extends BoardData {
     )
       return false;
     // A late refusal for an older attempt must not reopen a retry after a newer attempt.
+    const exactAttempt = and(eventScope, eq(t.event.causedBy, attempt.id));
+    const rejected = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(and(exactAttempt, eq(t.event.type, "session.prompt_rejected")))
+      .get();
+    if (rejected !== undefined) return true;
+
+    // This independent Worker proof can survive a failed optional rejection
+    // audit/UI note. Require its own delegate attempt, not a mention receipt.
+    if (attempt.source !== "delegate") return false;
+    // Some live delegate PATCHes don't create a board-dispatch row. If a
+    // row does exist, do not override an in-flight or ambiguous receipt.
+    const unconfirmedBuffer = this.#db
+      .select({ id: t.boardDispatch.id })
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, latest.id),
+          eq(t.boardDispatch.source, "delegate"),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+          sql`json_extract(${t.boardDispatch.recipe}, '$.attemptId') = ${attempt.id}`,
+          sql`(${t.boardDispatch.phase} <> 'settled' OR json_extract(${t.boardDispatch.outcome}, '$.status') IS NOT 'prompted')`,
+        ),
+      )
+      .get();
+    if (unconfirmedBuffer !== undefined) return false;
     return (
       this.#db
         .select({ id: t.event.id })
         .from(t.event)
         .where(
           and(
-            eventScope,
-            eq(t.event.type, "session.prompt_rejected"),
-            eq(t.event.causedBy, attempt.id),
+            exactAttempt,
+            eq(t.event.type, "session.prompt_refused"),
+            eq(t.event.actorKind, "worker"),
+            eq(t.event.actorId, workerId),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_extract(${t.event.payload}, '$.reason') = 'repeated_failure'`,
           ),
         )
         .get() !== undefined
