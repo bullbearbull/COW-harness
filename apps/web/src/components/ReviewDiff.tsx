@@ -29,12 +29,16 @@ export function ReviewDiff({
   api,
   decisionId,
   review,
+  reviewLoading,
+  reloadReview,
   revision,
   stale,
 }: {
   api: ApiClient;
   decisionId: string;
   review?: MergeReview;
+  reviewLoading: boolean;
+  reloadReview: () => void;
   revision: number;
   stale: boolean;
 }) {
@@ -45,12 +49,7 @@ export function ReviewDiff({
   const latest = useBoardRead(load, revision);
   const reviewKey =
     review === undefined ? undefined : JSON.stringify([review.baseSha, review.currentHeadSha]);
-  const observedReview = useRef(reviewKey);
-  useEffect(() => {
-    const prior = observedReview.current;
-    observedReview.current = reviewKey;
-    if (prior !== reviewKey) latest.reload();
-  }, [reviewKey, latest.reload]);
+  const observed = useRef({ reviewKey, page: latest.data });
   const [older, setOlder] = useState<DiffLineComment[]>([]);
   const [seenFirst, setSeenFirst] = useState<DiffLineComment[]>([]);
   const previousFirst = useRef<DiffLineComment[] | undefined>(undefined);
@@ -87,13 +86,42 @@ export function ReviewDiff({
   const [added, setAdded] = useState<DiffLineComment[]>([]);
   const comments = mergeCommentPages(older, seenFirst, firstPage ?? [], added);
   const firstRevision = latest.data?.liveReview === "available" ? latest.data : undefined;
-  const live =
-    latest.data?.liveReview === "unavailable" ||
-    (firstRevision !== undefined &&
-      (firstRevision.headSha !== review?.currentHeadSha ||
-        firstRevision.baseSha !== review?.baseSha))
-      ? undefined
-      : review;
+  const revisionMismatch =
+    firstRevision !== undefined &&
+    review !== undefined &&
+    (firstRevision.headSha !== review.currentHeadSha || firstRevision.baseSha !== review.baseSha);
+  const attemptedReviewReload = useRef<typeof firstRevision>(undefined);
+  useEffect(() => {
+    const prior = observed.current;
+    observed.current = { reviewKey, page: latest.data };
+    if (firstRevision !== undefined && attemptedReviewReload.current === firstRevision) return;
+    if (
+      prior.reviewKey !== undefined &&
+      prior.reviewKey !== reviewKey &&
+      prior.page === latest.data &&
+      (firstRevision === undefined || revisionMismatch)
+    ) {
+      // A separately refreshed diff changed first: refresh the comments rather
+      // than rereading the diff against the old page.
+      if (!latest.loading) latest.reload();
+      return;
+    }
+    if (firstRevision && revisionMismatch && !latest.loading && !reviewLoading) {
+      // Retry against this page once, even if the reread returns a third revision.
+      attemptedReviewReload.current = firstRevision;
+      reloadReview();
+    }
+  }, [
+    firstRevision,
+    latest.data,
+    latest.loading,
+    latest.reload,
+    reloadReview,
+    reviewKey,
+    reviewLoading,
+    revisionMismatch,
+  ]);
+  const live = latest.data?.liveReview === "unavailable" || revisionMismatch ? undefined : review;
   const pageCursor = olderCursor === undefined ? firstCursor : olderCursor;
   const inline = new Map<string, DiffLineComment[]>();
   const history = new Map<string, DiffLineComment[]>();
@@ -145,6 +173,9 @@ export function ReviewDiff({
             Retry comments
           </button>
         </p>
+      )}
+      {revisionMismatch && comments.length === 0 && (
+        <p role="status">The current review revision is unavailable.</p>
       )}
       {live === undefined && comments.length > 0 && (
         <section aria-label="Saved diff comments">

@@ -162,6 +162,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let hostMergeObserved = false;
   let linePageSize = Infinity;
   let reviewUnavailable = false;
+  let commentsHead: string | undefined;
+  const nextReviews: Partial<MergeReview>[] = [];
   const submittedLineComments: unknown[] = [];
   let appendComment = false;
   let loseComment = false;
@@ -401,14 +403,16 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       return Response.json({
         liveReview: before !== null ? "skipped" : reviewUnavailable ? "unavailable" : "available",
         baseSha: before !== null || reviewUnavailable ? null : review.baseSha,
-        headSha: before !== null || reviewUnavailable ? null : review.currentHeadSha,
+        headSha:
+          before !== null || reviewUnavailable ? null : (commentsHead ?? review.currentHeadSha),
         nextCursor: start > 0 ? page[0]?.id : null,
         comments: page.map((comment) => ({
           ...comment,
           previousRevision:
             before !== null || reviewUnavailable
               ? null
-              : comment.baseSha !== review.baseSha || comment.headSha !== review.currentHeadSha,
+              : comment.baseSha !== review.baseSha ||
+                comment.headSha !== (commentsHead ?? review.currentHeadSha),
         })),
       });
     }
@@ -417,7 +421,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       holdReview = undefined;
       if (held !== undefined) await held;
       if (reviewUnavailable) return new Response(null, { status: 502 });
-      return Response.json(review);
+      return Response.json({ ...review, ...nextReviews.shift() });
     }
     if (path === `/api/decisions/${CARD}/host-outcome` && init?.method === "POST") {
       const { hostOutcome } = JSON.parse(String(init.body));
@@ -582,6 +586,12 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         line: 21,
         body,
       });
+    },
+    setCommentsHead(head: string) {
+      commentsHead = head;
+    },
+    queueReviewResponses(...responses: Partial<MergeReview>[]) {
+      nextReviews.push(...responses);
     },
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
@@ -1243,7 +1253,7 @@ describe("merge review from an issue", () => {
     return { user, panel };
   }
 
-  it("reloads review comments for the first and next concrete revision but not undefined to undefined", async () => {
+  it("loads first-page comments once through initial review resolution and reloads for a later revision", async () => {
     const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token: "fixture" });
     const comments = vi.spyOn(api, "getMergeLineComments").mockResolvedValue({
       liveReview: "unavailable",
@@ -1252,7 +1262,14 @@ describe("merge review from an issue", () => {
       nextCursor: null,
       comments: [],
     });
-    const initial = { api, decisionId: CARD, revision: 0, stale: false };
+    const initial = {
+      api,
+      decisionId: CARD,
+      revision: 0,
+      stale: false,
+      reviewLoading: false,
+      reloadReview: vi.fn(),
+    };
     const { rerender } = render(<ReviewDiff {...initial} />);
     await waitFor(() => expect(comments).toHaveBeenCalledTimes(1));
     await act(async () => {
@@ -1271,13 +1288,73 @@ describe("merge review from an issue", () => {
       files: [],
       truncated: false,
     };
-    rerender(<ReviewDiff {...initial} review={review} />);
-    await waitFor(() => expect(comments).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      rerender(<ReviewDiff {...initial} review={review} />);
+    });
+    expect(comments).toHaveBeenCalledTimes(1);
     rerender(<ReviewDiff {...initial} review={{ ...review, currentHeadSha: "f".repeat(40) }} />);
-    await waitFor(() => expect(comments).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(2));
+    expect(initial.reloadReview).not.toHaveBeenCalled();
     expect(comments.mock.calls.every(([id, before]) => id === CARD && before === undefined)).toBe(
       true,
     );
+  });
+
+  it("opens a matching review and requests first-page comments once", async () => {
+    const server = fakeBoardServer();
+    const { panel } = await openReview(server);
+    await within(panel).findByRole("heading", { name: "Changed files" });
+    await act(async () => {});
+    expect(
+      server.requests().filter((path) => path === `/api/decisions/${CARD}/merge-review/comments`),
+    ).toHaveLength(1);
+    expect(
+      server.requests().filter((path) => path === `/api/decisions/${CARD}/merge-review`),
+    ).toHaveLength(1);
+  });
+
+  it.each([true, false])("rereads a mismatched review once (converges: %s)", async (converges) => {
+    const server = fakeBoardServer();
+    const movedHead = "f".repeat(40);
+    server.setCommentsHead(movedHead);
+    server.queueReviewResponses(
+      {},
+      {
+        currentHeadSha: converges ? movedHead : "e".repeat(40),
+        headChanged: true,
+        mergeable: false,
+        files: [
+          {
+            path: "changed-after-comments.txt",
+            status: "modified",
+            additions: 1,
+            deletions: 0,
+            patch: null,
+            patchTruncated: false,
+          },
+        ],
+      },
+    );
+    const { panel } = await openReview(server);
+    if (converges) {
+      expect(await within(panel).findByText(/changed-after-comments.txt/)).toBeTruthy();
+      expect(within(panel).queryByText("The current review revision is unavailable.")).toBeNull();
+    } else {
+      await within(panel).findByText("The current review revision is unavailable.");
+      await waitFor(() => {
+        expect(
+          server.requests().filter((path) => path === `/api/decisions/${CARD}/merge-review`),
+        ).toHaveLength(2);
+      });
+      expect(within(panel).queryByRole("heading", { name: "Changed files" })).toBeNull();
+      expect(within(panel).queryByText(/changed-after-comments.txt/)).toBeNull();
+    }
+    await act(async () => {});
+    const reads = server.requests();
+    expect(reads.filter((path) => path === `/api/decisions/${CARD}/merge-review`)).toHaveLength(2);
+    expect(
+      reads.filter((path) => path === `/api/decisions/${CARD}/merge-review/comments`),
+    ).toHaveLength(1);
   });
 
   it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {

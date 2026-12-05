@@ -235,6 +235,7 @@ export class WakeStore {
               eq(event.trust, "relay"),
               sql`json_extract(${event.payload}, '$.agentId') = ${wake.agentId}`,
               sql`json_extract(${event.payload}, '$.attempts') = ${wake.attempts}`,
+              sql`json_extract(${event.payload}, '$.state') IN ('done', 'failed')`,
             ),
           )
           .get()?.state;
@@ -246,6 +247,21 @@ export class WakeStore {
         // exact durable completion settles it without restoring execution.
         if (!knownWakeTrigger(triggerType)) {
           this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
+          log.append({
+            projectId,
+            threadId,
+            type: "agent.wake_completed",
+            actor: { kind: "system", id: systemActorId },
+            trust: "relay",
+            causedBy: wake.triggerId,
+            payload: {
+              agentId: wake.agentId,
+              attempts: wake.attempts,
+              state: "failed",
+              reason: "unsupported_trigger_interrupted",
+            },
+          });
+          this.finish(wake.agentId, wake.triggerId, wake.attempts, "failed");
           continue;
         }
         const toolCall = this.db

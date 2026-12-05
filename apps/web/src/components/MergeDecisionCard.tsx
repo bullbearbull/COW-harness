@@ -408,6 +408,8 @@ function MergeReviewPanel({
         api={api}
         decisionId={decision.id}
         review={review}
+        reviewLoading={reviewRead.loading}
+        reloadReview={reviewRead.reload}
         revision={revision}
         stale={stale}
       />
