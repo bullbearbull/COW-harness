@@ -1,9 +1,16 @@
 import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
-import type { Board } from "../board.js";
+import type { Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
-import { isWorkerWake, knownWakeTrigger, type WakeStore, workerWakeReason } from "./wakes.js";
+import {
+  isWorkerWake,
+  knownWakeTrigger,
+  type WakeStore,
+  WORKER_RUN_LIMIT,
+  WORKER_STALE,
+  workerWakeReason,
+} from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
@@ -252,19 +259,12 @@ export class Router {
   ) {}
 
   attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
-    const chainLimited = new WeakSet<StoredEvent>();
-    const prepareWake = log.subscribeBeforeCommit((stored) => {
-      const { line } = stored;
-      if (!knownWakeTrigger(line.type)) return;
-      const target =
-        line.type === DIFF_COMMENT_CREATED
-          ? this.#diffCommentTarget(line)
-          : isWorkerWake(line.type)
-            ? this.#workerWatchdogTarget(stored, log)
-            : this.#target(line.payload as MessageEnvelope);
-      if (target === undefined) return;
-      const thread =
-        stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
+    const chainLimited = new WeakMap<StoredEvent, string[]>();
+    const enqueueDurably = (
+      stored: StoredEvent,
+      target: string,
+      thread: ThreadRow | undefined,
+    ): void => {
       if (thread !== undefined && isClosedThread(thread.status)) {
         this.board.recordClosedThreadRejection(
           thread,
@@ -278,22 +278,41 @@ export class Router {
         );
         return;
       }
-      // Owner answers already have an atomic outbox, including their own
-      // model-unavailable retry and first-call fence. Do not journal them twice.
+      // Owner answers already have their own atomic outbox.
       if (stored.line.type === "message.decision.answer") {
         if (stored.line.trust === "principal") this.store.resetChain(stored.line.project);
         return;
       }
-      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit")
-        chainLimited.add(stored);
-    });
-    // A rolled-back event never reaches this listener; its marker is weak so
-    // the aborted transaction also cannot leave diagnostics buffered in memory.
-    const diagnoseLimit = log.subscribe((stored) => {
-      if (chainLimited.delete(stored)) {
-        const { project, id } = stored.line;
-        console.warn(`agent chain limit reached in ${project}; ${id} wakes nobody`);
+      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit") {
+        const limited = chainLimited.get(stored) ?? [];
+        limited.push(stored.line.id);
+        chainLimited.set(stored, limited);
+        return;
       }
+    };
+    const prepareWake = log.subscribeBeforeCommit((stored) => {
+      const { line } = stored;
+      if (!knownWakeTrigger(line.type)) return;
+      const watchdog = isWorkerWake(line.type)
+        ? this.#workerWatchdogThread(stored, log)
+        : undefined;
+      const target =
+        line.type === DIFF_COMMENT_CREATED
+          ? this.#diffCommentTarget(line)
+          : isWorkerWake(line.type)
+            ? watchdog?.orchestratorId
+            : this.#target(line.payload as MessageEnvelope);
+      if (target === undefined) return;
+      const thread =
+        watchdog ?? (line.thread === null ? undefined : this.board.getThread(line.thread));
+      enqueueDurably(stored, target, thread);
+    });
+    // Rolled-back events are never announced and weak markers do not retain them.
+    const diagnoseLimit = log.subscribe((stored) => {
+      for (const id of chainLimited.get(stored) ?? []) {
+        console.warn(`agent chain limit reached in ${stored.line.project}; ${id} wakes nobody`);
+      }
+      chainLimited.delete(stored);
     });
     const prepare = () => {
       prepareWake();
@@ -350,10 +369,9 @@ export class Router {
     }
   }
 
-  #workerWatchdogTarget({ line, seq }: StoredEvent, log: EventLog): string | undefined {
+  #workerWatchdogThread({ line, seq }: StoredEvent, log: EventLog): ThreadRow | undefined {
     const { sessionId, issueId } = line.payload;
     if (
-      line.thread === null ||
       line.actor.kind !== "worker" ||
       line.trust !== "relay" ||
       !isWorkerWake(line.type) ||
@@ -364,31 +382,42 @@ export class Router {
       return undefined;
     const session = this.board.getSession(sessionId);
     const issue = this.board.getIssue(issueId);
-    const thread = this.board.getThread(line.thread);
     if (
-      session === undefined ||
-      session.workerId !== line.actor.id ||
+      session?.workerId !== line.actor.id ||
       session.issueId !== issueId ||
       issue?.projectId !== line.project ||
-      issue.threadId !== line.thread ||
-      thread?.projectId !== line.project
+      (line.thread !== null && issue.threadId !== line.thread)
     )
       return undefined;
     const [creation] = log.list({
       projectId: line.project,
-      threadId: line.thread,
       types: ["session.created"],
       sessionId,
       issueId,
       beforeSeq: seq,
       limit: 1,
     });
+    const started = creation?.line;
+    // Only the originating Orchestrator can receive a Worker notice. An
+    // issue association (including a decision-only thread) assigns no caller.
     if (
-      creation?.line.actor.kind !== "orchestrator" ||
-      creation.line.actor.id !== thread.orchestratorId
+      started?.payload.workerId !== session.workerId ||
+      started.actor.kind !== "orchestrator" ||
+      started.trust !== "relay"
     )
       return undefined;
-    return thread.orchestratorId;
+    const thread =
+      started.thread === null
+        ? this.board.threadOfOrchestrator(started.actor.id)
+        : this.board.getThread(started.thread);
+    if (
+      thread?.projectId !== line.project ||
+      thread.orchestratorId !== started.actor.id ||
+      (line.thread !== null && line.thread !== thread.id) ||
+      (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
+    )
+      return undefined;
+    return thread;
   }
 
   #diffCommentTarget(line: StoredEvent["line"]): string | undefined {

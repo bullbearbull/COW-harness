@@ -529,6 +529,17 @@ export class BuiltinWorkers implements WorkerGateway {
           : { kind: "done", result };
     } catch (error) {
       session.acceptingPrompts = false;
+      // A provider may reject after the wall-clock limit, but before the
+      // deadline callback runs. Keep normal cleanup and the original outcome.
+      if (
+        session.canceled === undefined &&
+        !signal.aborted &&
+        !this.#shutdown.signal.aborted &&
+        session.deadline !== undefined &&
+        clock.now() >= session.deadline.at
+      ) {
+        session.runLimitReached = true;
+      }
       outcome =
         session.canceled === undefined
           ? {

@@ -613,7 +613,10 @@ export class Board extends BoardData {
       .where(
         and(
           eq(t.event.projectId, thread.projectId),
-          eq(t.event.threadId, thread.id),
+          or(
+            eq(t.event.threadId, thread.id),
+            and(isNull(t.event.threadId), eq(t.agentWake.agentId, thread.orchestratorId)),
+          ),
           inArray(t.agentWake.state, ["queued", "running"]),
         ),
       )
@@ -1972,16 +1975,20 @@ export class Board extends BoardData {
   }
 
   linkIssueDecisionThread(issue: IssueRow, thread: ThreadRow, meta: ChangeMeta): void {
-    if (thread.projectId !== issue.projectId) throw new Error("Decision thread project mismatch.");
-    const linked = this.#db
-      .update(t.issue)
-      .set({ threadId: thread.id, updatedAt: this.#clock.iso() })
-      .where(and(eq(t.issue.id, issue.id), isNull(t.issue.threadId)))
-      .run();
-    if (linked.changes !== 1) throw new ToolFailure("conflict", "The issue already has a thread.");
-    this.#event("issue.updated", issue.projectId, meta, {
-      issueId: issue.id,
-      changes: { threadId: { from: null, to: thread.id } },
+    this.#log.transaction(() => {
+      if (thread.projectId !== issue.projectId)
+        throw new Error("Decision thread project mismatch.");
+      const linked = this.#db
+        .update(t.issue)
+        .set({ threadId: thread.id, updatedAt: this.#clock.iso() })
+        .where(and(eq(t.issue.id, issue.id), isNull(t.issue.threadId)))
+        .run();
+      if (linked.changes !== 1)
+        throw new ToolFailure("conflict", "The issue already has a thread.");
+      this.#event("issue.updated", issue.projectId, meta, {
+        issueId: issue.id,
+        changes: { threadId: { from: null, to: thread.id } },
+      });
     });
   }
 
