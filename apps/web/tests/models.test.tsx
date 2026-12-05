@@ -1187,6 +1187,65 @@ describe("models", () => {
     expect(cells.slice(0, 2).map((cell) => cell.textContent)).toEqual(["3", "10"]);
   });
 
+  it("rebuilds exact model usage on lost-cursor replay and keeps counting after resume", async () => {
+    const { fetchImpl, closeStream } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    await openModels();
+    const usage = within(screen.getByRole("region", { name: "Usage" }));
+    const input = { modelName: "Think", step: 1, inputTokens: 2, outputTokens: 1, costUsd: 0.125 };
+    const turn = (n: number, payload: Record<string, unknown>) => ({
+      ...chatEvent(1, "unused"),
+      id: `evt_01JF3Q2A4B5C6D7E8F9G0H${String(n).padStart(4, "0")}`,
+      type: "model.turn",
+      payload,
+    });
+    const old = Array.from({ length: 260 }, (_, i) =>
+      turn(i + 1, i === 0 ? { modelName: "Think", error: "Fixture failure" } : input),
+    );
+    const fresh = turn(261, input);
+    const makeStream = (lines: readonly ReturnType<typeof turn>[]) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(lines.map(streamEntry).join("")));
+            controller.close();
+          },
+        }),
+      );
+    const baseFetch = fetchImpl.getMockImplementation();
+    if (!baseFetch) throw new Error("Expected fixture server.");
+    let reconnect = 0;
+    fetchImpl.mockImplementation((url, init) => {
+      if (url !== `${API}/events`) return baseFetch(url, init);
+      switch (reconnect++) {
+        case 0:
+          return Promise.resolve(makeStream(old));
+        case 1:
+          return Promise.resolve(
+            Response.json({ error: { code: "invalid_input" } }, { status: 400 }),
+          );
+        case 2:
+          return Promise.resolve(makeStream(old.slice(0, -1)));
+        default:
+          return Promise.resolve(makeStream([...old.slice(-1), fresh]));
+      }
+    });
+    const cells = () =>
+      within(usage.getByRole("row", { name: /^Think/ }))
+        .getAllByRole("cell")
+        .map((cell) => cell.textContent);
+    vi.useFakeTimers();
+    await act(async () => closeStream());
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(cells()).toEqual(["260", "518", "259", "$32.375", "1"]);
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(cells()).toEqual(["259", "516", "258", "$32.25", "1"]);
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(cells()).toEqual(["261", "520", "260", "$32.5", "1"]);
+    const requests = fetchImpl.mock.calls.filter(([url]) => url === `${API}/events`);
+    expect(new Headers(requests.at(-1)?.[1]?.headers).get("Last-Event-ID")).toBe(old.at(-2)?.id);
+  });
+
   it("aggregates streamed turns by catalog name, counts errors, and ignores replayed IDs", async () => {
     const { fetchImpl, turn } = fakeServer();
     render(<App fetchImpl={fetchImpl} />);
