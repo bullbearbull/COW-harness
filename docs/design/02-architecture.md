@@ -215,3 +215,14 @@ wake, 처리 중인 병합이 있으면 남은 일의 종류와 ID를 돌려주�
 - [SPEC] 사람의 결정은 그 턴에 시각(UTC)과 원문으로 남긴다.
 - [SPEC] 코드나 git 기록에 이미 있는 것은 기억에 쓰지 않는다.
 - [SPEC] 기억도 이벤트 기록에 남으므로 누가 언제 바꿨는지 알 수 있다.
+
+### Review history and forward-compatible wakes
+
+Older diff-comment pages use archived events only. The client classifies their
+revision against the latest first page and restarts paging when that page leaves a gap.
+
+A wake for an unknown trigger remains pending. The scheduler records one
+diagnostic per wake ID without loading the trigger content.
+
+An owner can recheck a recorded not-merged result. Only host evidence of the
+approved revision corrects the decision; the retired approval is never retried.

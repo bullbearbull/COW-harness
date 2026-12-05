@@ -22,7 +22,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
-import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
+import { mergeNeedsReconciliation, observedMerge, reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
   type AssignmentConfirmation,
@@ -782,6 +782,21 @@ export class Engine {
       files: diff.files,
       truncated: diff.truncated,
     };
+  }
+
+  /** Re-read host evidence without retrying the retired write. */
+  async recheckMergeHostOutcome(decisionId: string, personId: string) {
+    const before = this.board.mergeHostRecheckTarget(decisionId, personId);
+    if (before.alreadyCorrected) return { hostOutcome: "merged", corrected: true } as const;
+    const evidence = await observedMerge(this.#repo, before.action);
+    const after = this.board.mergeHostRecheckTarget(decisionId, personId);
+    if (after.alreadyCorrected) return { hostOutcome: "merged", corrected: true } as const;
+    if (after.priorRecordId !== before.priorRecordId)
+      throw new ToolFailure("conflict", "The recorded host outcome has changed.");
+    if (evidence.kind !== "same_revision")
+      return { hostOutcome: "not_merged", corrected: false } as const;
+    this.board.correctMergeHostOutcome(decisionId, personId, before.priorRecordId, evidence);
+    return { hostOutcome: "merged", corrected: true } as const;
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */

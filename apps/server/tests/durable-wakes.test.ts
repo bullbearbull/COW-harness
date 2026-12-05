@@ -191,6 +191,61 @@ describe("durable routing", () => {
     expect(quiet.prompts).toHaveLength(1);
   });
 
+  it("parks an unknown wake through queue processing and restarts, diagnosing it once", async () => {
+    const { engine, owner, project, start, quiet } = fixture();
+    const unknown = engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      actor: { kind: "human", id: owner.id },
+      trust: "principal",
+      type: "decision.future_wake",
+      payload: { text: "Fixture trigger content must not reach the diagnostic." },
+    });
+    engine.database.db
+      .insert(agentWake)
+      .values({
+        agentId: project.coordinatorId,
+        triggerId: unknown.id,
+        state: "queued",
+        attempts: 0,
+        queuedAt: unknown.ts,
+      })
+      .run();
+    engine.scheduler.enqueue(project.coordinatorId, unknown.id);
+    expect(await engine.idle()).toBeUndefined();
+    const diagnostics = (e: Engine) =>
+      e.log.list({ types: ["agent.wake_interrupted"] }).map(({ line }) => line.payload);
+    expect(rows(engine)).toMatchObject([{ triggerId: unknown.id, state: "queued", attempts: 0 }]);
+    expect(diagnostics(engine)).toEqual([
+      {
+        wakeId: `${project.coordinatorId}:${unknown.id}`,
+        triggerType: "decision.future_wake",
+      },
+    ]);
+    expect(quiet.prompts).toHaveLength(0);
+    const known = engine.postChat(project.id, owner.id, "Known wake");
+    await engine.close();
+    const second = start();
+    await second.idle();
+    expect(rows(second)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ triggerId: unknown.id, state: "queued", attempts: 0 }),
+        expect.objectContaining({ triggerId: known.id, state: "done", attempts: 1 }),
+      ]),
+    );
+    expect(quiet.prompts).toHaveLength(1);
+    expect(diagnostics(second)).toHaveLength(1);
+    await second.close();
+    const third = start();
+    await third.idle();
+    expect(diagnostics(third)).toHaveLength(1);
+    expect(rows(third)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ triggerId: unknown.id, state: "queued", attempts: 0 }),
+      ]),
+    );
+  });
+
   it("rolls the trigger and its prepared wake back together, before scheduling either", async () => {
     const { engine, owner, project, quiet } = fixture();
     const unsubscribe = engine.log.subscribeBeforeCommit(({ line }) => {

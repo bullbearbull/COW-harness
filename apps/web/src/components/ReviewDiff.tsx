@@ -20,7 +20,9 @@ function mergeCommentPages(...pages: DiffLineComment[][]): DiffLineComment[] {
   for (const page of pages) {
     for (const comment of page) byId.set(comment.id, comment);
   }
-  return [...byId.values()].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts));
+  return [...byId.values()].sort(
+    (left, right) => Date.parse(left.ts) - Date.parse(right.ts) || left.id.localeCompare(right.id),
+  );
 }
 
 export function ReviewDiff({
@@ -41,25 +43,64 @@ export function ReviewDiff({
     [api, decisionId],
   );
   const latest = useBoardRead(load, revision);
+  const reviewKey =
+    review === undefined ? undefined : JSON.stringify([review.baseSha, review.currentHeadSha]);
+  const observedReview = useRef(reviewKey);
+  useEffect(() => {
+    const prior = observedReview.current;
+    observedReview.current = reviewKey;
+    if (prior !== undefined && prior !== reviewKey) latest.reload();
+  }, [reviewKey, latest.reload]);
   const [older, setOlder] = useState<DiffLineComment[]>([]);
   const [seenFirst, setSeenFirst] = useState<DiffLineComment[]>([]);
+  const previousFirst = useRef<DiffLineComment[] | undefined>(undefined);
   const firstPage = latest.data?.comments;
-  useEffect(() => {
-    if (firstPage !== undefined) setSeenFirst((existing) => mergeCommentPages(existing, firstPage));
-  }, [firstPage]);
+  const firstCursor = latest.data?.nextCursor;
   const [olderCursor, setOlderCursor] = useState<string | null>();
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const readOlder = useRef<AbortController | null>(null);
   useEffect(() => () => readOlder.current?.abort(), []);
+  useEffect(() => {
+    if (firstPage === undefined) return;
+    const prior = previousFirst.current;
+    previousFirst.current = firstPage;
+    const first = firstPage[0];
+    const priorNewest = prior?.at(-1);
+    if (
+      firstCursor &&
+      first &&
+      priorNewest &&
+      Date.parse(first.ts) >= Date.parse(priorNewest.ts) &&
+      !firstPage.some(({ id }) => prior?.some((seen) => seen.id === id))
+    ) {
+      // A disjoint newer head can hide events between the loaded pages.
+      // Start at the new boundary, while retaining all already visible comments.
+      readOlder.current?.abort();
+      readOlder.current = null;
+      setLoadingOlder(false);
+      setHistoryError("");
+      setOlderCursor(undefined);
+    }
+    setSeenFirst((existing) => mergeCommentPages(existing, firstPage));
+  }, [firstPage, firstCursor]);
   const [added, setAdded] = useState<DiffLineComment[]>([]);
   const comments = mergeCommentPages(older, seenFirst, firstPage ?? [], added);
-  const live = latest.data?.liveReview !== "unavailable" ? review : undefined;
-  const pageCursor = olderCursor === undefined ? latest.data?.nextCursor : olderCursor;
+  const firstRevision = latest.data?.liveReview === "available" ? latest.data : undefined;
+  const live =
+    latest.data?.liveReview === "unavailable" ||
+    (firstRevision !== undefined &&
+      (firstRevision.headSha !== review?.currentHeadSha ||
+        firstRevision.baseSha !== review?.baseSha))
+      ? undefined
+      : review;
+  const pageCursor = olderCursor === undefined ? firstCursor : olderCursor;
   const inline = new Map<string, DiffLineComment[]>();
   const history = new Map<string, DiffLineComment[]>();
   for (const comment of live === undefined ? [] : comments) {
-    const onReview = comment.headSha === live?.currentHeadSha && comment.baseSha === live.baseSha;
+    const onReview =
+      comment.headSha === (firstRevision?.headSha ?? live?.currentHeadSha) &&
+      comment.baseSha === (firstRevision?.baseSha ?? live?.baseSha);
     const group = onReview ? inline : history;
     const key = onReview ? anchorKey(comment) : revisionOf(comment);
     group.set(key, [...(group.get(key) ?? []), comment]);
@@ -85,8 +126,10 @@ export function ReviewDiff({
     } catch (failure) {
       if (!controller.signal.aborted) setHistoryError(errorMessage(failure));
     } finally {
-      if (!controller.signal.aborted) setLoadingOlder(false);
-      readOlder.current = null;
+      if (readOlder.current === controller) {
+        readOlder.current = null;
+        if (!controller.signal.aborted) setLoadingOlder(false);
+      }
     }
   }
 

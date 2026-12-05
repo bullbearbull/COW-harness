@@ -1,10 +1,20 @@
+import { MessageKind } from "@cow-harness/protocol";
 import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import { agentWake, agentWakeChain, event, thread } from "../db/schema.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
+import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 
 export type Wake = typeof agentWake.$inferSelect;
+
+const WAKE_TRIGGERS = new Set<string>([
+  ...MessageKind.options.map((kind) => `message.${kind}`),
+  DIFF_COMMENT_CREATED,
+]);
+export function knownWakeTrigger(type: string): boolean {
+  return WAKE_TRIGGERS.has(type);
+}
 
 function key(agentId: string, triggerId: string) {
   return and(eq(agentWake.agentId, agentId), eq(agentWake.triggerId, triggerId));
@@ -72,6 +82,26 @@ export class WakeStore {
   }
 
   start(agentId: string, triggerId: string): number | undefined {
+    const trigger = this.db
+      .select({
+        projectId: event.projectId,
+        threadId: event.threadId,
+        triggerType: event.type,
+      })
+      .from(event)
+      .where(eq(event.id, triggerId))
+      .get();
+    if (trigger === undefined) return undefined;
+    if (!knownWakeTrigger(trigger.triggerType)) {
+      const pending = this.db
+        .select()
+        .from(agentWake)
+        .where(and(key(agentId, triggerId), eq(agentWake.state, "queued")))
+        .get();
+      if (pending && this.completion)
+        this.#warnUnknown(this.completion.log, this.completion.systemActorId, pending, trigger);
+      return undefined;
+    }
     return this.db
       .update(agentWake)
       .set({
@@ -133,6 +163,39 @@ export class WakeStore {
       .run();
   }
 
+  #warnUnknown(
+    log: EventLog,
+    systemActorId: string,
+    wake: Wake,
+    trigger: { projectId: string; threadId: string | null; triggerType: string },
+  ) {
+    log.transaction(() => {
+      const wakeId = `${wake.agentId}:${wake.triggerId}`;
+      const previous = this.db
+        .select({ id: event.id })
+        .from(event)
+        .where(
+          and(
+            eq(event.type, "agent.wake_interrupted"),
+            eq(event.projectId, trigger.projectId),
+            eq(event.causedBy, wake.triggerId),
+            sql`json_extract(${event.payload}, '$.wakeId') = ${wakeId}`,
+          ),
+        )
+        .get();
+      if (previous !== undefined) return;
+      log.append({
+        projectId: trigger.projectId,
+        threadId: trigger.threadId,
+        actor: { kind: "system", id: systemActorId },
+        trust: "relay",
+        type: "agent.wake_interrupted",
+        causedBy: wake.triggerId,
+        payload: { wakeId, triggerType: trigger.triggerType },
+      });
+    });
+  }
+
   recover(log: EventLog, systemActorId: string): Wake[] {
     return log.transaction(() => {
       const pending = this.db
@@ -141,6 +204,7 @@ export class WakeStore {
           projectId: event.projectId,
           threadId: event.threadId,
           triggerSeq: event.seq,
+          triggerType: event.type,
         })
         .from(agentWake)
         .innerJoin(event, eq(event.id, agentWake.triggerId))
@@ -148,7 +212,11 @@ export class WakeStore {
         .orderBy(asc(event.seq), asc(agentWake.agentId))
         .all();
       const ready: Wake[] = [];
-      for (const { wake, projectId, threadId, triggerSeq } of pending) {
+      for (const { wake, projectId, threadId, triggerSeq, triggerType } of pending) {
+        if (!knownWakeTrigger(triggerType)) {
+          this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
+          continue;
+        }
         if (wake.state === "queued") {
           ready.push(wake);
           continue;
