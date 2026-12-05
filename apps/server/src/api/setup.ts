@@ -161,7 +161,9 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
   type Reading = { protection: BranchProtectionStatus; checkedAt: string };
   const protectionFlights = new Map<string, Promise<Reading>>();
   const protectionCache = new Map<string, { value: Reading; expiresAt: number }>();
-  async function protectionFor(repo: string, key: string) {
+  async function protectionFor(repo: string) {
+    // The fixed credential is scoped by this mount, not by its secret value.
+    const key = repo.toLowerCase();
     const cached = protectionCache.get(key);
     if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
     if (cached !== undefined) protectionCache.delete(key);
@@ -189,12 +191,17 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     c.header("Cache-Control", "no-store");
     const projectId = c.req.param("projectId");
     const personId = c.get("personId");
-    const repository = setupRepository(engine.requireMember(projectId, personId));
+    const ownedRepository = () => {
+      const project = engine.board.getProject(projectId);
+      if (project?.ownerId !== personId) throw notFound("The setup repository");
+      return setupRepository(project);
+    };
+    const repository = ownedRepository();
     if (repository === null) throw notFound("The setup repository");
     const { repo } = repository;
     const normalizedRepo = repo.toLowerCase();
-    const reading = await protectionFor(repo, `${projectId}:${normalizedRepo}`);
-    const updated = setupRepository(engine.requireMember(projectId, personId));
+    const reading = await protectionFor(repo);
+    const updated = ownedRepository();
     if (updated?.repo.toLowerCase() !== normalizedRepo) throw notFound("The setup repository");
     return c.json({ repo, ...reading });
   });

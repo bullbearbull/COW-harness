@@ -7,7 +7,7 @@ import {
   RoleId,
   type RoleSpec,
 } from "@cow-harness/protocol";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Board } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
@@ -32,14 +32,32 @@ const accountFields = {
   checkedAt: providerAccount.checkedAt,
 };
 
-interface BalanceRefresh {
-  nextAttemptAt: number;
-  pending?: Promise<{
-    provider: string;
-    balanceSource: BalanceSource;
-    lastBalance: number | null;
-    checkedAt: string | null;
-  }>;
+interface ProviderAccountView {
+  provider: string;
+  balanceSource: BalanceSource;
+  lastBalance: number | null;
+  checkedAt: string | null;
+}
+
+function presentAccount(account: ProviderAccountView): ProviderAccountView {
+  return account.balanceSource === "counted"
+    ? { ...account, lastBalance: null, checkedAt: null }
+    : account;
+}
+
+interface BalanceSample {
+  lastBalance: number;
+  checkedAt: string;
+}
+
+interface BalanceJoiner {
+  result: Promise<ProviderAccountView>;
+  invalidated: boolean;
+}
+
+interface BalanceFlight {
+  sample: Promise<BalanceSample>;
+  projects: Map<string, BalanceJoiner>;
 }
 
 const TURN_TARGETS = ["coordinator", "orchestrator"] as const;
@@ -385,7 +403,9 @@ export class ModelAssignments {
       .run();
   }
 
-  #balanceRefreshes = new Map<string, BalanceRefresh>();
+  // The server resolves one pay-as-you-go key. Never use its value as a cache key.
+  #balanceFlight?: BalanceFlight;
+  #nextBalanceAttemptAt = Number.NEGATIVE_INFINITY;
 
   accounts(projectId: string) {
     return this.#deps.db
@@ -393,7 +413,8 @@ export class ModelAssignments {
       .from(providerAccount)
       .where(eq(providerAccount.projectId, projectId))
       .orderBy(providerAccount.provider)
-      .all();
+      .all()
+      .map(presentAccount);
   }
 
   saveAccount(projectId: string, provider: string, balanceSource: BalanceSource) {
@@ -405,18 +426,24 @@ export class ModelAssignments {
       .values({ id: this.#deps.ids.next("pac"), projectId, provider, balanceSource })
       .onConflictDoUpdate({
         target: [providerAccount.projectId, providerAccount.provider],
-        set: { balanceSource },
+        set: {
+          balanceSource,
+          // A switch back to provider mode starts unmeasured, even after restart.
+          ...(balanceSource === "provider_api"
+            ? {
+                lastBalance: sql`case when ${providerAccount.balanceSource} = 'counted' then null else ${providerAccount.lastBalance} end`,
+                checkedAt: sql`case when ${providerAccount.balanceSource} = 'counted' then null else ${providerAccount.checkedAt} end`,
+              }
+            : {}),
+        },
       })
       .returning(accountFields)
       .get();
     if (provider === BALANCE_PROVIDER && balanceSource === "counted") {
-      const previous = this.#balanceRefreshes.get(projectId);
-      if (previous) {
-        // Invalidate in-flight writes without making toggling a cooldown bypass.
-        this.#balanceRefreshes.set(projectId, { nextAttemptAt: previous.nextAttemptAt });
-      }
+      const joiner = this.#balanceFlight?.projects.get(projectId);
+      if (joiner) joiner.invalidated = true;
     }
-    return account;
+    return presentAccount(account);
   }
 
   refreshAccount(projectId: string, provider: string) {
@@ -433,41 +460,55 @@ export class ModelAssignments {
       throw new ToolFailure("conflict", "Select Provider API before refreshing the balance.");
     }
 
-    const now = this.#deps.clock.now();
-    for (const [id, entry] of this.#balanceRefreshes) {
-      if (!entry.pending && entry.nextAttemptAt <= now) this.#balanceRefreshes.delete(id);
+    let flight = this.#balanceFlight;
+    if (!flight) {
+      const now = this.#deps.clock.now();
+      if (now < this.#nextBalanceAttemptAt) {
+        throw new ToolFailure(
+          "conflict",
+          "Provider balance was requested recently. Try again shortly.",
+          true,
+        );
+      }
+      this.#nextBalanceAttemptAt = now + BALANCE_REFRESH_COOLDOWN_MS;
+      flight = {
+        sample: readProviderBalance().then((lastBalance) => ({
+          lastBalance,
+          checkedAt: this.#deps.clock.iso(),
+        })),
+        projects: new Map(),
+      };
+      this.#balanceFlight = flight;
     }
-    const previous = this.#balanceRefreshes.get(projectId);
-    if (previous?.pending) return previous.pending;
-    if (previous) {
-      throw new ToolFailure(
-        "conflict",
-        "Provider balance was requested recently. Try again shortly.",
-        true,
-      );
+
+    const joined = flight.projects.get(projectId);
+    if (joined) {
+      if (joined.invalidated)
+        throw new ToolFailure("conflict", "The provider balance source changed.");
+      return joined.result;
     }
-    const attempt: BalanceRefresh = {
-      nextAttemptAt: now + BALANCE_REFRESH_COOLDOWN_MS,
+    const joiner: BalanceJoiner = {
+      invalidated: false,
+      result: flight.sample
+        .then((sample) => {
+          if (joiner.invalidated) {
+            throw new ToolFailure("conflict", "The provider balance source changed.");
+          }
+          const updated = this.#deps.db
+            .update(providerAccount)
+            .set(sample)
+            .where(and(scope, eq(providerAccount.balanceSource, "provider_api")))
+            .returning(accountFields)
+            .get();
+          if (!updated) throw notFound("Provider account");
+          return presentAccount(updated);
+        })
+        .finally(() => {
+          flight.projects.delete(projectId);
+          if (flight.projects.size === 0) this.#balanceFlight = undefined;
+        }),
     };
-    this.#balanceRefreshes.set(projectId, attempt);
-    attempt.pending = readProviderBalance()
-      .then((lastBalance) => {
-        if (this.#balanceRefreshes.get(projectId) !== attempt) {
-          throw new ToolFailure("conflict", "The provider balance source changed.");
-        }
-        const checkedAt = this.#deps.clock.iso();
-        const updated = this.#deps.db
-          .update(providerAccount)
-          .set({ lastBalance, checkedAt })
-          .where(and(scope, eq(providerAccount.balanceSource, "provider_api")))
-          .returning(accountFields)
-          .get();
-        if (!updated) throw notFound("Provider account");
-        return updated;
-      })
-      .finally(() => {
-        delete attempt.pending;
-      });
-    return attempt.pending;
+    flight.projects.set(projectId, joiner);
+    return joiner.result;
   }
 }
