@@ -871,11 +871,11 @@ describe("Worker finalization", () => {
       payload: { sessionId: row.id },
     });
     await f.finalizer.recover();
-    expect(f.workspace.operations).toEqual([]);
+    expect(f.workspace.operations).toEqual(["inspect"]);
     expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
   });
 
-  it("recovers the branch lease only after a persisted late preparation discard", async () => {
+  it("recovers the branch lease from a persisted late discard without another inspection", async () => {
     const f = await fixture();
     const row = f.engine.board.getSession(f.session);
     if (row === undefined) throw new Error("Fixture session missing.");
@@ -894,7 +894,7 @@ describe("Worker finalization", () => {
     expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
     emit("session.prepare_discarded", { outcome: "canceled", late: true });
     await f.finalizer.recover();
-    expect(f.workspace.operations).toEqual([]);
+    expect(f.workspace.operations).toEqual(["inspect"]);
     expect(f.engine.board.getSession(f.session)).toMatchObject({
       state: "canceled",
       finalizedAt: expect.any(String),
