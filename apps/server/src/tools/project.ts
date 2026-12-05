@@ -70,6 +70,21 @@ function checkMemory(subject: string, content?: string): void {
   }
 }
 
+/** Raw tool projection; callers on display surfaces must apply the tool's result mask. */
+export function readProjectMemory(board: Board, log: EventLog, projectId: string, subject: string) {
+  checkMemory(subject);
+  const memory = board.readMemory(projectId, subject);
+  if (memory === undefined) throw notFound("The memory subject");
+  const provenance = isDecisionMemorySubject(subject)
+    ? decisionMemoryNotice(board, log, memory)
+    : undefined;
+  return {
+    subject: memory.subject,
+    content: memory.content,
+    ...(provenance === undefined ? {} : { decisionMemoryProvenance: provenance }),
+  };
+}
+
 function checkRequest(board: Board, project: ProjectRow, text: string): void {
   if (!checkSecrets(text).ok) {
     throw new ToolFailure("invalid_input", "P6: A thread request must not contain secrets.");
@@ -192,17 +207,7 @@ export function createProjectHandlers(
     memory_read: ({ subject }, call) => {
       requireProject(board, call.projectId);
       if (subject === undefined) return { subjects: board.listMemorySubjects(call.projectId) };
-      checkMemory(subject);
-      const memory = board.readMemory(call.projectId, subject);
-      if (memory === undefined) throw notFound("The memory subject");
-      const provenance = isDecisionMemorySubject(subject)
-        ? decisionMemoryNotice(board, log, memory)
-        : undefined;
-      return {
-        subject: memory.subject,
-        content: memory.content,
-        ...(provenance === undefined ? {} : { decisionMemoryProvenance: provenance }),
-      };
+      return readProjectMemory(board, log, call.projectId, subject);
     },
 
     memory_write: ({ subject, content }, call) => {

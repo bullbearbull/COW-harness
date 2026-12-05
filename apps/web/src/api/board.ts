@@ -1,5 +1,6 @@
 import type { Activity, PreservedRetirement } from "@cow-harness/protocol";
 import { ApiClient, projectPath } from "./client";
+import type { ProjectMemory } from "./memory";
 import type { SessionModelUsage } from "./usage";
 
 /** An opaque server token; current issue lists may still return a JSON number. */
@@ -136,6 +137,31 @@ function issuePath(id: string) {
 
 /** The project board API uses the same authenticated transport as chat and threads. */
 export class BoardClient extends ApiClient {
+  async listMemory(
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<BoardPage<{ id: string }, string>> {
+    const path = `${projectPath(this.connection)}/memory`;
+    const search = cursor === undefined ? "" : `?${new URLSearchParams({ cursor })}`;
+    const { subjects, nextCursor } = await this.request<{
+      subjects: string[];
+      nextCursor: string | null;
+    }>(path + search, undefined, signal, "GET", undefined, "no-store");
+    return { rows: subjects.map((id) => ({ id })), nextCursor };
+  }
+
+  async getMemory(subject: string, signal?: AbortSignal): Promise<ProjectMemory> {
+    const { memory } = await this.request<{ memory: ProjectMemory }>(
+      `${projectPath(this.connection)}/memory/${encodeURIComponent(subject)}`,
+      undefined,
+      signal,
+      "GET",
+      undefined,
+      "no-store",
+    );
+    return memory;
+  }
+
   listTeams(cursor?: string, signal?: AbortSignal) {
     return this.page<BoardTeam, string, "teams">(
       `${projectPath(this.connection)}/teams`,
