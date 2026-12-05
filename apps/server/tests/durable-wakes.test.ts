@@ -18,6 +18,16 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+async function closeAfterFakeDeadline(engine: Engine): Promise<void> {
+  const closing = engine.close();
+  try {
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS + 1);
+    await closing;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 function fixture(maxAgentChain?: number) {
   const dir = mkdtempSync(join(tmpdir(), "cow-wake-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -219,10 +229,7 @@ describe("durable routing", () => {
       status: "queued_for_retry",
     });
     vi.useFakeTimers();
-    const closing = retry.close();
-    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS);
-    await closing;
-    vi.useRealTimers();
+    await closeAfterFakeDeadline(retry);
     const stopped = start();
     await stopped.idle();
     expect(quiet.prompts).toEqual([]);
@@ -298,16 +305,17 @@ describe("durable routing", () => {
     expect(wake(engine, running.id)).toMatchObject({ state: "running" });
     expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
     vi.useFakeTimers();
-    const closing = engine.close();
-    expect(signal?.aborted).toBe(false);
-    expect(() => start()).toThrow("already open by another COW Engine");
-    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
-    expect(signal?.aborted).toBe(false);
-    expect(wake(engine, running.id)).toMatchObject({ state: "running" });
-    expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
-    await vi.advanceTimersByTimeAsync(1);
-    await closing;
-    vi.useRealTimers();
+    try {
+      engine.close();
+      expect(signal?.aborted).toBe(false);
+      expect(() => start()).toThrow("already open by another COW Engine");
+      await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+      expect(signal?.aborted).toBe(false);
+      expect(wake(engine, running.id)).toMatchObject({ state: "running" });
+      expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
+    } finally {
+      await closeAfterFakeDeadline(engine);
+    }
     expect(signal?.aborted).toBe(true);
     await idle;
     const next = start();
@@ -341,11 +349,12 @@ describe("durable routing", () => {
     await toolPending;
     expect(engine.log.list({ types: ["tool.call"] })[0]?.line.causedBy).toBe(trigger.id);
     vi.useFakeTimers();
-    const closing = engine.close();
-    expect(() => start()).toThrow("already open by another COW Engine");
-    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS);
-    await closing;
-    vi.useRealTimers();
+    try {
+      engine.close();
+      expect(() => start()).toThrow("already open by another COW Engine");
+    } finally {
+      await closeAfterFakeDeadline(engine);
+    }
     const next = start();
     release();
     await next.idle();
@@ -472,6 +481,50 @@ describe("durable routing", () => {
     expect(start).toHaveBeenCalledOnce();
     expect(run).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "logs rejected shutdown work and still stops after the move or deadline (times out=%s)",
+    async (timesOut) => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      let enter!: (signal: AbortSignal) => void;
+      const entered = new Promise<AbortSignal>((resolve) => {
+        enter = resolve;
+      });
+      let finish!: () => void;
+      const move = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const scheduler = new Scheduler(async (_agent, _trigger, signal) => {
+        enter(signal);
+        await move;
+      });
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      const signal = await entered;
+      try {
+        const closing = scheduler.close(Promise.reject(new Error("fixture cleanup failed")));
+        await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+        expect(signal.aborted).toBe(false);
+        expect(log).toHaveBeenCalledExactlyOnceWith(
+          "agent move failed",
+          expect.objectContaining({ error: "fixture cleanup failed" }),
+        );
+        if (timesOut) await vi.advanceTimersByTimeAsync(1);
+        else {
+          finish();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(signal.aborted).toBe(true);
+        await closing;
+        await scheduler.idle();
+      } finally {
+        finish();
+        const closing = scheduler.close();
+        await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS + 1);
+        await closing;
+      }
+    },
+  );
 
   it("warns for a chain-limited wake only once its trigger commits, not for normal non-routing", async () => {
     const { engine, owner, project } = fixture(0);

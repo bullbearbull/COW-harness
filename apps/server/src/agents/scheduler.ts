@@ -145,10 +145,13 @@ export class Scheduler {
       // Deliberately keep this deadline alive while the caller holds the lease.
       timer = setTimeout(resolve, MOVE_SHUTDOWN_MS);
     });
-    this.#drain = Promise.race([Promise.all([...this.#running, other]), timeout]).then(() => {
-      clearTimeout(timer);
-      stop();
-    });
+    const otherDrained = other?.catch((error: unknown) => this.#logError(error));
+    this.#drain = Promise.race([Promise.all([...this.#running, otherDrained]), timeout]).then(
+      () => {
+        clearTimeout(timer);
+        stop();
+      },
+    );
     return this.#drain;
   }
 
