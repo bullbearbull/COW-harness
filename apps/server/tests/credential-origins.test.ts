@@ -175,28 +175,78 @@ describe("credential origin binding", () => {
     try {
       await expect(
         probeLocalModels({ test: config }, { env: { [alias]: TEST_KEY } }),
-      ).rejects.toMatchObject({ code: "reserved_credential" });
+      ).resolves.toMatchObject([
+        { server: { status: "key_origin", reason: "reserved_credential" } },
+      ]);
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       fetch.mockRestore();
     }
   });
 
-  it("rejects an unapproved local keyed diagnostic before networking", async () => {
-    const config = ModelConfig.parse({
+  it("continues local diagnostics and returns only a fixed reason for an unapproved origin", async () => {
+    const blocked = ModelConfig.parse({
       adapter: "ollama",
       modelId: "fixture",
       apiKeyEnv: "LOCAL_TEST_KEY",
-      baseURL: "https://models.example.test/v1",
+      baseURL: "https://unapproved.example.test/v1",
     });
-    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected fetch"));
+    const good = ModelConfig.parse({ adapter: "ollama", modelId: "fixture" });
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(Response.json({ data: [{ id: "fixture" }] }));
     try {
-      await expect(
-        probeLocalModels({ test: config }, { env: { LOCAL_TEST_KEY: TEST_KEY } }),
-      ).rejects.toMatchObject({ code: "untrusted_origin" });
-      expect(fetch).not.toHaveBeenCalled();
+      const result = await probeLocalModels(
+        { blocked, good },
+        { env: { LOCAL_TEST_KEY: TEST_KEY } },
+      );
+      expect(result).toMatchObject([
+        {
+          name: "blocked",
+          server: { status: "key_origin", reason: "untrusted_origin" },
+          model: { status: "not_run" },
+        },
+        { name: "good", model: { status: "listed" } },
+      ]);
+      expect(JSON.stringify(result)).not.toContain("unapproved.example.test");
+      expect(JSON.stringify(result)).not.toContain(TEST_KEY);
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+        "http://localhost:11434/v1/models",
+      ]);
     } finally {
       fetch.mockRestore();
     }
+  });
+
+  it.each([
+    false,
+    [false],
+    [`https://${TEST_KEY}@fixture.example.test`],
+    ["https://fixture.example.test/api"],
+  ])("keeps invalid unused entries fail-closed without echoing values (%j)", (entry) => {
+    const fetch = vi.fn();
+    const config = ModelConfig.parse({ adapter: "anthropic", modelId: "fixture" });
+    const env = {
+      COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ UNUSED_MODEL_KEY: entry }),
+      UNUSED_MODEL_KEY: TEST_KEY,
+    };
+    const catalog = () => modelCatalog({ test: config }, { env, fetch });
+    expect(catalog).toThrow(CredentialOriginError);
+    expect(catalog).toThrow(/entry for UNUSED_MODEL_KEY.*arrays of HTTP/);
+    expect(catalog).not.toThrow(new RegExp(TEST_KEY));
+    expect(catalog).not.toThrow(/fixture.example.test/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("identifies malformed variable names by entry number rather than repeating them", () => {
+    const env = {
+      COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+        VALID_KEY: [],
+        [`invalid name ${TEST_KEY}`]: [],
+      }),
+    };
+    const catalog = () => modelCatalog({}, { env });
+    expect(catalog).toThrow(/property #2 \(invalid variable name\)/);
+    expect(catalog).not.toThrow(new RegExp(TEST_KEY));
   });
 });

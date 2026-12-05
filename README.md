@@ -66,7 +66,10 @@ COW_PROVIDER_KEY_ORIGINS='{"CUSTOM_MODEL_API_KEY":["https://models.example.test:
   추가 origin 목록으로 고정 프리셋을 변경할 수 없습니다.
 - Ollama, llama.cpp, vLLM, LM Studio, MLX 및 SGLang으로 명시한 로컬
   서빙은 키 없이 기존대로 사용할 수 있습니다. 키를 쓰는 경우 전용 로컬
-  키를 사용하고, 로컬 프리셋의 기본 주소가 아니면 origin도 따로 승인하세요.
+  키를 사용하세요. 기본 origin이 아닌 로컬 주소는 해당 키 변수에 승인해야
+  합니다. 예를 들어 LAN에서 `LAN_MODEL_KEY`와
+  `https://models.lan.example.test/v1`을 쓰면 승인 목록의
+  `LAN_MODEL_KEY`에 `https://models.lan.example.test`를 추가하세요.
   사설·루프백·링크 로컬 IP 리터럴과 명시적 로컬 호스트 이름에는 알려진
   원격 공급자 키를 보내지 않습니다. 평문 HTTP 키 전송은 루프백에서만
   허용하며, LAN에서 키를 쓸 때는 HTTPS가 필요합니다.

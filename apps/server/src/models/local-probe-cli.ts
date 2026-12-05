@@ -68,7 +68,7 @@ async function run(): Promise<number> {
 try {
   process.exitCode = await run();
 } catch (error) {
-  // CredentialOriginError messages are fixed and do not include configuration values.
+  // CredentialOriginError messages can name a validated variable, but never include its value or the URL.
   console.error(
     error instanceof CredentialOriginError ? error.message : "The local model probe could not run.",
   );

@@ -14,18 +14,21 @@ import {
 
 export const CREDENTIAL_ORIGINS_ENV = "COW_PROVIDER_KEY_ORIGINS";
 
+export type CredentialOriginErrorCode =
+  | "invalid_allowlist"
+  | "private_destination"
+  | "untrusted_origin"
+  | "insecure_transport"
+  | "reserved_credential";
+
 export class CredentialOriginError extends Error {
   override name = "CredentialOriginError";
   constructor(
-    readonly code:
-      | "invalid_allowlist"
-      | "private_destination"
-      | "untrusted_origin"
-      | "insecure_transport"
-      | "reserved_credential",
+    readonly code: CredentialOriginErrorCode,
+    invalidEntry?: string,
   ) {
     const messages = {
-      invalid_allowlist: `Set ${CREDENTIAL_ORIGINS_ENV} to a JSON object mapping key environment variable names to arrays of HTTP(S) origins only.`,
+      invalid_allowlist: `${invalidEntry === undefined ? "" : `Invalid ${CREDENTIAL_ORIGINS_ENV} entry for ${invalidEntry}. `}Set ${CREDENTIAL_ORIGINS_ENV} to a JSON object mapping dedicated key environment variable names to arrays of HTTP(S) origins only (scheme, host and port; no paths or key values).`,
       private_destination:
         "Private model destinations require an explicitly local adapter with a dedicated local key. Use the provider’s public API address for remote provider keys.",
       untrusted_origin: `Use the provider’s default API origin or explicitly approve the destination origin for this credential in ${CREDENTIAL_ORIGINS_ENV}, then restart the server.`,
@@ -77,7 +80,7 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
   const raw = env[CREDENTIAL_ORIGINS_ENV]?.trim();
   const result = new Map<string, ReadonlySet<string>>();
   if (!raw) return result;
-  const invalid = () => new CredentialOriginError("invalid_allowlist");
+  const invalid = (label?: string) => new CredentialOriginError("invalid_allowlist", label);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -85,8 +88,11 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
     throw invalid();
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw invalid();
-  for (const [name, entries] of Object.entries(parsed)) {
-    if (credentialEnvError(name) !== undefined || !Array.isArray(entries)) throw invalid();
+  for (const [index, [name, entries]] of Object.entries(parsed).entries()) {
+    // A malformed field name can itself contain a credential or control characters.
+    if (!PROVIDER_ENV_PATTERN.test(name))
+      throw invalid(`property #${index + 1} (invalid variable name)`);
+    if (credentialEnvError(name) !== undefined || !Array.isArray(entries)) throw invalid(name);
     const origins = new Set<string>();
     for (const entry of entries) {
       if (
@@ -94,9 +100,9 @@ export function readCredentialOrigins(env: CredentialEnvironment): CredentialOri
         !/^https?:\/\/[^/\\?#@*\s]+\/?$/i.test(entry) ||
         entry !== entry.trim()
       )
-        throw invalid();
+        throw invalid(name);
       const url = providerBaseURL(entry);
-      if (url === undefined || url.pathname !== "/") throw invalid();
+      if (url === undefined || url.pathname !== "/") throw invalid(name);
       origins.add(url.origin);
     }
     result.set(name, origins);
