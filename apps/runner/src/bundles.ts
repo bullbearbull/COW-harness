@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { devNull } from "node:os";
 import path from "node:path";
@@ -28,34 +27,40 @@ const conflict = () =>
 const limit = () => new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
 const upstream = () => new RunnerError("upstream", "The Git bundle operation did not complete.");
 
+const GIT_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 30_000;
+const gitArgs = (...args: string[]) => [
+  "-c",
+  `core.hooksPath=${devNull}`,
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "protocol.allow=never",
+  "-c",
+  "core.useReplaceRefs=false",
+  "--no-replace-objects",
+  ...args,
+];
+const gitEnv = (home: string) => ({
+  PATH: process.env.PATH ?? "",
+  LANG: "C",
+  HOME: home,
+  GIT_CONFIG_GLOBAL: devNull,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_ALLOW_PROTOCOL: "",
+  GIT_NO_LAZY_FETCH: "1",
+});
+
 function git(cwd: string, home: string, program: string, ...args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       program,
-      [
-        "-c",
-        `core.hooksPath=${devNull}`,
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "core.useReplaceRefs=false",
-        "--no-replace-objects",
-        ...args,
-      ],
+      gitArgs(...args),
       {
         cwd,
-        env: {
-          PATH: process.env.PATH ?? "",
-          LANG: "C",
-          HOME: home,
-          GIT_CONFIG_GLOBAL: devNull,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_ALLOW_PROTOCOL: "",
-        },
-        timeout: 30_000,
+        env: gitEnv(home),
+        timeout: GIT_TIMEOUT_MS,
         maxBuffer: 64 * 1024,
         encoding: "utf8",
       },
@@ -64,14 +69,90 @@ function git(cwd: string, home: string, program: string, ...args: string[]): Pro
   });
 }
 
+/** Consume bounded output incrementally. Wait for pipe/child close before temp cleanup. */
+async function streamGit(
+  cwd: string,
+  home: string,
+  program: string,
+  args: string[],
+  consume: (chunk: Buffer) => void | Promise<void>,
+) {
+  const child = spawn(program, gitArgs(...args), {
+    cwd,
+    env: gitEnv(home),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  child.on("error", () => {});
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    child.stdout.destroy();
+    child.kill("SIGKILL");
+  }, GIT_TIMEOUT_MS);
+  try {
+    for await (const chunk of child.stdout) await consume(chunk);
+    if ((await closed) !== 0 || expired) throw upstream();
+  } catch (error) {
+    child.kill("SIGKILL");
+    await closed;
+    throw error instanceof RunnerError ? error : upstream();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scanRecords(delimiter: number, inspect: (prefix: string, index: number) => void) {
+  let index = 0;
+  let prefix = "";
+  return (chunk: Buffer) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const boundary = chunk.indexOf(delimiter, offset);
+      const end = boundary < 0 ? chunk.length : boundary;
+      // Only fixed-size metadata prefixes are needed; file names can be arbitrary bytes.
+      prefix += chunk.toString("latin1", offset, Math.min(end, offset + 16 - prefix.length));
+      if (boundary < 0) break;
+      inspect(prefix, index++);
+      prefix = "";
+      offset = boundary + 1;
+    }
+  };
+}
+
 export async function receiveBundle(req: IncomingMessage, file: string): Promise<void> {
   if (req.headers["content-type"] !== BUNDLE_TYPE) throw invalid();
   const header = req.headers["content-length"];
   if (header !== undefined && Number(header) > BUNDLE_LIMIT) throw limit();
   const fd = await open(file, "wx", 0o600);
+  const expired = new AbortController();
+  const timeout = new RunnerError("timeout", "Git bundle upload timed out.");
+  const expire = setTimeout(() => expired.abort(timeout), UPLOAD_TIMEOUT_MS);
+  const iterator = req.iterator({ destroyOnReturn: false });
+  const nextChunk = () =>
+    new Promise<IteratorResult<Buffer>>((resolve, reject) => {
+      if (expired.signal.aborted) {
+        reject(timeout);
+        return;
+      }
+      const stop = () => reject(timeout);
+      expired.signal.addEventListener("abort", stop, { once: true });
+      void iterator.next().then(
+        (next) => {
+          expired.signal.removeEventListener("abort", stop);
+          resolve(next);
+        },
+        (error) => {
+          expired.signal.removeEventListener("abort", stop);
+          reject(error);
+        },
+      );
+    });
   try {
     let size = 0;
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    while (true) {
+      const { done, value: chunk } = await nextChunk();
+      if (done) break;
       const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += value.length;
       if (size > BUNDLE_LIMIT) throw limit();
@@ -83,6 +164,8 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
     if (error instanceof RunnerError) throw error;
     throw invalid();
   } finally {
+    clearTimeout(expire);
+    void iterator.return?.().catch(() => {});
     await fd.close();
   }
 }
@@ -168,11 +251,25 @@ export async function workspaceBundle(
     await destination("merge-base", "--is-ancestor", base, head).catch(() => {
       throw conflict();
     });
-    await destination("bundle", "create", file, ref, `^${base}`);
+    const output = await open(file, "wx", 0o600);
+    try {
+      let size = 0;
+      await streamGit(
+        repo,
+        dir,
+        program,
+        ["bundle", "create", "-", ref, `^${base}`],
+        async (chunk) => {
+          size += chunk.length;
+          if (size > BUNDLE_LIMIT) throw limit();
+          await output.writeFile(chunk);
+        },
+      );
+    } finally {
+      await output.close();
+    }
     await verifyHeads(destination);
     await verifyWorkspace(head);
-    const size = (await stat(file)).size;
-    if (size > BUNDLE_LIMIT) throw limit();
     return readFile(file);
   }
 
@@ -204,16 +301,27 @@ export async function workspaceBundle(
   await isolated("merge-base", "--is-ancestor", base, head).catch(() => {
     throw conflict();
   });
-  const gitlinks = await isolated("diff-tree", "-r", "--raw", "-z", "--no-renames", base, head);
-  if (
-    gitlinks
-      .split("\0")
-      .some(
-        (entry, index) => index % 2 === 0 && /^:(?:160000 [0-9]{6}|[0-9]{6} 160000) /u.test(entry),
-      )
-  )
-    throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
-  await isolated("update-ref", `refs/cow/bundle/${randomUUID()}`, head);
+  await streamGit(
+    quarantine,
+    dir,
+    program,
+    ["rev-list", "--objects", "--no-object-names", "--missing=print", head],
+    scanRecords(10, (entry) => {
+      if (entry.startsWith("?")) throw invalid();
+    }),
+  ).catch(() => {
+    throw invalid();
+  });
+  await streamGit(
+    quarantine,
+    dir,
+    program,
+    ["diff-tree", "-r", "--raw", "-z", "--no-renames", base, head],
+    scanRecords(0, (entry, index) => {
+      if (index % 2 === 0 && /^:(?:160000 [0-9]{6}|[0-9]{6} 160000) /u.test(entry))
+        throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
+    }),
+  );
   await verifyWorkspace(base);
   // Only verified objects enter the real repository; unbundle does not move refs.
   await destination("bundle", "unbundle", file);

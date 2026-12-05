@@ -181,6 +181,13 @@ it("transfers only a validated Git branch across the authenticated generation bo
     const otherRepo = (await client.ensureRepo(otherId, "sha1")).path;
     git(origin, "push", "--quiet", otherRepo, `${first}:refs/heads/main`);
     const other = await client.prepare({ issueId: otherId, sessionId, branch, start: first });
+    const completedAfterRemoval = new Promise<number | undefined>((resolve, reject) => {
+      interrupted.on("response", (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      interrupted.on("error", reject);
+    });
     const secondUpload = request(endpoint, {
       method: "POST",
       headers: {
@@ -207,8 +214,20 @@ it("transfers only a validated Git branch across the authenticated generation bo
     } finally {
       secondUpload.destroy();
     }
-    interrupted.destroy();
+    expect(await client.status(receiverId)).toMatchObject({ head: first, clean: true });
+    await client.remove(receiverId, receiver.generation, sessionId);
+    interrupted.end(exported.subarray(20));
+    expect([404, 409]).toContain(await completedAfterRemoval);
     await closed;
+    await client.ensureRepo(receiverId, "sha1");
+    git(origin, "push", "--quiet", receiverRepo, `${first}:refs/heads/main`);
+    const preparedAgain = await client.prepare({
+      issueId: receiverId,
+      sessionId,
+      branch,
+      start: first,
+    });
+    input.generation = preparedAgain.generation;
     await vi.waitFor(async () => {
       expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
         [],
@@ -352,4 +371,153 @@ it("refuses to move an initialized submodule's gitlink before touching the paren
   });
   expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
   expect(git(path.join(work, "sub"), "rev-parse", "HEAD")).toBe(old);
+});
+
+it.runIf(process.platform !== "win32")(
+  "rejects a missing reachable object before importing an otherwise normal incremental bundle",
+  async () => {
+    const { issueId, branch, repo, second } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const origin = path.join(root, "origin");
+    const wrapper = path.join(root, "git-fixture-connectivity");
+    const missing = path.join(root, "fixture-missing");
+    const base = second;
+    git(origin, "checkout", "-B", branch, base);
+    const change = path.join(origin, "incremental.txt");
+    await writeFile(change, "Incremental revision\n");
+    git(origin, "add", "incremental.txt");
+    git(origin, "commit", "-m", "Intermediate fixture change");
+    const intermediateBlob = git(origin, "rev-parse", "HEAD:incremental.txt");
+    await writeFile(change, "Final revision\n");
+    git(origin, "commit", "-am", "Final fixture change");
+    const head = git(origin, "rev-parse", "HEAD");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" rev-list --objects --no-object-names --missing=print "*)
+    if test -f '${missing}'; then
+      printf '%s\\n' '?${intermediateBlob}'
+      exit 0
+    fi ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const ws = new Workspaces({ root, git: wrapper });
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
+    await privateBundle(root, async (dir, file) => {
+      git(origin, "bundle", "create", file, branch, `^${base}`);
+      const input = { issueId, sessionId, generation, branch, base, head };
+      await writeFile(missing, "");
+      await expect(workspaceBundle(ws, input, dir, file, "import", wrapper)).rejects.toMatchObject({
+        error: { code: "invalid_input" },
+      });
+      expect(() => git(repo, "cat-file", "-e", head)).toThrow();
+      expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
+    });
+    const noFault = new Workspaces({ root });
+    await privateBundle(root, async (dir, file) => {
+      git(origin, "bundle", "create", file, branch, `^${base}`);
+      const input = { issueId, sessionId, generation, branch, base, head };
+      await workspaceBundle(noFault, input, dir, file, "import");
+    });
+    expect(git(repo, "cat-file", "-t", intermediateBlob)).toBe("blob");
+    expect(await ws.status(issueId, true)).toMatchObject({ head, clean: true });
+  },
+);
+
+it("imports 3000 small files without buffering the entire Git diff", async () => {
+  const { ws, issueId, branch, repo, first: base } = await makeFixture();
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  git(origin, "checkout", "-B", branch, base);
+  for (let start = 0; start < 3000; start += 100) {
+    await Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        writeFile(path.join(origin, `fixture-${start + i}.txt`), "Small fixture\n"),
+      ),
+    );
+  }
+  git(origin, "add", ".");
+  git(origin, "commit", "-m", "Add sample files");
+  const head = git(origin, "rev-parse", "HEAD");
+  const sessionId = "ses_bundle";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
+  await privateBundle(root, async (dir, file) => {
+    git(origin, "bundle", "create", file, branch, `^${base}`);
+    await workspaceBundle(
+      ws,
+      { issueId, sessionId, generation, branch, base, head },
+      dir,
+      file,
+      "import",
+    );
+  });
+  expect(await ws.status(issueId, true)).toMatchObject({ head, clean: true });
+}, 20_000);
+
+it.runIf(process.platform === "linux")(
+  "stops Git when the export crosses its streaming size limit, then removes temporary storage",
+  async () => {
+    const { repo, issueId, branch, first: base, second: head } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const wrapper = path.join(root, "git-fixture-export");
+    const completed = path.join(root, "export-completed");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle create - "*)
+    head -c ${BUNDLE_LIMIT * 4} /dev/zero && touch '${completed}'
+    exit $? ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const ws = new Workspaces({ root, git: wrapper });
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
+    await expect(
+      privateBundle(root, (dir, file) =>
+        workspaceBundle(
+          ws,
+          { issueId, sessionId, generation, branch, base, head },
+          dir,
+          file,
+          "export",
+          wrapper,
+        ),
+      ),
+    ).rejects.toMatchObject({ error: { code: "limit" } });
+    const remaining = await readdir(root);
+    expect(remaining).not.toContain(path.basename(completed));
+    expect(remaining.filter((name) => name.startsWith(".runner-bundle-"))).toEqual([]);
+  },
+  15_000,
+);
+
+it("uses one head value for bundle upload and response confirmation", async () => {
+  const head = "2".repeat(40);
+  const target = {
+    issueId: "iss_bundle",
+    sessionId: "ses_bundle",
+    generation: "fixture",
+    branch: "cow/fixture",
+    base: "1".repeat(40),
+    head,
+  };
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async (_url, init) => {
+      expect(new Headers(init?.headers).get("cow-head")).toBe(head);
+      target.head = "3".repeat(40);
+      return Response.json({ head });
+    },
+  });
+  await expect(client.importBundle(target, new Uint8Array([1]))).resolves.toEqual({ head });
 });

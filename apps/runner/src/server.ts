@@ -187,7 +187,7 @@ export function createRunnerHandler({
   commandPath,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
-  let receivingBundles = 0;
+  const admittedBundles = { import: 0, export: 0 };
   const expectedToken = digest(token);
   const readDigest = readToken ? digest(readToken) : undefined;
   if (readDigest !== undefined && timingSafeEqual(expectedToken, readDigest)) {
@@ -195,6 +195,7 @@ export function createRunnerHandler({
   }
   const queues = new Map<string, Promise<unknown>>();
   const removing = new Set<string>();
+  const pendingUploads = new Map<string, Set<{ removalRequested: boolean }>>();
   const runningChildren = new Map<string, number>();
 
   function trackCommand(issueId: string, closed: Promise<void>) {
@@ -412,6 +413,7 @@ export function createRunnerHandler({
         const removalSession = data.sessionId === undefined ? undefined : sessionId(data.sessionId);
         requireNotRemoving(issueId);
         removing.add(issueId);
+        for (const upload of pendingUploads.get(issueId) ?? []) upload.removalRequested = true;
         return queue(issueId, async () => {
           const { skippedOutsideWorkspace } = await tracker.stopWorkspace(
             await workspaces.workspaceForRemoval(issueId, generation, removalSession),
@@ -499,43 +501,68 @@ export function createRunnerHandler({
         };
         const work = workspaces.worktreePath(target.issueId);
         const importing = path === IMPORT_BUNDLE;
-        if (importing && receivingBundles >= 2)
-          throw new RunnerError("limit", "The runner already has two Git bundle uploads admitted.");
-        if (importing) receivingBundles++;
-        let result: Buffer | undefined;
+        const mode = importing ? "import" : "export";
+        if (admittedBundles[mode] >= 2)
+          throw new RunnerError(
+            "limit",
+            `The runner already has two Git bundle ${mode}s admitted.`,
+          );
+        admittedBundles[mode]++;
+        const upload = { removalRequested: false };
+        const requireNoRemoval = () => {
+          if (upload.removalRequested) {
+            throw new RunnerError("conflict", "Workspace removal was requested during upload.");
+          }
+          requireNotRemoving(target.issueId);
+        };
+        const requireReady = async () => {
+          requireNoRemoval();
+          if (runningChildren.has(target.issueId))
+            throw new RunnerError("conflict", "A workspace command is still running.");
+          await tracker.requireStoppedWorkspaceGroups(work);
+          await verifyBundleWorkspace(workspaces, target, importing ? target.base : target.head);
+          requireNoRemoval();
+        };
         try {
-          result = await queue(target.issueId, async () => {
-            requireNotRemoving(target.issueId);
-            if (runningChildren.has(target.issueId))
-              throw new RunnerError("conflict", "A workspace command is still running.");
-            await tracker.requireStoppedWorkspaceGroups(work);
-            await verifyBundleWorkspace(workspaces, target, importing ? target.base : target.head);
-            await bundleStorageReady;
-            return workspaces.withBundleStorage((root, git) =>
-              privateBundle(root, async (dir, file) => {
-                if (importing) await receiveBundle(req, file);
-                return workspaceBundle(
-                  workspaces,
-                  target,
-                  dir,
-                  file,
-                  importing ? "import" : "export",
-                  git,
-                );
-              }),
-            );
-          });
+          if (importing) {
+            await queue(target.issueId, async () => {
+              await requireReady();
+              const pending = pendingUploads.get(target.issueId) ?? new Set();
+              pending.add(upload);
+              pendingUploads.set(target.issueId, pending);
+            });
+          }
+          await bundleStorageReady;
+          const result = await workspaces.withBundleStorage((root, git) =>
+            privateBundle(root, async (dir, file) => {
+              if (importing) await receiveBundle(req, file);
+              return queue(target.issueId, async () => {
+                await requireReady();
+                return workspaceBundle(workspaces, target, dir, file, mode, git);
+              });
+            }),
+          );
+          if (result === undefined) send(res, 200, { head: target.head });
+          else if (!res.destroyed) {
+            res.writeHead(200, {
+              "content-type": BUNDLE_TYPE,
+              "content-length": result.length,
+              "cache-control": "no-store",
+            });
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                res.off("close", done);
+                resolve();
+              };
+              res.once("close", done);
+              res.end(result, done);
+            });
+          }
         } finally {
-          if (importing) receivingBundles--;
-        }
-        if (result === undefined) send(res, 200, { head: target.head });
-        else {
-          res.writeHead(200, {
-            "content-type": BUNDLE_TYPE,
-            "content-length": result.length,
-            "cache-control": "no-store",
-          });
-          res.end(result);
+          const pending = pendingUploads.get(target.issueId);
+          pending?.delete(upload);
+          if (pending?.size === 0) pendingUploads.delete(target.issueId);
+          admittedBundles[mode]--;
         }
         return;
       }

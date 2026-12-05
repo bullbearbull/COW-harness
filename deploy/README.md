@@ -5,7 +5,9 @@
    `COW_OWNER_TOKEN` for the UI/API, `COW_RUNNER_TOKEN` for full runner access,
    and `COW_RUNNER_READ_TOKEN` for guarded reads. Generate each independently
    with `openssl rand -hex 32`. Keep values and provider credentials out of
-   version control.
+   version control. For the default isolated `http://runner:8788` link,
+   explicitly set `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=1`, or configure
+   `COW_RUNNER_URL` to a trusted HTTPS runner endpoint instead.
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -113,14 +115,19 @@ of its named volume. The runner receives no provider credentials or repository
 tokens; the full and read-only runner tokens are its only secrets.
 
 The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read
-token in plaintext over the isolated Compose network. Never let it cross an
+bearer token and request bodies (which can include repository contents) in
+plaintext over the isolated Compose network. Never let them cross an
 untrusted network. With explicit opt-in, plaintext is limited to loopback,
 single-label hosts, and private IP literals; use HTTPS for any other host.
 Only the runner gets the full credential in the default Compose deployment.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
-Compose opts both sides into non-loopback HTTP with
-`COW_RUNNER_ALLOW_PRIVATE_NETWORK=1`. Outside Compose, configure the runner
+Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides, but does not
+enable plaintext traffic by default. To start the server with the default
+`http://runner:8788` endpoint, explicitly set `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=1`
+in the Compose environment. Otherwise configure `COW_RUNNER_URL` to a trusted
+HTTPS runner endpoint (the runner itself does not terminate TLS). Outside
+Compose, configure the runner
 URL and read token together to enable guarded reads. The server never reads or
 uses the full token, regardless of the write setting. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.

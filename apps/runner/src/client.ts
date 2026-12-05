@@ -12,7 +12,11 @@ import { isLoopbackHost, privateRunnerHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
 
-export function validatedRunnerUrl(baseUrl: string, allowPrivateNetwork = false): URL {
+export function validatedRunnerUrl(
+  baseUrl: string,
+  allowPrivateNetwork = false,
+  allowPlaintextRunnerTraffic = false,
+): URL {
   const invalidUrl = () =>
     new RunnerError("invalid_input", "The runner URL must use HTTP or HTTPS.");
   let base: URL;
@@ -31,10 +35,10 @@ export function validatedRunnerUrl(baseUrl: string, allowPrivateNetwork = false)
     throw invalidUrl();
   }
   if (base.protocol === "http:" && !isLoopbackHost(base.hostname)) {
-    if (!allowPrivateNetwork || !privateRunnerHost(base.hostname)) {
+    if (!allowPrivateNetwork || !allowPlaintextRunnerTraffic || !privateRunnerHost(base.hostname)) {
       throw new RunnerError(
         "invalid_input",
-        "Plain HTTP requires a loopback runner or an opted-in private address or single-label host.",
+        "Plain HTTP requires loopback or both private-network and plaintext-traffic opt-ins for a private address or single-label host.",
       );
     }
   }
@@ -46,6 +50,8 @@ export interface RunnerClientOptions {
   token: string;
   timeoutMs?: number;
   allowPrivateNetwork?: boolean;
+  /** Opts into sending bearer credentials and request bodies in cleartext. */
+  allowPlaintextRunnerTraffic?: boolean;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -194,9 +200,10 @@ export class RunnerClient {
     token,
     timeoutMs = 660_000,
     allowPrivateNetwork = false,
+    allowPlaintextRunnerTraffic = false,
     fetch = globalThis.fetch,
   }: RunnerClientOptions) {
-    const base = validatedRunnerUrl(baseUrl, allowPrivateNetwork);
+    const base = validatedRunnerUrl(baseUrl, allowPrivateNetwork, allowPlaintextRunnerTraffic);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
       throw new RunnerError("invalid_input", "The runner timeout is invalid.");
     }
@@ -330,11 +337,12 @@ export class RunnerClient {
   importBundle(target: BundleTarget, upload: Uint8Array) {
     if (upload.byteLength > BUNDLE_LIMIT)
       throw new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+    const { head } = target;
     return this.request<{ head: string }>(
       IMPORT_BUNDLE,
       "write",
       {},
-      (body) => record(body) && body.head === target.head,
+      (body) => record(body) && body.head === head,
       {
         upload,
         headers: {
@@ -343,7 +351,7 @@ export class RunnerClient {
           "cow-generation": target.generation,
           "cow-branch": encodeURIComponent(target.branch),
           "cow-base": target.base,
-          "cow-head": target.head,
+          "cow-head": head,
         },
       },
     );

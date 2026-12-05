@@ -1308,8 +1308,20 @@ describe("runner HTTP client", () => {
       "http://[fd00::9]",
     ]) {
       expect(() => new RunnerClient({ baseUrl, token, fetch: mock })).toThrow("Plain HTTP");
+      expect(
+        () => new RunnerClient({ baseUrl, token, allowPrivateNetwork: true, fetch: mock }),
+      ).toThrow("Plain HTTP");
+      expect(
+        () => new RunnerClient({ baseUrl, token, allowPlaintextRunnerTraffic: true, fetch: mock }),
+      ).toThrow("Plain HTTP");
       await expect(
-        new RunnerClient({ baseUrl, token, allowPrivateNetwork: true, fetch: mock }).health(),
+        new RunnerClient({
+          baseUrl,
+          token,
+          allowPrivateNetwork: true,
+          allowPlaintextRunnerTraffic: true,
+          fetch: mock,
+        }).health(),
       ).resolves.toEqual({ ok: true });
     }
     for (const baseUrl of [
@@ -1320,7 +1332,14 @@ describe("runner HTTP client", () => {
       "http://[fe80::1]",
     ]) {
       expect(
-        () => new RunnerClient({ baseUrl, token, allowPrivateNetwork: true, fetch: mock }),
+        () =>
+          new RunnerClient({
+            baseUrl,
+            token,
+            allowPrivateNetwork: true,
+            allowPlaintextRunnerTraffic: true,
+            fetch: mock,
+          }),
       ).toThrow("Plain HTTP");
     }
     expect(mock).toHaveBeenCalledTimes(9);
