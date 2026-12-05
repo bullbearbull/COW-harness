@@ -264,11 +264,13 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   app.get("/api/projects/:projectId/provider-accounts", (c) => {
+    c.header("Cache-Control", "no-store");
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
     return c.json({ accounts: engine.assignments.accounts(project.id) });
   });
 
   app.put("/api/projects/:projectId/provider-accounts/:provider", async (c) => {
+    c.header("Cache-Control", "no-store");
     const { balanceSource } = parse(ProviderAccountBody, await readJson(c.req.raw));
     const account = engine.saveProviderAccount(
       c.req.param("projectId"),
@@ -277,6 +279,16 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       balanceSource,
     );
     return c.json({ account }, 200);
+  });
+
+  app.post("/api/projects/:projectId/provider-accounts/:provider/refresh", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const account = await engine.refreshProviderAccount(
+      c.req.param("projectId"),
+      c.get("personId"),
+      c.req.param("provider"),
+    );
+    return c.json({ account });
   });
 
   app.get("/api/threads/:threadId", (c) => {

@@ -722,6 +722,11 @@ export class Engine {
     return this.assignments.saveAccount(projectId, provider, balanceSource);
   }
 
+  refreshProviderAccount(projectId: string, personId: string, provider: string) {
+    if (this.board.getProject(projectId)?.ownerId !== personId) throw notFound("Project");
+    return this.assignments.refreshAccount(projectId, provider);
+  }
+
   #requireAvailableTurn(projectId: string, layer: "coordinator" | "orchestrator"): void {
     const { model } = this.assignments.forTurn(projectId, layer);
     if (this.connector.isAvailable(model)) return;

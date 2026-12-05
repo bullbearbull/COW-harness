@@ -403,6 +403,16 @@ export class ApiClient {
     return result.account;
   }
 
+  async refreshAccount(provider: string): Promise<ProviderAccount> {
+    const { account } = await this.request<{ account: ProviderAccount }>(
+      this.projectEndpoint(`/provider-accounts/${encodeURIComponent(provider)}/refresh`),
+      undefined,
+      undefined,
+      "POST",
+    );
+    return account;
+  }
+
   private projectEndpoint(endpoint: string): string {
     return `${projectPath(this.connection)}${endpoint}`;
   }
