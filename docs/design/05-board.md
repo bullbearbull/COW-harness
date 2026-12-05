@@ -174,6 +174,8 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | --- | --- | --- |
 | `GET /api/projects/:projectId/teams` | 200 | `teams`, `nextCursor` |
 | `POST /api/projects/:projectId/teams` | 201 | `team` |
+| `PATCH /api/teams/:teamId/statuses/:statusId` | 200 | `status` |
+| `PUT /api/teams/:teamId/statuses` | 200 | `statuses` |
 | `GET /api/teams/:teamId/labels` | 200 | `labels`, `nextCursor` |
 | `POST /api/teams/:teamId/labels` | 201 | `label` |
 | `GET /api/projects/:projectId/issues` | 200 | `issues`, `nextCursor` |
@@ -217,6 +219,8 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | `link` | `id`, `issueId`, `kind`, `url`, `relation`, `externalState`, `createdAt`, `updatedAt` |
 | `document` | `id`, `projectId`, `title`, `body`, `createdBy`, `createdAt`, `updatedAt` |
 | `mention` | `id`, `issueId`, `commentId`, `actorId`, `sessionId`, `createdAt` |
+
+팀 상태 이름 변경 본문은 `{ name }`이다. 앞뒤 공백을 제거하며 같은 팀의 중복 이름을 거절한다. 순서 변경 본문은 `{ statusIds }`이며 해당 팀의 모든 상태 ID를 한 번씩 담는다. 이름과 순서를 바꿔도 상태 ID·유형과 이슈의 상태는 유지된다. `issue.team_statuses_updated` 이벤트에는 팀 ID와 변경 전후의 상태 ID·이름·순서를 기록한다.
 
 이슈 목록은 `teamId`, `statusIds`, `labelIds`, `assigneeId`, `delegateId`, `text`를 받는다. 상태와 태그는 반복 매개변수나 쉼표로 구분한다. 상태 변경 본문은 `{ statusId }`, 태그 교체 본문은 `{ labelIds }`다. 관계 조회는 양쪽 방향을 반환하며, 삭제 경로에는 반환된 행의 `issueId`, `relatedId`, `type`을 순서대로 넣는다. 링크 수정 본문은 `{ externalState }`다.
 

@@ -9,6 +9,7 @@ import { dispatchIssueDelegate, unconfirmedDispatch } from "../tools/worker-disp
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
 import { pageIssues, pageLimit, pageRows } from "./pagination.js";
+import { registerTeamStatusRoutes } from "./team-statuses.js";
 
 const PostKey = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const ID = z.string().min(1).max(250);
@@ -174,6 +175,7 @@ function storedPage(c: Context<ApiEnv>) {
 
 export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   const { board } = engine;
+  registerTeamStatusRoutes(app, engine);
 
   app.get("/api/projects/:projectId/teams", (c) => {
     const project = member(engine, c, c.req.param("projectId"));

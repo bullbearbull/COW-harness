@@ -123,6 +123,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let setup = initialSetup;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let currentIssue = { ...issue };
+  let teamStatuses = teams[0]?.statuses ?? [];
+  const statusEdits: { method: string; path: string; body: unknown }[] = [];
   let currentLink = { ...link };
   let issueCursor: number | string = 2;
   let commentCursorVersion = 1;
@@ -187,7 +189,25 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       if (path === `/api/projects/${PROJECT}/${endpoint}`) return Response.json({ [key]: [] });
     }
     if (path === `/api/projects/${PROJECT}/teams`) {
-      return more ? withPage("teams", [teams[1]]) : withPage("teams", [teams[0]], "team-design");
+      return more
+        ? withPage("teams", [teams[1]])
+        : withPage("teams", [{ ...teams[0], statuses: teamStatuses }], "team-design");
+    }
+    if (path.startsWith("/api/teams/team-design/statuses/") && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body)) as { name: string };
+      const id = path.split("/").at(-1);
+      statusEdits.push({ method: init.method, path, body });
+      teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name: body.name } : row));
+      return Response.json({ status: teamStatuses.find((row) => row.id === id) });
+    }
+    if (path === "/api/teams/team-design/statuses" && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as { statusIds: string[] };
+      statusEdits.push({ method: init.method, path, body });
+      teamStatuses = teamStatuses.map((row) => ({
+        ...row,
+        position: body.statusIds.indexOf(row.id),
+      }));
+      return Response.json({ statuses: teamStatuses });
     }
     if (path === "/api/teams/team-design/labels") {
       return withPage("labels", [
@@ -316,6 +336,10 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   });
   return {
     fetchImpl,
+    statusEdits,
+    updateStatusName(id: string, name: string) {
+      teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name } : row));
+    },
     requests: () => fetchImpl.mock.calls.map(([path]) => String(path)),
     completeSetup() {
       setup = COMPLETE_SETUP;
@@ -461,6 +485,50 @@ describe("web project board", () => {
     expect(screen.queryByRole("region", { name: "Review" })).toBeNull();
     expect(screen.getByRole("button", { name: /Review the outline/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Load more issues" })).toBeNull();
+  });
+
+  it("edits the selected team's statuses, reorders columns and refreshes from SSE", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await screen.findByRole("option", { name: "Design team" });
+    await user.selectOptions(screen.getByLabelText("Team"), "team-design");
+    const team = screen.getByRole("region", { name: "Design team" });
+    const headings = () =>
+      within(team)
+        .getAllByRole("heading", { level: 4 })
+        .map(({ textContent }) => textContent);
+    expect(headings()).toEqual(["Queued", "Review"]);
+    await user.click(screen.getByText("Edit team statuses"));
+    const name = screen.getByRole("textbox", { name: "Queued status name" });
+    await user.clear(name);
+    await user.type(name, "Planned");
+    await user.click(screen.getByRole("button", { name: "Save Queued name" }));
+    await waitFor(() => expect(headings()).toEqual(["Planned", "Review"]));
+    await user.click(screen.getByRole("button", { name: "Move Planned down" }));
+    await waitFor(() => expect(headings()).toEqual(["Review", "Planned"]));
+    expect(server.statusEdits).toEqual([
+      {
+        method: "PATCH",
+        path: "/api/teams/team-design/statuses/design-queued",
+        body: { name: "Planned" },
+      },
+      {
+        method: "PUT",
+        path: "/api/teams/team-design/statuses",
+        body: { statusIds: ["design-review", "design-queued"] },
+      },
+    ]);
+    const column = within(team).getByRole("region", { name: "Planned" });
+    expect(
+      await within(column).findByRole("button", { name: /Write the first draft/ }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      server.updateStatusName("design-review", "Reviewing");
+      server.emit("issue.team_statuses_updated", { teamId: "team-design" });
+    });
+    await waitFor(() => expect(headings()).toEqual(["Reviewing", "Planned"]));
+    expect(await screen.findByRole("textbox", { name: "Reviewing status name" })).toBeTruthy();
   });
 
   it("uses the selected team and label on the server and clears the label when teams change", async () => {
