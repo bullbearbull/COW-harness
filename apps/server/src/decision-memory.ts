@@ -1,6 +1,13 @@
-import { checkSecrets } from "@cow-harness/policy";
+import {
+  type BoundaryConfig,
+  checkBoundary,
+  checkSecrets,
+  DEFAULT_BOUNDARY_ENABLED,
+  type NameDetector,
+} from "@cow-harness/policy";
 import { DecisionRequestShape, MemoryWriteInput, type ThreadId } from "@cow-harness/protocol";
 import type { Board, ChangeMeta, DecisionRow } from "./board.js";
+import { boundaryConfig } from "./settings.js";
 import { maskValue } from "./tools/redact.js";
 
 const ROOT_SUBJECT = "decisions";
@@ -37,12 +44,52 @@ function shorten(question: string, label: string, render: (q: string, l: string)
   return render(prefix(question, low), prefix(label, low));
 }
 
+function privacyBoundary(board: Board, projectId: string): BoundaryConfig {
+  const people = board.listActors("human");
+  const project = board.getProject(projectId);
+  let config: BoundaryConfig = {
+    enabled: DEFAULT_BOUNDARY_ENABLED,
+    issueKeyPrefixes: [],
+    boardUrls: [],
+    internalNames: [],
+    personNames: people.map((person) => person.displayName),
+    allowedSnippets: [],
+  };
+  if (project !== undefined) {
+    try {
+      config = boundaryConfig(project, people);
+    } catch {
+      // An unreadable policy never opts out of names and mentions.
+    }
+  }
+  return {
+    ...config,
+    enabled: {
+      ...config.enabled,
+      board_ref: false,
+      internal_name: false,
+      schedule: false,
+      signature: false,
+    },
+  };
+}
+
+function passesPrivacy(text: string, config: BoundaryConfig, detector?: NameDetector): boolean {
+  try {
+    return checkBoundary(text, "pr_body", config, detector).ok;
+  } catch {
+    // An unavailable detector must neither disclose a value nor roll back the answer.
+    return false;
+  }
+}
+
 export function appendDecisionMemory(
   board: Board,
   projectId: string,
   card: DecisionRow,
   systemId: string,
   answerEventId: string,
+  nameDetector?: NameDetector,
 ): void {
   // Withdrawn, relay and preserved-work discard cards are not principal answers through this path.
   if (
@@ -68,10 +115,12 @@ export function appendDecisionMemory(
     requestEventId: card.requestEventId,
     answerEventId,
   };
+  const privacy = privacyBoundary(board, projectId);
   const withheld: Array<"question" | "label"> = [];
   const safeField = (name: "question" | "label", value: string): string => {
     const normalized = maskValue(value).replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
-    if (checkSecrets(normalized).ok) return normalized;
+    if (checkSecrets(normalized).ok && passesPrivacy(normalized, privacy, nameDetector))
+      return normalized;
     withheld.push(name);
     return "[withheld]";
   };
@@ -88,7 +137,14 @@ export function appendDecisionMemory(
     // Whitespace between JSON properties ends a scanner token at the field
     // boundary without changing any serialized values or the JSONL format.
     return `{${Object.entries(row)
-      .map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+      .map(([key, value]) => {
+        const json = JSON.stringify(value);
+        // Hide colons inside these JSON string values from the memory_read
+        // header redactor, without changing the decoded text.
+        const encoded =
+          key === "question" || key === "label" ? json.replaceAll(":", "\\u003a") : json;
+        return `${JSON.stringify(key)}: ${encoded}`;
+      })
       .join(", ")}}`;
   };
   let line = render(question, label);

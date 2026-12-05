@@ -1,7 +1,8 @@
 import * as policy from "@cow-harness/policy";
 import { MemoryWriteInput } from "@cow-harness/protocol";
+import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { memory } from "../src/db/schema.js";
+import { memory, project } from "../src/db/schema.js";
 import { coordinatorCall, fails, ok, openThread, setup } from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
@@ -12,8 +13,8 @@ const defaults = {
   recommended: 0,
 };
 
-function fixture() {
-  const f = setup();
+function fixture(options?: Parameters<typeof setup>[0]) {
+  const f = setup(options);
   engines.push(f.engine);
   return f;
 }
@@ -165,14 +166,14 @@ it("normalizes newlines and tabs before serializing and keeps URL fields separat
     f,
     call,
     `Confirm:\n${syntheticIdentifier}\t Visit https://example.test`,
-    "@ops",
+    "`@ops`",
   );
   f.engine.answerDecision(id, f.ownerId, 0);
   const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
   expect(JSON.parse(String(content))).toMatchObject({
     decisionId: id,
     question: `Confirm: ${syntheticIdentifier}  Visit https://example.test`,
-    label: "@ops",
+    label: "`@ops`",
   });
   expect(f.engine.log.list({ types: ["decision.memory_skipped"] })).toHaveLength(0);
 });
@@ -267,4 +268,116 @@ it("rejects agent writes to reserved topics, permits reads and leaves old agent 
       .list({ types: ["tool.result"] })
       .filter(({ line }) => JSON.stringify(line.payload).includes("reserved_subject")),
   ).toHaveLength(4);
+});
+
+function settings(f: ReturnType<typeof fixture>, values: Record<string, unknown>) {
+  f.engine.database.db
+    .update(project)
+    .set({ settings: { repo: "acme/app", ...values } })
+    .where(eq(project.id, f.projectId))
+    .run();
+}
+
+it("withholds configured and detected names or mentions without polluting memory audit events", async () => {
+  const known = "Marmalade Quill";
+  const detected = "Zeffra Moonglass";
+  const mention = "@fixture-only";
+  const f = fixture({
+    decisionMemoryNameDetector: (text) => {
+      const start = text.indexOf(detected);
+      return start < 0 ? [] : [{ start, end: start + detected.length }];
+    },
+  });
+  settings(f, {
+    boundary: {
+      personNames: [known],
+      internalNames: ["Internal Ledger"],
+      enabled: {
+        board_ref: true,
+        internal_name: true,
+        schedule: true,
+      },
+    },
+  });
+  const { call } = await openThread(f);
+  const one = await createCard(f, call, `${known} approves?`, `Notify ${mention}`);
+  const two = await createCard(f, call, `Ask ${detected}?`, "Proceed");
+  const three = await createCard(
+    f,
+    call,
+    "Check APP-12 and the Internal Ledger tomorrow?",
+    "Proceed",
+  );
+  for (const id of [one, two, three]) f.engine.answerDecision(id, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(
+    String(content)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  ).toMatchObject([
+    {
+      decisionId: one,
+      question: "[withheld]",
+      label: "[withheld]",
+      withheld: ["question", "label"],
+    },
+    { decisionId: two, question: "[withheld]", label: "Proceed", withheld: ["question"] },
+    {
+      decisionId: three,
+      question: "Check APP-12 and the Internal Ledger tomorrow?",
+      label: "Proceed",
+    },
+  ]);
+  const scope = [...f.engine.log.list({ types: ["memory.updated", "decision.memory_skipped"] })];
+  for (const privateText of [known, detected, mention]) {
+    expect(String(content)).not.toContain(privateText);
+    expect(JSON.stringify(scope)).not.toContain(privateText);
+  }
+});
+
+it("honors explicit boundary switches but defaults to checking both if the settings are invalid", async () => {
+  const name = "Velluma Fable";
+  const mention = "@fixture-only";
+  const f = fixture();
+  f.engine.addPerson({ handle: "privacy-fixture", displayName: name });
+  settings(f, { boundary: { enabled: { person_name: false, mention: false } } });
+  const { call } = await openThread(f);
+  const first = await createCard(f, call, `Ask ${name}?`, mention);
+  f.engine.answerDecision(first, f.ownerId, 0);
+  const second = await createCard(f, call, `Ask ${name}?`, mention);
+  settings(f, { boundary: { enabled: { person_name: "invalid" } } });
+  f.engine.answerDecision(second, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(
+    String(content)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  ).toMatchObject([
+    { decisionId: first, question: `Ask ${name}?`, label: mention },
+    {
+      decisionId: second,
+      question: "[withheld]",
+      label: "[withheld]",
+      withheld: ["question", "label"],
+    },
+  ]);
+});
+
+it("through memory_read preserves JSONL and field values whose colons resemble headers", async () => {
+  const f = fixture();
+  const { call } = await openThread(f);
+  const first = await createCard(f, call, "Preserve the word cookie:", "No changes:");
+  const second = await createCard(f, call, "Follow-up:", "Keep the word cookie:");
+  f.engine.answerDecision(first, f.ownerId, 0);
+  f.engine.answerDecision(second, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(
+    String(content)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  ).toMatchObject([
+    { decisionId: first, question: "Preserve the word cookie:", label: "No changes:" },
+    { decisionId: second, question: "Follow-up:", label: "Keep the word cookie:" },
+  ]);
+  expect(String(content)).toContain("\\u003a");
 });

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { checkDecisionAnswer, redactSecrets } from "@cow-harness/policy";
+import { checkDecisionAnswer, type NameDetector, redactSecrets } from "@cow-harness/policy";
 import {
   MessageEnvelope,
   type ModelAssignmentChange,
@@ -105,6 +105,8 @@ export interface EngineOptions {
   random?: IdSource["random"];
   maxSteps?: number;
   maxAgentChain?: number;
+  /** Optional P5 detector used before persisting decision memory. */
+  decisionMemoryNameDetector?: NameDetector;
 }
 
 const SYSTEM_HANDLE = "engine";
@@ -138,6 +140,7 @@ export class Engine {
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly #decisionMemoryNameDetector: NameDetector | undefined;
   readonly preservedRefs: PreservedRefs;
   readonly #dispatchBootId = randomUUID();
   readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
@@ -155,6 +158,7 @@ export class Engine {
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
+    this.#decisionMemoryNameDetector = options.decisionMemoryNameDetector;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
     this.ids = new IdGenerator({
@@ -849,7 +853,14 @@ export class Engine {
         trust: "principal",
         replyTo: card.requestEventId,
       });
-      appendDecisionMemory(this.board, thread.projectId, answered, this.system.id, envelope.id);
+      appendDecisionMemory(
+        this.board,
+        thread.projectId,
+        answered,
+        this.system.id,
+        envelope.id,
+        this.#decisionMemoryNameDetector,
+      );
       const openCard = this.board.listDecisions(thread.id).some((other) => other.status === "open");
       if (!openCard && thread.status === "blocked")
         this.board.setThreadStatus(thread.id, "working");
