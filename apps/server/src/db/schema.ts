@@ -165,6 +165,11 @@ export const idempotency = sqliteTable(
   ],
 );
 
+export const modelTurnInput = sqliteTable("model_turn_input", {
+  sha: text("sha").primaryKey().notNull(),
+  json: text("json").notNull(),
+});
+
 export const event = sqliteTable("event", {
   seq: integer("seq").primaryKey({ autoIncrement: true }),
   id: text("id").notNull(),

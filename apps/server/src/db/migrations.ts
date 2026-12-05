@@ -446,6 +446,12 @@ CREATE TABLE IF NOT EXISTS audit_installation (
 INSERT OR IGNORE INTO audit_installation(singleton, key) VALUES (1, randomblob(32));
 `,
   `
+CREATE TABLE model_turn_input (
+  sha TEXT PRIMARY KEY NOT NULL CHECK (length(sha) = 64 AND sha NOT GLOB '*[^0-9a-f]*'),
+  json TEXT NOT NULL CHECK (json_valid(json))
+);
+`,
+  `
 ALTER TABLE agent_session ADD COLUMN publication_anchor TEXT;
 ALTER TABLE external_effect ADD COLUMN attempt TEXT;
 ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
@@ -454,6 +460,8 @@ ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;
+const TURN_INPUT_VERSION = 15;
+const PUBLICATION_VERSION = 16;
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main
 // shipped its own v7. The published sequence remains main v7 then the old
@@ -531,11 +539,12 @@ function recoverPreMergeLifecycle(sqlite: Database.Database, version: number): n
   })();
 }
 
-// Unmerged PR3 used v8/v9 before mentions and v14/v15 afterward.
+// Unmerged PR3 used v8/v9 before mentions, v14/v15 before audit, and
+// v15/v16 after audit but before main added model turn snapshots.
 // Install the missing main schema and audit migration without recreating its
 // publication fields or replaying an already completed lifecycle migration.
 function recoverPreMergePublication(sqlite: Database.Database, version: number): number {
-  if (![8, 9, 14, 15].includes(version)) return version;
+  if (![8, 9, 14, 15, 16].includes(version)) return version;
   const hasColumn = (table: string, column: string) =>
     (sqlite.pragma(`table_info(${table})`) as { name: string }[]).some(
       ({ name }) => name === column,
@@ -544,15 +553,19 @@ function recoverPreMergePublication(sqlite: Database.Database, version: number):
     sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
     undefined;
   const beforeMentions = version === 8 || version === 9;
-  const hadExpected = version === 9 || version === 15;
+  const hadAudit = hasTable("audit_installation");
+  const hadExpected = hasColumn("external_effect", "expected_head");
+  const anchorVersion = beforeMentions ? 8 : hadAudit ? 15 : 14;
+  const expectedVersion = anchorVersion + Number(hadExpected);
   if (
     !hasColumn("external_effect", "project_id") ||
     !hasColumn("agent_session", "publication_anchor") ||
     !hasColumn("external_effect", "attempt") ||
     !hasColumn("worker_finish", "publication_refusal") ||
-    hadExpected !== hasColumn("external_effect", "expected_head") ||
     beforeMentions === hasColumn("agent_session", "last_activity_at") ||
-    hasTable("audit_installation") ||
+    version !== expectedVersion ||
+    (beforeMentions && hadAudit) ||
+    hasTable("model_turn_input") ||
     (!beforeMentions &&
       (!hasColumn("board_dispatch", "sending_boot_id") ||
         !(sqlite.pragma("index_list(event)") as { name: string }[]).some(
@@ -562,11 +575,16 @@ function recoverPreMergePublication(sqlite: Database.Database, version: number):
     return version;
   return sqlite.transaction(() => {
     if (beforeMentions) for (const sql of MIGRATIONS.slice(7, 13)) sqlite.exec(sql);
-    const audit = MIGRATIONS[AUDIT_RECEIPTS_VERSION - 1];
-    if (audit === undefined) throw new Error("Missing relocated audit migration.");
-    sqlite.exec(audit);
-    migrateAuditReceipts(sqlite);
-    const integrated = hadExpected ? 16 : 15;
+    if (!hadAudit) {
+      const audit = MIGRATIONS[AUDIT_RECEIPTS_VERSION - 1];
+      if (audit === undefined) throw new Error("Missing relocated audit migration.");
+      sqlite.exec(audit);
+      migrateAuditReceipts(sqlite);
+    }
+    const turnInput = MIGRATIONS[TURN_INPUT_VERSION - 1];
+    if (turnInput === undefined) throw new Error("Missing model turn input migration.");
+    sqlite.exec(turnInput);
+    const integrated = hadExpected ? PUBLICATION_VERSION + 1 : PUBLICATION_VERSION;
     sqlite.pragma(`user_version = ${integrated}`);
     return integrated;
   })();

@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { Effort } from "@cow-harness/protocol";
+import { ActorKind, Effort } from "@cow-harness/protocol";
 import { serve } from "@hono/node-server";
 import { z } from "zod";
 import { createApi } from "./api/app.js";
@@ -10,6 +10,7 @@ import { Engine } from "./engine.js";
 import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
 import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
 import { configuredRepoHost } from "./repositories/configured-host.js";
+import { ActorHandleConflict } from "./tools/errors.js";
 import { type WebUiHealth, withWebUi } from "./web-static.js";
 import {
   configureRunner,
@@ -108,26 +109,42 @@ const engine = new Engine({
       }),
 });
 
-const known = engine.board
-  .listActors("human")
-  .find((actor) => actor.handle === env.COW_OWNER_HANDLE);
-const existing = engine.board.listProjects().find((row) => row.key === env.COW_PROJECT_KEY);
-// Never hand an existing project to someone else by changing a setting.
-if (existing !== undefined && existing.ownerId !== known?.id) {
-  throw new Error(
-    `Project ${existing.key} belongs to another person than COW_OWNER_HANDLE "${env.COW_OWNER_HANDLE}". Set COW_OWNER_HANDLE to the project's owner.`,
-  );
+function initializeProject() {
+  const known = engine.board.getActorByHandle(env.COW_OWNER_HANDLE);
+  if (known !== undefined && known.kind !== "human") {
+    throw new ActorHandleConflict(env.COW_OWNER_HANDLE, ActorKind.parse(known.kind), "human");
+  }
+  const existing = engine.board.listProjects().find((row) => row.key === env.COW_PROJECT_KEY);
+  // Never hand an existing project to someone else by changing a setting.
+  if (existing !== undefined && existing.ownerId !== known?.id) {
+    throw new Error(
+      `Project ${existing.key} belongs to another person than COW_OWNER_HANDLE "${env.COW_OWNER_HANDLE}". Set COW_OWNER_HANDLE to the project's owner.`,
+    );
+  }
+  const owner =
+    known ?? engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
+  const project =
+    existing ??
+    engine.createProject({
+      key: env.COW_PROJECT_KEY,
+      name: env.COW_PROJECT_NAME,
+      ownerId: owner.id,
+      ...(repository === undefined ? {} : { settings: { repo: repository } }),
+    });
+  return { owner, project };
 }
-const owner =
-  known ?? engine.addPerson({ handle: env.COW_OWNER_HANDLE, displayName: env.COW_OWNER_NAME });
-const project =
-  existing ??
-  engine.createProject({
-    key: env.COW_PROJECT_KEY,
-    name: env.COW_PROJECT_NAME,
-    ownerId: owner.id,
-    ...(repository === undefined ? {} : { settings: { repo: repository } }),
-  });
+
+const { owner, project } = (() => {
+  try {
+    return engine.log.transaction(initializeProject);
+  } catch (error) {
+    engine.close();
+    if (!(error instanceof ActorHandleConflict)) throw error;
+    const setting = error.attemptedKind === "coordinator" ? "COW_PROJECT_KEY" : "COW_OWNER_HANDLE";
+    console.error(`${error.message} Set ${setting} to a value that does not collide.`);
+    process.exit(1);
+  }
+})();
 
 const runnerHealth = observeRunnerHealth(probe);
 let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };

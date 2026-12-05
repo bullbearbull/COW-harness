@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { credentialEnvError } from "../src/models/credentials.js";
 import { unconnectedRepo } from "../src/ports.js";
 import { configuredRepoHost } from "../src/repositories/configured-host.js";
 import { effectKey } from "../src/repositories/tools.js";
+import { ActorHandleConflict } from "../src/tools/errors.js";
 import {
   configureRunner,
   missingRunnerCredentialGateway,
@@ -50,6 +51,98 @@ const engines: Engine[] = [];
 afterEach(() => {
   for (const engine of engines.splice(0)) engine.close();
   vi.useRealTimers();
+});
+
+describe("actor handle conflicts", () => {
+  it("reports the existing kind when a person or Worker would reuse a handle", () => {
+    const { engine } = setup();
+    engines.push(engine);
+    expect(() => engine.addPerson({ handle: "worker", displayName: "Person" })).toThrow(
+      expect.objectContaining({
+        error: {
+          code: "conflict",
+          message: 'Handle "worker" is already used by a Worker.',
+          retryable: false,
+        },
+        existingKind: "worker",
+      }),
+    );
+    const distinct = engine.addPerson({ handle: "Worker ", displayName: "Person" });
+    expect(distinct.handle).toBe("Worker ");
+    engine.addPerson({ handle: "search", displayName: "Person" });
+    expect(() => engine.addWorker(testRole("search"))).toThrow(
+      expect.objectContaining({
+        error: {
+          code: "conflict",
+          message: 'Handle "search" is already used by a person.',
+          retryable: false,
+        },
+        existingKind: "human",
+      }),
+    );
+  });
+
+  it("reports generated Coordinator collisions without leaving a partial project", () => {
+    const { engine, ownerId } = setup();
+    engines.push(engine);
+    engine.addPerson({ handle: "coordinator-qa", displayName: "Person" });
+    const create = () => engine.createProject({ key: "QA", name: "QA", ownerId });
+    expect(create).toThrow(ActorHandleConflict);
+    expect(create).toThrow('Handle "coordinator-qa" is already used by a person.');
+    expect(engine.board.listProjects().map(({ key }) => key)).toEqual(["APP"]);
+    expect(() => engine.addPerson({ handle: "coordinator-app", displayName: "Person" })).toThrow(
+      'Handle "coordinator-app" is already used by a Coordinator.',
+    );
+  });
+
+  it.each([
+    {
+      owner: "worker",
+      key: "CLI",
+      setting: "COW_OWNER_HANDLE",
+      message: 'Handle "worker" is already used by a Worker.',
+    },
+    {
+      owner: "jane",
+      key: "CLI",
+      setting: "COW_PROJECT_KEY",
+      message: 'Handle "coordinator-cli" is already used by a person.',
+    },
+  ])(
+    "reports a single actionable startup error for $setting",
+    async ({ owner, key, setting, message }) => {
+      const dir = await mkdtemp(join(tmpdir(), "cow-handles-"));
+      try {
+        const databasePath = join(dir, "board.sqlite");
+        const { engine } = setup({ databasePath });
+        try {
+          engine.addPerson({ handle: "coordinator-cli", displayName: "Person" });
+        } finally {
+          engine.close();
+        }
+        const result = spawnSync(process.execPath, ["--import", "tsx", "src/main.ts"], {
+          env: {
+            COW_DATABASE: databasePath,
+            COW_MODELS: JSON.stringify({ fixture: { adapter: "anthropic", modelId: "fixture" } }),
+            COW_COORDINATOR_MODEL: "fixture",
+            COW_OWNER_HANDLE: owner,
+            COW_OWNER_TOKEN: "fixture-placeholder-never-used",
+            COW_PROJECT_KEY: key,
+          },
+          encoding: "utf8",
+          timeout: 5_000,
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(1);
+        expect(result.stderr.trim()).toBe(
+          `${message} Set ${setting} to a value that does not collide.`,
+        );
+        expect(result.stdout).not.toContain("engine listening");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("runner startup wiring", () => {
