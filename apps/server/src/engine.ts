@@ -73,6 +73,7 @@ import {
   recoverInterruptedDispatches,
   recoverLostReadRuntimes,
 } from "./workers/unstarted.js";
+import { attachStaleWorkerMonitoring } from "./workers/watchdog.js";
 import type { WorkerWorkspace } from "./workers/workspace.js";
 import { fenceFinalizationWorkspace, fenceWorkspace } from "./workers/workspace-fence.js";
 
@@ -405,6 +406,8 @@ export class Engine {
       const routerHooks = router.attach(this.log, this.system.id);
       this.#detachWakePreparation = routerHooks.prepare;
       startupCleanup.push(routerHooks.prepare, routerHooks.dispatch);
+      const detachStaleWorkers = attachStaleWorkerMonitoring(this.board, this.log, this.clock);
+      startupCleanup.push(detachStaleWorkers);
       const detachBudgetMonitoring = attachBudgetMonitoring({
         board: this.board,
         log: this.log,
@@ -472,6 +475,7 @@ export class Engine {
         detachDispatch();
         detachBudgetMonitoring();
         detachFailureMonitoring();
+        detachStaleWorkers();
         routerHooks.dispatch();
         detachRecovery?.();
       };

@@ -14,6 +14,7 @@ import {
   tool,
   zodSchema,
 } from "ai";
+import { WORKER_RUN_LIMIT, WORKER_UNRESPONSIVE } from "../agents/wakes.js";
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
@@ -52,6 +53,7 @@ import {
   workerToolNames,
 } from "./tools.js";
 import { cancelUnstartedWorker } from "./unstarted.js";
+import { recordWorkerWatchdog } from "./watchdog.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
@@ -136,6 +138,7 @@ interface Runtime {
   writes: boolean;
   startedAt: number;
   deadline?: Deadline;
+  runLimitReached?: true;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -354,6 +357,16 @@ export class BuiltinWorkers implements WorkerGateway {
       }
       return;
     }
+    if (
+      session.canceled === undefined &&
+      !session.controller?.signal.aborted &&
+      session.deadline !== undefined &&
+      this.#deps.clock.now() >= session.deadline.at
+    ) {
+      // Cancellation keeps its existing outcome; a delayed timer must not
+      // erase a limit that had already expired before cancellation arrived.
+      session.runLimitReached = true;
+    }
     session.canceled ??= reason.trim().length === 0 ? "The Worker session was canceled." : reason;
     session.controller?.abort(new Error("The Worker session was canceled."));
     await session.running;
@@ -445,7 +458,10 @@ export class BuiltinWorkers implements WorkerGateway {
       const settings = projectSettings(project);
       const deadline = this.#deadline(session, spec);
       const checkTime = () => {
-        if (!signal.aborted && clock.now() >= deadline.at) controller.abort(deadline.failure);
+        if (!signal.aborted && clock.now() >= deadline.at) {
+          session.runLimitReached = true;
+          controller.abort(deadline.failure);
+        }
         signal.throwIfAborted();
       };
       if (session.canceled !== undefined) controller.abort();
@@ -549,15 +565,18 @@ export class BuiltinWorkers implements WorkerGateway {
       Math.max(0, at - this.#deps.clock.now()),
       () => {
         if (session.closing) return;
+        if (session.canceled === undefined && !session.controller?.signal.aborted)
+          session.runLimitReached = true;
         if (session.controller !== undefined) {
           session.controller.abort(failure);
         } else {
           // Waiting for a person's reply is still part of this session.
-          void this.#finish(session, { kind: "error", message: failure.error.message }).catch(
-            () => {
-              console.error("Could not record a Worker deadline.");
-            },
-          );
+          void this.#finish(session, {
+            kind: "error",
+            message: failure.error.message,
+          }).catch(() => {
+            console.error("Could not record a Worker deadline.");
+          });
         }
       },
       true,
@@ -754,7 +773,7 @@ export class BuiltinWorkers implements WorkerGateway {
       session.firstTimer = undefined;
       if (!signal.aborted && (!session.closing || session.repairing)) {
         try {
-          this.#event(session, "session.unresponsive", { reason: "first_activity_timeout" });
+          recordWorkerWatchdog(this.#deps.log, row, issue, WORKER_UNRESPONSIVE);
         } catch {
           console.error("Could not record that a Worker is unresponsive.");
         }
@@ -1100,10 +1119,19 @@ export class BuiltinWorkers implements WorkerGateway {
     const signal = AbortSignal.any([timer.signal, finalization, shutdown]);
     const deadline = this.#deadline(session, spec);
     const remaining = deadline.at - clock.now();
-    if (remaining <= 0) throw deadline.failure;
-    const stopTimer = watchDeadline(remaining, () => timer.abort(deadline.failure));
+    if (remaining <= 0) {
+      session.runLimitReached = true;
+      throw deadline.failure;
+    }
+    const expire = () => {
+      if (!signal.aborted) {
+        session.runLimitReached = true;
+        timer.abort(deadline.failure);
+      }
+    };
+    const stopTimer = watchDeadline(remaining, expire);
     const check = () => {
-      if (clock.now() >= deadline.at && !signal.aborted) timer.abort(deadline.failure);
+      if (clock.now() >= deadline.at) expire();
       signal.throwIfAborted();
     };
     session.repairing = true;
@@ -1342,6 +1370,9 @@ export class BuiltinWorkers implements WorkerGateway {
     const { outcome, stopped, finalized, finalizerFailure, verified } = terminal;
     log.transaction(() => {
       for (const action of terminal.actions) this.#emit(session, action, "active");
+      if (session.runLimitReached) {
+        recordWorkerWatchdog(log, session.row, session.issue, WORKER_RUN_LIMIT);
+      }
       if (finalizerFailure !== undefined) {
         this.#event(
           session,
