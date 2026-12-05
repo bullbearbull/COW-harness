@@ -58,7 +58,10 @@ pnpm --filter @cow-harness/server start
 
 브라우저에서 <http://127.0.0.1:8787>을 열고 API 주소는 비워 둡니다. API 토큰에 위 `COW_OWNER_TOKEN` 값을 입력한 뒤 **Find projects**를 누릅니다. 접근 가능한 프로젝트가 하나면 ID가 자동으로 입력됩니다. 여러 개면 목록에서 고르고, 목록을 불러올 수 없다면 서버 시작 로그의 프로젝트 ID를 직접 입력합니다. **Connect**를 누르면 Setup 또는 작업 화면으로 넘어갑니다.
 
-이 예시는 서버를 다시 시작하면 데이터가 사라집니다. Runner 연결만으로 Worker 역할이 생성되거나 저장소 쓰기가 켜지지는 않습니다. 나머지 환경 변수는 [환경 변수 표](docs/design/09-environment.md)를 참고하세요.
+이 예시는 서버를 다시 시작하면 데이터가 사라집니다. 기본 서버는 Coordinator 시작 모델로 읽기 전용 `explore` 역할을 등록합니다.
+기존 역할 설정은 유지되며, Models에서 프로젝트별 모델 배정을 바꿀 수 있습니다.
+`explore`로 저장소를 읽으려면 Runner 연결이 필요합니다.
+쓰기용 `worker`는 기본 등록하지 않으며, `search` 역할은 웹 도구가 생기면 추가합니다. 나머지 환경 변수는 [환경 변수 표](docs/design/09-environment.md)를 참고하세요.
 
 ## 운영 설정
 

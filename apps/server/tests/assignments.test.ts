@@ -150,13 +150,13 @@ describe("model assignments", () => {
     );
     expect(engine.log.list({ types: ["model.assignment"] })).toEqual([]);
     expect(() =>
-      engine.changeModelAssignments(projectId, ownerId, change, ["coordinator"]),
+      engine.changeModelAssignments(projectId, ownerId, change, preview.changes.slice(0, 1)),
     ).toThrow(expect.objectContaining({ error: expect.objectContaining({ code: "conflict" }) }));
     expect(engine.assignments.list(projectId).every(({ changedAt }) => changedAt === null)).toBe(
       true,
     );
     expect(
-      engine.changeModelAssignments(projectId, ownerId, change, ["orchestrator", "coordinator"]),
+      engine.changeModelAssignments(projectId, ownerId, change, [...preview.changes].reverse()),
     ).toEqual({ applied: true, changes: preview.changes });
     engine.close();
   });

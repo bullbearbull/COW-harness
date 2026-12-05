@@ -25,21 +25,23 @@ afterEach(cleanup);
 
 function fake(setup: SetupStatus) {
   let data = structuredClone(setup);
-  const targets: AssignmentRow["target"][] = setup.workerRoleConfigured
-    ? ["coordinator", "orchestrator", "worker"]
-    : ["coordinator", "orchestrator"];
+  const targets: AssignmentRow["target"][] = ["coordinator", "orchestrator"];
+  if (setup.exploreRoleConfigured) targets.push("explore");
+  if (setup.workerRoleConfigured) targets.push("worker");
   let assignments: AssignmentRow[] = targets.map((target) => ({
     target,
     model:
       (target === "coordinator" && !setup.steps.assignments) ||
-      (target === "worker" && !setup.workerAssignmentReady)
+      (target === "worker" && !setup.workerAssignmentReady) ||
+      (target === "explore" && !setup.exploreAssignmentReady)
         ? "Missing"
         : "Example",
     effort: null,
     effortSupported: false,
     registered:
       (target !== "coordinator" || setup.steps.assignments) &&
-      (target !== "worker" || setup.workerAssignmentReady),
+      (target !== "worker" || setup.workerAssignmentReady) &&
+      (target !== "explore" || setup.exploreAssignmentReady === true),
     changedBy: null,
     changedAt: null,
   }));
@@ -86,7 +88,7 @@ function fake(setup: SetupStatus) {
         update(
           {
             assignments: assignments
-              .filter(({ target }) => target !== "worker")
+              .filter(({ target }) => target === "coordinator" || target === "orchestrator")
               .every(({ registered }) => registered),
           },
           {
@@ -384,4 +386,22 @@ it("shows plan permission and enablement details on the first-run provider step"
   expect(terms.getAttribute("href")).toBe("https://docs.z.ai/legal-agreement/subscription-terms");
   expect(screen.getByText(/플랜 프리셋이 활성화되지 않음/)).toBeTruthy();
   expect(screen.getByText("COW_PLAN_PRESETS_ENABLED")).toBeTruthy();
+});
+
+it("shows the native Explore model row and missing-model note without presenting a Search role", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    workerRoleConfigured: false,
+    workerAssignmentReady: false,
+    exploreRoleConfigured: true,
+    exploreAssignmentReady: false,
+    steps: { ...COMPLETE_SETUP.steps, assignments: false },
+    nextStep: "assignments",
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByText(/explore 모델 지정 필요/)).toBeTruthy();
+  expect(screen.getByLabelText("Model for explore")).toBeTruthy();
+  expect(screen.queryByLabelText("Model for search")).toBeNull();
+  expect(screen.queryByLabelText("Model for worker")).toBeNull();
+  expect(screen.getByText(/search role will be added when web tools are available/)).toBeTruthy();
 });

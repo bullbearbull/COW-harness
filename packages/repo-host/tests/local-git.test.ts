@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -132,6 +132,88 @@ it("rejects two repository names for one canonical Git directory", async () => {
   await expectConflict(f.bare);
   await expectConflict(alias);
   await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
+});
+
+it("resolves relative gitfiles before alias checks and rejects invalid pointers", async () => {
+  const f = await fixture();
+  const pointerDirectory = join(f.directory, "pointers");
+  await mkdir(pointerDirectory);
+  const pointer = join(pointerDirectory, ".git");
+  await writeFile(pointer, `gitdir: ../${basename(f.bare)}\n`);
+  const host = new LocalGitRepoHost({ repos: { [REPO]: pointer } });
+  await expect(host.branchHead(REPO, "main")).resolves.toBe(f.base);
+  const duplicate = new LocalGitRepoHost({ repos: { [REPO]: f.bare, "owner/other": pointer } });
+  await expect(duplicate.branchHead(REPO, "main")).rejects.toMatchObject({
+    error: {
+      code: "invalid_input",
+      message: "Local repository names must use distinct Git directories.",
+    },
+  });
+  await writeFile(join(pointerDirectory, "HEAD"), "ref: refs/heads/main\n");
+  for (const contents of ["bad file", "gitdir: no-such-directory\n", "gitdir: .\n"]) {
+    await writeFile(pointer, contents);
+    await expect(host.branchHead(REPO, "main")).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: "The configured local Git file could not be resolved.",
+      },
+    });
+  }
+});
+
+it("resolves a symlinked gitfile pointer relative to the supplied path", async () => {
+  const f = await fixture();
+  const stored = join(f.directory, "stored");
+  await mkdir(stored);
+  const contents = join(stored, "pointer");
+  await writeFile(contents, `gitdir: ./${basename(f.bare)}\n`);
+  const linked = join(f.directory, "local.gitfile");
+  await symlink(contents, linked, "file");
+  const host = new LocalGitRepoHost({ repos: { [REPO]: linked } });
+  await expect(host.branchHead(REPO, "main")).resolves.toBe(f.base);
+});
+
+it("ignores an unrelated broken alias without caching its identity", async () => {
+  const f = await fixture();
+  const pointer = join(f.directory, "alias.gitfile");
+  await writeFile(pointer, "gitdir: ./not-provisioned\n");
+  const host = new LocalGitRepoHost({ repos: { [REPO]: f.bare, "owner/alias": pointer } });
+  await expect(host.branchHead("owner/alias", "main")).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+  await expect(host.branchHead(REPO, "main")).resolves.toBe(f.base);
+  await writeFile(pointer, `gitdir: ./${basename(f.bare)}\n`);
+  for (const name of [REPO, "owner/alias"]) {
+    await expect(host.branchHead(name, "main")).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: "Local repository names must use distinct Git directories.",
+      },
+    });
+  }
+});
+
+it("validates commondir as a bounded regular file before use", async () => {
+  const f = await fixture();
+  const metadata = join(f.directory, "metadata");
+  await mkdir(metadata);
+  await writeFile(join(metadata, "HEAD"), "ref: refs/heads/main\n");
+  const pointer = join(f.directory, "worktree.gitfile");
+  await writeFile(pointer, "gitdir: ./metadata\n");
+  const common = join(metadata, "commondir");
+  const host = new LocalGitRepoHost({ repos: { [REPO]: pointer } });
+  // Use a harmless non-regular filesystem object instead of a stream or device.
+  await mkdir(common);
+  await expect(host.branchHead(REPO, "main")).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+  await rm(common, { recursive: true });
+  await writeFile(common, " ".repeat(1024 * 1024 + 1));
+  await expect(host.branchHead(REPO, "main")).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+  await writeFile(common, `../${basename(f.bare)}\n`);
+  await expect(host.branchHead(REPO, "main")).resolves.toBe(f.base);
 });
 
 describe("local git repo host", () => {

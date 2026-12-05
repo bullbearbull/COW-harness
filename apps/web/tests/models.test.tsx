@@ -140,7 +140,7 @@ function fakeServer(
       }
       const { change, confirm } = JSON.parse(String(init.body)) as {
         change: ModelAssignmentChange;
-        confirm?: AssignmentTarget[];
+        confirm?: Pick<AssignmentChangeRecord, "target" | "from">[];
       };
       const targets =
         change.scope === "one"
@@ -169,8 +169,16 @@ function fakeServer(
       if (
         confirm !== undefined &&
         (conflictOnConfirm ||
-          new Set(confirm).size !== changes.length ||
-          changes.some(({ target }) => !confirm.includes(target)))
+          new Set(confirm.map(({ target }) => target)).size !== changes.length ||
+          changes.some(
+            ({ target, from }) =>
+              !confirm.some(
+                (entry) =>
+                  entry.target === target &&
+                  entry.from.model === from.model &&
+                  entry.from.effort === from.effort,
+              ),
+          ))
       ) {
         conflictOnConfirm = false;
         return Response.json({ error: { code: "conflict", message: "Conflict" } }, { status: 409 });
@@ -548,7 +556,11 @@ describe("models", () => {
         method: "POST",
         body: JSON.stringify({
           change: { scope: "all", model: "Think", effort: "max" },
-          confirm: ["orchestrator", "worker", "search"],
+          confirm: [
+            { target: "orchestrator", from: { model: "Think", effort: "low" } },
+            { target: "worker", from: { model: "Plain", effort: null } },
+            { target: "search", from: { model: "Deprecated", effort: null } },
+          ],
         }),
       }),
     );
@@ -568,7 +580,10 @@ describe("models", () => {
         method: "POST",
         body: JSON.stringify({
           change: { scope: "group", groupId: "workers", model: "Think", effort: "medium" },
-          confirm: ["worker", "search"],
+          confirm: [
+            { target: "worker", from: { model: "Think", effort: "max" } },
+            { target: "search", from: { model: "Think", effort: "max" } },
+          ],
         }),
       }),
     );
@@ -619,7 +634,7 @@ describe("models", () => {
     await user.click(preview.getByRole("button", { name: "Confirm bulk change" }));
     expect(assignmentWrites(server.fetchImpl)).toHaveLength(2);
     expect(JSON.parse(String(assignmentWrites(server.fetchImpl)[1]?.[1]?.body)).confirm).toEqual([
-      "search",
+      { target: "search", from: { model: "Deprecated", effort: null } },
     ]);
   });
 
@@ -676,7 +691,10 @@ describe("models", () => {
         method: "POST",
         body: JSON.stringify({
           change: { scope: "model", from: "Think", to: "Plain" },
-          confirm: ["coordinator", "orchestrator"],
+          confirm: [
+            { target: "coordinator", from: { model: "Think", effort: null } },
+            { target: "orchestrator", from: { model: "Think", effort: "low" } },
+          ],
         }),
       }),
     );
@@ -777,6 +795,7 @@ describe("models", () => {
       ([url, init]) => url === `${API}/model-groups` && init?.method === "POST",
     );
     expect(posts).toHaveLength(1);
+    expect(new Headers(posts[0]?.[1]?.headers).get("Idempotency-Key")).toMatch(/^[a-f0-9]{32}$/);
   });
 
   it("rechecks unconfirmed group creation before retrying after the first read failed", async () => {

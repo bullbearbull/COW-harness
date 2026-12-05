@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { type ClientRequest, createServer, request } from "node:http";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -12,10 +12,17 @@ import {
   tidyBundles,
   workspaceBundle,
 } from "../src/bundles.js";
-import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from "../src/index.js";
+import {
+  createRunnerHandler,
+  ProcessTracker,
+  RunnerClient,
+  RunnerError,
+  Workspaces,
+} from "../src/index.js";
+import { readLinuxProcessTable, stillRunning } from "../src/processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
-const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false }));
+const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false, procUnavailable: false }));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
@@ -31,6 +38,11 @@ vi.mock("node:fs/promises", async (original) => {
       }
       return fd;
     },
+    readdir: ((...args: Parameters<typeof actual.readdir>) => {
+      if (failedCleanup.procUnavailable && args[0] === "/proc")
+        throw Object.assign(new Error("Fixture process table unavailable"), { code: "EIO" });
+      return actual.readdir(...args);
+    }) as typeof actual.readdir,
     rm: async (...args: Parameters<typeof actual.rm>) => {
       if (args[0] === failedCleanup.path) throw new Error("Synthetic temporary cleanup failure");
       return actual.rm(...args);
@@ -607,12 +619,18 @@ it("releases both export slots after two clients stop reading their responses", 
   const sessionId = "ses_export";
   const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
   const input = { issueId, sessionId, generation, branch, base: first, head };
+  const deadlines = new Set<() => void>();
   const server = createServer(
     createRunnerHandler({
       workspaces: ws,
       tracker: new ProcessTracker(),
       token,
-      bundleExportWriteTimeoutMs: 1800,
+      scheduleBundleExportDeadline(expire) {
+        deadlines.add(expire);
+        return () => {
+          deadlines.delete(expire);
+        };
+      },
     }),
   ).listen(0, "127.0.0.1");
   const pausedRequests: ClientRequest[] = [];
@@ -653,7 +671,9 @@ it("releases both export slots after two clients stop reading their responses", 
       });
     expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
     await expect(client.exportBundle(input)).rejects.toMatchObject({ error: { code: "limit" } });
-    await vi.waitFor(() => expect(abortedExports).toBe(2), { timeout: 3500 });
+    expect(deadlines.size).toBe(2);
+    for (const expire of deadlines) expire();
+    await vi.waitFor(() => expect(abortedExports).toBe(2));
     const bundle = await client.exportBundle(input);
     expect(bundle.length).toBeGreaterThanOrEqual(bytes.length);
   } finally {
@@ -664,3 +684,362 @@ it("releases both export slots after two clients stop reading their responses", 
     });
   }
 }, 10_000);
+
+it.each([201, 206])("cancels an unexpected successful download response (%i)", async (status) => {
+  const cancel = vi.fn();
+  const fetch = vi.fn(
+    async () =>
+      new Response(new ReadableStream({ cancel }), {
+        status,
+        headers: { "content-type": "application/octet-stream" },
+      }),
+  );
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch,
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "upstream", retryable: true },
+  });
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledWith(
+    expect.stringContaining(EXPORT_BUNDLE),
+    expect.objectContaining({ method: "POST" }),
+  );
+});
+
+it.runIf(process.platform !== "win32")(
+  "keeps diagnostic-heavy verification, header errors, and ref acknowledgments distinct",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-bundle-fixture");
+    const fault = path.join(root, "fixture-list-error");
+    const updateFault = path.join(root, "fixture-ref-ack");
+    const refuseRollback = path.join(root, "fixture-ref-rollback");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle list-heads "*) test ! -f '${fault}' || exit 9 ;;
+  *" bundle verify "*) head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2 ;;
+  *" update-ref --no-deref "*)
+    case " $* " in
+      *" ${first} ${second} "*) test ! -f '${refuseRollback}' || exit 1 ;;
+    esac
+    if test -f '${updateFault}'; then git "$@" || exit $?; exit 1; fi
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    const apply = (data: Buffer) =>
+      privateBundle(root, async (dir, file) => {
+        await writeFile(file, data);
+        return workspaceBundle(ws, input, dir, file, "import", wrapper);
+      });
+    const valid = await readFile(archive);
+    await expect(apply(Buffer.from("not a Git archive\n"))).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await writeFile(fault, "");
+    await expect(apply(valid)).rejects.toMatchObject({ error: { code: "upstream" } });
+    await rm(fault);
+    await writeFile(updateFault, "");
+    await expect(apply(valid)).rejects.toMatchObject({
+      error: { message: expect.stringContaining("were restored") },
+    });
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+    await writeFile(refuseRollback, "");
+    await expect(apply(valid)).resolves.toBeUndefined();
+    expect(await ws.status(issueId, true)).toMatchObject({ head: second, clean: true });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "verifies timed-out unpackers stop and removes only this import's unfinished pack",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-controlled-unpack");
+    const participant = path.join(root, "fixture-unpack-participant");
+    const packDirectory = path.join(repo, "objects", "pack");
+    await mkdir(packDirectory, { recursive: true });
+    await writeFile(path.join(packDirectory, "tmp_pack_keep12"), "");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle unbundle "*)
+    if test "$PWD" = '${repo}'; then
+      touch objects/pack/tmp_pack_new123
+      sleep 20 &
+      printf '%s\\n' "$!" > '${participant}'
+      wait
+      exit $?
+    fi
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    git(repo, "repack", "-a");
+    const original = (await readdir(packDirectory)).sort();
+    expect(original).toContain("tmp_pack_keep12");
+    expect(original.some((name) => name.endsWith(".pack"))).toBe(true);
+    await expect(
+      privateBundle(root, async (dir, file) => {
+        await writeFile(file, await readFile(archive));
+        return workspaceBundle(ws, input, dir, file, "import", wrapper, { timeoutMs: 700 });
+      }),
+    ).rejects.toMatchObject({ error: { code: "timeout" } });
+    const pid = Number((await readFile(participant, "utf8")).trim());
+    expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+    const table = await readLinuxProcessTable(
+      async () => [String(pid)],
+      (member) => readFile(`/proc/${member}/stat`, "utf8"),
+      true,
+    );
+    const remaining = table.get(pid);
+    expect(remaining === undefined || !stillRunning(remaining)).toBe(true);
+    expect((await readdir(packDirectory)).sort()).toEqual(original);
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "releases a bounded unknown import but fences its workspace until verification",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-unverified-unpack");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle unbundle "*)
+    mkdir -p objects/pack
+    touch objects/pack/tmp_pack_new123
+    sleep 20
+    exit $?
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const configureGit = vi
+      .spyOn(ws, "withBundleStorage")
+      .mockImplementation((use) => use(root, wrapper));
+    const tracker = new ProcessTracker();
+    const token = "fixture-short-unpack-token";
+    const server = createServer(
+      createRunnerHandler({
+        workspaces: ws,
+        tracker,
+        token,
+        bundleUnpackDeadlines: { timeoutMs: 650, stopTimeoutMs: 100 },
+      }),
+    );
+    const realKill = process.kill.bind(process);
+    let timedOutGroup: number | undefined;
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid < 0 && signal === "SIGKILL") {
+        timedOutGroup = pid;
+        failedCleanup.procUnavailable = true;
+      }
+      if (pid === timedOutGroup && signal === 0) {
+        if (failedCleanup.procUnavailable) return true;
+        throw Object.assign(new Error("Fixture group positively confirmed absent"), {
+          code: "ESRCH",
+        });
+      }
+      return realKill(pid, signal);
+    });
+    server.listen(0, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing listener.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      const bytes = await readFile(archive);
+      const input = { issueId, sessionId, generation, branch, base: first, head: second };
+      await expect(client.importBundle(input, bytes)).rejects.toMatchObject({
+        error: { code: "upstream", message: expect.stringContaining("result is unknown") },
+      });
+      const dirs = (await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"));
+      expect(dirs).toHaveLength(1);
+      await expect(
+        readFile(path.join(root, dirs[0] ?? "", "quarantine/objects/pack/tmp_pack_new123")),
+      ).resolves.toEqual(Buffer.alloc(0));
+      await expect(client.importBundle(input, bytes)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(client.reset(issueId, first)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      expect(
+        tracker.beginCommand.bind(tracker, sessionId, ws.worktreePath(issueId), generation),
+      ).toThrow("could not be verified");
+      failedCleanup.procUnavailable = false;
+      await expect(client.reset(issueId, first)).resolves.toBeDefined();
+    } finally {
+      kill.mockRestore();
+      failedCleanup.procUnavailable = false;
+      configureGit.mockRestore();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
+  7_500,
+);
+
+it("preserves the admitted owner's bundle across a rejected stale removal", async () => {
+  const { ws, issueId, branch, repo, first: base, second: head } = await makeFixture();
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  const sessionId = "ses_bundle";
+  const token = "fixture-admission-token";
+  const tracker = new ProcessTracker();
+  const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing listener.");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const client = new RunnerClient({ baseUrl, token });
+  try {
+    const source = await client.prepare({ issueId, sessionId, branch, start: head });
+    const exported = await client.exportBundle({
+      issueId,
+      sessionId,
+      generation: source.generation,
+      branch,
+      base,
+      head,
+    });
+    const receiverId = "iss_bundleOwned";
+    const receiverRepo = (await client.ensureRepo(receiverId, "sha1")).path;
+    git(origin, "push", "--quiet", receiverRepo, `${base}:refs/heads/main`);
+    const { generation } = await client.prepare({
+      issueId: receiverId,
+      sessionId,
+      branch,
+      start: base,
+    });
+    const input = { issueId: receiverId, sessionId, generation, branch, base, head };
+    const gate = vi.spyOn(tracker, "requireReconciledWorkspace");
+    gate.mockRejectedValueOnce(new RunnerError("conflict", "Fixture command start is unresolved."));
+    await expect(client.importBundle(input, exported)).rejects.toMatchObject({
+      error: { code: "conflict", message: "Fixture command start is unresolved." },
+    });
+    const admission = vi.spyOn(tracker, "requireWorkspaceAdmission");
+    admission.mockImplementationOnce(() => {
+      throw new RunnerError("conflict", "Fixture workspace admission is closed.");
+    });
+    await expect(
+      client.exportBundle({
+        ...input,
+        issueId,
+        generation: source.generation,
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "Fixture workspace admission is closed." },
+    });
+    await expect(client.status(receiverId)).resolves.toMatchObject({ head: base, clean: true });
+    const startUpload = () => {
+      let req: ClientRequest | undefined;
+      const status = new Promise<number | undefined>((resolve, reject) => {
+        req = request(
+          `${baseUrl}${IMPORT_BUNDLE}`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/octet-stream",
+              "content-length": exported.length,
+              "cow-issue": receiverId,
+              "cow-session": sessionId,
+              "cow-generation": generation,
+              "cow-base": base,
+              "cow-head": head,
+              "cow-branch": encodeURIComponent(branch),
+            },
+          },
+          (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          },
+        );
+        req.on("error", reject);
+        req.write(exported.subarray(0, 20));
+      });
+      void status.catch(() => {});
+      if (!req) throw new Error("Missing upload request.");
+      return { req, status };
+    };
+    const upload = startUpload();
+    const awaitAdmitted = () =>
+      vi.waitFor(async () => {
+        expect((await readdir(root)).some((name) => name.startsWith(".runner-bundle-"))).toBe(true);
+      });
+    try {
+      await awaitAdmitted();
+      gate.mockRejectedValueOnce(
+        new RunnerError("conflict", "Fixture reconciliation after upload."),
+      );
+      upload.req.end(exported.subarray(20));
+      await expect(upload.status).resolves.toBe(409);
+      expect(await client.status(receiverId)).toMatchObject({ head: base, clean: true });
+    } finally {
+      upload.req.destroy();
+    }
+    await vi.waitFor(async () => {
+      expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
+        [],
+      );
+    });
+    const current = startUpload();
+    try {
+      await awaitAdmitted();
+      await expect(client.remove(receiverId, randomUUID(), sessionId)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      current.req.end(exported.subarray(20));
+      await expect(current.status).resolves.toBe(200);
+      expect(await client.status(receiverId)).toMatchObject({ head, clean: true });
+    } finally {
+      current.req.destroy();
+    }
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+});
