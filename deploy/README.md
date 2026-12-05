@@ -144,6 +144,8 @@ readable by an older server.
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
    effects without operator confirmation.
-3. Restore the pre-upgrade database backup and matching server image. Do not
+3. Take a separate consistent backup of the stopped upgraded database and record
+   its matching image. Keep it as a recovery point if the rollback fails.
+4. Restore the pre-upgrade database backup and matching server image. Do not
    point the previous version at the migrated database. Verify the restored
    state and repository links before resuming Workers.

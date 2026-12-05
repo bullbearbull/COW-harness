@@ -1678,6 +1678,41 @@ export class Board extends BoardData {
       .run();
   }
 
+  settlePullOpenReceipts(scope: string, attempt: string, result: Record<string, unknown>): void {
+    this.#db
+      .update(t.idempotency)
+      .set({ result })
+      .where(
+        and(
+          eq(t.idempotency.actorId, scope),
+          eq(t.idempotency.tool, "pr_open"),
+          sql`json_extract(${t.idempotency.result}, '$.attempt') = ${attempt}`,
+        ),
+      )
+      .run();
+  }
+
+  updateIdempotent(
+    actorId: string,
+    tool: string,
+    key: string,
+    inputHash: string,
+    result: Record<string, unknown>,
+  ): void {
+    this.#db
+      .update(t.idempotency)
+      .set({ result })
+      .where(
+        and(
+          eq(t.idempotency.actorId, actorId),
+          eq(t.idempotency.tool, tool),
+          eq(t.idempotency.key, key),
+          eq(t.idempotency.inputHash, inputHash),
+        ),
+      )
+      .run();
+  }
+
   #event(type: string, projectId: string, meta: ChangeMeta, payload: Record<string, unknown>) {
     this.#log.append({
       projectId,

@@ -62,21 +62,46 @@ export async function openPublicationPull({
     idempotencyKey === undefined
       ? undefined
       : board.findIdempotent(receiptScope, "pr_open", idempotencyKey);
-  const remember = () => {
+  const remember = (result: Record<string, unknown>) => {
+    if (idempotencyKey === undefined) return;
     const receipt = receiptFor();
     if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
-    if (idempotencyKey !== undefined && receipt === undefined)
-      board.saveIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, {});
+    if (receipt === undefined) {
+      board.saveIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, result);
+    } else if (!Opened.safeParse(receipt.result).success) {
+      board.updateIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, result);
+    }
+  };
+  const existingReceipt = receiptFor();
+  if (existingReceipt !== undefined) {
+    if (existingReceipt.inputHash !== retryHash) throw changed();
+    const saved = Opened.safeParse(existingReceipt.result);
+    if (saved.success) return saved.data;
+  }
+  const checkOwnership = () => {
+    const thread = call.threadId === null ? undefined : board.getThread(call.threadId);
+    const issue = board.issueOfBranch(head);
+    if (
+      thread?.projectId !== projectId ||
+      thread.orchestratorId !== call.agent.id ||
+      (issue?.id ?? null) !== issueId ||
+      (issue !== undefined && (issue.projectId !== projectId || issue.threadId !== thread.id))
+    )
+      throw new ToolFailure(
+        "forbidden",
+        "The publication branch is no longer owned by this thread.",
+      );
   };
   const claim = (expectedHead: string, closed?: number) =>
     log.transaction(() => {
+      checkOwnership();
       const receipt = receiptFor();
-      remember();
       const before = board.getExternal(key);
       if (closed !== undefined) {
+        // A key from a closed generation never authorizes another create.
         if (
-          before?.inputHash !== inputHash &&
-          (receipt !== undefined || idempotencyKey === undefined)
+          receipt !== undefined ||
+          (before?.inputHash !== inputHash && idempotencyKey === undefined)
         )
           throw changed();
         if (!board.replaceClosedPullClaim(key, closed)) throw uncertain();
@@ -86,13 +111,15 @@ export async function openPublicationPull({
       }
       // The remote read happened outside this transaction. claimExternal
       // rechecks the current project repository and base before reserving.
-      return board.claimExternal(key, inputHash, {
+      const claimed = board.claimExternal(key, inputHash, {
         projectId,
         repo,
         baseBranch: base,
         attempt: call.callEventId,
         expectedHead,
       });
+      if (claimed.fresh) remember({ attempt: call.callEventId });
+      return claimed;
     });
   const captureHead = async () => {
     const sha = GitSha.safeParse(await hostCall(() => host.branchHead(repo, head)));
@@ -106,13 +133,19 @@ export async function openPublicationPull({
       if (!verified.success) throw uncertain();
       const current = board.getExternal(key);
       if (current?.inputHash !== inputHash || current.attempt !== attempt) throw uncertain();
-      if (current.result !== null) return Opened.parse(current.result);
+      if (current.result !== null) {
+        const prior = Opened.parse(current.result);
+        remember(prior);
+        return prior;
+      }
       if (current.expectedHead === null) throw uncertain();
       const headChanged = current.expectedHead !== verified.data.headSha;
       // Only the direct create response proves which PR was created when
       // the branch moved. Never adopt a different head through readback.
       if (headChanged && reconciled) throw uncertain();
       board.finishExternal(key, verified.data);
+      if (attempt !== null) board.settlePullOpenReceipts(receiptScope, attempt, verified.data);
+      remember(verified.data);
       if (headChanged) {
         audit("issue.pull_open_head_changed", verified.data.number, {
           expectedHead: current.expectedHead,
@@ -158,11 +191,14 @@ export async function openPublicationPull({
     if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
     if (record.result === null) {
       if (record.inputHash !== inputHash) throw changed();
-      remember();
+      if (receipt?.result.attempt !== undefined && receipt.result.attempt !== record.attempt)
+        throw uncertain();
       const found = await reconcile(record.attempt, record.expectedHead);
       if (found === null) throw uncertain();
       return found;
     }
+    // Older empty receipts cannot prove which completed generation they belong to.
+    if (receipt !== undefined && typeof receipt.result.attempt !== "string") throw uncertain();
     // A changed request with an existing key cannot replace any generation;
     // a new key can change metadata only after the host proves closure.
     if (record.inputHash !== inputHash && (receipt !== undefined || idempotencyKey === undefined))
@@ -176,7 +212,9 @@ export async function openPublicationPull({
         const current = board.getExternal(key);
         if (current?.attempt !== record.attempt || current?.result?.number !== prior.number)
           throw uncertain();
-        remember();
+        if (receipt?.result.attempt !== undefined && receipt.result.attempt !== record.attempt)
+          throw uncertain();
+        remember(prior);
         return prior;
       });
     }
@@ -188,7 +226,11 @@ export async function openPublicationPull({
   } catch (error) {
     if (error instanceof PullOpenNoEffectError) {
       log.transaction(() => {
-        if (board.getExternal(key)?.attempt === record.attempt) board.releaseExternal(key);
+        if (board.getExternal(key)?.attempt === record.attempt) {
+          board.releaseExternal(key);
+          if (idempotencyKey !== undefined)
+            board.updateIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, {});
+        }
         audit("issue.pull_open_refused");
       });
       throw safeHostError(error);

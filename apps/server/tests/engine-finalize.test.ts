@@ -1359,7 +1359,11 @@ describe("Worker finalization", () => {
       if (!confirmed) f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
       await f.finalizer.recover();
       expect(f.git.pushes).toEqual([CLEAN]);
-      expect(f.workspace.operations).not.toContain("inspect");
+      if (confirmed) expect(f.workspace.operations).not.toContain("inspect");
+      else
+        expect(f.workspace.operations.indexOf("inspect")).toBeGreaterThan(
+          f.workspace.operations.indexOf("restore"),
+        );
       expect(f.workspace.operations).not.toContain("bundle");
       expect(f.engine.board.getSession(f.session)).toMatchObject({
         finalizedAt: expect.any(String),
@@ -1442,6 +1446,68 @@ describe("Worker finalization", () => {
       }
     },
   );
+
+  it("checks the restored workspace head and keeps a different publication disposition", async () => {
+    const f = await fixture();
+    const reset = `refs/cow/reset/${f.session}`;
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, { publicationRefusal: "repository_mismatch" });
+    f.engine.board.pinSessionPublication(f.session, { base: BASE, expected: BASE });
+    const retained = `refs/cow/unpushed/${f.session}`;
+    f.git.refs.set(retained, CLEAN);
+    f.git.refs.set(reset, OTHER);
+    await f.finalizer.recover();
+    expect(f.workspace.restores).toEqual([]);
+    expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("repository_mismatch");
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+
+    f.git.refs.set(reset, BASE);
+    const restore = f.workspace.restore.bind(f.workspace);
+    vi.spyOn(f.workspace, "restore").mockImplementationOnce(async (input) => {
+      await restore(input);
+      f.workspace.head = OTHER;
+    });
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      headSha: null,
+      state: "error",
+      finalizedAt: expect.any(String),
+    });
+    expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("repository_mismatch");
+    expect(f.engine.board.listUnpushed(f.issueId)).toEqual([
+      expect.objectContaining({ ref: retained, sha: CLEAN }),
+    ]);
+    expect(f.git.pushes).toEqual([]);
+  });
+
+  it("remembers a preflight veto across the plan-write crash without adopting a different remote", async () => {
+    const f = await fixture();
+    f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
+    const update = f.engine.board.updateFinish.bind(f.engine.board);
+    const failure = new Error("Fixture plan write failed.");
+    const stub = vi.spyOn(f.engine.board, "updateFinish").mockImplementation((id, progress) => {
+      if (progress.plan !== undefined) throw failure;
+      return update(id, progress);
+    });
+    await expect(f.finalizer.finalize(f.session, "done")).rejects.toBe(failure);
+    expect(f.engine.board.getFinish(f.session)?.proposal).toMatchObject({
+      preflightConflict: true,
+      candidate: CLEAN,
+    });
+    stub.mockRestore();
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      headSha: null,
+      finalizedAt: expect.any(String),
+    });
+    expect(f.engine.board.listUnpushed(f.issueId)).toEqual([
+      expect.objectContaining({ sha: CLEAN }),
+    ]);
+  });
 
   it("records a remote conflict once and finalizes with the verified head, not the new remote one", async () => {
     const f = await fixture();
@@ -1612,14 +1678,19 @@ describe("repository tools", () => {
     const stub = vi
       .spyOn(f.repo, "pullRequestIdentity")
       .mockResolvedValueOnce({ ...status, state: "closed" });
-    const next = await ok(f, f.call, "pr_open", input);
+    expect(await ok(f, f.call, "pr_open", input)).toEqual(first);
+    expect(stub).not.toHaveBeenCalled();
+    const nextInput = { ...input, idempotencyKey: "new-generation" };
+    const next = await ok(f, f.call, "pr_open", nextInput);
     expect(next).toMatchObject({ number: 2 });
     expect(f.engine.log.list({ types: ["issue.pull_closed"] })[0]?.line.payload).toMatchObject({
       issueId: f.issueId,
       number: 1,
     });
     stub.mockResolvedValueOnce({ ...status, number: 2, state: "merged" });
-    expect(await ok(f, f.call, "pr_open", input)).toEqual(next);
+    expect(await ok(f, f.call, "pr_open", nextInput)).toEqual(next);
+    expect(await ok(f, f.call, "pr_open", input)).toEqual(first);
+    expect(await ok(f, f.call, "pr_open", { ...input, idempotencyKey: "other" })).toEqual(first);
     expect(f.repo.opened).toHaveLength(2);
   });
 
@@ -1651,7 +1722,7 @@ describe("repository tools", () => {
     expect(await fails(f, f.call, "pr_open", { ...revision, body: "Different." })).toMatchObject({
       code: "conflict",
     });
-    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(await ok(f, f.call, "pr_open", input)).toEqual(first);
     expect(fullStatus).not.toHaveBeenCalled();
     expect(f.repo.opened).toHaveLength(2);
   });
@@ -1689,6 +1760,26 @@ describe("repository tools", () => {
     expect(await ok(f, call, "pr_open", { ...input, body: "Corrected." })).toMatchObject({
       number: 1,
     });
+  });
+
+  it("rechecks issue and thread ownership before reserving a publication", async () => {
+    const f = await publicationFixture();
+    const issue = f.engine.board.getIssue(f.issueId);
+    if (!issue) throw new Error("Fixture issue missing.");
+    vi.spyOn(f.repo, "branchHead").mockImplementationOnce(async () => {
+      vi.spyOn(f.engine.board, "issueOfBranch").mockReturnValue({ ...issue, threadId: null });
+      return CLEAN;
+    });
+    expect(
+      await fails(f, f.call, "pr_open", {
+        repo: REPO,
+        head: BRANCH,
+        base: "main",
+        title: "Publish",
+        body: "Fixture.",
+      }),
+    ).toMatchObject({ code: "forbidden" });
+    expect(f.repo.opened).toEqual([]);
   });
 
   it("settles a directly created PR at a moved head without preventing later replacements", async () => {
@@ -2211,13 +2302,15 @@ describe("engine-owned Git", () => {
     const launcher = path.join(directory, "fixture-git");
     const nodeLauncher = path.join(directory, "fixture node");
     const fixtureScript = path.join(directory, "fixture script.cjs");
+    const moveBundleRef = path.join(directory, "move-bundle-ref");
     await symlink(process.execPath, nodeLauncher);
     await writeFile(
       fixtureScript,
       [
         'const { spawnSync } = require("node:child_process");',
-        'const { appendFileSync } = require("node:fs");',
+        'const { appendFileSync, existsSync } = require("node:fs");',
         "const args = process.argv.slice(2);",
+        `if (args[3] === "bundle" && args[4] === "create" && existsSync(${JSON.stringify(moveBundleRef)})) { const move = spawnSync("git", [...args.slice(0,3), "update-ref", args[6], ${JSON.stringify(from)}]); if (move.status !== 0) process.exit(1); }`,
         `if (args[3] === "push") { appendFileSync(${JSON.stringify(argvFile)}, JSON.stringify(args) + String.fromCharCode(10)); }`,
         'else { const result = spawnSync("git", args, { stdio: "inherit" }); process.exit(result.status ?? 1); }',
         "",
@@ -2297,6 +2390,11 @@ describe("engine-owned Git", () => {
       await inspected.close();
     }
     expect((await git.seed(projectId, ref, checked)).byteLength).toBeGreaterThan(0);
+    await writeFile(moveBundleRef, "");
+    await expect(git.seed(projectId, ref, checked)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await git.retained(projectId, ref)).toBe(from);
     await git.drop(projectId, ref);
     expect(await git.retained(projectId, ref)).toBeNull();
   }, 15_000);

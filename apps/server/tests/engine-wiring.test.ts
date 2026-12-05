@@ -255,6 +255,40 @@ describe("runner startup wiring", () => {
 });
 
 describe("scoped repository host wiring", () => {
+  it("finds the matching open pull through the scoped configured GET only", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json([
+        {
+          number: 7,
+          html_url: "https://github.com/Example/Fixture/pull/7",
+          state: "open",
+          title: "Fixture",
+          body: "Checked.",
+          head: { ref: "fixture", repo: { full_name: "Example/Fixture" }, sha: HEAD },
+          base: { ref: "main", repo: { full_name: "Example/Fixture" } },
+        },
+      ]),
+    );
+    const { repo } = configuredRepoHost(githubEnv, fetch);
+    const input = {
+      repo: "outside/fixture",
+      head: "fixture",
+      base: "main",
+      title: "Fixture",
+      body: "Checked.",
+    };
+    await expect(repo.findOpenPullRequest?.(input)).rejects.toThrow(
+      "outside the configured host scope",
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(
+      repo.findOpenPullRequest?.({ ...input, repo: "example/fixture" }),
+    ).resolves.toMatchObject({ number: 7, headSha: HEAD });
+    expect(fetch.mock.calls[0]?.[0]).toBe(
+      "https://api.github.com/repos/Example/Fixture/pulls?head=Example%3Afixture&base=main&state=open&per_page=100",
+    );
+  });
+
   it("forwards the lightweight pull identity only within the configured repository", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
       Response.json({
@@ -474,6 +508,17 @@ describe("scoped repository host wiring", () => {
         COW_LOCAL_GIT_DIR: join(work, ".git"),
       });
       expect(repo.repositoryIdentity).toBeUndefined();
+      const lookup = {
+        repo: "Example/Fixture",
+        head: "fixture",
+        base: "main",
+        title: "Fixture",
+        body: "Checked.",
+      };
+      await expect(repo.findOpenPullRequest?.(lookup)).resolves.toBeNull();
+      await expect(
+        repo.findOpenPullRequest?.({ ...lookup, repo: "outside/fixture" }),
+      ).rejects.toThrow("outside the configured host scope");
       await expect(repo.branchHead("Example/Fixture", "main")).resolves.toBe(sha);
       await expect(repo.branchHead("example/fixture", "main")).rejects.toThrow(
         "outside the configured host scope",

@@ -115,6 +115,12 @@ export interface FinishControl {
 }
 
 /** Distinguishes unconfirmed tool cleanup from a failed correction model response. */
+export class CheckpointMissing extends ToolFailure {
+  constructor() {
+    super("conflict", publicationRefusalMessage("checkpoint_missing"));
+  }
+}
+
 export class RepairCleanupFailure extends ToolFailure {
   constructor() {
     super("timeout", "Could not verify that Worker correction tools stopped.");

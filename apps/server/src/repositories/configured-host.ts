@@ -117,6 +117,12 @@ export function configuredRepoHost(
       pullRequestDiff: async (repo, pr) => host.pullRequestDiff(name(repo), pr),
       pullRequestStatus: async (repo, pr) => host.pullRequestStatus(name(repo), pr),
       pullRequestMergeResult: async (repo, pr) => host.pullRequestMergeResult(name(repo), pr),
+      ...(host.findOpenPullRequest === undefined
+        ? {}
+        : {
+            findOpenPullRequest: async (input: Parameters<RepoHost["openPullRequest"]>[0]) =>
+              (await host.findOpenPullRequest?.({ ...input, repo: name(input.repo) })) ?? null,
+          }),
       openPullRequest: async (input) => {
         if (mode === "local-git") throw new PullOpenNoEffectError("forbidden", localRefusal);
         if (!inScope(input.repo)) throw new PullOpenNoEffectError("forbidden", outsideScope);
