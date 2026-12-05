@@ -10,6 +10,7 @@ import { setup } from "./helpers.js";
 import { type ReplayStep, replayFetch } from "./replay.js";
 
 const AUTH_ENV = "MODEL_REPLAY_KEY";
+const TEST_ORIGINS = JSON.stringify({ [AUTH_ENV]: ["https://models.example.test"] });
 const FIXTURE_AUTH: string = randomUUID();
 const PROVIDERS = [
   { id: "anthropic", hasEffort: true, local: false, port: undefined },
@@ -44,7 +45,7 @@ describe.each(PROVIDERS)("$id adapter", ({ id, hasEffort, local, port }) => {
     const models = modelCatalog(
       { fixture: modelConfig },
       {
-        env: { [AUTH_ENV]: FIXTURE_AUTH },
+        env: { [AUTH_ENV]: FIXTURE_AUTH, COW_PROVIDER_KEY_ORIGINS: TEST_ORIGINS },
         fetch: replay.fetch,
       },
     );
@@ -183,7 +184,7 @@ describe.each(PROVIDERS)("$id adapter", ({ id, hasEffort, local, port }) => {
 
 describe("model configuration", () => {
   it("loads a named key once and masks it in vendor failures and events", async () => {
-    const env = { [AUTH_ENV]: FIXTURE_AUTH };
+    const env = { [AUTH_ENV]: FIXTURE_AUTH, COW_PROVIDER_KEY_ORIGINS: TEST_ORIGINS };
     const models = modelCatalog(
       {
         fixture: ModelConfig.parse({
@@ -280,7 +281,7 @@ describe("model configuration", () => {
       const request = vi.fn<typeof fetch>();
       const models = modelCatalog(
         { fixture: ModelConfig.parse(input) },
-        { env: { [AUTH_ENV]: "  " }, fetch: request },
+        { env: { [AUTH_ENV]: "  ", COW_PROVIDER_KEY_ORIGINS: TEST_ORIGINS }, fetch: request },
       );
       const connector = new ModelConnector(models, new ManualClock("2000-01-01T00:00:00Z"));
       expect(connector.isAvailable("fixture")).toBe(false);
@@ -394,8 +395,11 @@ describe("credential transport", () => {
       baseURL: "http://models.example.test/v1",
     });
     expect(() =>
-      modelCatalog({ fixture: config }, { env: { [AUTH_ENV]: FIXTURE_AUTH }, fetch }),
-    ).toThrow(new Error(transportError));
+      modelCatalog(
+        { fixture: config },
+        { env: { [AUTH_ENV]: FIXTURE_AUTH, COW_PROVIDER_KEY_ORIGINS: TEST_ORIGINS }, fetch },
+      ),
+    ).toThrow(transportError);
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -406,9 +410,7 @@ describe("credential transport", () => {
       ANTHROPIC_API_KEY: FIXTURE_AUTH,
       ANTHROPIC_BASE_URL: "http://models.example.test/v1",
     };
-    expect(() => modelCatalog({ fixture: config }, { env, fetch })).toThrow(
-      new Error(transportError),
-    );
+    expect(() => modelCatalog({ fixture: config }, { env, fetch })).toThrow(transportError);
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -448,7 +450,10 @@ describe("credential transport", () => {
       const { fixture } = modelCatalog(
         { fixture: config },
         {
-          env: { [AUTH_ENV]: FIXTURE_AUTH },
+          env: {
+            [AUTH_ENV]: FIXTURE_AUTH,
+            COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [AUTH_ENV]: [new URL(baseURL).origin] }),
+          },
           fetch: request,
         },
       );
@@ -487,14 +492,22 @@ describe("model discovery failure", () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     await expect(
       discoverModels("anthropic", base, { fetch, env: { ANTHROPIC_API_KEY: FIXTURE_AUTH } }),
-    ).rejects.toMatchObject({ error: { code: "forbidden", message: /explicit provider key/ } });
+    ).rejects.toMatchObject({
+      error: base.startsWith("http:")
+        ? { code: "invalid_input", message: /dedicated local key/ }
+        : { code: "forbidden", message: /COW_PROVIDER_KEY_ORIGINS/ },
+    });
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it("uses only explicit credentials for a custom Anthropic discovery origin", async () => {
     const base = "https://models.example.test/v1";
     const explicit = randomUUID();
-    const env = { ANTHROPIC_API_KEY: FIXTURE_AUTH, [AUTH_ENV]: explicit };
+    const env = {
+      ANTHROPIC_API_KEY: FIXTURE_AUTH,
+      [AUTH_ENV]: explicit,
+      COW_PROVIDER_KEY_ORIGINS: TEST_ORIGINS,
+    };
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       const request = new Request(input, init);
       expect(new URL(request.url).origin).toBe(new URL(base).origin);

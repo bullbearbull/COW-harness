@@ -1,14 +1,10 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside, resolveWorkspacePath, withWorkspaceDirectory } from "./paths.js";
-import {
-  checkSessionId,
-  currentStat,
-  type ProcessTracker,
-  stillRunning,
-  workspaceKey,
-} from "./processes.js";
+import { currentStat, type ProcessTracker, stillRunning, workspaceKey } from "./processes.js";
+import { checkSessionId } from "./session-id.js";
 
 export interface CommandRule {
   program: string;
@@ -39,6 +35,7 @@ export interface CommandContext {
   worktree: string;
   home: string;
   tracker: ProcessTracker;
+  generation?: string | null;
 }
 
 export interface CommandInput {
@@ -160,15 +157,25 @@ export async function startCommand(
     throw new RunnerError("invalid_input", "The command limits are invalid.");
   }
   const timeout = Math.min(requestedTimeout, 600_000);
+  await ctx.tracker.ready;
   const checkAdmission = ctx.tracker.commandAdmission(ctx.sessionId, ctx.worktree);
   const cwd = await resolveWorkspacePath(ctx.worktree, input.cwd ?? ".");
   try {
     const launched = await withWorkspaceDirectory(cwd.root, cwd.physical, false, async (bound) => {
       checkAdmission();
       ctx.tracker.bindWorkspace(ctx.sessionId, ctx.worktree);
-      // Box the running command so the cwd descriptor is released immediately
-      // after synchronous spawn/track, not held until command completion.
-      const completion = launch(
+      const intent = await ctx.tracker.beginCommand(
+        ctx.sessionId,
+        ctx.worktree,
+        ctx.generation ?? null,
+      );
+      try {
+        checkAdmission();
+      } catch (error) {
+        await ctx.tracker.cancelCommandStart(intent);
+        throw error;
+      }
+      const started = launch(
         ctx,
         options,
         program,
@@ -177,14 +184,17 @@ export async function startCommand(
         cwd.root,
         timeout,
         maxOutputBytes,
+        intent,
         onChildClose,
       );
-      // The directory handle closes asynchronously; keep an early launch
-      // rejection handled until the caller receives the completion promise.
-      void completion.catch(() => {});
-      return { completion };
+      // The descriptor closes before awaiting storage; neither early
+      // rejection should become unhandled while it closes.
+      void started.completion.catch(() => {});
+      void started.registered.catch(() => {});
+      return started;
     });
-    return launched;
+    await launched.registered;
+    return { completion: launched.completion };
   } catch (error) {
     if (error instanceof RunnerError) throw error;
     const code = errorCode(error);
@@ -207,29 +217,44 @@ function launch(
   root: string,
   timeout: number,
   maxOutputBytes: number,
+  intent: string | undefined,
   onChildClose?: (closed: Promise<void>) => void,
-): Promise<CommandResult> {
+) {
   const out = new Tail(maxOutputBytes);
   const err = new Tail(maxOutputBytes);
   const start = performance.now();
   // The runner container supplies OS isolation. A cwd and an allow-list alone
   // do not constrain the filesystem or network access of an allowed program.
-  return new Promise((resolve, reject) => {
-    const child = spawn(program, args, {
-      shell: false,
-      cwd,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...options.env,
-        PATH: options.path ?? process.env.PATH ?? "",
-        HOME: ctx.home,
-        LANG: "C.UTF-8",
-        CI: "1",
-        COW_SESSION: ctx.sessionId,
-        COW_WORKSPACE: workspaceKey(ctx.worktree),
-      },
-    });
+  let registered = Promise.resolve();
+  const completion = new Promise<CommandResult>((resolve, reject) => {
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(program, args, {
+        shell: false,
+        cwd,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...options.env,
+          PATH: options.path ?? process.env.PATH ?? "",
+          HOME: ctx.home,
+          LANG: "C.UTF-8",
+          CI: "1",
+          COW_SESSION: ctx.sessionId,
+          COW_WORKSPACE: workspaceKey(ctx.worktree),
+        },
+      });
+    } catch {
+      // No child exists to settle this intent; await its removal before returning.
+      registered = ctx.tracker.cancelCommandStart(intent).catch(() => {
+        throw new RunnerError(
+          "upstream",
+          "The workspace command could not be started and its start intent could not be cleared.",
+        );
+      });
+      reject(new RunnerError("upstream", "The workspace command could not be started."));
+      return;
+    }
     // The response may time out or reject before the process has closed.
     // Register its separate lifetime synchronously with spawn and admission.
     onChildClose?.(new Promise<void>((closed) => child.once("close", closed)));
@@ -257,7 +282,6 @@ function launch(
       });
     }
 
-    if (child.pid !== undefined) ctx.tracker.track(ctx.sessionId, child.pid);
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
     child.once("error", () => {
@@ -275,6 +299,37 @@ function launch(
         return false;
       }
     };
+
+    if (child.pid !== undefined) {
+      const registration = ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation, intent);
+      if (registration !== undefined) {
+        child.once("close", (code, signal) => {
+          if (code !== null || signal !== null) {
+            void registration.closed().catch(() => {
+              console.warn(
+                "The runner could not remove a confirmed closed process from its journal.",
+              );
+            });
+          }
+        });
+        registered = registration.saved.catch(() => {
+          const error = new RunnerError(
+            "upstream",
+            "Command execution outcome is unknown after runner registration failed. Do not retry automatically.",
+          );
+          settled = true;
+          clear();
+          void signalGroup("SIGKILL").finally(() => {
+            child.stdout.destroy();
+            child.stderr.destroy();
+            reject(error);
+          });
+          throw error;
+        });
+      }
+    } else {
+      registered = ctx.tracker.cancelCommandStart(intent);
+    }
 
     // Linux launches through the verified directory descriptor. This check
     // detects a bad observed cwd and stops the group; it does not sandbox
@@ -327,4 +382,5 @@ function launch(
       }, 5_000);
     }, timeout);
   });
+  return { completion, registered };
 }

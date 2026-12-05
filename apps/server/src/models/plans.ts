@@ -144,7 +144,7 @@ export const PLAN_ADAPTERS: Readonly<Record<string, ProviderAdapter>> = Object.f
 );
 
 export function isPlanCredentialEnv(name: string): boolean {
-  return Object.values(PLANS).some(({ key }) => key === name);
+  return Object.values(PLANS).some(({ key }) => key === name.toUpperCase());
 }
 
 export function planModels(id: PlanId): readonly string[] {

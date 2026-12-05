@@ -32,6 +32,10 @@ const FIXTURE_PATH = ["internal", "route", "fixture"].join("-");
 const env = {
   LOCAL_MODEL_ENV: FIXTURE_PROVIDER_SECRET,
   REMOTE_MODEL_ENV: FIXTURE_REMOTE_SECRET,
+  COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+    LOCAL_MODEL_ENV: ["http://127.0.0.1:9931", `https://${FIXTURE_PROVIDER_SECRET}.example.test`],
+    REMOTE_MODEL_ENV: ["https://remote.example.test"],
+  }),
   UNRELATED_ENV: "irrelevant",
 };
 const fetch = vi.fn<typeof globalThis.fetch>();

@@ -95,31 +95,99 @@ it.each([400, 401, 403, 404, 422])("closes on %i without retrying", async (statu
   controller.abort();
 });
 
-it("skips an invalid event, resumes past it, and decodes split UTF-8 bytes", async () => {
+it.each([
+  ["malformed JSON", `id: ${eventId(2)}\ndata: {\n\n`],
+  ["invalid schema", `id: ${eventId(2)}\ndata: {"private":"do not log"}\n\n`],
+  ["mismatched ID", streamEntry(chatEvent(2, "Wrong ID")).replace(eventId(2), eventId(9))],
+])("replays from the last applied event after %s", async (_name, invalid) => {
   vi.useFakeTimers();
   const controller = new AbortController();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const onStatus = vi.fn();
   const onEvent = vi.fn();
+  const canceled = vi.fn();
   const encoder = new TextEncoder();
-  const invalid = encoder.encode(`id: ${eventId(1)}\ndata: {"private":"do not log"}\n\n`);
-  const valid = encoder.encode(streamEntry(chatEvent(2, "안녕하세요")));
+  const accepted = chatEvent(1, "Accepted");
+  const corrected = chatEvent(2, "안녕하세요");
+  const valid = encoder.encode(streamEntry(corrected));
   const split = valid.findIndex((byte) => byte >= 0xe0) + 1;
+  const firstResponse = new Response(
+    new ReadableStream({
+      start(stream) {
+        stream.enqueue(
+          encoder.encode(streamEntry(accepted) + invalid + streamEntry(chatEvent(3, "Later"))),
+        );
+      },
+      cancel: canceled,
+    }),
+  );
   const fetchImpl = vi
     .fn<typeof fetch>()
-    .mockResolvedValueOnce(response(invalid))
-    .mockResolvedValueOnce(response(valid.slice(0, split), valid.slice(split)));
+    .mockResolvedValueOnce(firstResponse)
+    .mockResolvedValueOnce(response(encoder.encode(invalid)))
+    .mockResolvedValueOnce(response(valid.slice(0, split), valid.slice(split)))
+    .mockResolvedValueOnce(new Response(new ReadableStream()));
 
   openEventStream({
     connection,
     onEvent,
+    onStatus,
     signal: controller.signal,
     fetchImpl,
+    retryDelaysMs: [100, 200],
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onEvent).toHaveBeenCalledExactlyOnceWith(accepted);
+  expect(canceled).toHaveBeenCalledOnce();
+  expect(onStatus).toHaveBeenLastCalledWith(
+    "retrying",
+    "Invalid event. Reconnecting from the last applied event.",
+  );
+  await vi.advanceTimersByTimeAsync(100);
+  expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(1));
+  await vi.advanceTimersByTimeAsync(199);
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(new Headers(fetchImpl.mock.calls[2]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(1));
+  expect(onEvent.mock.calls).toEqual([[accepted], [corrected]]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(new Headers(fetchImpl.mock.calls[3]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(2));
+  controller.abort();
+});
+
+it("retains the cursor if the event handler fails, then accepts a frame without an SSE ID", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onStatus = vi.fn();
+  const onEvent = vi.fn().mockImplementationOnce(() => {
+    throw new Error("private handler detail");
+  });
+  const event = chatEvent(1, "Retry");
+  const bytes = new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response(bytes))
+    .mockResolvedValueOnce(response(bytes))
+    .mockResolvedValueOnce(new Response(new ReadableStream()));
+  openEventStream({
+    connection,
+    onEvent,
+    onStatus,
+    signal: controller.signal,
+    fetchImpl,
+    since: eventId(0),
     retryDelaysMs: [100],
   });
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onStatus).toHaveBeenLastCalledWith(
+    "retrying",
+    "Could not apply event. Reconnecting from the last applied event.",
+  );
   await vi.advanceTimersByTimeAsync(100);
-  expect(warn).toHaveBeenCalledExactlyOnceWith(eventId(1));
-  expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(1));
-  expect(onEvent).toHaveBeenCalledExactlyOnceWith(chatEvent(2, "안녕하세요"));
+  expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(0));
+  expect(onEvent.mock.calls).toEqual([[event], [event]]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(new Headers(fetchImpl.mock.calls[2]?.[1]?.headers).get("Last-Event-ID")).toBe(eventId(1));
   controller.abort();
 });
 

@@ -1,6 +1,12 @@
 import process from "node:process";
 import { z } from "zod";
-import { getAdapter, permitsProviderKey, providerBaseURL } from "./adapters.js";
+import { getAdapter, providerBaseURL } from "./adapters.js";
+import {
+  CredentialOriginError,
+  type CredentialOriginErrorCode,
+  readCredentialOrigins,
+  requireCredentialOrigin,
+} from "./credential-origins.js";
 import { type CredentialEnvironment, credentialEnvError, readModelKey } from "./credentials.js";
 import { isLocalModelConfig, type ModelConfig } from "./providers.js";
 
@@ -45,6 +51,10 @@ type RequestResult =
   | { ok: false; reason: ProbeFailure; httpStatus?: number };
 type ServerCheck =
   | { status: "responded"; httpStatus: number }
+  | {
+      status: "key_origin";
+      reason: Exclude<CredentialOriginErrorCode, "invalid_allowlist" | "insecure_transport">;
+    }
   | { status: "unreachable" | "timeout" | "invalid_base" | "key_transport" | "missing_api_key" };
 type ListingCheck =
   | { status: "listed" | "not_listed" | "not_run" }
@@ -82,6 +92,7 @@ export async function probeLocalModels(
     responseLimitBytes = RESPONSE_LIMIT_BYTES,
   }: ProbeOptions = {},
 ): Promise<LocalProbeRow[]> {
+  const approved = readCredentialOrigins(env);
   const local = Object.entries(configs)
     .filter(([, config]) => isLocalModelConfig(config))
     .map(([name, config]) => {
@@ -97,7 +108,8 @@ export async function probeLocalModels(
   for (const { name, config, key } of local) {
     const adapter = "adapter" in config ? config.adapter : config.provider;
     const modelId = "modelId" in config ? config.modelId : config.model;
-    const base = providerBaseURL(config.baseURL ?? getAdapter(adapter)?.defaultBaseURL);
+    const preset = getAdapter(adapter);
+    const base = providerBaseURL(config.baseURL ?? preset?.defaultBaseURL);
     const row: LocalProbeRow = {
       name: safeLabel(name, secrets),
       adapter,
@@ -113,9 +125,18 @@ export async function probeLocalModels(
       row.server = { status: "missing_api_key" };
       continue;
     }
-    if (key !== undefined && !permitsProviderKey(base)) {
-      row.server = { status: "key_transport" };
-      continue;
+    if (preset !== undefined && config.apiKeyEnv !== undefined) {
+      try {
+        requireCredentialOrigin(base, preset, true, config.apiKeyEnv, approved);
+      } catch (error) {
+        if (!(error instanceof CredentialOriginError) || error.code === "invalid_allowlist")
+          throw error;
+        row.server =
+          error.code === "insecure_transport"
+            ? { status: "key_transport" }
+            : { status: "key_origin", reason: error.code };
+        continue;
+      }
     }
     const prefix = base.href.replace(/\/$/, "");
     const request = (suffix: string, body?: object) =>

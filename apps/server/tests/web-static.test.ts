@@ -23,6 +23,21 @@ const INDEX = "<!doctype html><title>Static UI fixture</title>";
 const SCRIPT = "export const label = 'fixture';";
 const ORIGIN = "http://localhost";
 
+function expectBrowserSecurityHeaders(response: Response) {
+  expect(response.headers.get("content-security-policy")?.split("; ")).toEqual([
+    "default-src 'self'",
+    "script-src 'self'",
+    "connect-src 'self'",
+    "img-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+  ]);
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+}
+
 async function fixture(withDist = true) {
   const state = setup();
   const token = randomUUID();
@@ -54,12 +69,13 @@ describe("same-origin web build", () => {
     const response = await fetch(new Request(target));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toMatch(/javascript/);
-    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expectBrowserSecurityHeaders(response);
     expect(await response.text()).toBe(SCRIPT);
     const head = await fetch(new Request(target, { method: "HEAD" }));
     expect(head.status).toBe(200);
     expect(head.headers.get("content-length")).toBe(String(Buffer.byteLength(SCRIPT)));
     expect(head.body).toBeNull();
+    expectBrowserSecurityHeaders(head);
   });
 
   it("uses the SPA index for missing routes and directories, never directory listings", async () => {
@@ -68,6 +84,7 @@ describe("same-origin web build", () => {
       const response = await fetch(new Request(ORIGIN + path));
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toMatch(/^text\/html/);
+      expectBrowserSecurityHeaders(response);
       expect(await response.text()).toBe(INDEX);
     }
     expect(
@@ -83,6 +100,7 @@ describe("same-origin web build", () => {
     await symlink(join(dist, "assets"), join(dist, "internal"));
     const denied = await fetch(new Request(`${ORIGIN}/external.txt`));
     expect(denied.status).toBe(404);
+    expectBrowserSecurityHeaders(denied);
     expect(await denied.text()).toBe("");
     const internal = await fetch(new Request(`${ORIGIN}/internal/bundle.js`));
     expect(await internal.text()).toBe(SCRIPT);
@@ -92,20 +110,25 @@ describe("same-origin web build", () => {
     const { fetch, token, state } = await fixture();
     const health = await fetch(new Request(`${ORIGIN}/api/health`));
     expect(health.headers.get("content-type")).toContain("application/json");
+    expectBrowserSecurityHeaders(health);
     expect(await health.json()).toEqual({ ok: true });
 
     const threads = `${ORIGIN}/api/projects/${state.projectId}/threads`;
-    expect((await fetch(new Request(threads))).status).toBe(401);
+    const unauthorized = await fetch(new Request(threads));
+    expect(unauthorized.status).toBe(401);
+    expectBrowserSecurityHeaders(unauthorized);
     const authorized = await fetch(
       new Request(threads, { headers: { Authorization: `Bearer ${token}` } }),
     );
     expect(authorized.status).toBe(200);
+    expectBrowserSecurityHeaders(authorized);
     expect(await authorized.json()).toEqual({ threads: [] });
     for (const key of ["/api", "/api/oops", "/%61pi/oops"]) {
       const missing = await fetch(
         new Request(ORIGIN + key, { headers: { Authorization: `Bearer ${token}` } }),
       );
       expect(missing.status).toBe(404);
+      expectBrowserSecurityHeaders(missing);
       expect(await missing.text()).not.toContain(INDEX);
     }
   });

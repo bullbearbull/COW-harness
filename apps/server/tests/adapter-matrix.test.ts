@@ -72,6 +72,9 @@ const schema = jsonSchema<{ answer: number }>({
 });
 const prompt = "Follow the scenario using the synthetic fixture.";
 const genericKey = "ADAPTER_MATRIX_KEY";
+const approvedGeneric = {
+  COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [genericKey]: ["https://fixture.example.test"] }),
+};
 
 function caseConfig(adapter: string, modelId: string) {
   return ModelConfig.parse({
@@ -98,7 +101,11 @@ describe.each(Object.entries(cases))(
     const config = caseConfig(id, modelId);
     const plan = adapter.plan;
     const key = plan?.id === "qwen-token-plan" ? `sk-sp-${randomUUID()}` : randomUUID();
-    const env = { [keyEnv]: key, ...(plan === undefined ? {} : { [PLAN_ENABLE_ENV]: plan.id }) };
+    const env = {
+      ...approvedGeneric,
+      [keyEnv]: key,
+      ...(plan === undefined ? {} : { [PLAN_ENABLE_ENV]: plan.id }),
+    };
     const catalog = (fetch: typeof globalThis.fetch) =>
       modelCatalog({ target: config }, { env, fetch });
     const model = (fetch: typeof globalThis.fetch) => {
@@ -249,7 +256,7 @@ describe.each(Object.entries(cases))(
         const disabled = modelCatalog({ target: config }, { env: { [keyEnv]: key }, fetch });
         const keyless = modelCatalog(
           { target: config },
-          { env: { [PLAN_ENABLE_ENV]: plan.id }, fetch },
+          { env: { ...approvedGeneric, [PLAN_ENABLE_ENV]: plan.id }, fetch },
         );
         for (const [catalog, reason, error] of [
           [disabled, "plan_preset_disabled", { kind: "plan_preset_disabled", statusCode: 403 }],
@@ -269,7 +276,7 @@ describe.each(Object.entries(cases))(
         expect(fetch).not.toHaveBeenCalled();
         return;
       }
-      const catalog = modelCatalog({ target: config }, { env: {}, fetch });
+      const catalog = modelCatalog({ target: config }, { env: approvedGeneric, fetch });
       const connector = new ModelConnector(catalog, new ManualClock(0));
       expect(connector.isAvailable("target")).toBe(!keyed);
       expect(connector.list()).toMatchObject([

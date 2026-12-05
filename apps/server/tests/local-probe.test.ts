@@ -153,7 +153,10 @@ describe("manual local model probe", () => {
         const rows = await probeLocalModels(
           { [`local-${credential}`]: config(baseURL, AUTH_ENV) },
           {
-            env: { [AUTH_ENV]: credential },
+            env: {
+              [AUTH_ENV]: credential,
+              COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [AUTH_ENV]: [new URL(baseURL).origin] }),
+            },
             capabilities: true,
           },
         );
@@ -226,7 +229,10 @@ describe("manual local model probe", () => {
         const rows = await probeLocalModels(
           { local: config(baseURL, AUTH_ENV) },
           {
-            env: { [AUTH_ENV]: credential },
+            env: {
+              [AUTH_ENV]: credential,
+              COW_PROVIDER_KEY_ORIGINS: JSON.stringify({ [AUTH_ENV]: [new URL(baseURL).origin] }),
+            },
             capabilities: true,
           },
         );
@@ -380,6 +386,46 @@ describe("manual local model probe", () => {
         expect(table.stderr).toBe("");
         expect(table.stdout).toContain("listed");
         expect(table.stdout).toContain(MODEL);
+      },
+    );
+  }, 15_000);
+
+  it("prints approved results as well as a sanitized denied row through the CLI", async () => {
+    const credential = randomUUID();
+    await withServer(
+      (_request, response) => sendListing(response),
+      async (baseURL) => {
+        const env = {
+          [AUTH_ENV]: credential,
+          COW_MODELS: JSON.stringify({
+            local: config(baseURL),
+            blocked: config("https://unapproved.example.test/v1", AUTH_ENV),
+          }),
+        };
+        for (const args of [["--json"], []]) {
+          const outcome = await runNode(process.execPath, ["--import", "tsx", CLI, ...args], {
+            env,
+            timeout: 5000,
+          }).catch((error: unknown) => error);
+          expect(outcome).toMatchObject({ code: 1, stderr: "" });
+          if (
+            !(outcome instanceof Error) ||
+            !("stdout" in outcome) ||
+            typeof outcome.stdout !== "string"
+          )
+            throw new Error("Missing rejected CLI stdout.");
+          expect(outcome.stdout).not.toContain(credential);
+          expect(outcome.stdout).not.toContain("unapproved.example.test");
+          if (args.length) {
+            expect(JSON.parse(outcome.stdout)).toMatchObject([
+              { name: "local", model: { status: "listed" } },
+              { name: "blocked", server: { status: "key_origin", reason: "untrusted_origin" } },
+            ]);
+          } else {
+            expect(outcome.stdout).toContain("listed");
+            expect(outcome.stdout).toContain("key_origin untrusted_origin");
+          }
+        }
       },
     );
   }, 15_000);
