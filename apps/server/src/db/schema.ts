@@ -64,6 +64,7 @@ export const thread = sqliteTable("thread", {
   goal: text("goal").notNull(),
   status: text("status").notNull(),
   orchestratorId: text("orchestrator_id").notNull(),
+  hidden: integer("hidden", { mode: "boolean" }).notNull().default(false),
   openEventId: text("open_event_id").notNull(),
   checklist: text("checklist", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),

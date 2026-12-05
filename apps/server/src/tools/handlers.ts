@@ -151,6 +151,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     const thread = threadInProject(call.threadId, call);
     if (thread.orchestratorId !== call.agent.id)
       throw new ToolFailure("forbidden", "The Orchestrator does not own this thread.");
+    board.requireOpenThread(thread, meta(call), "wake");
     return thread;
   }
 
@@ -351,6 +352,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
     thread_note: (input, call) => {
       const thread = threadInProject(input.threadId, call);
+      board.requireOpenThread(thread, meta(call), "message");
       const envelope = messages.post({
         projectId: call.projectId,
         threadId: thread.id,
@@ -406,6 +408,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           };
         }),
         ...(page.length > THREAD_READ_PAGE ? { nextCursor: shown.at(-1)?.line.id } : {}),
+      };
+    },
+
+    thread_status: (input, call) => {
+      const thread = threadInProject(input.threadId, call);
+      return {
+        threadId: thread.id,
+        ...board.changeThreadLifecycle(thread.id, input.action, meta(call)),
       };
     },
 

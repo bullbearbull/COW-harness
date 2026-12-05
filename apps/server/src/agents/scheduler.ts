@@ -1,4 +1,4 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { describeError } from "../models/connector.js";
@@ -220,6 +220,21 @@ export class Router {
       if (!stored.line.type.startsWith("message.")) return;
       const target = this.#target(stored.line.payload as MessageEnvelope);
       if (target === undefined) return;
+      const thread =
+        stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
+      if (thread !== undefined && isClosedThread(thread.status)) {
+        this.board.recordClosedThreadRejection(
+          thread,
+          {
+            actor: { kind: "system", id: systemActorId },
+            trust: "relay",
+            threadId: thread.id,
+            causedBy: stored.line.id,
+          },
+          "wake",
+        );
+        return;
+      }
       // Owner answers already have an atomic outbox, including their own
       // model-unavailable retry and first-call fence. Do not journal them twice.
       if (stored.line.type === "message.decision.answer") {
@@ -257,6 +272,8 @@ export class Router {
   /** The notification is only a hint; duplicate delivery cannot create a wake. */
   route({ line }: StoredEvent): void {
     if (!line.type.startsWith("message.")) return;
+    const thread = line.thread === null ? undefined : this.board.getThread(line.thread);
+    if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {
       const target = this.#target(line.payload as MessageEnvelope);
       if (target !== undefined) this.scheduler.enqueue(target, line.id, false);

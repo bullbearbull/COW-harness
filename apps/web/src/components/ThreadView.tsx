@@ -1,9 +1,10 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 import { ACTOR_LABELS } from "./ProjectChat";
+import { ThreadLifecycleControls } from "./ThreadLifecycleControls";
 
 interface Props {
   detail: ThreadDetail;
@@ -48,6 +49,7 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
     <section aria-label={thread.title}>
       <h2>{thread.title}</h2>
       <p>Status: {thread.status}</p>
+      <ThreadLifecycleControls api={api} thread={thread} reload={reload} stale={stale} />
       <p>{thread.goal}</p>
       {thread.checklist && (
         <section aria-label="Checklist">
@@ -90,7 +92,7 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
       </ol>
       <MessageForm
         label="Thread message"
-        disabled={chatDisabled}
+        disabled={chatDisabled || isClosedThread(thread.status)}
         onSend={async (text) => {
           await api.postThreadMessage(thread.id, text);
           reload();

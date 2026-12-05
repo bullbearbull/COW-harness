@@ -353,6 +353,7 @@ describe("ToolRunner", () => {
         );
       expect(keys()).toEqual([input.idempotencyKey]);
       sqlite.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
         DROP TABLE agent_wake;
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;

@@ -6,13 +6,12 @@ import {
   MessageKind,
   ModelAssignmentChange,
   Text,
-  ThreadState,
 } from "@cow-harness/protocol";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
-import type { DecisionRow, ThreadRow } from "../board.js";
+import type { DecisionRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { browserSecurityHeaders } from "../security-headers.js";
@@ -24,6 +23,7 @@ import { registerBoardApi } from "./board.js";
 import { parse, readJson } from "./input.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
+import { registerThreadRoutes, threadView } from "./threads.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -140,12 +140,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     return c.json({ messageId: envelope.id }, 201);
   });
 
-  app.get("/api/projects/:projectId/threads", (c) => {
-    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
-    const status = c.req.query("status");
-    const parsed = status === undefined ? undefined : parse(ThreadState, status);
-    return c.json({ threads: engine.board.listThreads(project.id, parsed).map(threadView) });
-  });
+  registerThreadRoutes(app, engine);
 
   app.get("/api/projects/:projectId/models", (c) => {
     engine.requireMember(c.req.param("projectId"), c.get("personId"));
@@ -355,18 +350,6 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
 function digest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
-}
-
-function threadView(thread: ThreadRow) {
-  return {
-    id: thread.id,
-    title: thread.title,
-    goal: thread.goal,
-    status: thread.status,
-    checklist: thread.checklist,
-    createdAt: thread.createdAt,
-    updatedAt: thread.updatedAt,
-  };
 }
 
 function decisionView(card: DecisionRow) {

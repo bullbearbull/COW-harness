@@ -1,4 +1,4 @@
-import { AliasTable, toolDefinitions } from "@cow-harness/protocol";
+import { AliasTable, isClosedThread, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
@@ -53,6 +53,20 @@ export async function runMove(
   const actor = { kind: layer, id: agent.id } as const;
   if (trigger.line.type === "message.decision.answer" && thread && threadClosed(thread)) {
     decisionAnswerFence(deps.log, trigger, actor, thread, deps.board);
+    return;
+  }
+
+  if (thread !== undefined && isClosedThread(thread.status)) {
+    deps.board.recordClosedThreadRejection(
+      thread,
+      {
+        actor,
+        trust: "relay",
+        threadId: thread.id,
+        causedBy: trigger.line.id,
+      },
+      "wake",
+    );
     return;
   }
 

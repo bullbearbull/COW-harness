@@ -476,6 +476,10 @@ CREATE TABLE agent_wake_chain (
   count INTEGER NOT NULL CHECK (count >= 0)
 );
 `,
+  `
+ALTER TABLE thread ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0
+  CHECK (hidden IN (0, 1) AND (hidden = 0 OR status = 'done'));
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;
