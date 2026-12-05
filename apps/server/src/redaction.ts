@@ -56,7 +56,12 @@ export function redactText(
   mask: (text: string) => string = identity,
   preserveCleanAddress = true,
 ): string {
-  const transportSafe = text
+  const configuredMcpToken = process.env.COW_MCP_READ_TOKEN;
+  const withoutMcpToken =
+    configuredMcpToken !== undefined && configuredMcpToken.length >= 24
+      ? text.replaceAll(configuredMcpToken, "<SECRET>")
+      : text;
+  const transportSafe = withoutMcpToken
     .replace(COOKIE_HEADER, "<SECRET>")
     .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress))
     .replace(DATA_URL, "<DATA>")

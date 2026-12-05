@@ -45,13 +45,17 @@ that option is not implemented. Disconnect to clear the saved connection.
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `COW_MCP` | Off | Set to `1` for the authenticated `POST /mcp` board read endpoint. |
+| `COW_MCP_READ_TOKEN` | Unset | Optional secret, at least 24 characters, distinct from `COW_OWNER_TOKEN`. |
 
-Use the same bearer token as the REST API. MCP supports only revision
+Give MCP clients the read-only token, not the owner token. The read token only
+works for discovery and the board read tools on enabled MCP, with the owner's
+project scope. It cannot use REST, SSE, or the UI. The owner token remains
+compatible with MCP. MCP supports only revision
 2026-07-28; legacy clients that use `initialize` are not supported.
 Clients that send an `Origin` header must be same-origin on the local HTTP
 listener. Native clients may omit `Origin`, but still need a bearer token.
 Keep the listener private and terminate TLS for remote access. The server
-rate-limits tool calls to 120 per authenticated person per process per minute;
+rate-limits tool calls to 120 per authenticated token per process per minute;
 a `429` response includes `Retry-After`. This counter is separate from the
 MCP protocol: there are no sessions, and every request authenticates and
 validates its metadata independently.

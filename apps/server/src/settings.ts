@@ -11,6 +11,7 @@ import type { ActorRow, ProjectRow } from "./board.js";
 // Service settings that supply internal credentials, never model-provider keys.
 const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
   "COW_OWNER_TOKEN",
+  "COW_MCP_READ_TOKEN",
   "COW_RUNNER_TOKEN",
   "COW_RUNNER_READ_TOKEN",
   "COW_GITHUB_TOKEN",
