@@ -23,6 +23,20 @@
    field reports `api_only` if the built UI is missing or cannot be read.
    There is no runner port on the host.
 
+## Browser security and the owner token
+
+The bundled UI and API send a same-origin Content Security Policy,
+`X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+The production UI loads scripts and styles from separate same-origin assets
+and connects to the API and its event stream on that origin. Keep these
+headers when proxying the service, and do not add inline scripts or styles.
+
+The UI keeps its bearer token in the tab's `sessionStorage` when browser
+storage is available. The headers limit browser capabilities but do not make
+that token inaccessible to scripts running on the same origin. An in-memory
+token would avoid persistence at the cost of entering it again after reload;
+that option is not implemented. Disconnect to clear the saved connection.
+
 ## Subscription plan cautions
 
 Subscription presets are unavailable by default. A subscription or tool
