@@ -20,6 +20,7 @@ import type {
 } from "./models";
 import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
+import type { UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
 
 export interface Connection {
   baseUrl: string;
@@ -223,6 +224,17 @@ export class ApiClient {
   /** Merge evidence may contain source code or untrusted provider text. */
   reviewText(value: string): string {
     return reviewDisplayText(value, this.connection.token);
+  }
+
+  usageHistory(period: UsagePeriod, signal?: AbortSignal): Promise<UsageHistory> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    return this.request(this.projectEndpoint(`/usage?${query}`), undefined, signal);
+  }
+
+  usageErrors(period: UsagePeriod, cursor?: string, signal?: AbortSignal): Promise<UsageErrorPage> {
+    const query = new URLSearchParams({ from: period.from, to: period.to });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    return this.request(this.projectEndpoint(`/usage/errors?${query}`), undefined, signal);
   }
 
   modelCatalog(): Promise<CatalogSettings> {

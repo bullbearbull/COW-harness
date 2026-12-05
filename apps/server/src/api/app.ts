@@ -24,6 +24,7 @@ import { registerBoardApi } from "./board.js";
 import { parse, readJson } from "./input.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
+import { registerUsageRoutes } from "./usage.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
 export interface ApiToken {
@@ -133,6 +134,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
+  registerUsageRoutes(app, engine);
 
   app.post("/api/projects/:projectId/chat", async (c) => {
     const body = parse(TextBody, await readJson(c.req.raw));

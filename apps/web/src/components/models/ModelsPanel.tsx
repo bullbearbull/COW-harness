@@ -16,6 +16,7 @@ import { CoordinatorMode, ProviderAdapters } from "./CoordinatorMode";
 import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
 import { Usage } from "./Usage";
+import { UsageHistory } from "./UsageHistory";
 
 interface ModelData extends CatalogSettings {
   groups: ModelGroup[];
@@ -199,6 +200,7 @@ export function ModelsPanel({
         </>
       )}
       <Usage models={usage} />
+      <UsageHistory api={api} />
     </>
   );
 }
