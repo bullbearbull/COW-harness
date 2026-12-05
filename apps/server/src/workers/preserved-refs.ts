@@ -13,7 +13,12 @@ import { effectKey, projectRepo } from "../repositories/tools.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./finalization-ports.js";
 
-const reasons = ["push_not_confirmed", "model_failed", "repository_mismatch"] as const;
+const reasons = [
+  "push_not_confirmed",
+  "model_failed",
+  "repository_mismatch",
+  "publication_disabled",
+] as const;
 const pattern = /^refs\/cow\/unpushed\/(ses_[\da-z]{26})$/iu;
 const sessionIdOf = (ref: string) => pattern.exec(ref)?.[1];
 
@@ -262,6 +267,7 @@ export class PreservedRefs {
       const workspaceRemoved = previous?.result?.phase === "workspace_removed";
       const gitDeleted = workspaceRemoved || previous?.result?.phase === "git_deleted";
       if (
+        (reconcile && !gitDeleted) ||
         (!reconcile && live !== action.sha) ||
         (recorded === undefined && !reconcile) ||
         (gitDeleted && live !== null)
@@ -276,19 +282,19 @@ export class PreservedRefs {
         const state = await ports.workspace.inspect(session.id);
         const reset = this.board.getFinish(session.id)?.plan?.resetHead;
         if (
-          state !== null &&
-          (state.branch !== session.branch ||
-            (state.head !== action.sha && (typeof reset !== "string" || state.head !== reset)) ||
-            state.dirtyPaths.length !== 0 ||
-            (await ports.workspace.running(session.id)) !== 0)
+          (await ports.workspace.running(session.id)) !== 0 ||
+          (state !== null &&
+            (state.branch !== session.branch ||
+              (state.head !== action.sha && (typeof reset !== "string" || state.head !== reset)) ||
+              state.dirtyPaths.length !== 0))
         ) {
           throw conflict("The recorded session workspace is no longer safe to remove.");
         }
         return state;
       };
 
-      // A durable claim precedes the exact CAS; an authoritative missing ref
-      // reconciles response loss. The deletion phase never attempts CAS again.
+      // Only a confirmed exact CAS advances to workspace cleanup. A bare
+      // claim plus an absent ref cannot prove how it disappeared.
       if (live !== null) {
         guardWrites();
         await checkWorkspace();
@@ -315,7 +321,7 @@ export class PreservedRefs {
         if ((await checkWorkspace()) !== null) {
           guardWrites();
           await ports.workspace.discardPreparation(session.id);
-          if ((await ports.workspace.inspect(session.id)) !== null)
+          if ((await checkWorkspace()) !== null)
             throw conflict("The runner did not verify removal of the recorded session workspace.");
         }
         this.board.finishExternal(key, { phase: "workspace_removed" });

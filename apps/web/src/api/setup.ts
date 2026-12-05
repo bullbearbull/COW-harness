@@ -14,6 +14,7 @@ export interface SetupStatus {
   repositoryDeferred: boolean;
   chatReady?: { coordinator: boolean; orchestrator: boolean };
   workerRoleConfigured: boolean;
+  workerWrites?: { state: string; detail: string };
   workerAssignmentReady: boolean;
   exploreRoleConfigured?: boolean;
   exploreAssignmentReady?: boolean;

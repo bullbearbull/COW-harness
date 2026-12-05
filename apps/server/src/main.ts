@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { ActorKind, Effort } from "@cow-harness/protocol";
@@ -9,18 +9,24 @@ import { createApi } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
 import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
+import { unconnectedWorkers } from "./ports.js";
 import { configuredRepoHost } from "./repositories/configured-host.js";
 import { ActorHandleConflict } from "./tools/errors.js";
 import { type WebUiHealth, withWebUi } from "./web-static.js";
 import { registerDefaultWorkerRoles } from "./workers/default-roles.js";
+import { EngineGit } from "./workers/engine-git.js";
 import {
   configureRunner,
+  configureWriteRunner,
   missingRunnerCredentialGateway,
   observeRunnerHealth,
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
+  writeRunnerReason,
 } from "./workers/runner-workspace.js";
+import { RunnerWriteWorkspace } from "./workers/runner-write-workspace.js";
+import { unconnectedWorkspace } from "./workers/workspace.js";
 
 /**
  * Server entry. Settings come from the environment (07 §2). The model catalog
@@ -77,8 +83,15 @@ if (!process.env.COW_COORDINATOR_MODEL?.trim()) {
   process.exit(1);
 }
 const env = Env.parse(process.env);
-const { repo, repository } = configuredRepoHost(process.env);
+const { repo, repository, checkoutSource } = configuredRepoHost(process.env);
 const { client, probe, writes } = configureRunner(process.env);
+const writeRunner = configureWriteRunner(
+  process.env,
+  checkoutSource !== undefined && env.COW_DATABASE !== ":memory:",
+);
+const writeClient = writeRunner.client;
+const writeGit =
+  writeClient && new EngineGit({ dataRoot: resolve(dirname(env.COW_DATABASE), "worker-git") });
 if (env.COW_DATABASE !== ":memory:") mkdirSync(dirname(env.COW_DATABASE), { recursive: true });
 const enabledPlans = enabledPlanPresets(process.env);
 warnEnabledPlans(enabledPlans, (notice) => console.warn(notice));
@@ -97,21 +110,61 @@ const engine = new Engine({
   },
   repo,
   recoverEphemeralReadRuntime: true,
-  ...(client === undefined || probe === undefined
-    ? probe === undefined
-      ? {}
-      : { workers: missingRunnerCredentialGateway(writes) }
-    : {
-        readOnlyWorkers: {
-          workspace: (board) =>
-            new RunnerReadOnlyWorkspace({
-              client,
-              probe,
-              readHead: (input) => resolveReadHead(board, repo, input),
+  ...(writeClient !== undefined && writeGit !== undefined && checkoutSource !== undefined
+    ? {
+        finalization: {
+          git: writeGit,
+          publicationEnabled: false,
+          requireStart: (requestedWrites: boolean) => {
+            writeRunner.requireStart(requestedWrites);
+            if (!requestedWrites && client === undefined)
+              missingRunnerCredentialGateway(false).requireStart?.(false);
+          },
+          workspace: (board: Engine["board"]) =>
+            new RunnerWriteWorkspace({
+              board,
+              repo,
+              client: writeClient,
+              git: writeGit,
+              source: checkoutSource,
+              admit: writeRunner.canStart,
+              read:
+                client === undefined || probe === undefined
+                  ? unconnectedWorkspace
+                  : new RunnerReadOnlyWorkspace({
+                      client,
+                      probe,
+                      readHead: (input) => resolveReadHead(board, repo, input),
+                    }),
             }),
-          requireStart: (requestedWrites) => requireReadOnlyWorker(requestedWrites, writes),
         },
-      }),
+      }
+    : client === undefined || probe === undefined
+      ? probe === undefined
+        ? { workers: { ...unconnectedWorkers, requireStart: writeRunner.requireStart } }
+        : {
+            workers: {
+              ...missingRunnerCredentialGateway(writes),
+              requireStart: (requestedWrites: boolean) => {
+                writeRunner.requireStart(requestedWrites);
+                missingRunnerCredentialGateway(writes).requireStart?.(requestedWrites);
+              },
+            },
+          }
+      : {
+          readOnlyWorkers: {
+            workspace: (board) =>
+              new RunnerReadOnlyWorkspace({
+                client,
+                probe,
+                readHead: (input) => resolveReadHead(board, repo, input),
+              }),
+            requireStart: (requestedWrites) => {
+              writeRunner.requireStart(requestedWrites);
+              requireReadOnlyWorker(requestedWrites, writes);
+            },
+          },
+        }),
 });
 
 function initializeProject() {
@@ -136,7 +189,12 @@ function initializeProject() {
       ownerId: owner.id,
       ...(repository === undefined ? {} : { settings: { repo: repository } }),
     });
-  registerDefaultWorkerRoles(engine, env.COW_COORDINATOR_MODEL, console.warn);
+  registerDefaultWorkerRoles(
+    engine,
+    env.COW_COORDINATOR_MODEL,
+    console.warn,
+    writes && writeClient !== undefined,
+  );
   return { owner, project };
 }
 
@@ -158,6 +216,10 @@ const app = createApi(engine, {
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
   setup: {
     credentialStatus: () => providerCredentialStatus(configs),
+    workerWriteStatus: () => ({
+      state: writeRunner.status(),
+      detail: writeRunnerReason[writeRunner.status()],
+    }),
     ...(repository === undefined ? {} : { branchHead: repo.branchHead }),
   },
   serviceHealth: () => ({ runner: runnerHealth.current(), web: webHealth }),
@@ -185,6 +247,9 @@ const server = serve(
     void engine.recoverBoardDispatches().catch(() => {
       console.error("The engine could not resume Worker dispatch recovery.");
     });
+    void writeRunner.check().then((state) => {
+      if (state !== "disabled" && state !== "ready") console.warn(writeRunnerReason[state]);
+    });
     void runnerHealth.check().then((runner) => {
       if (runner.status === "unavailable") {
         console.warn(`Runner startup probe failed (${runner.reason}); the API remains available.`);
@@ -195,7 +260,15 @@ const server = serve(
   },
 );
 
+const writeProbeTimer =
+  writes && writeClient !== undefined
+    ? setInterval(() => {
+        void writeRunner.check();
+      }, 5_000).unref()
+    : undefined;
+
 function shutdown(): void {
+  clearInterval(writeProbeTimer);
   server.close();
   const closeConnections = () => {
     if ("closeAllConnections" in server) server.closeAllConnections();

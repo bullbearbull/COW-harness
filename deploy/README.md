@@ -188,16 +188,20 @@ volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
 readable by an older server.
 
-1. Stop the upgraded server and pause Worker dispatch. Stop and reconcile
+1. Pause Worker dispatch and stop the upgraded server. Stop and reconcile
    runner-owned processes and workspaces created after the backup; the restored
    database cannot know about them.
 2. Reconcile unresolved decision effects and changes since the backup with their
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
-   effects without operator confirmation. Use the upgraded server to retry or
-   retire every outstanding preserved-work discard. Do not let an older
-   finalizer process the affected workspace or ref. With the upgraded server
-   stopped, run this read-only gate using the **upgraded image**, before
+   effects without operator confirmation. If preserved-work discards need
+   attention, restart only the upgraded API with dispatch still paused.
+   Set `COW_WORKER_WRITES=0` so queued write Workers cannot start; keep the
+   already configured runner credential for scoped cleanup, and block new
+   Worker requests while the owner retries or
+   retire every outstanding discard there. Do not let an older finalizer
+   process the affected workspace or ref. Stop the upgraded server again,
+   then run this read-only gate using the **upgraded image**, before
    restoring the database or starting any older engine:
 
    ```sh

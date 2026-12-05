@@ -39,6 +39,7 @@ export interface FinalizerOptions {
   repo: RepoHost;
   workspace: FinalizationWorkspace;
   lifetime?: AbortSignal;
+  publicationEnabled?: boolean;
   git: FinalizationGit;
   systemActorId: string;
   messages?: Messages;
@@ -770,16 +771,18 @@ export class WorkerFinalizer {
 
   #deferred(
     target: Target,
-    reason: "push_not_confirmed" | "model_failed" | "repository_mismatch",
+    reason: "push_not_confirmed" | "model_failed" | "repository_mismatch" | "publication_disabled",
   ): void {
     this.#event(target, "session.push_deferred", { ref: target.unpushed, reason });
     this.#activity(target, "push_deferred", [
       target.unpushed,
       reason === "model_failed"
         ? "The model reported failure; checked work was retained without a push."
-        : reason === "repository_mismatch"
-          ? "Publication refused: the push URL does not match the repository host."
-          : "The host did not confirm the push.",
+        : reason === "publication_disabled"
+          ? "Publication is disabled; checked work was retained without a push."
+          : reason === "repository_mismatch"
+            ? "Publication refused: the push URL does not match the repository host."
+            : "The host did not confirm the push.",
     ]);
   }
 
@@ -944,7 +947,11 @@ export class WorkerFinalizer {
                 publication = { pushed: false, headSha: null, unconfirmed: true };
               }
               if (!publication.pushed) await quarantine.keep(target.reset, base);
-            } else if (!retainOnly && refused === undefined) {
+            } else if (
+              !retainOnly &&
+              refused === undefined &&
+              this.#deps.publicationEnabled !== false
+            ) {
               try {
                 const repository = this.#publicationRepository(target.repo);
                 quarantine.validatePush(target.project, repository);
@@ -984,7 +991,11 @@ export class WorkerFinalizer {
               this.#observeRefusal(target, refused);
             }
             if (!publication.pushed) {
-              if (retainOnly || (refused !== undefined && refused !== "push_outcome_unknown"))
+              if (
+                retainOnly ||
+                this.#deps.publicationEnabled === false ||
+                (refused !== undefined && refused !== "push_outcome_unknown")
+              )
                 await quarantine.keep(target.reset, base);
               control.signal?.throwIfAborted();
               await quarantine.keep(target.unpushed, accepted);
@@ -996,7 +1007,9 @@ export class WorkerFinalizer {
                   ? "repository_mismatch"
                   : retainOnly
                     ? "model_failed"
-                    : "push_not_confirmed",
+                    : this.#deps.publicationEnabled === false
+                      ? "publication_disabled"
+                      : "push_not_confirmed",
               );
             }
           } else if (rejectedPreviously) {
