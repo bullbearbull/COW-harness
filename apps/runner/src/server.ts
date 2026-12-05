@@ -44,7 +44,8 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
-  bundleExportWriteTimeoutMs?: number;
+  bundleUnpackDeadlines?: { timeoutMs?: number; stopTimeoutMs?: number };
+  scheduleBundleExportDeadline?: (expire: () => void) => () => void;
 }
 
 const TOOLS = [
@@ -185,6 +186,10 @@ async function readBody(req: IncomingMessage): Promise<Fields> {
 }
 
 const BUNDLE_EXPORT_WRITE_TIMEOUT_MS = 30_000;
+const scheduleExportDeadline = (expire: () => void) => {
+  const timer = setTimeout(expire, BUNDLE_EXPORT_WRITE_TIMEOUT_MS);
+  return () => clearTimeout(timer);
+};
 
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed) return;
@@ -199,7 +204,8 @@ export function createRunnerHandler({
   token,
   readToken,
   commandPath,
-  bundleExportWriteTimeoutMs = BUNDLE_EXPORT_WRITE_TIMEOUT_MS,
+  scheduleBundleExportDeadline = scheduleExportDeadline,
+  bundleUnpackDeadlines,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
   const admittedBundles = { import: 0, export: 0 };
@@ -643,7 +649,11 @@ export function createRunnerHandler({
               if (importing) await receiveBundle(req, file);
               return queue(target.issueId, async () => {
                 await requireReady();
-                return workspaceBundle(workspaces, target, dir, file, mode, git);
+                return workspaceBundle(workspaces, target, dir, file, mode, git, {
+                  ...bundleUnpackDeadlines,
+                  fenceUnverifiedGroup: (pid) =>
+                    tracker.fenceUnverifiedBundleGroup(work, target.sessionId, pid),
+                });
               });
             }),
           );
@@ -657,9 +667,9 @@ export function createRunnerHandler({
             await new Promise<void>((resolve) => {
               // Bound time spent holding a slot when the HTTP peer stops
               // reading. Upload receipt has its own separate deadline.
-              const timer = setTimeout(() => res.destroy(), bundleExportWriteTimeoutMs);
+              const cancelDeadline = scheduleBundleExportDeadline(() => res.destroy());
               const done = () => {
-                clearTimeout(timer);
+                cancelDeadline();
                 res.off("close", done);
                 resolve();
               };
