@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getMimeType } from "hono/utils/mime";
+import { browserSecurityHeaders } from "./security-headers.js";
 
 type Fetch = (request: Request) => Response | Promise<Response>;
 type WebFetch = (request: Request, rawTarget?: string) => Response | Promise<Response>;
@@ -57,7 +58,8 @@ async function fileResponse(
 ): Promise<Served> {
   try {
     const candidate = await files.realpath(resolve(root, name));
-    if (!inside(root, candidate)) return new Response(null, { status: 404 });
+    if (!inside(root, candidate))
+      return new Response(null, { status: 404, headers: browserSecurityHeaders });
     // Build assets are read-only to the service user. Open the canonical file
     // without following a replacement link and never read a device or FIFO.
     const handle = await files.open(
@@ -73,7 +75,7 @@ async function fileResponse(
           "content-type": getMimeType(name) ?? "application/octet-stream",
           "content-length": String(data?.byteLength ?? info.size),
           "cache-control": "no-cache",
-          "x-content-type-options": "nosniff",
+          ...browserSecurityHeaders,
         },
       });
     } finally {
@@ -83,7 +85,7 @@ async function fileResponse(
     if (failureReason(error) === "missing_build") return "missing";
     // The canonical path can have been replaced after a symlink check.
     if (error instanceof Error && "code" in error && error.code === "ELOOP") {
-      return new Response(null, { status: 404 });
+      return new Response(null, { status: 404, headers: browserSecurityHeaders });
     }
     throw error;
   }
@@ -123,10 +125,12 @@ export async function withWebUi(
   return async (request, rawTarget) => {
     if (degraded || (request.method !== "GET" && request.method !== "HEAD")) return api(request);
     const path = requestedPath(rawTarget ?? request.url);
-    if (path === undefined) return new Response(null, { status: 400 });
+    if (path === undefined)
+      return new Response(null, { status: 400, headers: browserSecurityHeaders });
     const parts = path.split("/").filter(Boolean);
     if (parts[0] === "api") return api(request);
-    if (parts.some((part) => part.startsWith("."))) return new Response(null, { status: 404 });
+    if (parts.some((part) => part.startsWith(".")))
+      return new Response(null, { status: 404, headers: browserSecurityHeaders });
     const name = parts.join("/") || "index.html";
     const head = request.method === "HEAD";
     try {

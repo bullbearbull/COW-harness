@@ -15,6 +15,7 @@ import { z } from "zod";
 import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
+import { browserSecurityHeaders } from "../security-headers.js";
 import { ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
@@ -99,6 +100,11 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       { error: { code: "upstream", message: "The engine failed.", retryable: false } },
       500,
     );
+  });
+
+  app.use("*", async (c, next) => {
+    await next();
+    for (const [name, value] of Object.entries(browserSecurityHeaders)) c.header(name, value);
   });
 
   app.get("/api/health", (c) => c.json({ ok: true, ...options.serviceHealth?.() }, 200));
