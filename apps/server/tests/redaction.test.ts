@@ -29,6 +29,29 @@ describe("shared stored and tool redaction", () => {
     expect(result).toEqual({ content: "https://fixture.invalid/%3CSECRET%3E" });
   });
 
+  it("removes mixed-case scoped tokens from serialized URL hosts on both surfaces", () => {
+    const token = "McPFixtureHostAlphaMixedCase";
+    vi.stubEnv("COW_MCP_READ_TOKEN", token);
+    for (const host of [token, token.toLowerCase(), token.toUpperCase()]) {
+      const input = { content: `https://${host}.fixture.invalid/keep?access_token=otherSecret` };
+      const expected = { content: "https://<SECRET>.fixture.invalid/keep" };
+      expect(maskValue(input)).toEqual(expected);
+      expect(snapshot(input)).toEqual(expected);
+    }
+  });
+
+  it("masks whole inline bearer credentials before replacing a standalone scoped token", () => {
+    const token = "McPFixtureInlineTokenNotReal";
+    vi.stubEnv("COW_MCP_READ_TOKEN", token);
+    vi.stubEnv("COW_MCP", "0");
+    const input = { content: `Error: Authorization: Bearer prefix-${token}-suffix` };
+    const bare = { content: `Error: credential ${token} was withheld.` };
+    for (const redact of [maskValue, snapshot]) {
+      expect(redact(input)).toEqual({ content: "Error: <SECRET>" });
+      expect(redact(bare)).toEqual({ content: "Error: credential <SECRET> was withheld." });
+    }
+  });
+
   it.each([
     ["authorization", "Bearer toy-auth", ["toy-auth"]],
     ["cookies", "Cookie: first=one; second=two\r\nSafe line", ["first=one", "second=two"]],

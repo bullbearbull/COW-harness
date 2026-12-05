@@ -45,7 +45,8 @@ function mcpTokenPattern(): RegExp | undefined {
             ).join("");
             return `(?:${literal}|${bytes})`;
           }).join(""),
-          "gu",
+          // WHATWG URL serialization lowercases host names.
+          "giu",
         )
       : undefined;
   return previousPattern;
@@ -89,13 +90,14 @@ export function redactText(
   preserveCleanAddress = true,
 ): string {
   const token = mcpTokenPattern();
-  const urlsSafe = text
+  const transportSafe = text
     .replace(COOKIE_HEADER, "<SECRET>")
-    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token));
-  const transportSafe = (token ? urlsSafe.replace(token, "<SECRET>") : urlsSafe)
+    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token))
     .replace(DATA_URL, "<DATA>")
     .replace(INLINE_AUTH, "<SECRET>");
-  return redactSecrets(mask(transportSafe)).text;
+  // Replacing a substring first can insert a delimiter inside a bearer value.
+  const tokenSafe = token ? transportSafe.replace(token, "<SECRET>") : transportSafe;
+  return redactSecrets(mask(tokenSafe)).text;
 }
 
 /** Snapshots omit adapter transport metadata; other records preserve the field shape. */
