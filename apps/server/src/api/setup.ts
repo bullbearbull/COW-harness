@@ -184,7 +184,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     }
     engine.requireMember(projectId, personId);
     try {
-      engine.board.setProjectRepository(projectId, settings);
+      engine.board.setProjectRepository(projectId, { ...settings, baseHead: sha });
     } catch (error) {
       if (error instanceof RepositoryChangeConflict) {
         return c.json(

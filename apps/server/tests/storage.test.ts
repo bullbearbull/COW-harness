@@ -158,6 +158,17 @@ describe("database", () => {
     }
   });
 
+  it("refuses to open a database with a newer schema rather than attempting a downgrade", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      sqlite.pragma(`user_version = ${MIGRATIONS.length + 1}`);
+      expect(() => migrate(sqlite)).toThrow(/newer than this engine/);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length + 1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   /** A database at schema version 1, before roles. */
   function versionOne() {
     const sqlite = new Database(":memory:");
@@ -266,6 +277,51 @@ describe("database", () => {
     });
     expect(sqlite.pragma("foreign_key_check")).toEqual([]);
     sqlite.close();
+  });
+
+  it("backfills session inactivity from legacy flat and nested activity events", () => {
+    const sqlite = new Database(":memory:");
+    try {
+      for (const text of MIGRATIONS.slice(0, 4)) sqlite.exec(text);
+      sqlite.pragma("user_version = 4");
+      sqlite.exec(`
+        INSERT INTO actor (id, kind, handle, display_name, created_at)
+        VALUES ('act_a', 'worker', 'worker', 'Worker', '2025-01-01T00:00:00Z'),
+               ('act_b', 'human', 'owner', 'Owner', '2025-01-01T00:00:00Z');
+        INSERT INTO project (id, key, name, owner_id, coordinator_id, created_at)
+        VALUES ('prj_a', 'APP', 'Project', 'act_b', 'act_b', '2025-01-01T00:00:00Z');
+        INSERT INTO status (id, project_id, name, type, position)
+        VALUES ('todo', 'prj_a', 'Todo', 'unstarted', 0);
+        INSERT INTO issue (id, project_id, number, title, status_id, created_by, created_at, updated_at)
+        VALUES ('iss_a', 'prj_a', 1, 'Work', 'todo', 'act_b', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+        INSERT INTO agent_session (id, issue_id, worker_id, role_id, trigger, state, writes, created_at, updated_at)
+        VALUES ('ses_a', 'iss_a', 'act_a', 'worker', 'worker_call', 'active', 0,
+                '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'),
+               ('ses_b', 'iss_a', 'act_a', 'worker', 'worker_call', 'pending', 0,
+                '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+        INSERT INTO event (id, project_id, ts, type, schema_version, actor_kind, actor_id, trust, payload)
+        VALUES ('evt_flat', 'prj_a', '2025-01-01T00:20:00.500Z', 'activity.created', 2, 'worker', 'act_a', 'relay',
+                '{"sessionId":"ses_a"}'),
+               ('evt_nested', 'prj_a', '2025-01-01T00:20:00Z', 'activity.created', 2, 'human', 'act_b', 'principal',
+                '{"activity":{"sessionId":"ses_a"}}'),
+               ('evt_not_activity', 'prj_a', '2025-01-01T00:50:00Z', 'session.updated', 2, 'worker', 'act_a', 'relay',
+                '{"sessionId":"ses_a"}');
+      `);
+      migrate(sqlite);
+      expect(
+        sqlite.prepare("SELECT id, last_activity_at FROM agent_session ORDER BY id").all(),
+      ).toEqual([
+        { id: "ses_a", last_activity_at: "2025-01-01T00:20:00.500Z" },
+        { id: "ses_b", last_activity_at: null },
+      ]);
+      expect(sqlite.prepare("SELECT schema_version FROM event ORDER BY seq").all()).toEqual([
+        { schema_version: 2 },
+        { schema_version: 2 },
+        { schema_version: 2 },
+      ]);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it("refuses to change or delete events", () => {

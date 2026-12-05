@@ -1,5 +1,5 @@
 import {
-  Activity,
+  type Activity,
   ActorKind,
   type RoleSpec,
   type SessionState,
@@ -37,6 +37,7 @@ import {
   type WorkerToolName,
   workerToolNames,
 } from "./tools.js";
+import { cancelUnstartedWorker } from "./unstarted.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
@@ -54,6 +55,7 @@ interface WorkerDeps {
   clock: Clock;
   connector: Pick<ModelConnector, "run">;
   workspace: WorkerWorkspace;
+  legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
   limits?: {
     firstActivityMs?: number;
@@ -109,6 +111,10 @@ interface Runtime {
   deadline?: Deadline;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
+  terminalCommitted?: boolean;
+  latePreparationDiscarded?: Outcome["kind"];
+  lateDiscardRecord?: Promise<void>;
+  lateFinalization?: Promise<void>;
   spec?: RoleSpec;
   history: ModelMessage[];
   prompts: ModelMessage[];
@@ -138,6 +144,7 @@ const TERMINAL_RETRY_MS = 100;
 const TIMER_MAX_MS = 2_147_483_647;
 
 export class BuiltinWorkers implements WorkerGateway {
+  readonly durableStartEvents = true;
   readonly #deps: WorkerDeps;
   readonly #runs = new Map<string, Runtime>();
   readonly #waitingPrompts = new Map<string, ModelMessage[]>();
@@ -173,12 +180,21 @@ export class BuiltinWorkers implements WorkerGateway {
       acceptingPrompts: true,
       repairing: false,
     };
+    if (!row.writes) {
+      // This evidence belongs to the in-process Worker, even if a gateway
+      // wrapper (for example the read-only runner binding) delegates to it.
+      this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
+    }
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
     this.#startTurn(session, true);
   }
 
-  async prompt(sessionId: string, text: string): Promise<void> {
+  async prompt(
+    sessionId: string,
+    text: string,
+    options?: { requireRuntime?: boolean },
+  ): Promise<void> {
     const { board } = this.#deps;
     const row = board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
@@ -196,6 +212,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     const pending: ModelMessage = { role: "user", content: text };
     if (session === undefined) {
+      if (options?.requireRuntime === true) throw new WorkerPromptRejected("conflict");
       // A session waiting for a slot can receive prompts before start() is called.
       const issue = board.getIssue(row.issueId);
       if (issue === undefined || row.state !== "pending") {
@@ -241,6 +258,28 @@ export class BuiltinWorkers implements WorkerGateway {
       // effects succeeded. Reuse the captured outcome, not this new reason.
       await this.#finish(session, session.terminal.outcome);
       return;
+    }
+    if (session === undefined) {
+      const { board, log } = this.#deps;
+      const issue = board.getIssue(row.issueId);
+      if (
+        issue !== undefined &&
+        (await cancelUnstartedWorker(
+          board,
+          log,
+          row,
+          {
+            projectId: issue.projectId,
+            threadId: issue.threadId,
+            actor: { kind: "worker", id: row.workerId },
+            trust: "relay",
+          },
+          this.#deps.legacyWriteWorkspaceAbsent,
+        ))
+      ) {
+        this.#waitingPrompts.delete(row.id);
+        return;
+      }
     }
     if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
@@ -306,10 +345,12 @@ export class BuiltinWorkers implements WorkerGateway {
           phase: "before_prepare",
           unpushedRefs: request.unpushedRefs ?? [],
         });
-        this.#emit(session, {
-          type: "prompt",
-          body: mask(request.directive, Number.MAX_SAFE_INTEGER),
-        });
+        if (!request.initialPromptRecorded) {
+          this.#emit(session, {
+            type: "prompt",
+            body: mask(request.directive, Number.MAX_SAFE_INTEGER),
+          });
+        }
       }
       const actor = board.getActor(row.workerId);
       const spec = session.spec ?? (actor === undefined ? undefined : roleSpec(actor));
@@ -499,12 +540,100 @@ export class BuiltinWorkers implements WorkerGateway {
       // record the exact call's eventual success without blocking the Worker.
       const confirmation = postSettlement ?? preparation.done.then(discard);
       void confirmation
-        .then(() => this.#event(session, "session.prepare_discarded", { outcome, late: true }))
+        .then(async () => {
+          session.latePreparationDiscarded = outcome;
+          await this.#recordLateDiscardAndRelease(session);
+        })
         .catch(() => {
           console.error("Could not confirm a late Worker preparation discard.");
         });
       throw error;
     }
+  }
+
+  async #recordLateDiscardAndRelease(session: Runtime): Promise<void> {
+    const outcome = session.latePreparationDiscarded;
+    if (outcome === undefined) return;
+    session.lateDiscardRecord ??= this.#retryTerminalStorage(() =>
+      this.#event(session, "session.prepare_discarded", { outcome, late: true }),
+    ).catch((error: unknown) => {
+      session.lateDiscardRecord = undefined;
+      throw error;
+    });
+    await session.lateDiscardRecord;
+    await this.#releaseAfterLateDiscard(session);
+  }
+
+  async #retryTerminalStorage(operation: () => void): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        operation();
+        return;
+      } catch (error) {
+        if (attempt >= TERMINAL_ATTEMPTS) throw error;
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+      }
+    }
+  }
+
+  async #releaseAfterLateDiscard(session: Runtime): Promise<void> {
+    const { finalizer, board } = this.#deps;
+    const outcome = session.latePreparationDiscarded;
+    if (
+      !session.writes ||
+      finalizer === undefined ||
+      outcome === undefined ||
+      !session.terminalCommitted ||
+      session.terminal?.finalized === true ||
+      session.lateFinalization !== undefined
+    )
+      return;
+    const timeout = new ToolFailure(
+      "timeout",
+      "The late Worker finalization did not finish in time.",
+    );
+    session.lateFinalization = (async () => {
+      for (let attempt = 1; ; attempt++) {
+        let settlement: Promise<undefined | FinishResult> | undefined;
+        try {
+          await withCleanupDeadline(
+            this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
+            timeout,
+            async (signal) => {
+              // This preparation-discard path has no worktree or remote effect;
+              // the finalizer's only effect is its idempotent durable empty plan.
+              settlement = finalizer.finalize(
+                session.row.id,
+                outcome === "canceled" ? "canceled" : "error",
+                {
+                  preparationDiscarded: true,
+                  signal,
+                  deferRelease: true,
+                },
+              );
+              await abortable(settlement, signal);
+              signal.throwIfAborted();
+              board.finalizeSession(session.row.id, this.#meta(session));
+            },
+          );
+          return;
+        } catch (error) {
+          if (error === timeout) {
+            // Deadline bounds the foreground wait, not the underlying operation.
+            // Do not overlap an unknown attempt; settle it before retrying.
+            console.error("Late Worker finalization timed out; awaiting confirmation.");
+            await settlement?.catch(() => undefined);
+          }
+          if (attempt >= TERMINAL_ATTEMPTS) throw error;
+          if (board.getSession(session.row.id)?.finalizedAt != null) return;
+          await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+        }
+      }
+    })().catch((error: unknown) => {
+      session.lateFinalization = undefined;
+      throw error;
+    });
+    await session.lateFinalization;
   }
 
   async #generate(
@@ -771,8 +900,13 @@ export class BuiltinWorkers implements WorkerGateway {
     session.repairing = true;
     const prompt: ModelMessage = { role: "user", content: instruction };
     let failure: { cause: unknown } | undefined;
+    let recordFailure: { cause: unknown } | undefined;
     let retainOnly = false;
     try {
+      // Persist closed-by-default before correction can begin. A crash or a
+      // failed write of the correction disposition cannot authorize publication.
+      board.beginFinish(session.row.id, "done");
+      board.updateFinish(session.row.id, { retainOnly: true });
       session.prompts.push(prompt);
       this.#emit(session, { type: "prompt", body: instruction });
       const result = await this.#generate(
@@ -789,7 +923,13 @@ export class BuiltinWorkers implements WorkerGateway {
         board.updateFinish(session.row.id, { retainOnly: true });
       }
     } catch (cause) {
+      // Keep the original failed disposition even if audit storage is down.
       failure = { cause };
+      try {
+        board.updateFinish(session.row.id, { retainOnly: true });
+      } catch (error) {
+        recordFailure = { cause: error };
+      }
     } finally {
       removePrompt(session.prompts, prompt);
       session.repairing = false;
@@ -804,8 +944,16 @@ export class BuiltinWorkers implements WorkerGateway {
       // The finalizer cannot safely inspect or release this worktree.
       throw new RepairCleanupFailure();
     }
-    if (retainOnly) return "retain_only";
+    if (recordFailure !== undefined) throw new RepairCleanupFailure();
+    if (retainOnly && failure === undefined) return "retain_only";
     if (failure !== undefined) throw failure.cause;
+    // The correction and its cleanup both completed, so publication may again
+    // be considered under the normal finalizer checks.
+    try {
+      board.updateFinish(session.row.id, { retainOnly: false });
+    } catch {
+      throw new RepairCleanupFailure();
+    }
     return undefined;
   }
 
@@ -964,7 +1112,11 @@ export class BuiltinWorkers implements WorkerGateway {
         await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
       }
     }
+    session.terminalCommitted = true;
     this.#runs.delete(session.row.id);
+    void this.#recordLateDiscardAndRelease(session).catch(() => {
+      console.error("Could not finalize after the confirmed late Worker discard.");
+    });
     if (terminal.outcome.kind === "canceled" && terminal.cleanupError !== undefined) {
       throw terminal.cleanupError;
     }
@@ -1012,6 +1164,17 @@ export class BuiltinWorkers implements WorkerGateway {
           {
             type: "error",
             body: "Publication refused: the push URL does not match the repository host. Checked changes were retained.",
+          },
+          "error",
+        );
+      } else if (verified?.verificationRejected || verified?.correctionFailed) {
+        this.#emit(
+          session,
+          {
+            type: "error",
+            body: verified.verificationRejected
+              ? "Git verification limits were exceeded; unverified work was not published."
+              : "The Worker correction failed; checked changes, if any, were retained without publication.",
           },
           "error",
         );
@@ -1080,25 +1243,21 @@ export class BuiltinWorkers implements WorkerGateway {
     body: ActivityBody,
     state?: SessionState,
   ): void {
-    const { board, log, ids } = this.#deps;
+    const { board, log } = this.#deps;
     const meta = this.#meta(session);
     const authorId = body.type === "prompt" ? session.callerId : session.row.workerId;
-    const activity = Activity.parse({
-      id: ids.next("acv"),
-      sessionId: session.row.id,
-      authorId,
-      ...body,
-    });
     const authorKind = ActorKind.safeParse(board.getActor(authorId)?.kind);
     const kind = body.type === "prompt" ? (authorKind.data ?? "orchestrator") : "worker";
     log.transaction(() => {
-      log.append({
-        ...meta,
-        actor: { kind, id: authorId },
-        trust: body.type === "response" ? "external" : "relay",
-        type: "activity.created",
-        payload: { ...activity },
-      });
+      board.addActivity(
+        { sessionId: session.row.id, authorId, ...body },
+        {
+          ...meta,
+          actor: { kind, id: authorId },
+          trust: body.type === "response" ? "external" : "relay",
+        },
+        "flat",
+      );
       if (state !== undefined) board.setSessionState(session.row.id, state, meta);
     });
   }

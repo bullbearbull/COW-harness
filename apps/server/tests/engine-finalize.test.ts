@@ -281,6 +281,143 @@ function boardMeta(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Worker finalization", () => {
+  it.each(["bundle", "commits"] as const)(
+    "releases a verification-limited %s only after confirmed discard",
+    async (source) => {
+      const f = await fixture();
+      const failure = new ToolFailure("limit", "Fixture verification limit.");
+      if (source === "bundle") vi.spyOn(f.workspace, "bundle").mockRejectedValue(failure);
+      else {
+        const inspect = f.git.inspect.bind(f.git);
+        vi.spyOn(f.git, "inspect").mockImplementation(async (input) => {
+          const quarantine = await inspect(input);
+          return {
+            ...quarantine,
+            commits: async () => {
+              throw failure;
+            },
+          };
+        });
+      }
+      vi.spyOn(f.workspace, "discardPreparation").mockRejectedValueOnce(
+        new ToolFailure("upstream", "Fixture cleanup was interrupted."),
+      );
+      await expect(f.finalizer.finalize(f.session, "done")).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
+        verificationRejected: "limit",
+      });
+      const final = await f.finalizer.finalize(f.session, "done");
+      expect(final).toMatchObject({ verificationRejected: true, headSha: null });
+      expect(f.git.pushes).toEqual([]);
+      expect(f.workspace.operations).toContain("discard-preparation");
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+      expect(f.engine.log.list({ types: ["session.verification_rejected"] })).toHaveLength(1);
+    },
+  );
+
+  it("retains checked recovered work and notifies the owner without reporting publication", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("missing session");
+    f.engine.log.append({
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      type: "session.started",
+      payload: { sessionId: f.session },
+    });
+    const finalizer = new WorkerFinalizer({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      repo: f.repo,
+      messages: f.engine.messages,
+      workspace: f.workspace,
+      git: f.git,
+    });
+    await finalizer.recover();
+    await f.engine.idle();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    const notices = f.engine.log
+      .list({ types: ["message.session.event"] })
+      .map(({ line }) => line.payload);
+    expect(notices).toContainEqual(
+      expect.objectContaining({
+        to: { kind: "human", id: f.ownerId },
+        body: expect.objectContaining({
+          activity: expect.objectContaining({
+            action: "recovery_retained",
+            result: expect.stringContaining("without publication"),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("processes unfinished sessions before retained checkpoint cleanup", async () => {
+    const f = await fixture();
+    const first = f.engine.board.getSession(f.session);
+    if (first === undefined) throw new Error("missing session");
+    await f.finalizer.finalize(f.session, "done", { deferRelease: true });
+    f.engine.board.finalizeSession(f.session, { ...boardMeta(f), projectId: f.projectId });
+    const second = f.engine.board.createSession(
+      {
+        issueId: f.issueId,
+        workerId: first.workerId,
+        roleId: "worker",
+        model: "test-model",
+        effort: "medium",
+        trigger: "worker_call",
+        directiveCommentId: null,
+        writes: true,
+        state: "pending",
+        branch: BRANCH,
+      },
+      boardMeta(f),
+    );
+    f.engine.log.append({
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: first.workerId },
+      trust: "relay",
+      type: "session.started",
+      payload: { sessionId: second.id, phase: "before_prepare" },
+    });
+    const oldCleanup = vi
+      .spyOn(f.finalizer, "cleanupReleasedSession")
+      .mockImplementation(async (sessionId) => {
+        if (sessionId === first.id) {
+          expect(f.engine.board.getSession(second.id)).toMatchObject({
+            state: "error",
+            finalizedAt: expect.any(String),
+          });
+        }
+      });
+    await f.finalizer.recover();
+    expect(oldCleanup).toHaveBeenCalledWith(first.id, expect.any(AbortSignal));
+  });
+
+  it("marks a failed correction and does not publish a previously accepted turn", async () => {
+    const f = await fixture();
+    f.git.commits = [
+      { ...safeCommit(CLEAN), files: [{ path: "outside/fixture.ts", contents: ["fixture"] }] },
+    ];
+    const correction = vi.fn(async () => {
+      throw new ToolFailure("upstream", "Fixture correction failed.");
+    });
+    const result = await f.finalizer.finalize(f.session, "done", { repair: correction });
+    expect(correction).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ correctionFailed: true, headSha: null });
+    expect(f.git.pushes).toHaveLength(0);
+    expect(f.engine.log.list({ types: ["session.correction_failed"] })).toHaveLength(1);
+  });
+
   it("holds the branch lease until process quiescence is verified", async () => {
     const f = await fixture();
     f.workspace.active = 1;
@@ -1371,6 +1508,93 @@ describe("repository tools", () => {
     expect(f.engine.board.getIssue(f.issueId)?.statusId).toBe(completed?.id);
   });
 
+  it("preserves a human's nonterminal status change while an open PR is being verified", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    const { board } = f.engine;
+    board.updateIssue(f.issueId, { statusId: "in_progress" }, boardMeta(f));
+    const status = vi.spyOn(f.repo, "pullRequestStatus").mockImplementationOnce(async () => {
+      board.updateIssue(f.issueId, { statusId: "todo" }, boardMeta(f));
+      return original;
+    });
+    const input = { repo: REPO, pr, issueId: f.issueId, relation: "closes" };
+    await ok(f, f.call, "pr_link_issue", input);
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+    await ok(f, f.call, "pr_link_issue", input);
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+    status.mockResolvedValueOnce({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)?.state).toBe("merged");
+    expect(board.getIssue(f.issueId)?.statusId).toBe("todo");
+  });
+
+  it("does not confuse a restored manual Review status with the original automatic revision", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const { board } = f.engine;
+    const input = { repo: REPO, pr, issueId: f.issueId, relation: "closes" };
+    await ok(f, f.call, "pr_link_issue", input);
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+    board.updateIssue(f.issueId, { statusId: "todo" }, boardMeta(f));
+    board.updateIssue(f.issueId, { statusId: "in_review" }, boardMeta(f));
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValue({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)?.state).toBe("merged");
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+  });
+
+  it("does not move the status for an older linked PR without an automation status basis", async () => {
+    const f = await fixture();
+    const opened = await ok(f, f.call, "pr_open", {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Fixture",
+      body: "Fixture",
+    });
+    const pr = Number(opened.number);
+    const original = await f.repo.pullRequestStatus(REPO, pr);
+    const { board } = f.engine;
+    board.linkPull(
+      {
+        issueId: f.issueId,
+        repo: REPO,
+        pr,
+        url: original.url,
+        relation: "closes",
+        state: "open",
+        headSha: original.headSha,
+      },
+      { ...boardMeta(f), projectId: f.projectId },
+    );
+    board.updateIssue(f.issueId, { statusId: "in_review" }, boardMeta(f));
+    vi.spyOn(f.repo, "pullRequestStatus").mockResolvedValueOnce({ ...original, state: "merged" });
+    await ok(f, f.call, "pr_status", { repo: REPO, pr });
+    expect(board.pullLink(f.issueId, REPO, pr)).toMatchObject({
+      state: "merged",
+      statusBasis: null,
+    });
+    expect(board.getIssue(f.issueId)?.statusId).toBe("in_review");
+  });
+
   it("treats GitHub repository name case independently of exact branch pairing", async () => {
     const f = await fixture();
     const host = new GitHubRepoHost({ token: "fixture" });
@@ -1498,6 +1722,7 @@ it("closes a pending Worker reservation if the resume lookup does not return", a
       board: s.engine.board,
       log: s.engine.log,
       assignments: s.engine.assignments,
+      modelAvailable: () => true,
       ids: s.engine.ids,
       workers: s.workers,
       resumeWorker: () => lookup.promise,

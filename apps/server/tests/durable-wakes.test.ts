@@ -3,16 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Router, Scheduler } from "../src/agents/scheduler.js";
+import { MOVE_SHUTDOWN_MS, Router, Scheduler } from "../src/agents/scheduler.js";
 import { WakeStore } from "../src/agents/wakes.js";
 import { ManualClock } from "../src/clock.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
 import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
 
-const cleanup: (() => void)[] = [];
-afterEach(() => {
-  for (const close of cleanup.splice(0).reverse()) close();
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const close of cleanup.splice(0).reverse()) await close();
   vi.restoreAllMocks();
 });
 
@@ -34,7 +35,7 @@ function fixture(maxAgentChain?: number) {
       ...(maxAgentChain === undefined ? {} : { maxAgentChain }),
     });
     cleanup.push(() => {
-      if (engine.database.sqlite.open) engine.close();
+      if (engine.database.sqlite.open) return engine.close();
     });
     return engine;
   };
@@ -107,7 +108,11 @@ describe("durable routing", () => {
     expect(retry.log.list({ types: ["agent.wake_interrupted"] })[0]?.line.payload).toMatchObject({
       status: "queued_for_retry",
     });
-    retry.close();
+    vi.useFakeTimers();
+    const closing = retry.close();
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS);
+    await closing;
+    vi.useRealTimers();
     const stopped = start();
     await stopped.idle();
     expect(quiet.prompts).toEqual([]);
@@ -180,7 +185,16 @@ describe("durable routing", () => {
     const signal = await entered;
     const idle = engine.idle();
     expect(rows(engine).map((row) => row.state)).toEqual(["running", "queued"]);
-    engine.close();
+    vi.useFakeTimers();
+    const closing = engine.close();
+    expect(signal?.aborted).toBe(false);
+    expect(() => start()).toThrow("already open by another COW Engine");
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+    expect(signal?.aborted).toBe(false);
+    expect(rows(engine).map((row) => row.state)).toEqual(["running", "queued"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await closing;
+    vi.useRealTimers();
     expect(signal?.aborted).toBe(true);
     await idle;
     const next = start();
@@ -190,6 +204,81 @@ describe("durable routing", () => {
       { attempts: 2, state: "done" },
       { attempts: 1, state: "done" },
     ]);
+  });
+
+  it("does not replay a tool-bearing move that exceeded the shutdown deadline", async () => {
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    await seed.close();
+    const model = scriptedModel([{ calls: [{ name: "thread_list", input: {} }] }]).model;
+    const engine = start(model);
+    const run = engine.tools.run.bind(engine.tools);
+    let entered!: () => void;
+    const toolPending = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(engine.tools, "run").mockImplementation(async (...args) => {
+      const result = await run(...args);
+      entered();
+      await acknowledgement;
+      return result;
+    });
+    const trigger = engine.postChat(project.id, owner.id, "Tool is in progress");
+    await toolPending;
+    expect(engine.log.list({ types: ["tool.call"] })[0]?.line.causedBy).toBe(trigger.id);
+    vi.useFakeTimers();
+    const closing = engine.close();
+    expect(() => start()).toThrow("already open by another COW Engine");
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS);
+    await closing;
+    vi.useRealTimers();
+    const next = start();
+    release();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ triggerId: trigger.id, state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line.payload).toMatchObject({
+      status: "operator_review_required",
+      reason: "tool_call_recorded",
+    });
+  });
+
+  it("allows a running move to settle before releasing the database lease", async () => {
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    await seed.close();
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        started();
+        await completion;
+        return quiet.model.doGenerate(options);
+      },
+    });
+    const engine = start(model);
+    const trigger = engine.postChat(project.id, owner.id, "Finish while closing");
+    await entered;
+    engine.postChat(project.id, owner.id, "Queued while closing");
+    const closing = engine.close();
+    expect(() => start()).toThrow("already open by another COW Engine");
+    finish();
+    await closing;
+    const next = start();
+    expect(rows(next).find(({ triggerId }) => triggerId === trigger.id)).toMatchObject({
+      state: "done",
+      attempts: 1,
+    });
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(2);
   });
 
   it("keeps a failed move terminal instead of replaying it", async () => {

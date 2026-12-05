@@ -1,9 +1,38 @@
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import { GUARDED_PREPARE, GUARDED_REMOVE, isGeneration, isRunnerSessionId } from "./generation.js";
-import { isLoopbackHost } from "./network.js";
+import { isLoopbackHost, privateRunnerHost } from "./network.js";
 import type { RunnerTool } from "./server.js";
 import type { PreparedWorktree, WorkspaceStatus } from "./workspaces.js";
+
+export function validatedRunnerUrl(baseUrl: string, allowPrivateNetwork = false): URL {
+  const invalidUrl = () =>
+    new RunnerError("invalid_input", "The runner URL must use HTTP or HTTPS.");
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    throw invalidUrl();
+  }
+  if (
+    (base.protocol !== "http:" && base.protocol !== "https:") ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash
+  ) {
+    throw invalidUrl();
+  }
+  if (base.protocol === "http:" && !isLoopbackHost(base.hostname)) {
+    if (!allowPrivateNetwork || !privateRunnerHost(base.hostname)) {
+      throw new RunnerError(
+        "invalid_input",
+        "Plain HTTP requires a loopback runner or an opted-in private address or single-label host.",
+      );
+    }
+  }
+  return base;
+}
 
 export interface RunnerClientOptions {
   baseUrl: string;
@@ -26,6 +55,14 @@ export interface RunnerToolCall {
   tool: RunnerTool;
   input: unknown;
   allow?: CommandRule[];
+  /** Require proof that a guarded read used this exact detached commit. */
+  expectedDetachedHead?: string;
+}
+
+export interface RunnerHealth {
+  workspaceGenerations?: boolean;
+  ok: true;
+  readOnlyDetachedHead?: boolean;
 }
 
 const readOnlyTools = new Set<RunnerTool>([
@@ -152,33 +189,7 @@ export class RunnerClient {
     allowPrivateNetwork = false,
     fetch = globalThis.fetch,
   }: RunnerClientOptions) {
-    const invalidUrl = () =>
-      new RunnerError("invalid_input", "The runner URL must use HTTP or HTTPS.");
-    let base: URL;
-    try {
-      base = new URL(baseUrl);
-    } catch {
-      throw invalidUrl();
-    }
-    if (
-      (base.protocol !== "http:" && base.protocol !== "https:") ||
-      base.username ||
-      base.password ||
-      base.search ||
-      base.hash
-    ) {
-      throw invalidUrl();
-    }
-    if (
-      base.protocol === "http:" &&
-      !isLoopbackHost(base.hostname) &&
-      allowPrivateNetwork !== true
-    ) {
-      throw new RunnerError(
-        "invalid_input",
-        "Plain HTTP to a non-loopback runner requires private network opt-in.",
-      );
-    }
+    const base = validatedRunnerUrl(baseUrl, allowPrivateNetwork);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
       throw new RunnerError("invalid_input", "The runner timeout is invalid.");
     }
@@ -271,15 +282,16 @@ export class RunnerClient {
   }
 
   health() {
-    return this.request<{ ok: true; workspaceGenerations?: boolean }>(
+    return this.request<RunnerHealth>(
       "/v1/health",
       "read",
       undefined,
       (body) =>
         record(body) &&
         body.ok === true &&
-        (!Object.hasOwn(body, "workspaceGenerations") ||
-          typeof body.workspaceGenerations === "boolean"),
+        (body.workspaceGenerations === undefined ||
+          typeof body.workspaceGenerations === "boolean") &&
+        (body.readOnlyDetachedHead === undefined || typeof body.readOnlyDetachedHead === "boolean"),
     );
   }
 
@@ -395,11 +407,26 @@ export class RunnerClient {
   }
 
   call<T = unknown>({ tool, ...input }: RunnerToolCall) {
-    return this.request<{ result: T }>(
+    const expected = input.expectedDetachedHead;
+    if (expected !== undefined && !readOnlyTools.has(tool)) {
+      return Promise.reject(
+        new RunnerError("forbidden", "The detached checkout only supports read tools."),
+      );
+    }
+    return this.request<{ result: T; detachedHead?: string }>(
       `/v1/tools/${encodeURIComponent(tool)}`,
       readOnlyTools.has(tool) ? "read" : "write",
       input,
-      (body) => record(body) && Object.hasOwn(body, "result") && Object.keys(body).length === 1,
+      (body) =>
+        typeof body === "object" &&
+        body !== null &&
+        !Array.isArray(body) &&
+        Object.hasOwn(body, "result") &&
+        (expected === undefined
+          ? Object.keys(body).length === 1
+          : Object.keys(body).length === 2 &&
+            "detachedHead" in body &&
+            body.detachedHead === expected),
     );
   }
 }

@@ -40,6 +40,10 @@ export class WakeStore {
       .run();
   }
 
+  resetChain(projectId: string): void {
+    this.db.delete(agentWakeChain).where(eq(agentWakeChain.projectId, projectId)).run();
+  }
+
   forTrigger(triggerId: string): Wake[] {
     return this.db
       .select()

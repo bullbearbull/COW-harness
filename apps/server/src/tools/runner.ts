@@ -73,10 +73,11 @@ export class ToolRunner {
     tool: string,
     input: unknown,
     callId: string,
+    signal?: AbortSignal,
   ): Promise<AnyToolResult> {
     const key = call.agent.id;
     const previous = this.#queues.get(key) ?? Promise.resolve();
-    const next = previous.then(() => this.#run(call, tool, input, callId));
+    const next = previous.then(() => this.#run(call, tool, input, callId, signal));
     const settled = next.catch(() => undefined);
     this.#queues.set(key, settled);
     void settled.then(() => {
@@ -90,7 +91,9 @@ export class ToolRunner {
     tool: string,
     input: unknown,
     callId: string,
+    signal?: AbortSignal,
   ): Promise<AnyToolResult> {
+    signal?.throwIfAborted();
     const recorded = this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -108,11 +111,12 @@ export class ToolRunner {
 
     let result: AnyToolResult;
     try {
-      result = { ok: true, data: await this.#execute(full, tool, input) };
+      result = { ok: true, data: await this.#execute(full, tool, input, signal) };
     } catch (error) {
       result = { ok: false, error: toToolError(error) };
     }
 
+    signal?.throwIfAborted();
     this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -125,7 +129,12 @@ export class ToolRunner {
     return result;
   }
 
-  async #execute(call: ToolCall, tool: string, raw: unknown): Promise<unknown> {
+  async #execute(
+    call: ToolCall,
+    tool: string,
+    raw: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     if (!LAYER_TOOLS[call.layer].includes(tool)) {
       throw new ToolFailure("forbidden", `The ${call.layer} cannot use ${tool}.`);
     }
@@ -146,6 +155,12 @@ export class ToolRunner {
     }
     const input = parsed.data as ToolInputs[ToolName] & { idempotencyKey?: string };
 
+    // Board creates reserve their receipt in the same transaction as the
+    // post and Worker reservations, before calling any gateway.
+    if (tool === "comment_save" || (tool === "issue_save" && !("id" in input))) {
+      return await handler(input, call);
+    }
+
     const key = input.idempotencyKey;
     if (key === undefined) return await handler(input, call);
 
@@ -160,6 +175,7 @@ export class ToolRunner {
       return earlier.result.data;
     }
     const save = (data: unknown) => {
+      signal?.throwIfAborted();
       this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
       return data;
     };

@@ -6,7 +6,7 @@ import {
   type ThreadId,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, lt, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { event } from "../db/schema.js";
@@ -35,6 +35,10 @@ export interface EventQuery {
   projectId?: string;
   threadId?: string;
   types?: string[];
+  /** Only events with a matching top-level session identifier. */
+  sessionId?: string;
+  /** Only events whose dispatch explicitly targeted an external gateway. */
+  externalDispatch?: true;
   afterSeq?: number;
   /** Only events before this position, for history up to a triggering event. */
   beforeSeq?: number;
@@ -92,6 +96,19 @@ export class EventLog {
     return result;
   }
 
+  /** Isolate one reservation without rolling back its surrounding board post. */
+  savepoint<T>(fn: () => T): T {
+    const pending = this.#pending;
+    if (pending === null) return this.transaction(fn);
+    const start = pending.length;
+    try {
+      return this.#database.sqlite.transaction(fn)();
+    } catch (error) {
+      pending.length = start;
+      throw error;
+    }
+  }
+
   append(input: AppendInput): EventLogLine {
     if (this.#pending === null) return this.transaction(() => this.append(input));
     const line = EventLogLine.parse({
@@ -133,11 +150,37 @@ export class EventLog {
     return row === undefined ? undefined : toStored(row);
   }
 
+  /** The immutable authoring snapshot used only for recovering its own dispatch. */
+  authoredPost(
+    projectId: string,
+    postId: string,
+    kind: "issue" | "comment",
+  ): StoredEvent | undefined {
+    const path = kind === "issue" ? "$.issue.id" : "$.commentId";
+    const row = this.#database.db
+      .select()
+      .from(event)
+      .where(
+        and(
+          eq(event.projectId, projectId),
+          eq(event.type, `${kind}.created`),
+          sql`json_extract(${event.payload}, ${path}) = ${postId}`,
+        ),
+      )
+      .orderBy(desc(event.seq))
+      .get();
+    return row === undefined ? undefined : toStored(row);
+  }
+
   list(query: EventQuery = {}): StoredEvent[] {
     const conditions: SQL[] = [];
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (query.sessionId !== undefined)
+      conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
+    if (query.externalDispatch)
+      conditions.push(sql`json_type(${event.payload}, '$.external') = 'true'`);
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
     if (query.beforeSeq !== undefined) conditions.push(lt(event.seq, query.beforeSeq));
     const where = and(...conditions);
@@ -165,6 +208,29 @@ export class EventLog {
   subscribeBeforeCommit(listener: EventListener): () => void {
     this.#beforeCommit.add(listener);
     return () => this.#beforeCommit.delete(listener);
+  }
+
+  hasDecisionAnswerMarker(
+    projectId: string,
+    threadId: string,
+    triggerId: string,
+    types: string[],
+  ): boolean {
+    return (
+      this.#database.db
+        .select({ seq: event.seq })
+        .from(event)
+        .where(
+          and(
+            eq(event.projectId, projectId),
+            eq(event.threadId, threadId),
+            eq(event.causedBy, triggerId),
+            inArray(event.type, types),
+            sql`type IN ('decision.answer_started', 'decision.answer_processed')`,
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   subscribe(listener: EventListener): () => void {

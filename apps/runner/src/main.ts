@@ -11,6 +11,7 @@ export function startRunner(config: RunnerConfig) {
       workspaces: new Workspaces({ root: config.root }),
       tracker: new ProcessTracker(),
       token: config.token,
+      readToken: config.readToken,
       commandPath: config.commandPath,
     }),
   );
