@@ -51,3 +51,30 @@ export function recentTurnIds(): (id: string) => boolean {
     return true;
   };
 }
+
+export interface UsagePeriod {
+  from: string;
+  to: string;
+}
+
+export interface HistoricalUsageRow extends Omit<ModelUsage, "modelName"> {
+  model: string;
+  provider: string;
+}
+
+export interface UsageHistory extends UsagePeriod {
+  rows: HistoricalUsageRow[];
+}
+
+export interface UsageError {
+  ts: string;
+  model: string;
+  provider: string;
+  code: string;
+  message: string;
+}
+
+export interface UsageErrorPage extends UsagePeriod {
+  errors: UsageError[];
+  nextCursor: string | null;
+}

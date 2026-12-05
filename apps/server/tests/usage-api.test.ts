@@ -1,0 +1,276 @@
+import { describe, expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { setup } from "./helpers.js";
+
+const token = "usage-fixture-token";
+const outsideToken = "outside-fixture-token";
+const from = "2026-12-01T00:00:00Z";
+const to = "2026-12-02T00:00:00.000Z";
+
+function fixture() {
+  const s = setup();
+  const outside = s.engine.addPerson({ handle: "other", displayName: "Other Owner" });
+  const outsideProject = s.engine.createProject({
+    key: "OUT",
+    name: "Outside",
+    ownerId: outside.id,
+  });
+  const app = createApi(s.engine, {
+    tokens: [
+      { token, personId: s.ownerId },
+      { token: outsideToken, personId: outside.id },
+    ],
+  });
+  return {
+    ...s,
+    outsideProject,
+    turn: (ts: string, payload: Record<string, unknown>, projectId = s.projectId) =>
+      s.engine.log.appendModelTurn({
+        projectId,
+        threadId: null,
+        actor: { kind: "system", id: s.engine.system.id },
+        trust: "relay",
+        ts,
+        payload,
+      }),
+    get: (suffix: string, query?: Record<string, string>, bearer = token) =>
+      app.request(`/api/projects/${s.projectId}/usage${suffix}?${new URLSearchParams(query)}`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+      }),
+  };
+}
+
+describe("project model usage history", () => {
+  it("aggregates by model and provider with inclusive start and exclusive end", async () => {
+    const s = fixture();
+    try {
+      const real = { provider: "example.chat", modelName: "Main model", step: 1 };
+      s.turn("2026-11-30T23:59:59.999Z", { ...real, inputTokens: 99 });
+      s.turn(from, { ...real, inputTokens: 100, outputTokens: 25, costUsd: 0.03 });
+      s.turn("2026-12-01T16:00:00.000Z", { ...real, inputTokens: 10, costUsd: 0.01 });
+      s.turn("2026-12-01T23:59:59.999Z", {
+        ...real,
+        error: "Opaque failure",
+        errorKind: "timeout",
+      });
+      s.turn("2026-12-01T10:00:00.000Z", { ...real, provider: "other.chat" });
+      s.turn(
+        "2026-12-01T10:00:00.000Z",
+        { ...real, modelName: "Outside model" },
+        s.outsideProject.id,
+      );
+      s.turn(to, { ...real, inputTokens: 99 });
+      const response = await s.get("", { from, to });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        from: "2026-12-01T00:00:00.000Z",
+        to,
+        rows: [
+          {
+            model: "Main model",
+            provider: "example.chat",
+            calls: 3,
+            inputTokens: 110,
+            outputTokens: 25,
+            costUsd: 0.04,
+            errors: 1,
+          },
+          {
+            model: "Main model",
+            provider: "other.chat",
+            calls: 1,
+            inputTokens: null,
+            outputTokens: null,
+            costUsd: null,
+            errors: 0,
+          },
+        ],
+      });
+      const recent = await s.get("");
+      expect(await recent.json()).toMatchObject({
+        from: "2026-11-27T06:00:00.000Z",
+        to: "2026-12-04T06:00:00.000Z",
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("enforces the UTC period, maximum days, page size and owner access", async () => {
+    const s = fixture();
+    try {
+      expect(
+        (await s.get("", { from: "2026-09-03T00:00:00Z", to: "2026-12-02T00:00:00Z" })).status,
+      ).toBe(200);
+      const invalidPeriods: Record<string, string>[] = [
+        { from: "2026-09-02T23:59:59.999Z", to },
+        { from },
+        { from: to, to },
+        { from: "2026-12-01T09:00:00+09:00", to },
+      ];
+      for (const query of invalidPeriods) {
+        expect((await s.get("", query)).status).toBe(400);
+        expect((await s.get("/errors", query)).status).toBe(400);
+      }
+      expect((await s.get("/errors", { from, to, limit: "101" })).status).toBe(400);
+      expect((await s.get("", { from, to }, outsideToken)).status).toBe(403);
+      expect((await s.get("/errors", { from, to }, outsideToken)).status).toBe(403);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("projects only fixed messages, pages tied timestamps and rejects a cursor from another project", async () => {
+    const s = fixture();
+    try {
+      const failure = {
+        modelName: "Audit model",
+        provider: "fixture.chat",
+        errorKind: "auth",
+        error: "opaque-fixture-credential request-body response-body authored-prompt",
+        responseBody: "private-body",
+        requestHeaders: { Authorization: "Bearer fixture-only" },
+        prompt: "private prompt",
+        statusCode: 401,
+      };
+      const sameTime = "2026-12-01T06:00:00.000Z";
+      s.turn(sameTime, failure);
+      s.turn(sameTime, { ...failure, errorKind: "unrecognized-upstream-detail" });
+      const outside = s.turn(sameTime, failure, s.outsideProject.id);
+      const foreignCursor = `v1.${Buffer.from(outside.id, "utf8").toString("base64url")}`;
+      const first = await s.get("/errors", { from, to, limit: "1" });
+      const raw = await first.text();
+      expect(first.status).toBe(200);
+      expect(raw).not.toMatch(
+        /opaque-fixture-credential|response-body|authored-prompt|private|requestHeaders|fixture-only|401|unrecognized-upstream-detail/,
+      );
+      const result = JSON.parse(raw);
+      expect(result.errors).toEqual([
+        {
+          ts: sameTime,
+          model: "Audit model",
+          provider: "fixture.chat",
+          code: "other",
+          message: "The model call failed.",
+        },
+      ]);
+      expect(result.nextCursor).toEqual(expect.any(String));
+      const next = await s.get("/errors", { from, to, limit: "1", cursor: result.nextCursor });
+      expect(await next.json()).toMatchObject({
+        nextCursor: null,
+        errors: [{ code: "auth", message: "The provider rejected authentication." }],
+      });
+      expect((await s.get("/errors", { from, to, cursor: foreignCursor })).status).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+  it("preserves distinct catalog labels and masks control characters", async () => {
+    const s = fixture();
+    try {
+      for (const modelName of [
+        "Explore+",
+        "Review+",
+        "Explore",
+        "Line\nbreak",
+        "Bidi\u202Espoof",
+      ]) {
+        s.turn(from, { modelName, provider: "fixture.chat", step: 1 });
+      }
+      const result = await (await s.get("", { from, to })).json();
+      expect(result.rows.map((row: { model: string }) => row.model).sort()).toEqual([
+        "Explore",
+        "Explore+",
+        "Review+",
+        "Unknown",
+        "Unknown",
+      ]);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("keeps cursors stable when another project writes and pages across timestamp ties", async () => {
+    const s = fixture();
+    try {
+      const older = "2026-12-01T01:00:00Z";
+      const newer = "2026-12-01T02:00:00Z";
+      const add = (name: string, ts: string, project?: string) =>
+        s.turn(
+          ts,
+          { modelName: name, provider: "fixture.chat", error: "Safe fixture error" },
+          project,
+        );
+      add("oldest", older);
+      add("old", older);
+      add("tie-old", newer);
+      add("tie-middle", newer);
+      add("tie-new", newer);
+
+      const query = { from, to, limit: "2" };
+      const first = await (await s.get("/errors", query)).json();
+      expect(first.errors.map((error: { model: string }) => error.model)).toEqual([
+        "tie-new",
+        "tie-middle",
+      ]);
+      expect(first.nextCursor).toMatch(/^v1\.[A-Za-z0-9_-]{40}$/u);
+      add("outside newer", "2026-12-01T03:00:00Z", s.outsideProject.id);
+      add("outside tie", newer, s.outsideProject.id);
+      expect(await (await s.get("/errors", query)).json()).toEqual(first);
+
+      const second = await (await s.get("/errors", { ...query, cursor: first.nextCursor })).json();
+      expect(second.errors.map((error: { model: string }) => error.model)).toEqual([
+        "tie-old",
+        "old",
+      ]);
+      const third = await (await s.get("/errors", { ...query, cursor: second.nextCursor })).json();
+      expect(third.errors.map((error: { model: string }) => error.model)).toEqual(["oldest"]);
+      expect(third.nextCursor).toBeNull();
+      expect((await s.get("/errors", { ...query, cursor: "15" })).status).toBe(400);
+      expect(
+        (await s.get("/errors", { ...query, to: newer, cursor: first.nextCursor })).status,
+      ).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("uses migrated expression indexes for period and bounded error queries", async () => {
+    const s = fixture();
+    try {
+      const plan = (statement: string, ...values: (string | number)[]) =>
+        (
+          s.engine.database.sqlite.prepare(`EXPLAIN QUERY PLAN ${statement}`).all(...values) as {
+            detail: string;
+          }[]
+        ).map(({ detail }) => detail);
+      const range =
+        "project_id = ? AND type = 'model.turn' AND unixepoch(ts, 'subsec') >= ? AND unixepoch(ts, 'subsec') < ?";
+      const start = Date.parse(from) / 1000;
+      const end = Date.parse(to) / 1000;
+      expect(
+        plan(`SELECT count(*) FROM event WHERE ${range}`, s.projectId, start, end).join(" "),
+      ).toContain("USING INDEX event_model_usage_history");
+      const scope =
+        "project_id = ? AND type = 'model.turn' AND json_type(payload, '$.error') = 'text'";
+      const time = "unixepoch(ts, 'subsec')";
+      for (const [bounds, sort, values] of [
+        [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end]],
+        [`${time} = ? AND seq < ?`, "seq DESC", [start, 15]],
+        [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end - 1]],
+      ] as const) {
+        const details = plan(
+          `SELECT id FROM event WHERE ${scope} AND ${bounds} ORDER BY ${sort} LIMIT ?`,
+          s.projectId,
+          ...values,
+          3,
+        ).join(" ");
+        expect(details).toContain("USING INDEX event_model_error_history");
+        expect(details).not.toContain("TEMP B-TREE");
+      }
+    } finally {
+      await s.engine.close();
+    }
+  });
+});

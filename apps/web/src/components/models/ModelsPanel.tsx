@@ -16,6 +16,7 @@ import { CoordinatorMode, ProviderAdapters } from "./CoordinatorMode";
 import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
 import { Usage } from "./Usage";
+import { UsageHistory } from "./UsageHistory";
 
 interface ModelData extends CatalogSettings {
   groups: ModelGroup[];
@@ -31,6 +32,7 @@ export function ModelsPanel({
   revision: number;
   usage: ReadonlyMap<string, ModelUsage>;
 }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [data, setData] = useState<ModelData | null>(null);
   const [error, setError] = useState("");
   const [assignmentSettings, setAssignmentSettings] = useState<AssignmentSettings | null>(null);
@@ -199,6 +201,14 @@ export function ModelsPanel({
         </>
       )}
       <Usage models={usage} />
+      <button
+        type="button"
+        aria-expanded={historyOpen}
+        onClick={() => setHistoryOpen(!historyOpen)}
+      >
+        {historyOpen ? "Hide usage history" : "Show usage history"}
+      </button>
+      {historyOpen && <UsageHistory api={api} />}
     </>
   );
 }

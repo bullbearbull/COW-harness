@@ -1,9 +1,10 @@
 import { useCallback, useState } from "react";
-import type { BoardClient, BoardIssue, BoardStatus, BoardTeam, Cursor } from "../api/board";
+import type { BoardClient, BoardIssue, BoardTeam, Cursor } from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { IssueDetail } from "./IssueDetail";
+import { compareStatuses, TeamStatusEditor } from "./TeamStatusEditor";
 
 interface BoardProps {
   api: BoardClient;
@@ -99,6 +100,7 @@ function IssueBoard({
     [api],
   );
   const teams = useBoardPages(loadTeams, revisionFor("teams"), { all: true });
+  const selectedTeam = teams.data?.rows.find(({ id }) => id === filters.team);
 
   return (
     <section aria-label="Issues">
@@ -145,6 +147,15 @@ function IssueBoard({
         </fieldset>
       </div>
       <BoardReadStatus read={teams} label="teams" />
+      {selectedTeam && (
+        <TeamStatusEditor
+          key={selectedTeam.id}
+          team={selectedTeam}
+          api={api}
+          loading={teams.loading}
+          refresh={teams.reload}
+        />
+      )}
       <IssueResults
         key={JSON.stringify(filters)}
         api={api}
@@ -255,10 +266,6 @@ function IssueResults({
   );
 }
 
-function compareStatuses(first: BoardStatus, second: BoardStatus) {
-  return first.position - second.position || first.id.localeCompare(second.id);
-}
-
 function IssueList({ issues, onIssue }: { issues: BoardIssue[]; onIssue: (id: string) => void }) {
   return (
     <ul className="board-issues">
@@ -286,7 +293,7 @@ function Inbox({
     (cursor: string | undefined, signal: AbortSignal) => api.listInbox(cursor, signal),
     [api],
   );
-  const inbox = useBoardPages(load, revisionFor("inbox"));
+  const inbox = useBoardPages(load, revisionFor("inbox"), { restartOnInvalidCursor: true });
 
   return (
     <section aria-label="Inbox">

@@ -140,6 +140,116 @@ async function error(response: Response, status: number, code: string, path: str
 }
 
 describe("board HTTP API", () => {
+  it("renames and reorders team statuses with durable before/after events and preserves issue status", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/teams/${s.team.id}/statuses`;
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const current = statuses.find(({ id }) => id === issue.statusId);
+    if (!current) throw new Error("missing issue status");
+    const changed = await written(
+      s,
+      `${path}/${current.id}`,
+      "PATCH",
+      200,
+      "issue.team_statuses_updated",
+      { name: "   Planned   " },
+    );
+    const renamed = { ...current, name: "Planned" };
+    expect(await changed.json()).toEqual({ status: renamed });
+    const precedingNames = s.engine.log.list().at(-1)?.line.payload;
+    expect(precedingNames).toMatchObject({
+      teamId: s.team.id,
+      before: expect.arrayContaining([
+        { id: current.id, name: current.name, position: current.position },
+      ]),
+      after: expect.arrayContaining([
+        { id: current.id, name: "Planned", position: current.position },
+      ]),
+    });
+
+    const latest = statuses.map((row) => (row.id === current.id ? renamed : row));
+    const ordered = latest.toReversed().map((row, position) => ({ ...row, position }));
+    const order = { statusIds: ordered.map(({ id }) => id) };
+    const result = await written(s, path, "PUT", 200, "issue.team_statuses_updated", order);
+    expect(await result.json()).toEqual({ statuses: ordered });
+    const snapshot = (rows: typeof statuses) =>
+      rows.map(({ id, name, position }) => ({ id, name, position }));
+    expect(s.engine.log.list().at(-1)?.line.payload).toEqual({
+      teamId: s.team.id,
+      before: snapshot(latest),
+      after: snapshot(ordered),
+    });
+    const teams = await checked(s.request, `/projects/${s.projectId}/teams`);
+    expect(await teams.json()).toMatchObject({ teams: [{ id: s.team.id, statuses: ordered }] });
+    expect(s.board.getIssue(issue.id)?.statusId).toBe(current.id);
+
+    // Retries that already match the durable state do not record a second change.
+    const count = s.engine.log.list().length;
+    await checked(s.request, path, "PUT", 200, order);
+    await checked(s.request, `${path}/${current.id}`, "PATCH", 200, { name: "Planned" });
+    expect(s.engine.log.list()).toHaveLength(count);
+  });
+
+  it("rejects duplicate names, invalid permutations and non-owner writes without changing settings", async () => {
+    const s = fixture();
+    const team = s.board.createTeam(
+      { projectId: s.projectId, key: "ALT", name: "Other team" },
+      s.meta,
+    );
+    const statuses = s.board.listStatuses(s.projectId, s.team.id);
+    const ids = statuses.map(({ id }) => id);
+    const other = s.board.listStatuses(s.projectId, team.id)[0]?.id;
+    const current = statuses[0];
+    const duplicate = statuses[1];
+    if (!other || !current || !duplicate) throw new Error("missing statuses");
+    const path = `/teams/${s.team.id}/statuses`;
+    const rename = `${path}/${current.id}`;
+    const before = s.engine.log.list().length;
+    await error(
+      await s.request(rename, "PATCH", { name: `   ${duplicate.name}   ` }),
+      409,
+      "conflict",
+      rename,
+    );
+    await error(
+      await s.request(rename, "PATCH", { name: "Name", type: "started" }),
+      400,
+      "invalid_input",
+      rename,
+    );
+    await error(await s.request(rename, "PATCH", { name: "  " }), 400, "invalid_input", rename);
+    const foreign = `${path}/${encodeURIComponent(other)}`;
+    await error(await s.request(foreign, "PATCH", { name: "Name" }), 404, "not_found", foreign);
+    for (const statusIds of [
+      ids.slice(1),
+      [duplicate.id, ...ids.slice(1)],
+      [other, ...ids.slice(1)],
+    ])
+      await error(await s.request(path, "PUT", { statusIds }), 400, "invalid_input", path);
+    await error(
+      await s.request(rename, "PATCH", { name: "Unowned" }, s.visitorToken),
+      403,
+      "forbidden",
+      rename,
+    );
+    await error(
+      await s.request(path, "PUT", { statusIds: ids }, s.visitorToken),
+      403,
+      "forbidden",
+      path,
+    );
+    const foreignPath = `/teams/${s.otherTeam.id}/statuses`;
+    await error(
+      await s.request(foreignPath, "PUT", { statusIds: ids }),
+      403,
+      "forbidden",
+      foreignPath,
+    );
+    expect(s.board.listStatuses(s.projectId, s.team.id)).toEqual(statuses);
+    expect(s.engine.log.list()).toHaveLength(before);
+  });
+
   it("lists and creates teams and their labels with exactly one principal event for each write", async () => {
     const s = fixture();
     const project = `/projects/${s.projectId}`;
@@ -250,6 +360,32 @@ describe("board HTTP API", () => {
     const target = s.board.statusOfType(s.projectId, "unstarted", other.id);
     expect(await moved.json()).toMatchObject({
       issue: { teamId: other.id, statusId: target?.id, key: issue.key },
+    });
+  });
+
+  it("keeps the seeded type match when moving to a reordered team", async () => {
+    const s = fixture();
+    const before = s.issue({ statusId: "canceled" });
+    const other = s.board.createTeam(
+      { projectId: s.projectId, key: "TARGET", name: "Target team" },
+      s.meta,
+    );
+    const path = `/teams/${other.id}/statuses`;
+    const order = s.board
+      .listStatuses(s.projectId, other.id)
+      .toReversed()
+      .map(({ id }) => id);
+    const reordered = await written(s, path, "PUT", 200, "issue.team_statuses_updated", {
+      statusIds: order,
+    });
+    const { statuses } = (await reordered.json()) as { statuses: { id: string }[] };
+    expect(statuses.map(({ id }) => id)).toEqual(order);
+    expect(statuses[0]?.id).toBe(`${other.id}:duplicate`);
+    const moved = await written(s, `/issues/${before.id}`, "PATCH", 200, "issue.updated", {
+      teamId: other.id,
+    });
+    expect(await moved.json()).toMatchObject({
+      issue: { id: before.id, teamId: other.id, statusId: `${other.id}:canceled` },
     });
   });
 
@@ -460,6 +596,125 @@ describe("board HTTP API", () => {
     expect((await (await checked(s.request, path)).json()).items).toMatchObject([
       { kind: "mention" },
     ]);
+  });
+
+  it("reads only bounded source pages and preserves exhaustive Inbox ordering", async () => {
+    const s = fixture();
+    const issue = s.issue();
+    const thread = s.board.createThread({
+      projectId: s.projectId,
+      title: "Inbox review",
+      goal: "Review all three sources.",
+      orchestratorId: s.engine.system.id,
+      openEventId: s.engine.ids.next("evt"),
+    });
+    const expected: { createdAt: string; kind: string; id: string }[] = [];
+    for (let i = 0; i < 212; i++) {
+      // Groups share a timestamp across kinds and IDs; exercise all tiebreakers.
+      if (i % 4 === 0) s.clock.advance(1_000);
+      const comment = s.board.addComment({ issueId: issue.id, body: "Review this entry." }, s.meta);
+      const [mention] = s.board.recordMentions(issue.id, comment.id, [s.ownerId], s.meta);
+      if (mention === undefined) throw new Error("missing mention fixture");
+      expected.push({ createdAt: mention.createdAt, kind: "mention", id: mention.id });
+      const card = s.board.createDecision({
+        id: s.engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId: issue.id,
+        request: {
+          question: "Continue?",
+          options: [
+            { label: "Yes", consequence: "Continue." },
+            { label: "No", consequence: "Pause." },
+          ],
+          recommended: 0,
+        },
+        requestEventId: s.engine.ids.next("evt"),
+      });
+      expected.push({ createdAt: card.createdAt, kind: "decision", id: card.id });
+      const session = s.newSession(issue.id, comment.id);
+      const elicitationAt = s.clock.iso();
+      if (i % 2 === 0) {
+        s.board.addActivity({
+          sessionId: session.id,
+          authorId: s.workerId,
+          type: "elicitation",
+          body: "Choose a format.",
+        });
+      }
+      if (i === 0) s.clock.advance(500);
+      s.board.setSessionState(session.id, "awaitingInput", {
+        ...s.meta,
+        projectId: s.projectId,
+      });
+      expected.push({
+        createdAt: i % 2 === 0 ? elicitationAt : s.clock.iso(),
+        kind: "blocked_session",
+        id: session.id,
+      });
+    }
+    expected.sort(
+      (a, b) =>
+        b.createdAt.localeCompare(a.createdAt) ||
+        b.kind.localeCompare(a.kind) ||
+        b.id.localeCompare(a.id),
+    );
+    const mentions = vi.spyOn(s.board, "pageInboxMentions");
+    const decisions = vi.spyOn(s.board, "pageInboxDecisions");
+    const sessions = vi.spyOn(s.board, "pageInboxWaitingSessions");
+    const legacy = vi.spyOn(s.board, "listInboxMentions");
+    const issueReads = vi.spyOn(s.board, "getIssue");
+    const threadReads = vi.spyOn(s.board, "getThread");
+    const evidenceReads = vi.spyOn(s.board, "latestInboxElicitation");
+    const path = `/projects/${s.projectId}/inbox?view=all`;
+
+    await checked(s.request, `${path}&cursor=not-an-inbox-cursor`, "GET", 400);
+    for (const read of [
+      mentions,
+      decisions,
+      sessions,
+      legacy,
+      issueReads,
+      threadReads,
+      evidenceReads,
+    ]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+    const first = await (await checked(s.request, `${path}&limit=7`)).json();
+    expect(first.items).toHaveLength(7);
+    for (const source of [mentions, decisions, sessions]) {
+      expect(source).toHaveBeenCalledTimes(1);
+      expect(source.mock.results[0]?.value).toHaveLength(8);
+    }
+    expect(issueReads).toHaveBeenCalledTimes(7);
+    expect(threadReads).toHaveBeenCalledTimes(
+      first.items.filter((row: { kind: string }) => row.kind === "decision").length,
+    );
+    expect(evidenceReads).toHaveBeenCalledTimes(
+      first.items.filter((row: { kind: string }) => row.kind === "blocked_session").length,
+    );
+    expect(legacy).not.toHaveBeenCalled();
+
+    type Key = (typeof expected)[number];
+    const rows: Key[] = first.items;
+    const cursors = new Set<string>();
+    let cursor: string | null = first.nextCursor;
+    while (cursor !== null) {
+      expect(cursors.has(cursor)).toBe(false);
+      cursors.add(cursor);
+      const page = await (
+        await checked(s.request, `${path}&limit=31&cursor=${encodeURIComponent(cursor)}`)
+      ).json();
+      expect(page.items.length).toBeLessThanOrEqual(31);
+      rows.push(...page.items);
+      cursor = page.nextCursor;
+      expect(rows.length).toBeLessThanOrEqual(expected.length);
+    }
+    expect(rows.map(({ createdAt, kind, id }) => ({ createdAt, kind, id }))).toEqual(expected);
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(expected.length);
+    for (const source of [mentions, decisions, sessions]) {
+      expect(source).toHaveBeenCalledTimes(cursors.size + 1);
+      for (const result of source.mock.results) expect(result.value.length).toBeLessThanOrEqual(32);
+    }
   });
 
   it("opens and reuses Worker sessions when the issue delegate actually changes", async () => {

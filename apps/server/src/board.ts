@@ -34,8 +34,9 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { BoardData, defaultTeamId } from "./board/data.js";
+import { BoardData, DEFAULT_STATUSES, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
+import { afterInboxBoundary, type InboxPageQuery } from "./board/inbox.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
 import { idempotencyDigest } from "./db/audit.js";
@@ -390,12 +391,19 @@ export class Board extends BoardData {
       .all();
   }
 
-  /** The first status of a type, by position (05 §5 moves issues by type). */
+  /** Prefer the seeded default of a type; display order does not pick automatic destinations. */
   statusOfType(
     projectId: string,
     type: string,
     teamId = defaultTeamId(projectId),
   ): StatusRow | undefined {
+    const seed = DEFAULT_STATUSES.find((status) => status.type === type);
+    const preferred =
+      seed === undefined
+        ? undefined
+        : teamId === defaultTeamId(projectId)
+          ? seed.id
+          : `${teamId}:${seed.id}`;
     return this.#db
       .select()
       .from(t.status)
@@ -406,7 +414,12 @@ export class Board extends BoardData {
           eq(t.status.teamId, teamId),
         ),
       )
-      .orderBy(asc(t.status.position))
+      .orderBy(
+        ...(preferred === undefined
+          ? []
+          : [sql`CASE WHEN ${t.status.id} = ${preferred} THEN 0 ELSE 1 END`]),
+        asc(t.status.id),
+      )
       .get();
   }
 
@@ -1712,21 +1725,84 @@ export class Board extends BoardData {
       .all();
   }
 
-  listOpenInboxDecisions(projectId: string) {
+  pageInboxMentions(projectId: string, actorId: string, query: InboxPageQuery) {
     return this.#db
-      .select({ card: t.decision, thread: t.thread })
-      .from(t.decision)
-      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
-      .where(and(eq(t.thread.projectId, projectId), eq(t.decision.status, "open")))
+      .select({
+        id: t.mention.id,
+        issueId: t.mention.issueId,
+        commentId: t.mention.commentId,
+        createdAt: t.mention.createdAt,
+      })
+      .from(t.mention)
+      .innerJoin(t.issue, eq(t.issue.id, t.mention.issueId))
+      .where(
+        and(
+          eq(t.issue.projectId, projectId),
+          eq(t.mention.actorId, actorId),
+          afterInboxBoundary("mention", t.mention.createdAt, t.mention.id, query.boundary),
+        ),
+      )
+      .orderBy(desc(t.mention.createdAt), desc(t.mention.id))
+      .limit(query.take)
       .all();
   }
 
-  listWaitingInboxSessions(projectId: string) {
+  pageInboxDecisions(projectId: string, query: InboxPageQuery) {
     return this.#db
-      .select({ session: t.agentSession, issue: t.issue })
+      .select({
+        id: t.decision.id,
+        issueId: t.decision.issueId,
+        threadId: t.decision.threadId,
+        createdAt: t.decision.createdAt,
+      })
+      .from(t.decision)
+      .innerJoin(t.thread, eq(t.thread.id, t.decision.threadId))
+      .where(
+        and(
+          eq(t.thread.projectId, projectId),
+          eq(t.decision.status, "open"),
+          afterInboxBoundary("decision", t.decision.createdAt, t.decision.id, query.boundary),
+        ),
+      )
+      .orderBy(desc(t.decision.createdAt), desc(t.decision.id))
+      .limit(query.take)
+      .all();
+  }
+
+  pageInboxWaitingSessions(projectId: string, query: InboxPageQuery) {
+    // Match the v1 cursor: use the most recent non-ephemeral elicitation time
+    // or the session timestamp when no such record exists. Don't read its body.
+    const latest = this.#db
+      .select({ createdAt: t.agentActivity.createdAt })
+      .from(t.agentActivity)
+      .where(
+        and(
+          eq(t.agentActivity.sessionId, t.agentSession.id),
+          eq(t.agentActivity.type, "elicitation"),
+          eq(t.agentActivity.ephemeral, false),
+        ),
+      )
+      .orderBy(desc(t.agentActivity.createdAt), desc(t.agentActivity.id))
+      .limit(1);
+
+    const waiting = this.#db
+      .select({
+        id: t.agentSession.id,
+        issueId: t.agentSession.issueId,
+        createdAt: sql<string>`coalesce((${latest}), ${t.agentSession.updatedAt})`.as(
+          "inbox_created_at",
+        ),
+      })
       .from(t.agentSession)
       .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
       .where(and(eq(t.issue.projectId, projectId), eq(t.agentSession.state, "awaitingInput")))
+      .as("inbox_waiting");
+    return this.#db
+      .select()
+      .from(waiting)
+      .where(afterInboxBoundary("blocked_session", waiting.createdAt, waiting.id, query.boundary))
+      .orderBy(desc(waiting.createdAt), desc(waiting.id))
+      .limit(query.take)
       .all();
   }
 
