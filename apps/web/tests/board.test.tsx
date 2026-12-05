@@ -1,5 +1,5 @@
 import { type DiffLineComment, EventLogLine } from "@cow-harness/protocol";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -15,6 +15,7 @@ import { ApiClient } from "../src/api/client";
 import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
+import { WorkspaceDecisionCard } from "../src/components/MergeDecisionCard";
 import { ReviewDiff, useReviewLineComments } from "../src/components/ReviewDiff";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
@@ -1472,6 +1473,81 @@ describe("merge review from an issue", () => {
     }
     expect(await within(panel).findByText(/Read the review again/)).toBeTruthy();
     expect(answerRequests(server)).toEqual([]);
+  });
+
+  it("blocks approval before a scheduled revision refresh starts and permits retry when ready", async () => {
+    const server = fakeBoardServer();
+    server.configureMergeDecision();
+    const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token }, server.fetchImpl);
+    const decision: DecisionView = {
+      ...DECISION,
+      request: {
+        ...DECISION.request,
+        options: [
+          { label: "Merge", consequence: "Approve this pinned revision.", executes: true },
+          { label: "Wait", consequence: "Do not merge now." },
+        ],
+        action: {
+          type: "pr.merge",
+          repo: "owner/example",
+          pr: 1,
+          headSha: approvedHead,
+          method: "squash",
+        },
+      },
+    };
+    const card = (revision: number) => (
+      <WorkspaceDecisionCard
+        api={api}
+        decision={decision}
+        threadId={THREAD}
+        onAccepted={() => {}}
+        stale={false}
+        revision={revision}
+      />
+    );
+    const { rerender } = render(card(0));
+    fireEvent.click(screen.getByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    await within(panel).findByRole("heading", { name: "Changed files" });
+    const merge = button(panel, "Merge");
+    expect(merge.disabled).toBe(false);
+    const preflight = deferred();
+    const nextComments = deferred();
+    const commentReads = () =>
+      server.requests().filter((path) => path === `/api/decisions/${CARD}/merge-review/comments`)
+        .length;
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      server.holdNextReview(preflight.promise);
+      fireEvent.click(merge);
+      server.holdNextComments(nextComments.promise);
+      rerender(card(1));
+      expect(commentReads()).toBe(1);
+      await act(async () => preflight.resolve());
+
+      // Still in the coalescing window: no new read has actually started yet.
+      expect(commentReads()).toBe(1);
+      expect(answerRequests(server)).toEqual([]);
+      expect(merge.disabled).toBe(true);
+      expect(
+        within(panel).getByText("The diff comments could not be verified. No answer was sent."),
+      ).toBeTruthy();
+
+      await act(async () => vi.runOnlyPendingTimersAsync());
+      expect(commentReads()).toBe(2);
+      expect(merge.disabled).toBe(true);
+      await act(async () => nextComments.resolve());
+      expect(merge.disabled).toBe(false);
+
+      await act(async () => fireEvent.click(merge));
+      expect(answerRequests(server)).toHaveLength(1);
+    } finally {
+      preflight.resolve();
+      nextComments.resolve();
+      vi.useRealTimers();
+    }
   });
 
   it.each(["loading", "failed", "ready"] as const)(
