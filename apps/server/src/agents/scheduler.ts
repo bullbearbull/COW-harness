@@ -275,10 +275,11 @@ export class Router {
   /** The notification is only a hint; duplicate delivery cannot create a wake. */
   route({ line }: StoredEvent): void {
     if (
-      line.type === "thread.status_changed" &&
       line.thread !== null &&
-      line.payload.action === "reopen" &&
-      line.payload.after === "working"
+      (line.type === "thread.wake_retry_requested" ||
+        (line.type === "thread.status_changed" &&
+          line.payload.action === "reopen" &&
+          line.payload.after === "working"))
     ) {
       const reopened = this.board.getThread(line.thread);
       if (reopened?.projectId === line.project && reopened.status === "working") {

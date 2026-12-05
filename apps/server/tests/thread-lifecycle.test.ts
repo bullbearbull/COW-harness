@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { createApi } from "../src/api/app.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine, type EngineOptions } from "../src/engine.js";
 import { effectKey } from "../src/repositories/tools.js";
+import { canonicalJson } from "../src/tools/runner.js";
 import { coordinatorCall, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const request = {
@@ -542,5 +544,235 @@ it("retains a pre-upgrade queued wake on a closed thread across restart until ex
     await f.engine.close();
     await reopened?.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])(
+  "retries only terminal persistence, with commit-before-error: %s",
+  async (commitFirst) => {
+    const f = await fixture();
+    try {
+      const { engine, thread } = f;
+      const card = engine.board.createDecision({
+        id: engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId: null,
+        request: { ...request, options: [...request.options] },
+        requestEventId: thread.openEventId,
+      });
+      const model = vi.spyOn(engine.connector, "run");
+      const realAppend = engine.log.append.bind(engine.log);
+      let terminalAttempts = 0;
+      vi.spyOn(engine.log, "append").mockImplementation((input) => {
+        if (input.type !== "decision.answer_processed") return realAppend(input);
+        // A direct transaction calls the original append once, rather than
+        // counting its internal recursive write as another attempt.
+        const persist = () => engine.log.transaction(() => realAppend(input));
+        if (++terminalAttempts !== 1) return persist();
+        if (commitFirst) persist();
+        throw new Error("Fixture transient terminal write failure");
+      });
+      const answer = engine.answerDecision(card.id, f.ownerId, 0);
+      await engine.idle();
+      expect(model).toHaveBeenCalledTimes(1);
+      expect(terminalAttempts).toBe(commitFirst ? 1 : 2);
+      expect(
+        engine.log
+          .list({ types: ["decision.answer_started", "decision.answer_processed"] })
+          .map(({ line }) => [line.type, line.causedBy]),
+      ).toEqual([
+        ["decision.answer_started", answer.id],
+        ["decision.answer_processed", answer.id],
+      ]);
+      expect((await f.lifecycle("complete")).status).toBe(200);
+    } finally {
+      await f.engine.close();
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it("retains the start fence for boot recovery if terminal persistence remains unavailable", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread } = f;
+    const card = engine.board.createDecision({
+      id: engine.ids.next("dec"),
+      threadId: thread.id,
+      issueId: null,
+      request: { ...request, options: [...request.options] },
+      requestEventId: thread.openEventId,
+    });
+    const model = vi.spyOn(engine.connector, "run");
+    const realAppend = engine.log.append.bind(engine.log);
+    let terminalAttempts = 0;
+    vi.spyOn(engine.log, "append").mockImplementation((input) => {
+      if (input.type === "decision.answer_processed") {
+        terminalAttempts++;
+        throw new Error("Fixture unavailable terminal storage");
+      }
+      return realAppend(input);
+    });
+    const answer = engine.answerDecision(card.id, f.ownerId, 0);
+    await engine.idle();
+    expect(terminalAttempts).toBe(3);
+    expect(model).toHaveBeenCalledTimes(1);
+    expect(
+      engine.log.hasDecisionAnswerMarker(f.projectId, thread.id, answer.id, [
+        "decision.answer_started",
+      ]),
+    ).toBe(true);
+    expect(
+      engine.log.hasDecisionAnswerMarker(f.projectId, thread.id, answer.id, [
+        "decision.answer_processed",
+      ]),
+    ).toBe(false);
+    engine.scheduler.enqueue(thread.orchestratorId, answer.id, false);
+    await engine.idle();
+    expect(model).toHaveBeenCalledTimes(1);
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it("retries the queued lookup on a repeated reopen without re-executing a claimed wake", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread } = f;
+    const enqueue = vi.spyOn(engine.scheduler, "enqueue").mockImplementationOnce(() => undefined);
+    const trigger = engine.messages.post({
+      projectId: f.projectId,
+      threadId: thread.id,
+      from: f.toolCall.agent,
+      to: f.call.agent,
+      kind: "thread.note",
+      body: { text: "Accepted before an old completion." },
+      trust: "relay",
+    });
+    enqueue.mockRestore();
+    engine.board.setThreadStatus(thread.id, "done");
+    const lookup = vi.spyOn(WakeStore.prototype, "queuedForThread").mockImplementationOnce(() => {
+      throw new Error("Fixture transient queued lookup failure");
+    });
+    expect(await (await f.lifecycle("reopen")).json()).toMatchObject({
+      changed: true,
+      status: "working",
+    });
+    const wake = () =>
+      engine.database.db.select().from(agentWake).where(eq(agentWake.triggerId, trigger.id)).get();
+    expect(wake()).toMatchObject({ state: "queued", attempts: 0 });
+    expect(await (await f.lifecycle("reopen")).json()).toMatchObject({
+      changed: false,
+      status: "working",
+    });
+    await engine.idle();
+    expect(wake()).toMatchObject({ state: "done", attempts: 1 });
+    expect((await f.lifecycle("reopen")).status).toBe(200);
+    await engine.idle();
+    expect(wake()).toMatchObject({ state: "done", attempts: 1 });
+    expect(lookup).toHaveBeenCalledTimes(3);
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it("blocks on replacement-review notice only until the pending merge card is withdrawn", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread, call } = f;
+    const makeCard = (pr: number, reason: string) => {
+      const card = engine.board.createDecision({
+        id: engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId: null,
+        request: {
+          ...request,
+          options: [{ ...request.options[0], executes: true }, request.options[1]],
+          action: {
+            type: "pr.merge",
+            repo: "acme/app",
+            pr,
+            headSha: "a".repeat(40),
+            method: "squash",
+          },
+        },
+        requestEventId: thread.openEventId,
+      });
+      engine.board.answerDecision(card.id, 0, f.ownerId, "principal");
+      engine.board.recordExecution(
+        card.id,
+        { ok: false, outcome: "no_effect", detail: { reason } },
+        { projectId: f.projectId, threadId: thread.id, actor: call.agent, trust: "relay" },
+      );
+      return card;
+    };
+    const pending = makeCard(1, "replacement_review_pending");
+    makeCard(2, "confirmed_no_effect");
+    const blocked = await f.lifecycle("complete");
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ blockers: [{ kind: "merge", id: pending.id }] });
+    engine.log.transaction(() => {
+      engine.board.withdrawDecision(pending.id);
+      engine.messages.post({
+        projectId: f.projectId,
+        threadId: thread.id,
+        from: call.agent,
+        to: { kind: "human", id: f.ownerId },
+        kind: "thread.note",
+        body: { text: "A new review is needed for the replacement revision." },
+        trust: "relay",
+      });
+    });
+    expect((await f.lifecycle("complete")).status).toBe(200);
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it("replays only completed scoped issue receipts on a closed thread, without dispatch", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread, call } = f;
+    const create = { title: "Original receipt", idempotencyKey: "create" };
+    const created = await ok(f, call, "issue_save", create);
+    const update = { id: created.id, title: "Edited", idempotencyKey: "edit" };
+    const edited = await ok(f, call, "issue_save", update);
+    const waiting = { title: "Waiting receipt", description: "Fixture pending @worker" };
+    engine.board.saveIdempotent(
+      call.agent.id,
+      `tool.issue.create:${f.projectId}:${thread.id}`,
+      "waiting",
+      createHash("sha256").update(canonicalJson(waiting)).digest("hex"),
+      { boardPostId: created.id, data: created },
+    );
+    const other = await openThread(f, "Separate ownership.");
+    expect((await f.lifecycle("complete")).status).toBe(200);
+    expect(await ok(f, call, "issue_save", create)).toEqual(created);
+    expect(await ok(f, call, "issue_save", update)).toEqual(edited);
+    expect(
+      (await fails(f, call, "issue_save", { ...waiting, idempotencyKey: "waiting" })).code,
+    ).toBe("conflict");
+    expect((await fails(f, call, "issue_save", { title: "Fresh issue" })).code).toBe("conflict");
+    expect((await fails(f, call, "issue_save", { id: created.id, title: "Fresh edit" })).code).toBe(
+      "conflict",
+    );
+    const replay = vi.spyOn(engine.board, "findIdempotent");
+    const forged = { ...call, threadId: other.thread.id };
+    expect((await fails(f, forged, "issue_save", create)).code).toBe("forbidden");
+    expect((await fails(f, forged, "issue_save", update)).code).toBe("forbidden");
+    expect(replay).not.toHaveBeenCalled();
+    expect(f.workers.started).toEqual([]);
+    expect(f.workers.prompted).toEqual([]);
+    expect(engine.board.listIssues(f.projectId)).toMatchObject([
+      { id: created.id, title: "Edited" },
+    ]);
+    expect(engine.log.list({ threadId: thread.id, types: ["thread.work_rejected"] })).toHaveLength(
+      3,
+    );
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
   }
 });

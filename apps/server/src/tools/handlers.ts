@@ -11,6 +11,7 @@ import {
   DecisionRequestShape,
   GitSha,
   type GuardedAction,
+  isClosedThread,
   MessageKind,
   RoleId,
   type RoleListResult,
@@ -40,6 +41,7 @@ import {
   observedMerge,
   RECONCILIATION_REQUIRED,
   replacementReview,
+  replacementReviewPending,
 } from "../merge-review.js";
 import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
@@ -69,6 +71,7 @@ import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
 import { maskValue } from "./redact.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
+import { requireOwnedIssue, requireOwnedThread } from "./thread-ownership.js";
 import {
   assertStoredWorkerModel,
   prepareWorkerCall,
@@ -147,10 +150,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
   /** 02 §3. An Orchestrator works only in its own thread. */
   function ownThread(call: ToolCall): ThreadRow {
-    if (call.threadId === null) throw new ToolFailure("forbidden", "This tool needs a thread.");
-    const thread = threadInProject(call.threadId, call);
-    if (thread.orchestratorId !== call.agent.id)
-      throw new ToolFailure("forbidden", "The Orchestrator does not own this thread.");
+    const thread = requireOwnedThread(board, call);
     board.requireOpenThread(thread, meta(call), "wake");
     return thread;
   }
@@ -162,14 +162,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   function ownIssue(issueId: string, call: ToolCall): IssueRow {
-    const row = issueInProject(issueId, call);
-    if (row.threadId !== call.threadId) {
-      throw new ToolFailure(
-        "forbidden",
-        "An Orchestrator can only change its own thread's issues.",
-      );
-    }
-    return row;
+    return requireOwnedIssue(board, issueId, call);
   }
 
   function ownSession(sessionId: string, call: ToolCall) {
@@ -197,17 +190,6 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
   }
 
-  function replacementReviewPending(card: DecisionRow) {
-    const detail = card.execution?.detail;
-    return (
-      card.execution?.outcome === "no_effect" &&
-      typeof detail === "object" &&
-      detail !== null &&
-      "reason" in detail &&
-      detail.reason === "replacement_review_pending"
-    );
-  }
-
   function closeReplacedMerge(
     call: ToolCall,
     thread: ThreadRow,
@@ -225,7 +207,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (
         current.status !== "answered" ||
         current.executedAt !== null ||
-        !replacementReviewPending(current) ||
+        !replacementReviewPending(current.execution) ||
         mergeNeedsReconciliation(
           current.execution,
           board.getExternal(effectKey("decision", card.id))?.result === null,
@@ -541,18 +523,20 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     },
 
     issue_save: async (input, call) => {
-      const thread = ownThread(call);
+      const thread = requireOwnedThread(board, call);
       const row = project(call);
-      if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
-        throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
-      }
-      if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
-        throw notFound(`Person ${input.assigneeId}`);
-      }
-      if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
-        throw notFound(`Worker ${input.delegateId}`);
-      }
-      if (input.parentId !== undefined) issueInProject(input.parentId, call);
+      const validateReferences = () => {
+        if (input.statusId !== undefined && board.getStatus(row.id, input.statusId) === undefined) {
+          throw new ToolFailure("invalid_input", `Status ${input.statusId} does not exist.`);
+        }
+        if (input.assigneeId !== undefined && board.getActor(input.assigneeId)?.kind !== "human") {
+          throw notFound(`Person ${input.assigneeId}`);
+        }
+        if (input.delegateId !== undefined && board.getActor(input.delegateId)?.kind !== "worker") {
+          throw notFound(`Worker ${input.delegateId}`);
+        }
+        if (input.parentId !== undefined) issueInProject(input.parentId, call);
+      };
 
       if (input.id === undefined) {
         const changeMeta = meta(call);
@@ -564,6 +548,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             scope: `tool.issue.create:${row.id}:${thread.id}`,
             key: idempotencyKey,
             input: payload,
+            writeGate: {
+              permitted: () => {
+                if (isClosedThread(thread.status)) return false;
+                validateReferences();
+                return true;
+              },
+              reject: () => {
+                board.recordClosedThreadRejection(thread, changeMeta, "wake");
+                throw new ToolFailure("conflict", "Reopen this thread before sending new work.");
+              },
+            },
             replayLegacy: (data) => {
               const created = typeof data.id === "string" ? board.getIssue(data.id) : undefined;
               return created?.projectId === row.id && created.threadId === thread.id;
@@ -606,6 +601,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         );
       }
 
+      board.requireOpenThread(thread, meta(call), "wake");
+      validateReferences();
       const existing = ownIssue(input.id, call);
       if (input.parentId === existing.id) {
         throw new ToolFailure("invalid_input", "An issue cannot be its own parent.");
@@ -733,7 +730,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             card.execution?.outcome === "result_unknown" ||
             (action?.type === "pr.merge" &&
               (mergeNeedsReconciliation(card.execution, false) ||
-                replacementReviewPending(card))) ||
+                replacementReviewPending(card.execution))) ||
             board.getExternal(effectKey("decision", card.id)) !== undefined)
         ) {
           throw new ToolFailure(
@@ -816,7 +813,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const priorReconciliation = reconcileIfNeeded(card);
       if (priorReconciliation !== undefined) return priorReconciliation;
       requireUnclaimed();
-      if (action.type === "pr.merge" && replacementReviewPending(card))
+      if (action.type === "pr.merge" && replacementReviewPending(card.execution))
         return finishReplacementReview(call, thread, card, action);
       const live = await hostCall(() => readLive(deps, action));
       const fresh = ownDecision(card.id, call);
@@ -829,7 +826,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const freshReconciliation = reconcileIfNeeded(fresh);
       if (freshReconciliation !== undefined) return freshReconciliation;
       requireUnclaimed();
-      if (action.type === "pr.merge" && replacementReviewPending(fresh))
+      if (action.type === "pr.merge" && replacementReviewPending(fresh.execution))
         return finishReplacementReview(call, thread, fresh, action);
       const check = checkDecisionExecute(decisionRecord(fresh), live, allowed);
       if (!check.ok) {

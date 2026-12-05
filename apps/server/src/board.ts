@@ -44,6 +44,7 @@ import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { replacementReviewPending } from "./merge-review.js";
 import { effectKey } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
@@ -493,8 +494,14 @@ export class Board extends BoardData {
       const thread = this.getThread(id);
       if (thread === undefined) throw new ToolFailure("not_found", "The thread was not found.");
       const status = action === "complete" ? "done" : action === "hide" ? "hidden" : "working";
-      if (thread.status === status) return { status, accepted: true, changed: false, blockers: [] };
       const auditMeta = { ...meta, threadId: thread.id };
+      if (thread.status === status) {
+        // An earlier reopen may have committed before the queued-wake lookup
+        // failed. A repeated request retries dispatch without changing state.
+        if (action === "reopen")
+          this.#event("thread.wake_retry_requested", thread.projectId, auditMeta, { threadId: id });
+        return { status, accepted: true, changed: false, blockers: [] };
+      }
       if (action !== "reopen") {
         const blockers = this.#threadBlockers(thread);
         if (blockers.length > 0) {
@@ -543,7 +550,7 @@ export class Board extends BoardData {
             card.chosen !== null &&
             request.data.options[card.chosen]?.executes === true &&
             card.executedAt === null &&
-            card.execution?.outcome !== "no_effect"))
+            (card.execution?.outcome !== "no_effect" || replacementReviewPending(card.execution))))
       ) {
         blockers.push({ kind: "merge", id: card.id });
       }
