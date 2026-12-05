@@ -582,8 +582,18 @@ export class Board extends BoardData {
           eq(t.event.type, "message.decision.answer"),
           eq(t.event.trust, "principal"),
           eq(t.decision.threadId, thread.id),
-          eq(t.decision.status, "answered"),
-          isNull(t.decision.executedAt),
+          or(
+            and(eq(t.decision.status, "answered"), isNull(t.decision.executedAt)),
+            // The answer has its own lifecycle even after the repository
+            // effect succeeds or the card is withdrawn during the move.
+            sql`EXISTS (
+              SELECT 1 FROM event AS started
+              WHERE started.project_id = ${t.event.projectId}
+                AND started.thread_id = ${t.event.threadId}
+                AND started.caused_by = ${t.event.id}
+                AND started.type = 'decision.answer_started'
+            )`,
+          ),
           sql`NOT EXISTS (
           SELECT 1 FROM event AS marker
           WHERE marker.project_id = ${t.event.projectId}

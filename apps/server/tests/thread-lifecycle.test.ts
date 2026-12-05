@@ -1,9 +1,15 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { WakeStore } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { agentWake } from "../src/db/schema.js";
+import { Engine, type EngineOptions } from "../src/engine.js";
 import { effectKey } from "../src/repositories/tools.js";
-import { coordinatorCall, fails, ok, openThread, setup } from "./helpers.js";
+import { coordinatorCall, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const request = {
   question: "Use the draft?",
@@ -16,8 +22,16 @@ const request = {
 const principal = "fixture-owner-token";
 const stranger = "fixture-stranger-token";
 
-async function fixture() {
-  const s = setup();
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function fixture(options?: Partial<EngineOptions>) {
+  const s = setup(options);
   const { engine } = s;
   const opened = await openThread(s);
   const { thread, chat } = opened;
@@ -333,5 +347,200 @@ it("streams the committed lifecycle audit event to the owner's project", async (
   } finally {
     await reader?.cancel();
     f.engine.close();
+  }
+});
+
+it.each([false, true])(
+  "settles a failed live principal answer once, with unresolved merge claim: %s",
+  async (unresolved) => {
+    const f = await fixture();
+    try {
+      const { engine, thread, call } = f;
+      const card = engine.board.createDecision({
+        id: engine.ids.next("dec"),
+        threadId: thread.id,
+        issueId: null,
+        request: unresolved
+          ? {
+              ...request,
+              options: [{ ...request.options[0], executes: true }, request.options[1]],
+              action: {
+                type: "pr.merge",
+                repo: "acme/app",
+                pr: 1,
+                headSha: "a".repeat(40),
+                method: "squash",
+              },
+            }
+          : { ...request, options: [...request.options] },
+        requestEventId: thread.openEventId,
+      });
+      const key = effectKey("decision", card.id);
+      const run = vi.spyOn(engine.connector, "run").mockImplementationOnce(async () => {
+        if (unresolved) engine.board.claimExternal(key, "fixture");
+        throw new Error("Fixture model failed");
+      });
+      const answer = engine.answerDecision(card.id, f.ownerId, 0);
+      await engine.idle();
+      const marks = engine.log.list({
+        threadId: thread.id,
+        types: ["decision.answer_started", "decision.answer_processed"],
+      });
+      expect(marks.map(({ line }) => [line.type, line.causedBy, line.payload.reason])).toEqual([
+        ["decision.answer_started", answer.id, undefined],
+        ["decision.answer_processed", answer.id, "failed"],
+      ]);
+      // Even a duplicate delivery of this exact answer cannot run the model again.
+      engine.scheduler.enqueue(call.agent.id, answer.id, false);
+      await engine.idle();
+      expect(run).toHaveBeenCalledTimes(1);
+      const result = await f.lifecycle("complete");
+      if (unresolved) {
+        expect(engine.board.getExternal(key)?.result).toBeNull();
+        expect(result.status).toBe(409);
+        expect(await result.json()).toMatchObject({ blockers: [{ kind: "merge", id: card.id }] });
+      } else {
+        expect(result.status).toBe(200);
+      }
+    } finally {
+      await f.engine.close();
+    }
+  },
+);
+
+it("blocks completion until the principal-answer model move settles after a successful effect", async () => {
+  const f = await fixture();
+  const finish = deferred();
+  try {
+    const { engine, thread, call } = f;
+    const card = engine.board.createDecision({
+      id: engine.ids.next("dec"),
+      threadId: thread.id,
+      issueId: null,
+      request: { ...request, options: [...request.options] },
+      requestEventId: thread.openEventId,
+    });
+    const entered = deferred();
+    const next = engine.connector.run.bind(engine.connector);
+    vi.spyOn(engine.connector, "run").mockImplementationOnce(async (input) => {
+      engine.board.recordExecution(
+        card.id,
+        { ok: true, detail: { fixture: true } },
+        { actor: call.agent, trust: "relay", projectId: f.projectId, threadId: thread.id },
+      );
+      entered.resolve();
+      await finish.promise;
+      return next(input);
+    });
+    const answer = engine.answerDecision(card.id, f.ownerId, 0);
+    await entered.promise;
+    expect(engine.board.getDecision(card.id)?.executedAt).not.toBeNull();
+    const result = await f.lifecycle("complete");
+    expect(result.status).toBe(409);
+    expect(await result.json()).toMatchObject({ blockers: [{ kind: "wake", id: answer.id }] });
+    finish.resolve();
+    await engine.idle();
+    expect((await f.lifecycle("complete")).status).toBe(200);
+  } finally {
+    finish.resolve();
+    await f.engine.close();
+  }
+});
+
+it("commits the rejection audit for each transactional Orchestrator tool", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread, call } = f;
+    expect((await f.lifecycle("complete")).status).toBe(200);
+    for (const [tool, input] of [
+      ["checklist_update", { title: "New list", steps: [{ text: "Review", state: "todo" }] }],
+      ["report", { outcome: "result", summary: "Completed work.", outputs: [] }],
+      ["decision_request", request],
+      ["decision_close", { decisionId: engine.ids.next("dec"), reason: "No longer needed." }],
+    ] as const) {
+      expect((await fails(f, call, tool, input)).code).toBe("conflict");
+    }
+    const audit = engine.log.list({ threadId: thread.id, types: ["thread.work_rejected"] });
+    expect(audit).toHaveLength(4);
+    expect(audit.map(({ line }) => line.payload)).toEqual(
+      Array.from({ length: 4 }, () => ({
+        operation: "wake",
+        status: "done",
+        reason: "thread_closed",
+      })),
+    );
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it("retains a pre-upgrade queued wake on a closed thread across restart until explicit reopening", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "thread-life-"));
+  const databasePath = join(directory, "engine.sqlite");
+  const quiet = scriptedModel([]);
+  const options = {
+    databasePath,
+    models: { fixture: { model: quiet.model } },
+    defaults: { coordinator: "fixture", orchestrator: "fixture" },
+  };
+  const f = await fixture(options);
+  let reopened: Engine | undefined;
+  try {
+    const { engine, thread } = f;
+    const watcher = vi.spyOn(engine.scheduler, "enqueue").mockImplementationOnce(() => undefined);
+    const trigger = engine.messages.post({
+      projectId: f.projectId,
+      threadId: thread.id,
+      from: f.toolCall.agent,
+      to: f.call.agent,
+      kind: "thread.note",
+      body: { text: "Accepted before the upgrade." },
+      trust: "relay",
+    });
+    watcher.mockRestore();
+    // Emulate the old application where completion did not inspect queued wakes.
+    engine.board.setThreadStatus(thread.id, "done");
+    const store = new WakeStore(engine.database.db, f.clock);
+    expect(store.start(thread.orchestratorId, trigger.id)).toBeUndefined();
+    expect(store.forTrigger(trigger.id)).toMatchObject([{ state: "queued", attempts: 0 }]);
+    await engine.close();
+    const legacy = new Database(databasePath);
+    try {
+      legacy.exec(`
+        ALTER TABLE thread DROP COLUMN hidden;
+        DROP INDEX event_model_usage_history;
+        DROP INDEX event_model_error_history;
+        DROP INDEX agent_activity_latest_elicitation;
+        PRAGMA user_version = 18;
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const next = new Engine({ ...options, repo: f.repo, clock: f.clock });
+    reopened = next;
+    await next.idle();
+    const read = () =>
+      next.database.db.select().from(agentWake).where(eq(agentWake.triggerId, trigger.id)).get();
+    expect(read()).toMatchObject({ state: "queued", attempts: 0 });
+    expect(next.log.list({ threadId: thread.id, types: ["thread.work_rejected"] })).toHaveLength(0);
+    const app = createApi(next, { tokens: [{ token: principal, personId: f.ownerId }] });
+    const result = await app.request(`/api/threads/${thread.id}/lifecycle`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${principal}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "reopen" }),
+    });
+    expect(result.status).toBe(200);
+    await next.idle();
+    expect(read()).toMatchObject({ state: "done", attempts: 1 });
+    expect(
+      next.log
+        .list({ threadId: thread.id, types: ["agent.wake_completed"] })
+        .filter(({ line }) => line.causedBy === trigger.id),
+    ).toHaveLength(1);
+  } finally {
+    await f.engine.close();
+    await reopened?.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });

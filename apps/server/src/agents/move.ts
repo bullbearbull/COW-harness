@@ -107,41 +107,49 @@ export async function runMove(
     trigger.line.type !== "message.decision.answer" || deps.models.isAvailable(assignment.model),
   );
   if (answer === false) return;
-  await deps.models.run({
-    role: layer,
-    ...assignment,
-    system: input.system,
-    prompt: input.prompt,
-    tools,
-    maxSteps: deps.maxSteps,
-    ...(signal === undefined ? {} : { signal }),
-    captureInput: true,
-    record: (entry, snapshot, captureFailed) => {
-      if (signal?.aborted) return;
-      deps.log.appendModelTurn(
-        {
-          projectId,
-          threadId,
-          actor,
-          trust: "relay",
-          payload: { role: layer, refs: input.refs, ...entry },
-          causedBy: triggerEventId,
-        },
-        snapshot,
-        captureFailed,
-      );
-    },
-  });
-  signal?.throwIfAborted();
-  if (answer !== undefined) {
-    deps.log.append({
-      projectId,
-      threadId,
-      actor,
-      trust: "relay",
-      type: "decision.answer_processed",
-      payload: { decisionId: answer },
-      causedBy: triggerEventId,
+  let succeeded = false;
+  try {
+    await deps.models.run({
+      role: layer,
+      ...assignment,
+      system: input.system,
+      prompt: input.prompt,
+      tools,
+      maxSteps: deps.maxSteps,
+      ...(signal === undefined ? {} : { signal }),
+      captureInput: true,
+      record: (entry, snapshot, captureFailed) => {
+        if (signal?.aborted) return;
+        deps.log.appendModelTurn(
+          {
+            projectId,
+            threadId,
+            actor,
+            trust: "relay",
+            payload: { role: layer, refs: input.refs, ...entry },
+            causedBy: triggerEventId,
+          },
+          snapshot,
+          captureFailed,
+        );
+      },
     });
+    signal?.throwIfAborted();
+    succeeded = true;
+  } finally {
+    // A live terminal failure must settle the answer without allowing its
+    // already-fenced model move to run again. An abort during engine shutdown
+    // is recovered by the durable started marker on the next boot.
+    if (answer !== undefined && !signal?.aborted) {
+      deps.log.append({
+        projectId,
+        threadId,
+        actor,
+        trust: "relay",
+        type: "decision.answer_processed",
+        payload: succeeded ? { decisionId: answer } : { decisionId: answer, reason: "failed" },
+        causedBy: triggerEventId,
+      });
+    }
   }
 }

@@ -498,9 +498,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       return { messageId: envelope.id };
     },
 
-    checklist_update: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
+    checklist_update: (input, call) => {
+      const thread = ownThread(call);
+      return log.transaction(() => {
         const envelope = messages.post({
           projectId: call.projectId,
           threadId: thread.id,
@@ -513,11 +513,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         });
         board.setChecklist(thread.id, { title: input.title, steps: input.steps });
         return { messageId: envelope.id };
-      }),
+      });
+    },
 
-    report: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
+    report: (input, call) => {
+      const thread = ownThread(call);
+      return log.transaction(() => {
         const row = project(call);
         const envelope = messages.post({
           projectId: row.id,
@@ -536,7 +537,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           input.outcome === "result" && !openCard ? "review_ready" : "blocked";
         board.setThreadStatus(thread.id, status);
         return { messageId: envelope.id };
-      }),
+      });
+    },
 
     issue_save: async (input, call) => {
       const thread = ownThread(call);
@@ -667,9 +669,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       );
     },
 
-    decision_request: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
+    decision_request: (input, call) => {
+      const thread = ownThread(call);
+      return log.transaction(() => {
         const { idempotencyKey: _key, ...request } = input;
         // 02 P6: an external message leaves the project, so its text is checked
         // before the person is asked to approve it.
@@ -712,11 +714,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         });
         settleThreadStatus(thread.id);
         return { decisionId };
-      }),
+      });
+    },
 
-    decision_close: (input, call) =>
-      log.transaction(() => {
-        const thread = ownThread(call);
+    decision_close: (input, call) => {
+      const thread = ownThread(call);
+      return log.transaction(() => {
         const card = ownDecision(input.decisionId, call);
         const action = decisionRecord(card).action;
         if (action?.type === "preserved_ref.discard")
@@ -751,7 +754,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         });
         settleThreadStatus(thread.id);
         return { messageId: envelope.id };
-      }),
+      });
+    },
 
     decision_execute: async (input, call) => {
       const thread = ownThread(call);
