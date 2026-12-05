@@ -1766,8 +1766,32 @@ it("inspects only an exact scoped checkpoint and applies it only on explicit cle
       }),
     ).rejects.toMatchObject({ error: { code: "conflict" } });
     expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    const equalRef = checkpointAlias(sessionId, 2);
+    git(repo, "update-ref", equalRef, first);
+    const equalCheckpoint = { ...input, head: first, reference: equalRef, slot: 2 };
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).resolves.toEqual({
+      base: first,
+      head: first,
+      summary: "",
+    });
+    await expect(client.applyWorkspaceCheckpoint(equalCheckpoint)).resolves.toEqual({
+      head: first,
+    });
+    const sameBundle = { issueId, sessionId, generation, branch, base: first, head: first };
+    await expect(client.exportBundle(sameBundle)).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await expect(client.importBundle(sameBundle, Buffer.from("fixture"))).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
     const untracked = path.join(work, "untracked-fixture.txt");
     await writeFile(untracked, "dirty fixture");
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await expect(client.applyWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
     await expect(client.applyWorkspaceCheckpoint(input)).rejects.toMatchObject({
       error: { code: "conflict" },
     });
@@ -1776,6 +1800,9 @@ it("inspects only an exact scoped checkpoint and applies it only on explicit cle
     await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
     await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
     await expect(ws.status(issueId, true)).resolves.toMatchObject({ head: second, clean: true });
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
     expect(git(repo, "rev-parse", reference)).toBe(second);
   } finally {
     await new Promise<void>((resolve) => {

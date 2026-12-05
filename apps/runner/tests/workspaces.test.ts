@@ -1,4 +1,15 @@
-import { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { gitCommit, gitDiff, gitLog, gitStatus, Workspaces } from "../src/index.js";
@@ -6,7 +17,7 @@ import { git, makeFixture, temp } from "./fixture.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, rename: vi.fn(fs.rename), rm: vi.fn(fs.rm) };
+  return { ...fs, open: vi.fn(fs.open), rename: vi.fn(fs.rename), rm: vi.fn(fs.rm) };
 });
 
 const sessionId = "ses_WorkspacesFixture";
@@ -245,6 +256,76 @@ it("retains guarded deletion evidence across partial deletion and a runner resta
   await expect(stat(issue)).rejects.toMatchObject({ code: "ENOENT" });
   await expect(stat(state)).rejects.toMatchObject({ code: "ENOENT" });
 });
+
+it("rejects linked issue directories before opening a legacy generation marker", async () => {
+  const { root } = await temp();
+  const ws = new Workspaces({ root });
+  const issueId = "iss_LinkedIssue";
+  const issues = path.join(root, "issues");
+  await mkdir(issues, { recursive: true });
+  // This inert fixture exercises the guard, not reading an outside file.
+  const fixture = path.join(root, "fixture-directory");
+  await mkdir(fixture);
+  await symlink(fixture, path.join(issues, issueId), "dir");
+  vi.mocked(open).mockClear();
+  await expect(ws.ensureRepo(issueId, "sha1")).rejects.toMatchObject({
+    error: { code: "conflict", message: "The workspace generation could not be verified." },
+  });
+  expect(
+    vi.mocked(open).mock.calls.some(([target]) => String(target).endsWith(".workspace-generation")),
+  ).toBe(false);
+});
+
+it.runIf(process.platform !== "win32")(
+  "syncs both generation files before publication and waits for directory syncs",
+  async () => {
+    const { ws, issueId, branch, first, repo } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const stateDir = path.join(root, ".runner-generations");
+    const state = path.join(stateDir, `${issueId}.json`);
+    const events: string[] = [];
+    vi.mocked(open).mockImplementation(async (name, flag, mode) => {
+      const fd = await real.open(name, flag, mode);
+      const sync = fd.sync.bind(fd);
+      if (String(name).startsWith(`${state}.`) && flag === "wx")
+        fd.sync = async () => {
+          await sync();
+          events.push("file");
+        };
+      if (
+        typeof flag === "number" &&
+        flag & constants.O_DIRECTORY &&
+        (name === stateDir || name === root)
+      )
+        fd.sync = async () => {
+          await sync();
+          events.push(name === root ? "root" : "directory");
+        };
+      return fd;
+    });
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      await real.rename(from, to);
+      if (to === state) events.push("rename");
+    });
+    try {
+      await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+      expect(events).toEqual([
+        "file",
+        "rename",
+        "directory",
+        "root",
+        "file",
+        "rename",
+        "directory",
+        "root",
+      ]);
+    } finally {
+      vi.mocked(open).mockImplementation(real.open);
+      vi.mocked(rename).mockImplementation(real.rename);
+    }
+  },
+);
 
 it("does not follow a linked generation state directory", async () => {
   const { ws, issueId, branch, first, repo } = await makeFixture();

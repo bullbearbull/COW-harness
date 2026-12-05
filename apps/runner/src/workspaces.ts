@@ -577,6 +577,9 @@ export class Workspaces {
       const state = await this.generationStatePath(issueId);
       const record = state === undefined ? undefined : await this.readGenerationFile(state);
       if (record !== undefined) return { record, source: "state" };
+      // A legacy marker is inside the issue directory, unlike the central record.
+      // Reject non-directories at every ancestor before opening the legacy file.
+      if (!(await this.checkedIssue(issueId))) return undefined;
       const legacy = await this.readGenerationFile(this.legacyGenerationMarker(issueId));
       return legacy === undefined ? undefined : { record: legacy, source: "legacy" };
     } catch {
@@ -594,11 +597,13 @@ export class Workspaces {
       pending = temporary;
       try {
         await file.writeFile(`${JSON.stringify(record)}\n`);
+        await file.sync();
       } finally {
         await file.close();
       }
       await rename(pending, target);
       pending = undefined;
+      await this.syncGenerationDirectories(target);
     } catch {
       throw new RunnerError("upstream", "The workspace generation could not be saved.");
     } finally {
@@ -809,25 +814,36 @@ export class Workspaces {
     return (await this.readPreparationSeal(issueId, sessionId))?.generation === null;
   }
 
-  private async syncPreparationSealDirectory(target: string) {
+  private async syncGenerationDirectories(target: string) {
     if (process.platform === "win32") return;
-    try {
-      for (const name of [path.dirname(target), this.root]) {
-        const directory = await open(
-          name,
-          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-        );
-        try {
-          await directory.sync();
-        } finally {
-          await directory.close();
-        }
+    // The runner root contains the generation-directory entry.
+    for (const name of [path.dirname(target), this.root]) {
+      const directory = await open(
+        name,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
       }
-      // The runner root contains the generation-directory entry. Every
-      // acknowledgement, including retries, must sync that parent as well.
+    }
+  }
+
+  private async syncPreparationSealDirectory(target: string) {
+    try {
+      await this.syncGenerationDirectories(target);
     } catch {
       throw new RunnerError("upstream", "The preparation seal could not be saved.");
     }
+  }
+
+  /** A successful seal response must also cover durable marker removal. */
+  async confirmPreparationRetirement(issueId: string, sessionId: string): Promise<void> {
+    const seal = await this.preparationSealPath(issueId, sessionId);
+    if (seal === undefined)
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
+    await this.syncPreparationSealDirectory(seal);
   }
 
   /** Caller has verified process absence and serializes all issue admissions. */
@@ -1283,6 +1299,10 @@ export class Workspaces {
     const target = this.issuePath(issueId);
     if (generation !== undefined) validateGeneration(generation);
     if (!(await this.checkedIssue(issueId))) {
+      // An ordinary removal is not an exact interrupted-preparation seal.
+      // Keep its orphan record available for scoped cancellation or sealing.
+      if ((await this.readGeneration(issueId))?.record.prepareComplete === false)
+        throw new RunnerError("conflict", "The previous workspace preparation must be reconciled.");
       await this.discardGeneration(issueId).catch(() => {});
       return "missing";
     }

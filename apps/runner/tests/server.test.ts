@@ -507,6 +507,38 @@ describe("runner HTTP service", () => {
     });
   });
 
+  it("preserves orphan pending evidence during guarded removal but repeats a genuinely missing result", async () => {
+    const f = await setup();
+    const { generation, path: work } = await prepare(f);
+    const scope = { issueId, sessionId, generation };
+    const marker = path.join(f.root, ".runner-generations", `${issueId}.json`);
+    const pending = `${JSON.stringify({
+      ...JSON.parse(await readFile(marker, "utf8")),
+      prepareComplete: false,
+    })}\n`;
+    await writeFile(marker, pending);
+    await rm(path.dirname(work), { recursive: true });
+    vi.spyOn(f.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(f.client.remove(issueId, generation, sessionId)).rejects.toMatchObject({
+        error: {
+          code: "conflict",
+          message: "The previous workspace preparation must be reconciled.",
+        },
+      });
+      expect(await readFile(marker, "utf8")).toBe(pending);
+      expect(await f.workspaces.isPreparationSealed(issueId, sessionId, generation)).toBe(false);
+    }
+    vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
+    await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(f.client.remove(issueId, generation, sessionId)).resolves.toEqual({
+        issueDirectoryMissing: true,
+      });
+    }
+  });
+
   it("transports recovery session and warns about skipped outside-workspace candidates", async () => {
     const fixture = await setup();
     const { generation } = await prepare(fixture);
@@ -2068,8 +2100,20 @@ it("retains completed preparations and seals only the exact pending generation",
   });
   expect(await readFile(marker, "utf8")).toContain(complete.generation);
   termination.mockResolvedValue({ state: "gone" });
+  const syncRetirement = f.workspaces.confirmPreparationRetirement.bind(f.workspaces);
+  const observeRetirement = vi.spyOn(f.workspaces, "confirmPreparationRetirement");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    observeRetirement.mockImplementationOnce(async () => {
+      await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
+    });
+    await expect(f.client.sealInterruptedPreparation(scope)).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+  }
+  observeRetirement.mockImplementation(syncRetirement);
   await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
-  await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+  expect(observeRetirement).toHaveBeenCalledTimes(3);
   await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   await expect(f.client.inspectInterruptedPreparation({ issueId, sessionId })).resolves.toEqual({
     state: "absent",
@@ -2078,6 +2122,7 @@ it("retains completed preparations and seals only the exact pending generation",
 
 it("does not create a workspace for a prepare upload already in flight when recovery seals it", async () => {
   const f = await setup();
+  vi.spyOn(f.tracker, "requireIdleWorkspaceForCancellation").mockResolvedValue(undefined);
   vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
   vi.spyOn(f.tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
   const scope = { issueId, sessionId };

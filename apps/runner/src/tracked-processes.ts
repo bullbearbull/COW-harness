@@ -475,10 +475,10 @@ export class TrackedProcessJournal {
     await this.checkDirectory(false);
   }
 
-  private async publishRecoveryHandoff() {
+  private async publishRecoveryHandoff(onPublished: () => void) {
     await this.checkedHandoffDirectory();
     const journal = await this.readCoverageFile(this.file, this.limit);
-    if (journal.bytes.toString("utf8") !== this.serialize(new Map(), new Map()))
+    if (journal.bytes.toString("utf8") !== this.serialize(new Map(), new Map(), undefined, false))
       throw new Error("The recovered journal is not the expected empty journal.");
     const record = JSON.stringify({
       version: 1,
@@ -498,6 +498,7 @@ export class TrackedProcessJournal {
         await fd.close();
       }
       await rename(staged, this.recoveryHandoff);
+      onPublished();
       await this.syncJournalDirectory();
     } catch (error) {
       await rm(staged, { force: true }).catch(() => {});
@@ -534,14 +535,23 @@ export class TrackedProcessJournal {
           typeof identity !== "string"
         )
           throw new Error("Invalid handoff.");
-        const expected = JSON.stringify({ version: 1, boot, namespace, entries: [] });
+        const offlineJournal = JSON.stringify({
+          version: 1,
+          boot,
+          namespace,
+          incompleteCoverage: true,
+          entries: [],
+        });
+        // Accept an existing receipt from the previous version, but bind it to
+        // the exact bytes, identity, boot and namespace just like current receipts.
+        const legacyJournal = JSON.stringify({ version: 1, boot, namespace, entries: [] });
         const verifyJournal = async () => {
           await this.requireRecoveryMarkerAbsent();
           const journal = await this.readCoverageFile(this.file, this.limit);
           if (
             journal.identity !== identity ||
             sha256(journal.bytes) !== hash ||
-            journal.bytes.toString("utf8") !== expected ||
+            ![offlineJournal, legacyJournal].includes(journal.bytes.toString("utf8")) ||
             !(await canRecoverBundleCoverage(this.root, true))
           )
             throw new Error("Stale or unsafe handoff.");
@@ -586,6 +596,8 @@ export class TrackedProcessJournal {
         );
     };
     this.recoveryBlocked = true;
+    let publishedNewHandoff = false;
+    let removedMarker = false;
     try {
       await this.checkDirectory(true);
       await this.checkedHandoffDirectory();
@@ -598,22 +610,32 @@ export class TrackedProcessJournal {
           throw new RunnerError("conflict", "Process coverage recovery lost verification.");
         await requireBundleRecoverySafe();
         this.needsArchive = true;
-        this.restoredCoverage = true;
+        // Offline proof is not complete coverage. Even with the receipt gone,
+        // preflight must distinguish this journal from a finished normal startup.
+        this.restoredCoverage = !publishHandoff;
         await this.commit(new Map(), new Map(), new Set(this.dirtySessions), deadline);
       });
-      if (publishHandoff) await this.publishRecoveryHandoff();
+      if (publishHandoff)
+        await this.publishRecoveryHandoff(() => {
+          publishedNewHandoff = true;
+        });
       await unlink(this.recoveryMarker);
-      try {
-        await this.syncJournalDirectory();
-      } catch (error) {
-        // A failed completion must not intentionally leave a consumable
-        // receipt. Re-latch the pending fence if the filesystem permits.
-        await this.persistRecoveryMarker().catch(() => {});
-        throw error;
-      }
+      removedMarker = true;
+      await this.syncJournalDirectory();
       this.recoveryBlocked = false;
     } catch (error) {
       this.restoredCoverage = false;
+      // Never remove the prior receipt on a pre-publication failure. Once
+      // replaced, retire only this attempt's receipt before re-latching the fence.
+      if (publishedNewHandoff) {
+        try {
+          await rm(this.recoveryHandoff, { force: true });
+          await this.syncJournalDirectory();
+        } catch {
+          this.warn("Runner recovery could not durably retire its failed handoff.");
+        }
+      }
+      if (removedMarker) await this.persistRecoveryMarker().catch(() => {});
       throw error;
     }
   }

@@ -592,6 +592,8 @@ export function createRunnerHandler({
           }
           if ((await workspaces.inspectInterruptedPreparation(issueId, session)).state !== "absent")
             throw refused();
+          // Also sync on retries where the pending marker was already unlinked.
+          await workspaces.confirmPreparationRetirement(issueId, session);
           return { state: "sealed" };
         });
       }

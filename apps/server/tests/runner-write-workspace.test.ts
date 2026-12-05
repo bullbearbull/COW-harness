@@ -415,7 +415,20 @@ function adapterFixture() {
       },
       new AbortController().signal,
     );
-  return { board, client, git, adapter, session, issue, prepare, ref, other, sha, alternate };
+  return {
+    board,
+    client,
+    git,
+    adapter,
+    session,
+    issue,
+    prepare,
+    ref,
+    other,
+    sha,
+    alternate,
+    generation,
+  };
 }
 
 it("aliases each same-issue checked SHA in its exact slot and audits the verified import", async () => {
@@ -577,7 +590,7 @@ it("uses trusted scope and does not apply the checkpoint during preparation or i
   const expected = {
     issueId: f.issue.id,
     sessionId: f.session.id,
-    generation: expect.any(String),
+    generation: f.generation,
     branch: f.issue.branch,
     base: f.session.publicationAnchor.base,
     head: f.sha,

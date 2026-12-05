@@ -700,13 +700,14 @@ export async function verifyBundleWorkspace(
   input: BundleTarget,
   expected: string,
   reconcile?: () => Promise<void>,
+  allowSameCommit = false,
 ) {
   const { issueId, sessionId, generation, branch, base, head } = input;
   validateGeneration(generation);
   validateBranch(branch);
   validateSha(base);
   validateSha(head);
-  if (base.length !== head.length || base === head) throw invalid();
+  if (base.length !== head.length || (!allowSameCommit && base === head)) throw invalid();
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
   await reconcile?.();
   const state = await workspaces.status(issueId, true);
@@ -924,7 +925,7 @@ export async function useWorkspaceCheckpoint(
   if (reference !== checkpointAlias(sessionId, slot)) throw invalid();
   validateSha(base);
   validateSha(head);
-  if (base.length !== head.length || base === head) throw invalid();
+  if (base.length !== head.length) throw invalid();
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
   const repo = workspaces.repoPath(issueId);
   const destination = (...args: string[]) => git(repo, dir, program, ...args);
@@ -936,8 +937,15 @@ export async function useWorkspaceCheckpoint(
   };
   await verifySource();
   const current = await workspaces.status(issueId, true);
-  if (mode === "apply" && current.head !== base && current.head !== head) throw conflict();
-  await verifyBundleWorkspace(workspaces, input, current.head);
+  const sameCommit = base === head;
+  if (
+    (sameCommit && current.head !== base) ||
+    (mode === "apply" && current.head !== base && current.head !== head)
+  )
+    throw conflict();
+  const verifyCurrent = () =>
+    verifyBundleWorkspace(workspaces, input, current.head, undefined, sameCommit);
+  await verifyCurrent();
   if (mode === "inspect") {
     const summary = await destination(
       "diff",
@@ -950,13 +958,17 @@ export async function useWorkspaceCheckpoint(
       "--",
     );
     await verifySource();
-    await verifyBundleWorkspace(workspaces, input, current.head);
+    await verifyCurrent();
     return { base, head, summary };
   }
   await destination("merge-base", "--is-ancestor", base, head).catch(() => {
     throw conflict();
   });
-  if (current.head === head) return { head };
+  if (current.head === head) {
+    await verifySource();
+    await verifyCurrent();
+    return { head };
+  }
   const footprint = await checkoutFootprint(repo, dir, program, base, head);
   const release = await reserveCheckoutVolume(workspaces.worktreePath(issueId), footprint);
   try {

@@ -52,6 +52,13 @@ async function canRollBack(root) {
     if (offset !== before.size) return false;
     const journal = JSON.parse(buffer.subarray(0, offset).toString("utf8"));
     if (
+      journal?.version === 1 &&
+      journal.incompleteCoverage === true &&
+      Array.isArray(journal.entries) &&
+      journal.entries.length === 0
+    )
+      throw new Error("unconsumed_handoff");
+    if (
       journal?.version !== 1 ||
       typeof journal.boot !== "string" ||
       typeof journal.namespace !== "string" ||
