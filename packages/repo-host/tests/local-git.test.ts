@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -132,6 +132,33 @@ it("rejects two repository names for one canonical Git directory", async () => {
   await expectConflict(f.bare);
   await expectConflict(alias);
   await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
+});
+
+it("resolves relative gitfiles before alias checks and rejects invalid pointers", async () => {
+  const f = await fixture();
+  const pointerDirectory = join(f.directory, "pointers");
+  await mkdir(pointerDirectory);
+  const pointer = join(pointerDirectory, ".git");
+  await writeFile(pointer, `gitdir: ../${basename(f.bare)}\n`);
+  const host = new LocalGitRepoHost({ repos: { [REPO]: pointer } });
+  await expect(host.branchHead(REPO, "main")).resolves.toBe(f.base);
+  const duplicate = new LocalGitRepoHost({ repos: { [REPO]: f.bare, "owner/other": pointer } });
+  await expect(duplicate.branchHead(REPO, "main")).rejects.toMatchObject({
+    error: {
+      code: "invalid_input",
+      message: "Local repository names must use distinct Git directories.",
+    },
+  });
+  await writeFile(join(pointerDirectory, "HEAD"), "ref: refs/heads/main\n");
+  for (const contents of ["bad file", "gitdir: no-such-directory\n", "gitdir: .\n"]) {
+    await writeFile(pointer, contents);
+    await expect(host.branchHead(REPO, "main")).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: "The configured local Git file could not be resolved.",
+      },
+    });
+  }
 });
 
 describe("local git repo host", () => {

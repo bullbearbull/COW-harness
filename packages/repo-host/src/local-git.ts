@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
 import { MergeNoEffectError, PullOpenNoEffectError, RepoHostError } from "./errors.js";
@@ -200,13 +200,43 @@ function parseCommits(output: string): BranchComparison["commits"] {
 }
 
 function canonicalGitDirectory(directory: string): string {
+  let canonical: string;
   try {
-    return realpathSync.native(directory);
+    canonical = realpathSync.native(directory);
   } catch {
     // The directory may not have been provisioned yet; Git will report that
     // separately if used. Still detect duplicate normalized configured paths.
     return resolve(directory);
   }
+  try {
+    const file = statSync(canonical, { throwIfNoEntry: true });
+    if (file.isDirectory()) return canonical;
+    // Git bounds gitfiles to 1 MiB. Resolve relative pointers at the gitfile,
+    // never at the service's working directory.
+    if (file.isFile() && file.size <= 1024 * 1024) {
+      const match = /^gitdir: ([^\0\r\n]+)\r?\n?$/.exec(readFileSync(canonical, "utf8"));
+      if (match?.[1]) {
+        const target = realpathSync.native(resolve(dirname(canonical), match[1]));
+        // A linked worktree stores refs/objects in the common directory
+        // while a bare or primary repository stores them in the target.
+        const commonFile = resolve(target, "commondir");
+        const commonStat = statSync(commonFile, { throwIfNoEntry: false });
+        const common =
+          commonStat === undefined
+            ? target
+            : resolve(target, readFileSync(commonFile, "utf8").replace(/[\r\n]+$/, ""));
+        if (
+          statSync(resolve(target, "HEAD")).isFile() &&
+          statSync(resolve(common, "objects")).isDirectory() &&
+          statSync(resolve(common, "refs")).isDirectory()
+        )
+          return target;
+      }
+    }
+  } catch {
+    // Collapse file read and resolution failures without exposing host paths.
+  }
+  throw new RepoHostError("invalid_input", "The configured local Git file could not be resolved.");
 }
 
 export class LocalGitRepoHost implements RepoHost {
@@ -254,15 +284,13 @@ export class LocalGitRepoHost implements RepoHost {
     const aliases = Object.entries(this.paths).filter(
       ([name, directory]) => name !== repo && directory,
     );
-    if (aliases.length > 0) {
-      const canonical = canonicalGitDirectory(path);
-      if (aliases.some(([, directory]) => canonicalGitDirectory(directory) === canonical))
-        throw new RepoHostError(
-          "invalid_input",
-          "Local repository names must use distinct Git directories.",
-        );
-    }
-    return path;
+    const canonical = canonicalGitDirectory(path);
+    if (aliases.map(([, directory]) => canonicalGitDirectory(directory)).includes(canonical))
+      throw new RepoHostError(
+        "invalid_input",
+        "Local repository names must use distinct Git directories.",
+      );
+    return canonical;
   }
 
   private async command(

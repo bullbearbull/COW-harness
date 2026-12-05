@@ -503,6 +503,39 @@ describe("decision cards", () => {
     return card.decisionId as string;
   }
 
+  it("closes an answered decision without removing its answer and records actor and reason", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    const before = s.engine.board.getDecision(decisionId);
+    const reason = "The requested change is no longer needed.";
+    const result = await ok(s, call, "decision_close", { decisionId, reason });
+    expect(s.engine.board.getDecision(decisionId)).toEqual({ ...before, status: "withdrawn" });
+    expect(s.engine.log.get(result.messageId as string)?.line).toMatchObject({
+      type: "message.decision.close",
+      actor: call.agent,
+      payload: { body: { decisionId, reason } },
+    });
+    expect((await fails(s, call, "decision_close", { decisionId, reason })).code).toBe("conflict");
+    expect((await fails(s, call, "decision_execute", { decisionId })).code).toBe("forbidden");
+  });
+
+  it("does not close an answered decision while its outside effect is unresolved", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    vi.spyOn(s.repo, "mergePullRequest").mockRejectedValueOnce(
+      new Error("Synthetic transport failure"),
+    );
+    await fails(s, call, "decision_execute", { decisionId });
+    expect(
+      (await fails(s, call, "decision_close", { decisionId, reason: "Trying to close." })).code,
+    ).toBe("conflict");
+    expect(s.engine.board.getDecision(decisionId)?.status).toBe("answered");
+  });
+
   it("does not claim or dispatch a decision withdrawn during a pending live read", async () => {
     const s = setup();
     const { call } = await openThread(s);

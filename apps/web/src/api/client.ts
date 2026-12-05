@@ -1,4 +1,4 @@
-import type { AssignmentTarget, ModelAssignmentChange } from "@cow-harness/protocol";
+import type { ModelAssignmentChange } from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
@@ -8,6 +8,7 @@ import {
   storedMergeAnswer,
 } from "./merge-review";
 import type {
+  AssignmentChangeRecord,
   AssignmentChangeResult,
   AssignmentRow,
   AssignmentSettings,
@@ -225,7 +226,7 @@ export class ApiClient {
 
   changeAssignments(
     change: ModelAssignmentChange,
-    confirm?: AssignmentTarget[],
+    confirm?: Pick<AssignmentChangeRecord, "target" | "from">[],
   ): Promise<AssignmentChangeResult> {
     return this.request(this.projectEndpoint("/model-assignments"), { change, confirm });
   }
@@ -235,10 +236,13 @@ export class ApiClient {
       .groups;
   }
 
-  async createGroup(input: GroupInput): Promise<ModelGroup> {
+  async createGroup(input: GroupInput, idempotencyKey?: string): Promise<ModelGroup> {
     const result = await this.request<{ group: ModelGroup }>(
       this.projectEndpoint("/model-groups"),
       input,
+      undefined,
+      "POST",
+      idempotencyKey,
     );
     return result.group;
   }

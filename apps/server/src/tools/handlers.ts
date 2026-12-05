@@ -667,8 +667,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         const card = ownDecision(input.decisionId, call);
         if (decisionRecord(card).action?.type === "preserved_ref.discard")
           throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
-        if (card.status !== "open") {
+        if (card.status !== "open" && card.status !== "answered") {
           throw new ToolFailure("conflict", `The decision card is already ${card.status}.`);
+        }
+        if (
+          card.status === "answered" &&
+          (card.executedAt !== null ||
+            card.execution?.outcome === "result_unknown" ||
+            board.getExternal(effectKey("decision", card.id)) !== undefined)
+        ) {
+          throw new ToolFailure(
+            "conflict",
+            "This decision already has an execution or an unresolved outside effect.",
+          );
         }
         board.withdrawDecision(card.id);
         const envelope = messages.post({
