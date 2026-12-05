@@ -1,4 +1,4 @@
-import { EventId, EventLogLine } from "@cow-harness/protocol";
+import { EventLogLine } from "@cow-harness/protocol";
 import { apiUrl, type Connection, projectPath } from "./client";
 import { createSseParser } from "./sse";
 
@@ -33,6 +33,7 @@ export function openEventStream(options: EventStreamOptions): void {
     }
     onStatus?.("connecting");
     while (!signal.aborted) {
+      let retryDetail: string | undefined;
       try {
         const headers = new Headers({
           Authorization: `Bearer ${connection.token}`,
@@ -55,7 +56,6 @@ export function openEventStream(options: EventStreamOptions): void {
         const decoder = new TextDecoder();
         const parser = createSseParser(({ id, data }) => {
           if (signal.aborted) return;
-          if (id !== undefined) lastId = id;
           let value: unknown;
           try {
             value = JSON.parse(data);
@@ -63,13 +63,18 @@ export function openEventStream(options: EventStreamOptions): void {
             value = undefined;
           }
           const parsed = EventLogLine.safeParse(value);
-          if (parsed.success) {
-            attempt = 0;
-            if (id === undefined) lastId = parsed.data.id;
-            onEvent(parsed.data);
-          } else {
-            console.warn(EventId.safeParse(id).success ? id : undefined);
+          if (!parsed.success || (id !== undefined && id !== parsed.data.id)) {
+            retryDetail = "Invalid event. Reconnecting from the last applied event.";
+            throw new Error(retryDetail);
           }
+          try {
+            onEvent(parsed.data);
+          } catch {
+            retryDetail = "Could not apply event. Reconnecting from the last applied event.";
+            throw new Error(retryDetail);
+          }
+          lastId = parsed.data.id;
+          attempt = 0;
         });
         const reader = response.body.getReader();
         const cancel = () => void reader.cancel().catch(() => undefined);
@@ -85,13 +90,15 @@ export function openEventStream(options: EventStreamOptions): void {
           }
         } finally {
           signal.removeEventListener("abort", cancel);
+          if (retryDetail !== undefined) cancel();
           reader.releaseLock();
         }
       } catch {
-        // Retry network errors and unexpected end of the response alike.
+        // Retry network errors, rejected events and unexpected end of the response alike.
       }
       if (signal.aborted) return;
-      onStatus?.("retrying");
+      if (retryDetail === undefined) onStatus?.("retrying");
+      else onStatus?.("retrying", retryDetail);
       const delay = delays[Math.min(attempt++, delays.length - 1)] ?? RETRY_DELAYS_MS[0];
       await abortableDelay(delay ?? 1000, signal);
     }
