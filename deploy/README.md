@@ -238,7 +238,7 @@ backup and the matching server image before restarting. Do not downgrade the
 schema in place or point the old image at the upgraded database. Restoring the
 backup loses database writes made after it was taken.
 
-On a code-only rollback to a version that does not recognize `session.unresponsive` as a wake trigger, pending wakes of that kind remain queued and do not execute on the older server.
+On a code-only rollback, wakes whose triggers the older server does not recognize (`session.unresponsive`, `session.stale`, or `session.run_limit`) remain queued without executing if they were queued. Interrupted running wakes without a trusted terminal receipt fail with `unsupported_trigger_interrupted`.
 
 For a code-only rollback that retains a schema-compatible database, restore the
 pre-upgrade database if you need to remove the seeded Explore role and can

@@ -14,6 +14,7 @@ import {
   tool,
   zodSchema,
 } from "ai";
+import { WORKER_RUN_LIMIT } from "../agents/wakes.js";
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
@@ -52,6 +53,7 @@ import {
   workerToolNames,
 } from "./tools.js";
 import { cancelUnstartedWorker } from "./unstarted.js";
+import { recordWorkerWatchdog } from "./watchdog.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
@@ -89,7 +91,7 @@ interface WorkerDeps {
 
 type Outcome =
   | { kind: "done"; result: WorkerResult }
-  | { kind: "error"; message: string; retainOnly?: true }
+  | { kind: "error"; message: string; retainOnly?: true; runLimit?: true }
   | { kind: "canceled"; reason: string };
 
 type ActivityBody<T = Activity> = T extends Activity
@@ -518,6 +520,9 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {
               kind: "error",
               message: toolFailure(signal.aborted ? signal.reason : error).error.message,
+              ...(signal.aborted && signal.reason === session.deadline?.failure
+                ? { runLimit: true as const }
+                : {}),
             }
           : { kind: "canceled", reason: session.canceled };
       // Keep the useful, redacted error from a model provider.
@@ -553,11 +558,13 @@ export class BuiltinWorkers implements WorkerGateway {
           session.controller.abort(failure);
         } else {
           // Waiting for a person's reply is still part of this session.
-          void this.#finish(session, { kind: "error", message: failure.error.message }).catch(
-            () => {
-              console.error("Could not record a Worker deadline.");
-            },
-          );
+          void this.#finish(session, {
+            kind: "error",
+            message: failure.error.message,
+            runLimit: true,
+          }).catch(() => {
+            console.error("Could not record a Worker deadline.");
+          });
         }
       },
       true,
@@ -1342,6 +1349,9 @@ export class BuiltinWorkers implements WorkerGateway {
     const { outcome, stopped, finalized, finalizerFailure, verified } = terminal;
     log.transaction(() => {
       for (const action of terminal.actions) this.#emit(session, action, "active");
+      if (outcome.kind === "error" && outcome.runLimit) {
+        recordWorkerWatchdog(log, session.row, session.issue, WORKER_RUN_LIMIT);
+      }
       if (finalizerFailure !== undefined) {
         this.#event(
           session,

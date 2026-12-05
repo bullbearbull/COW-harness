@@ -3,7 +3,7 @@ import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
-import { knownWakeTrigger, type WakeStore, WORKER_UNRESPONSIVE } from "./wakes.js";
+import { isWorkerWake, knownWakeTrigger, type WakeStore, workerWakeReason } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
@@ -65,6 +65,13 @@ export class Scheduler {
     this.#active.set(agentId, active);
     this.#pending += 1;
     const previous = this.#tails.get(agentId) ?? Promise.resolve();
+    let released = false;
+    const releaseActive = () => {
+      if (released) return;
+      released = true;
+      active.delete(triggerEventId);
+      if (active.size === 0) this.#active.delete(agentId);
+    };
     const next = previous
       .then(async () => {
         if (this.#closing) return;
@@ -83,7 +90,11 @@ export class Scheduler {
               await this.#waitToRetry(this.#cancelClaims, delay);
             }
           }
-          if (attempts === undefined) return;
+          if (attempts === undefined) {
+            // Reopening may enqueue this row again before the tail's finally runs.
+            releaseActive();
+            return;
+          }
         }
         let state: "done" | "failed" = "done";
         let complete!: () => void;
@@ -133,8 +144,7 @@ export class Scheduler {
       })
       .finally(() => {
         this.#pending -= 1;
-        active.delete(triggerEventId);
-        if (active.size === 0) this.#active.delete(agentId);
+        releaseActive();
         if (this.#tails.get(agentId) === next) this.#tails.delete(agentId);
         if (this.#pending === 0) this.#notifyIdle();
       });
@@ -249,8 +259,8 @@ export class Router {
       const target =
         line.type === DIFF_COMMENT_CREATED
           ? this.#diffCommentTarget(line)
-          : line.type === WORKER_UNRESPONSIVE
-            ? this.#workerUnresponsiveTarget(stored, log)
+          : isWorkerWake(line.type)
+            ? this.#workerWatchdogTarget(stored, log)
             : this.#target(line.payload as MessageEnvelope);
       if (target === undefined) return;
       const thread =
@@ -340,12 +350,14 @@ export class Router {
     }
   }
 
-  #workerUnresponsiveTarget({ line, seq }: StoredEvent, log: EventLog): string | undefined {
+  #workerWatchdogTarget({ line, seq }: StoredEvent, log: EventLog): string | undefined {
     const { sessionId, issueId } = line.payload;
     if (
       line.thread === null ||
       line.actor.kind !== "worker" ||
       line.trust !== "relay" ||
+      !isWorkerWake(line.type) ||
+      line.payload.reason !== workerWakeReason(line.type) ||
       typeof sessionId !== "string" ||
       typeof issueId !== "string"
     )

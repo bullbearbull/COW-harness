@@ -4,7 +4,7 @@ import type { EventLog, StoredEvent } from "../events/log.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import { roleSpec } from "../settings.js";
 import { coordinatorSystem, orchestratorSystem, PROMPT_VERSIONS } from "./prompts.js";
-import { WORKER_UNRESPONSIVE } from "./wakes.js";
+import { isWorkerWake, workerWakeReason } from "./wakes.js";
 
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
 
@@ -206,9 +206,9 @@ function renderer(board: Board, aliases: AliasTable, selfId: string) {
 
   return (line: EventLogLine): string => {
     const head = `[${aliases.alias(line.id)}]`;
-    if (line.type === WORKER_UNRESPONSIVE) {
+    if (isWorkerWake(line.type)) {
       const { sessionId, issueId } = line.payload;
-      return `${head} ${line.type}: ${JSON.stringify(aliases.aliasDeep({ sessionId, issueId, reason: "first_activity_timeout" }))}`;
+      return `${head} ${line.type}: ${JSON.stringify(aliases.aliasDeep({ sessionId, issueId, reason: workerWakeReason(line.type) }))}`;
     }
     if (!line.type.startsWith("message.")) {
       return `${head} ${line.type} by ${who(line.actor)}: ${JSON.stringify(aliases.aliasDeep(line.payload))}`;

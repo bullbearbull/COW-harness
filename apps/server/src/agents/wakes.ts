@@ -9,11 +9,28 @@ import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 export type Wake = typeof agentWake.$inferSelect;
 
 export const WORKER_UNRESPONSIVE = "session.unresponsive";
+export const WORKER_STALE = "session.stale";
+export const WORKER_RUN_LIMIT = "session.run_limit";
+
+const workerWakeReasons = {
+  [WORKER_UNRESPONSIVE]: "first_activity_timeout",
+  [WORKER_STALE]: "activity_stale",
+  [WORKER_RUN_LIMIT]: "run_limit_exceeded",
+} as const;
+export type WorkerWakeType = keyof typeof workerWakeReasons;
+
+export function isWorkerWake(type: string): type is WorkerWakeType {
+  return Object.hasOwn(workerWakeReasons, type);
+}
+
+export function workerWakeReason(type: WorkerWakeType) {
+  return workerWakeReasons[type];
+}
 
 const WAKE_TRIGGERS = new Set<string>([
   ...MessageKind.options.map((kind) => `message.${kind}`),
   DIFF_COMMENT_CREATED,
-  WORKER_UNRESPONSIVE,
+  ...Object.keys(workerWakeReasons),
 ]);
 export function knownWakeTrigger(type: string): boolean {
   return WAKE_TRIGGERS.has(type);
@@ -34,7 +51,7 @@ export class WakeStore {
   /** Called inside the EventLog transaction that creates the trigger event. */
   prepare(agentId: string, { line }: StoredEvent, maxChain: number): "chain_limit" | undefined {
     if (this.db.select().from(agentWake).where(key(agentId, line.id)).get() !== undefined) return;
-    if (line.type === WORKER_UNRESPONSIVE && typeof line.payload.sessionId === "string") {
+    if (isWorkerWake(line.type) && typeof line.payload.sessionId === "string") {
       const existing = this.db
         .select({ id: agentWake.triggerId })
         .from(agentWake)
@@ -43,7 +60,7 @@ export class WakeStore {
           and(
             eq(agentWake.agentId, agentId),
             eq(event.projectId, line.project),
-            eq(event.type, WORKER_UNRESPONSIVE),
+            eq(event.type, line.type),
             sql`json_extract(${event.payload}, '$.sessionId') = ${line.payload.sessionId}`,
           ),
         )
@@ -62,7 +79,7 @@ export class WakeStore {
       .values({ projectId: projectKey, count })
       .onConflictDoUpdate({ target: agentWakeChain.projectId, set: { count } })
       .run();
-    // The project relay cap also suppresses unresponsive wakes to prevent redispatch loops.
+    // The project relay cap also suppresses Worker watchdog wakes to prevent redispatch loops.
     if (count > maxChain) return "chain_limit";
     this.db
       .insert(agentWake)
@@ -93,7 +110,13 @@ export class WakeStore {
         and(
           eq(agentWake.state, "queued"),
           eq(event.projectId, projectId),
-          eq(event.threadId, threadId),
+          sql`(
+            ${event.threadId} = ${threadId} OR EXISTS (
+              SELECT 1 FROM ${thread} WHERE ${thread.id} = ${threadId}
+                AND ${thread.projectId} = ${event.projectId}
+                AND ${thread.orchestratorId} = ${agentWake.agentId}
+            )
+          )`,
         ),
       )
       .orderBy(asc(event.seq), asc(agentWake.agentId))
@@ -137,9 +160,10 @@ export class WakeStore {
           // thread is open. No attempt or completion is recorded while hidden.
           sql`NOT EXISTS (
           SELECT 1 FROM ${event}
-          JOIN ${thread} ON ${thread.id} = ${event.threadId}
-            AND ${thread.projectId} = ${event.projectId}
-          WHERE ${event.id} = ${triggerId} AND ${thread.status} = 'done'
+          JOIN ${thread} ON ${thread.projectId} = ${event.projectId}
+            AND (${thread.id} = ${event.threadId} OR ${thread.orchestratorId} = ${agentId})
+          WHERE ${event.id} = ${triggerId}
+            AND (${thread.status} = 'done' OR ${thread.hidden} = 1)
         )`,
         ),
       )

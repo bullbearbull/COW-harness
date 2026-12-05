@@ -907,6 +907,9 @@ describe("BuiltinWorkers", () => {
       type: "error",
       body: "The run exceeded 1 minutes.",
     });
+    expect(f.matching("session.run_limit").map(({ payload }) => payload)).toEqual([
+      { sessionId: f.row.id, issueId: f.issue.id, reason: "run_limit_exceeded" },
+    ]);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:error"]);
     blocker.open();
     await vi.advanceTimersByTimeAsync(0);
@@ -1238,6 +1241,9 @@ describe("BuiltinWorkers", () => {
     f.clock.advance(60_000);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(f.state()).toBe("error");
+    expect(f.matching("session.run_limit").map(({ payload }) => payload)).toEqual([
+      { sessionId: f.row.id, issueId: f.issue.id, reason: "run_limit_exceeded" },
+    ]);
     expect(model.doGenerateCalls).toHaveLength(1);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:error"]);
   });
@@ -1374,6 +1380,7 @@ describe("BuiltinWorkers", () => {
     );
     await f.start();
     await f.until("error");
+    expect(f.matching("session.run_limit")).toEqual([]);
     expect(finalize).toHaveBeenCalledWith(
       f.row.id,
       "error",

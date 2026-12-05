@@ -70,6 +70,8 @@ export interface VerifiedCheckpointAlias {
 
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
+export const WORKER_STALE_MS = 30 * 60_000;
+
 export type StatusRow = typeof t.status.$inferSelect;
 type StoredThread = typeof t.thread.$inferSelect;
 export type ThreadRow = Omit<StoredThread, "hidden">;
@@ -1077,10 +1079,15 @@ export class Board extends BoardData {
     return this.#db.select().from(t.agentSession).where(eq(t.agentSession.id, id)).get();
   }
 
+  /** Seed the Worker activity watchdog after startup recovery. */
+  listActiveSessions(): SessionRow[] {
+    return this.#db.select().from(t.agentSession).where(eq(t.agentSession.state, "active")).all();
+  }
+
   /** A read projection, not a terminal transition or a lease release. */
   sessionView(row: SessionRow): SessionRow {
     const lastActivity = Date.parse(row.lastActivityAt ?? row.updatedAt);
-    return row.state === "active" && this.#clock.now() - lastActivity >= 30 * 60_000
+    return row.state === "active" && this.#clock.now() - lastActivity >= WORKER_STALE_MS
       ? { ...row, state: "stale" }
       : row;
   }
