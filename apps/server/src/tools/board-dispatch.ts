@@ -153,7 +153,16 @@ function finish(
       board.getSession(row.sessionId)?.state === "pending"
     ) {
       // Never free the lease of an uncertain send; release only this reserved or refused start.
-      board.setSessionState(row.sessionId, "error", meta);
+      if (confirmedStartRefusal && row.source === "delegate") {
+        board.setSessionState(
+          row.sessionId,
+          "error",
+          { ...meta, causedBy: row.postEventId },
+          { confirmedStartRefusal: true },
+        );
+      } else {
+        board.setSessionState(row.sessionId, "error", meta);
+      }
       if (post.session.writes) board.finalizeSession(row.sessionId, meta);
     }
     if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
