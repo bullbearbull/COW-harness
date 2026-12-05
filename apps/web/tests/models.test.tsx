@@ -835,6 +835,65 @@ describe("models", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "handles a failed conflict group refresh when groups are already loaded: %s",
+    async (alreadyLoaded) => {
+      const server = fakeServer();
+      const original = server.fetchImpl.getMockImplementation();
+      if (!original) throw new Error("Missing fixture lookup");
+      let finishInitial = (_response: Response) => {};
+      const initial = new Promise<Response>((resolve) => {
+        finishInitial = resolve;
+      });
+      let groupReads = 0;
+      server.fetchImpl.mockImplementation(async (input, init) => {
+        if (input === `${API}/model-groups` && init?.method === "GET") {
+          groupReads++;
+          if (groupReads === 1 && !alreadyLoaded) return initial;
+          if (groupReads === 2) return new Response(null, { status: 503 });
+        }
+        return original(input, init);
+      });
+      render(<App fetchImpl={server.fetchImpl} />);
+      const user = await openModels();
+      if (alreadyLoaded) {
+        expect(await screen.findByText("All Workers: worker, search (built-in)")).toBeTruthy();
+      } else {
+        expect(screen.getByText("Loading groups…")).toBeTruthy();
+      }
+
+      await user.selectOptions(screen.getByLabelText("Bulk model"), "Think");
+      await user.click(screen.getByRole("button", { name: "Preview bulk change" }));
+      server.conflict();
+      await user.click(screen.getByRole("button", { name: "Confirm bulk change" }));
+      expect(await screen.findByText(/Refresh the lists before continuing/)).toBeTruthy();
+      expect(reads(server.fetchImpl, "/model-assignments")).toHaveLength(2);
+      expect(reads(server.fetchImpl, "/model-groups")).toHaveLength(2);
+      const groups = within(screen.getByRole("region", { name: "Groups" }));
+      expect(groups.queryByText("Loading groups…")).toBeNull();
+      if (alreadyLoaded) {
+        expect(groups.getByText("All Workers: worker, search (built-in)")).toBeTruthy();
+        expect(groups.queryByRole("alert")).toBeNull();
+        expect(groups.queryByRole("button", { name: "Retry groups" })).toBeNull();
+      } else {
+        const expectSectionError = () =>
+          expect(groups.getByRole("alert").textContent).toContain(
+            "Groups could not be loaded. Request failed (503).",
+          );
+        expectSectionError();
+        await act(async () => finishInitial(Response.json({ groups: [] })));
+        expectSectionError();
+        const requestsBeforeRetry = server.fetchImpl.mock.calls.length;
+        await user.click(groups.getByRole("button", { name: "Retry groups" }));
+        expect(await screen.findByText("All Workers: worker, search (built-in)")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "Retry groups" })).toBeNull();
+        expect(server.fetchImpl.mock.calls.slice(requestsBeforeRetry)).toEqual([
+          [`${API}/model-groups`, expect.objectContaining({ method: "GET" })],
+        ]);
+      }
+    },
+  );
+
   it("does not report a superseded assignment reload as a successful conflict refresh", async () => {
     const server = fakeServer();
     render(<App fetchImpl={server.fetchImpl} />);

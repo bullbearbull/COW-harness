@@ -137,9 +137,9 @@ export function ModelsPanel({
   }, [revision, reload]);
 
   function reloadGroups(): Promise<ModelGroup[]> {
-    // Group actions already show their own contextual failure. The initial
-    // section read and its retry report to the section instead.
-    return groups.load(false);
+    // With no group data, this read supersedes the initial load and owns
+    // the section's error state. With data, the action reports its own failure.
+    return groups.load(groups.data === null);
   }
 
   async function save(change: ModelAssignmentChange) {
