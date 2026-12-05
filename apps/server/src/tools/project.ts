@@ -136,30 +136,42 @@ function readWorkerResult(
   const activity = log
     .list({
       projectId: project.id,
-      types: ["activity.created"],
-      sessionId,
+      activitySessionId: session.id,
       afterSeq: origin.seq,
       latest: RESULT_ACTIVITY_LIMIT,
     })
-    .findLast(({ line }) => {
-      if (line.payload.sessionId !== session.id || line.payload.type !== kind) return false;
-      // Finalizer recovery logs these terminal activities as system/relay,
+    .flatMap(({ line }) => {
+      const { payload } = line;
+      const nested = payload.activity;
+      let record = payload;
+      if (nested !== undefined) {
+        if (
+          nested === null ||
+          typeof nested !== "object" ||
+          Array.isArray(nested) ||
+          payload.issueId !== issue.id ||
+          payload.sessionId !== undefined
+        )
+          return [];
+        record = nested as Record<string, unknown>;
+      }
+      if (record.sessionId !== session.id || record.type !== kind) return [];
+      // Finalizer and startup recovery use system/relay terminal records,
       // potentially against the issue's current thread, not the session origin.
-      if (line.actor.kind === "system")
-        return (
-          kind !== "elicitation" &&
-          line.actor.id === systemActorId &&
-          line.payload.authorId === systemActorId &&
-          line.trust === "relay"
-        );
-      return (
-        (line.thread === null || line.thread === thread.id) &&
-        line.actor.kind === "worker" &&
-        line.actor.id === session.workerId &&
-        line.payload.authorId === session.workerId &&
-        line.trust === (kind === "response" ? "external" : "relay")
-      );
-    })?.line.payload;
+      const trusted =
+        line.actor.kind === "system"
+          ? kind !== "elicitation" &&
+            line.actor.id === systemActorId &&
+            record.authorId === systemActorId &&
+            line.trust === "relay"
+          : (line.thread === null || line.thread === thread.id) &&
+            line.actor.kind === "worker" &&
+            line.actor.id === session.workerId &&
+            record.authorId === session.workerId &&
+            line.trust === (kind === "response" ? "external" : "relay");
+      return trusted ? [record] : [];
+    })
+    .at(-1);
   const body = activity?.body;
   // Legacy elicitation stored only one display string. Its line breaks do
   // not reliably delimit individual questions or a separate summary.

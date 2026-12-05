@@ -8,6 +8,7 @@ import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-ho
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
+import { agentWake } from "../src/db/schema.js";
 import {
   BuiltinWorkers,
   Engine,
@@ -235,11 +236,16 @@ afterEach(async () => {
   for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function fixture(recoveryMs?: number, workerText?: string | readonly string[]) {
+async function fixture(
+  recoveryMs?: number,
+  workerText?: string | readonly string[],
+  databasePath?: string,
+) {
   const quiet = scriptedModel([]).model;
   const workerSteps = typeof workerText === "string" ? [workerText] : (workerText ?? []);
-  const s = setup(
-    workerText === undefined
+  const s = setup({
+    ...(databasePath === undefined ? {} : { databasePath }),
+    ...(workerText === undefined
       ? {}
       : {
           models: {
@@ -247,8 +253,8 @@ async function fixture(recoveryMs?: number, workerText?: string | readonly strin
             orchestrator: { model: quiet },
             "test-model": { model: scriptedModel(workerSteps.map((text) => ({ text }))).model },
           },
-        },
-  );
+        }),
+  });
   databases.push(s.engine);
   const { call } = await openThread(s);
   const issue = await ok(s, call, "issue_save", {
@@ -301,6 +307,93 @@ function boardMeta(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Worker finalization", () => {
+  it.each([
+    ["done", "complete", "session.worker_completed"],
+    ["error", "error", "session.worker_failed"],
+  ] as const)(
+    "persists one %s finalization wake for the origin and runs it once after restart",
+    async (outcome, state, type) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-wake-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "wake.sqlite");
+      const f = await fixture(undefined, undefined, databasePath);
+      const paused = vi.spyOn(f.engine.scheduler, "enqueue").mockImplementation(() => {});
+      f.engine.board.beginFinish(f.session, outcome);
+      try {
+        await f.finalizer.recover();
+        await f.finalizer.recover();
+        expect(f.engine.board.getSession(f.session)?.state).toBe(state);
+        const notices = f.engine.log.list({
+          projectId: f.projectId,
+          sessionId: f.session,
+          types: [type],
+        });
+        expect(notices).toHaveLength(1);
+        const wake = notices[0]?.line;
+        if (wake === undefined || wake.causedBy === undefined)
+          throw new Error("Missing recovery wake evidence.");
+        expect(wake).toMatchObject({
+          actor: { kind: "system", id: f.engine.system.id },
+          trust: "relay",
+          payload: { sessionId: f.session, issueId: f.issueId },
+        });
+        expect(f.engine.log.get(wake.causedBy)?.line).toMatchObject({
+          type: "activity.created",
+          payload: {
+            sessionId: f.session,
+            authorId: f.engine.system.id,
+            type: outcome === "done" ? "response" : "error",
+          },
+        });
+        const rows = (engine: Engine) =>
+          engine.database.db
+            .select()
+            .from(agentWake)
+            .all()
+            .filter(({ triggerId }) => triggerId === wake.id);
+        expect(rows(f.engine)).toMatchObject([
+          { state: "queued", agentId: f.call.agent.id, attempts: 0 },
+        ]);
+        const quiet = scriptedModel([]);
+        const start = () =>
+          new Engine({
+            databasePath,
+            clock: f.clock,
+            repo: f.repo,
+            workers: new FakeWorkers(),
+            models: { coordinator: { model: quiet.model }, orchestrator: { model: quiet.model } },
+            defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+          });
+        paused.mockRestore();
+        await f.engine.close();
+        const reopened = start();
+        try {
+          await reopened.idle();
+          expect(quiet.prompts).toHaveLength(1);
+          expect(rows(reopened)).toMatchObject([
+            { state: "done", agentId: f.call.agent.id, attempts: 1 },
+          ]);
+          expect(
+            reopened.log.list({ types: ["agent.wake_completed"], causedBy: wake.id }),
+          ).toHaveLength(1);
+        } finally {
+          await reopened.close();
+        }
+        const again = start();
+        try {
+          await again.idle();
+          expect(quiet.prompts).toHaveLength(1);
+          expect(rows(again)).toMatchObject([{ state: "done", attempts: 1 }]);
+        } finally {
+          await again.close();
+        }
+      } finally {
+        paused.mockRestore();
+        await f.engine.close();
+      }
+    },
+  );
+
   it.each(["bundle", "commits"] as const)(
     "releases a verification-limited %s only after confirmed discard",
     async (source) => {

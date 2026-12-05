@@ -319,7 +319,7 @@ export class Router {
       const { line } = stored;
       if (!knownWakeTrigger(line.type)) return;
       const watchdog = isWorkerWake(line.type)
-        ? this.#workerWatchdogThread(stored, log)
+        ? this.#workerWatchdogThread(stored, log, systemActorId)
         : undefined;
       const target =
         line.type === DIFF_COMMENT_CREATED
@@ -394,10 +394,13 @@ export class Router {
     }
   }
 
-  #workerWatchdogThread({ line, seq }: StoredEvent, log: EventLog): ThreadRow | undefined {
+  #workerWatchdogThread(
+    { line, seq }: StoredEvent,
+    log: EventLog,
+    systemActorId: string,
+  ): ThreadRow | undefined {
     const { sessionId, issueId } = line.payload;
     if (
-      line.actor.kind !== "worker" ||
       line.trust !== "relay" ||
       !isWorkerWake(line.type) ||
       line.payload.reason !== workerWakeReason(line.type) ||
@@ -408,7 +411,7 @@ export class Router {
     const session = this.board.getSession(sessionId);
     const issue = this.board.getIssue(issueId);
     if (
-      session?.workerId !== line.actor.id ||
+      session === undefined ||
       session.issueId !== issueId ||
       issue?.projectId !== line.project ||
       (line.thread !== null && issue.threadId !== line.thread)
@@ -420,6 +423,32 @@ export class Router {
       (line.type === WORKER_QUESTION && session.state !== "awaitingInput")
     )
       return undefined;
+    if (line.actor.kind === "system") {
+      // Recoveries may produce terminal notices only after recording the
+      // matching terminal activity under the actual engine system actor.
+      if (
+        line.actor.id !== systemActorId ||
+        (line.type !== WORKER_COMPLETED && line.type !== WORKER_FAILED) ||
+        line.causedBy === undefined
+      )
+        return undefined;
+      const evidence = log.get(line.causedBy);
+      if (
+        evidence === undefined ||
+        evidence.seq >= seq ||
+        evidence.line.project !== line.project ||
+        evidence.line.type !== "activity.created" ||
+        evidence.line.actor.kind !== "system" ||
+        evidence.line.actor.id !== systemActorId ||
+        evidence.line.trust !== "relay" ||
+        evidence.line.payload.sessionId !== sessionId ||
+        evidence.line.payload.authorId !== systemActorId ||
+        evidence.line.payload.type !== (line.type === WORKER_COMPLETED ? "response" : "error")
+      )
+        return undefined;
+    } else if (line.actor.kind !== "worker" || line.actor.id !== session.workerId) {
+      return undefined;
+    }
     const creations = log.list({
       projectId: line.project,
       types: ["session.created"],

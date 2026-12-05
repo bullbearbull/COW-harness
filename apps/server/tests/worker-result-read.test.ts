@@ -279,3 +279,56 @@ it.each(["complete", "error"] as const)(
     );
   },
 );
+
+it("reads a nested startup recovery error after scoping the bounded query to its session", async () => {
+  const { s, board, issue, worker, call, start, filter } = await fixture();
+  const session = start();
+  const otherSession = start();
+  const system = s.engine.system.id;
+  const secret = "fixture-mcp-token-for-nested-recovery";
+  vi.stubEnv("COW_MCP_READ_TOKEN", secret);
+  const meta = {
+    actor: { kind: "system", id: system },
+    threadId: issue.threadId,
+    trust: "relay",
+  } as const;
+  const activity = board.addActivity(
+    {
+      sessionId: session.id,
+      authorId: system,
+      type: "error",
+      body: `Interrupted ${secret} ${"한".repeat(1200)}`,
+    },
+    meta,
+  );
+  const invalid = (overrides: Record<string, unknown>, projectId = s.projectId) =>
+    s.engine.log.append({
+      ...meta,
+      projectId,
+      type: "activity.created",
+      payload: {
+        issueId: issue.id,
+        activity: { ...activity, body: "Untrusted error" },
+        ...overrides,
+      },
+    });
+  invalid({ issueId: "outside-issue" });
+  invalid({ sessionId: otherSession.id });
+  invalid({ activity: { ...activity, authorId: s.workerId, body: "Wrong author" } });
+  const foreign = s.engine.createProject({ ownerId: s.ownerId, key: "OTH", name: "Other" });
+  invalid({}, foreign.id);
+  s.engine.log.transaction(() => {
+    for (let i = 0; i < 130; i++) {
+      invalid({ activity: { ...activity, sessionId: otherSession.id } });
+    }
+  });
+  board.setSessionState(session.id, "error", worker);
+  const result = await ok(s, call, "board_query", filter(session.id, issue.id));
+  expect(result).toEqual({
+    status: "error",
+    summary: expect.stringMatching(/^Interrupted <SECRET> 한+$/u),
+    questions: [],
+    trust: "external",
+  });
+  expect(Buffer.byteLength(String(result.summary))).toBeLessThanOrEqual(2048);
+});

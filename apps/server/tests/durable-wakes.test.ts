@@ -1422,9 +1422,13 @@ it.each([
   },
 );
 
-it.each([false, true])(
-  "coalesces a stale watchdog only into an already queued result (result first=%s)",
-  async (outcomeFirst) => {
+it.each(
+  (["session.stale", "session.run_limit"] as const).flatMap((type) =>
+    [false, true].map((outcomeFirst) => ({ type, outcomeFirst })),
+  ),
+)(
+  "preserves $type as a distinct queued reason (result first=$outcomeFirst)",
+  async ({ type, outcomeFirst }) => {
     const { engine, project, quiet, start } = fixture();
     const { notice } = unresponsiveScope(engine, project.id);
     const { sessionId, issueId } = notice.payload;
@@ -1436,8 +1440,12 @@ it.each([false, true])(
     };
     const stale = {
       ...notice,
-      type: "session.stale",
-      payload: { sessionId, issueId, reason: "activity_stale" },
+      type,
+      payload: {
+        sessionId,
+        issueId,
+        reason: type === "session.stale" ? "activity_stale" : "run_limit_exceeded",
+      },
     };
     const records = engine.log.transaction(() => {
       engine.board.setSessionState(sessionId, "complete", notice);
@@ -1445,15 +1453,15 @@ it.each([false, true])(
         engine.log.append(record),
       );
     });
-    const expected = (outcomeFirst ? records.slice(0, 1) : records).map(({ id }) => ({
-      triggerId: id,
-    }));
+    const expected = records.map(({ id }) => ({ triggerId: id }));
     expect(rows(engine)).toMatchObject(expected.map((wake) => ({ ...wake, state: "queued" })));
     paused.mockRestore();
     await engine.close();
     const next = start();
     await next.idle();
-    expect(quiet.prompts).toHaveLength(expected.length);
+    expect(quiet.prompts).toHaveLength(2);
+    expect(quiet.prompts[outcomeFirst ? 0 : 1]).toContain("worker_completed");
+    expect(quiet.prompts[outcomeFirst ? 1 : 0]).toContain(stale.payload.reason);
     expect(rows(next)).toMatchObject(
       expected.map((wake) => ({ ...wake, state: "done", attempts: 1 })),
     );
@@ -1685,5 +1693,51 @@ it.each(
     const again = start();
     await again.idle();
     expect(quiet.prompts).toHaveLength(2);
+  },
+);
+
+it.each(["human", "decision-only", "stopped", "failed", "wrong-cause"] as const)(
+  "does not route a recovered result for an ineligible case: %s",
+  async (kind) => {
+    const { engine, owner, project, quiet, start } = fixture();
+    const { notice, thread } = unresponsiveScope(
+      engine,
+      project.id,
+      false,
+      kind === "human" ? owner.id : undefined,
+      kind === "decision-only",
+    );
+    if (kind === "stopped" || kind === "failed") engine.board.setThreadStatus(thread.id, kind);
+    const { sessionId, issueId } = notice.payload;
+    engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, "complete", notice);
+      const actor = { kind: "system", id: engine.system.id } as const;
+      const cause = engine.log.append({
+        ...notice,
+        actor,
+        type: "activity.created",
+        payload: {
+          sessionId: kind === "wrong-cause" ? engine.ids.next("ses") : sessionId,
+          authorId: actor.id,
+          type: "response",
+          body: { summary: "Recovered result." },
+        },
+      });
+      engine.log.append({
+        ...notice,
+        threadId: null,
+        actor,
+        type: "session.worker_completed",
+        causedBy: cause.id,
+        payload: { sessionId, issueId, reason: "worker_completed" },
+      });
+    });
+    await engine.idle();
+    expect(rows(engine)).toEqual([]);
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(rows(next)).toEqual([]);
+    expect(quiet.prompts).toEqual([]);
   },
 );

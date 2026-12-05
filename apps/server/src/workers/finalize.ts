@@ -4,6 +4,7 @@ import { Activity } from "@cow-harness/protocol";
 import { z } from "zod";
 import { RepoHostError } from "../../../../packages/repo-host/src/errors.js";
 import type { RepositoryIdentity } from "../../../../packages/repo-host/src/types.js";
+import { WORKER_COMPLETED, WORKER_FAILED, workerWakeReason } from "../agents/wakes.js";
 import type { Board, FinishRow, IssueRow, ProjectRow, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
@@ -333,10 +334,12 @@ export class WorkerFinalizer {
             "Recovered checked changes were preserved locally without publication.",
           ]);
         }
+        const current = board.getSession(session.id);
         if (
-          session.state !== "canceled" &&
-          session.state !== "complete" &&
-          session.state !== "error"
+          current !== undefined &&
+          current.state !== "canceled" &&
+          current.state !== "complete" &&
+          current.state !== "error"
         ) {
           const target = this.#target(session.id);
           const state =
@@ -374,12 +377,28 @@ export class WorkerFinalizer {
                     : "Worker finalization recovered after an interrupted engine run.",
                 }),
           });
-          log.append({
+          const evidence = log.append({
             ...this.#meta(target),
             type: "activity.created",
             payload: { ...activity },
           });
           board.setSessionState(session.id, state, this.#meta(target));
+          const type =
+            state === "complete" ? WORKER_COMPLETED : state === "error" ? WORKER_FAILED : undefined;
+          if (type !== undefined)
+            log.append({
+              ...this.#meta(target),
+              // Recovery tracks the issue's current thread; the router derives
+              // the authorized recipient from the immutable session origin.
+              threadId: null,
+              type,
+              causedBy: evidence.id,
+              payload: {
+                sessionId: session.id,
+                issueId: target.issue.id,
+                reason: workerWakeReason(type),
+              },
+            });
         }
       });
     } catch (error) {
