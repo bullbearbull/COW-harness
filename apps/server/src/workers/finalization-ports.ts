@@ -6,7 +6,11 @@ import type { WorkerWorkspace } from "./workspace.js";
 export type TerminalOutcome = "done" | "error" | "canceled";
 
 export interface FinalizationWorkspace extends WorkerWorkspace {
-  /** Inspect the exact session's worktree. Missing is meaningful during recovery. */
+  /**
+   * Inspect the exact session's worktree. Null is authoritative absence:
+   * an unsettled preparation that can still materialize the workspace, or
+   * an unavailable/ambiguous inspection, must reject rather than report null.
+   */
   inspect(
     sessionId: string,
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
