@@ -365,7 +365,8 @@ function AssignmentStep({
           explore 모델 지정 필요: 사용 가능한 모델을 선택하세요.
         </p>
       )}
-      {!status.workerRoleConfigured && (
+      {status.workerWrites && <p role="status">{status.workerWrites.detail}</p>}
+      {!status.workerRoleConfigured && !status.workerWrites && (
         <p>
           The default Worker role is not configured for repository writes. A custom integration can
           register an approved role using <code>Engine.addWorker</code>.

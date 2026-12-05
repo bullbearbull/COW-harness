@@ -659,6 +659,10 @@ export class Workspaces {
   }
 
   /** Retry only an exact generation marker when its issue directory is gone. */
+  async isPreparationDirectoryAbsent(issueId: string) {
+    return !(await this.checkedIssue(issueId));
+  }
+
   async recoverRemovedPreparation({ issueId, generation, sessionId }: SessionGeneration) {
     if (await this.checkedIssue(issueId)) return false;
     const stored = await this.readGeneration(issueId);

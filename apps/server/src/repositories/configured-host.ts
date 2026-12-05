@@ -16,6 +16,11 @@ export interface ConfiguredRepoHost {
   repo: RepoHost;
   /** Scope for new project settings. Never replaces an existing project setting. */
   repository?: string;
+  /** Read source for exact engine-owned checkout bundles, never for publication. */
+  checkoutSource?(repository: string): {
+    source: string | URL;
+    credential?: { origin: string; username: string; token: string };
+  };
 }
 
 function tokenFrom(env: Environment): string {
@@ -66,6 +71,7 @@ export function configuredRepoHost(
   validateRepo(repository);
   let host: RepoHost;
   let hasGitHubGraphql = false;
+  let checkoutSource: NonNullable<ConfiguredRepoHost["checkoutSource"]>;
   if (mode === "github") {
     const apiUrl = configuredApi(env.COW_GITHUB_API_URL, "COW_GITHUB_API_URL");
     let graphqlUrl = configuredApi(env.COW_GITHUB_GRAPHQL_URL, "COW_GITHUB_GRAPHQL_URL");
@@ -80,13 +86,24 @@ export function configuredRepoHost(
       graphqlUrl !== undefined ||
       apiUrl === undefined ||
       apiUrl.replace(/\/+$/u, "") === "https://api.github.com";
-    host = new GitHubRepoHost({ token: tokenFrom(env), apiUrl, graphqlUrl, fetch });
+    const token = tokenFrom(env);
+    const github = new GitHubRepoHost({ token, apiUrl, graphqlUrl, fetch });
+    host = github;
+    checkoutSource = (requested) => {
+      const identity = github.repositoryIdentity(name(requested));
+      const source = new URL(`https://${identity.host}/${identity.name}.git`);
+      return { source, credential: { origin: source.origin, username: "x-access-token", token } };
+    };
   } else {
     const path = env.COW_LOCAL_GIT_DIR;
     if (path === undefined || !isAbsolute(path) || path.includes("\0")) {
       throw new Error("COW_LOCAL_GIT_DIR must be an absolute Git directory inside the server.");
     }
     host = new LocalGitRepoHost({ repos: { [repository]: path } });
+    checkoutSource = (requested) => {
+      name(requested);
+      return { source: path };
+    };
   }
   const inScope = (requested: string) =>
     host.sameRepositoryName?.(repository, requested) ?? repository === requested;
@@ -98,6 +115,7 @@ export function configuredRepoHost(
   const localRefusal = "Repository publication is disabled for the local-git host.";
   return {
     repository,
+    checkoutSource,
     repo: {
       ...(host.repositoryIdentity === undefined
         ? {}

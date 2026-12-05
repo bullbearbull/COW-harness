@@ -6,6 +6,7 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import {
   BUNDLE_LIMIT,
+  checkCheckoutBudget,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   privateBundle,
@@ -1042,4 +1043,27 @@ it("preserves the admitted owner's bundle across a rejected stale removal", asyn
       server.closeAllConnections();
     });
   }
+});
+
+it("budgets expanded bytes for each changed path even when it reuses one blob", async () => {
+  const { root } = await temp();
+  const origin = path.join(root, "source");
+  await mkdir(origin);
+  git(origin, "init", "-q");
+  git(origin, "config", "user.name", "Fixture");
+  git(origin, "config", "user.email", "fixture@example.test");
+  await writeFile(path.join(origin, "base"), "original");
+  git(origin, "add", ".");
+  git(origin, "commit", "-qm", "Base fixture");
+  const base = git(origin, "rev-parse", "HEAD");
+  for (const name of ["one", "two"]) await writeFile(path.join(origin, name), "x".repeat(4096));
+  git(origin, "add", ".");
+  git(origin, "commit", "-qm", "Add sample files");
+  const head = git(origin, "rev-parse", "HEAD");
+  await expect(checkCheckoutBudget(origin, root, "git", base, head, 12_000n)).rejects.toMatchObject(
+    { error: { code: "limit" } },
+  );
+  await expect(
+    checkCheckoutBudget(origin, root, "git", base, head, 20_000n),
+  ).resolves.toBeUndefined();
 });

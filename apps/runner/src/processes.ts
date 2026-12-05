@@ -621,6 +621,39 @@ export class ProcessTracker {
     this.requireNoStartFence(worktree);
   }
 
+  /** Only before the HTTP listener starts, as PID 1 in a dedicated namespace. */
+  async recoverProcessCoverage() {
+    await this.ready;
+    if (process.platform !== "linux" || process.pid !== 1 || this.journal === undefined)
+      throw new RunnerError(
+        "forbidden",
+        "Process journal recovery requires the stopped runner's dedicated PID namespace replacement.",
+      );
+    const alone = async () => {
+      for (let pass = 0; pass < 2; pass++) {
+        const members = await this.inspection.table();
+        if (
+          members.get(process.pid) === undefined ||
+          [...members.values()].some((item) => item.pid !== process.pid && stillRunning(item))
+        )
+          return false;
+      }
+      return true;
+    };
+    await this.journal.recoverCoverage(true, alone);
+    this.tracked.clear();
+    this.groupGenerations.clear();
+    this.recovered.clear();
+    this.linkedIntents.clear();
+    this.failedStarts.clear();
+    this.workspaceOwners.clear();
+    this.fencedWorkspaces.clear();
+  }
+
+  canConfirmRuntimeAbsence() {
+    return this.restored && this.journal?.canConfirmRuntimeAbsence() === true;
+  }
+
   journalHealth() {
     return this.journal?.health();
   }
@@ -888,7 +921,7 @@ export class ProcessTracker {
   async terminationState(
     session: string,
     worktree: string,
-    generation: string,
+    generation: string | undefined,
   ): Promise<IdentityState> {
     try {
       await this.ready;

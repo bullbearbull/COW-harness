@@ -8,6 +8,7 @@ import type { ProviderCredentialStatus } from "../models/providers.js";
 import type { RepoHost } from "../ports.js";
 import { isReservedServerSecretEnv } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import type { WriteRunnerStatus } from "../workers/runner-workspace.js";
 
 export type SetupEnv = { Variables: { personId: string } };
 
@@ -16,6 +17,7 @@ export interface SetupOptions {
   credentialStatus?: () => readonly ProviderCredentialStatus[];
   /** An authenticated read on the configured repository host; no write port. */
   branchHead?: RepoHost["branchHead"];
+  workerWriteStatus?: () => { state: WriteRunnerStatus; detail: string };
 }
 
 const STEPS = ["owner", "repository", "providers", "assignments"] as const;
@@ -150,6 +152,9 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       providers,
       chatReady,
       workerRoleConfigured: roleConfigured("worker"),
+      ...(options.workerWriteStatus === undefined
+        ? {}
+        : { workerWrites: options.workerWriteStatus() }),
       workerAssignmentReady: assignmentReady("worker"),
       exploreRoleConfigured: roleConfigured("explore"),
       exploreAssignmentReady: assignmentReady("explore"),

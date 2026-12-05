@@ -42,6 +42,9 @@ it("passes the stopped-runner preflight only for a readable legacy-compatible jo
     expect(result.stderr).not.toContain(root);
     expect(await readFile(journal, "utf8")).toBe(before);
   }
+  await writeFile(journal, JSON.stringify(clean));
+  await writeFile(path.join(dir, "coverage-recovery.pending"), "");
+  expect(inspect().status).toBe(1);
   await writeFile(journal, "{ malformed");
   expect(inspect().status).toBe(1);
 });
