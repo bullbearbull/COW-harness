@@ -445,6 +445,12 @@ CREATE TABLE IF NOT EXISTS audit_installation (
 );
 INSERT OR IGNORE INTO audit_installation(singleton, key) VALUES (1, randomblob(32));
 `,
+  `
+CREATE TABLE model_turn_input (
+  sha TEXT PRIMARY KEY NOT NULL CHECK (length(sha) = 64 AND sha NOT GLOB '*[^0-9a-f]*'),
+  json TEXT NOT NULL CHECK (json_valid(json))
+);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

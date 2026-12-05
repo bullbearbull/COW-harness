@@ -28,7 +28,7 @@ export interface MoveDeps {
  * for one triggering event and calls tools until it stops (02 §2, 06 §2).
  * Ids are shown and taken as aliases from a table that lives for this move
  * only. The model connector makes the calls; each call it records is logged
- * as a `model.turn` with references instead of the prompt text.
+ * as a `model.turn` with references and the hash of its redacted input.
  */
 export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: string) {
   const agent = deps.board.getActor(agentId);
@@ -77,17 +77,6 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
     });
   }
 
-  const turn = (payload: Record<string, unknown>) =>
-    deps.log.append({
-      projectId,
-      threadId,
-      type: "model.turn",
-      actor,
-      trust: "relay",
-      payload: { role: layer, refs: input.refs, ...payload },
-      causedBy: triggerEventId,
-    });
-
   // A failed run ends the move; what already ran stays in the log, and the
   // connector records the failure next to the turns so the board can show
   // that the agent stopped.
@@ -106,8 +95,20 @@ export async function runMove(deps: MoveDeps, agentId: string, triggerEventId: s
     prompt: input.prompt,
     tools,
     maxSteps: deps.maxSteps,
-    record: (entry) => {
-      turn({ ...entry });
+    captureInput: true,
+    record: (entry, snapshot, captureFailed) => {
+      deps.log.appendModelTurn(
+        {
+          projectId,
+          threadId,
+          actor,
+          trust: "relay",
+          payload: { role: layer, refs: input.refs, ...entry },
+          causedBy: triggerEventId,
+        },
+        snapshot,
+        captureFailed,
+      );
     },
   });
   if (answer !== undefined) {
