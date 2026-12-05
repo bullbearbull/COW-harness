@@ -997,3 +997,229 @@ it("keeps only the latest 100 messages after refreshing without a successful his
     rollingThreadNotes(4, 103).map((_item, i) => `Rolling note ${4 + i}`),
   );
 });
+
+function unresolvedThreadMerge(requestMessageId: string): DecisionView {
+  return {
+    ...card,
+    status: "answered",
+    requestMessageId,
+    chosen: 0,
+    canRecordMergeHostOutcome: true,
+    request: {
+      ...card.request,
+      question: "Thread outcome to record",
+      options: card.request.options.map((option, index) => ({ ...option, executes: index === 0 })),
+      action: {
+        type: "pr.merge",
+        repo: "owner/fixture",
+        pr: 1,
+        headSha: "a".repeat(40),
+        method: "squash",
+      },
+    },
+  };
+}
+
+function threadMergeMessage(decision: DecisionView): MessageEnvelope {
+  return {
+    ...envelope,
+    id: decision.requestMessageId,
+    kind: "decision.request",
+    body: decision.request,
+  };
+}
+
+function threadMergeResponse(decision: DecisionView, timeline: MessageEnvelope[], cursor?: string) {
+  return Response.json(
+    { thread, decisions: [decision], messages: timeline } satisfies ThreadDetail,
+    cursor === undefined ? undefined : { headers: { "X-Cow-Thread-Older-Cursor": cursor } },
+  );
+}
+
+function recordedThreadMerge(decision: DecisionView): DecisionView {
+  return {
+    ...decision,
+    canRecordMergeHostOutcome: false,
+    execution: {
+      ok: true,
+      detail: { reason: "merge_host_outcome_recorded", hostOutcome: "not_merged" },
+    },
+  };
+}
+
+const OUTCOME_PATH = `/api/decisions/${CARD}/host-outcome`;
+const OUTCOME_TEXT = "Owner checked the host: not merged. Recording this did not run a merge.";
+
+it.each([false, true])(
+  "keeps the first merge panel through a sliding head and reconciles once after recording (failed read: %s)",
+  async (failedRead) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    const decision = unresolvedThreadMerge(rollingThreadNote(101).id);
+    const next = rollingThreadNotes(102, 201);
+    const sliding = deferredResponse();
+    const recording = deferredResponse();
+    const reconcile = deferredResponse();
+    server.reply(THREAD_PATH, async () =>
+      threadMergeResponse(
+        decision,
+        [threadMergeMessage(decision), ...rollingThreadNotes(102, 200)],
+        decision.requestMessageId,
+      ),
+    );
+    server.reply(THREAD_PATH, () => sliding.pending);
+    server.reply(THREAD_PATH, () => reconcile.pending);
+    server.reply(OUTCOME_PATH, () => recording.pending);
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    await user.click(screen.getByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge decision" });
+    await user.click(within(panel).getByRole("button", { name: "Host checked: not merged" }));
+    const recordOptions = server.fetchImpl.mock.calls.find(([path]) => path === OUTCOME_PATH)?.[1];
+    expect(recordOptions?.signal?.aborted).toBe(false);
+
+    await act(async () => server.note(7, "Latest head advanced."));
+    await waitFor(() => expect(count(server, THREAD_PATH)).toBe(2));
+    const slideResponse = threadMergeResponse(decision, next, rollingThreadNote(102).id);
+    await act(async () => sliding.release(slideResponse));
+    expect(slideResponse.bodyUsed).toBe(true);
+    expect(screen.getByRole("region", { name: "Merge decision" })).toBe(panel);
+    expect(
+      screen.queryByRole("region", { name: "Earlier merge decisions needing confirmation" }),
+    ).toBeNull();
+    expect(recordOptions?.signal?.aborted).toBe(false);
+    expect(screen.queryByText("Rolling note 201")).toBeNull();
+
+    await act(async () => recording.release(Response.json({ hostOutcome: "not_merged" })));
+    expect(await within(panel).findByText(OUTCOME_TEXT)).toBeTruthy();
+    await waitFor(() => expect(count(server, THREAD_PATH)).toBe(3));
+    expect(recordOptions?.signal?.aborted).toBe(false);
+    expect(count(server, OUTCOME_PATH)).toBe(1);
+
+    const confirmed = () =>
+      threadMergeResponse(recordedThreadMerge(decision), next, rollingThreadNote(102).id);
+    if (failedRead) {
+      await act(async () => reconcile.release(new Response(null, { status: 503 })));
+      expect(await screen.findByText("Request failed (503).")).toBeTruthy();
+      expect(within(panel).getByText(OUTCOME_TEXT)).toBeTruthy();
+      server.reply(THREAD_PATH, async () => confirmed());
+      await user.click(screen.getByRole("button", { name: "Refresh thread" }));
+    } else {
+      await act(async () => reconcile.release(confirmed()));
+    }
+    expect(await screen.findByText("Rolling note 201")).toBeTruthy();
+    expect(visibleRollingNotes()).toHaveLength(100);
+    expect(screen.queryByRole("region", { name: "Merge decision" })).toBeNull();
+    expect(count(server, THREAD_PATH)).toBe(failedRead ? 4 : 3);
+  },
+);
+
+it("keeps an Earlier merge card mounted when past history is parsed before recording but not rendered yet", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const decision = unresolvedThreadMerge(rollingThreadNote(100).id);
+  const latest = rollingThreadNotes(101, 200);
+  const older = deferredResponse();
+  const recording = deferredResponse();
+  const reconcile = deferredResponse();
+  const previousPath = `${THREAD_PATH}?cursor=${rollingThreadNote(101).id}`;
+  server.reply(THREAD_PATH, async () =>
+    threadMergeResponse(decision, latest, rollingThreadNote(101).id),
+  );
+  server.reply(THREAD_PATH, () => reconcile.pending);
+  server.reply(previousPath, () => older.pending);
+  server.reply(OUTCOME_PATH, () => recording.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const earlier = screen.getByRole("region", {
+    name: "Earlier merge decisions needing confirmation",
+  });
+  await user.click(within(earlier).getByRole("button", { name: "Review merge" }));
+  const button = within(earlier).getByRole("button", { name: "Host checked: not merged" });
+  await user.click(screen.getByRole("button", { name: "이전 메시지 보기" }));
+  const historyOptions = server.fetchImpl.mock.calls.find(([path]) => path === previousPath)?.[1];
+  const historyResponse = Response.json({ messages: [threadMergeMessage(decision)] });
+
+  await act(async () => {
+    older.release(historyResponse);
+    // Flush the parsed response and state updater, but not React's batched DOM commit.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(historyResponse.bodyUsed).toBe(true);
+    expect(button.isConnected).toBe(true);
+    button.click();
+  });
+
+  expect(historyOptions?.signal?.aborted).toBe(false);
+  const recordOptions = server.fetchImpl.mock.calls.find(([path]) => path === OUTCOME_PATH)?.[1];
+  expect(recordOptions?.signal?.aborted).toBe(false);
+  expect(screen.getByRole("region", { name: "Earlier merge decisions needing confirmation" })).toBe(
+    earlier,
+  );
+  await act(async () => recording.release(Response.json({ hostOutcome: "not_merged" })));
+  expect(await within(earlier).findByText(OUTCOME_TEXT)).toBeTruthy();
+  await waitFor(() => expect(count(server, THREAD_PATH)).toBe(2));
+  await act(async () =>
+    reconcile.release(threadMergeResponse(recordedThreadMerge(decision), latest)),
+  );
+  expect(
+    screen.queryByRole("region", { name: "Earlier merge decisions needing confirmation" }),
+  ).toBeNull();
+  expect(screen.getByText(OUTCOME_TEXT)).toBeTruthy();
+  expect(count(server, OUTCOME_PATH)).toBe(1);
+  expect(count(server, THREAD_PATH)).toBe(2);
+});
+
+it("caps passively accumulated overlapping messages and uses the new oldest cursor to recover evicted rows", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const pagePath = `${THREAD_PATH}?cursor=${rollingThreadNote(101).id}`;
+  server.reply(THREAD_PATH, async () => rollingThreadPage(101, 200));
+  server.reply(pagePath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const label = "이전 메시지 보기";
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("Rolling note 1");
+  expect(visibleRollingNotes()).toHaveLength(200);
+
+  for (const [i, last] of [250, 300, 350, 400].entries()) {
+    server.reply(THREAD_PATH, async () => rollingThreadPage(last - 99, last));
+    await act(async () => server.note(3 + i, "More notes landed."));
+    await screen.findByText(`Rolling note ${last}`);
+    expect(visibleRollingNotes()).toHaveLength(Math.min(last, 300));
+  }
+  expect(visibleRollingNotes()).toEqual(
+    rollingThreadNotes(101, 400).map((_item, i) => `Rolling note ${101 + i}`),
+  );
+  server.reply(pagePath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("Rolling note 1");
+  expect(count(server, pagePath)).toBe(2);
+  expect(visibleRollingNotes()).toHaveLength(400);
+});
+
+it("reads the server-recorded outcome on return after navigation aborted the local recording", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const decision = unresolvedThreadMerge(rollingThreadNote(101).id);
+  const timeline = [threadMergeMessage(decision), ...rollingThreadNotes(102, 200)];
+  const recording = deferredResponse();
+  server.reply(THREAD_PATH, async () => threadMergeResponse(decision, timeline));
+  server.reply(THREAD_PATH, async () =>
+    threadMergeResponse(recordedThreadMerge(decision), timeline),
+  );
+  server.reply(OUTCOME_PATH, () => recording.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  await user.click(screen.getByRole("button", { name: "Review merge" }));
+  await user.click(screen.getByRole("button", { name: "Host checked: not merged" }));
+  const recordedRequest = server.fetchImpl.mock.calls.find(([path]) => path === OUTCOME_PATH)?.[1];
+  expect(recordedRequest?.signal?.aborted).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Project chat" }));
+  expect(recordedRequest?.signal?.aborted).toBe(true);
+  await act(async () => recording.release(Response.json({ hostOutcome: "not_merged" })));
+  await user.click(screen.getByRole("button", { name: "Review notes (working)" }));
+  expect(await screen.findByText(OUTCOME_TEXT)).toBeTruthy();
+  expect(count(server, OUTCOME_PATH)).toBe(1);
+  expect(count(server, THREAD_PATH)).toBe(2);
+});
