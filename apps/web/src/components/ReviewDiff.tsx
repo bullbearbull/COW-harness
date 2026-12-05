@@ -102,6 +102,8 @@ export function ReviewDiff({
   const live = visibleReview(review, firstRevision);
   const revisionMismatch =
     firstRevision !== undefined && review !== undefined && live === undefined;
+  const revisionUnverified =
+    !latest.loading && latest.error === undefined && latest.data?.liveReview === "unavailable";
   const attemptedReviewReload = useRef<typeof firstRevision>(undefined);
   useEffect(() => {
     if (
@@ -161,17 +163,20 @@ export function ReviewDiff({
       {live !== undefined && <h5>Changed files</h5>}
       {live?.truncated && <p>Part of the diff is not available.</p>}
       {live?.files.length === 0 && <p>No changed files reported.</p>}
-      {latest.error && (
+      {latest.error !== undefined && (
         <p role="status">
-          Diff comments could not be loaded.{" "}
+          Diff comments could not be loaded. {review === undefined ? "" : "Merge is unavailable. "}
           <button type="button" onClick={latest.reload}>
             Retry comments
           </button>
         </p>
       )}
-      {revisionMismatch && comments.length === 0 && (
-        <p role="status">The current review revision is unavailable.</p>
-      )}
+      {comments.length === 0 &&
+        (revisionUnverified ? (
+          <p role="status">The current review revision could not be verified.</p>
+        ) : (
+          revisionMismatch && <p role="status">The current review revision is unavailable.</p>
+        ))}
       {live === undefined && comments.length > 0 && (
         <section aria-label="Saved diff comments">
           <h5>Saved diff comments</h5>
