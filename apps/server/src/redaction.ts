@@ -1,7 +1,5 @@
-import { redactSecrets } from "@cow-harness/policy";
+import { redactSecrets, scanSecrets } from "@cow-harness/policy";
 import { ActorId, SessionId } from "@cow-harness/protocol";
-
-const identity = (text: string) => text;
 
 const OMITTED_METADATA =
   /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
@@ -23,10 +21,132 @@ const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
 const INLINE_AUTH =
   /\b(?:authorization|proxy[-_ ]?authorization|cookies?|set[-_ ]?cookie|api[-_ ]?key|access[-_ ]?(?:token|key)|refresh[-_ ]?token|client[-_ ]?secret|private[-_ ]?key|password|passwd|credentials?)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic)\s+[^\s<>"'`]+|[^\s,;]+)|\b(?:bearer|basic)\s+[^\s<>"'`]+/gi;
 
+let previousToken: string | undefined;
+let previousPattern: RegExp | undefined;
+
+function mcpTokenPattern(): RegExp | undefined {
+  const token = process.env.COW_MCP_READ_TOKEN;
+  if (token === previousToken) return previousPattern;
+  previousToken = token;
+  previousPattern =
+    token !== undefined && token.length >= 24
+      ? new RegExp(
+          Array.from(token, (char) => {
+            const literal = `\\u{${char.codePointAt(0)?.toString(16)}}`;
+            const bytes = Array.from(
+              Buffer.from(char),
+              (byte) =>
+                `%${byte
+                  .toString(16)
+                  .padStart(2, "0")
+                  .replace(/[a-f]/g, (hex) => `[${hex}${hex.toUpperCase()}]`)}`,
+            ).join("");
+            return `(?:${literal}|${bytes})`;
+          }).join(""),
+          // WHATWG URL serialization lowercases host names.
+          "giu",
+        )
+      : undefined;
+  return previousPattern;
+}
+
+type Range = { start: number; end: number };
+
+/** Reports exact credential spans against the unmodified input. */
+export type CredentialMask = {
+  ranges(text: string): Range[];
+};
+
+export function exactCredentialMask(credential: string): CredentialMask {
+  return {
+    ranges(text: string): Range[] {
+      const ranges: Range[] = [];
+      if (credential === "") return ranges;
+      for (
+        let start = text.indexOf(credential);
+        start !== -1;
+        start = text.indexOf(credential, start + 1)
+      ) {
+        ranges.push({ start, end: start + credential.length });
+      }
+      return ranges;
+    },
+  };
+}
+
+export function maskExactCredentials(text: string, mask?: CredentialMask): string {
+  return mask === undefined ? text : maskRanges(text, [...mask.ranges(text)], "<SECRET>");
+}
+
+function matches(text: string, pattern: RegExp | undefined): Range[] {
+  if (pattern === undefined) return [];
+  return Array.from(text.matchAll(pattern), ({ index, 0: value }) => ({
+    start: index,
+    end: index + value.length,
+  }));
+}
+
+function maskRanges(text: string, ranges: Range[], replacement: string): string {
+  ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+  const merged: Range[] = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last !== undefined && range.start < last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  let output = "";
+  let cursor = 0;
+  for (const range of merged) {
+    output += text.slice(cursor, range.start) + replacement;
+    cursor = range.end;
+  }
+  return output + text.slice(cursor);
+}
+
+function exactRanges(
+  text: string,
+  token: RegExp | undefined,
+  mask: CredentialMask | undefined,
+): Range[] {
+  return [...matches(text, token), ...(mask?.ranges(text) ?? [])];
+}
+
+function credentialRanges(
+  text: string,
+  token: RegExp | undefined,
+  mask: CredentialMask | undefined,
+): Range[] {
+  return [...exactRanges(text, token, mask), ...matches(text, INLINE_AUTH), ...scanSecrets(text)];
+}
+
+function decodedExactRanges(
+  path: string,
+  token: RegExp | undefined,
+  mask: CredentialMask | undefined,
+): Range[] {
+  if ((token === undefined && mask === undefined) || !path.includes("%")) return [];
+  const decoded = decodeURIComponent(path);
+  const ranges = exactRanges(decoded, token, mask);
+  if (ranges.length === 0) return [];
+  // Match decoded UTF-16 indices back to serialized path offsets, including encoded slashes.
+  const offsets = [0];
+  let offset = 0;
+  for (const char of decoded) {
+    if (char.length === 2) offsets.push(offset);
+    offset += path[offset] === "%" ? Buffer.byteLength(char) * 3 : char.length;
+    offsets.push(offset);
+  }
+  return ranges.map(({ start, end }) => ({
+    start: offsets[start] ?? 0,
+    end: offsets[end] ?? path.length,
+  }));
+}
+
 function stripUrlMetadata(
   input: string,
-  mask: (text: string) => string,
+  mask: CredentialMask | undefined,
   preserveCleanAddress: boolean,
+  mcpToken: RegExp | undefined,
 ): string {
   try {
     const url = new URL(input);
@@ -37,13 +157,21 @@ function stripUrlMetadata(
     url.password = "";
     url.search = "";
     url.hash = "";
-    url.pathname = url.pathname
-      .split("/")
-      .map((part) => {
-        const decoded = decodeURIComponent(part);
-        return redactSecrets(mask(decoded)).text === decoded ? part : "<SECRET>";
-      })
-      .join("/");
+    // Tokens can span literal or encoded slashes. Collect raw and decoded
+    // matches before reading the original individual segments for other credentials.
+    const ranges = [
+      ...exactRanges(originalPath, mcpToken, mask),
+      ...decodedExactRanges(originalPath, mcpToken, mask),
+    ];
+    let start = 0;
+    for (const part of originalPath.split("/")) {
+      const decoded = decodeURIComponent(part);
+      if (credentialRanges(decoded, undefined, undefined).length > 0) {
+        ranges.push({ start, end: start + part.length });
+      }
+      start += part.length + 1;
+    }
+    url.pathname = maskRanges(originalPath, ranges, "%3CSECRET%3E");
     return preserveCleanAddress && !hasMetadata && url.pathname === originalPath ? input : url.href;
   } catch {
     // Do not retain a URL-like token when its credential boundary is unclear.
@@ -53,15 +181,20 @@ function stripUrlMetadata(
 
 export function redactText(
   text: string,
-  mask: (text: string) => string = identity,
+  mask?: CredentialMask,
   preserveCleanAddress = true,
 ): string {
+  const token = mcpTokenPattern();
   const transportSafe = text
     .replace(COOKIE_HEADER, "<SECRET>")
-    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress))
-    .replace(DATA_URL, "<DATA>")
-    .replace(INLINE_AUTH, "<SECRET>");
-  return redactSecrets(mask(transportSafe)).text;
+    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token))
+    .replace(DATA_URL, "<DATA>");
+  const credentialsSafe = maskRanges(
+    transportSafe,
+    credentialRanges(transportSafe, token, mask),
+    "<SECRET>",
+  );
+  return redactSecrets(credentialsSafe).text;
 }
 
 /** Snapshots omit adapter transport metadata; other records preserve the field shape. */

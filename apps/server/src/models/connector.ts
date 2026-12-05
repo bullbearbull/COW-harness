@@ -11,6 +11,7 @@ import {
   wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
+import { type CredentialMask, maskExactCredentials } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
@@ -34,7 +35,7 @@ export interface ModelEntry {
   localOrigin?: string;
   credentialEnvName?: string;
   /** Masks the exact configured credential without exposing it to the connector. */
-  maskCredential?: (text: string) => string;
+  maskCredential?: CredentialMask;
   /** Without a price the connector records tokens but no cost. */
   price?: ModelPrice;
   /** True to pass the assigned effort to a provider that supports it (04 §1). */
@@ -226,7 +227,7 @@ export class ModelConnector {
       });
       throw new Error(error);
     }
-    const mask = entry.maskCredential ?? ((text: string) => text);
+    const mask = (text: string) => maskExactCredentials(text, entry.maskCredential);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     let snapshot: StoredTurnInput | undefined;
@@ -268,7 +269,7 @@ export class ModelConnector {
                       frequencyPenalty: params.frequencyPenalty,
                       seed: params.seed,
                     },
-                    mask,
+                    entry.maskCredential,
                   );
                   captureFailed = false;
                 } catch {

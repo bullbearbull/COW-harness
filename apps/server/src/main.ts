@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { ActorKind, Effort } from "@cow-harness/protocol";
 import { serve } from "@hono/node-server";
 import { z } from "zod";
-import { createApi } from "./api/app.js";
+import { createApi, sameApiToken, scopedMcpBearer, validateMcpReadToken } from "./api/app.js";
 import { Engine } from "./engine.js";
 import { enabledPlanPresets, warnEnabledPlans } from "./models/plans.js";
 import { ModelCatalogConfig, modelCatalog, providerCredentialStatus } from "./models/providers.js";
@@ -36,6 +36,10 @@ const Env = z.object({
   COW_DATABASE: z.string().min(1).default("data/cow.db"),
   COW_PAUSE_WORKER_DISPATCH: z.enum(["0", "1"]).default("0"),
   COW_MCP: z.string().optional(),
+  COW_MCP_READ_TOKEN: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().optional(),
+  ),
   COW_PORT: z.coerce.number().int().positive().default(8787),
   /**
    * The address to listen on. The server speaks plain HTTP and the owner's
@@ -85,6 +89,22 @@ if (!process.env.COW_COORDINATOR_MODEL?.trim()) {
   process.exit(1);
 }
 const env = Env.parse(process.env);
+if (env.COW_MCP_READ_TOKEN !== undefined) {
+  try {
+    validateMcpReadToken(env.COW_MCP_READ_TOKEN);
+  } catch (error) {
+    // Only the fixed validation message is printed, never the token.
+    console.error(error instanceof Error ? error.message : "COW_MCP_READ_TOKEN is invalid.");
+    process.exit(1);
+  }
+}
+if (
+  env.COW_MCP_READ_TOKEN !== undefined &&
+  sameApiToken(env.COW_OWNER_TOKEN, env.COW_MCP_READ_TOKEN)
+) {
+  console.error("COW_MCP_READ_TOKEN must differ from the owner token.");
+  process.exit(1);
+}
 const { repo, repository, checkoutSource } = configuredRepoHost(process.env);
 const { client, probe, writes } = configureRunner(process.env);
 const writeRunner = configureWriteRunner(
@@ -218,6 +238,9 @@ let webHealth: WebUiHealth = { status: "api_only", reason: "missing_build" };
 const app = createApi(engine, {
   ...(env.COW_MCP === "1" ? { mcp: { listenerPort: env.COW_PORT } } : {}),
   tokens: [{ token: env.COW_OWNER_TOKEN, personId: owner.id }],
+  ...(env.COW_MCP_READ_TOKEN === undefined
+    ? {}
+    : { mcpReadToken: { token: env.COW_MCP_READ_TOKEN, personId: owner.id } }),
   setup: {
     credentialStatus: () => providerCredentialStatus(configs),
     workerWriteStatus: () => ({
@@ -236,9 +259,11 @@ const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", 
     }
   },
 });
+const isScopedBearer = scopedMcpBearer(env.COW_MCP_READ_TOKEN, env.COW_MCP === "1");
 const server = serve(
   {
-    fetch: (request, { incoming }) => web(request, incoming.url),
+    fetch: (request, { incoming }) =>
+      isScopedBearer(request) ? app.fetch(request) : web(request, incoming.url),
     port: env.COW_PORT,
     hostname: env.COW_HOST,
   },

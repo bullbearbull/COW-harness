@@ -2,6 +2,7 @@ import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
+import { exactCredentialMask } from "../redaction.js";
 import { getAdapter, providerBaseURL } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
 import {
@@ -232,7 +233,7 @@ function modelEntry(
         enableEffort: config.effort !== false,
         fetch: providerFetch,
       }),
-      maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>"),
+      maskCredential: exactCredentialMask(apiKey),
     };
   }
   const transport = { baseURL, ...(apiKey ? { apiKey } : {}), fetch: providerFetch };
@@ -248,7 +249,7 @@ function modelEntry(
   return {
     ...metadata,
     model,
-    ...(apiKey ? { maskCredential: (text: string) => text.replaceAll(apiKey, "<SECRET>") } : {}),
+    ...(apiKey ? { maskCredential: exactCredentialMask(apiKey) } : {}),
   };
 }
 
