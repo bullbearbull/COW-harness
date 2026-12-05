@@ -552,6 +552,7 @@ export class ProcessTracker {
                 this.workspaceOwners.set(row.session, journal.workspace(row.issue));
                 this.recovered.set(row.pid, row.start);
               }
+              this.restored = true;
             });
   }
 
