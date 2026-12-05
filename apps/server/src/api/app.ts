@@ -9,7 +9,7 @@ import {
   ModelAssignmentChange,
   Text,
 } from "@cow-harness/protocol";
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
@@ -24,6 +24,7 @@ import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
+import { type McpOptions, registerMcp } from "./mcp.js";
 import { registerMergeLineCommentRoutes } from "./merge-line-comments.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
@@ -42,6 +43,7 @@ export interface ApiOptions {
   keepAliveMs?: number;
   serviceHealth?: () => { runner: RunnerHealth; web: WebUiHealth };
   setup?: SetupOptions;
+  mcp?: McpOptions;
 }
 
 const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
@@ -124,7 +126,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.get("/api/health", (c) => c.json({ ok: true, ...options.serviceHealth?.() }, 200));
 
-  app.use("/api/*", async (c, next) => {
+  const authenticate: MiddlewareHandler<ApiEnv> = async (c, next) => {
     const header = c.req.header("Authorization") ?? "";
     const match = /^Bearer (\S+)$/.exec(header);
     const presented = match?.[1] === undefined ? undefined : digest(match[1]);
@@ -143,7 +145,9 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     }
     c.set("personId", personId);
     await next();
-  });
+  };
+  app.use("/api/*", authenticate);
+  if (options.mcp !== undefined) registerMcp(app, engine, authenticate, options.mcp);
 
   registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
