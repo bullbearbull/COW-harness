@@ -1,0 +1,102 @@
+# 운영 환경 변수
+
+아래 기본값은 직접 실행 기준이다. Compose가 덮어쓰는 값은 별도로 표시했다.
+`필수`는 프로그램 시작에 필요하며, `조건부`는 해당 기능을 구성할 때 필요하다.
+값을 바꾼 뒤에는 해당 프로세스를 다시 시작한다.
+
+표에서 **비밀**로 표시한 값은 읽는 앱의 환경에서만 주입한다. 앱은 이 값을
+DB나 로그에 저장하지 않는다. 예외적으로 웹 화면에 직접 입력한 소유자 토큰은
+서버 환경을 읽는 것이 아니라 API 인증에 사용되며, 브라우저 세션 저장소에
+보관될 수 있다. 실제 값을 설정 예시, 모델 JSON, 소스 또는 명령행에 넣지 않는다.
+
+## 서버
+
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `COW_DATABASE` | 서버 | `data/cow.db`; Compose `/data/cow.db` | 선택 | SQLite 파일 경로. `:memory:`는 휘발성이다. |
+| `COW_HOST` | 서버 | `127.0.0.1`; Compose 컨테이너 `0.0.0.0` | 선택 | HTTP 리스너 주소. Compose 호스트에는 루프백으로만 포트를 연다. |
+| `COW_PORT` | 서버 | `8787`; Compose `8080` | 선택 | API와 빌드된 웹 화면의 포트. |
+| `COW_OWNER_HANDLE` | 서버 | `owner` | 선택 | 소유자 핸들. 기존 프로젝트 소유권을 이전하지 않는다. |
+| `COW_OWNER_NAME` | 서버 | `Owner` | 선택 | 새 소유자의 표시 이름. |
+| `COW_OWNER_TOKEN` | 서버 | 없음 | 필수 | **비밀**. API의 소유자 Bearer 토큰, 최소 24자. |
+| `COW_PROJECT_KEY` | 서버 | `APP` | 선택 | 시작할 프로젝트의 키. |
+| `COW_PROJECT_NAME` | 서버 | `Project` | 선택 | 새 프로젝트의 표시 이름. |
+| `COW_MODELS` | 서버, 로컬 모델 진단 CLI | 없음 | 필수 | 모델 별칭을 설정에 연결하는 JSON 객체. 키 값은 금지하고 환경 변수 이름만 넣는다. |
+| `COW_COORDINATOR_MODEL` | 서버 | 없음 | 필수 | Coordinator 초기 배정 모델의 카탈로그 별칭. |
+| `COW_ORCHESTRATOR_MODEL` | 서버 | Coordinator 모델과 같음 | 선택 | Orchestrator 초기 배정 모델의 카탈로그 별칭. |
+| `COW_ORCHESTRATOR_EFFORT` | 서버 | 미지정 | 선택 | Orchestrator 초기 effort: `low`, `medium`, `high`, `max`. |
+| `COW_PROVIDER_KEY_ORIGINS` | 서버, 모델 진단 CLI | 추가 허용 목록 없음 | 선택 | 키 변수별 추가 승인 HTTP(S) origin의 JSON 객체. 키 값이나 경로는 넣지 않는다. |
+| `COW_PLAN_PRESETS_ENABLED` | 서버, 라이브 진단 CLI | 전부 비활성 | 선택 | 공급자가 허용한 구독 프리셋의 기본 ID를 쉼표로 구분한다. |
+| `ANTHROPIC_BASE_URL` | 서버 | Anthropic 프리셋 주소 | 선택 | 레거시 `provider: anthropic` 설정의 주소. 명시한 `baseURL`보다 우선하지 않으며 키 전송 권한을 주지 않는다. |
+
+## 저장소 호스트
+
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `COW_REPO_HOST` | 서버 | 연결 안 함 | 선택 | `github` 또는 읽기 전용 `local-git`; 저장소 하나로 범위를 제한한다. |
+| `COW_REPO_OWNER` | 서버 | 없음 | 조건부 | 저장소 호스트를 선택했을 때 소유자 이름. |
+| `COW_REPO_NAME` | 서버 | 없음 | 조건부 | 저장소 호스트를 선택했을 때 저장소 이름. |
+| `COW_GITHUB_TOKEN` | 서버 | 없음 | 조건부 | **비밀**. GitHub 호스트를 사용할 때만 필요하다. |
+| `COW_GITHUB_API_URL` | 서버 | `https://api.github.com` | 선택 | GitHub REST HTTPS 주소. 사용자 정보, 쿼리, 프래그먼트 금지. |
+| `COW_GITHUB_GRAPHQL_URL` | 서버 | 공개 GitHub 주소 또는 REST의 `/api/v3`에서 유도 | 조건부 | 다른 REST 주소에서 GraphQL 브랜치 삭제를 쓰려면 HTTPS 주소를 명시한다. |
+| `COW_LOCAL_GIT_DIR` | 서버 | 없음 | 조건부 | `local-git`로 읽을 서버 내부 Git 디렉터리의 절대 경로. |
+
+## 러너와 웹 개발 서버
+
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `COW_RUNNER_URL` | 서버 | 연결 안 함; Compose `http://runner:8788` | 선택 | 러너 HTTP(S) 주소. 공개 호스트에는 HTTPS를 사용한다. |
+| `COW_RUNNER_ALLOW_PRIVATE_NETWORK` | 서버, 러너 | `0`; Compose `1` | 선택 | 러너의 비루프백 바인딩과 서버의 사설 주소·단일 라벨 호스트 HTTP 연결에 필요한 옵트인. 격리된 네트워크에만 사용한다. |
+| `COW_WORKER_WRITES` | 서버 | `0` | 선택 | 쓰기 옵트인. 현재 운영 서버 연결은 읽기 전용이라 `1`이어도 쓰기를 시작하지 않는다. |
+| `COW_RUNNER_HOST` | 러너 | `127.0.0.1`; Compose `0.0.0.0` | 선택 | 리스너 주소. Compose는 러너의 호스트 포트를 공개하지 않는다. |
+| `COW_RUNNER_PORT` | 러너 | `8788` | 선택 | 리스너 포트, 1–65535. |
+| `COW_RUNNER_ROOT` | 러너 | `/workspaces`; 이미지·Compose `/runner-data/workspaces` | 선택 | 작업공간 데이터의 절대 경로. |
+| `COW_RUNNER_TOKEN` | 러너 | 없음 | 필수 | **비밀**. 전체 권한 토큰, 공백 없는 표시 ASCII 24자 이상. Compose 서버에는 빈 값으로 덮어쓴다. |
+| `COW_RUNNER_READ_TOKEN` | 서버, 러너 | 없음 | 조건부 | **비밀**. 보호된 읽기에만 쓰는 두 앱의 동일 토큰. 전체 토큰과 달라야 하며 표시 ASCII 24자 이상. 비우면 러너 읽기 인증이 꺼진다. |
+| `COW_RUNNER_COMMAND_PATH` | 러너 | 상속한 `PATH` 또는 빈 값 | 선택 | 허용된 명령에만 전달하는 검색 경로. |
+| `COW_API_URL` | 웹 개발 서버(Vite) | `http://127.0.0.1:8787` | 선택 | Vite의 `/api` 프록시 대상. 웹 빌드나 브라우저 환경 변수는 아니다. |
+
+## 공급자 자격증명
+
+모두 **비밀**이며 기본값은 없다. 선택한 공급자·모델에서만 필요하다.
+해당 키가 비어 있으면 원격 모델을 사용할 수 없으며, 키 없는 명시적 로컬
+어댑터에서는 키가 필요 없다. 구독 키를 설정해도 플랜이 활성화되지는 않는다.
+[구독 플랜 안내와 사용자 책임](08-model-adapters.md#구독-플랜-사용-시-주의)을 확인한다.
+
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `ANTHROPIC_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | Anthropic의 기본 키 이름. |
+| `ZAI_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | Z.AI 종량제 전용. |
+| `MINIMAX_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | MiniMax 종량제 전용. |
+| `STEPFUN_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | StepFun 종량제 전용. |
+| `QWENCLOUD_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | 싱가포르 QwenCloud 종량제 전용. |
+| `ZAI_CODING_PLAN_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | Z.AI Coding Plan 전용. |
+| `MINIMAX_M_PLAN_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | MiniMax M Plan 전용. |
+| `STEPFUN_PLAN_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | StepFun Step Plan 전용. |
+| `QWENCLOUD_TOKEN_PLAN_API_KEY` | 서버, 라이브 진단 CLI | 없음 | 조건부 | QwenCloud Token Plan 전용. |
+| `apiKeyEnv`에 지정한 사용자 변수 | 서버, 로컬 모델 진단 CLI | 없음 | 조건부 | 커스텀 공급자 전용 키. 예시의 `LAN_MODEL_KEY`, `HOSTED_MODEL_KEY`, `CUSTOM_MODEL_API_KEY`는 고정 이름이 아니다. |
+
+## 수동 진단과 런타임
+
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `COW_SMOKE_RUN` | 서버 스모크 CLI | 실행 안 함 | 조건부 | `1`일 때만 명시적으로 실행한다. 외부 모델이면 비용이 발생할 수 있다. |
+| `COW_SMOKE_MODEL` | 서버 스모크 CLI | 없음 | 조건부 | 스모크 실행 시 키 값 없는 모델 설정 JSON 하나. |
+| `COW_ADAPTER_LIVE_ANTHROPIC_MODEL` | 서버 라이브 진단 CLI | `claude-opus-4-6` | 선택 | Anthropic 모델 ID를 바꾼다. |
+| `COW_ADAPTER_LIVE_ZAI_MODEL` | 서버 라이브 진단 CLI | `glm-5.3` | 선택 | Z.AI 종량제 모델 ID를 바꾼다. |
+| `COW_ADAPTER_LIVE_MINIMAX_MODEL` | 서버 라이브 진단 CLI | `MiniMax-M4` | 선택 | MiniMax 종량제 모델 ID를 바꾼다. |
+| `COW_ADAPTER_LIVE_STEPFUN_MODEL` | 서버 라이브 진단 CLI | `step-5` | 선택 | StepFun 종량제 모델 ID를 바꾼다. |
+| `COW_ADAPTER_LIVE_QWENCLOUD_MODEL` | 서버 라이브 진단 CLI | `qwen4-max` | 선택 | QwenCloud 종량제 모델 ID를 바꾼다. |
+| `COW_ADAPTER_LIVE_OPENAI_API_KEY` | 서버 라이브 진단 CLI | 없음 | 조건부 | **비밀**. 일반 OpenAI 호환 진단용 전용 키. |
+| `COW_ADAPTER_LIVE_OPENAI_BASE_URL` | 서버 라이브 진단 CLI | 없음 | 조건부 | 일반 호환 진단용 API 주소. 키의 HTTPS origin도 승인 목록에 등록한다. |
+| `COW_ADAPTER_LIVE_OPENAI_MODEL` | 서버 라이브 진단 CLI | 없음 | 조건부 | 일반 호환 진단용 모델 ID. |
+| `INIT_CWD` | 서버 벤치마크 CLI | 현재 작업 디렉터리 | 선택 | 벤치마크 출력 경로의 기준. 보통 패키지 관리자가 설정한다. |
+| `PATH` | 러너, 서버 Git과 repo-host | 상속; 미설정 시 러너·EngineGit은 빈 값 | 런타임 | Git·명령 실행 파일 검색에 쓰는 OS 환경. |
+| `NODE_ENV` | Node 도구·라이브러리 | 이미지에서 `production` | 빌드 설정 | 제품이 해석하는 COW 설정은 아니다. |
+| `COREPACK_HOME` | 서버 이미지의 Corepack | 이미지에서 `/opt/corepack` | 빌드 설정 | Corepack 캐시 위치. |
+| `COREPACK_ENABLE_NETWORK` | 서버 이미지의 Corepack | 런타임 이미지에서 `0` | 빌드 설정 | 런타임의 Corepack 다운로드를 막는다. |
+
+`COW_SESSION`, `COW_WORKSPACE`는 러너가 자식 프로세스에 넣어 추적하는
+표식이다. 운영자가 설정하지 않는다. 자식의 `HOME`, `LANG`, `CI` 및 Git의
+격리·작성자·전송 옵션 환경도 제품이 생성하며, 임의의 서버 환경을 상속시키기
+위한 설정이 아니다.
