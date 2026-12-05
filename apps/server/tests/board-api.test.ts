@@ -776,6 +776,7 @@ describe("board HTTP API", () => {
     ]);
     expect(prompt).toHaveBeenCalledWith(session.id, "Use the updated issue body.", {
       requireRuntime: true,
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
     });
     expect(s.board.listSessions(issue.id)).toHaveLength(1);
 
@@ -890,8 +891,8 @@ describe("board HTTP API", () => {
     const repeated = await checked(s.request, path, "PATCH", 200, input);
     expect(await repeated.json()).not.toHaveProperty("dispatch");
     expect(prompt.mock.calls).toEqual([
-      [session.id, input.description, { requireRuntime: true }],
-      [session.id, input.description, { requireRuntime: true }],
+      [session.id, input.description, expect.objectContaining({ requireRuntime: true })],
+      [session.id, input.description, expect.objectContaining({ requireRuntime: true })],
     ]);
     expect(s.workers.started).toHaveLength(1);
     expect(s.board.listSessions(before.id)).toHaveLength(1);

@@ -385,6 +385,20 @@ describe("models", () => {
     expect(within(search).getAllByText("Unknown")).toHaveLength(2);
   });
 
+  it("refreshes role budgets after a minute without any model event", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const server = fakeServer();
+    server.showRoleBudgets();
+    render(<App fetchImpl={server.fetchImpl} />);
+    await openModels();
+    await screen.findByRole("table", { name: "Role budget availability" });
+    const count = () =>
+      server.fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/role-budgets")).length;
+    const initial = count();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(count()).toBeGreaterThan(initial);
+  });
+
   it("loads history and errors only when usage history is expanded", async () => {
     const { fetchImpl } = fakeServer();
     render(<App fetchImpl={fetchImpl} />);

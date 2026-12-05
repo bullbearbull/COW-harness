@@ -37,7 +37,7 @@ export function callFingerprint(
   model: string | null,
   effort: string | null,
   directive: string,
-): string {
+): string | undefined {
   return log.workerMonitorDigest([projectId, issueId, role, model, effort, directive.trim()]);
 }
 
@@ -46,12 +46,16 @@ export function recordCallIdentity(
   meta: ProjectMeta,
   issueId: string,
   sessionId: string,
-  fingerprint: string,
+  fingerprint: string | undefined | null,
 ) {
+  if (fingerprint === undefined) return;
   log.append({ ...meta, type: IDENTITY, payload: { issueId, sessionId, fingerprint } });
 }
 
-function identical(last: StoredEvent[], fingerprint: string): boolean {
+function identical(
+  last: Array<{ line: Pick<StoredEvent["line"], "type" | "payload"> }>,
+  fingerprint: string,
+): boolean {
   const newest = last.at(-1)?.line.payload;
   const tail = last.slice(-REPEATED_WORKER_FAILURES);
   return (
@@ -71,8 +75,9 @@ export function assertWorkerCallNotRepeated(
   log: EventLog,
   projectId: string,
   issueId: string,
-  fingerprint: string,
+  fingerprint: string | undefined,
 ) {
+  if (fingerprint === undefined) return;
   const recent = log.list({
     projectId,
     issueId,
@@ -90,6 +95,7 @@ export function workerToolObservation(
   tool: string,
   input: unknown,
   result: unknown,
+  fingerprint?: string | null,
 ) {
   try {
     const error = ErrorCode.safeParse(field(field(result, "error"), "code"));
@@ -101,16 +107,33 @@ export function workerToolObservation(
       (field(result, "timedOut") === true ||
         typeof signal === "string" ||
         (typeof exit === "number" && exit !== 0));
-    if (!error.success && !failedCheck) return;
-    const key = failedCheck
-      ? log.workerMonitorDigest([
-          "check",
-          command,
-          field(input, "cwd"),
-          field(result, "timedOut") === true ? "timeout" : "failed",
-        ])
-      : log.workerMonitorDigest(["tool", tool, error.data]);
-    log.append({ ...meta, type: TOOL, payload: { issueId, sessionId, key } });
+    const passedCheck = tool === "run_command" && !failedCheck && !error.success && exit === 0;
+    if (!error.success && !failedCheck && !passedCheck) return;
+    const key =
+      failedCheck || passedCheck
+        ? log.workerMonitorDigest([
+            "check",
+            command,
+            field(input, "cwd"),
+            field(result, "timedOut") === true ? "timeout" : "failed",
+          ])
+        : log.workerMonitorDigest(["tool", tool, error.data]);
+    if (key === undefined) return;
+    const timeoutKey = passedCheck
+      ? log.workerMonitorDigest(["check", command, field(input, "cwd"), "timeout"])
+      : undefined;
+    log.append({
+      ...meta,
+      type: TOOL,
+      payload: {
+        issueId,
+        sessionId,
+        key,
+        passed: passedCheck,
+        ...(timeoutKey === undefined ? {} : { timeoutKey }),
+        ...(fingerprint === undefined ? {} : { fingerprint }),
+      },
+    });
   } catch {
     // An observation cannot change the result of a tool that already ran.
   }
@@ -128,46 +151,59 @@ export function attachRepeatedFailureMonitoring({
   systemId: string;
 }) {
   return log.subscribeBeforeCommit(({ line }: StoredEvent) => {
-    let sessionId: unknown;
-    let issueId: unknown;
-    let key: string | undefined;
-    let clear = false;
-    if (line.type === "model.turn" && line.actor.kind === "worker") {
-      sessionId = field(line.payload.refs, "sessionId");
-      issueId = field(line.payload.refs, "issueId");
-      const kind = line.payload.errorKind;
-      if (
-        typeof line.payload.error === "string" &&
-        typeof kind === "string" &&
-        MODEL_ERRORS.has(kind)
-      )
-        key = `model:${kind}`;
-    } else if (
-      line.type === TOOL ||
-      line.type === "session.commit_rejected" ||
-      line.type === "session.verification_rejected" ||
-      line.type === "session.updated"
-    ) {
-      ({ sessionId, issueId } = line.payload);
-      if (
-        line.type === TOOL &&
-        line.actor.kind === "worker" &&
-        typeof line.payload.key === "string"
-      )
-        key = /^[0-9a-f]{64}$/u.test(line.payload.key) ? line.payload.key : undefined;
-      if (line.type === "session.commit_rejected" && typeof line.payload.rule === "string")
-        key = log.workerMonitorDigest(["commit_check", line.payload.rule]);
-      if (line.type === "session.verification_rejected") key = "verification:limit";
-      clear = line.type === "session.updated" && field(line.payload.state, "to") === "complete";
-    }
-    if (
-      typeof sessionId !== "string" ||
-      typeof issueId !== "string" ||
-      (key === undefined && !clear)
-    )
-      return;
     try {
-      log.savepoint(() => {
+      const alert = log.savepoint(() => {
+        let sessionId: unknown;
+        let issueId: unknown;
+        let key: string | undefined;
+        let clear = false;
+        let alternateClearKey: unknown;
+        let modelSuccess = false;
+        let activeFingerprint: unknown;
+        if (line.type === "model.turn" && line.actor.kind === "worker") {
+          sessionId = field(line.payload.refs, "sessionId");
+          issueId = field(line.payload.refs, "issueId");
+          activeFingerprint = line.payload.callFingerprint;
+          const kind = line.payload.errorKind;
+          if (
+            typeof line.payload.error === "string" &&
+            typeof kind === "string" &&
+            MODEL_ERRORS.has(kind)
+          )
+            key = `model:${kind}`;
+          modelSuccess = line.payload.error === undefined;
+          clear = modelSuccess;
+        } else if (
+          line.type === TOOL ||
+          line.type === "session.commit_rejected" ||
+          line.type === "session.verification_rejected" ||
+          line.type === "session.updated"
+        ) {
+          ({ sessionId, issueId } = line.payload);
+          if (line.type === TOOL && line.actor.kind === "worker") {
+            activeFingerprint = line.payload.fingerprint;
+            const observed = line.payload.key;
+            key =
+              typeof observed === "string" && /^[0-9a-f]{64}$/u.test(observed)
+                ? observed
+                : undefined;
+            clear = key !== undefined && line.payload.passed === true;
+            if (clear) alternateClearKey = line.payload.timeoutKey;
+          }
+          if (line.type === "session.commit_rejected" && typeof line.payload.rule === "string")
+            key = log.workerMonitorDigest(["commit_check", line.payload.rule]);
+          if (line.type === "session.verification_rejected") key = "verification:limit";
+          if (line.type === "session.updated")
+            clear = field(line.payload.state, "to") === "complete";
+        }
+        if (
+          typeof sessionId !== "string" ||
+          typeof issueId !== "string" ||
+          (key === undefined && !clear)
+        )
+          return;
+        // Calls without an installation key have no trustworthy equality evidence.
+        if (log.workerMonitorDigest([]) === undefined) return;
         const session = board.getSession(sessionId);
         const issue = board.getIssue(issueId);
         if (
@@ -176,6 +212,17 @@ export function attachRepeatedFailureMonitoring({
           (line.actor.kind === "worker" && line.actor.id !== session.workerId)
         )
           return;
+        const fingerprint =
+          activeFingerprint === undefined
+            ? log.list({
+                projectId: line.project,
+                sessionId,
+                issueId,
+                types: [IDENTITY],
+                latest: 1,
+              })[0]?.line.payload.fingerprint
+            : activeFingerprint;
+        if (typeof fingerprint !== "string") return;
         const from = { kind: "system" as const, id: systemId };
         const meta = {
           projectId: line.project,
@@ -184,46 +231,49 @@ export function attachRepeatedFailureMonitoring({
           actor: from,
           causedBy: line.id,
         };
-        if (clear) {
-          if (
-            log.list({ projectId: line.project, issueId, types: [SAMPLE, CLEAR], latest: 1 })[0]
-              ?.line.type !== SAMPLE
-          )
-            return;
-          log.append({ ...meta, type: CLEAR, payload: { issueId, sessionId } });
-          return;
-        }
-        const recorded = log.list({
-          projectId: line.project,
-          sessionId,
-          issueId,
-          types: [IDENTITY],
-          latest: 1,
-        })[0];
-        const fingerprint = recorded?.line.payload.fingerprint;
-        if (typeof fingerprint !== "string") return;
         const previous = log.list({
           projectId: line.project,
           issueId,
           types: [SAMPLE, CLEAR],
           latest: REPEATED_WORKER_FAILURES,
         });
+        if (clear) {
+          const last = previous.at(-1)?.line;
+          if (
+            last?.type !== SAMPLE ||
+            last.payload.fingerprint !== fingerprint ||
+            (key !== undefined &&
+              last.payload.key !== key &&
+              last.payload.key !== alternateClearKey) ||
+            (modelSuccess &&
+              (typeof last.payload.key !== "string" || !last.payload.key.startsWith("model:")))
+          )
+            return;
+          log.append({ ...meta, type: CLEAR, payload: { issueId, sessionId } });
+          return;
+        }
         log.append({ ...meta, type: SAMPLE, payload: { issueId, sessionId, fingerprint, key } });
         if (identical(previous, fingerprint)) return;
-        const resolved = log.list({
-          projectId: line.project,
-          issueId,
-          types: [SAMPLE, CLEAR],
-          latest: REPEATED_WORKER_FAILURES,
-        });
-        if (!identical(resolved, fingerprint) || issue.threadId === null) return;
-        const thread = board.getThread(issue.threadId);
+        if (
+          !identical(
+            [...previous, { line: { type: SAMPLE, payload: { fingerprint, key } } }],
+            fingerprint,
+          )
+        )
+          return;
+        if (issue.threadId === null) return;
+        return { from, threadId: issue.threadId };
+      });
+      if (alert === undefined) return;
+      // Failed notices must not roll back the already recorded evidence.
+      log.savepoint(() => {
+        const thread = board.getThread(alert.threadId);
         if (thread?.projectId !== line.project) return;
         messages.post({
           projectId: line.project,
-          threadId: issue.threadId,
+          threadId: alert.threadId,
           trust: "relay",
-          from,
+          from: alert.from,
           to: { kind: "orchestrator", id: thread.orchestratorId },
           kind: "thread.note",
           body: { text: BLOCKED },
@@ -231,7 +281,7 @@ export function attachRepeatedFailureMonitoring({
         });
       });
     } catch {
-      // Do not fail the model, tool, or state change because monitoring failed.
+      // Do not fail the source event because monitoring or notification failed.
     }
   });
 }

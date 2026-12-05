@@ -125,19 +125,19 @@ export function attachBudgetMonitoring(deps: BudgetContext): () => void {
   const { board, log, db, messages, systemId } = deps;
   return log.subscribeBeforeCommit(({ line }: StoredEvent) => {
     if (line.type !== "model.turn" || line.actor.kind !== "worker") return;
-    const worker = board.getActor(line.actor.id);
-    if (worker === undefined || worker.kind !== "worker") return;
-    const spec = roleSpec(worker);
-    const budget = spec?.limits.budget;
-    if (
-      spec === undefined ||
-      line.payload.role !== spec.id ||
-      budget?.allowance === undefined ||
-      budget.alertBelow === undefined
-    )
-      return;
     try {
       log.savepoint(() => {
+        const worker = board.getActor(line.actor.id);
+        if (worker === undefined || worker.kind !== "worker") return;
+        const spec = roleSpec(worker);
+        const budget = spec?.limits.budget;
+        if (
+          spec === undefined ||
+          line.payload.role !== spec.id ||
+          budget?.allowance === undefined ||
+          budget.alertBelow === undefined
+        )
+          return;
         const now = Date.parse(line.ts);
         const cycle = budgetCycle(budget.resetCron, now);
         const seen = db
@@ -146,7 +146,7 @@ export function attachBudgetMonitoring(deps: BudgetContext): () => void {
           .where(
             and(
               eq(event.projectId, line.project),
-              eq(event.type, ALERT),
+              sql`${event.type} = 'session.budget_alert'`,
               sql`json_extract(${event.payload}, '$.role') = ${spec.id}`,
               sql`json_extract(${event.payload}, '$.cycle') IS ${cycle}`,
             ),

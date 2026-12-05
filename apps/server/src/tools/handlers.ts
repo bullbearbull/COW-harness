@@ -61,11 +61,7 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
-import {
-  assertWorkerCallNotRepeated,
-  callFingerprint,
-  recordCallIdentity,
-} from "../workers/repeated-failures.js";
+import { assertWorkerCallNotRepeated, callFingerprint } from "../workers/repeated-failures.js";
 import {
   cancelUnstartedWorker,
   isReadStopPending,
@@ -1046,14 +1042,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         input.text,
       );
       assertWorkerCallNotRepeated(log, call.projectId, session.issueId, fingerprint);
-      recordCallIdentity(
-        log,
-        { ...meta(call), projectId: call.projectId },
-        session.issueId,
+      await deps.workers.prompt(
         session.id,
-        fingerprint,
+        input.text,
+        fingerprint === undefined ? undefined : { fingerprint },
       );
-      await deps.workers.prompt(session.id, input.text);
       return { sessionId: session.id };
     },
 

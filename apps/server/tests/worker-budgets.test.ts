@@ -2,15 +2,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoleBudget } from "@cow-harness/protocol";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
-import { agentWake } from "../src/db/schema.js";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
+import { agentWake, auditInstallation } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
 import { PROJECT_USAGE_ROW_LIMIT } from "../src/models/usage-limits.js";
+import { prepareWorkerCall, sendBoardWorkerCall } from "../src/tools/worker-dispatch.js";
 import { budgetCycle } from "../src/workers/budget-cron.js";
 import { listRoleBudgets } from "../src/workers/budgets.js";
-import { workerToolObservation } from "../src/workers/repeated-failures.js";
+import { callFingerprint, workerToolObservation } from "../src/workers/repeated-failures.js";
 import {
   counterRandom,
   FakeRepo,
@@ -352,6 +354,217 @@ it("detects consecutive same checked command failures rather than combining diff
     await ok(s, call, "worker_call", { ...input, directive: "Inspect a separate fixture." });
     expect(s.workers.prompted).toHaveLength(1);
   } finally {
+    await engine.close();
+  }
+});
+
+it("upgrades v21 idempotently and uses both partial indexes for the actual monitoring queries", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const sqlite = engine.database.sqlite;
+    sqlite.exec(
+      "DROP INDEX event_role_budget_alert_seen; DROP INDEX event_worker_failure_history;",
+    );
+    sqlite.pragma("user_version = 21");
+    migrate(sqlite);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(22);
+    sqlite.exec(MIGRATIONS[21] ?? "");
+    migrate(sqlite);
+    const prepare = vi.spyOn(sqlite, "prepare");
+    const worker = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 1, alertBelow: 1 }),
+    );
+    turn(engine, projectId, worker.id, { role: "explore", costUsd: 1 });
+    engine.log.list({
+      projectId,
+      issueId: "issue",
+      sessionId: "session",
+      types: ["session.call_identity"],
+      latest: 1,
+    });
+    engine.log.list({
+      projectId,
+      issueId: "issue",
+      types: ["session.failure_sample", "session.failure_clear"],
+      latest: 3,
+    });
+    const plans = [
+      ["'session.budget_alert'", "event_role_budget_alert_seen", [projectId, "explore", null, 1]],
+      [
+        "'session.call_identity'",
+        "event_worker_failure_history",
+        [projectId, "session.call_identity", "session", "issue", 1],
+      ],
+      [
+        "'session.failure_sample'",
+        "event_worker_failure_history",
+        [projectId, "session.failure_sample", "session.failure_clear", "issue", 3],
+      ],
+    ] as const;
+    const captured = prepare.mock.calls.map(([query]) => query);
+    prepare.mockRestore();
+    for (const [literal, index, values] of plans) {
+      const query = captured.find(
+        (text) =>
+          text.includes(literal) &&
+          (text.match(/\?/gu) ?? []).length === values.length &&
+          (index === "event_role_budget_alert_seen"
+            ? text.includes("'$.cycle'")
+            : text.includes("'$.issueId'")),
+      );
+      expect(query).toBeDefined();
+      if (query === undefined)
+        throw new Error("The indexed production statement was not prepared.");
+      const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...values);
+      expect(JSON.stringify(plan)).toContain(index);
+    }
+  } finally {
+    await engine.close();
+  }
+});
+
+it("keeps failed check runs consecutive and keeps threshold evidence when the notice fails", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { call, thread } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Fixture issues" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const directive = "Inspect the fixture.";
+    const callInput = { issueId: issue.id, role: "explore" as const, directive, reason: "Review." };
+    const sessionId = String((await ok(s, call, "worker_call", callInput)).sessionId);
+    const scope = {
+      projectId,
+      threadId: thread.id,
+      actor: { kind: "worker" as const, id: worker.id },
+      trust: "relay" as const,
+    };
+    const observe = (exitCode: number) =>
+      workerToolObservation(
+        engine.log,
+        scope,
+        issue.id,
+        sessionId,
+        "run_command",
+        { argv: ["test"] },
+        { exitCode },
+      );
+    for (const exit of [1, 0, 1, 0, 1]) observe(exit);
+    await ok(s, call, "worker_call", callInput);
+    const project = engine.board.getProject(projectId);
+    if (project === undefined) throw new Error("The fixture project is missing.");
+    const immediate = prepareWorkerCall(
+      engine.boardCalls,
+      project,
+      issue,
+      callInput,
+      { ...scope, actor: call.agent },
+      "delegate",
+    );
+    const post = vi.spyOn(engine.messages, "post").mockImplementationOnce(() => {
+      throw new Error("Fixture notice storage failure.");
+    });
+    observe(1);
+    observe(1);
+    expect(post).toHaveBeenCalled();
+    post.mockRestore();
+    expect(
+      engine.log.list({
+        projectId,
+        issueId: issue.id,
+        types: ["session.failure_sample"],
+        latest: 3,
+      }),
+    ).toHaveLength(3);
+    expect(await engine.tools.run(call, "worker_call", callInput, "blocked")).toMatchObject({
+      ok: false,
+      error: { code: "conflict" },
+    });
+
+    await expect(immediate.run()).rejects.toMatchObject({
+      outcome: { status: "failed", error: { code: "conflict" } },
+    });
+    expect(engine.board.canRetryIssueDelegate(issue, worker.id)).toBe(true);
+
+    // A reserved board prompt that fails the second guard was never delivered.
+    const sourceMeta = { ...scope, actor: call.agent };
+    const attempt = engine.log.append({
+      ...sourceMeta,
+      type: "session.prompt_attempted",
+      payload: { issueId: issue.id, sessionId },
+    });
+    const result = await sendBoardWorkerCall(
+      engine.boardCalls,
+      sessionId,
+      issue.id,
+      { kind: "prompt", attemptId: attempt.id, queued: true },
+      directive,
+      sourceMeta,
+      "delegate",
+    );
+    expect(result).toMatchObject({ status: "failed", error: { code: "conflict" } });
+    expect(
+      engine.log.list({ projectId, types: ["session.prompt_rejected"] }).at(-1)?.line.causedBy,
+    ).toBe(attempt.id);
+    expect(engine.board.canRetryIssueDelegate(issue, worker.id)).toBe(true);
+  } finally {
+    await engine.close();
+  }
+});
+
+it("without an audit installation key, dispatches Workers and leaves budget monitoring active", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const { call, thread } = await openThread(s);
+    const worker = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 1, alertBelow: 1 }),
+    );
+    engine.database.db.delete(auditInstallation).run();
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Fixture issue" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const directive = "Inspect the fixture.";
+    const sessionId = String(
+      (
+        await ok(s, call, "worker_call", {
+          issueId: issue.id,
+          role: "explore",
+          directive,
+          reason: "Review.",
+        })
+      ).sessionId,
+    );
+    expect(
+      callFingerprint(engine.log, projectId, issue.id, "explore", "test-model", null, directive),
+    ).toBeUndefined();
+    turn(
+      engine,
+      projectId,
+      worker.id,
+      {
+        role: "explore",
+        costUsd: 1,
+        refs: { sessionId, issueId: issue.id },
+        error: "fixture failure",
+        errorKind: "timeout",
+      },
+      thread.id,
+    );
+    expect(engine.log.list({ projectId, types: ["model.turn"] })).not.toHaveLength(0);
+    expect(engine.log.list({ projectId, types: ["session.budget_alert"] })).toHaveLength(1);
+    expect(engine.log.list({ projectId, types: ["session.failure_sample"] })).toHaveLength(0);
+    expect(
+      warning.mock.calls.filter(([message]) => String(message).includes("installation key")),
+    ).toHaveLength(1);
+  } finally {
+    warning.mockRestore();
     await engine.close();
   }
 });

@@ -18,6 +18,8 @@ export interface WorkerStart {
   model: string;
   effort: Effort;
   directive: string;
+  /** Internal equality evidence for the directive that is actually executed. */
+  fingerprint?: string;
   /** The board reservation already persisted the immutable initial activity. */
   initialPromptRecorded?: boolean;
   /** null for a session that does not write to a branch (02 P2). */
@@ -62,7 +64,11 @@ export interface WorkerGateway {
   isReady?(): boolean;
   onReady?(listener: () => void): () => void;
   start(request: WorkerStart): Promise<void>;
-  prompt(sessionId: string, text: string, options?: { requireRuntime?: boolean }): Promise<void>;
+  prompt(
+    sessionId: string,
+    text: string,
+    options?: { requireRuntime?: boolean; fingerprint?: string },
+  ): Promise<void>;
   cancel?(sessionId: string, reason: string): Promise<void>;
   checks?(input: {
     repo: string;

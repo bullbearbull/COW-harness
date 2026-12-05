@@ -68,6 +68,7 @@ export class EventLog {
   readonly #clock: Clock;
   readonly #listeners = new Set<EventListener>();
   readonly #beforeCommit = new Set<EventListener>();
+  #monitorKeyWarning = false;
   #pending: StoredEvent[] | null = null;
 
   constructor(database: OpenedDatabase, ids: IdGenerator, clock: Clock) {
@@ -77,13 +78,21 @@ export class EventLog {
   }
 
   /** Store equality evidence, not the raw directive or command arguments. */
-  workerMonitorDigest(parts: unknown[]): string {
+  workerMonitorDigest(parts: unknown[]): string | undefined {
     const installation = this.#database.db
       .select({ key: auditInstallation.key })
       .from(auditInstallation)
       .where(eq(auditInstallation.singleton, 1))
       .get();
-    if (installation === undefined) throw new Error("Worker monitor installation key is missing.");
+    if (installation === undefined) {
+      if (!this.#monitorKeyWarning) {
+        this.#monitorKeyWarning = true;
+        console.warn(
+          "Worker repeated-failure monitoring is disabled: installation key is missing.",
+        );
+      }
+      return undefined;
+    }
     return createHmac("sha256", installation.key)
       .update("cow-worker-monitor-v1\0")
       .update(JSON.stringify(parts))
@@ -252,6 +261,17 @@ export class EventLog {
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (
+      query.types !== undefined &&
+      query.types.length > 0 &&
+      query.types.every((type) =>
+        ["session.call_identity", "session.failure_sample", "session.failure_clear"].includes(type),
+      )
+    ) {
+      conditions.push(
+        sql`${event.type} IN ('session.call_identity', 'session.failure_sample', 'session.failure_clear')`,
+      );
+    }
     if (query.sessionId !== undefined)
       conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
     if (query.issueId !== undefined)

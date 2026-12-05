@@ -329,9 +329,15 @@ export function prepareWorkerCall(
         if (attempt.waiting && (source === "worker_call" || persistQueuedDelegate))
           return { sessionId: plan.sessionId, kind: "prompt" as const, queued: true };
         try {
-          assertWorkerCallNotRepeated(log, row.id, issue.id, fingerprint);
-          recordCallIdentity(log, promptMeta, issue.id, plan.sessionId, fingerprint);
-          await deps.workers.prompt(plan.sessionId, input.directive, { requireRuntime: true });
+          try {
+            assertWorkerCallNotRepeated(log, row.id, issue.id, fingerprint);
+          } catch {
+            throw new WorkerPromptRejected("conflict");
+          }
+          await deps.workers.prompt(plan.sessionId, input.directive, {
+            requireRuntime: true,
+            ...(fingerprint === undefined ? {} : { fingerprint }),
+          });
         } catch (error) {
           const rejected = error instanceof WorkerPromptRejected;
           const failure = new DelegateDispatchFailure(
@@ -520,7 +526,11 @@ async function sendWorkerStart(
     }
     recordCallIdentity(log, meta, issueId, sessionId, fingerprint);
     dispatched = true;
-    await workers.start({ ...request, ...resume });
+    await workers.start({
+      ...request,
+      ...resume,
+      ...(fingerprint === undefined ? {} : { fingerprint }),
+    });
   } catch (error) {
     const rejected = !dispatched || error instanceof WorkerStartRejected;
     const payload = { issueId, sessionId };
@@ -601,12 +611,22 @@ export async function sendBoardWorkerCall(
     );
     try {
       assertWorkerCallNotRepeated(deps.log, meta.projectId, issueId, fingerprint);
-    } catch (error) {
-      return workerStartNotSent(sessionId, error);
+    } catch {
+      if (source === "delegate")
+        deps.log.append({
+          ...meta,
+          type: "session.prompt_rejected",
+          payload: { issueId, sessionId },
+          causedBy: recipe.attemptId,
+        });
+      return new DelegateDispatchFailure(sessionId, "prompt", new WorkerPromptRejected("conflict"))
+        .outcome;
     }
     try {
-      recordCallIdentity(deps.log, meta, issueId, sessionId, fingerprint);
-      await deps.workers.prompt(sessionId, directive, { requireRuntime: true });
+      await deps.workers.prompt(sessionId, directive, {
+        requireRuntime: true,
+        ...(fingerprint === undefined ? {} : { fingerprint }),
+      });
     } catch (error) {
       const rejected = error instanceof WorkerPromptRejected;
       if (rejected && source === "delegate") {

@@ -492,6 +492,14 @@ CREATE INDEX IF NOT EXISTS event_model_error_history
 ALTER TABLE thread ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0
   CHECK (hidden IN (0, 1) AND (hidden = 0 OR status = 'done'));
 `,
+  `
+CREATE INDEX IF NOT EXISTS event_role_budget_alert_seen
+  ON event(project_id, json_extract(payload, '$.role'), json_extract(payload, '$.cycle'))
+  WHERE type = 'session.budget_alert';
+CREATE INDEX IF NOT EXISTS event_worker_failure_history
+  ON event(project_id, json_extract(payload, '$.issueId'), seq DESC, json_extract(payload, '$.sessionId'))
+  WHERE type IN ('session.call_identity', 'session.failure_sample', 'session.failure_clear');
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

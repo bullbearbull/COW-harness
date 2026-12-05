@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useBoardRead } from "../../api/board-read";
 import type { ApiClient } from "../../api/client";
 import type { RoleBudgetView } from "../../api/usage";
@@ -13,6 +13,14 @@ function measure(value: number | null, unit: RoleBudgetView["unit"]): string {
 export function RoleBudgets({ api, revision }: { api: ApiClient; revision: number }) {
   const load = useCallback((signal: AbortSignal) => api.roleBudgets(signal), [api]);
   const read = useBoardRead(load, revision);
+  const reload = useRef(read.reload);
+  useEffect(() => {
+    reload.current = read.reload;
+  }, [read.reload]);
+  useEffect(() => {
+    const timer = window.setInterval(() => reload.current(), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   return (
     <section aria-label="Role budgets">
       <h2>Role budgets</h2>
