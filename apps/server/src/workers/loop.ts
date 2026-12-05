@@ -18,7 +18,12 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
-import { type WorkerGateway, WorkerPromptRejected, type WorkerStart } from "../ports.js";
+import {
+  type WorkerGateway,
+  WorkerPromptRejected,
+  type WorkerStart,
+  WorkerStartRejected,
+} from "../ports.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
@@ -156,12 +161,23 @@ export class BuiltinWorkers implements WorkerGateway {
   readonly #deps: WorkerDeps;
   readonly #runs = new Map<string, Runtime>();
   readonly #waitingPrompts = new Map<string, ModelMessage[]>();
+  readonly #shutdown = new AbortController();
 
   constructor(deps: WorkerDeps) {
     this.#deps = deps;
   }
 
+  /** Cancel and await every in-process session, within Engine’s shared shutdown budget. */
+  shutdown(): Promise<void> | undefined {
+    this.#shutdown.abort(new Error("The engine is shutting down."));
+    if (this.#runs.size === 0) return undefined;
+    return Promise.allSettled(
+      [...this.#runs.keys()].map((id) => this.cancel(id, "The engine is shutting down.")),
+    ).then(() => undefined);
+  }
+
   async start(request: WorkerStart): Promise<void> {
+    if (this.#shutdown.signal.aborted) throw new WorkerStartRejected();
     const { board } = this.#deps;
     const row = board.getSession(request.sessionId);
     if (row === undefined || CLOSED.has(row.state) || this.#runs.has(row.id)) return;
@@ -203,6 +219,7 @@ export class BuiltinWorkers implements WorkerGateway {
     text: string,
     options?: { requireRuntime?: boolean },
   ): Promise<void> {
+    if (this.#shutdown.signal.aborted) throw new WorkerPromptRejected("conflict");
     const { board } = this.#deps;
     const row = board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
@@ -294,7 +311,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     if (session.finishing !== undefined) {
       await session.finishing;
-      if (session.canceled === undefined) {
+      if (session.canceled === undefined && !this.#shutdown.signal.aborted) {
         throw new ToolFailure("conflict", "The Worker session is already finishing.");
       }
       return;
@@ -562,6 +579,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #recordLateDiscardAndRelease(session: Runtime): Promise<void> {
+    if (!this.#deps.log.isOpen) return;
     const outcome = session.latePreparationDiscarded;
     if (outcome === undefined) return;
     session.lateDiscardRecord ??= this.#retryTerminalStorage(() =>
@@ -894,23 +912,26 @@ export class BuiltinWorkers implements WorkerGateway {
     finalization: AbortSignal,
   ): Promise<"retain_only" | undefined> {
     finalization.throwIfAborted();
-    const { board, clock } = this.#deps;
+    const shutdown = this.#shutdown.signal;
+    const { board, clock, log } = this.#deps;
+    // Do not start, inspect or release a correction during shutdown. Recovery
+    // still owns any worktree whose settlement could not be verified in time.
+    if (shutdown.aborted || !log.isOpen) throw new RepairCleanupFailure();
     const project = board.getProject(session.projectId);
     const spec = session.spec;
     if (project === undefined || spec === undefined || !spec.writesBranch) {
       throw new ToolFailure("conflict", "The Worker cannot run a finalization correction.");
     }
     const settings = projectSettings(project);
-    const signal = new AbortController();
+    const timer = new AbortController();
+    const signal = AbortSignal.any([timer.signal, finalization, shutdown]);
     const deadline = this.#deadline(session, spec);
     const remaining = deadline.at - clock.now();
     if (remaining <= 0) throw deadline.failure;
-    const stopTimer = watchDeadline(remaining, () => signal.abort(deadline.failure));
-    const abortRepair = () => signal.abort(finalization.reason);
-    finalization.addEventListener("abort", abortRepair, { once: true });
+    const stopTimer = watchDeadline(remaining, () => timer.abort(deadline.failure));
     const check = () => {
-      if (clock.now() >= deadline.at && !signal.signal.aborted) signal.abort(deadline.failure);
-      signal.signal.throwIfAborted();
+      if (clock.now() >= deadline.at && !signal.aborted) timer.abort(deadline.failure);
+      signal.throwIfAborted();
     };
     session.repairing = true;
     const prompt: ModelMessage = { role: "user", content: instruction };
@@ -929,7 +950,7 @@ export class BuiltinWorkers implements WorkerGateway {
         spec,
         settings,
         workerToolNames(spec),
-        signal.signal,
+        signal,
         check,
       );
       retainOnly = result.status === "failed";
@@ -941,7 +962,7 @@ export class BuiltinWorkers implements WorkerGateway {
       // Keep the original failed disposition even if audit storage is down.
       failure = { cause };
       try {
-        board.updateFinish(session.row.id, { retainOnly: true });
+        if (log.isOpen) board.updateFinish(session.row.id, { retainOnly: true });
       } catch (error) {
         recordFailure = { cause: error };
       }
@@ -949,7 +970,6 @@ export class BuiltinWorkers implements WorkerGateway {
       removePrompt(session.prompts, prompt);
       session.repairing = false;
       stopTimer();
-      finalization.removeEventListener("abort", abortRepair);
       this.#firstActivity(session);
     }
     try {
@@ -959,7 +979,8 @@ export class BuiltinWorkers implements WorkerGateway {
       // The finalizer cannot safely inspect or release this worktree.
       throw new RepairCleanupFailure();
     }
-    if (recordFailure !== undefined) throw new RepairCleanupFailure();
+    if (shutdown.aborted || !log.isOpen || recordFailure !== undefined)
+      throw new RepairCleanupFailure();
     if (retainOnly && failure === undefined) return "retain_only";
     if (failure !== undefined) throw failure.cause;
     // The correction and its cleanup both completed, so publication may again
@@ -1020,7 +1041,7 @@ export class BuiltinWorkers implements WorkerGateway {
     let finalized = false;
     let verified: undefined | FinishResult;
     let checkpointMissing = false;
-    if (session.writes && stopped) {
+    if (session.writes && stopped && this.#deps.log.isOpen) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
@@ -1107,6 +1128,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   async #recordTerminal(session: Runtime, terminal: TerminalRecord): Promise<void> {
     for (let attempt = 1; ; attempt++) {
+      if (!this.#deps.log.isOpen) return;
       try {
         this.#persistTerminal(session, terminal);
         break;

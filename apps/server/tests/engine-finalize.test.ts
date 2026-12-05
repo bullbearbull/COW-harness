@@ -5,15 +5,18 @@ import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
+import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
+import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
 import {
   BuiltinWorkers,
-  type Engine,
+  Engine,
   EngineGit,
   type FinalizationGit,
   type FinalizationWorkspace,
   WorkerFinalizer,
 } from "../src/engine.js";
+import type { ModelRun } from "../src/models/connector.js";
 import { openPublicationPull } from "../src/repositories/publication.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { canonicalJson } from "../src/tools/runner.js";
@@ -21,18 +24,21 @@ import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-di
 import { trustedRemote } from "../src/workers/engine-git.js";
 import {
   type CommitScan,
+  type FinishControl,
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
 import type { WorkspacePrepare } from "../src/workers/workspace.js";
 import {
-  type FakeRepo,
+  FakeRepo,
+  FakeWorkers,
   fails,
   fakePullStatus,
   ok,
   openThread,
   scriptedModel,
   setup,
+  testRole,
 } from "./helpers.js";
 
 const REPO = "acme/app";
@@ -612,6 +618,138 @@ describe("Worker finalization", () => {
     expect(f.engine.board.getFinish(f.session)?.retainOnly).toBe(true);
     expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
     expect(f.engine.log.list({ types: ["session.correction_failed"] })).toHaveLength(1);
+  });
+
+  it("aborts an in-progress repair and waits for tool cleanup before closing the engine", async () => {
+    const workspace = new TestWorkspace();
+    workspace.dirty = ["src/uncommitted"];
+    const repo = new FakeRepo();
+    repo.branches.set(`${REPO}:main`, BASE);
+    const git = new TestGit(repo, workspace.operations);
+    const quiet = scriptedModel([]).model;
+    const model = scriptedModel([
+      { text: JSON.stringify({ status: "done", summary: "Fixture." }) },
+    ]).model;
+    const clock = new ManualClock("2026-12-04T06:00:00Z");
+    const engine = new Engine({
+      databasePath: ":memory:",
+      clock,
+      models: {
+        coordinator: { model: quiet },
+        orchestrator: { model: quiet },
+        "test-model": { model },
+      },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      finalization: { git, workspace },
+      repo,
+    });
+    databases.push(engine);
+    const owner = engine.addPerson({ handle: "fixture-owner", displayName: "Fixture Owner" });
+    const project = engine.createProject({
+      key: "APP",
+      name: "Fixture",
+      ownerId: owner.id,
+      settings: { repo: REPO },
+    });
+    const worker = engine.addWorker(testRole("worker", { tools: ["git_status"] }));
+    const f = {
+      engine,
+      repo,
+      workers: new FakeWorkers(),
+      clock,
+      ownerId: owner.id,
+      projectId: project.id,
+      workerId: worker.id,
+    };
+    const inRepair = deferred<ModelRun>();
+    const repairToolEntered = deferred<void>();
+    const toolResult = deferred<{ ok: boolean }>();
+    const modelDone = deferred<void>();
+    const workspaceCall = vi.spyOn(workspace, "call").mockImplementation(() => {
+      repairToolEntered.resolve(undefined);
+      return toolResult.promise;
+    });
+    const run = engine.connector.run.bind(engine.connector);
+    let correction: FinishControl["repair"];
+    const originalFinalize = WorkerFinalizer.prototype.finalize;
+    vi.spyOn(WorkerFinalizer.prototype, "finalize").mockImplementation(function (
+      this: WorkerFinalizer,
+      ...args
+    ) {
+      correction = args[2]?.repair;
+      return originalFinalize.apply(this, args);
+    });
+    let workerTurns = 0;
+    vi.spyOn(engine.connector, "run").mockImplementation((request) => {
+      if (request.role !== "worker" || ++workerTurns === 1) return run(request);
+      inRepair.resolve(request);
+      return modelDone.promise; // Deliberately ignore cancellation like a late provider.
+    });
+    const { call } = await openThread(f);
+    const issue = await ok(f, call, "issue_save", {
+      title: "Repair fixture",
+      spec: { allowedPaths: ["src/**"] },
+    });
+    const started = await ok(f, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      branchSlug: "ship",
+      directive: "Check the fixture.",
+      reason: "Requested.",
+    });
+    const repairRun = await inRepair.promise;
+    // The connector erases tool input types; this fixture selected git_status with an empty input.
+    const execute = repairRun.tools.git_status?.execute as
+      | ((input: Record<string, never>, options: { toolCallId: string; messages: [] }) => unknown)
+      | undefined;
+    if (execute === undefined) throw new Error("Fixture expected a repair tool.");
+    const before = execute({}, { toolCallId: "before-close", messages: [] });
+    await repairToolEntered.promise;
+    const append = vi.spyOn(engine.log, "append");
+    const updateFinish = vi.spyOn(engine.board, "updateFinish");
+    vi.useFakeTimers();
+    try {
+      const closing = engine.close();
+      expect(repairRun.signal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.database.sqlite.open).toBe(true);
+      expect(correction).toBeDefined();
+      await expect(correction?.("Late fixture repair")).rejects.toBeInstanceOf(
+        RepairCleanupFailure,
+      );
+      const during = execute({}, { toolCallId: "during-close", messages: [] });
+      toolResult.resolve({ ok: true });
+      await before;
+      await during;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.database.sqlite.open).toBe(false);
+      await closing;
+      const writes = { events: append.mock.calls.length, finish: updateFinish.mock.calls.length };
+      repairRun.record({
+        provider: "fixture",
+        model: "fixture",
+        modelName: "fixture",
+        effort: null,
+        error: "Late fixture result",
+        errorKind: "other",
+      });
+      await execute({}, { toolCallId: "after-close", messages: [] });
+      modelDone.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(append).toHaveBeenCalledTimes(writes.events);
+      expect(updateFinish).toHaveBeenCalledTimes(writes.finish);
+      expect(workspaceCall).toHaveBeenCalledOnce();
+      expect(workerTurns).toBe(2);
+      expect(git.pushes).toEqual([]);
+      expect(started.sessionId).toBeDefined();
+    } finally {
+      toolResult.resolve({ ok: true });
+      modelDone.resolve(undefined);
+      const closing = engine.close();
+      await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS + 1);
+      await closing;
+      vi.useRealTimers();
+    }
   });
 
   it("releases a verified never-started workspace after a first-turn validation error", async () => {

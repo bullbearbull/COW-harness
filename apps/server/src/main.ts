@@ -164,7 +164,7 @@ const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", 
     }
   },
 });
-serve(
+const server = serve(
   {
     fetch: (request, { incoming }) => web(request, incoming.url),
     port: env.COW_PORT,
@@ -188,3 +188,17 @@ serve(
     });
   },
 );
+
+function shutdown(): void {
+  server.close();
+  const closeConnections = () => {
+    if ("closeAllConnections" in server) server.closeAllConnections();
+  };
+  void engine.close().then(closeConnections, () => {
+    console.error("Could not close the engine cleanly.");
+    closeConnections();
+    process.exitCode = 1;
+  });
+}
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
