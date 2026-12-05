@@ -438,7 +438,8 @@ export class BuiltinWorkers implements WorkerGateway {
         throw new ToolFailure("invalid_input", "Worker session settings do not match the request.");
       }
       session.spec = spec;
-      const available = workerToolNames(spec);
+      // Reject unknown configured tools before workspace preparation.
+      let available = workerToolNames(spec);
       const project = board.getProject(projectId);
       if (project === undefined) throw notFound("The project");
       const settings = projectSettings(project);
@@ -471,9 +472,26 @@ export class BuiltinWorkers implements WorkerGateway {
         );
         this.#event(session, "session.prepared", {});
         checkTime();
+        const checkpoints = board.listVerifiedRunnerCheckpoints(row.id);
+        available = workerToolNames(spec, checkpoints.length > 0);
         session.history = [
-          { role: "user", content: workerPrompt(board, row, issue, spec, settings, request) },
+          {
+            role: "user",
+            content: workerPrompt(
+              board,
+              row,
+              issue,
+              spec,
+              settings,
+              request,
+              available.has("inspect_checkpoint") || available.has("apply_checkpoint")
+                ? checkpoints
+                : [],
+            ),
+          },
         ];
+      } else {
+        available = workerToolNames(spec, board.listVerifiedRunnerCheckpoints(row.id).length > 0);
       }
       const result = await this.#generate(session, spec, settings, available, signal, checkTime);
       checkTime();
@@ -1105,7 +1123,7 @@ export class BuiltinWorkers implements WorkerGateway {
         session,
         spec,
         settings,
-        workerToolNames(spec),
+        workerToolNames(spec, board.listVerifiedRunnerCheckpoints(session.row.id).length > 0),
         signal,
         check,
       );

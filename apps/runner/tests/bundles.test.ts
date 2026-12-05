@@ -67,6 +67,13 @@ vi.mock("node:fs/promises", async (original) => {
   };
 });
 
+/** These endpoint cases exercise their own gates after coverage was established. */
+function coveredBundleTracker() {
+  const tracker = new ProcessTracker();
+  vi.spyOn(tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  return tracker;
+}
+
 it("preserves success when temp cleanup fails and removes the remainder on restart", async () => {
   const { root } = await temp();
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -173,8 +180,9 @@ it("transfers only a validated Git branch across the authenticated generation bo
   const { ws, issueId, branch, repo, first, second } = fixture;
   const sessionId = "ses_bundle";
   const token = "fixture-bundle-token";
+  const tracker = coveredBundleTracker();
   const server = createServer(
-    createRunnerHandler({ workspaces: ws, tracker: new ProcessTracker(), token, runtimePid: 2 }),
+    createRunnerHandler({ workspaces: ws, tracker, token, runtimePid: 2 }),
   );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -718,7 +726,7 @@ it("releases both export slots after two clients stop reading their responses", 
   const server = createServer(
     createRunnerHandler({
       workspaces: ws,
-      tracker: new ProcessTracker(),
+      tracker: coveredBundleTracker(),
       token,
       scheduleBundleExportDeadline(expire) {
         deadlines.add(expire);
@@ -947,7 +955,7 @@ exec git "$@"
     const configureGit = vi
       .spyOn(ws, "withBundleStorage")
       .mockImplementation((use) => use(root, wrapper));
-    const tracker = new ProcessTracker();
+    const tracker = coveredBundleTracker();
     const token = "fixture-short-unpack-token";
     const server = createServer(
       createRunnerHandler({
@@ -1078,7 +1086,7 @@ it("preserves the admitted owner's bundle across a rejected stale removal", asyn
   const origin = path.join(root, "origin");
   const sessionId = "ses_bundle";
   const token = "fixture-admission-token";
-  const tracker = new ProcessTracker();
+  const tracker = coveredBundleTracker();
   const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token }));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -1212,13 +1220,183 @@ it("budgets expanded bytes for each changed path even when it reuses one blob", 
   git(origin, "add", ".");
   git(origin, "commit", "-qm", "Add sample files");
   const head = git(origin, "rev-parse", "HEAD");
-  await expect(checkCheckoutBudget(origin, root, "git", base, head, 12_000n)).rejects.toMatchObject(
+  await expect(checkCheckoutBudget(origin, root, "git", base, head, 14_000n)).rejects.toMatchObject(
     { error: { code: "limit" } },
   );
   await expect(
     checkCheckoutBudget(origin, root, "git", base, head, 26_000n),
   ).resolves.toBeUndefined();
 });
+
+it("charges each raw upper directory once across shared checkout paths", async () => {
+  const { root } = await temp();
+  const source = path.join(root, "directory-budget");
+  await mkdir(source);
+  git(source, "init", "-q");
+  git(source, "config", "user.name", "Fixture");
+  git(source, "config", "user.email", "fixture@example.test");
+  git(source, "commit", "--allow-empty", "-qm", "Empty base");
+  const base = git(source, "rev-parse", "HEAD");
+  const shared = path.join(source, "shared", "nested");
+  await mkdir(shared, { recursive: true });
+  await writeFile(path.join(shared, "one.txt"), "a");
+  await writeFile(path.join(shared, "two.txt"), "b");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Add two leaves sharing both parents");
+  const head = git(source, "rev-parse", "HEAD");
+  const exact = 4n * 4096n + 2n;
+  await expect(
+    checkCheckoutBudget(source, root, "git", base, head, exact - 1n),
+  ).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  await expect(
+    checkCheckoutBudget(source, root, "git", base, head, exact),
+  ).resolves.toBeUndefined();
+});
+
+it.each([
+  ["text eol=lf", true],
+  ["text eol=crlf", false],
+  ["text", false],
+])("only omits conservative CRLF expansion for explicit LF (%s)", async (attributes, fits) => {
+  const { root } = await temp();
+  const source = path.join(root, "line-ending-budget");
+  await mkdir(source);
+  git(source, "init", "-q");
+  git(source, "config", "user.name", "Fixture");
+  git(source, "config", "user.email", "fixture@example.test");
+  await writeFile(path.join(source, ".gitattributes"), `*.txt ${attributes}\n`);
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Set checkout attributes");
+  const base = git(source, "rev-parse", "HEAD");
+  await writeFile(path.join(source, "new.txt"), "\n".repeat(4000));
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Add newline fixture");
+  const head = git(source, "rev-parse", "HEAD");
+  const check = checkCheckoutBudget(source, root, "git", base, head, 8192n);
+  if (fits) await expect(check).resolves.toBeUndefined();
+  else await expect(check).rejects.toMatchObject({ error: { code: "limit" } });
+});
+
+it("reserves old converted bytes for removed and shrinking paths", async () => {
+  const { root } = await temp();
+  const source = path.join(root, "rollback-budget");
+  await mkdir(source);
+  git(source, "init", "-q");
+  git(source, "config", "user.name", "Fixture");
+  git(source, "config", "user.email", "fixture@example.test");
+  const previousAttrs = "*.txt text eol=crlf\n";
+  const nextAttrs = "*.txt text eol=lf  \n";
+  expect(previousAttrs.length).toBe(nextAttrs.length);
+  await writeFile(path.join(source, ".gitattributes"), previousAttrs);
+  await writeFile(path.join(source, "removed.txt"), "\n".repeat(6));
+  await writeFile(path.join(source, "shrinks.txt"), "x\nx\n");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Base uses CRLF");
+  const base = git(source, "rev-parse", "HEAD");
+  await writeFile(path.join(source, ".gitattributes"), nextAttrs);
+  await rm(path.join(source, "removed.txt"));
+  // The blob grows from four to five bytes, but the native checkout shrinks
+  // from eight to five. Rollback still needs the old converted representation.
+  await writeFile(path.join(source, "shrinks.txt"), "aa\nb\n");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Remove a file and shrink the converted checkout");
+  const head = git(source, "rev-parse", "HEAD");
+  const exact = 4n * 4096n + BigInt(nextAttrs.length) + 12n + 8n + 10n;
+  await expect(
+    checkCheckoutBudget(source, root, "git", base, head, exact - 1n),
+  ).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  await expect(
+    checkCheckoutBudget(source, root, "git", base, head, exact),
+  ).resolves.toBeUndefined();
+});
+
+it.runIf(process.platform !== "win32")(
+  "holds removed-file bytes through destination CAS and rollback checkout",
+  async () => {
+    const { ws, issueId, branch, repo } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const source = path.join(root, "origin");
+    const gone = path.join(source, "gone.txt");
+    const oldBytes = 4096n;
+    await writeFile(gone, "x".repeat(Number(oldBytes)));
+    git(source, "add", ".");
+    git(source, "commit", "-qm", "Add file to remove");
+    const base = git(source, "rev-parse", "HEAD");
+    git(source, "push", "--quiet", repo, `${base}:refs/heads/main`);
+    await rm(gone);
+    git(source, "commit", "-qam", "Remove file");
+    const head = git(source, "rev-parse", "HEAD");
+    git(source, "branch", branch, head);
+    const archive = path.join(root, "rollback-capacity.bundle");
+    git(source, "bundle", "create", archive, branch, `^${base}`);
+    const sessionId = "ses_rollbackCapacity";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
+    const entered = path.join(root, "rollback-entered");
+    const resume = path.join(root, "rollback-resume");
+    const wrapper = path.join(root, "rollback-git");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" update-ref --no-deref refs/heads/${branch} ${head} ${base} "*)
+    git "$@" && exit 1
+    exit $?
+    ;;
+  *" read-tree --reset -u ${base} "*)
+    : > '${entered}'
+    for count in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      test ! -f '${resume}' || break
+      sleep 0.1
+    done
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const available = oldBytes + 4096n;
+    failedCleanup.disk = 32n * 1024n * 1024n + available;
+    const imported = privateBundle(root, async (dir, file) => {
+      await writeFile(file, await readFile(archive));
+      return workspaceBundle(
+        ws,
+        { issueId, sessionId, generation, branch, base, head },
+        dir,
+        file,
+        "import",
+        wrapper,
+      );
+    });
+    // Allow the import to fail after rollback without a transient unhandled rejection.
+    void imported.catch(() => {});
+    try {
+      await vi.waitFor(async () => {
+        expect(await readFile(entered, "utf8")).toBe("");
+      });
+      expect(git(repo, "rev-parse", `refs/heads/${branch}`)).toBe(base);
+      await expect(reserveCheckoutVolume(root, 1n)).rejects.toMatchObject({
+        error: { code: "limit" },
+      });
+      await writeFile(resume, "");
+      await expect(imported).rejects.toMatchObject({
+        error: { code: "upstream", message: expect.stringContaining("were restored") },
+      });
+      expect(await readFile(path.join(ws.worktreePath(issueId), "gone.txt"), "utf8")).toHaveLength(
+        Number(oldBytes),
+      );
+      expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
+      (await reserveCheckoutVolume(root, available))();
+    } finally {
+      await writeFile(resume, "").catch(() => {});
+      await imported.catch(() => {});
+      failedCleanup.disk = 0n;
+    }
+  },
+);
 
 it("reserves shared checkout capacity across directories on the same volume", async () => {
   const { home, work } = await temp();
@@ -1294,8 +1472,9 @@ it("prices only the paths with effective checkout attributes, not comment text",
   await expect(checkCheckoutBudget(repo, root, "git", binary, one, 90_000n)).rejects.toMatchObject({
     error: { code: "limit" },
   });
+  // Include the rollback copy of the shrinking .gitattributes file.
   await expect(
-    checkCheckoutBudget(repo, root, "git", binary, one, 97_000n),
+    checkCheckoutBudget(repo, root, "git", binary, one, 101_000n),
   ).resolves.toBeUndefined();
   await writeFile(path.join(repo, ".gitattributes"), "literal.txt filter=unsupported\n");
   await writeFile(path.join(repo, "literal.txt"), "new literal\n");
@@ -1306,6 +1485,56 @@ it("prices only the paths with effective checkout attributes, not comment text",
     error: { code: "conflict", message: expect.stringContaining("unsupported path conversion") },
   });
 });
+
+it.runIf(process.platform !== "win32")(
+  "returns the completed seed generation even when previous checkpoint listing fails",
+  async () => {
+    const { ws, repo, branch, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const wrapper = path.join(root, "git-fixture-checkpoint-list");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" for-each-ref --format=%(objectname) %(refname) refs/cow/checkpoint/ "*) exit 2 ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "update-ref", "refs/cow/seed", second);
+    const seed = path.join(root, "completed-receipt-fixture.bundle");
+    git(origin, "bundle", "create", seed, "refs/cow/seed");
+    const issueId = "iss_CompletedReceipt";
+    const sessionId = "ses_CompletedReceipt";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await privateBundle(root, async (dir, file) => {
+        await writeFile(file, await readFile(seed));
+        return prepareWorkspaceBundle(
+          ws,
+          { issueId, sessionId, branch, head: second },
+          dir,
+          file,
+          wrapper,
+        );
+      });
+      expect(result).toMatchObject({ head: second, created: true, generation: expect.any(String) });
+      await expect(ws.statusWithGeneration(issueId)).resolves.toMatchObject({
+        head: second,
+        sessionId,
+        generation: result.generation,
+        prepareComplete: true,
+      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "The runner could not retire previous checkout checkpoint refs.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  },
+);
 
 it("reserves checkout capacity after writing the destination pack for a new seed and an update", async () => {
   const { ws, repo: fixtureRepo, branch, first, second } = await makeFixture();
@@ -1365,6 +1594,54 @@ it("reserves checkout capacity after writing the destination pack for a new seed
   }
 });
 
+it("reserves checkpoint pack writes on the shared volume before destination bytes", async () => {
+  const { ws, repo, branch, first, second } = await makeFixture();
+  const root = path.resolve(repo, "../../..");
+  const source = path.join(root, "origin");
+  const issueId = "iss_checkpointReserve";
+  const dest = await ws.ensureRepo(issueId, "sha1");
+  git(source, "push", "--quiet", dest, `${first}:refs/heads/main`);
+  const sessionId = "ses_checkpointReserve";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const reference = checkpointAlias(sessionId, 0);
+  git(source, "update-ref", reference, second);
+  const archive = path.join(root, "reservation-fixture.bundle");
+  git(source, "bundle", "create", archive, reference);
+  const bytes = await readFile(archive);
+  const beginUnpack = vi.fn(async () => undefined);
+  const importIt = () =>
+    privateBundle(root, async (dir, file) => {
+      await writeFile(file, bytes);
+      return importWorkspaceCheckpoint(
+        ws,
+        { issueId, sessionId, generation, head: second, reference, slot: 0 },
+        dir,
+        file,
+        "git",
+        { beginUnpack },
+      );
+    });
+  const available = 2n * 1024n * 1024n;
+  failedCleanup.disk = 32n * 1024n * 1024n + available;
+  let release: (() => void) | undefined;
+  try {
+    release = await reserveCheckoutVolume(root, available);
+    await expect(importIt()).rejects.toMatchObject({ error: { code: "limit" } });
+    expect(beginUnpack).toHaveBeenCalledOnce(); // Quarantine only, not destination.
+    expect(() => git(dest, "cat-file", "-t", second)).toThrow();
+    expect(() => git(dest, "rev-parse", "--verify", reference)).toThrow();
+    release();
+    await expect(importIt()).resolves.toBeUndefined();
+    expect(beginUnpack).toHaveBeenCalledTimes(3); // Retry unpacked both verified locations.
+    expect(git(dest, "rev-parse", reference)).toBe(second);
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+    (await reserveCheckoutVolume(root, available))(); // Released once CAS settled.
+  } finally {
+    release?.();
+    failedCleanup.disk = 0n;
+  }
+});
+
 it("requires the current generation and exact bounded session slot before a checkpoint alias import", async () => {
   const { ws, repo, issueId, branch, first, second } = await makeFixture();
   const { root } = await temp();
@@ -1413,6 +1690,126 @@ it("requires the current generation and exact bounded session slot before a chec
   expect(git(repo, "rev-parse", alias)).toBe(second);
   expect(git(repo, "rev-parse", original)).toBe(second);
   expect(await ws.remove(issueId, generation, sessionId)).toBe("checked");
+});
+
+it("inspects only an exact scoped checkpoint and applies it only on explicit clean fast-forward", async () => {
+  const { ws, repo, issueId, branch, first, second } = await makeFixture();
+  const sessionId = "ses_applyCheckpoint";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const reference = checkpointAlias(sessionId, 0);
+  git(repo, "update-ref", reference, second);
+  const input = {
+    issueId,
+    sessionId,
+    generation,
+    branch,
+    base: first,
+    head: second,
+    reference,
+    slot: 0,
+  };
+  const tracker = new ProcessTracker();
+  vi.spyOn(tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  vi.spyOn(tracker, "requireIdleWorkspaceForCancellation").mockResolvedValue(undefined);
+  const token = "fixture-checkpoint-full-token";
+  const readToken = "fixture-checkpoint-read-token";
+  const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token, readToken }));
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture listener");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const client = new RunnerClient({ baseUrl, token });
+    const rawRead = await fetch(`${baseUrl}/v1/workspaces/checkpoint-apply`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readToken}`, "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    expect(rawRead.status).toBe(403);
+    await expect(client.inspectWorkspaceCheckpoint(input)).resolves.toMatchObject({
+      base: first,
+      head: second,
+      summary: expect.any(String),
+    });
+    const work = ws.worktreePath(issueId);
+    expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    for (const wrong of [
+      { ...input, reference: checkpointAlias("ses_foreign", 0) },
+      { ...input, generation: randomUUID() },
+      { ...input, head: "b".repeat(second.length) },
+      { ...input, reference: checkpointAlias(sessionId, 1) },
+    ]) {
+      await expect(client.applyWorkspaceCheckpoint(wrong)).rejects.toBeInstanceOf(RunnerError);
+      expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    }
+    const tree = git(repo, "rev-parse", `${second}^{tree}`);
+    const divergent = git(
+      repo,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit-tree",
+      tree,
+      "-m",
+      "Unrelated fixture",
+    );
+    const other = checkpointAlias(sessionId, 1);
+    git(repo, "update-ref", other, divergent);
+    await expect(
+      client.applyWorkspaceCheckpoint({
+        ...input,
+        slot: 1,
+        reference: other,
+        head: divergent,
+      }),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    const equalRef = checkpointAlias(sessionId, 2);
+    git(repo, "update-ref", equalRef, first);
+    const equalCheckpoint = { ...input, head: first, reference: equalRef, slot: 2 };
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).resolves.toEqual({
+      base: first,
+      head: first,
+      summary: "",
+    });
+    await expect(client.applyWorkspaceCheckpoint(equalCheckpoint)).resolves.toEqual({
+      head: first,
+    });
+    const sameBundle = { issueId, sessionId, generation, branch, base: first, head: first };
+    await expect(client.exportBundle(sameBundle)).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await expect(client.importBundle(sameBundle, Buffer.from("fixture"))).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    const untracked = path.join(work, "untracked-fixture.txt");
+    await writeFile(untracked, "dirty fixture");
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await expect(client.applyWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await expect(client.applyWorkspaceCheckpoint(input)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await readFile(untracked, "utf8")).toBe("dirty fixture");
+    await rm(untracked);
+    await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
+    await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
+    await expect(ws.status(issueId, true)).resolves.toMatchObject({ head: second, clean: true });
+    await expect(client.inspectWorkspaceCheckpoint(equalCheckpoint)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(git(repo, "rev-parse", reference)).toBe(second);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
 });
 
 it("reports and removes ignored outputs only in scoped discard", async () => {

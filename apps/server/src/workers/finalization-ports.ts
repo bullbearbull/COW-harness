@@ -14,6 +14,11 @@ export class PreservationLimit extends ToolFailure {
 
 export type TerminalOutcome = "done" | "error" | "canceled";
 
+export interface PreparationRecovery {
+  generation?: string;
+  recordGeneration(generation: string): void;
+}
+
 export interface FinalizationWorkspace extends WorkerWorkspace {
   /**
    * Inspect the exact session's worktree. Null is authoritative absence:
@@ -22,11 +27,15 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
    */
   inspect(
     sessionId: string,
+    attestIndex?: boolean,
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
   /** An authenticated generation-aware check; status/404 alone is not proof. */
   preparationAbsent?(sessionId: string): Promise<boolean>;
-  /** Cancel only a runner-confirmed pending preparation during restart recovery. */
-  recoverInterruptedPreparation?(sessionId: string): Promise<boolean>;
+  /** Retire this preparation scope, without canceling a completed preparation. */
+  recoverInterruptedPreparation?(
+    sessionId: string,
+    recovery: PreparationRecovery,
+  ): Promise<boolean>;
   /** Process identity is checked independently of the delivery of stop signals. */
   running(sessionId: string): Promise<number>;
   discard(sessionId: string): Promise<string[]>;

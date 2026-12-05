@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, readFileSync, statSync } from "node:fs";
-import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, rename, rm, unlink } from "node:fs/promises";
 import path from "node:path";
 import { canRecoverBundleCoverage } from "./bundle-storage.js";
 import { errorCode, RunnerError } from "./errors.js";
@@ -48,6 +48,8 @@ class JournalWriteError extends RunnerError {
 
 const JOURNAL_WRITE_MS = 5_000;
 const JOURNAL_LIMIT = 4 * 1024 * 1024;
+const HANDOFF_LIMIT = 4 * 1024;
+const sha256 = (contents: Buffer) => createHash("sha256").update(contents).digest("hex");
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
 
 function validEntry(value: unknown): value is TrackedProcess {
@@ -75,6 +77,7 @@ export class TrackedProcessJournal {
   private readonly directory: string;
   private readonly file: string;
   private readonly recoveryMarker: string;
+  private readonly recoveryHandoff: string;
   private rows = new Map<number, TrackedProcess>();
   private tail: Promise<unknown> = Promise.resolve();
   private needsArchive = false;
@@ -115,6 +118,7 @@ export class TrackedProcessJournal {
     this.directory = path.join(this.root, ".runner-processes");
     this.file = path.join(this.directory, "tracked.json");
     this.recoveryMarker = path.join(this.directory, "coverage-recovery.pending");
+    this.recoveryHandoff = path.join(this.directory, "coverage-recovery.handoff");
   }
 
   workspace(issue: string) {
@@ -244,7 +248,10 @@ export class TrackedProcessJournal {
             throw error;
           },
         );
-        if (this.recoveryBlocked) this.restoredCoverage = false;
+        if (this.recoveryBlocked) {
+          this.restoredCoverage = false;
+          return [];
+        }
         const file = await open(
           this.file,
           constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -393,17 +400,192 @@ export class TrackedProcessJournal {
     });
   }
 
+  private async syncJournalDirectory() {
+    const fd = await open(
+      this.directory,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
+  }
+
+  private async readCoverageFile(file: string, limit: number) {
+    const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await fd.stat({ bigint: true });
+      const uid = process.geteuid?.();
+      if (
+        !before.isFile() ||
+        before.nlink !== 1n ||
+        before.size > BigInt(limit) ||
+        (uid !== undefined && (before.uid !== BigInt(uid) || (before.mode & 0o077n) !== 0n))
+      )
+        throw new Error("Unsafe coverage evidence.");
+      const bytes = Buffer.alloc(Number(before.size) + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await fd.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      const after = await fd.stat({ bigint: true });
+      if (BigInt(offset) !== before.size || before.ctimeNs !== after.ctimeNs)
+        throw new Error("Coverage evidence changed while reading.");
+      return {
+        bytes: bytes.subarray(0, offset),
+        identity: `${before.dev}:${before.ino}:${before.ctimeNs}`,
+      };
+    } finally {
+      await fd.close();
+    }
+  }
+
+  private async requireRecoveryMarkerAbsent() {
+    await lstat(this.recoveryMarker).then(
+      () => {
+        throw new Error("Coverage recovery is still pending.");
+      },
+      (error: unknown) => {
+        if (errorCode(error) !== "ENOENT") throw error;
+      },
+    );
+  }
+
+  private async persistRecoveryMarker() {
+    const marker = await open(this.recoveryMarker, "wx", 0o600).catch((error: unknown) => {
+      if (errorCode(error) === "EEXIST") return undefined;
+      throw error;
+    });
+    if (marker !== undefined) {
+      try {
+        await marker.sync();
+      } finally {
+        await marker.close();
+      }
+    }
+    await this.syncJournalDirectory();
+  }
+
+  private async checkedHandoffDirectory() {
+    const root = await lstat(this.root);
+    if (!root.isDirectory()) throw new Error("Unsafe coverage root.");
+    await this.checkDirectory(false);
+  }
+
+  private async publishRecoveryHandoff(onPublished: () => void) {
+    await this.checkedHandoffDirectory();
+    const journal = await this.readCoverageFile(this.file, this.limit);
+    if (journal.bytes.toString("utf8") !== this.serialize(new Map(), new Map(), undefined, false))
+      throw new Error("The recovered journal is not the expected empty journal.");
+    const record = JSON.stringify({
+      version: 1,
+      nonce: randomUUID(),
+      boot: this.boot,
+      namespace: this.namespace,
+      hash: sha256(journal.bytes),
+      identity: journal.identity,
+    });
+    const staged = path.join(this.directory, `${randomUUID()}.handoff.tmp`);
+    try {
+      const fd = await open(staged, "wx", 0o600);
+      try {
+        await fd.writeFile(record);
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+      await rename(staged, this.recoveryHandoff);
+      onPublished();
+      await this.syncJournalDirectory();
+    } catch (error) {
+      await rm(staged, { force: true }).catch(() => {});
+      await this.syncJournalDirectory().catch(() => {});
+      throw error;
+    }
+  }
+
+  /** Only the next normal, initialized runner may bind a verified empty journal. */
+  async consumeRecoveryHandoff() {
+    if (this.canConfirmRuntimeAbsence() || this.recoveryBlocked) return;
+    try {
+      // Ordinary unverified startup with no handoff is not a failed write.
+      await lstat(this.recoveryHandoff);
+      await this.write(async (deadline) => {
+        await this.checkedHandoffDirectory();
+        await this.requireRecoveryMarkerAbsent();
+        const { bytes } = await this.readCoverageFile(this.recoveryHandoff, HANDOFF_LIMIT);
+        const record: unknown = JSON.parse(bytes.toString("utf8"));
+        if (record === null || typeof record !== "object") throw new Error("Invalid handoff.");
+        const { version, nonce, boot, namespace, hash, identity } = record as Record<
+          string,
+          unknown
+        >;
+        if (
+          Object.keys(record).length !== 6 ||
+          version !== 1 ||
+          !isGeneration(nonce) ||
+          boot !== this.boot ||
+          typeof namespace !== "string" ||
+          namespace === this.namespace ||
+          typeof hash !== "string" ||
+          !/^[0-9a-f]{64}$/u.test(hash) ||
+          typeof identity !== "string"
+        )
+          throw new Error("Invalid handoff.");
+        const offlineJournal = JSON.stringify({
+          version: 1,
+          boot,
+          namespace,
+          incompleteCoverage: true,
+          entries: [],
+        });
+        // Accept an existing receipt from the previous version, but bind it to
+        // the exact bytes, identity, boot and namespace just like current receipts.
+        const legacyJournal = JSON.stringify({ version: 1, boot, namespace, entries: [] });
+        const verifyJournal = async () => {
+          await this.requireRecoveryMarkerAbsent();
+          const journal = await this.readCoverageFile(this.file, this.limit);
+          if (
+            journal.identity !== identity ||
+            sha256(journal.bytes) !== hash ||
+            ![offlineJournal, legacyJournal].includes(journal.bytes.toString("utf8")) ||
+            !(await canRecoverBundleCoverage(this.root, true))
+          )
+            throw new Error("Stale or unsafe handoff.");
+        };
+        await verifyJournal();
+        deadline.check();
+        // Only one process can remove the source path. The durable unlink
+        // precedes the journal binding, so an interrupted claim cannot be replayed.
+        await unlink(this.recoveryHandoff);
+        await this.syncJournalDirectory();
+        await verifyJournal();
+        deadline.check();
+        await this.commit(new Map(), new Map(), new Set(), deadline, undefined, true);
+        this.restoredCoverage = true;
+      });
+    } catch (error) {
+      this.restoredCoverage = false;
+      if (errorCode(error) !== "ENOENT")
+        this.warn("Runner recovery handoff could not be verified.");
+    }
+  }
+
   /**
    * Explicit offline operator recovery. Verification must prove a fresh,
    * isolated runtime after the old namespace was stopped; the caller must
    * prevent admission for the whole operation. Preserve the old journal.
    */
-  async recoverCoverage(confirmed: boolean, verifyEmptyNamespace: () => Promise<boolean>) {
-    if (
-      !confirmed ||
-      (this.canConfirmRuntimeAbsence() && this.intents.size === 0) ||
-      !(await verifyEmptyNamespace())
-    )
+  async recoverCoverage(
+    confirmed: boolean,
+    verifyEmptyNamespace: () => Promise<boolean>,
+    publishHandoff = false,
+  ) {
+    const alreadyVerified = this.canConfirmRuntimeAbsence() && this.intents.size === 0;
+    if (!confirmed || alreadyVerified)
       throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
     const uncertainStorage = !this.canConfirmRuntimeAbsence() || this.intents.size > 0;
     const requireBundleRecoverySafe = async () => {
@@ -413,46 +595,47 @@ export class TrackedProcessJournal {
           "Unresolved bundle storage requires offline reconciliation before runner recovery.",
         );
     };
-    await requireBundleRecoverySafe();
     this.recoveryBlocked = true;
-    const syncDirectory = async () => {
-      const fd = await open(
-        this.directory,
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-      );
-      try {
-        await fd.sync();
-      } finally {
-        await fd.close();
-      }
-    };
+    let publishedNewHandoff = false;
+    let removedMarker = false;
     try {
       await this.checkDirectory(true);
-      const marker = await open(this.recoveryMarker, "wx", 0o600).catch((error: unknown) => {
-        if (errorCode(error) === "EEXIST") return undefined;
-        throw error;
-      });
-      if (marker !== undefined) {
-        try {
-          await marker.sync();
-        } finally {
-          await marker.close();
-        }
-      }
-      await syncDirectory();
+      await this.checkedHandoffDirectory();
+      await this.persistRecoveryMarker();
+      if (!(await verifyEmptyNamespace()))
+        throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
+      await requireBundleRecoverySafe();
       await this.write(async (deadline) => {
         if (!(await verifyEmptyNamespace()))
           throw new RunnerError("conflict", "Process coverage recovery lost verification.");
         await requireBundleRecoverySafe();
         this.needsArchive = true;
-        this.restoredCoverage = true;
+        // Offline proof is not complete coverage. Even with the receipt gone,
+        // preflight must distinguish this journal from a finished normal startup.
+        this.restoredCoverage = !publishHandoff;
         await this.commit(new Map(), new Map(), new Set(this.dirtySessions), deadline);
       });
-      await rm(this.recoveryMarker);
-      await syncDirectory();
+      if (publishHandoff)
+        await this.publishRecoveryHandoff(() => {
+          publishedNewHandoff = true;
+        });
+      await unlink(this.recoveryMarker);
+      removedMarker = true;
+      await this.syncJournalDirectory();
       this.recoveryBlocked = false;
     } catch (error) {
       this.restoredCoverage = false;
+      // Never remove the prior receipt on a pre-publication failure. Once
+      // replaced, retire only this attempt's receipt before re-latching the fence.
+      if (publishedNewHandoff) {
+        try {
+          await rm(this.recoveryHandoff, { force: true });
+          await this.syncJournalDirectory();
+        } catch {
+          this.warn("Runner recovery could not durably retire its failed handoff.");
+        }
+      }
+      if (removedMarker) await this.persistRecoveryMarker().catch(() => {});
       throw error;
     }
   }
@@ -614,12 +797,13 @@ export class TrackedProcessJournal {
     rows: ReadonlyMap<number, TrackedProcess>,
     intents: ReadonlyMap<string, StartIntent>,
     registering?: number,
+    completeCoverage = this.restoredCoverage,
   ) {
     return JSON.stringify({
       version: 1,
       boot: this.boot,
       namespace: this.namespace,
-      ...(!this.restoredCoverage ? { incompleteCoverage: true } : {}),
+      ...(!completeCoverage ? { incompleteCoverage: true } : {}),
       // The renamed file may survive a crash before directory sync and
       // acceptance. Such a row restores as a failed-start fence until absent.
       entries: [...rows.values()].map((row) =>
@@ -635,12 +819,13 @@ export class TrackedProcessJournal {
     affected: ReadonlySet<string>,
     deadline: WriteDeadline,
     registering?: number,
+    completeCoverage = this.restoredCoverage,
   ) {
     let temporary: string | undefined;
     let renamed = false;
     try {
       deadline.check();
-      const contents = this.serialize(next, intents, registering);
+      const contents = this.serialize(next, intents, registering, completeCoverage);
       if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
       await this.checkDirectory(true);
       deadline.check();

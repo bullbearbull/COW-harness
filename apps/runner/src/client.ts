@@ -2,7 +2,10 @@ import {
   BUNDLE_LIMIT,
   BUNDLE_TYPE,
   type BundleTarget,
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
+  type CheckpointTarget,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   PREPARE_BUNDLE,
@@ -13,10 +16,13 @@ import {
   CANCEL_PREPARATION,
   GUARDED_PREPARE,
   GUARDED_REMOVE,
+  INSPECT_INTERRUPTED_PREPARATION,
+  type InterruptedPreparation,
   isGeneration,
   isRunnerSessionId,
   PREPARATION_STATUS,
   type PreparationState,
+  SEAL_INTERRUPTED_PREPARATION,
   type SessionGeneration,
   TERMINATION_STATUS,
 } from "./generation.js";
@@ -473,12 +479,62 @@ export class RunnerClient {
     return this.request<PreparedWorktree>(GUARDED_PREPARE, "write", input, preparedBody);
   }
 
-  status(issueId: string, includeIgnored = false) {
+  status(issueId: string, includeIgnored = false, attestIndex = includeIgnored) {
     return this.request<WorkspaceStatus>(
       "/v1/workspaces/status",
       "read",
-      { issueId, ...(includeIgnored ? { includeIgnored } : {}) },
+      {
+        issueId,
+        ...(includeIgnored ? { includeIgnored } : {}),
+        ...(attestIndex === includeIgnored ? {} : { attestIndex }),
+      },
       statusBody,
+    );
+  }
+
+  inspectWorkspaceCheckpoint(input: CheckpointTarget) {
+    return this.request<{ base: string; head: string; summary: string }>(
+      CHECKPOINT_INSPECT,
+      "write",
+      input,
+      (body) =>
+        record(body) &&
+        body.base === input.base &&
+        body.head === input.head &&
+        typeof body.summary === "string",
+    );
+  }
+
+  applyWorkspaceCheckpoint(input: CheckpointTarget) {
+    return this.request<{ head: string }>(
+      CHECKPOINT_APPLY,
+      "write",
+      input,
+      (body) => record(body) && body.head === input.head,
+    );
+  }
+
+  inspectInterruptedPreparation(scope: Omit<SessionGeneration, "generation">) {
+    return this.request<InterruptedPreparation>(
+      INSPECT_INTERRUPTED_PREPARATION,
+      "write",
+      scope,
+      (body) =>
+        record(body) &&
+        ((body.state === "pending" && isGeneration(body.generation)) ||
+          ((body.state === "absent" || body.state === "complete" || body.state === "unknown") &&
+            body.generation === undefined)),
+    );
+  }
+
+  sealInterruptedPreparation(
+    scope: Omit<SessionGeneration, "generation"> & { generation?: string },
+  ) {
+    return this.request<{ state: "sealed" }>(
+      SEAL_INTERRUPTED_PREPARATION,
+      "write",
+      scope,
+      (body) => record(body) && body.state === "sealed",
     );
   }
 

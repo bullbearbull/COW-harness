@@ -9,8 +9,12 @@ import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { EngineGit } from "./engine-git.js";
-import { type FinalizationWorkspace, PreservationLimit } from "./finalization-ports.js";
-import type { WorkerToolName } from "./tools.js";
+import {
+  type FinalizationWorkspace,
+  type PreparationRecovery,
+  PreservationLimit,
+} from "./finalization-ports.js";
+import { CHECKPOINT_SELECTION, isCheckpointTool, type WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 type Source = (
@@ -19,9 +23,13 @@ type Source = (
 type Client = Pick<
   RunnerClient,
   | "importCheckpoint"
+  | "inspectWorkspaceCheckpoint"
+  | "applyWorkspaceCheckpoint"
   | "prepareBundle"
   | "status"
   | "cancelPreparation"
+  | "inspectInterruptedPreparation"
+  | "sealInterruptedPreparation"
   | "preparationStatus"
   | "terminationStatus"
   | "discard"
@@ -90,10 +98,16 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     return { issueId, sessionId, generation: status.generation };
   }
 
-  async #status(issueId: string, includeIgnored = false): Promise<WorkspaceStatus | null> {
+  async #status(
+    issueId: string,
+    includeIgnored = false,
+    attestIndex?: boolean,
+  ): Promise<WorkspaceStatus | null> {
     return checked(async () => {
       try {
-        return await this.deps.client.status(issueId, includeIgnored);
+        return attestIndex === undefined
+          ? await this.deps.client.status(issueId, includeIgnored)
+          : await this.deps.client.status(issueId, includeIgnored, attestIndex);
       } catch (error) {
         if (error instanceof RunnerError && error.error.code === "not_found") return null;
         throw error;
@@ -167,7 +181,9 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         } catch (error) {
           attempt.refused =
             error instanceof RunnerError &&
-            ["conflict", "forbidden", "limit", "invalid_input"].includes(error.error.code);
+            ["conflict", "forbidden", "limit", "invalid_input", "bundle_init_required"].includes(
+              error.error.code,
+            );
           throw error;
         }
       });
@@ -258,7 +274,64 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     this.#attempts.delete(sessionId);
   }
 
+  async #checkpoint(
+    sessionId: string,
+    tool: "inspect_checkpoint" | "apply_checkpoint",
+    input: unknown,
+  ) {
+    const parsed = CHECKPOINT_SELECTION.safeParse(input);
+    if (!parsed.success)
+      throw new ToolFailure("invalid_input", "An exact checkpoint alias is required.");
+    const { session, issue, project } = this.#load(sessionId);
+    if (!session.writes || session.branch === null) throw notReady();
+    const branch = session.branch;
+    const base = session.publicationAnchor?.base;
+    if (base === undefined) throw unknown();
+
+    const { board, git, client } = this.deps;
+    return board.withWorkspacePreparation(issue.id, async () => {
+      const find = () =>
+        board
+          .listVerifiedRunnerCheckpoints(sessionId)
+          .find(({ alias }) => alias === parsed.data.alias);
+      const approved = find();
+      if (!approved)
+        throw new ToolFailure(
+          "forbidden",
+          "The checkpoint alias is not approved for this session.",
+        );
+      const { scope } = await this.#owned(sessionId);
+      if ((await git.retained(project.id, approved.source)) !== approved.sha) throw unknown();
+      const current = find();
+      if (
+        !current ||
+        current.source !== approved.source ||
+        current.sha !== approved.sha ||
+        current.slot !== approved.slot
+      )
+        throw unknown();
+
+      const target = {
+        ...scope,
+        branch,
+        base,
+        head: approved.sha,
+        slot: approved.slot,
+        reference: approved.alias,
+      };
+      if (tool === "inspect_checkpoint") {
+        const result = await checked(() => client.inspectWorkspaceCheckpoint(target));
+        if (result.base !== base || result.head !== approved.sha) throw unknown();
+        return result;
+      }
+      const result = await checked(() => client.applyWorkspaceCheckpoint(target));
+      if (result.head !== approved.sha) throw unknown();
+      return result;
+    });
+  }
+
   async call(sessionId: string, tool: WorkerToolName, input: unknown) {
+    if (isCheckpointTool(tool)) return this.#checkpoint(sessionId, tool, input);
     const { session, project } = this.#load(sessionId);
     if (!session.writes) return this.deps.read.call(sessionId, tool, input);
     const { scope } = await this.#owned(sessionId);
@@ -293,9 +366,9 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     return checked(() => this.deps.client.stopAll(sessionId, issue.id, scope.generation));
   }
 
-  async inspect(sessionId: string) {
+  async inspect(sessionId: string, attestIndex = true) {
     const { session, issue } = this.#load(sessionId);
-    const status = await this.#status(issue.id, true);
+    const status = await this.#status(issue.id, true, attestIndex);
     if (status === null || status.sessionId !== sessionId) {
       const attempt = this.#attempts.get(sessionId);
       if (
@@ -335,18 +408,25 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     return (await checked(() => this.deps.client.preparationStatus(scope))).state === "absent";
   }
 
-  async recoverInterruptedPreparation(sessionId: string) {
+  async recoverInterruptedPreparation(sessionId: string, recovery: PreparationRecovery) {
     const { issue, session } = this.#load(sessionId);
     if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;
-    const current = await this.#status(issue.id);
-    // Never cancel a completed or unrelated workspace when resuming an
-    // interrupted pre-session import. Incomplete successful work stays locked.
-    if (current?.sessionId !== sessionId || current.prepareComplete !== false) return false;
-    const scope = this.#scope(current, issue.id, sessionId);
-    if ((await checked(() => this.deps.client.preparationStatus(scope))).state !== "present")
-      return false;
-    await this.discardPreparation(sessionId);
-    return this.preparationAbsent(sessionId);
+    const identity = { issueId: issue.id, sessionId };
+    const { client } = this.deps;
+    let generation = recovery.generation;
+    if (generation === undefined) {
+      const state = await checked(() => client.inspectInterruptedPreparation(identity));
+      if (state.state === "pending") {
+        generation = state.generation;
+        recovery.recordGeneration(generation);
+      } else if (state.state !== "absent") {
+        return false;
+      }
+    }
+    // Reuse a previously selected exact generation without probing or
+    // switching scopes. The runner atomically rejects completion or change.
+    const scope = generation === undefined ? identity : { ...identity, generation };
+    return (await checked(() => client.sealInterruptedPreparation(scope))).state === "sealed";
   }
 
   async running(sessionId: string) {

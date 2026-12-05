@@ -117,7 +117,7 @@ class TestWorkspace implements FinalizationWorkspace {
     this.operations.push("running");
     return this.active;
   }
-  async inspect() {
+  async inspect(_sessionId?: string, _attestIndex?: boolean) {
     this.operations.push("inspect");
     return this.missing
       ? null
@@ -906,6 +906,62 @@ describe("Worker finalization", () => {
     expect(proof).toHaveBeenCalledTimes(3);
   });
 
+  it("journals a selected retirement generation before release, without falling back on missing status", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("Missing fixture session.");
+    f.workspace.missing = true;
+    const generation = "g".repeat(32);
+    const selections = { types: ["session.prepare_retirement_selected"] };
+    const proof = vi.fn(async () => true);
+    const recover = vi
+      .fn<NonNullable<FinalizationWorkspace["recoverInterruptedPreparation"]>>()
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async (_sessionId, { recordGeneration }) => {
+        recordGeneration(generation);
+        expect(f.engine.log.list(selections)).toMatchObject([
+          { line: { payload: { sessionId: f.session, issueId: f.issueId, generation } } },
+        ]);
+        throw new Error("Seal response lost.");
+      })
+      .mockImplementationOnce(async (_sessionId, recovery) => recovery.generation === generation);
+    Object.assign(f.workspace, {
+      preparationAbsent: proof,
+      recoverInterruptedPreparation: recover,
+    });
+    f.engine.board.beginFinish(f.session, "canceled");
+    f.engine.log.append({
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      payload: { sessionId: row.id },
+    });
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+
+    const restarted = new WorkerFinalizer({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      repo: f.repo,
+      workspace: f.workspace,
+      git: f.git,
+      attempts: 2,
+      retryDelayMs: 0,
+    });
+    await restarted.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
+    expect(recover).toHaveBeenNthCalledWith(3, f.session, expect.objectContaining({ generation }));
+    expect(f.engine.log.list(selections)).toHaveLength(1);
+    expect(proof).not.toHaveBeenCalled();
+    expect(f.workspace.operations).not.toContain("inspect");
+  });
+
   it("recovers the branch lease from a persisted late discard without another inspection", async () => {
     const f = await fixture();
     const row = f.engine.board.getSession(f.session);
@@ -1062,6 +1118,43 @@ describe("Worker finalization", () => {
     expect(f.git.pushes).toEqual([]);
   });
 
+  it.each(["clean", "dirty", "unverified", "moved"] as const)(
+    "attests the exact clean index before releasing a no-change workspace (%s)",
+    async (result) => {
+      const f = await fixture();
+      f.workspace.head = BASE;
+      f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
+      f.engine.board.pinSessionPublication(f.session, { expected: BASE, base: BASE });
+      const plain = f.workspace.inspect.bind(f.workspace);
+      const inspect = vi.spyOn(f.workspace, "inspect").mockImplementation(async (id, strict) => {
+        if (strict === true) {
+          if (result === "unverified") throw new ToolFailure("conflict", "Fixture index failure.");
+          if (result === "dirty") return { branch: BRANCH, head: BASE, dirtyPaths: ["new-file"] };
+          if (result === "moved") return { branch: BRANCH, head: OTHER, dirtyPaths: [] };
+        }
+        return plain(id, strict);
+      });
+      if (result === "clean") {
+        await expect(f.finalizer.finalize(f.session, "done")).resolves.toMatchObject({
+          headSha: BASE,
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+      } else {
+        await expect(f.finalizer.finalize(f.session, "done")).rejects.toMatchObject({
+          error: { code: "conflict" },
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(f.engine.board.getFinish(f.session)?.plan).toBeNull();
+      }
+      expect(inspect.mock.calls).toEqual([
+        [f.session, false],
+        [f.session, true],
+      ]);
+      expect(f.workspace.operations).not.toContain("bundle");
+      expect(f.git.pushes).toEqual([]);
+    },
+  );
+
   it("keeps a checked candidate and never records the stale expected head after divergence", async () => {
     const f = await fixture();
     f.repo.branches.set(`${REPO}:${BRANCH}`, BASE);
@@ -1193,11 +1286,18 @@ describe("Worker finalization", () => {
   it("requests corrections on a live turn and discards dirty paths after a bounded number of requests", async () => {
     const f = await fixture();
     f.workspace.dirty = ["src/pending.ts"];
+    const inspect = vi.spyOn(f.workspace, "inspect");
     const repair = vi.fn(async () => {
       f.workspace.operations.push("ask");
     });
     await f.finalizer.finalize(f.session, "done", { repair });
     expect(repair).toHaveBeenCalledTimes(2);
+    expect(inspect.mock.calls.slice(0, 4)).toEqual([
+      [f.session, false],
+      [f.session, false],
+      [f.session, false],
+      [f.session],
+    ]);
     expect(f.workspace.operations.slice(0, 12)).toEqual([
       "stop",
       "running",

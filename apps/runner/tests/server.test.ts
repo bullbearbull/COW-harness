@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, request, type Server } from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +15,8 @@ import {
   Workspaces,
 } from "../src/index.js";
 import { currentStat, type LinuxProcess, stillRunning } from "../src/processes.js";
-import { git, temp } from "./fixture.js";
+import { TrackedProcessJournal } from "../src/tracked-processes.js";
+import { git, makeFixture, temp } from "./fixture.js";
 
 const servers = new Set<Server>();
 
@@ -504,6 +505,38 @@ describe("runner HTTP service", () => {
     await expect(fixture.client.remove(issueId, generation)).resolves.toEqual({
       issueDirectoryMissing: true,
     });
+  });
+
+  it("preserves orphan pending evidence during guarded removal but repeats a genuinely missing result", async () => {
+    const f = await setup();
+    const { generation, path: work } = await prepare(f);
+    const scope = { issueId, sessionId, generation };
+    const marker = path.join(f.root, ".runner-generations", `${issueId}.json`);
+    const pending = `${JSON.stringify({
+      ...JSON.parse(await readFile(marker, "utf8")),
+      prepareComplete: false,
+    })}\n`;
+    await writeFile(marker, pending);
+    await rm(path.dirname(work), { recursive: true });
+    vi.spyOn(f.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(f.client.remove(issueId, generation, sessionId)).rejects.toMatchObject({
+        error: {
+          code: "conflict",
+          message: "The previous workspace preparation must be reconciled.",
+        },
+      });
+      expect(await readFile(marker, "utf8")).toBe(pending);
+      expect(await f.workspaces.isPreparationSealed(issueId, sessionId, generation)).toBe(false);
+    }
+    vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
+    await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(f.client.remove(issueId, generation, sessionId)).resolves.toEqual({
+        issueDirectoryMissing: true,
+      });
+    }
   });
 
   it("transports recovery session and warns about skipped outside-workspace candidates", async () => {
@@ -1992,6 +2025,183 @@ it.runIf(process.platform === "linux")(
   },
 );
 
+it.runIf(process.platform === "linux")(
+  "retires an absent session durably before late bundle and guarded prepare can arrive",
+  async () => {
+    const { root } = await temp({ freshRoot: true });
+    const token = randomToken();
+    const restart = async () => {
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const client = new RunnerClient({ baseUrl: await opened(server), token });
+      return { client, server };
+    };
+    const scope = { issueId, sessionId };
+    const first = await restart();
+    await expect(first.client.inspectInterruptedPreparation(scope)).resolves.toEqual({
+      state: "absent",
+    });
+    await expect(first.client.sealInterruptedPreparation(scope)).resolves.toEqual({
+      state: "sealed",
+    });
+    await close(first.server);
+
+    const second = await restart();
+    const head = "a".repeat(40);
+    await expect(
+      second.client.prepareBundle({ ...scope, branch, head }, Buffer.from("fixture")),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: expect.stringContaining("already retired") },
+    });
+    await expect(second.client.prepare({ ...scope, branch, start: head })).rejects.toMatchObject({
+      error: { code: "conflict", message: expect.stringContaining("already retired") },
+    });
+    await expect(second.client.sealInterruptedPreparation(scope)).resolves.toEqual({
+      state: "sealed",
+    });
+    await expect(second.client.inspectInterruptedPreparation(scope)).resolves.toEqual({
+      state: "absent",
+    });
+  },
+);
+
+it("retains completed preparations and seals only the exact pending generation", async () => {
+  const f = await setup();
+  const complete = await prepare(f);
+  const scope = { issueId, sessionId, generation: complete.generation };
+  const termination = vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
+  await expect(f.client.inspectInterruptedPreparation({ issueId, sessionId })).resolves.toEqual({
+    state: "complete",
+  });
+  await expect(f.client.sealInterruptedPreparation(scope)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(termination).not.toHaveBeenCalled();
+  await expect(f.client.status(issueId)).resolves.toMatchObject({
+    generation: complete.generation,
+    clean: true,
+  });
+  const marker = path.join(f.root, ".runner-generations", `${issueId}.json`);
+  const metadata = JSON.parse(await readFile(marker, "utf8"));
+  await writeFile(marker, `${JSON.stringify({ ...metadata, prepareComplete: false })}\n`);
+  // Simulate interruption after its directory was removed but before its marker was cleared.
+  await rm(path.dirname(f.workspaces.worktreePath(issueId)), { recursive: true });
+  await expect(f.client.inspectInterruptedPreparation({ issueId, sessionId })).resolves.toEqual({
+    state: "pending",
+    generation: complete.generation,
+  });
+  await expect(
+    f.client.sealInterruptedPreparation({ ...scope, sessionId: "ses_other" }),
+  ).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  termination.mockResolvedValue({ state: "unknown" });
+  await expect(f.client.sealInterruptedPreparation(scope)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(await readFile(marker, "utf8")).toContain(complete.generation);
+  termination.mockResolvedValue({ state: "gone" });
+  const syncRetirement = f.workspaces.confirmPreparationRetirement.bind(f.workspaces);
+  const observeRetirement = vi.spyOn(f.workspaces, "confirmPreparationRetirement");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    observeRetirement.mockImplementationOnce(async () => {
+      await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
+    });
+    await expect(f.client.sealInterruptedPreparation(scope)).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+  }
+  observeRetirement.mockImplementation(syncRetirement);
+  await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+  expect(observeRetirement).toHaveBeenCalledTimes(3);
+  await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(f.client.inspectInterruptedPreparation({ issueId, sessionId })).resolves.toEqual({
+    state: "absent",
+  });
+});
+
+it("does not create a workspace for a prepare upload already in flight when recovery seals it", async () => {
+  const f = await setup();
+  vi.spyOn(f.tracker, "requireIdleWorkspaceForCancellation").mockResolvedValue(undefined);
+  vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
+  vi.spyOn(f.tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  const scope = { issueId, sessionId };
+  let upload: ReturnType<typeof request> | undefined;
+  const reply = new Promise<number | undefined>((resolve, reject) => {
+    upload = request(
+      `${f.baseUrl}/v1/workspaces/prepare-bundle`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${f.token}`,
+          "content-type": "application/octet-stream",
+          "content-length": "2",
+          "cow-issue": issueId,
+          "cow-session": sessionId,
+          "cow-branch": branch,
+          "cow-head": "a".repeat(40),
+        },
+      },
+      (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      },
+    );
+    upload.on("error", reject);
+    upload.write("x");
+  });
+  void reply.catch(() => {});
+  try {
+    await vi.waitFor(async () => {
+      expect((await readdir(f.root)).some((file) => file.startsWith(".runner-bundle-"))).toBe(true);
+    });
+    await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+    upload?.end("y");
+    await expect(reply).resolves.toBe(409);
+    await expect(f.client.inspectInterruptedPreparation(scope)).resolves.toEqual({
+      state: "absent",
+    });
+  } finally {
+    upload?.destroy();
+  }
+});
+
+it("checks a bundle upload's removal flag again after its idle wait", async () => {
+  const f = await setup();
+  const entered = latch();
+  const resume = latch();
+  vi.spyOn(f.tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  vi.spyOn(f.tracker, "requireIdleWorkspaceForCancellation").mockImplementationOnce(async () => {
+    entered.resolve();
+    await resume.promise;
+  });
+  vi.spyOn(f.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+  const prepare = vi.spyOn(f.workspaces, "beginBundlePreparation");
+  const upload = settle(
+    f.client.prepareBundle(
+      { issueId, sessionId, branch, head: "a".repeat(40) },
+      Buffer.from("fixture"),
+    ),
+  );
+  await entered.promise;
+  const dispatch = vi.spyOn(f.workspaces, "worktreePath");
+  try {
+    const removal = settle(f.client.remove(issueId));
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+    resume.resolve();
+    expect(await upload).toMatchObject({
+      status: "rejected",
+      reason: {
+        error: { code: "conflict", message: "Workspace removal was requested during upload." },
+      },
+    });
+    await removal;
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    resume.resolve();
+  }
+});
+
 it("retries only the exact orphaned marker with independent termination evidence", async () => {
   const { client, root, tracker, workspaces } = await setup();
   const first = await prepare({ client, root });
@@ -2127,5 +2337,124 @@ it("rejects queued workspace tools after an authorized removal and replacement",
     });
   } finally {
     release.resolve();
+  }
+});
+
+it("refuses ordinary bundles without coverage and permits them after consuming a valid handoff", async () => {
+  const { ws, repo, issueId, branch, first, second } = await makeFixture();
+  const root = path.resolve(repo, "../../..");
+  const journalDir = path.join(root, ".runner-processes");
+  const handoff = path.join(journalDir, "coverage-recovery.handoff");
+  await mkdir(journalDir, { mode: 0o700 });
+  await writeFile(
+    path.join(journalDir, "tracked.json"),
+    JSON.stringify({
+      version: 1,
+      boot: "fixture-boot",
+      namespace: "old-runtime",
+      entries: [],
+      incompleteCoverage: true,
+    }),
+    { mode: 0o600 },
+  );
+  const journal = (namespace: string) => new TrackedProcessJournal(root, "fixture-boot", namespace);
+  const token = randomToken();
+  const activeSession = "ses_coverageFixture";
+  const prepared = await ws.prepareBranch({
+    issueId,
+    sessionId: activeSession,
+    branch,
+    start: second,
+  });
+  const exporter = {
+    issueId,
+    sessionId: activeSession,
+    generation: prepared.generation,
+    branch,
+    base: first,
+    head: second,
+  };
+  const otherId = "iss_bundleCoverageReceiver";
+  const receiverRepo = await ws.ensureRepo(otherId, "sha1");
+  git(repo, "push", "--quiet", receiverRepo, `${first}:refs/heads/main`);
+  const receiver = await ws.prepareBranch({
+    issueId: otherId,
+    sessionId: activeSession,
+    branch,
+    start: first,
+  });
+  const importer = { ...exporter, issueId: otherId, generation: receiver.generation };
+  const launch = async () => {
+    const tracker = new ProcessTracker(undefined, undefined, journal("normal-runtime"), true);
+    const server = createServer(
+      createRunnerHandler({ workspaces: ws, tracker, token, runtimePid: 2 }),
+    );
+    const client = new RunnerClient({
+      baseUrl: await opened(server.listen(0, "127.0.0.1")),
+      token,
+    });
+    return { client, server, tracker };
+  };
+
+  const blocked = await launch();
+  await expect(blocked.client.health()).resolves.toMatchObject({ ok: true });
+  const expected = {
+    error: {
+      code: "absence_unverified",
+      message: "The runner cannot verify process coverage.",
+    },
+  };
+  await expect(blocked.client.exportBundle(exporter)).rejects.toMatchObject(expected);
+  await expect(blocked.client.importBundle(importer, Buffer.from("fixture"))).rejects.toMatchObject(
+    expected,
+  );
+  expect(blocked.tracker.canConfirmRuntimeAbsence()).toBe(false);
+  expect(await ws.status(otherId)).toMatchObject({ head: first, clean: true });
+  await close(blocked.server);
+
+  const offline = journal("recovery-runtime");
+  await offline.restore(() => "gone");
+  await offline.recoverCoverage(true, async () => true, true);
+  await expect(readFile(handoff)).resolves.toBeInstanceOf(Buffer);
+  const recovered = await launch();
+  const bytes = await recovered.client.exportBundle(exporter);
+  expect(recovered.tracker.canConfirmRuntimeAbsence()).toBe(true);
+  await expect(readFile(handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(recovered.client.importBundle(importer, bytes)).resolves.toEqual({ head: second });
+  await expect(ws.status(otherId)).resolves.toMatchObject({ head: second, clean: true });
+});
+
+it("registers a prepare upload before awaiting its first seal check", async () => {
+  const f = await setup();
+  const entered = latch();
+  const resume = latch();
+  vi.spyOn(f.tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  const check = vi.spyOn(f.workspaces, "isPreparationSealed").mockImplementationOnce(async () => {
+    entered.resolve();
+    await resume.promise;
+    return false;
+  });
+  vi.spyOn(f.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+  const prepare = vi.spyOn(f.workspaces, "beginBundlePreparation");
+  const upload = settle(
+    f.client.prepareBundle(
+      { issueId, sessionId, branch, head: "a".repeat(40) },
+      Buffer.from("fixture"),
+    ),
+  );
+  try {
+    await entered.promise;
+    await f.client.remove(issueId);
+    resume.resolve();
+    expect(await upload).toMatchObject({
+      status: "rejected",
+      reason: {
+        error: { code: "conflict", message: "Workspace removal was requested during upload." },
+      },
+    });
+    expect(check).toHaveBeenCalledOnce();
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    resume.resolve();
   }
 });

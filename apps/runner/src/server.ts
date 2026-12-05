@@ -7,7 +7,9 @@ import type { IncomingMessage, RequestListener, ServerResponse } from "node:http
 import { bundleStartupSweep } from "./bundle-storage.js";
 import {
   BUNDLE_TYPE,
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   importWorkspaceCheckpoint,
@@ -15,6 +17,7 @@ import {
   prepareWorkspaceBundle,
   privateBundle,
   receiveBundle,
+  useWorkspaceCheckpoint,
   verifyBundleWorkspace,
   workspaceBundle,
 } from "./bundles.js";
@@ -33,8 +36,10 @@ import {
   CANCEL_PREPARATION,
   GUARDED_PREPARE,
   GUARDED_REMOVE,
+  INSPECT_INTERRUPTED_PREPARATION,
   isRunnerSessionId,
   PREPARATION_STATUS,
+  SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
   validateGeneration,
 } from "./generation.js";
@@ -80,7 +85,9 @@ const readTools = new Set<RunnerTool>([
 const paths = new Set([
   "/v1/health",
   "/v1/workspaces/write-ready",
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
   IMPORT_BUNDLE,
   PREPARE_BUNDLE,
   EXPORT_BUNDLE,
@@ -93,7 +100,9 @@ const paths = new Set([
   "/v1/workspaces/remove",
   GUARDED_REMOVE,
   CANCEL_PREPARATION,
+  INSPECT_INTERRUPTED_PREPARATION,
   PREPARATION_STATUS,
+  SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
   "/v1/sessions/stop",
 ]);
@@ -247,6 +256,17 @@ export function createRunnerHandler({
     fenceUnverifiedGroup: (pid: number, intent: string | undefined, cleanup: () => Promise<void>) =>
       tracker.fenceUnverifiedBundleGroup(work, session, pid, intent, cleanup),
   });
+
+  async function requireUnsealedPreparation(issueId: string, session: string) {
+    if (await workspaces.isPreparationSealed(issueId, session))
+      throw new RunnerError("conflict", "The preparation session was already retired.");
+  }
+
+  async function requireBundleProcessCoverage() {
+    await tracker.ready.catch(() => {});
+    if (!tracker.canConfirmRuntimeAbsence())
+      throw new RunnerError("absence_unverified", "The runner cannot verify process coverage.");
+  }
 
   function trackCommand(issueId: string, closed: Promise<void>) {
     runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
@@ -468,13 +488,115 @@ export function createRunnerHandler({
         return queue(issueId, async () => {
           await tracker.requireReconciledWorkspace(work);
           tracker.requireWorkspaceAdmission(work);
+          await requireUnsealedPreparation(issueId, session);
           return workspaces.prepareBranch({ issueId, sessionId: session, branch, start });
         });
       }
-      case "/v1/workspaces/status":
+      case "/v1/workspaces/status": {
+        if (data.attestIndex !== undefined && typeof data.attestIndex !== "boolean")
+          return invalid();
+        const includeIgnored = data.includeIgnored === true;
+        const attestIndex = data.attestIndex === undefined ? includeIgnored : data.attestIndex;
         return queue(issueId, () =>
-          workspaces.statusWithGeneration(issueId, data.includeIgnored === true),
+          workspaces.statusWithGeneration(issueId, includeIgnored, attestIndex),
         );
+      }
+      case CHECKPOINT_INSPECT:
+      case CHECKPOINT_APPLY: {
+        const session = sessionId(data.sessionId);
+        const generation = requiredString(data.generation);
+        validateGeneration(generation);
+        const slot = data.slot;
+        if (typeof slot !== "number" || !Number.isSafeInteger(slot)) return invalid();
+        const checkpoint = {
+          issueId,
+          sessionId: session,
+          generation,
+          slot,
+          reference: requiredString(data.reference),
+          branch: requiredString(data.branch),
+          base: requiredString(data.base),
+          head: requiredString(data.head),
+        };
+        return queue(issueId, async () => {
+          requireNotRemoving(issueId);
+          await requireUnsealedPreparation(issueId, session);
+          if (!tracker.canConfirmRuntimeAbsence() || runningChildren.has(issueId))
+            throw new RunnerError(
+              "conflict",
+              "The runner cannot verify an idle checkpoint workspace.",
+            );
+          await workspaces.requireBundleOwner(issueId, generation, session);
+          await tracker.requireIdleWorkspaceForCancellation(work);
+          requireNotRemoving(issueId);
+          await bundleStorageReady;
+          return workspaces.withBundleStorage((root, git) =>
+            privateBundle(root, (dir) =>
+              useWorkspaceCheckpoint(
+                workspaces,
+                checkpoint,
+                dir,
+                git,
+                path === CHECKPOINT_APPLY ? "apply" : "inspect",
+              ),
+            ),
+          );
+        });
+      }
+      case INSPECT_INTERRUPTED_PREPARATION:
+      case SEAL_INTERRUPTED_PREPARATION: {
+        const session = sessionId(data.sessionId);
+        const generation = optionalString(data.generation);
+        if (generation !== undefined) validateGeneration(generation);
+        return queue(issueId, async () => {
+          const current = await workspaces.inspectInterruptedPreparation(issueId, session);
+          if (path === INSPECT_INTERRUPTED_PREPARATION) {
+            if (generation !== undefined) return invalid();
+            return current;
+          }
+          requireNotRemoving(issueId);
+          const refused = () =>
+            new RunnerError("conflict", "The interrupted preparation could not be retired.");
+          if (
+            current.state === "complete" ||
+            current.state === "unknown" ||
+            runningChildren.has(issueId)
+          )
+            throw refused();
+          if (current.state === "pending" && current.generation !== generation) throw refused();
+          if (
+            current.state === "absent" &&
+            generation !== undefined &&
+            !(await workspaces.isPreparationSealed(issueId, session, generation))
+          )
+            throw refused();
+
+          // A directory check alone is not termination evidence. No new
+          // process signal or process-table scan is used beyond the existing
+          // scoped termination and workspace reconciliation checks.
+          await tracker.requirePreparationTermination(session, work, generation);
+          const directoryAbsent = await workspaces.isPreparationDirectoryAbsent(issueId);
+          if (current.state === "pending" && !directoryAbsent)
+            await tracker.requireIdleWorkspaceForCancellation(work);
+          // Record intake closure before destructive cleanup; a retry after
+          // either a lost response or an orphan marker still has exact scope.
+          await workspaces.sealPreparation(issueId, session, generation);
+          if (current.state === "pending") {
+            const scope = { issueId, sessionId: session, generation: current.generation };
+            if (directoryAbsent) {
+              if (!(await workspaces.recoverRemovedPreparation(scope))) throw refused();
+            } else {
+              invalidatePendingTools(issueId);
+              await workspaces.remove(issueId, current.generation, session);
+            }
+          }
+          if ((await workspaces.inspectInterruptedPreparation(issueId, session)).state !== "absent")
+            throw refused();
+          // Also sync on retries where the pending marker was already unlinked.
+          await workspaces.confirmPreparationRetirement(issueId, session);
+          return { state: "sealed" };
+        });
+      }
       case CANCEL_PREPARATION:
       case PREPARATION_STATUS:
       case TERMINATION_STATUS: {
@@ -670,7 +792,9 @@ export function createRunnerHandler({
         (path === PREPARE_BUNDLE ||
           path === CHECKPOINT_BUNDLE ||
           path === IMPORT_BUNDLE ||
-          path === EXPORT_BUNDLE)
+          path === EXPORT_BUNDLE ||
+          path === CHECKPOINT_INSPECT ||
+          path === CHECKPOINT_APPLY)
       ) {
         // Also covers post-recovery HTTP started as PID 1. Refuse before
         // reading any body, admitting work, or touching bundle storage.
@@ -711,6 +835,10 @@ export function createRunnerHandler({
         pending.add(upload);
         pendingUploads.set(issueId, pending);
         try {
+          if (!checkpoint) await requireUnsealedPreparation(issueId, session);
+          if (upload.removalRequested)
+            throw new RunnerError("conflict", "Workspace removal was requested during upload.");
+          requireNotRemoving(issueId);
           await bundleStorageReady;
           const result = await workspaces.withBundleStorage((root, git) =>
             privateBundle(root, async (dir, file) => {
@@ -727,6 +855,20 @@ export function createRunnerHandler({
                 if (runningChildren.has(issueId))
                   throw new RunnerError("conflict", "A workspace command is still running.");
                 await tracker.requireIdleWorkspaceForCancellation(work);
+                // A removal can be requested while the workspace idle check awaits I/O.
+                if (upload.removalRequested)
+                  throw new RunnerError(
+                    "conflict",
+                    "Workspace removal was requested during upload.",
+                  );
+                requireNotRemoving(issueId);
+                if (!checkpoint) await requireUnsealedPreparation(issueId, session);
+                if (upload.removalRequested)
+                  throw new RunnerError(
+                    "conflict",
+                    "Workspace removal was requested during upload.",
+                  );
+                requireNotRemoving(issueId);
                 if (generation !== undefined && reference !== undefined && slot !== undefined) {
                   await importWorkspaceCheckpoint(
                     workspaces,
@@ -759,6 +901,7 @@ export function createRunnerHandler({
         return;
       }
       if (path === IMPORT_BUNDLE || path === EXPORT_BUNDLE) {
+        await requireBundleProcessCoverage();
         const input =
           path === IMPORT_BUNDLE
             ? {
@@ -804,6 +947,7 @@ export function createRunnerHandler({
           requireNotRemoving(target.issueId);
         };
         const requireReady = async () => {
+          await requireBundleProcessCoverage();
           requireNoRemoval();
           if (runningChildren.has(target.issueId))
             throw new RunnerError("conflict", "A workspace command is still running.");

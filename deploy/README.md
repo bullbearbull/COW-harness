@@ -117,10 +117,15 @@ Run the runner under an init process to reap orphaned Git children. Keep
 `init: true` in normal Compose deployments and use `docker run --init`
 when running the container directly. If Node is PID 1, the runner warns once
 and refuses new bundle imports and exports, including seeds and checkpoints,
-with `bundle_init_required`. This also applies after the recovery override
-opens HTTP. After [offline recovery](../docs/design/09-environment.md#쓰기-작업공간-복구),
-remove the recovery override and restart with normal Compose (`init: true`)
-before resuming bundle operations.
+with `bundle_init_required`. The separate [offline recovery](../docs/design/09-environment.md#쓰기-작업공간-복구)
+override (`init: false`, `restart: "no"`) is a one-time run: it does not open
+HTTP and exits after preserving the old journal and writing a receipt for the
+verified empty journal. Confirm successful exit, remove the override, and
+start normal Compose (`init: true`) on the same volume and host boot. Keep
+exclusive use of that volume throughout. The normal runner verifies and
+consumes the receipt once before allowing bundles; missing, changed, or
+unverified evidence leaves writes blocked. Never edit or copy a receipt or
+journal to bypass recovery.
 
 A read-only root filesystem and memory/CPU limits are candidates for a
 separate deployment change after runtime testing. Keep the server's
@@ -205,6 +210,10 @@ ownership, independent process verification, and bundle finalization.
 Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
 server's existing full runner credential needed for recovery and cleanup.
 Verified results are retained on the server without host publication.
+Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
+`apply_checkpoint` to the intended write Worker's saved role tools. Neither
+the default role nor existing `git_diff` or `git_commit` permissions grant
+them. They are available only for that session's verified retained checkpoints.
 Write Workers currently require the complete Git history to fit within a
 64 MiB self-contained bundle. If the export exceeds that limit, the exact
 head stays locked in the runner for operator review.
@@ -251,10 +260,15 @@ incompatible database readable.
    effects without operator confirmation. If preserved-work discards or pending
    replacement reviews need attention, restart only the upgraded API with
    `COW_PAUSE_WORKER_DISPATCH=1` set in its environment **before** starting it.
-   This holds existing reservations (including startup recovery) and rejects
-   new Worker calls while keeping the cleanup API available. Keep the existing
-   runner credential for scoped cleanup and set `COW_WORKER_WRITES=0` to deny
-   new write Worker starts. The write switch alone does not pause dispatch.
+   This blocks new dispatch while keeping the cleanup API available. Known
+   unsent Board dispatch reservations stay queued and can resume when dispatch
+   is enabled. A direct `worker_call` that reserved only its session and stopped
+   before sending is instead marked as an unstarted error during startup,
+   even while paused. Reissue that call after resuming only if non-delivery
+   is confirmed. Never automatically resend an ambiguous transmission. Keep
+   the existing runner credential for scoped cleanup and set
+   `COW_WORKER_WRITES=0` to deny new write Worker starts. The write switch alone
+   does not pause dispatch.
    Keep dispatch paused through cleanup. Using that upgraded API, retry or
    retire every outstanding discard and resolve pending replacement reviews
    so superseded approvals are withdrawn. Do not let an older finalizer process the affected workspace or
@@ -279,9 +293,10 @@ incompatible database readable.
    rows, and unverifiable journals fail the check. Reconcile those with the
    current runner before retrying; never remove the journal to make the check
    pass. This does not replace verifying that runner-owned processes stopped.
-   After interrupted destination unpack, complete cleanup and recovery with
-   this runner version or later before downgrading. An older runner's empty
-   namespace check does not verify cleanup of destination temporary packs.
+   After interrupted destination unpack or an unconsumed recovery handoff,
+   complete cleanup and normal startup with this runner version or later
+   before downgrading. An older runner cannot consume the receipt; its empty
+   namespace check also does not verify cleanup of destination temporary packs.
 5. Restore the pre-upgrade database backup and matching server image. Do not
    point the previous version at the migrated database.
 6. Before starting the older engine, compare decisions and settled effects in

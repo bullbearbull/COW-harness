@@ -1,5 +1,5 @@
 import { IssueSpec, type RoleSpec, WorkerResult } from "@cow-harness/protocol";
-import type { Board, IssueRow, SessionRow } from "../board.js";
+import type { Board, IssueRow, SessionRow, VerifiedCheckpointAlias } from "../board.js";
 import type { WorkerStart } from "../ports.js";
 import type { ProjectSettings } from "../settings.js";
 import { redactValue } from "./records.js";
@@ -49,6 +49,7 @@ export function workerPrompt(
   spec: RoleSpec,
   settings: ProjectSettings,
   request: WorkerStart,
+  checkpoints: readonly VerifiedCheckpointAlias[] = [],
 ): string {
   const issueSpec = IssueSpec.safeParse(issue.spec);
   const parsed = issueSpec.success ? issueSpec.data : undefined;
@@ -81,7 +82,16 @@ export function workerPrompt(
       ">" +
       xml(request.directive) +
       "</directive>",
-    "<reference/>",
+    ...(checkpoints.length === 0
+      ? ["<reference/>"]
+      : [
+          "<reference>",
+          ...checkpoints.map(
+            ({ source, alias, sha }) =>
+              `  <verified-checkpoint${attr("source", source)}${attr("alias", alias)}${attr("sha", sha)}/>`,
+          ),
+          "</reference>",
+        ]),
     `<rules${attr("role", spec.id)}>${xml(spec.rules)}</rules>`,
     "<workspace" +
       attr("repo", settings.repo ?? "") +

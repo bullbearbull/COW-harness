@@ -23,6 +23,12 @@ async function canRollBack(root) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
+  try {
+    await lstat(join(directory, "coverage-recovery.handoff"));
+    throw new Error("unconsumed_handoff");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
   let file;
   try {
     file = await open(
@@ -45,6 +51,13 @@ async function canRollBack(root) {
     }
     if (offset !== before.size) return false;
     const journal = JSON.parse(buffer.subarray(0, offset).toString("utf8"));
+    if (
+      journal?.version === 1 &&
+      journal.incompleteCoverage === true &&
+      Array.isArray(journal.entries) &&
+      journal.entries.length === 0
+    )
+      throw new Error("unconsumed_handoff");
     if (
       journal?.version !== 1 ||
       typeof journal.boot !== "string" ||
@@ -99,7 +112,11 @@ try {
     throw new Error("Unverifiable journal.");
   }
   console.log("Runner journal rollback check passed. Verify process shutdown separately.");
-} catch {
+} catch (error) {
+  if (error.message === "unconsumed_handoff")
+    console.error(
+      "Complete recovery by starting the current runner normally (with init), then stop it and retry rollback.",
+    );
   console.error(
     "Runner journal rollback check failed. Use the current runner to verify and reconcile unresolved work before rolling back.",
   );

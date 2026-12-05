@@ -241,14 +241,51 @@ export class WorkerFinalizer {
       try {
         signal.throwIfAborted();
         if (workspace.recoverInterruptedPreparation !== undefined) {
+          const issue = board.getIssue(session.issueId);
+          if (issue === undefined) throw new Error("Missing recovery issue.");
+          const query = {
+            projectId: issue.projectId,
+            sessionId: session.id,
+            types: ["session.prepare_retirement_selected"],
+            latest: 1,
+          };
+          const readGeneration = (): string | undefined => {
+            const record = log.list(query).at(-1)?.line;
+            if (!record) return undefined;
+            const generation = record.payload.generation;
+            if (
+              record.actor.kind !== "system" ||
+              record.actor.id !== this.#deps.systemActorId ||
+              record.trust !== "relay" ||
+              record.payload.issueId !== issue.id ||
+              typeof generation !== "string" ||
+              generation.length === 0
+            )
+              throw new Error("Unverified preparation retirement selection.");
+            return generation;
+          };
+          const generation = readGeneration();
           confirmedAbsent =
-            (await untilAborted(workspace.recoverInterruptedPreparation(session.id), signal)) ===
-            true;
-        }
-        if (
-          !confirmedAbsent &&
-          (await untilAborted(workspace.inspect(session.id), signal)) === null
-        ) {
+            (await untilAborted(
+              workspace.recoverInterruptedPreparation(session.id, {
+                ...(generation === undefined ? {} : { generation }),
+                recordGeneration: (selected) => {
+                  signal.throwIfAborted();
+                  log.transaction(() => {
+                    const existing = readGeneration();
+                    if (existing !== undefined) {
+                      if (existing !== selected) throw new Error("Preparation generation changed.");
+                      return;
+                    }
+                    this.#eventForSession(session, "session.prepare_retirement_selected", {
+                      generation: selected,
+                    });
+                  });
+                },
+              }),
+              signal,
+            )) === true;
+        } else if ((await untilAborted(workspace.inspect(session.id), signal)) === null) {
           signal.throwIfAborted();
           confirmedAbsent =
             (await untilAborted(workspace.running(session.id), signal)) === 0 &&
@@ -829,7 +866,9 @@ export class WorkerFinalizer {
     let rejectedPreviously = progress.rejected;
     while (true) {
       control.signal?.throwIfAborted();
-      let state = await workspace.inspect(target.row.id);
+      // First inspect for cleanup without treating a dirty index as an
+      // authorization to export or publish. Verification after cleanup stays strict.
+      let state = await workspace.inspect(target.row.id, false);
       control.signal?.throwIfAborted();
       if (state === null)
         throw new ToolFailure("not_found", "The worker workspace is missing before inspection.");
@@ -881,6 +920,16 @@ export class WorkerFinalizer {
         refused = undefined;
       }
       if (state.head === base && !rejectedPreviously) {
+        // Even a no-change release must attest the index, not just see a clean status.
+        const verified = await workspace.inspect(target.row.id, true);
+        control.signal?.throwIfAborted();
+        if (verified === null || verified.head !== base || verified.dirtyPaths.length > 0) {
+          throw new ToolFailure(
+            "conflict",
+            "The Worker workspace could not be verified at its base.",
+          );
+        }
+        this.#paired(target, verified.branch);
         return {
           headSha: retainOnly || refused !== undefined ? null : remote,
           filesChanged: [],
