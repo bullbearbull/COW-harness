@@ -1,14 +1,14 @@
-import { redactSecrets } from "@cow-harness/policy";
+import { redactText, sensitiveField } from "../redaction.js";
 
 export function maskValue(value: string): string;
 export function maskValue(value: unknown): unknown;
 export function maskValue(value: unknown): unknown {
-  if (typeof value === "string") return redactSecrets(value).text;
+  if (typeof value === "string") return redactText(value);
   if (Array.isArray(value)) return value.map(maskValue);
   if (value !== null && typeof value === "object") {
     const fields = Object.keys(value)
       .sort()
-      .map((key) => ({ key, masked: redactSecrets(key).text }));
+      .map((key) => ({ key, masked: redactText(key) }));
     const used = new Set(fields.filter(({ key, masked }) => key === masked).map(({ key }) => key));
     return Object.fromEntries(
       fields.map(({ key, masked }) => {
@@ -17,7 +17,8 @@ export function maskValue(value: unknown): unknown {
           for (let suffix = 2; used.has(name); suffix++) name = `${masked}#${suffix}`;
           used.add(name);
         }
-        return [name, maskValue((value as Record<string, unknown>)[key])];
+        const field = (value as Record<string, unknown>)[key];
+        return [name, sensitiveField(key, field, "audit") ? "<SECRET>" : maskValue(field)];
       }),
     );
   }

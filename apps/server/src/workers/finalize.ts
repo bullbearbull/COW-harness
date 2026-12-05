@@ -38,6 +38,7 @@ export interface FinalizerOptions {
   ids: IdGenerator;
   repo: RepoHost;
   workspace: FinalizationWorkspace;
+  lifetime?: AbortSignal;
   git: FinalizationGit;
   systemActorId: string;
   messages?: Messages;
@@ -100,9 +101,12 @@ export class WorkerFinalizer {
   ): Promise<FinishResult> {
     const existing = this.#inFlight.get(sessionId);
     if (existing !== undefined) return existing;
-    const started = this.#finish(sessionId, outcome, control).finally(() =>
-      this.#inFlight.delete(sessionId),
-    );
+    const signal = this.#signal(control.signal);
+    const started = this.#finish(
+      sessionId,
+      outcome,
+      signal ? { ...control, signal } : control,
+    ).finally(() => this.#inFlight.delete(sessionId));
     this.#inFlight.set(sessionId, started);
     return started;
   }
@@ -110,6 +114,7 @@ export class WorkerFinalizer {
   /** Resume durable finalization, never restart a model or a never-started queue entry. */
   async recover(): Promise<void> {
     const { log, board } = this.#deps;
+    this.#deps.lifetime?.throwIfAborted();
     const started = new Map(
       log.list({ types: ["session.started"], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => {
         const refs = z.array(z.string()).safeParse(line.payload.unpushedRefs);
@@ -147,7 +152,8 @@ export class WorkerFinalizer {
       if (existing !== undefined) return existing;
       const task = Promise.resolve()
         .then(() =>
-          withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (signal) => {
+          withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (budget) => {
+            const signal = this.#signal(budget) ?? budget;
             for (const { session, finish } of sessions) {
               if (session.issueId === id) {
                 signal.throwIfAborted();
@@ -163,7 +169,9 @@ export class WorkerFinalizer {
             signal.throwIfAborted();
             await this.cleanupClosed(id, signal);
           }).then(() =>
-            withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (signal) => {
+            withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (budget) => {
+              const signal = this.#signal(budget) ?? budget;
+              signal.throwIfAborted();
               for (const checkpoint of checkpoints) {
                 if (board.getSession(checkpoint)?.issueId === id) {
                   signal.throwIfAborted();
@@ -185,7 +193,13 @@ export class WorkerFinalizer {
     return this.#recovering.get(issueId) ?? Promise.resolve();
   }
 
+  #signal(signal?: AbortSignal): AbortSignal | undefined {
+    const lifetime = this.#deps.lifetime;
+    return signal && lifetime ? AbortSignal.any([signal, lifetime]) : (signal ?? lifetime);
+  }
+
   #issueRecoveryFailure(issueId: string, error: unknown): void {
+    if (this.#deps.lifetime?.aborted) return;
     const { board, log } = this.#deps;
     const issue = board.getIssue(issueId);
     if (issue === undefined) return;
@@ -217,11 +231,26 @@ export class WorkerFinalizer {
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
+    let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
-      this.#eventForSession(session, "session.finalize_failed", {
-        error: "Unconfirmed Worker preparation remains locked after restart.",
-      });
-      return;
+      const { workspace } = this.#deps;
+      try {
+        signal.throwIfAborted();
+        if ((await untilAborted(workspace.inspect(session.id), signal)) === null) {
+          signal.throwIfAborted();
+          confirmedAbsent = (await untilAborted(workspace.running(session.id), signal)) === 0;
+        }
+      } catch {
+        // Missing is proof only when both authenticated runner checks succeed.
+        signal.throwIfAborted();
+      }
+      signal.throwIfAborted();
+      if (!confirmedAbsent) {
+        this.#eventForSession(session, "session.finalize_failed", {
+          error: "Unconfirmed Worker preparation remains locked after restart.",
+        });
+        return;
+      }
     }
     const outcome =
       finish?.outcome ??
@@ -230,12 +259,17 @@ export class WorkerFinalizer {
         : undefined) ??
       (session.state === "complete" ? "done" : session.state === "canceled" ? "canceled" : "error");
     try {
+      if (confirmedAbsent) {
+        this.#eventForSession(session, "session.prepare_discarded", { outcome, recovered: true });
+      }
       const result = await this.finalize(session.id, outcome, {
         unpushedRefs: started?.refs ?? [],
         signal,
         ...(prepare === undefined && started?.beforePrepare ? { preparationNotStarted: true } : {}),
         ...(finish === null && outcome === "error" ? { retainOnly: true } : {}),
-        ...(prepare?.phase === "session.prepare_discarded" ? { preparationDiscarded: true } : {}),
+        ...(confirmedAbsent || prepare?.phase === "session.prepare_discarded"
+          ? { preparationDiscarded: true }
+          : {}),
         ...(started?.beforePrepare && prepare === undefined ? { preparationNotStarted: true } : {}),
       });
       signal.throwIfAborted();
@@ -306,7 +340,9 @@ export class WorkerFinalizer {
     }
   }
 
-  async cleanupClosed(issueId: string, signal?: AbortSignal): Promise<void> {
+  async cleanupClosed(issueId: string, parent?: AbortSignal): Promise<void> {
+    const signal = this.#signal(parent);
+    signal?.throwIfAborted();
     const { board, git } = this.#deps;
     const eligible = () => {
       const issue = board.getIssue(issueId);
@@ -329,6 +365,9 @@ export class WorkerFinalizer {
         const issue = eligible();
         if (issue === undefined) return;
         await git.drop(issue.projectId, ref);
+        // A confirmed deletion can settle beyond the local recovery budget,
+        // but not after this Engine has released ownership of the board.
+        this.#deps.lifetime?.throwIfAborted();
         board.clearUnpushed(issueId, [ref]);
         signal?.throwIfAborted();
       }
@@ -338,8 +377,10 @@ export class WorkerFinalizer {
   async pinPublication(
     id: string,
     resumeFrom: string | undefined,
-    signal: AbortSignal,
+    parent: AbortSignal,
   ): Promise<void> {
+    const signal = this.#signal(parent) ?? parent;
+    signal.throwIfAborted();
     const target = this.#target(id);
     if (target.row.publicationAnchor !== null) return;
     const expected = resumeFrom ?? null;
@@ -564,12 +605,14 @@ export class WorkerFinalizer {
         if (!start.consumed.includes(retained.ref)) continue;
         control.signal?.throwIfAborted();
         const current = await git.retained(target.project.id, retained.ref);
+        control.signal?.throwIfAborted();
         const proof = plan.consumedProof ?? [];
         if (proof.some((item) => item.ref === retained.ref && item.sha === retained.sha)) {
           // Reconcile a crash after the Git removal but before the row update.
           if (current === null) board.clearUnpushed(target.issue.id, [retained.ref]);
           else if (current === retained.sha) {
             await git.drop(target.project.id, retained.ref);
+            control.signal?.throwIfAborted();
             board.clearUnpushed(target.issue.id, [retained.ref]);
           }
         } else if (
@@ -580,6 +623,7 @@ export class WorkerFinalizer {
           plan = { ...plan, consumedProof: [...proof, { ref: retained.ref, sha: retained.sha }] };
           board.updateFinish(id, { plan: { ...plan } });
           await git.drop(target.project.id, retained.ref);
+          control.signal?.throwIfAborted();
           board.clearUnpushed(target.issue.id, [retained.ref]);
         }
       }
@@ -680,7 +724,9 @@ export class WorkerFinalizer {
   }
 
   /** Checkpoints are dropped only after the terminal transaction commits, with durable retry. */
-  async cleanupReleasedSession(id: string, signal?: AbortSignal): Promise<void> {
+  async cleanupReleasedSession(id: string, parent?: AbortSignal): Promise<void> {
+    const signal = this.#signal(parent);
+    signal?.throwIfAborted();
     const { board, git } = this.#deps;
     const row = board.getSession(id);
     if (row === undefined || row.finalizedAt === null || !row.writes) return;

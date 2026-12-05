@@ -2,9 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runMove } from "../src/agents/move.js";
+import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
 import { ManualClock } from "../src/clock.js";
+import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine, type EngineOptions } from "../src/engine.js";
 import { ModelConnector } from "../src/models/connector.js";
 import { effectKey } from "../src/repositories/tools.js";
@@ -63,6 +66,84 @@ async function durable(readModel?: MockLanguageModelV4, orchestratorModel?: Mock
 }
 
 describe("worker lifecycle recovery", () => {
+  it.each([false, true])(
+    "bounds builtin Worker cleanup while retaining its terminal write opportunity (timeout=%s)",
+    async (timeout) => {
+      let stopped!: () => void;
+      const stopping = new Promise<void>((resolve) => {
+        stopped = resolve;
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const quiet = scriptedModel([]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async () => {
+          started();
+          return new Promise<never>(() => {});
+        },
+      });
+      const workspace = {
+        prepare: vi.fn(async () => ({ head: "a".repeat(40) })),
+        discardPreparation: vi.fn(async () => {}),
+        call: vi.fn(async () => {}),
+        stopAll: vi.fn(async () => {
+          stopped();
+          await held;
+          return { stopped: 0 };
+        }),
+      };
+      const f = setup({
+        workers: undefined,
+        readOnlyWorkers: { workspace: () => workspace, requireStart: () => {} },
+        models: {
+          coordinator: { model: quiet },
+          orchestrator: { model: quiet },
+          "test-model": { model },
+          "test-model-small": { model },
+        },
+      });
+      const { engine } = f;
+      open.push(engine);
+      engine.addWorker(testRole("explore"));
+      const { call } = await openThread(f);
+      const issue = await ok(f, call, "issue_save", { title: "Shutdown fixture" });
+      const result = await ok(f, call, "worker_call", {
+        issueId: issue.id,
+        role: "explore",
+        directive: "Read fixture.",
+        reason: "Requested.",
+      });
+      await ready;
+      const originalClose = engine.database.close;
+      let persisted: string | undefined;
+      vi.spyOn(engine.database, "close").mockImplementation(() => {
+        persisted = engine.board.getSession(String(result.sessionId))?.state;
+        originalClose();
+      });
+      vi.useFakeTimers();
+      const closing = engine.close();
+      await stopping;
+      await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+      expect(engine.database.sqlite.open).toBe(true);
+      if (timeout) await vi.advanceTimersByTimeAsync(1);
+      else release();
+      await closing;
+      expect(persisted).toBe(timeout ? "pending" : "canceled");
+      expect(engine.database.sqlite.open).toBe(false);
+      if (timeout) {
+        release();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      vi.useRealTimers();
+    },
+  );
+
   it("releases an immediate reservation lost before dispatch after recreating the engine", async () => {
     const f = await durable();
     const { thread } = await openThread(f);
@@ -719,6 +800,9 @@ describe("decision answer outbox", () => {
       // Reconstruct the main v11 schema before the lifecycle outbox and
       // publication fields were added, not merely the numeric version.
       f.engine.database.sqlite.exec(`
+        DROP TABLE agent_wake;
+        DROP TABLE agent_wake_chain;
+        DROP INDEX event_wake_tool_call;
         DROP INDEX event_decision_answer_marker;
         ALTER TABLE agent_session DROP COLUMN publication_anchor;
         ALTER TABLE external_effect DROP COLUMN attempt;
@@ -937,6 +1021,13 @@ describe("decision answer outbox", () => {
       await restarted.idle();
       expect(restarted.log.list({ types: [marker] })).toHaveLength(1);
       expect(restarted.log.list({ types })).toHaveLength(0);
+      const wakeForAnswer = () =>
+        restarted.database.db
+          .select()
+          .from(agentWake)
+          .where(eq(agentWake.triggerId, answer.id))
+          .all();
+      expect(wakeForAnswer()).toEqual([]);
 
       ready = true;
       await vi.advanceTimersByTimeAsync(1_000);
@@ -949,6 +1040,7 @@ describe("decision answer outbox", () => {
       await vi.advanceTimersByTimeAsync(60_000);
       await restarted.idle();
       expect(f.model.doGenerateCalls).toHaveLength(count + 1);
+      expect(wakeForAnswer()).toEqual([]);
       readiness.mockRestore();
     },
   );
@@ -1057,7 +1149,12 @@ describe("decision answer outbox", () => {
     await interrupted;
     expect(f.worker.started).toHaveLength(1);
     expect(f.engine.log.list({ types: ["decision.answer_processed"] })).toHaveLength(0);
-    close(f.engine);
+    vi.useFakeTimers();
+    const closing = f.engine.close();
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS);
+    await closing;
+    vi.useRealTimers();
+    open.splice(open.indexOf(f.engine), 1);
     f.clock.advance(1_000);
     generate = undefined;
     const before = model.doGenerateCalls.length;

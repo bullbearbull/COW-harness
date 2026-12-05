@@ -1,0 +1,696 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MockLanguageModelV4 } from "ai/test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MOVE_SHUTDOWN_MS, Router, Scheduler } from "../src/agents/scheduler.js";
+import { WakeStore } from "../src/agents/wakes.js";
+import { ManualClock } from "../src/clock.js";
+import { migrate } from "../src/db/migrations.js";
+import { agentWake } from "../src/db/schema.js";
+import { Engine } from "../src/engine.js";
+import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
+
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const close of cleanup.splice(0).reverse()) await close();
+  vi.restoreAllMocks();
+});
+
+async function closeAfterFakeDeadline(engine: Engine): Promise<void> {
+  const closing = engine.close();
+  try {
+    await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS + 1);
+    await closing;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+function fixture(maxAgentChain?: number) {
+  const dir = mkdtempSync(join(tmpdir(), "cow-wake-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const random = counterRandom();
+  const quiet = scriptedModel([]);
+  const start = (model = quiet.model) => {
+    clock.advance(1_000);
+    const engine = new Engine({
+      databasePath: join(dir, "fixture.sqlite"),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      repo: new FakeRepo(),
+      clock,
+      random,
+      ...(maxAgentChain === undefined ? {} : { maxAgentChain }),
+    });
+    cleanup.push(() => {
+      if (engine.database.sqlite.open) return engine.close();
+    });
+    return engine;
+  };
+  const engine = start();
+  const owner = engine.addPerson({ handle: "owner", displayName: "Fixture owner" });
+  const project = engine.createProject({
+    key: "WAKE",
+    name: "Wake fixture",
+    ownerId: owner.id,
+    settings: {},
+  });
+  return { engine, owner, project, start, clock, quiet };
+}
+
+const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
+
+describe("durable routing", () => {
+  it("migrates main v17 to wakes v18 without changing publication receipts, audit or model input", () => {
+    const { engine } = fixture();
+    const { sqlite } = engine.database;
+    const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
+    const originalKey = auditKey();
+    const snapshot = { sha: "a".repeat(64), json: JSON.stringify({ fixture: "redacted request" }) };
+    sqlite
+      .prepare("INSERT INTO model_turn_input (sha, json) VALUES (?, ?)")
+      .run(snapshot.sha, snapshot.json);
+    const receipt = {
+      key: "publication-fixture",
+      input_hash: "b".repeat(64),
+      result: JSON.stringify({ pullNumber: 42 }),
+      created_at: "2026-12-04T06:00:00Z",
+      attempt: "fixture-attempt",
+      expected_head: "c".repeat(40),
+    };
+    sqlite
+      .prepare(`
+      INSERT INTO external_effect (key, input_hash, result, created_at, attempt, expected_head)
+      VALUES (@key, @input_hash, @result, @created_at, @attempt, @expected_head)
+    `)
+      .run(receipt);
+    sqlite.exec(`
+      DROP TABLE agent_wake;
+      DROP TABLE agent_wake_chain;
+      DROP INDEX event_wake_tool_call;
+      PRAGMA user_version = 17;
+    `);
+    migrate(sqlite);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(18);
+    expect(rows(engine)).toEqual([]);
+    expect(auditKey()).toEqual(originalKey);
+    expect(
+      sqlite
+        .prepare(`
+        SELECT key, input_hash, result, created_at, attempt, expected_head
+        FROM external_effect WHERE key = ?
+      `)
+        .get(receipt.key),
+    ).toEqual(receipt);
+    expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([snapshot]);
+  });
+
+  it.each(["postChat", "thread_open"] as const)(
+    "preserves the %s wake committed after close starts",
+    async (kind) => {
+      const { engine: seed, owner, project, start, quiet } = fixture();
+      await seed.close();
+      let entered!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const opener = () =>
+        scriptedModel([
+          {
+            calls: [
+              {
+                name: "thread_open",
+                input: {
+                  title: "Shutdown fixture",
+                  goal: "Persist the Orchestrator wake.",
+                  citeMessageIds: [initial.id],
+                },
+              },
+            ],
+          },
+        ]).model;
+      const silent = scriptedModel([]).model;
+      let first = true;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (options) => {
+          if (!first) return silent.doGenerate(options);
+          first = false;
+          entered();
+          await waiting;
+          return (kind === "thread_open" ? opener() : silent).doGenerate(options);
+        },
+      });
+      const running = start(model);
+      const initial = running.postChat(project.id, owner.id, "Finish while closing.");
+      await ready;
+      const closing = running.close();
+      const chat =
+        kind === "postChat"
+          ? running.postChat(project.id, owner.id, "Accepted during shutdown.")
+          : undefined;
+      release();
+      await closing;
+      const next = start();
+      const target = chat?.id ?? next.log.list({ types: ["message.thread.open"] })[0]?.line.id;
+      expect(target).toBeDefined();
+      expect(rows(next).find(({ triggerId }) => triggerId === target)).toMatchObject({
+        state: "queued",
+        attempts: 0,
+      });
+      await next.idle();
+      expect(quiet.prompts).toHaveLength(1);
+      expect(rows(next).find(({ triggerId }) => triggerId === target)).toMatchObject({
+        state: "done",
+        attempts: 1,
+      });
+    },
+  );
+
+  it("commits the wake with its trigger and resumes it after immediate shutdown", async () => {
+    const { engine, owner, project, start, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Queued fixture");
+    expect(rows(engine)).toMatchObject([{ triggerId: trigger.id, state: "queued", attempts: 0 }]);
+    engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(next)).toMatchObject([{ state: "done", attempts: 1 }]);
+    next.close();
+    await start().idle();
+    expect(quiet.prompts).toHaveLength(1);
+  });
+
+  it("rolls the trigger and its prepared wake back together, before scheduling either", async () => {
+    const { engine, owner, project, quiet } = fixture();
+    const unsubscribe = engine.log.subscribeBeforeCommit(({ line }) => {
+      if (line.type === "message.chat.message") {
+        expect(rows(engine)).toMatchObject([{ triggerId: line.id, state: "queued" }]);
+        throw new Error("fixture transaction abort");
+      }
+    });
+    expect(() => engine.postChat(project.id, owner.id, "Rollback fixture")).toThrow(
+      "fixture transaction abort",
+    );
+    unsubscribe();
+    await engine.idle();
+    expect(engine.log.list({ types: ["message.chat.message"] })).toEqual([]);
+    expect(rows(engine)).toEqual([]);
+    expect(quiet.prompts).toEqual([]);
+  });
+
+  it("replays a running wake without model or tool evidence once, but not after a second interruption", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Interrupted fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.close();
+
+    let entered!: () => void;
+    const running = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const signalModel = new MockLanguageModelV4({
+      doGenerate: async () => {
+        entered();
+        return new Promise<never>(() => {});
+      },
+    });
+    const retry = start(signalModel);
+    await running;
+    expect(rows(retry)).toMatchObject([{ state: "running", attempts: 2 }]);
+    expect(retry.log.list({ types: ["agent.wake_interrupted"] })[0]?.line.payload).toMatchObject({
+      status: "queued_for_retry",
+    });
+    vi.useFakeTimers();
+    await closeAfterFakeDeadline(retry);
+    const stopped = start();
+    await stopped.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(stopped)).toMatchObject([{ state: "failed", attempts: 2 }]);
+    expect(
+      stopped.log.list({ types: ["agent.wake_interrupted"] }).at(-1)?.line.payload,
+    ).toMatchObject({
+      status: "operator_review_required",
+      reason: "retry_limit",
+    });
+  });
+
+  it("never replays a running wake with tool.call evidence", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Tool fence fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      type: "tool.call",
+      actor: { kind: "coordinator", id: project.coordinatorId },
+      trust: "relay",
+      causedBy: trigger.id,
+      payload: { tool: "thread_list", callId: "fixture-call", input: {} },
+    });
+    engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line).toMatchObject({
+      causedBy: trigger.id,
+      payload: { status: "operator_review_required", reason: "tool_call_recorded", attempts: 1 },
+    });
+  });
+
+  it("does not replay a wake with a recorded model turn even without a tool call", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Model fence fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      type: "model.turn",
+      actor: { kind: "coordinator", id: project.coordinatorId },
+      trust: "relay",
+      causedBy: trigger.id,
+      payload: { role: "coordinator" },
+    });
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ triggerId: trigger.id, state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line).toMatchObject({
+      causedBy: trigger.id,
+      payload: { status: "operator_review_required", reason: "model_turn_recorded", attempts: 1 },
+    });
+  });
+
+  it.each([false, true])(
+    "retries only the completion write and recovers its marker if retries exhaust (%s)",
+    async (exhausted) => {
+      const { engine: seed, owner, project, start, quiet } = fixture();
+      await seed.close();
+      const model = scriptedModel([
+        { calls: [{ name: "thread_list", input: {} }] },
+        { text: "Done." },
+      ]);
+      const engine = start(model.model);
+      vi.useFakeTimers();
+      const retry = vi.spyOn(WakeStore.prototype, "finish");
+      const busy = () => {
+        throw Object.assign(new Error("Fixture completion contention."), { code: "SQLITE_BUSY" });
+      };
+      if (exhausted) retry.mockImplementation(busy);
+      else retry.mockImplementationOnce(busy);
+      const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const trigger = engine.postChat(project.id, owner.id, "Completion fixture.");
+        const idle = engine.idle();
+        await vi.runAllTimersAsync();
+        await idle;
+        expect(retry).toHaveBeenCalledTimes(exhausted ? 5 : 2);
+        expect(retry.mock.calls).toEqual(
+          Array.from({ length: exhausted ? 5 : 2 }, () => [
+            project.coordinatorId,
+            trigger.id,
+            1,
+            "done",
+          ]),
+        );
+        expect(warn).toHaveBeenCalledTimes(exhausted ? 1 : 0);
+        expect(engine.log.list({ types: ["tool.call"] })).toHaveLength(1);
+        const marker = engine.log.list({ types: ["agent.wake_completed"] });
+        expect(marker).toHaveLength(1);
+        expect(marker[0]?.line).toMatchObject({
+          causedBy: trigger.id,
+          payload: { agentId: project.coordinatorId, attempts: 1, state: "done" },
+        });
+        expect(rows(engine)).toMatchObject([
+          { triggerId: trigger.id, attempts: 1, state: exhausted ? "running" : "done" },
+        ]);
+        retry.mockRestore();
+        await engine.close();
+        const next = start();
+        await next.idle();
+        expect(quiet.prompts).toEqual([]);
+        expect(rows(next)).toMatchObject([{ triggerId: trigger.id, attempts: 1, state: "done" }]);
+        expect(next.log.list({ types: ["agent.wake_interrupted"] })).toEqual([]);
+      } finally {
+        retry.mockRestore();
+        await closeAfterFakeDeadline(engine);
+      }
+    },
+  );
+
+  it("does not make duplicate moves from a repeated committed notification", async () => {
+    const { engine, owner, project, quiet, clock } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Dedup fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    const router = new Router(engine.board, engine.scheduler, store, 20);
+    const stored = engine.log.get(trigger.id);
+    if (stored === undefined) throw new Error("fixture trigger missing");
+    router.route(stored);
+    router.route(stored);
+    await engine.idle();
+    router.route(stored);
+    await engine.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(engine)).toMatchObject([{ state: "done", attempts: 1 }]);
+  });
+
+  it("keeps running and queued wakes durable when closing", async () => {
+    let enter!: (signal: AbortSignal | undefined) => void;
+    const entered = new Promise<AbortSignal | undefined>((resolve) => {
+      enter = resolve;
+    });
+    const startedModel = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        enter(options.abortSignal);
+        return new Promise<never>(() => {});
+      },
+    });
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    seed.close();
+    const engine = start(startedModel);
+    const running = engine.postChat(project.id, owner.id, "Running fixture");
+    const queued = engine.postChat(project.id, owner.id, "Waiting fixture");
+    const wake = (e: Engine, id: string) => rows(e).find(({ triggerId }) => triggerId === id);
+    const signal = await entered;
+    const idle = engine.idle();
+    expect(wake(engine, running.id)).toMatchObject({ state: "running" });
+    expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
+    vi.useFakeTimers();
+    try {
+      engine.close();
+      expect(signal?.aborted).toBe(false);
+      expect(() => start()).toThrow("already open by another COW Engine");
+      await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+      expect(signal?.aborted).toBe(false);
+      expect(wake(engine, running.id)).toMatchObject({ state: "running" });
+      expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
+    } finally {
+      await closeAfterFakeDeadline(engine);
+    }
+    expect(signal?.aborted).toBe(true);
+    await idle;
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(2);
+    expect(wake(next, running.id)).toMatchObject({ attempts: 2, state: "done" });
+    expect(wake(next, queued.id)).toMatchObject({ attempts: 1, state: "done" });
+  });
+
+  it("does not replay a tool-bearing move that exceeded the shutdown deadline", async () => {
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    await seed.close();
+    const model = scriptedModel([{ calls: [{ name: "thread_list", input: {} }] }]).model;
+    const engine = start(model);
+    const run = engine.tools.run.bind(engine.tools);
+    let entered!: () => void;
+    const toolPending = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(engine.tools, "run").mockImplementation(async (...args) => {
+      const result = await run(...args);
+      entered();
+      await acknowledgement;
+      return result;
+    });
+    const trigger = engine.postChat(project.id, owner.id, "Tool is in progress");
+    await toolPending;
+    expect(engine.log.list({ types: ["tool.call"] })[0]?.line.causedBy).toBe(trigger.id);
+    vi.useFakeTimers();
+    try {
+      engine.close();
+      expect(() => start()).toThrow("already open by another COW Engine");
+    } finally {
+      await closeAfterFakeDeadline(engine);
+    }
+    const next = start();
+    release();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ triggerId: trigger.id, state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line.payload).toMatchObject({
+      status: "operator_review_required",
+      reason: "tool_call_recorded",
+    });
+  });
+
+  it("allows a running move to settle before releasing the database lease", async () => {
+    const { engine: seed, owner, project, start, quiet } = fixture();
+    await seed.close();
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        started();
+        await completion;
+        return quiet.model.doGenerate(options);
+      },
+    });
+    const engine = start(model);
+    const trigger = engine.postChat(project.id, owner.id, "Finish while closing");
+    await entered;
+    engine.postChat(project.id, owner.id, "Queued while closing");
+    const closing = engine.close();
+    expect(() => start()).toThrow("already open by another COW Engine");
+    finish();
+    await closing;
+    const next = start();
+    expect(rows(next).find(({ triggerId }) => triggerId === trigger.id)).toMatchObject({
+      state: "done",
+      attempts: 1,
+    });
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(2);
+  });
+
+  it.each([false, true])(
+    "retries a transient claim without running a wake taken by another attempt (taken=%s)",
+    async (taken) => {
+      vi.useFakeTimers();
+      const busy = Object.assign(new Error("fixture lock contention"), { code: "SQLITE_BUSY" });
+      const start = vi.fn<(agentId: string, triggerId: string) => number | undefined>();
+      start.mockImplementationOnce(() => {
+        throw new Error("fixture wrapped query", { cause: busy });
+      });
+      start.mockReturnValueOnce(taken ? undefined : 1);
+      const finish = vi.fn();
+      const run = vi.fn(async () => {});
+      const scheduler = new Scheduler(run, { start, finish });
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(run).not.toHaveBeenCalled();
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      await vi.runAllTimersAsync();
+      await scheduler.idle();
+      expect(start.mock.calls).toEqual([
+        ["fixture-agent", "fixture-trigger"],
+        ["fixture-agent", "fixture-trigger"],
+      ]);
+      if (taken) {
+        expect(run).not.toHaveBeenCalled();
+        expect(finish).not.toHaveBeenCalled();
+      } else {
+        expect(run).toHaveBeenCalledExactlyOnceWith(
+          "fixture-agent",
+          "fixture-trigger",
+          expect.any(AbortSignal),
+        );
+        expect(finish).toHaveBeenCalledExactlyOnceWith(
+          "fixture-agent",
+          "fixture-trigger",
+          1,
+          "done",
+        );
+      }
+    },
+  );
+
+  it.each([
+    ["SQLITE_LOCKED", 5],
+    ["SQLITE_CORRUPT", 1],
+  ] as const)("bounds or avoids claim retries for %s", async (code, attempts) => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const start = vi.fn(() => {
+      throw Object.assign(new Error("fixture SQLite failure"), { code });
+    });
+    const finish = vi.fn();
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, { start, finish });
+    scheduler.enqueue("fixture-agent", "fixture-trigger");
+    await vi.runAllTimersAsync();
+    await scheduler.idle();
+    expect(start).toHaveBeenCalledTimes(attempts);
+    expect(run).not.toHaveBeenCalled();
+    expect(finish).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("stops claim retries immediately on close, before a later attempt can touch SQLite", async () => {
+    vi.useFakeTimers();
+    const start = vi.fn(() => {
+      throw Object.assign(new Error("fixture lock contention"), { code: "SQLITE_BUSY" });
+    });
+    const finish = vi.fn();
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, { start, finish });
+    scheduler.enqueue("fixture-agent", "fixture-trigger");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledOnce();
+    await scheduler.close();
+    await vi.runAllTimersAsync();
+    expect(start).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "logs rejected shutdown work and still stops after the move or deadline (times out=%s)",
+    async (timesOut) => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      let enter!: (signal: AbortSignal) => void;
+      const entered = new Promise<AbortSignal>((resolve) => {
+        enter = resolve;
+      });
+      let finish!: () => void;
+      const move = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const scheduler = new Scheduler(async (_agent, _trigger, signal) => {
+        enter(signal);
+        await move;
+      });
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      const signal = await entered;
+      try {
+        const closing = scheduler.close(Promise.reject(new Error("fixture cleanup failed")));
+        await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
+        expect(signal.aborted).toBe(false);
+        expect(log).toHaveBeenCalledExactlyOnceWith(
+          "agent move failed",
+          expect.objectContaining({ error: "fixture cleanup failed" }),
+        );
+        if (timesOut) await vi.advanceTimersByTimeAsync(1);
+        else {
+          finish();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(signal.aborted).toBe(true);
+        await closing;
+        await scheduler.idle();
+      } finally {
+        finish();
+        const closing = scheduler.close();
+        await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS + 1);
+        await closing;
+      }
+    },
+  );
+
+  it("warns for a chain-limited wake only once its trigger commits, not for normal non-routing", async () => {
+    const { engine, owner, project } = fixture(0);
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {
+      expect(engine.database.sqlite.inTransaction).toBe(false);
+    });
+    const relay = (target: { kind: "coordinator" | "human"; id: string }) =>
+      engine.messages.post({
+        projectId: project.id,
+        from: { kind: "system", id: engine.system.id },
+        to: target,
+        kind: "chat.message",
+        trust: "relay",
+        body: { text: "Relay fixture" },
+      });
+    const coordinator = { kind: "coordinator" as const, id: project.coordinatorId };
+    const rollBack = engine.log.subscribeBeforeCommit(() => {
+      expect(log).not.toHaveBeenCalled();
+      throw new Error("fixture rollback");
+    });
+    expect(() => relay(coordinator)).toThrow("fixture rollback");
+    rollBack();
+    relay({ kind: "human", id: owner.id });
+    expect(log).not.toHaveBeenCalled();
+    const limited = relay(coordinator);
+    expect(engine.log.get(limited.id)).toBeDefined();
+    expect(log).toHaveBeenCalledExactlyOnceWith(
+      `agent chain limit reached in ${project.id}; ${limited.id} wakes nobody`,
+    );
+    expect(rows(engine)).toEqual([]);
+  });
+
+  it("keeps a failed move terminal instead of replaying it", async () => {
+    const { engine, clock, owner, project } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Fixture");
+    // Claim synchronously before Engine's own scheduled microtask.
+    const store = new WakeStore(engine.database.db, clock);
+    const attempt = store.start(project.coordinatorId, trigger.id);
+    if (!attempt) throw new Error("fixture attempt missing");
+    store.finish(project.coordinatorId, trigger.id, attempt, "failed");
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, store);
+    scheduler.enqueue(project.coordinatorId, trigger.id);
+    await scheduler.idle();
+    expect(run).not.toHaveBeenCalled();
+    expect(rows(engine)).toMatchObject([{ state: "failed", attempts: 1 }]);
+  });
+});
+
+it("retains the per-project agent chain limit across restarts and resets it for a person", async () => {
+  const { engine, owner, project, quiet, start } = fixture(1);
+  const coordinator = { kind: "coordinator" as const, id: project.coordinatorId };
+  const relay = (e: Engine) =>
+    e.messages.post({
+      projectId: project.id,
+      from: { kind: "system", id: e.system.id },
+      to: coordinator,
+      kind: "chat.message",
+      trust: "relay",
+      body: { text: "Relay fixture" },
+    });
+  relay(engine);
+  await engine.idle();
+  engine.close();
+  const next = start();
+  relay(next);
+  await next.idle();
+  expect(quiet.prompts).toHaveLength(1);
+  next.postChat(project.id, owner.id, "Reset");
+  relay(next);
+  await next.idle();
+  expect(quiet.prompts).toHaveLength(3);
+});
+
+it("still rolls back nested transactions from existing callers", () => {
+  const { engine } = setup();
+  cleanup.push(() => engine.close());
+  expect(() =>
+    engine.log.transaction(() => {
+      engine.log.transaction(() => {
+        engine.addPerson({ handle: "temp", displayName: "Temporary" });
+      });
+      throw new Error("outer rollback");
+    }),
+  ).toThrow("outer rollback");
+  expect(engine.board.listActors("human").some(({ handle }) => handle === "temp")).toBe(false);
+});

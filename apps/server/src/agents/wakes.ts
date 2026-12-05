@@ -1,0 +1,197 @@
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
+import type { Clock } from "../clock.js";
+import type { Db } from "../db/open.js";
+import { agentWake, agentWakeChain, event } from "../db/schema.js";
+import type { EventLog, StoredEvent } from "../events/log.js";
+
+export type Wake = typeof agentWake.$inferSelect;
+
+function key(agentId: string, triggerId: string) {
+  return and(eq(agentWake.agentId, agentId), eq(agentWake.triggerId, triggerId));
+}
+
+/** Durable move journal; only committed queued rows may enter the live scheduler. */
+export class WakeStore {
+  constructor(
+    private readonly db: Db,
+    private readonly clock: Clock,
+    private readonly completion?: { log: EventLog; systemActorId: string },
+  ) {}
+
+  /** Called inside the EventLog transaction that creates the trigger event. */
+  prepare(agentId: string, { line }: StoredEvent, maxChain: number): "chain_limit" | undefined {
+    if (this.db.select().from(agentWake).where(key(agentId, line.id)).get() !== undefined) return;
+    const projectKey = line.project;
+    const old = this.db
+      .select()
+      .from(agentWakeChain)
+      .where(eq(agentWakeChain.projectId, projectKey))
+      .get();
+    const count = line.trust === "principal" ? 0 : Math.min((old?.count ?? 0) + 1, maxChain + 1);
+    this.db
+      .insert(agentWakeChain)
+      .values({ projectId: projectKey, count })
+      .onConflictDoUpdate({ target: agentWakeChain.projectId, set: { count } })
+      .run();
+    if (count > maxChain) return "chain_limit";
+    this.db
+      .insert(agentWake)
+      .values({ agentId, triggerId: line.id, state: "queued", attempts: 0, queuedAt: line.ts })
+      .onConflictDoNothing()
+      .run();
+    return undefined;
+  }
+
+  resetChain(projectId: string): void {
+    this.db.delete(agentWakeChain).where(eq(agentWakeChain.projectId, projectId)).run();
+  }
+
+  forTrigger(triggerId: string): Wake[] {
+    return this.db
+      .select()
+      .from(agentWake)
+      .where(and(eq(agentWake.triggerId, triggerId), eq(agentWake.state, "queued")))
+      .all();
+  }
+
+  start(agentId: string, triggerId: string): number | undefined {
+    return this.db
+      .update(agentWake)
+      .set({
+        state: "running",
+        startedAt: this.clock.iso(),
+        attempts: sql`${agentWake.attempts} + 1`,
+      })
+      .where(and(key(agentId, triggerId), eq(agentWake.state, "queued")))
+      .returning({ attempts: agentWake.attempts })
+      .get()?.attempts;
+  }
+
+  /** Record execution's terminal outcome independently of the guarded wake-row write. */
+  recordCompletion(
+    agentId: string,
+    triggerId: string,
+    attempts: number,
+    state: "done" | "failed",
+  ): void {
+    const completion = this.completion;
+    if (completion === undefined) return;
+    const trigger = completion.log.get(triggerId)?.line;
+    if (trigger === undefined) throw new Error("Completed wake trigger is missing.");
+    completion.log.append({
+      projectId: trigger.project,
+      threadId: trigger.thread,
+      actor: { kind: "system", id: completion.systemActorId },
+      trust: "relay",
+      type: "agent.wake_completed",
+      causedBy: triggerId,
+      payload: { agentId, attempts, state },
+    });
+  }
+
+  finish(agentId: string, triggerId: string, attempts: number, state: "done" | "failed"): void {
+    this.db
+      .update(agentWake)
+      .set({ state, finishedAt: this.clock.iso() })
+      .where(
+        and(
+          key(agentId, triggerId),
+          eq(agentWake.state, "running"),
+          eq(agentWake.attempts, attempts),
+        ),
+      )
+      .run();
+  }
+
+  recover(log: EventLog, systemActorId: string): Wake[] {
+    return log.transaction(() => {
+      const pending = this.db
+        .select({
+          wake: agentWake,
+          projectId: event.projectId,
+          threadId: event.threadId,
+          triggerSeq: event.seq,
+        })
+        .from(agentWake)
+        .innerJoin(event, eq(event.id, agentWake.triggerId))
+        .where(inArray(agentWake.state, ["queued", "running"]))
+        .orderBy(asc(event.seq), asc(agentWake.agentId))
+        .all();
+      const ready: Wake[] = [];
+      for (const { wake, projectId, threadId, triggerSeq } of pending) {
+        if (wake.state === "queued") {
+          ready.push(wake);
+          continue;
+        }
+        const sameTrigger = and(
+          eq(event.causedBy, wake.triggerId),
+          eq(event.projectId, projectId),
+          gt(event.seq, triggerSeq),
+        );
+        const completed = this.db
+          .select({ state: sql<unknown>`json_extract(${event.payload}, '$.state')` })
+          .from(event)
+          .where(
+            and(
+              sameTrigger,
+              eq(event.type, "agent.wake_completed"),
+              eq(event.actorId, systemActorId),
+              eq(event.actorKind, "system"),
+              eq(event.trust, "relay"),
+              sql`json_extract(${event.payload}, '$.agentId') = ${wake.agentId}`,
+              sql`json_extract(${event.payload}, '$.attempts') = ${wake.attempts}`,
+            ),
+          )
+          .get()?.state;
+        if (completed === "done" || completed === "failed") {
+          this.finish(wake.agentId, wake.triggerId, wake.attempts, completed);
+          continue;
+        }
+        const toolCall = this.db
+          .select({ id: event.id })
+          .from(event)
+          .where(
+            and(sql`${event.type} = 'tool.call'`, eq(event.actorId, wake.agentId), sameTrigger),
+          )
+          .get();
+        const modelTurn = this.db
+          .select({ id: event.id })
+          .from(event)
+          .where(and(sameTrigger, eq(event.type, "model.turn"), eq(event.actorId, wake.agentId)))
+          .get();
+        const retry = wake.attempts === 1 && toolCall === undefined && modelTurn === undefined;
+        const reason =
+          toolCall !== undefined
+            ? "tool_call_recorded"
+            : modelTurn !== undefined
+              ? "model_turn_recorded"
+              : "retry_limit";
+        log.append({
+          projectId,
+          threadId,
+          type: "agent.wake_interrupted",
+          actor: { kind: "system", id: systemActorId },
+          trust: "relay",
+          causedBy: wake.triggerId,
+          payload: {
+            agentId: wake.agentId,
+            attempts: wake.attempts,
+            status: retry ? "queued_for_retry" : "operator_review_required",
+            ...(retry ? {} : { reason }),
+          },
+        });
+        if (retry) {
+          this.db
+            .update(agentWake)
+            .set({ state: "queued" })
+            .where(key(wake.agentId, wake.triggerId))
+            .run();
+          ready.push({ ...wake, state: "queued" });
+        } else {
+          this.finish(wake.agentId, wake.triggerId, wake.attempts, "failed");
+        }
+      }
+      return ready;
+    });
+  }
+}

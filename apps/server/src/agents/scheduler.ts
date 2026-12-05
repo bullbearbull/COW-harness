@@ -2,8 +2,31 @@ import type { MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { describeError } from "../models/connector.js";
+import type { WakeStore } from "./wakes.js";
 
-export type MoveRunner = (agentId: string, triggerEventId: string) => Promise<void>;
+export const MOVE_SHUTDOWN_MS = 5_000;
+const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
+
+// Drizzle may wrap the SQLite error. Walk a bounded chain and retry only
+// contention, not corruption, bad queries or other non-transient failures.
+function retryableWakeError(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 5; depth++) {
+    if (
+      "code" in cause &&
+      typeof cause.code === "string" &&
+      /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(cause.code)
+    )
+      return true;
+    cause = "cause" in cause ? cause.cause : undefined;
+  }
+  return false;
+}
+
+export type MoveRunner = (
+  agentId: string,
+  triggerEventId: string,
+  signal: AbortSignal,
+) => Promise<void>;
 
 /**
  * One move at a time per agent (02 §2): moves for the same agent queue up in
@@ -13,37 +36,166 @@ export type MoveRunner = (agentId: string, triggerEventId: string) => Promise<vo
 export class Scheduler {
   readonly #run: MoveRunner;
   readonly #tails = new Map<string, Promise<void>>();
+  readonly #active = new Map<string, Set<string>>();
+  readonly #lifetime = new AbortController();
+  readonly #running = new Set<Promise<void>>();
+  #closing = false;
+  #drain: Promise<void> | undefined;
+  readonly #stopRunning = new Set<() => void>();
+  readonly #cancelClaims = new Set<() => void>();
+  readonly #cancelFinishes = new Set<() => void>();
   #pending = 0;
   #waiters: (() => void)[] = [];
 
-  constructor(run: MoveRunner) {
+  constructor(
+    run: MoveRunner,
+    private readonly store?: Pick<WakeStore, "start" | "finish"> &
+      Partial<Pick<WakeStore, "recordCompletion">>,
+  ) {
     this.#run = run;
   }
 
-  enqueue(agentId: string, triggerEventId: string): void {
+  enqueue(agentId: string, triggerEventId: string, persisted = true): void {
+    const signal = this.#lifetime.signal;
+    if (this.#closing) return;
+    const active = this.#active.get(agentId) ?? new Set<string>();
+    if (active.has(triggerEventId)) return;
+    active.add(triggerEventId);
+    this.#active.set(agentId, active);
     this.#pending += 1;
     const previous = this.#tails.get(agentId) ?? Promise.resolve();
     const next = previous
-      .then(() => this.#run(agentId, triggerEventId))
+      .then(async () => {
+        if (this.#closing) return;
+        const store = persisted ? this.store : undefined;
+        let attempts: number | undefined;
+        if (store !== undefined) {
+          for (let retry = 0; ; retry++) {
+            if (this.#closing) return;
+            try {
+              // Retrying the same queued-only claim is safe if another attempt wins.
+              attempts = store.start(agentId, triggerEventId);
+              break;
+            } catch (error) {
+              const delay = WAKE_RETRY_DELAYS_MS[retry];
+              if (delay === undefined || !retryableWakeError(error)) throw error;
+              await this.#waitToRetry(this.#cancelClaims, delay);
+            }
+          }
+          if (attempts === undefined) return;
+        }
+        let state: "done" | "failed" = "done";
+        let complete!: () => void;
+        const settled = new Promise<void>((resolve) => {
+          complete = resolve;
+        });
+        this.#running.add(settled);
+        let stop!: () => void;
+        const deadline = new Promise<void>((resolve) => {
+          stop = resolve;
+          this.#stopRunning.add(stop);
+        });
+        try {
+          try {
+            await Promise.race([this.#run(agentId, triggerEventId, signal), deadline]);
+          } catch (error) {
+            state = "failed";
+            if (!signal.aborted) this.#logError(error);
+          }
+          if (store !== undefined && attempts !== undefined) {
+            // A retry settles only the current fenced row, never the model move.
+            // A committed completion marker also lets startup recover an exhausted write.
+            let recorded = false;
+            for (let retry = 0; !signal.aborted; retry++) {
+              try {
+                if (!recorded) {
+                  store.recordCompletion?.(agentId, triggerEventId, attempts, state);
+                  recorded = true;
+                }
+                store.finish(agentId, triggerEventId, attempts, state);
+                break;
+              } catch (error) {
+                const delay = WAKE_RETRY_DELAYS_MS[retry];
+                if (delay === undefined || !retryableWakeError(error)) throw error;
+                await this.#waitToRetry(this.#cancelFinishes, delay);
+              }
+            }
+          }
+        } finally {
+          this.#stopRunning.delete(stop);
+          this.#running.delete(settled);
+          complete();
+        }
+      })
       .catch((error: unknown) => {
-        // A provider error can carry a key in its message: log the masked description only.
-        console.error("agent move failed", describeError(error));
+        if (!signal.aborted) this.#logError(error);
       })
       .finally(() => {
         this.#pending -= 1;
+        active.delete(triggerEventId);
+        if (active.size === 0) this.#active.delete(agentId);
         if (this.#tails.get(agentId) === next) this.#tails.delete(agentId);
-        if (this.#pending === 0) {
-          const waiters = this.#waiters;
-          this.#waiters = [];
-          for (const resolve of waiters) resolve();
-        }
+        if (this.#pending === 0) this.#notifyIdle();
       });
     this.#tails.set(agentId, next);
   }
 
   idle(): Promise<void> {
-    if (this.#pending === 0) return Promise.resolve();
+    if (this.#pending === 0 || this.#lifetime.signal.aborted) return Promise.resolve();
     return new Promise((resolve) => this.#waiters.push(resolve));
+  }
+
+  /** Stop new moves; keep the lease until active moves finish or the deadline expires. */
+  close(other?: Promise<void>): Promise<void> | undefined {
+    if (this.#closing) return this.#drain;
+    this.#closing = true;
+    for (const cancel of this.#cancelClaims) cancel();
+    const stop = () => {
+      this.#lifetime.abort();
+      for (const cancel of this.#cancelFinishes) cancel();
+      for (const release of this.#stopRunning) release();
+      this.#notifyIdle();
+    };
+    if (this.#running.size === 0 && other === undefined) {
+      stop();
+      return undefined;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      // Deliberately keep this deadline alive while the caller holds the lease.
+      timer = setTimeout(resolve, MOVE_SHUTDOWN_MS);
+    });
+    const otherDrained = other?.catch((error: unknown) => this.#logError(error));
+    this.#drain = Promise.race([Promise.all([...this.#running, otherDrained]), timeout]).then(
+      () => {
+        clearTimeout(timer);
+        stop();
+      },
+    );
+    return this.#drain;
+  }
+
+  #waitToRetry(waiters: Set<() => void>, delay: number): Promise<void> {
+    return new Promise((resolve) => {
+      const resume = () => {
+        clearTimeout(timer);
+        waiters.delete(resume);
+        resolve();
+      };
+      const timer = setTimeout(resume, delay);
+      waiters.add(resume);
+    });
+  }
+
+  #notifyIdle(): void {
+    const waiters = this.#waiters;
+    this.#waiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  #logError(error: unknown): void {
+    // Provider errors can carry a key: use the masked description only.
+    console.error("agent move failed", describeError(error));
   }
 }
 
@@ -55,46 +207,71 @@ export class Scheduler {
  * alone; a person's message resets the count for the project.
  */
 export class Router {
-  readonly #board: Board;
-  readonly #scheduler: Scheduler;
-  readonly #maxAgentChain: number;
-  readonly #chains = new Map<string, number>();
+  constructor(
+    private readonly board: Board,
+    private readonly scheduler: Scheduler,
+    private readonly store: WakeStore,
+    private readonly maxAgentChain: number,
+  ) {}
 
-  constructor(board: Board, scheduler: Scheduler, maxAgentChain: number) {
-    this.#board = board;
-    this.#scheduler = scheduler;
-    this.#maxAgentChain = maxAgentChain;
-  }
-
-  attach(log: EventLog): () => void {
-    return log.subscribe((stored) => this.route(stored));
-  }
-
-  route({ line }: StoredEvent): void {
-    if (!line.type.startsWith("message.")) return;
-    const envelope = line.payload as MessageEnvelope;
-    const target = this.#target(envelope);
-    if (target === undefined) return;
-
-    const project = line.project;
-    if (line.trust === "principal") {
-      this.#chains.set(project, 0);
-    } else {
-      const chain = (this.#chains.get(project) ?? 0) + 1;
-      this.#chains.set(project, chain);
-      if (chain > this.#maxAgentChain) {
-        console.warn(`agent chain limit reached in ${project}; ${line.id} wakes nobody`);
+  attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
+    const chainLimited = new WeakSet<StoredEvent>();
+    const prepareWake = log.subscribeBeforeCommit((stored) => {
+      if (!stored.line.type.startsWith("message.")) return;
+      const target = this.#target(stored.line.payload as MessageEnvelope);
+      if (target === undefined) return;
+      // Owner answers already have an atomic outbox, including their own
+      // model-unavailable retry and first-call fence. Do not journal them twice.
+      if (stored.line.type === "message.decision.answer") {
+        if (stored.line.trust === "principal") this.store.resetChain(stored.line.project);
         return;
       }
+      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit")
+        chainLimited.add(stored);
+    });
+    // A rolled-back event never reaches this listener; its marker is weak so
+    // the aborted transaction also cannot leave diagnostics buffered in memory.
+    const diagnoseLimit = log.subscribe((stored) => {
+      if (chainLimited.delete(stored)) {
+        const { project, id } = stored.line;
+        console.warn(`agent chain limit reached in ${project}; ${id} wakes nobody`);
+      }
+    });
+    const prepare = () => {
+      prepareWake();
+      diagnoseLimit();
+    };
+    const dispatch = log.subscribe((stored) => this.route(stored));
+    try {
+      for (const wake of this.store.recover(log, systemActorId)) {
+        this.scheduler.enqueue(wake.agentId, wake.triggerId);
+      }
+    } catch (error) {
+      dispatch();
+      prepare();
+      throw error;
     }
-    this.#scheduler.enqueue(target, line.id);
+    return { dispatch, prepare };
+  }
+
+  /** The notification is only a hint; duplicate delivery cannot create a wake. */
+  route({ line }: StoredEvent): void {
+    if (!line.type.startsWith("message.")) return;
+    if (line.type === "message.decision.answer") {
+      const target = this.#target(line.payload as MessageEnvelope);
+      if (target !== undefined) this.scheduler.enqueue(target, line.id, false);
+      return;
+    }
+    for (const wake of this.store.forTrigger(line.id)) {
+      this.scheduler.enqueue(wake.agentId, wake.triggerId);
+    }
   }
 
   #target(envelope: MessageEnvelope): string | undefined {
     if (envelope.kind === "thread.open") {
       return envelope.threadId === undefined
         ? undefined
-        : this.#board.getThread(envelope.threadId)?.orchestratorId;
+        : this.board.getThread(envelope.threadId)?.orchestratorId;
     }
     const { to, from } = envelope;
     if ((to.kind === "coordinator" || to.kind === "orchestrator") && to.id !== from.id)

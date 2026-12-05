@@ -185,6 +185,32 @@ export const event = sqliteTable("event", {
   causedBy: text("caused_by"),
 });
 
+export const agentWake = sqliteTable(
+  "agent_wake",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => actor.id),
+    triggerId: text("trigger_id")
+      .notNull()
+      .references(() => event.id),
+    state: text("state").$type<"queued" | "running" | "done" | "failed">().notNull(),
+    attempts: integer("attempts").notNull(),
+    queuedAt: text("queued_at").notNull(),
+    startedAt: text("started_at"),
+    finishedAt: text("finished_at"),
+  },
+  (table) => [primaryKey({ columns: [table.agentId, table.triggerId] })],
+);
+
+export const agentWakeChain = sqliteTable("agent_wake_chain", {
+  projectId: text("project_id")
+    .primaryKey()
+    .notNull()
+    .references(() => project.id),
+  count: integer("count").notNull(),
+});
+
 export const modelAssignment = sqliteTable(
   "model_assignment",
   {
