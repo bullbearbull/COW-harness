@@ -1,6 +1,7 @@
 import type { ActorKind, MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import { MessageForm } from "./MessageForm";
+import { MessageOutputs } from "./MessageOutputs";
 
 export const ACTOR_LABELS: Record<ActorKind, string> = {
   human: "Person",
@@ -28,6 +29,7 @@ export function ProjectChat({ messages, api, chatDisabled }: Props) {
             <strong>{ACTOR_LABELS[message.from.kind]}</strong>{" "}
             <time dateTime={message.ts}>{message.ts}</time>
             <p>{message.body.text}</p>
+            <MessageOutputs outputs={message.body.outputs} />
           </li>
         ))}
       </ol>
