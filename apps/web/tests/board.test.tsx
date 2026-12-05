@@ -15,7 +15,7 @@ import { ApiClient } from "../src/api/client";
 import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
-import { ReviewDiff } from "../src/components/ReviewDiff";
+import { ReviewDiff, useReviewLineComments } from "../src/components/ReviewDiff";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
 const issue: BoardIssue = {
@@ -163,6 +163,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let linePageSize = Infinity;
   let reviewUnavailable = false;
   let commentsHead: string | undefined;
+  let commentsBase: string | undefined;
   const nextReviews: Partial<MergeReview>[] = [];
   const submittedLineComments: unknown[] = [];
   let appendComment = false;
@@ -402,7 +403,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       const page = lineComments.slice(start, end);
       return Response.json({
         liveReview: before !== null ? "skipped" : reviewUnavailable ? "unavailable" : "available",
-        baseSha: before !== null || reviewUnavailable ? null : review.baseSha,
+        baseSha: before !== null || reviewUnavailable ? null : (commentsBase ?? review.baseSha),
         headSha:
           before !== null || reviewUnavailable ? null : (commentsHead ?? review.currentHeadSha),
         nextCursor: start > 0 ? page[0]?.id : null,
@@ -411,7 +412,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
           previousRevision:
             before !== null || reviewUnavailable
               ? null
-              : comment.baseSha !== review.baseSha ||
+              : comment.baseSha !== (commentsBase ?? review.baseSha) ||
                 comment.headSha !== (commentsHead ?? review.currentHeadSha),
         })),
       });
@@ -586,6 +587,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         line: 21,
         body,
       });
+    },
+    setCommentsBase(base: string) {
+      commentsBase = base;
     },
     setCommentsHead(head: string) {
       commentsHead = head;
@@ -1238,6 +1242,21 @@ describe("focused board queries and comment submission", () => {
   });
 });
 
+function DiffFixture({
+  api,
+  decisionId,
+  review,
+  reviewLoading,
+  reloadReview,
+  revision,
+  stale,
+}: Omit<React.ComponentProps<typeof ReviewDiff>, "latest"> & { revision: number }) {
+  const latest = useReviewLineComments(api, decisionId, revision);
+  return (
+    <ReviewDiff {...{ api, decisionId, review, reviewLoading, reloadReview, latest, stale }} />
+  );
+}
+
 describe("merge review from an issue", () => {
   async function openReview(
     server: ReturnType<typeof fakeBoardServer>,
@@ -1270,10 +1289,10 @@ describe("merge review from an issue", () => {
       reviewLoading: false,
       reloadReview: vi.fn(),
     };
-    const { rerender } = render(<ReviewDiff {...initial} />);
+    const { rerender } = render(<DiffFixture {...initial} />);
     await waitFor(() => expect(comments).toHaveBeenCalledTimes(1));
     await act(async () => {
-      rerender(<ReviewDiff {...initial} />);
+      rerender(<DiffFixture {...initial} />);
     });
     expect(comments).toHaveBeenCalledTimes(1);
 
@@ -1289,10 +1308,16 @@ describe("merge review from an issue", () => {
       truncated: false,
     };
     await act(async () => {
-      rerender(<ReviewDiff {...initial} review={review} />);
+      rerender(<DiffFixture {...initial} review={review} />);
     });
     expect(comments).toHaveBeenCalledTimes(1);
-    rerender(<ReviewDiff {...initial} review={{ ...review, currentHeadSha: "f".repeat(40) }} />);
+    rerender(
+      <DiffFixture
+        {...initial}
+        review={{ ...review, currentHeadSha: "f".repeat(40) }}
+        revision={1}
+      />,
+    );
     await waitFor(() => expect(comments).toHaveBeenCalledTimes(2));
     expect(initial.reloadReview).not.toHaveBeenCalled();
     expect(comments.mock.calls.every(([id, before]) => id === CARD && before === undefined)).toBe(
@@ -1355,6 +1380,81 @@ describe("merge review from an issue", () => {
     expect(
       reads.filter((path) => path === `/api/decisions/${CARD}/merge-review/comments`),
     ).toHaveLength(1);
+  });
+
+  it("refreshes both first reads when a manual refresh follows an aligned auto retry", async () => {
+    const server = fakeBoardServer();
+    const baseB = "d".repeat(40);
+    const baseC = "c".repeat(40);
+    server.setCommentsBase(baseB);
+    const patchFile = (path: string) => ({
+      path,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 0,
+      patch: null,
+      patchTruncated: false,
+    });
+    server.queueReviewResponses({}, { baseSha: baseB, files: [patchFile("base-b.txt")] });
+    const { user, panel } = await openReview(server);
+    await within(panel).findByText(/base-b.txt/);
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", false);
+    const reviewPath = `/api/decisions/${CARD}/merge-review`;
+    const count = (path: string) => server.requests().filter((url) => url === path).length;
+    expect(count(reviewPath)).toBe(2);
+    expect(count(`${reviewPath}/comments`)).toBe(1);
+
+    server.setCommentsBase(baseC);
+    server.updateReview({ baseSha: baseC, files: [patchFile("base-c.txt")] });
+    await user.click(within(panel).getByRole("button", { name: "Refresh review" }));
+
+    await within(panel).findByText(/base-c.txt/);
+    expect(within(panel).queryByText(/base-b.txt/)).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", false);
+    expect(count(reviewPath)).toBe(3);
+    expect(count(`${reviewPath}/comments`)).toBe(2);
+  });
+
+  it("will not merge a newly read base while its diff is still hidden", async () => {
+    const server = fakeBoardServer();
+    const commentsBase = "d".repeat(40);
+    const unrelatedBase = "c".repeat(40);
+    server.setCommentsBase(commentsBase);
+    // Only the base moves. The pinned head stays valid, so the existing head
+    // preflight would not independently stop an approval of this hidden diff.
+    server.queueReviewResponses({}, { baseSha: unrelatedBase });
+    const { user, panel } = await openReview(server);
+    await within(panel).findByText(unrelatedBase);
+    expect(within(panel).queryByRole("heading", { name: "Changed files" })).toBeNull();
+    const merge = within(panel).getByRole("button", { name: "Merge" });
+    expect(merge).toHaveProperty("disabled", true);
+    server.updateReview({ baseSha: unrelatedBase });
+    await user.click(merge);
+    expect(answerRequests(server)).toEqual([]);
+    expect(
+      server.requests().filter((url) => url === `/api/decisions/${CARD}/merge-review`),
+    ).toHaveLength(2);
+  });
+
+  it("stops an in-flight approval if the displayed revision becomes unverified", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    await within(panel).findByRole("heading", { name: "Changed files" });
+
+    const held = deferred();
+    server.holdNextReview(held.promise);
+    await user.click(within(panel).getByRole("button", { name: "Merge" }));
+    try {
+      server.setCommentsBase("d".repeat(40));
+      await act(async () => {
+        server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+      });
+      await within(panel).findByText("The current review revision is unavailable.");
+    } finally {
+      held.resolve();
+    }
+    expect(await within(panel).findByText(/Read the review again/)).toBeTruthy();
+    expect(answerRequests(server)).toEqual([]);
   });
 
   it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {

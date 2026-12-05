@@ -7,7 +7,12 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
 import type { ApiClient } from "../api/client";
-import { type MergeReview, type MergeReviewFile, newMergeAnswerKey } from "../api/merge-review";
+import {
+  type MergeLineCommentPage,
+  type MergeReview,
+  type MergeReviewFile,
+  newMergeAnswerKey,
+} from "../api/merge-review";
 import { errorMessage } from "./MessageForm";
 
 const SIDES: DiffSide[] = ["old", "new"];
@@ -25,13 +30,29 @@ function mergeCommentPages(...pages: DiffLineComment[][]): DiffLineComment[] {
   );
 }
 
+export function useReviewLineComments(api: ApiClient, decisionId: string, revision: number) {
+  const load = useCallback(
+    (signal: AbortSignal) => api.getMergeLineComments(decisionId, undefined, signal),
+    [api, decisionId],
+  );
+  return useBoardRead(load, revision);
+}
+
+export function visibleReview(review?: MergeReview, page?: MergeLineCommentPage) {
+  return page?.liveReview === "available" &&
+    page.headSha === review?.currentHeadSha &&
+    page.baseSha === review?.baseSha
+    ? review
+    : undefined;
+}
+
 export function ReviewDiff({
   api,
   decisionId,
   review,
   reviewLoading,
   reloadReview,
-  revision,
+  latest,
   stale,
 }: {
   api: ApiClient;
@@ -39,17 +60,9 @@ export function ReviewDiff({
   review?: MergeReview;
   reviewLoading: boolean;
   reloadReview: () => void;
-  revision: number;
+  latest: ReturnType<typeof useReviewLineComments>;
   stale: boolean;
 }) {
-  const load = useCallback(
-    (signal: AbortSignal) => api.getMergeLineComments(decisionId, undefined, signal),
-    [api, decisionId],
-  );
-  const latest = useBoardRead(load, revision);
-  const reviewKey =
-    review === undefined ? undefined : JSON.stringify([review.baseSha, review.currentHeadSha]);
-  const observed = useRef({ reviewKey, page: latest.data });
   const [older, setOlder] = useState<DiffLineComment[]>([]);
   const [seenFirst, setSeenFirst] = useState<DiffLineComment[]>([]);
   const previousFirst = useRef<DiffLineComment[] | undefined>(undefined);
@@ -86,42 +99,24 @@ export function ReviewDiff({
   const [added, setAdded] = useState<DiffLineComment[]>([]);
   const comments = mergeCommentPages(older, seenFirst, firstPage ?? [], added);
   const firstRevision = latest.data?.liveReview === "available" ? latest.data : undefined;
+  const live = visibleReview(review, firstRevision);
   const revisionMismatch =
-    firstRevision !== undefined &&
-    review !== undefined &&
-    (firstRevision.headSha !== review.currentHeadSha || firstRevision.baseSha !== review.baseSha);
+    firstRevision !== undefined && review !== undefined && live === undefined;
   const attemptedReviewReload = useRef<typeof firstRevision>(undefined);
   useEffect(() => {
-    const prior = observed.current;
-    observed.current = { reviewKey, page: latest.data };
-    if (firstRevision !== undefined && attemptedReviewReload.current === firstRevision) return;
     if (
-      prior.reviewKey !== undefined &&
-      prior.reviewKey !== reviewKey &&
-      prior.page === latest.data &&
-      (firstRevision === undefined || revisionMismatch)
+      firstRevision &&
+      revisionMismatch &&
+      attemptedReviewReload.current !== firstRevision &&
+      !latest.loading &&
+      !reviewLoading
     ) {
-      // A separately refreshed diff changed first: refresh the comments rather
-      // than rereading the diff against the old page.
-      if (!latest.loading) latest.reload();
-      return;
-    }
-    if (firstRevision && revisionMismatch && !latest.loading && !reviewLoading) {
-      // Retry against this page once, even if the reread returns a third revision.
+      // Retry against this page once. Independent manual or stream refreshes
+      // can fetch a new page without having to reset this guard.
       attemptedReviewReload.current = firstRevision;
       reloadReview();
     }
-  }, [
-    firstRevision,
-    latest.data,
-    latest.loading,
-    latest.reload,
-    reloadReview,
-    reviewKey,
-    reviewLoading,
-    revisionMismatch,
-  ]);
-  const live = latest.data?.liveReview === "unavailable" || revisionMismatch ? undefined : review;
+  }, [firstRevision, latest.loading, reloadReview, reviewLoading, revisionMismatch]);
   const pageCursor = olderCursor === undefined ? firstCursor : olderCursor;
   const inline = new Map<string, DiffLineComment[]>();
   const history = new Map<string, DiffLineComment[]>();
