@@ -525,6 +525,19 @@ export class EngineGit implements FinalizationGit {
     );
   }
 
+  async dropExpected(project: string, reference: string, expected: string): Promise<void> {
+    const changed = await this.#run(
+      this.#vault(project),
+      ["update-ref", "--no-deref", "-d", ref(reference), sha(expected)],
+      { allowFailure: true },
+    );
+    if (changed === null)
+      throw new ToolFailure(
+        "conflict",
+        "The preserved Git ref could not be deleted at the approved commit.",
+      );
+  }
+
   async drop(project: string, reference: string): Promise<void> {
     if ((await this.retained(project, reference)) !== null) {
       await this.#run(this.#vault(project), ["update-ref", "-d", ref(reference)]);

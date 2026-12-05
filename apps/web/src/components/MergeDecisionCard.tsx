@@ -18,6 +18,13 @@ interface Props {
 export function WorkspaceDecisionCard(props: Props) {
   const { api, decision, stale, onAccepted } = props;
   if (decision.request.action?.type === "pr.merge") return <MergeDecisionCard {...props} />;
+  if (decision.request.action?.type === "preserved_ref.discard")
+    return (
+      <section className="decision" aria-label="Preserved work decision">
+        <h3>{decision.request.question}</h3>
+        <p>{preservedDecisionStatus(decision)}</p>
+      </section>
+    );
   return (
     <DecisionCard
       decision={decision}
@@ -26,6 +33,20 @@ export function WorkspaceDecisionCard(props: Props) {
       onAccepted={onAccepted}
     />
   );
+}
+
+function preservedDecisionStatus(decision: DecisionView): string {
+  if (decision.execution?.detail.reason === "preserved_ref_already_cleared")
+    return "The preserved work was already cleared; no discard was performed.";
+  if (decision.execution?.ok === true) return "The local copy was discarded.";
+  if (decision.status === "open")
+    return "Review this decision in the issue’s preserved work section.";
+  if (decision.status === "answered") {
+    if (decision.chosen === 0) return "The local copy was kept.";
+    if (decision.chosen === 1 && decision.executedAt === null)
+      return "Retry the approved discard in the issue’s preserved work section.";
+  }
+  return "This preserved work decision is closed.";
 }
 
 function MergeDecisionCard(props: Props) {

@@ -25,6 +25,13 @@ export const GuardedAction = z.discriminatedUnion("type", [
     sha: GitSha,
   }),
   z.strictObject({
+    type: z.literal("preserved_ref.discard"),
+    repo: Text,
+    issueId: Text,
+    ref: Text,
+    sha: GitSha,
+  }),
+  z.strictObject({
     type: z.literal("message.external"),
     channel: Text,
     to: z.array(Text).min(1),

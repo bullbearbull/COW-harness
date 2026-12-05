@@ -1289,12 +1289,85 @@ export class Board extends BoardData {
     this.#db.insert(t.issueUnpushed).values({ issueId, ref, sha }).onConflictDoNothing().run();
   }
 
-  clearUnpushed(issueId: string, refs: string[]) {
+  hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
+    const key = effectKey("preserved-ref-discard", projectId, issueId, ref, sha);
+    return this.getExternal(key)?.result === null;
+  }
+
+  clearUnpushed(issueId: string, refs: string[], cleanup?: ChangeMeta & { projectId: string }) {
     if (refs.length === 0) return;
-    this.#db
-      .delete(t.issueUnpushed)
-      .where(and(eq(t.issueUnpushed.issueId, issueId), inArray(t.issueUnpushed.ref, refs)))
-      .run();
+    this.#log.transaction(() => {
+      const removed = this.#db
+        .delete(t.issueUnpushed)
+        .where(and(eq(t.issueUnpushed.issueId, issueId), inArray(t.issueUnpushed.ref, refs)))
+        .returning()
+        .all();
+      if (cleanup === undefined || removed.length === 0) return;
+      const cards = cleanup.threadId === null ? [] : this.listDecisions(cleanup.threadId);
+      for (const { ref, sha } of removed) {
+        if (this.hasPendingPreservedDiscard(cleanup.projectId, issueId, ref, sha)) {
+          // Keep the local listing and the owner's retry anchor until its receipt settles.
+          this.recordUnpushed(issueId, ref, sha);
+          continue;
+        }
+        for (const card of cards) {
+          if (card.issueId === issueId) this.closeClearedPreservedDecision(card, ref, sha, cleanup);
+        }
+      }
+    });
+  }
+
+  /** Close without implying the owner executed a discard. No agent turn is started. */
+  closeClearedPreservedDecision(
+    card: DecisionRow,
+    ref: string,
+    sha: string,
+    meta: ChangeMeta & { projectId: string },
+  ): boolean {
+    return this.#log.transaction(() => {
+      const current = this.getDecision(card.id);
+      if (
+        current === undefined ||
+        current.executedAt !== null ||
+        (current.status !== "open" &&
+          !(
+            current.status === "answered" &&
+            current.answerTrust === "principal" &&
+            current.chosen === 1
+          ))
+      )
+        return false;
+      const request = DecisionRequestShape.safeParse(current.request);
+      const action = request.success ? request.data.action : undefined;
+      if (
+        action?.type !== "preserved_ref.discard" ||
+        action.issueId !== current.issueId ||
+        action.ref !== ref ||
+        action.sha !== sha ||
+        this.hasPendingPreservedDiscard(meta.projectId, action.issueId, ref, sha)
+      )
+        return false;
+      this.withdrawDecision(current.id);
+      this.recordExecution(
+        current.id,
+        {
+          ok: false,
+          outcome: "no_effect",
+          detail: { reason: "preserved_ref_already_cleared", issueId: action.issueId, ref, sha },
+        },
+        meta,
+      );
+      this.unblockThreadWithoutOpenDecisions(current.threadId);
+      return true;
+    });
+  }
+
+  unblockThreadWithoutOpenDecisions(threadId: string) {
+    if (
+      this.getThread(threadId)?.status === "blocked" &&
+      !this.listDecisions(threadId).some((card) => card.status === "open")
+    )
+      this.setThreadStatus(threadId, "working");
   }
 
   countSessions(workerId: string, states: readonly SessionState[]): number {

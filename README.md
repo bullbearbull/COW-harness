@@ -4,7 +4,7 @@
 > **공개 전 개발 버전입니다. 사용, 복제, 수정, 재배포를 허락하지 않습니다.**
 > Pre-release. No license is granted. You may not use, copy, modify, or redistribute this repository.
 
-Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입니다. 지금은 설계 단계이며, 실행할 수 있는 코드는 아직 없습니다.
+Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입니다. 서버·러너·웹의 개발용 구현이 있으며, 아직 공개판이 아닙니다.
 
 ## 이용 제한
 
@@ -23,6 +23,14 @@ Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입
 - It is provided "as is", without warranty of any kind.
 - External contributions (issues, pull requests) are not accepted at this time.
 - A license will be chosen for the first public release.
+
+## 운영 설정
+
+- [환경 변수 표](docs/design/09-environment.md): 앱별 기본값·필수 여부,
+  Compose 덮어쓰기, 공급자 키와 수동 진단 설정.
+- [배포 안내](deploy/README.md): 서버·러너의 네트워크, 자격증명과 작업공간 구성.
+- [구독 플랜 안내](docs/design/08-model-adapters.md#구독-플랜-사용-시-주의):
+  공급자가 허용한 사용 방식인지 확인하고 약관 준수는 사용자가 책임집니다.
 
 ## 개발 흐름 검증
 

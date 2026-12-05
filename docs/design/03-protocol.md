@@ -147,7 +147,7 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | `decision_request(DecisionRequest)` | 결정 카드를 올린다 | 예 |
 | `decision_close(decisionId, reason)` | 필요 없어진 카드를 거둔다 | 예 |
 | `report(outcome, summary, outputs)` | Coordinator에 보고한다 | 예 |
-| `request_thread(text, citeMessageIds?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
+| `request_thread(text, citeMessageIds?, idempotencyKey?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |
 | `board_query(filter)` | 게시판을 읽는다 | 예 |
 | `role_list()` | 역할 목록. 역할마다 배정된 모델과 effort, 이번 호출에 고를 수 있는 모델과 effort, 한도, 지금 쓸 수 있는지 | 예 |
@@ -194,10 +194,11 @@ type MergeMethod = "squash" | "merge" | "rebase";
 `memory.updated`를 남긴다. 비밀값이 있으면 입력·오류에서 그 값을 드러내지
 않고 `invalid_input`으로 거부한다.
 
-`request_thread(text, citeMessageIds?)`는 경계 검사를 통과한 글을
+`request_thread(text, citeMessageIds?, idempotencyKey?)`는 경계 검사를 통과한 글을
 `thread.request`로 기록하고, Coordinator의 다음 움직임에 글과 인용을
 전한다. 결과에는 `{ messageId }`가 들어가며, 이 도구가 스레드를 직접
-열지는 않는다. 인용은 같은 프로젝트에서 사람이 직접 쓴 메시지만 가능하며,
+열지는 않는다. 답을 잃어 같은 요청을 재시도할 때는 같은 멱등 키를 사용한다.
+인용은 같은 프로젝트에서 사람이 직접 쓴 메시지만 가능하며,
 그 외에는 `invalid_input`이다.
 
 ### Worker

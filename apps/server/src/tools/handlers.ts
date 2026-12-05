@@ -625,6 +625,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           if (!secrets.ok) throw ToolFailure.fromDenial(secrets.denial);
         }
         // 03 §4: a merge uses a method the project allows.
+        if (request.action?.type === "preserved_ref.discard")
+          throw new ToolFailure(
+            "forbidden",
+            "Only the project owner can request preserved work discard.",
+          );
         if (request.action !== undefined) {
           if (request.action.type !== "message.external")
             projectRepo(project(call), request.action.repo);
@@ -660,6 +665,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       log.transaction(() => {
         const thread = ownThread(call);
         const card = ownDecision(input.decisionId, call);
+        if (decisionRecord(card).action?.type === "preserved_ref.discard")
+          throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
         if (card.status !== "open") {
           throw new ToolFailure("conflict", `The decision card is already ${card.status}.`);
         }
@@ -682,6 +689,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const thread = ownThread(call);
       const card = ownDecision(input.decisionId, call);
       const record = decisionRecord(card);
+      if (record.action?.type === "preserved_ref.discard")
+        throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
       const allowed = mergeMethods(projectSettings(project(call)));
       // First the checks that need no live state, so that an unanswered card
       // never reaches the repository host (02 P1).
@@ -690,7 +699,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const action = precheck.value;
       const changeMeta = { ...meta(call), projectId: call.projectId };
       const repository =
-        action.type === "message.external"
+        action.type === "message.external" || action.type === "preserved_ref.discard"
           ? undefined
           : { projectId: call.projectId, repo: projectRepo(project(call), action.repo) };
       if (action.type === "message.external") {
@@ -1176,6 +1185,8 @@ async function readLive(deps: HandlerDeps, action: GuardedAction): Promise<LiveS
       return { type: "branch.delete", sha: await deps.repo.branchHead(action.repo, action.branch) };
     case "message.external":
       return { type: "message.external" };
+    case "preserved_ref.discard":
+      throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
   }
 }
 
@@ -1197,6 +1208,8 @@ async function perform(
     case "branch.delete":
       await deps.repo.deleteBranch({ repo: action.repo, branch: action.branch, sha: action.sha });
       return {};
+    case "preserved_ref.discard":
+      throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
     case "message.external": {
       if (deps.external === undefined) {
         throw new ToolFailure("upstream", "No external message channel is configured.");

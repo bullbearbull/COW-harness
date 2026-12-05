@@ -178,6 +178,7 @@ export type ReportInput = z.infer<typeof ReportInput>;
 export const RequestThreadInput = z.strictObject({
   text: Text,
   citeMessageIds: z.array(EventId).optional(),
+  idempotencyKey: IdempotencyKey.optional(),
 });
 export type RequestThreadInput = z.infer<typeof RequestThreadInput>;
 
@@ -361,7 +362,7 @@ export type OrchestratorToolName = z.infer<typeof OrchestratorToolName>;
 
 /**
  * 03 §5-6. Tool inputs keyed by tool name. Tools that create something
- * (`thread_open`, a new `issue_save`, `worker_call`, `pr_open`,
+ * (`thread_open`, `request_thread`, a new `issue_save`, `worker_call`, `pr_open`,
  * `decision_request`) take an `idempotencyKey` in their own schema so that a
  * retry returns the first result instead of creating a second PR, session or
  * issue.

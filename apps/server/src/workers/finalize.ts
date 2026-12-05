@@ -360,15 +360,21 @@ export class WorkerFinalizer {
     };
     await board.withClosedRecovery(issueId, async () => {
       if (eligible() === undefined) return;
-      for (const { ref } of board.listUnpushed(issueId)) {
+      for (const { ref, sha } of board.listUnpushed(issueId)) {
         signal?.throwIfAborted();
         const issue = eligible();
         if (issue === undefined) return;
+        if (board.hasPendingPreservedDiscard(issue.projectId, issueId, ref, sha)) continue;
         await git.drop(issue.projectId, ref);
         // A confirmed deletion can settle beyond the local recovery budget,
         // but not after this Engine has released ownership of the board.
         this.#deps.lifetime?.throwIfAborted();
-        board.clearUnpushed(issueId, [ref]);
+        board.clearUnpushed(issueId, [ref], {
+          projectId: issue.projectId,
+          threadId: issue.threadId,
+          actor: { kind: "system", id: this.#deps.systemActorId },
+          trust: "relay",
+        });
         signal?.throwIfAborted();
       }
     });
@@ -606,14 +612,24 @@ export class WorkerFinalizer {
         control.signal?.throwIfAborted();
         const current = await git.retained(target.project.id, retained.ref);
         control.signal?.throwIfAborted();
+        if (
+          board.hasPendingPreservedDiscard(
+            target.project.id,
+            target.issue.id,
+            retained.ref,
+            retained.sha,
+          )
+        )
+          continue;
         const proof = plan.consumedProof ?? [];
         if (proof.some((item) => item.ref === retained.ref && item.sha === retained.sha)) {
           // Reconcile a crash after the Git removal but before the row update.
-          if (current === null) board.clearUnpushed(target.issue.id, [retained.ref]);
+          if (current === null)
+            board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
           else if (current === retained.sha) {
             await git.drop(target.project.id, retained.ref);
             control.signal?.throwIfAborted();
-            board.clearUnpushed(target.issue.id, [retained.ref]);
+            board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
           }
         } else if (
           current === retained.sha &&
@@ -624,7 +640,7 @@ export class WorkerFinalizer {
           board.updateFinish(id, { plan: { ...plan } });
           await git.drop(target.project.id, retained.ref);
           control.signal?.throwIfAborted();
-          board.clearUnpushed(target.issue.id, [retained.ref]);
+          board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
         }
       }
     }

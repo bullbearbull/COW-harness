@@ -5,6 +5,7 @@ import { useBoardPages, useBoardRead } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
+import { PreservedWork } from "./PreservedWork";
 
 interface IssueProps {
   api: BoardClient;
@@ -47,6 +48,14 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             revision={revisionFor(`sessions:${id}`)}
             id={id}
             revisionFor={revisionFor}
+          />
+          <PreservedWork
+            api={api}
+            id={id}
+            revision={
+              revisionFor(`sessions:${id}`) +
+              (issue.threadId === null ? 0 : revisionFor(`decisions:${issue.threadId}`))
+            }
           />
           <IssueLinks api={api} revision={revisionFor(`links:${id}`)} id={id} />
           <section aria-label="Decisions in this issue’s thread">
