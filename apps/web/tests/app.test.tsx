@@ -1,4 +1,4 @@
-import type { MessageEnvelope } from "@cow-harness/protocol";
+import { type MessageEnvelope, PROTOCOL_SCHEMA_VERSION } from "@cow-harness/protocol";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -116,7 +116,7 @@ function fakeServer(status: DecisionView["status"] = "open") {
         new TextEncoder().encode(
           streamEntry({
             ...chatEvent(next + 5, ""),
-            schema: 4,
+            schema: PROTOCOL_SCHEMA_VERSION,
             thread: THREAD,
             type: "thread.status_changed",
             payload: { action, before, after: status, threadId: THREAD },

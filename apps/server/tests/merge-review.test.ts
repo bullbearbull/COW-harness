@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
+import { agentWake } from "../src/db/schema.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import { fakePullStatus, ok, openThread, setup } from "./helpers.js";
+import { fails, fakePullStatus, ok, openThread, setup } from "./helpers.js";
 
 const repo = "acme/app";
 const approved = "a".repeat(40);
@@ -320,5 +322,372 @@ describe("merge review API", () => {
     s.repo.heads.set(`${repo}#5`, approved);
     diff.mockRejectedValueOnce(new ToolFailure("not_found", "The pull request was not found."));
     expect((await s.get()).status).toBe(404);
+  });
+});
+
+describe("revision-pinned diff line comments", () => {
+  const file = {
+    path: "notes.txt",
+    status: "modified" as const,
+    additions: 1,
+    deletions: 1,
+    patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+    patchTruncated: false,
+  };
+
+  async function lineFixture() {
+    const s = await fixture();
+    let head = approved;
+    let baseSha = base;
+    const diff = vi.spyOn(s.repo, "pullRequestDiff").mockImplementation(async () => ({
+      headSha: head,
+      baseSha,
+      files: [file],
+      truncated: false,
+    }));
+    vi.spyOn(s.repo, "pullRequestStatus").mockImplementation(async () =>
+      fakePullStatus(repo, 5, { headSha: head, mergeable: true }),
+    );
+    const path = `${s.path}/comments`;
+    const body = {
+      headSha: approved,
+      baseSha: base,
+      path: file.path,
+      side: "new",
+      line: 21,
+      body: "Could this note be shorter? @worker",
+    };
+    const post = (overrides: Record<string, unknown> = {}, token = s.ownerToken, key?: string) =>
+      s.api.request(path, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          ...(key === undefined ? {} : { "Idempotency-Key": key }),
+        },
+        body: JSON.stringify({ ...body, ...overrides }),
+      });
+    const lifecycle = (action: "complete" | "hide" | "reopen") =>
+      s.api.request(`/api/threads/${s.thread.id}/lifecycle`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${s.ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+    const closeCard = () =>
+      ok(s, s.call, "decision_close", {
+        decisionId: s.decisionId,
+        reason: "Finish the fixture review.",
+      });
+    return {
+      ...s,
+      diff,
+      post,
+      lifecycle,
+      closeCard,
+      commentsPath: path,
+      body,
+      move(next: string, against = base) {
+        head = next;
+        baseSha = against;
+      },
+    };
+  }
+
+  it("records an owner comment and delivers one durable wake only to that thread", async () => {
+    const s = await lineFixture();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const { log } = s.engine;
+      const last = log.list({ projectId: s.projectId }).at(-1);
+      const stream = await s.get(`/api/projects/${s.projectId}/events?since=${last?.line.id}`);
+      reader = stream.body?.getReader();
+      const response = await s.post({}, s.ownerToken, "fixture-review-1");
+      expect(response.status).toBe(201);
+      const { comment } = await response.json();
+      expect(comment).toMatchObject({ ...s.body, authorId: s.ownerId, decisionId: s.decisionId });
+      expect(await (await s.post({}, s.ownerToken, "fixture-review-1")).json()).toEqual({
+        comment,
+      });
+      expect((await s.post({ body: "different" }, s.ownerToken, "fixture-review-1")).status).toBe(
+        409,
+      );
+      expect((await s.get(s.commentsPath)).headers.get("Cache-Control")).toBe("no-store");
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [{ ...comment, previousRevision: false }],
+      });
+      const firstChunk = await reader?.read();
+      expect(new TextDecoder().decode(firstChunk?.value)).toContain(
+        "event: decision.diff_comment_created",
+      );
+      expect(
+        await ok(s, s.call, "decision_diff_comments", { decisionId: s.decisionId }),
+      ).toMatchObject({
+        comments: [comment],
+        nextCursor: null,
+      });
+      const other = await openThread(s, "Separate planning thread.");
+      expect(
+        (await fails(s, other.call, "decision_diff_comments", { decisionId: s.decisionId })).code,
+      ).toBe("not_found");
+      await s.engine.idle();
+      expect(
+        log.list({ types: ["decision.diff_comment_created"] }).map(({ line }) => line),
+      ).toMatchObject([
+        {
+          id: comment.id,
+          thread: s.thread.id,
+          project: s.projectId,
+          actor: { id: s.ownerId, kind: "human" },
+          trust: "principal",
+          schema: 5,
+        },
+      ]);
+      expect(
+        s.engine.database.db
+          .select()
+          .from(agentWake)
+          .where(eq(agentWake.triggerId, comment.id))
+          .all(),
+      ).toMatchObject([{ agentId: s.thread.orchestratorId, state: "done", attempts: 1 }]);
+      expect(s.workers.started).toEqual([]);
+      expect(s.repo.merged).toEqual([]);
+      expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+    } finally {
+      await reader?.cancel();
+      await s.engine.close();
+    }
+  });
+
+  it.each(["done", "hidden"] as const)(
+    "rejects and audits new line comments and residual wake hints for a %s thread",
+    async (status) => {
+      const s = await lineFixture();
+      try {
+        const key = "fixture-replay";
+        const accepted = await s.post({}, s.ownerToken, key);
+        expect(accepted.status).toBe(201);
+        const { comment } = await accepted.json();
+        await s.engine.idle();
+        await s.closeCard();
+        expect((await s.lifecycle("complete")).status).toBe(200);
+        if (status === "hidden") expect((await s.lifecycle("hide")).status).toBe(200);
+        const before = s.diff.mock.calls.length;
+        const rejected = await s.post({ body: "New work on a closed thread." });
+        expect(rejected.status).toBe(409);
+        expect(await rejected.json()).toMatchObject({
+          error: { code: "conflict", message: "Reopen this thread before sending new work." },
+        });
+        expect(s.diff.mock.calls.length).toBe(before);
+        expect(await (await s.post({}, s.ownerToken, key)).json()).toEqual({ comment });
+        expect(await (await s.get(s.commentsPath)).json()).toMatchObject({ comments: [comment] });
+        expect(
+          await ok(s, s.call, "decision_diff_comments", { decisionId: s.decisionId }),
+        ).toMatchObject({ comments: [comment], nextCursor: null });
+        expect(
+          (
+            await fails(
+              s,
+              { ...s.call, agent: { kind: "orchestrator", id: s.ownerId } },
+              "decision_diff_comments",
+              { decisionId: s.decisionId },
+            )
+          ).code,
+        ).toBe("forbidden");
+
+        const residual = s.engine.log.append({
+          projectId: s.projectId,
+          threadId: s.thread.id,
+          type: "decision.diff_comment_created",
+          actor: { kind: "human", id: s.ownerId },
+          trust: "principal",
+          payload: { ...s.body, decisionId: s.decisionId },
+        });
+        await s.engine.idle();
+        expect(s.engine.board.getThread(s.thread.id)?.status).toBe(status);
+        const { db } = s.engine.database;
+        expect(
+          db.select().from(agentWake).where(eq(agentWake.triggerId, residual.id)).all(),
+        ).toEqual([]);
+        expect(
+          s.engine.log
+            .list({ threadId: s.thread.id, types: ["thread.work_rejected"] })
+            .map(({ line }) => line),
+        ).toMatchObject([
+          { payload: { operation: "message", status, reason: "thread_closed" } },
+          {
+            causedBy: residual.id,
+            payload: { operation: "wake", status, reason: "thread_closed" },
+          },
+        ]);
+      } finally {
+        await s.engine.close();
+      }
+    },
+  );
+
+  it("audits the rejection if the thread closes while its diff is in flight", async () => {
+    const s = await lineFixture();
+    const entered = gate();
+    const release = gate();
+    try {
+      s.diff.mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return { headSha: approved, baseSha: base, files: [file], truncated: false };
+      });
+      const pending = s.post();
+      await entered.promise;
+      await s.closeCard();
+      expect((await s.lifecycle("complete")).status).toBe(200);
+      release.resolve();
+      expect((await pending).status).toBe(409);
+      expect(s.engine.log.list({ types: ["decision.diff_comment_created"] })).toHaveLength(0);
+      expect(
+        s.engine.log
+          .list({ threadId: s.thread.id, types: ["thread.work_rejected"] })
+          .map(({ line }) => line.payload),
+      ).toEqual([{ operation: "message", status: "done", reason: "thread_closed" }]);
+    } finally {
+      release.resolve();
+      await s.engine.close();
+    }
+  });
+
+  it("defers a pre-existing queued line comment wake until explicit reopening", async () => {
+    const s = await lineFixture();
+    try {
+      const hold = vi.spyOn(s.engine.scheduler, "enqueue").mockImplementationOnce(() => undefined);
+      const created = await s.post();
+      expect(created.status).toBe(201);
+      const { comment } = await created.json();
+      hold.mockRestore();
+      // Emulate a pre-lifecycle completion that didn't inspect pending work.
+      s.engine.board.setThreadStatus(s.thread.id, "done");
+      const readWake = () =>
+        s.engine.database.db
+          .select()
+          .from(agentWake)
+          .where(eq(agentWake.triggerId, comment.id))
+          .get();
+      s.engine.scheduler.enqueue(s.thread.orchestratorId, comment.id);
+      await s.engine.idle();
+      expect(readWake()).toMatchObject({ state: "queued", attempts: 0 });
+      expect(s.engine.board.getThread(s.thread.id)?.status).toBe("done");
+      expect(s.engine.log.list({ types: ["thread.work_rejected"] })).toHaveLength(0);
+      expect((await s.lifecycle("reopen")).status).toBe(200);
+      await s.engine.idle();
+      expect(readWake()).toMatchObject({ state: "done", attempts: 1 });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("rejects absent lines, wrong sides, truncated tails, stale revisions and unrelated people", async () => {
+    const s = await lineFixture();
+    try {
+      const before = s.diff.mock.calls.length;
+      expect((await s.post({}, s.visitorToken)).status).toBe(403);
+      expect((await s.get(s.commentsPath, s.visitorToken)).status).toBe(403);
+      expect(s.diff).toHaveBeenCalledTimes(before);
+      expect((await s.post({ line: 22 })).status).toBe(400);
+      expect((await s.post({ side: "old", line: 21 })).status).toBe(400);
+      expect((await s.post({ path: "other.txt" })).status).toBe(400);
+      expect((await s.post({ headSha: current })).status).toBe(409);
+      expect((await s.post({ baseSha: current })).status).toBe(409);
+      s.diff.mockResolvedValueOnce({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, patchTruncated: true }],
+        truncated: true,
+      });
+      expect((await s.post()).status).toBe(400);
+      expect(s.engine.log.list({ types: ["decision.diff_comment_created"] })).toHaveLength(0);
+      expect((await s.post({ side: "old", line: 11 })).status).toBe(201);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("returns stored comments when the host is unavailable or status and diff disagree", async () => {
+    const s = await lineFixture();
+    try {
+      const created = await s.post();
+      expect(created.status).toBe(201);
+      const { comment } = await created.json();
+      const stored = {
+        comments: [{ ...comment, previousRevision: null }],
+        nextCursor: null,
+        liveReview: "unavailable",
+        baseSha: null,
+        headSha: null,
+      };
+      s.diff.mockRejectedValueOnce(new ToolFailure("upstream", "The fixture host is unavailable."));
+      const unavailable = await s.get(s.commentsPath);
+      expect(unavailable.status).toBe(200);
+      expect(unavailable.headers.get("Cache-Control")).toBe("no-store");
+      expect(await unavailable.json()).toEqual(stored);
+      s.diff.mockResolvedValueOnce({
+        headSha: current,
+        baseSha: base,
+        files: [file],
+        truncated: false,
+      });
+      const mismatched = await s.get(s.commentsPath);
+      expect(mismatched.status).toBe(200);
+      expect(await mismatched.json()).toEqual(stored);
+      const recovered = await s.get(s.commentsPath);
+      expect(await recovered.json()).toMatchObject({
+        liveReview: "available",
+        baseSha: base,
+        headSha: approved,
+        comments: [{ ...comment, previousRevision: false }],
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("does not downgrade authorization or missing-card errors to archived success", async () => {
+    const s = await lineFixture();
+    try {
+      expect((await s.post()).status).toBe(201);
+      const hostCalls = s.diff.mock.calls.length;
+      expect((await s.get(s.commentsPath, s.visitorToken)).status).toBe(403);
+      expect((await s.get(s.commentsPath.replace(s.decisionId, "missing"))).status).toBe(404);
+      expect(s.diff.mock.calls.length).toBe(hostCalls);
+      s.diff.mockRejectedValueOnce(new ToolFailure("forbidden", "Review host access was denied."));
+      expect((await s.get(s.commentsPath)).status).toBe(403);
+      s.diff.mockRejectedValueOnce(new ToolFailure("not_found", "Review was not found."));
+      expect((await s.get(s.commentsPath)).status).toBe(404);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("retains prior anchors at the original base and head without transferring equal line numbers", async () => {
+    const s = await lineFixture();
+    try {
+      const first = await (await s.post({ body: "Review at the original revision." })).json();
+      s.move(current);
+      expect((await s.post()).status).toBe(409);
+      const second = await (
+        await s.post({ headSha: current, body: "Review at the new revision." })
+      ).json();
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [
+          { ...first.comment, line: 21, previousRevision: true },
+          { ...second.comment, line: 21, previousRevision: false },
+        ],
+      });
+      s.move(current, "d".repeat(40));
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [
+          { ...first.comment, previousRevision: true },
+          { ...second.comment, previousRevision: true },
+        ],
+      });
+    } finally {
+      await s.engine.close();
+    }
   });
 });
