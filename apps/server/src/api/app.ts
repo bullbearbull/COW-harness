@@ -16,6 +16,7 @@ import type { DecisionRow, ThreadRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
+import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
@@ -75,9 +76,13 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.onError((error, c) => {
     if (error instanceof ToolFailure)
-      return c.json({ error: error.error }, STATUS[error.error.code]);
+      return c.json(
+        { error: { ...error.error, message: maskValue(error.error.message) } },
+        STATUS[error.error.code],
+      );
     if (error instanceof HTTPException) return error.getResponse();
-    console.error("api request failed", error);
+    // Keep exception objects, stacks and attached context out of diagnostics.
+    console.error("api request failed", maskValue(error instanceof Error ? error.message : ""));
     return c.json(
       { error: { code: "upstream", message: "The engine failed.", retryable: false } },
       500,

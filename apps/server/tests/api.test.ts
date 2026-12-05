@@ -2,7 +2,8 @@ import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
-import { canonicalJson } from "../src/tools/runner.js";
+import { ToolFailure } from "../src/tools/errors.js";
+import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
 import { fails, ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
 
 const TOKEN = "owner-token-0123456789abcdef";
@@ -738,6 +739,132 @@ describe("HTTP API", () => {
       const latestCall = s.engine.log.list({ types: ["tool.call"], latest: 1 }).at(0)?.line.payload;
       expect(latestCall).toEqual({ tool: "pr_open", callId: expect.any(String), input: normal });
     } finally {
+      await live.close();
+      s.engine.close();
+    }
+  });
+
+  it("redacts tool audit, receipts and HTTP errors using the existing secret detector", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call, thread } = await openThread(s);
+    await s.engine.idle();
+    const checkpoint = s.engine.log.list({ projectId: s.projectId }).at(-1);
+    if (checkpoint === undefined) throw new Error("missing fixture checkpoint");
+
+    const apiKey = ["ghp", "a1B2".repeat(9)].join("_");
+    const token = ["xoxb", "8C3f".repeat(6)].join("-");
+    const password = ["sk", "p3Q4".repeat(6)].join("-");
+    const data = { apiKey, token, password, maxOutputTokens: 2048 };
+    const safe = {
+      apiKey: "<SECRET>",
+      token: "<SECRET>",
+      password: "<SECRET>",
+      maxOutputTokens: 2048,
+    };
+    const request = () =>
+      app.request(`/api/projects/${s.projectId}/events`, {
+        headers: { ...headers(), "Last-Event-ID": checkpoint.line.id },
+      });
+    const live = sseReader(await request());
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const handler = vi
+      .fn()
+      .mockReturnValueOnce(data)
+      .mockImplementationOnce(() => {
+        throw new ToolFailure("conflict", `fixture ${apiKey}`);
+      })
+      .mockImplementationOnce(() => {
+        throw new Error(`fixture ${token}`, { cause: { password } });
+      });
+    const noSecrets = (value: unknown) => {
+      const serialized = JSON.stringify(value);
+      for (const secret of [apiKey, token, password]) expect(serialized).not.toContain(secret);
+    };
+    try {
+      const runner = new ToolRunner(s.engine.log, s.engine.board, { decision_request: handler });
+      const input = {
+        question: `Fixture ${apiKey}`,
+        options: [
+          { label: "A", consequence: "Keep." },
+          { label: "B", consequence: "Change." },
+        ],
+        recommended: 0,
+        idempotencyKey: "synthetic-receipt",
+      };
+      const run = (value: unknown, id: string) => runner.run(call, "decision_request", value, id);
+      expect(await run(input, "audit-success")).toEqual({ ok: true, data: safe });
+      expect(await run(input, "audit-repeat")).toEqual({ ok: true, data: safe });
+      const typed = await run({ ...input, idempotencyKey: "audit-typed" }, "audit-typed");
+      expect(typed).toMatchObject({
+        ok: false,
+        error: { code: "conflict", message: "fixture <SECRET>" },
+      });
+      const unexpected = await run(
+        { ...input, idempotencyKey: "audit-unexpected" },
+        "audit-unexpected",
+      );
+      expect(unexpected).toMatchObject({ ok: false, error: { code: "upstream" } });
+      const invalid = await run({ ...input, ...data }, "audit-invalid");
+      expect(invalid).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+      expect(handler).toHaveBeenCalledTimes(3);
+      noSecrets([typed, unexpected, invalid]);
+
+      const records = s.engine.log.list({ projectId: s.projectId, afterSeq: checkpoint.seq });
+      expect(records).toHaveLength(10);
+      expect(
+        records.find(
+          ({ line }) => line.payload.callId === "audit-invalid" && line.type === "tool.call",
+        )?.line.payload.input,
+      ).toMatchObject(safe);
+      const db = s.engine.database.sqlite;
+      const receipts = db.prepare("SELECT * FROM idempotency").all();
+      expect(receipts).toHaveLength(1);
+      expect(JSON.stringify(receipts)).toContain("maxOutputTokens");
+      noSecrets([db.prepare("SELECT * FROM event").all(), receipts]);
+      const events = await live.next(records.length);
+      expect(events.map((event) => JSON.parse(event.data ?? "{}"))).toEqual(
+        records.map(({ line }) => line),
+      );
+      noSecrets(events);
+      const replay = sseReader(await request());
+      try {
+        expect(await replay.next(records.length)).toEqual(events);
+      } finally {
+        await replay.close();
+      }
+
+      const rest = () => app.request(`/api/threads/${thread.id}`, { headers: headers() });
+      const okResponse = await rest();
+      expect(okResponse.status).toBe(200);
+      noSecrets(await okResponse.text());
+      const routeAccess = vi
+        .spyOn(s.engine, "threadFor")
+        .mockImplementationOnce(() => {
+          throw new ToolFailure("conflict", `fixture ${apiKey}`);
+        })
+        .mockImplementationOnce(() => {
+          throw new Error(`fixture ${token}`, { cause: { password } });
+        });
+      try {
+        const conflict = await rest();
+        expect(conflict.status).toBe(409);
+        expect(await conflict.json()).toMatchObject({
+          error: { code: "conflict", message: "fixture <SECRET>" },
+        });
+        const failed = await rest();
+        expect(failed.status).toBe(500);
+        expect(await failed.json()).toMatchObject({
+          error: { code: "upstream", message: "The engine failed." },
+        });
+      } finally {
+        routeAccess.mockRestore();
+      }
+      expect(diagnostic).toHaveBeenCalledWith("tool call failed", "fixture <SECRET>");
+      expect(diagnostic).toHaveBeenCalledWith("api request failed", "fixture <SECRET>");
+      noSecrets(diagnostic.mock.calls);
+    } finally {
+      diagnostic.mockRestore();
       await live.close();
       s.engine.close();
     }
