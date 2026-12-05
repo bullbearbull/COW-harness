@@ -207,23 +207,24 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     );
   }
 
-  async function pendReplacementMerge(
+  function closeReplacedMerge(
     call: ToolCall,
     thread: ThreadRow,
     card: DecisionRow,
     action: MergeAction,
-    liveHead: string,
+    head: string,
     message: string,
-  ): Promise<void> {
+    text: string,
+    closeReason = "The pull request head changed.",
+  ): void {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
-    // Read the replacement summary before retiring the old card. Once closed,
-    // the audit and the notice must already exist in the same transaction.
-    const text = await replacementReview(deps.repo, action, card.id, liveHead);
+    // The pending marker remains until the audit and both notices commit.
     log.transaction(() => {
       const current = ownDecision(card.id, call);
       if (
         current.status !== "answered" ||
         current.executedAt !== null ||
+        !replacementReviewPending(current) ||
         mergeNeedsReconciliation(
           current.execution,
           board.getExternal(effectKey("decision", card.id))?.result === null,
@@ -235,13 +236,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         card.id,
         {
           ok: false,
-          ...(current.execution?.outcome === "no_effect" ? { outcome: "no_effect" } : {}),
+          outcome: "no_effect",
           detail: {
             code: "conflict",
             reason: "head_changed",
             message,
             pinnedHeadSha: action.headSha,
-            currentHeadSha: liveHead,
+            currentHeadSha: head,
           },
         },
         { ...meta(call), actor, projectId: call.projectId },
@@ -252,7 +253,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         from: actor,
         to: owner(project(call)),
         kind: "decision.close",
-        body: { decisionId: card.id, reason: "The pull request head changed." },
+        body: { decisionId: card.id, reason: closeReason },
         replyTo: card.requestEventId,
         trust: "relay",
         causedBy: call.callEventId,
@@ -281,13 +282,29 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     const head = GitSha.safeParse(
       await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
     );
-    if (!head.success || head.data === action.headSha)
+    if (!head.success)
       throw new ToolFailure(
         "conflict",
         "The replacement pull request head could not be confirmed.",
       );
     const message = "The pull request head changed. A new merge approval is required.";
-    await pendReplacementMerge(call, thread, card, action, head.data, message);
+    if (head.data === action.headSha) {
+      const returned =
+        "The pull request head changed and returned to the approved revision. A new merge approval is required.";
+      closeReplacedMerge(
+        call,
+        thread,
+        card,
+        action,
+        head.data,
+        returned,
+        `Merge decision ${card.id} was closed. ${returned} Current observed head: ${head.data}.`,
+        returned,
+      );
+      throw new ToolFailure("conflict", returned);
+    }
+    const review = await replacementReview(deps.repo, action, card.id, head.data);
+    closeReplacedMerge(call, thread, card, action, review.headSha, message, review.text);
     throw new ToolFailure("conflict", message);
   }
 
@@ -807,7 +824,33 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           live.type === "pr.merge" &&
           live.headSha !== action.headSha
         ) {
-          await pendReplacementMerge(call, thread, card, action, live.headSha, check.message);
+          // Persist that the approval became stale before awaiting review reads.
+          // If notice delivery fails, retry can finish the notice but cannot merge.
+          board.recordExecution(
+            card.id,
+            {
+              ok: false,
+              outcome: "no_effect",
+              detail: {
+                code: "conflict",
+                reason: "replacement_review_pending",
+                message: check.message,
+                pinnedHeadSha: action.headSha,
+                currentHeadSha: live.headSha,
+              },
+            },
+            changeMeta,
+          );
+          const review = await replacementReview(deps.repo, action, card.id, live.headSha);
+          closeReplacedMerge(
+            call,
+            thread,
+            card,
+            action,
+            review.headSha,
+            check.message,
+            review.text,
+          );
           throw ToolFailure.fromDenial(check);
         }
         board.recordExecution(
