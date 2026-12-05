@@ -629,12 +629,15 @@ export class WorkerFinalizer {
       throw new CheckpointMissing();
     }
     signal?.throwIfAborted();
-    if (prior.preflightConflict) {
+    const repositoryMismatch =
+      this.#deps.board.getFinish(target.row.id)?.publicationRefusal === "repository_mismatch";
+    if (prior.preflightConflict || repositoryMismatch) {
       await git.retainCheckpoint(projectId, target.candidate, target.unpushed, prior.candidate);
-      this.#deferred(target, "push_not_confirmed");
+      this.#deferred(target, repositoryMismatch ? "repository_mismatch" : "push_not_confirmed");
       return {
         headSha: null,
-        remoteConflict: true,
+        ...(prior.preflightConflict ? { remoteConflict: true } : {}),
+        ...(repositoryMismatch ? { publicationRefused: "repository_mismatch" as const } : {}),
         filesChanged: [],
         resetHead: prior.base,
         resetSource: "reset",

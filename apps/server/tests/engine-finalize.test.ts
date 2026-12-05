@@ -1482,6 +1482,32 @@ describe("Worker finalization", () => {
     expect(f.git.pushes).toEqual([]);
   });
 
+  it("does not adopt a coincidentally matching remote from a refused destination", async () => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "done");
+    f.engine.board.updateFinish(f.session, {
+      publicationRefusal: "repository_mismatch",
+      proposal: { base: BASE, expected: null, candidate: CLEAN, checkedFiles: ["src/file.ts"] },
+    });
+    const reset = `refs/cow/reset/${f.session}`;
+    f.git.refs.set(`refs/cow/candidate/${f.session}`, CLEAN);
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    f.git.refs.set(reset, BASE);
+    const read = vi.spyOn(f.repo, "branchHead");
+    await f.finalizer.recover();
+    expect(read).not.toHaveBeenCalled();
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      headSha: null,
+      state: "error",
+      finalizedAt: expect.any(String),
+    });
+    expect(f.engine.board.getFinish(f.session)?.publicationRefusal).toBe("repository_mismatch");
+    expect(f.engine.board.listUnpushed(f.issueId)).toMatchObject([{ sha: CLEAN }]);
+    expect(f.git.pushes).toEqual([]);
+  });
+
   it("remembers a preflight veto across the plan-write crash without adopting a different remote", async () => {
     const f = await fixture();
     f.repo.branches.set(`${REPO}:${BRANCH}`, OTHER);
@@ -1767,7 +1793,11 @@ describe("repository tools", () => {
     const issue = f.engine.board.getIssue(f.issueId);
     if (!issue) throw new Error("Fixture issue missing.");
     vi.spyOn(f.repo, "branchHead").mockImplementationOnce(async () => {
-      vi.spyOn(f.engine.board, "issueOfBranch").mockReturnValue({ ...issue, threadId: null });
+      vi.spyOn(f.engine.board, "issueOfBranch").mockReturnValue({
+        ...issue,
+        id: f.engine.ids.next("iss"),
+        threadId: null,
+      });
       return CLEAN;
     });
     expect(
