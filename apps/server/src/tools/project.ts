@@ -191,17 +191,7 @@ export function createProjectHandlers(
 
     memory_read: ({ subject }, call) => {
       requireProject(board, call.projectId);
-      if (subject === undefined) {
-        const subjects = board.listMemorySubjects(call.projectId);
-        const notices = subjects.flatMap((name) => {
-          if (!isDecisionMemorySubject(name)) return [];
-          const page = board.readMemory(call.projectId, name);
-          const provenance =
-            page === undefined ? { source: "unknown" } : decisionMemoryNotice(board, log, page);
-          return provenance === undefined ? [] : [{ subject: name, ...provenance }];
-        });
-        return { subjects, ...(notices.length === 0 ? {} : { decisionMemoryProvenance: notices }) };
-      }
+      if (subject === undefined) return { subjects: board.listMemorySubjects(call.projectId) };
       checkMemory(subject);
       const memory = board.readMemory(call.projectId, subject);
       if (memory === undefined) throw notFound("The memory subject");

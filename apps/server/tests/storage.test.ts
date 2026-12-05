@@ -131,7 +131,7 @@ describe("database", () => {
         expect.arrayContaining([expect.objectContaining({ name: "hidden" })]),
       );
       migrate(sqlite);
-      expect(sqlite.pragma("user_version", { simple: true })).toBe(22);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
       expect(sqlite.pragma("table_info(thread)")).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: "hidden", dflt_value: "0" })]),
       );
