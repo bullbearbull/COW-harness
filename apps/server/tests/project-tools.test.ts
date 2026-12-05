@@ -309,6 +309,19 @@ describe("project memory", () => {
     const events = JSON.stringify(s.engine.log.list({ projectId: s.projectId }));
     expect(events).not.toContain(fakeSecret);
     expect(events).not.toContain(fakeSubject);
+    const calls = s.engine.log
+      .list({ types: ["tool.call"] })
+      .filter(({ line }) => line.payload.tool === "memory_write");
+    expect(calls).toHaveLength(2);
+    for (const { line } of calls) {
+      expect(line.payload.input).toBeNull();
+      expect(line.payload).not.toHaveProperty("inputHash");
+      const raw = s.engine.database.sqlite
+        .prepare("SELECT payload FROM event WHERE id = ?")
+        .pluck()
+        .get(line.id);
+      expect(raw).not.toContain("inputHash");
+    }
   });
 });
 
@@ -420,5 +433,18 @@ describe("request_thread", () => {
     const events = JSON.stringify(s.engine.log.list({ projectId: s.projectId }));
     expect(events).not.toContain(fakeSecret);
     expect(events).not.toContain("@outsider");
+    const calls = s.engine.log
+      .list({ types: ["tool.call"] })
+      .filter(({ line }) => line.payload.tool === "request_thread");
+    const omitted = calls.filter(({ line }) => line.payload.input === null);
+    expect(omitted).toHaveLength(2);
+    for (const { line } of omitted) {
+      expect(line.payload).not.toHaveProperty("inputHash");
+      const raw = s.engine.database.sqlite
+        .prepare("SELECT payload FROM event WHERE id = ?")
+        .pluck()
+        .get(line.id);
+      expect(raw).not.toContain("inputHash");
+    }
   });
 });
