@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow } from "../board.js";
 import type { Engine } from "../engine.js";
+import { refreshablePullLinkIds } from "../repositories/pull-refresh.js";
 import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { dispatchIssueDelegate, unconfirmedDispatch } from "../tools/worker-dispatch.js";
@@ -62,6 +63,12 @@ const LinkInput = z.strictObject({
   externalState: ExternalState.optional(),
 });
 const LinkStateInput = z.strictObject({ externalState: ExternalState });
+function withoutPullCheck(state: Record<string, unknown> | null | undefined) {
+  if (state == null) return state ?? null;
+  const { checkedAt: _reserved, ...rest } = state;
+  return rest;
+}
+
 const DocumentInput = z.strictObject({ title: Title, body: Content });
 const DocumentPatchInput = DocumentInput.partial().refine(
   (value) => Object.keys(value).length > 0,
@@ -502,9 +509,24 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   });
 
   app.get("/api/issues/:issueId/links", (c) => {
-    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const { rows: links, nextCursor } = board.pageLinks(issue.id, storedPage(c));
-    return c.json({ links, nextCursor });
+    const refreshable = refreshablePullLinkIds(board, issue, project);
+    return c.json({
+      links: links.map((link) => ({
+        ...link,
+        ...(refreshable.has(link.id) ? { refreshable: true } : {}),
+      })),
+      nextCursor,
+    });
+  });
+
+  app.post("/api/projects/:projectId/issues/:issueId/links/refresh", async (c) => {
+    const projectId = c.req.param("projectId");
+    const issueId = c.req.param("issueId");
+    const personId = c.get("personId");
+    c.header("Cache-Control", "no-store");
+    return c.json(await engine.refreshIssuePulls(projectId, issueId, personId));
   });
 
   app.post("/api/issues/:issueId/links", async (c) => {
@@ -512,7 +534,14 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const input = await body(c, LinkInput);
     const { link, exists } = engine.log.transaction(() => {
       const exists = board.hasLink(issue.id, input.url);
-      const link = board.upsertLink(issue.id, input, meta(c, issue.threadId));
+      const link = board.upsertLink(
+        issue.id,
+        {
+          ...input,
+          externalState: withoutPullCheck(input.externalState),
+        },
+        meta(c, issue.threadId),
+      );
       return { link, exists };
     });
     return c.json({ link }, exists ? 200 : 201);
@@ -522,7 +551,11 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const before = found(board.getLink(c.req.param("linkId")), "The link");
     const { issue } = issueFor(engine, c, before.issueId);
     const input = await body(c, LinkStateInput);
-    const link = board.updateLinkState(before.id, input.externalState, meta(c, issue.threadId));
+    const link = board.updateLinkState(
+      before.id,
+      withoutPullCheck(input.externalState) ?? null,
+      meta(c, issue.threadId),
+    );
     return c.json({ link });
   });
 

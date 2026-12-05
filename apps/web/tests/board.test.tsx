@@ -130,6 +130,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let teamStatuses = teams[0]?.statuses ?? [];
   const statusEdits: { method: string; path: string; body: unknown }[] = [];
   let currentLink = { ...link };
+  let refreshUnavailable = false;
+  let refreshEnabled = false;
   let issueCursor: number | string = 2;
   let commentCursorVersion = 1;
   const commentCursor = (id: string) => `page +/=${commentCursorVersion}:${id}`;
@@ -310,6 +312,15 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       );
     }
     if (path === `/api/issues/${second.id}/comments`) return withPage("comments", []);
+    if (path === `/api/projects/${PROJECT}/issues/${issue.id}/links/refresh`) {
+      expect(init?.method).toBe("POST");
+      if (!refreshEnabled || refreshUnavailable) return new Response(null, { status: 502 });
+      currentLink = {
+        ...currentLink,
+        externalState: { state: "merged", headSha: "checked-head", checkedAt: TS },
+      };
+      return Response.json({ checkedAt: TS });
+    }
     if (path.endsWith("/links")) {
       return withPage(
         "links",
@@ -563,6 +574,11 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   });
   return {
     fetchImpl,
+    enableRefresh(fail = false) {
+      refreshEnabled = true;
+      refreshUnavailable = fail;
+      currentLink = { ...currentLink, refreshable: true };
+    },
     statusEdits,
     updateStatusName(id: string, name: string) {
       teamStatuses = teamStatuses.map((row) => (row.id === id ? { ...row, name } : row));
@@ -978,6 +994,26 @@ describe("web project board", () => {
     expect(await screen.findByText("No issues match the selected filters.")).toBeTruthy();
     expect((screen.getByLabelText("Label") as HTMLSelectElement).value).toBe("");
     expect(server.requests()).toContain(`/api/projects/${PROJECT}/issues?teamId=team-studio`);
+  });
+
+  it("refreshes a linked pull request on demand and renders its checked timestamp", async () => {
+    const server = fakeBoardServer();
+    server.enableRefresh(true);
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const refresh = await screen.findByRole("button", { name: "Refresh pull request status" });
+    expect(screen.queryByText(/Last checked:/)).toBeNull();
+    await user.click(refresh);
+    expect(
+      await screen.findByText("Linked pull request status could not be verified."),
+    ).toBeTruthy();
+    expect(screen.getByText(/Stored PR state: open/)).toBeTruthy();
+    server.enableRefresh();
+    await user.click(refresh);
+    expect(await screen.findByText(/Stored PR state: merged/)).toBeTruthy();
+    const links = within(screen.getByRole("region", { name: "Links" }));
+    expect(links.getByText(TS, { selector: "time" }).getAttribute("datetime")).toBe(TS);
+    expect(screen.queryByText("Linked pull request status could not be verified.")).toBeNull();
   });
 
   it("shows issue details, posts comments, opens activity, and reuses decisions", async () => {

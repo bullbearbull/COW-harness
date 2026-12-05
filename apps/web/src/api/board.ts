@@ -85,6 +85,7 @@ export type BoardActivity = Activity;
 
 export interface BoardLink {
   id: string;
+  refreshable?: boolean;
   kind: "pull_request" | "url";
   url: string;
   relation: "closes" | "contributes" | "links";
@@ -301,6 +302,15 @@ export class BoardClient extends ApiClient {
 
   listLinks(id: string, cursor?: string, signal?: AbortSignal) {
     return this.page<BoardLink, string, "links">(`${issuePath(id)}/links`, "links", cursor, signal);
+  }
+
+  refreshIssuePulls(id: string, signal?: AbortSignal) {
+    return this.request<{ checkedAt: string | null }>(
+      `${projectPath(this.connection)}/issues/${encodeURIComponent(id)}/links/refresh`,
+      undefined,
+      signal,
+      "POST",
+    );
   }
 
   async listInbox(cursor?: string, signal?: AbortSignal): Promise<BoardPage<InboxEntry, string>> {

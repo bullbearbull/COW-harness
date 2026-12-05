@@ -48,6 +48,7 @@ import type { Messages } from "../messages.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ExternalMessenger, RepoHost, WorkerGateway } from "../ports.js";
 import { openPublicationPull } from "../repositories/publication.js";
+import { applyLinkedPullStatus, pairedPullHead } from "../repositories/pull-refresh.js";
 import {
   allowedFile,
   assertProjectBase,
@@ -81,19 +82,6 @@ import {
 } from "./worker-dispatch.js";
 
 const UNKNOWN_EFFECT = "The first attempt's result is unknown. Reconcile it before retrying.";
-
-function pairedPullHead(
-  host: RepoHost,
-  repo: string,
-  issue: IssueRow,
-  status: { headRepo: string | null; headRef: string },
-): boolean {
-  return (
-    status.headRepo !== null &&
-    status.headRef === issue.branch &&
-    (host.sameRepositoryName?.(repo, status.headRepo) ?? status.headRepo === repo)
-  );
-}
 
 export interface HandlerDeps {
   log: EventLog;
@@ -1253,14 +1241,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           const issue = board.getIssue(link.issueId);
           if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId)
             continue;
-          if (link.headSha === status.headSha && link.state === status.state) continue;
-          const updated = board.linkPull(
-            { ...link, state: status.state, headSha: status.headSha },
-            change,
-          );
-          if (link.relation !== "closes" || pairedPullHead(deps.repo, repo, issue, status)) {
-            updateLinkedIssue(board, issue, updated, link, undefined, change);
-          }
+          applyLinkedPullStatus(board, deps.repo, issue, link, status, change);
         }
       });
       return maskValue({
