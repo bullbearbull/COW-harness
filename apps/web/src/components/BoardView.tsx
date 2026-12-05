@@ -3,6 +3,7 @@ import type { BoardClient, BoardIssue, BoardTeam, Cursor } from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
+import { CreateBoardIssue } from "./CreateBoardIssue";
 import { IssueDetail } from "./IssueDetail";
 import { compareStatuses, TeamStatusEditor } from "./TeamStatusEditor";
 
@@ -20,7 +21,9 @@ interface BoardFilters {
   label: string;
 }
 
-export function BoardView(props: BoardProps & { onThread: (id: string) => void }) {
+export function BoardView(
+  props: BoardProps & { onThread: (id: string) => void; setupReady: boolean },
+) {
   const [surface, setSurface] = useState<Surface>({ view: "issues" });
   const [filters, setFilters] = useState<BoardFilters>({ team: "", label: "" });
   const [layout, setLayout] = useState<"kanban" | "list">("kanban");
@@ -79,6 +82,7 @@ export function BoardView(props: BoardProps & { onThread: (id: string) => void }
 }
 
 interface IssuesProps extends BoardProps {
+  setupReady: boolean;
   filters: BoardFilters;
   setFilters: (filters: BoardFilters) => void;
   layout: "kanban" | "list";
@@ -89,6 +93,7 @@ interface IssuesProps extends BoardProps {
 function IssueBoard({
   api,
   revisionFor,
+  setupReady,
   filters,
   setFilters,
   layout,
@@ -101,10 +106,33 @@ function IssueBoard({
   );
   const teams = useBoardPages(loadTeams, revisionFor("teams"), { all: true });
   const selectedTeam = teams.data?.rows.find(({ id }) => id === filters.team);
+  const [created, setCreated] = useState<{ issue: BoardIssue; revision: number }>();
+  const creatableTeams = (teams.data?.rows ?? []).filter((team) => team.statuses.length > 0);
+  const disabledReason = teams.error
+    ? "Project access could not be verified."
+    : !setupReady
+      ? "Complete first-run setup to create an issue."
+      : teams.data === undefined
+        ? "Checking project access…"
+        : creatableTeams.length === 0
+          ? "A team with at least one issue status is required."
+          : "";
 
   return (
     <section aria-label="Issues">
       <h2>Issues</h2>
+      <CreateBoardIssue
+        api={api}
+        teams={creatableTeams}
+        selectedTeamId={filters.team}
+        disabledReason={disabledReason}
+        onCreated={(issue) => {
+          setCreated((last) => ({ issue, revision: (last?.revision ?? 0) + 1 }));
+          if (filters.label !== "" || (filters.team !== "" && filters.team !== issue.teamId)) {
+            setFilters({ team: filters.team === "" ? "" : (issue.teamId ?? ""), label: "" });
+          }
+        }}
+      />
       <div className="board-actions">
         <label>
           Team
@@ -162,6 +190,7 @@ function IssueBoard({
         revisionFor={revisionFor}
         filters={filters}
         teams={teams.data?.rows ?? []}
+        created={created}
         layout={layout}
         onIssue={onIssue}
       />
@@ -204,9 +233,14 @@ function IssueResults({
   revisionFor,
   filters,
   teams,
+  created,
   layout,
   onIssue,
-}: BoardProps & Pick<IssuesProps, "filters" | "layout" | "onIssue"> & { teams: BoardTeam[] }) {
+}: BoardProps &
+  Pick<IssuesProps, "filters" | "layout" | "onIssue"> & {
+    teams: BoardTeam[];
+    created: { issue: BoardIssue; revision: number } | undefined;
+  }) {
   const { team, label } = filters;
   const load = useCallback(
     (cursor: Cursor | undefined, signal: AbortSignal) =>
@@ -222,11 +256,19 @@ function IssueResults({
   );
   const issues = useBoardPages(
     load,
-    revisionFor("issues") + revisionFor(`issues:${team || "all"}`),
+    revisionFor("issues") + revisionFor(`issues:${team || "all"}`) + (created?.revision ?? 0),
   );
   const visibleTeams = team === "" ? teams : teams.filter((entry) => entry.id === team);
   const statusIds = new Set(visibleTeams.flatMap((entry) => entry.statuses.map(({ id }) => id)));
-  const entries = issues.data?.rows ?? [];
+  const listed = issues.data?.rows ?? [];
+  const latest = created?.issue;
+  const entries =
+    latest &&
+    label === "" &&
+    (team === "" || latest.teamId === team) &&
+    !listed.some(({ id }) => id === latest.id)
+      ? [latest, ...listed]
+      : listed;
   const unmatched = entries.filter((issue) => !statusIds.has(issue.statusId));
 
   return (
