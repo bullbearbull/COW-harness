@@ -2199,6 +2199,19 @@ export class Board extends BoardData {
     return this.#db.select().from(t.boardDispatch).where(eq(t.boardDispatch.id, id)).get();
   }
 
+  workerStartDispatches(sessionId: string): BoardDispatchRow[] {
+    return this.#db
+      .select()
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, sessionId),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+        ),
+      )
+      .all();
+  }
+
   queuedWorkerPrompts(sessionId: string): BoardDispatchRow[] {
     return this.#db
       .select()

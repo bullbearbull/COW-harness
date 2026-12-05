@@ -1,7 +1,48 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
-import type { Board } from "../board.js";
+import type { Board, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import { isReadStopPending } from "./unstarted.js";
+
+/** A durable reserved board recipe is replayable only until any start was claimed. */
+function isUnsentBoardRead(
+  board: Board,
+  log: EventLog,
+  row: SessionRow,
+  projectId: string,
+): boolean {
+  if (row.state !== "pending" || row.startObserved) return false;
+  const [dispatch, additional] = board.workerStartDispatches(row.id);
+  if (
+    dispatch === undefined ||
+    additional !== undefined ||
+    dispatch.phase !== "reserved" ||
+    dispatch.sendingBootId !== null ||
+    dispatch.outcome !== null ||
+    dispatch.recipe.kind !== "start"
+  )
+    return false;
+  const request = dispatch.recipe.request;
+  return (
+    request.sessionId === row.id &&
+    request.issueId === row.issueId &&
+    request.workerId === row.workerId &&
+    request.branch === null &&
+    log.list({
+      projectId,
+      sessionId: row.id,
+      types: [
+        "session.dispatch_reserved",
+        "session.dispatching",
+        "session.start_unknown",
+        "session.started",
+        "session.read_runtime_owned",
+        "session.preparing",
+        "session.prepared",
+      ],
+      latest: 1,
+    }).length === 0
+  );
+}
 
 /** Restore capacity without touching unproven, external, or write runtimes. */
 export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId: string): void {
@@ -50,6 +91,9 @@ export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId
           }).length > 0
         )
           return;
+        // Let the board's dispatch recovery own known-unsent requests. It can
+        // leave them reserved while paused or send them after readiness.
+        if (isUnsentBoardRead(board, log, row, line.project)) return;
         const meta = {
           projectId: line.project,
           threadId: line.thread,

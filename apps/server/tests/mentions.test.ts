@@ -21,6 +21,7 @@ import { recoverInterruptedBoardDispatches } from "../src/tools/board-dispatch.j
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
+import { unconfirmedDispatch } from "../src/tools/worker-dispatch.js";
 import { workerPrompt } from "../src/workers/context.js";
 import {
   counterRandom,
@@ -141,6 +142,7 @@ function reopen(
   databasePath: string,
   workers: WorkerGateway,
   pauseWorkerDispatch = false,
+  recoverEphemeralReadRuntime = false,
 ) {
   closeFixture(s.engine);
   s.clock.advance(1000);
@@ -149,6 +151,7 @@ function reopen(
     databasePath,
     workers,
     pauseWorkerDispatch,
+    recoverEphemeralReadRuntime,
     repo: s.repo,
     clock: s.clock,
     random: counterRandom(),
@@ -871,6 +874,67 @@ describe("board posts and Worker mentions", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(["reserved", "sending", "unknown"] as const)(
+    "only replays a provably unsent ephemeral read after a paused startup (%s)",
+    async (phase) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-board-paused-read-"));
+      const db = join(dir, "board.sqlite");
+      const gateway = Object.assign(new FakeWorkers(), { ephemeralReadRuntime: true as const });
+      const one = fixture(setup({ databasePath: db, workers: gateway }));
+      let engine = one.engine;
+      try {
+        const { first, pending } = await twoSearchIssues(one);
+        const sessionId = pending.mentionDispatches[0].sessionId;
+        const row = one.board.listBoardDispatches(pending.issue.id)[0];
+        if (!row) throw new Error("Fixture missing the read start recipe.");
+        expect(one.board.getSession(sessionId)).toMatchObject({
+          state: "pending",
+          writes: false,
+        });
+        if (phase !== "reserved") {
+          expect(one.board.claimBoardDispatch(row.id, "prior-boot")).toBe(true);
+          if (phase === "unknown")
+            expect(
+              one.board.settleBoardDispatch(row.id, "sending", unconfirmedDispatch(sessionId)),
+            ).toBe(true);
+        }
+        const pausedGateway = new FakeWorkers();
+        engine = reopen(one, db, pausedGateway, true, true);
+        await engine.recoverBoardDispatches();
+        engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+          ...one.meta,
+          projectId: one.projectId,
+        });
+        await engine.idle();
+        expect(pausedGateway.started).toEqual([]);
+        expect(engine.board.getSession(sessionId)?.state).toBe(
+          phase === "reserved" ? "pending" : "error",
+        );
+        if (phase === "reserved")
+          expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+            phase: "reserved",
+            sendingBootId: null,
+            outcome: null,
+          });
+
+        const resumedGateway = new FakeWorkers();
+        engine = reopen({ ...one, engine }, db, resumedGateway, false, true);
+        await engine.recoverBoardDispatches();
+        await engine.idle();
+        expect(resumedGateway.started.map((request) => request.sessionId)).toEqual(
+          phase === "reserved" ? [sessionId] : [],
+        );
+        expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+          phase: "settled",
+          outcome: { status: phase === "reserved" ? "started" : "unknown" },
+        });
+      } finally {
+        closeFixture(engine);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("holds reservations across unconnected startups and drains on gateway readiness", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cow-board-ready-"));
