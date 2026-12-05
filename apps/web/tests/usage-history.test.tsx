@@ -376,3 +376,60 @@ it("preserves the same-scope error list when its cursor reset's first-page read 
     vi.useRealTimers();
   }
 });
+
+it("keeps prior rows visible but only pages after a fresh first page succeeds on re-entry", async () => {
+  const page = (period: UsagePeriod, message: string, nextCursor: string | null) => ({
+    ...period,
+    errors: [
+      {
+        ts: period.from,
+        source: "model" as const,
+        model: null,
+        provider: null,
+        code: "timeout",
+        message,
+      },
+    ],
+    nextCursor,
+  });
+  let rejectRefresh!: (reason: unknown) => void;
+  const refresh = new Promise<ReturnType<typeof page>>((_resolve, reject) => {
+    rejectRefresh = reject;
+  });
+  const api = {
+    usageHistory: vi.fn(async (period: UsagePeriod) => ({ ...period, truncated: false, rows: [] })),
+    usageErrors: vi.fn(async (period: UsagePeriod, _cursor?: string) =>
+      page(period, "Additional error", null),
+    ),
+  };
+  api.usageErrors
+    .mockImplementationOnce(async (period) => page(period, "Previous first page", "old-cursor"))
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementationOnce(() => refresh)
+    .mockImplementationOnce(async (period) => page(period, "Fresh first page", "fresh-cursor"));
+  render(<UsageHistory api={api} />);
+  expect(await screen.findByText("Previous first page")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Error source"), { target: { value: "repository_host" } });
+  fireEvent.change(screen.getByLabelText("Error source"), { target: { value: "" } });
+  expect(screen.getByText("Previous first page")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Load more errors" })).toBeNull();
+  expect(api.usageErrors).toHaveBeenCalledTimes(3);
+
+  await act(async () => rejectRefresh(new Error("Synthetic first-page failure.")));
+  expect(screen.getByText("Previous first page")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /loading more errors|Load more errors/ })).toBeNull();
+  expect(api.usageErrors.mock.calls.every(([, cursor]) => cursor === undefined)).toBe(true);
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry usage errors" }));
+  expect(await screen.findByText("Fresh first page")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Load more errors" }));
+  expect(await screen.findByText("Additional error")).toBeTruthy();
+  expect(screen.getByText("Fresh first page")).toBeTruthy();
+  expect(api.usageErrors.mock.calls.map(([, cursor]) => cursor)).toEqual([
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "fresh-cursor",
+  ]);
+});

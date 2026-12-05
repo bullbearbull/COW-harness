@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { type ApiClient, ApiError } from "../../api/client";
 import {
   type HistoricalUsageRow,
@@ -49,7 +49,7 @@ interface ErrorResults {
   api: UsageClient;
   period: UsagePeriod;
   source: UsageErrorSource | undefined;
-  reload: number;
+  entry: object;
   errors: UsageError[];
   cursor: string | null;
 }
@@ -85,6 +85,11 @@ export function UsageHistory({ api }: { api: UsageClient }) {
   const [moreState, setMoreState] = useState<"idle" | "loading" | "failed">("idle");
   const [invalid, setInvalid] = useState(false);
   const pageRequest = useRef<AbortController | null>(null);
+  // Matching rows may still be displayed after re-entry, but their old cursor cannot be reused.
+  const errorEntry = useMemo(
+    () => ({ api, period, source, reloadErrors }),
+    [api, period, source, reloadErrors],
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry re-reads totals without changing the selected period or reloading errors.
   useEffect(() => {
@@ -107,6 +112,7 @@ export function UsageHistory({ api }: { api: UsageClient }) {
     const abort = new AbortController();
     setErrorStatus("loading");
     setMoreState("idle");
+    const { api, period, source } = errorEntry;
     readWithDeadline(abort.signal, (signal) =>
       api.usageErrors(period, undefined, signal, source),
     ).then(
@@ -116,7 +122,7 @@ export function UsageHistory({ api }: { api: UsageClient }) {
           api,
           period,
           source,
-          reload: reloadErrors,
+          entry: errorEntry,
           errors: page.errors,
           cursor: page.nextCursor,
         });
@@ -131,7 +137,7 @@ export function UsageHistory({ api }: { api: UsageClient }) {
       pageRequest.current?.abort();
       pageRequest.current = null;
     };
-  }, [api, period, source, reloadErrors]);
+  }, [errorEntry]);
 
   function rangeChange(value: Preset) {
     setPreset(value);
@@ -165,10 +171,7 @@ export function UsageHistory({ api }: { api: UsageClient }) {
     if (
       unsupportedSource ||
       results?.cursor == null ||
-      results.api !== api ||
-      results.period !== period ||
-      results.source !== source ||
-      results.reload !== reloadErrors ||
+      results.entry !== errorEntry ||
       pageRequest.current !== null
     )
       return;
@@ -342,7 +345,7 @@ export function UsageHistory({ api }: { api: UsageClient }) {
                 </table>
               </div>
             )}
-            {results.cursor !== null && results.reload === reloadErrors && (
+            {results.cursor !== null && results.entry === errorEntry && (
               <button
                 type="button"
                 disabled={moreState === "loading"}
