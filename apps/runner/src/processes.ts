@@ -522,7 +522,13 @@ function traceDescendants(
   return descendants;
 }
 
-type FailedStart = { session: string; pid: number; start?: string; intent?: string };
+type FailedStart = {
+  session: string;
+  pid: number;
+  start?: string;
+  intent?: string;
+  bundle?: { cleanup: () => Promise<void> };
+};
 
 export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
@@ -659,8 +665,56 @@ export class ProcessTracker {
   }
 
   /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */
-  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number, intent?: string) {
-    this.fenceFailedStart(workspaceKey(worktree), { session, pid, ...(intent ? { intent } : {}) });
+  fenceUnverifiedBundleGroup(
+    worktree: string,
+    session: string,
+    pid: number,
+    intent?: string,
+    cleanup: () => Promise<void> = async () => {},
+  ) {
+    this.fenceFailedStart(workspaceKey(worktree), {
+      session,
+      pid,
+      ...(intent ? { intent } : {}),
+      bundle: { cleanup },
+    });
+  }
+
+  /** Startup may follow a crashed unpack whose only durable record is its start intent. */
+  async canTidyBundleStorage(): Promise<boolean> {
+    await this.ready;
+    return (
+      this.canConfirmRuntimeAbsence() &&
+      this.fencedWorkspaces.size === 0 &&
+      this.failedStarts.size === 0 &&
+      this.tracked.size === 0 &&
+      this.journal?.recoveredIntents().length === 0
+    );
+  }
+
+  private async failedStartState(failed: FailedStart): Promise<IdentityState> {
+    const observed = await this.observeGroup(failed.pid, failed.start);
+    if (
+      observed === "gone" ||
+      failed.bundle === undefined ||
+      process.platform !== "linux" ||
+      failed.pid <= 1 ||
+      failed.pid === process.pid ||
+      failed.pid === process.ppid
+    )
+      return observed;
+    // An unreaped zombie can make signal(0) succeed after every live group
+    // member has stopped. Require two complete snapshots; never signal here.
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const table = await this.inspection.table();
+        if ([...table.values()].some((p) => p.pgrp === failed.pid && stillRunning(p)))
+          return observed;
+      }
+      return "gone";
+    } catch {
+      return "unknown";
+    }
   }
 
   private fenceFailedStart(workspace: string, failed: FailedStart) {
@@ -674,7 +728,10 @@ export class ProcessTracker {
     if (starts === undefined) return;
     for (const failed of starts) {
       if (sessionId !== undefined && failed.session !== sessionId) continue;
-      if ((await this.observeGroup(failed.pid, failed.start)) !== "gone") continue;
+      if ((await this.failedStartState(failed)) !== "gone") continue;
+      // Keep the durable intent and live fence if storage cleanup fails; a
+      // later reconciliation can retry only after proving absence again.
+      await failed.bundle?.cleanup();
       await this.journal?.cancelIntent(failed.intent);
       if (failed.start !== undefined) {
         await this.journal?.remove(failed.session, { pid: failed.pid, start: failed.start });

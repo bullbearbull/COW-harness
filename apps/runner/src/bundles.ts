@@ -57,7 +57,11 @@ export type BundleUnpackOptions = {
   beginUnpack?: () => Promise<string | undefined> | undefined;
   settleUnpack?: (intent: string | undefined) => Promise<void>;
   unpackScope?: { session: string; workspace: string };
-  fenceUnverifiedGroup?: (pid: number, intent?: string) => void;
+  fenceUnverifiedGroup?: (
+    pid: number,
+    intent: string | undefined,
+    cleanup: () => Promise<void>,
+  ) => void;
 };
 
 class UnverifiedUnbundle extends RunnerError {
@@ -128,6 +132,18 @@ async function gitBundleNoOutput(
   // The caller holds the issue queue and admits only a stopped workspace.
   // Quarantine has its own pack directory, isolated from other imports.
   const before = isolatedGroup ? new Set(await temporaryPacks(packs)) : undefined;
+  const cleanupPacks = async () => {
+    if (before === undefined) return;
+    for (const name of await temporaryPacks(packs)) {
+      if (!before.has(name)) await rm(path.join(packs, name), { force: true });
+    }
+  };
+  const cleanupFencedBundle = async () => {
+    await cleanupPacks();
+    if (isPrivateBundleDirectory(path.basename(home))) {
+      await rm(home, { recursive: true, force: true });
+    }
+  };
   const intent = isolatedGroup ? await beginUnpack?.() : undefined;
   const child = (() => {
     try {
@@ -179,7 +195,7 @@ async function gitBundleNoOutput(
         delay(stopTimeoutMs, false, { signal: stop.signal }),
       ]).finally(() => stop.abort());
       if (!confirmed) {
-        fenceUnverifiedGroup?.(pid, intent);
+        fenceUnverifiedGroup?.(pid, intent, cleanupFencedBundle);
         throw new UnverifiedUnbundle();
       }
     } else if (code === expired && isolatedGroup) {
@@ -188,17 +204,11 @@ async function gitBundleNoOutput(
     try {
       if (isolatedGroup) await settleUnpack?.(intent);
     } catch {
-      if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent);
+      if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent, cleanupFencedBundle);
       throw new UnverifiedUnbundle();
     }
     if (code === expired) {
-      if (before !== undefined) {
-        await (async () => {
-          for (const name of await temporaryPacks(packs)) {
-            if (!before.has(name)) await rm(path.join(packs, name), { force: true });
-          }
-        })().catch(cleanupWarning);
-      }
+      await cleanupPacks().catch(cleanupWarning);
       throw isolatedGroup ? unbundleTimeout() : upstream();
     }
     if (failedToStart || code === null) throw upstream();
@@ -251,11 +261,13 @@ function git(cwd: string, home: string, program: string, ...args: string[]): Pro
         else if (
           args[0] === "bundle" &&
           args[1] === "list-heads" &&
-          error.code === 1 &&
           !error.killed &&
-          /(?:does not look like a v2 or v3 bundle file|unrecognized header:|unrecognized bundle hash algorithm:|unknown capability)/iu.test(
-            stderr,
-          )
+          ((error.code === 1 &&
+            /(?:does not look like a v2 or v3 bundle file|unrecognized header:|unrecognized bundle hash algorithm:|unknown capability)/iu.test(
+              stderr,
+            )) ||
+            (error.code === 128 &&
+              /(?:^|\n)(?:fatal: )?invalid filter-spec(?:[ :]|$)/iu.test(stderr)))
         )
           reject(invalid());
         else reject(upstream());
@@ -614,6 +626,7 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
 }
 
 const bundlePrefix = ".runner-bundle-";
+const isPrivateBundleDirectory = (name: string) => /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(name);
 const cleanupWarning = () =>
   console.warn("The runner could not remove temporary Git bundle storage.");
 
@@ -622,7 +635,7 @@ export async function tidyBundles(root: string): Promise<void> {
     const folders = await readdir(root, { withFileTypes: true });
     await Promise.all(
       folders
-        .filter((dir) => dir.isDirectory() && /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(dir.name))
+        .filter((dir) => dir.isDirectory() && isPrivateBundleDirectory(dir.name))
         .map((dir) =>
           rm(path.join(root, dir.name), { recursive: true, force: true }).catch(cleanupWarning),
         ),

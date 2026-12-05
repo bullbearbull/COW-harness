@@ -84,7 +84,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-async function fixture(fresh = false) {
+async function fixture(fresh = false, groupExists?: (pid: number) => boolean) {
   const { root } = await temp({ freshRoot: fresh });
   const session = "ses_fixture";
   const generation = "87654321-4321-4321-8765-876543218765";
@@ -118,10 +118,12 @@ async function fixture(fresh = false) {
   let verifyMarker = false;
   let cwdUnreadable = false;
   let envUnreadable = false;
+  let tableUnreadable = false;
   let afterEnvironment: (() => void) | undefined;
   let afterSnapshot: (() => void) | undefined;
   const inspection = {
     table: async () => {
+      if (tableUnreadable) throw Object.assign(new Error("fixture"), { code: "EACCES" });
       const table = new Map(
         [live, survivingMember, secondLeader].flatMap((item) =>
           item ? [[item.pid, item] as const] : [],
@@ -163,6 +165,7 @@ async function fixture(fresh = false) {
   };
   const operations = {
     signal: deliver,
+    ...(groupExists ? { groupExists } : {}),
     readIdentity: (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
       return [live, survivingMember, secondLeader].find((candidate) => candidate?.pid === pid);
@@ -223,6 +226,15 @@ async function fixture(fresh = false) {
     },
     exitOnMarker() {
       exitOnMarker = true;
+    },
+    reapMember() {
+      survivingMember = undefined;
+    },
+    zombie() {
+      if (live) live = { ...live, state: "Z" };
+    },
+    unreadableSnapshot(value: boolean) {
+      tableUnreadable = value;
     },
     vanished() {
       live = undefined;
@@ -1248,5 +1260,86 @@ it.runIf(process.platform === "linux")(
     const restarted = f.open();
     await restarted.restore(() => "gone");
     expect(restarted.recoveredIntents()).toEqual([]);
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "releases zombie-only bundle fences after complete inspection but not live or unreadable groups",
+  async () => {
+    const groupExists = vi.fn(() => true);
+    const f = await fixture(true, groupExists);
+    const tracker = f.tracker();
+    await tracker.ready;
+    const cleanup = vi.fn(async () => {});
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    tracker.fenceUnverifiedBundleGroup(f.workspace, f.session, 1297023, intent, cleanup);
+    f.zombie();
+    f.leaveMember();
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
+      /could not be verified/,
+    );
+    expect(cleanup).not.toHaveBeenCalled();
+    f.reapMember();
+    f.unreadableSnapshot(true);
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
+      /could not be verified/,
+    );
+    expect(cleanup).not.toHaveBeenCalled();
+    // A zombie still answers signal 0; a complete process snapshot distinguishes it.
+    f.unreadableSnapshot(false);
+    cleanup.mockRejectedValueOnce(new Error("Fixture cleanup failure"));
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
+      /cleanup failure/,
+    );
+    const saved = JSON.parse(await readFile(f.journal, "utf8"));
+    expect(saved.intents).toEqual([expect.objectContaining({ id: intent })]);
+    await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(groupExists).toHaveBeenCalledWith(1297023);
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "retains bundle storage and the workspace fence across restart until offline absence is proven",
+  async () => {
+    const f = await fixture(true);
+    const before = f.tracker();
+    await before.ready;
+    const active = await before.beginCommand(f.session, f.workspace, null);
+    expect(active).toEqual(expect.any(String));
+    await expect(before.canTidyBundleStorage()).resolves.toBe(false);
+    const dir = path.join(f.root, ".runner-bundle-fixt01");
+    await mkdir(dir);
+    const file = path.join(dir, "transfer.bundle");
+    await writeFile(file, "fixture");
+    const callStartup = async (tracker: ProcessTracker) => {
+      const workspaces = new Workspaces({ root: f.root });
+      const original = workspaces.withBundleStorage.bind(workspaces);
+      let started: Promise<unknown> | undefined;
+      vi.spyOn(workspaces, "withBundleStorage").mockImplementation((run) => {
+        const result = original(run);
+        started = result;
+        return result;
+      });
+      createRunnerHandler({ workspaces, tracker, token: "synthetic-fixture-token" });
+      if (started === undefined) throw new Error("Missing startup sweep.");
+      await started;
+    };
+    const restarted = f.tracker();
+    await callStartup(restarted);
+    await expect(readFile(file, "utf8")).resolves.toBe("fixture");
+    await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toThrow(
+      /could not be verified/,
+    );
+    const journal = f.open();
+    await journal.restore(() => "gone");
+    expect(journal.recoveredIntents()).toEqual([expect.objectContaining({ id: active })]);
+    await expect(journal.recoverCoverage(true, async () => false)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await journal.recoverCoverage(true, async () => true);
+    await callStartup(f.tracker());
+    await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   },
 );

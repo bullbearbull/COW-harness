@@ -214,7 +214,11 @@ export function createRunnerHandler({
   scheduleBundleExportDeadline = scheduleExportDeadline,
   bundleUnpackDeadlines,
 }: RunnerHandlerOptions): RequestListener {
-  const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
+  const bundleStorageReady = workspaces.withBundleStorage(async (root) => {
+    // A restored start intent can own an upload even though its PID was
+    // never registered. Do not sweep those directories on boot.
+    if (await tracker.canTidyBundleStorage()) await tidyBundles(root);
+  });
   const admittedBundles = { import: 0, export: 0 };
   const expectedToken = digest(token);
   const readDigest = readToken ? digest(readToken) : undefined;
@@ -232,8 +236,8 @@ export function createRunnerHandler({
     beginUnpack: () => tracker.beginCommand(session, work, generation ?? null),
     settleUnpack: (intent: string | undefined) => tracker.cancelCommandStart(intent),
     unpackScope: { session, workspace: work },
-    fenceUnverifiedGroup: (pid: number, intent?: string) =>
-      tracker.fenceUnverifiedBundleGroup(work, session, pid, intent),
+    fenceUnverifiedGroup: (pid: number, intent: string | undefined, cleanup: () => Promise<void>) =>
+      tracker.fenceUnverifiedBundleGroup(work, session, pid, intent, cleanup),
   });
 
   function trackCommand(issueId: string, closed: Promise<void>) {

@@ -838,9 +838,9 @@ exec git "$@"
   },
 );
 
-it.runIf(process.platform === "linux")(
-  "releases a bounded unknown import but fences its workspace until verification",
-  async () => {
+it.runIf(process.platform === "linux").each(["deadline", "signal"])(
+  "preserves an unknown %s import and removes temporary storage only after verification",
+  async (exit) => {
     const { ws, issueId, branch, repo, first, second } = await makeFixture();
     const root = path.resolve(repo, "../../..");
     const origin = path.join(root, "origin");
@@ -853,7 +853,7 @@ case " $* " in
   *" bundle unbundle "*)
     mkdir -p objects/pack
     touch objects/pack/tmp_pack_new123
-    sleep 20
+    ${exit === "signal" ? "kill -TERM $$" : "sleep 20"}
     exit $?
     ;;
 esac
@@ -881,7 +881,10 @@ exec git "$@"
     const realKill = process.kill.bind(process);
     let timedOutGroup: number | undefined;
     const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
-      if (pid < 0 && signal === "SIGKILL") {
+      if (
+        pid < 0 &&
+        (signal === "SIGKILL" || (exit === "signal" && signal === 0 && timedOutGroup === undefined))
+      ) {
         timedOutGroup = pid;
         failedCleanup.procUnavailable = true;
       }
@@ -920,6 +923,9 @@ exec git "$@"
       ).toThrow("could not be verified");
       failedCleanup.procUnavailable = false;
       await expect(client.reset(issueId, first)).resolves.toBeDefined();
+      expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
+        [],
+      );
     } finally {
       kill.mockRestore();
       failedCleanup.procUnavailable = false;
@@ -1331,4 +1337,29 @@ it("does not classify an absent worktree as absence of a previously completed pr
   expect(await ws.preparationState({ issueId, sessionId })).toBe("present");
   expect(await ws.remove(issueId, prepared.generation, sessionId)).toBe("checked");
   expect(await ws.preparationState(scope)).toBe("absent");
+});
+
+it("classifies Git's precise invalid v3 filter diagnostic as invalid input", async () => {
+  const { ws, issueId, branch, repo, first, second } = await makeFixture();
+  const sessionId = "ses_fixture";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const root = path.resolve(repo, "../../..");
+  await expect(
+    privateBundle(root, async (dir, file) => {
+      await writeFile(
+        file,
+        `# v3 git bundle\n@object-format=sha1\n@filter=fixture-invalid\n${second} refs/heads/${branch}\n\n`,
+      );
+      return workspaceBundle(
+        ws,
+        { issueId, sessionId, generation, branch, base: first, head: second },
+        dir,
+        file,
+        "import",
+      );
+    }),
+  ).rejects.toMatchObject({
+    error: { code: "invalid_input", message: "The Git bundle is invalid." },
+  });
+  expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
 });

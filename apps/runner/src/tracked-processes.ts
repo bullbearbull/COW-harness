@@ -398,7 +398,11 @@ export class TrackedProcessJournal {
    * prevent admission for the whole operation. Preserve the old journal.
    */
   async recoverCoverage(confirmed: boolean, verifyEmptyNamespace: () => Promise<boolean>) {
-    if (!confirmed || this.canConfirmRuntimeAbsence() || !(await verifyEmptyNamespace()))
+    if (
+      !confirmed ||
+      (this.canConfirmRuntimeAbsence() && this.intents.size === 0) ||
+      !(await verifyEmptyNamespace())
+    )
       throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
     this.recoveryBlocked = true;
     const syncDirectory = async () => {
