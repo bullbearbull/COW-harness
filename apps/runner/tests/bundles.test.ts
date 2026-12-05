@@ -1478,6 +1478,56 @@ it("prices only the paths with effective checkout attributes, not comment text",
   });
 });
 
+it.runIf(process.platform !== "win32")(
+  "returns the completed seed generation even when previous checkpoint listing fails",
+  async () => {
+    const { ws, repo, branch, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const wrapper = path.join(root, "git-fixture-checkpoint-list");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" for-each-ref --format=%(objectname) %(refname) refs/cow/checkpoint/ "*) exit 2 ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "update-ref", "refs/cow/seed", second);
+    const seed = path.join(root, "completed-receipt-fixture.bundle");
+    git(origin, "bundle", "create", seed, "refs/cow/seed");
+    const issueId = "iss_CompletedReceipt";
+    const sessionId = "ses_CompletedReceipt";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await privateBundle(root, async (dir, file) => {
+        await writeFile(file, await readFile(seed));
+        return prepareWorkspaceBundle(
+          ws,
+          { issueId, sessionId, branch, head: second },
+          dir,
+          file,
+          wrapper,
+        );
+      });
+      expect(result).toMatchObject({ head: second, created: true, generation: expect.any(String) });
+      await expect(ws.statusWithGeneration(issueId)).resolves.toMatchObject({
+        head: second,
+        sessionId,
+        generation: result.generation,
+        prepareComplete: true,
+      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "The runner could not retire previous checkout checkpoint refs.",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  },
+);
+
 it("reserves checkout capacity after writing the destination pack for a new seed and an update", async () => {
   const { ws, repo: fixtureRepo, branch, first, second } = await makeFixture();
   const root = path.resolve(fixtureRepo, "../../..");

@@ -33,8 +33,10 @@ import {
   CANCEL_PREPARATION,
   GUARDED_PREPARE,
   GUARDED_REMOVE,
+  INSPECT_INTERRUPTED_PREPARATION,
   isRunnerSessionId,
   PREPARATION_STATUS,
+  SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
   validateGeneration,
 } from "./generation.js";
@@ -93,7 +95,9 @@ const paths = new Set([
   "/v1/workspaces/remove",
   GUARDED_REMOVE,
   CANCEL_PREPARATION,
+  INSPECT_INTERRUPTED_PREPARATION,
   PREPARATION_STATUS,
+  SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
   "/v1/sessions/stop",
 ]);
@@ -247,6 +251,11 @@ export function createRunnerHandler({
     fenceUnverifiedGroup: (pid: number, intent: string | undefined, cleanup: () => Promise<void>) =>
       tracker.fenceUnverifiedBundleGroup(work, session, pid, intent, cleanup),
   });
+
+  async function requireUnsealedPreparation(issueId: string, session: string) {
+    if (await workspaces.isPreparationSealed(issueId, session))
+      throw new RunnerError("conflict", "The preparation session was already retired.");
+  }
 
   function trackCommand(issueId: string, closed: Promise<void>) {
     runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
@@ -468,13 +477,71 @@ export function createRunnerHandler({
         return queue(issueId, async () => {
           await tracker.requireReconciledWorkspace(work);
           tracker.requireWorkspaceAdmission(work);
+          await requireUnsealedPreparation(issueId, session);
           return workspaces.prepareBranch({ issueId, sessionId: session, branch, start });
         });
       }
-      case "/v1/workspaces/status":
+      case "/v1/workspaces/status": {
+        if (data.attestIndex !== undefined && typeof data.attestIndex !== "boolean")
+          return invalid();
+        const includeIgnored = data.includeIgnored === true;
+        const attestIndex = data.attestIndex === undefined ? includeIgnored : data.attestIndex;
         return queue(issueId, () =>
-          workspaces.statusWithGeneration(issueId, data.includeIgnored === true),
+          workspaces.statusWithGeneration(issueId, includeIgnored, attestIndex),
         );
+      }
+      case INSPECT_INTERRUPTED_PREPARATION:
+      case SEAL_INTERRUPTED_PREPARATION: {
+        const session = sessionId(data.sessionId);
+        const generation = optionalString(data.generation);
+        if (generation !== undefined) validateGeneration(generation);
+        return queue(issueId, async () => {
+          const current = await workspaces.inspectInterruptedPreparation(issueId, session);
+          if (path === INSPECT_INTERRUPTED_PREPARATION) {
+            if (generation !== undefined) return invalid();
+            return current;
+          }
+          requireNotRemoving(issueId);
+          const refused = () =>
+            new RunnerError("conflict", "The interrupted preparation could not be retired.");
+          if (
+            current.state === "complete" ||
+            current.state === "unknown" ||
+            runningChildren.has(issueId)
+          )
+            throw refused();
+          if (current.state === "pending" && current.generation !== generation) throw refused();
+          if (
+            current.state === "absent" &&
+            generation !== undefined &&
+            !(await workspaces.isPreparationSealed(issueId, session, generation))
+          )
+            throw refused();
+
+          // A directory check alone is not termination evidence. No new
+          // process signal or process-table scan is used beyond the existing
+          // scoped termination and workspace reconciliation checks.
+          await tracker.requirePreparationTermination(session, work, generation);
+          const directoryAbsent = await workspaces.isPreparationDirectoryAbsent(issueId);
+          if (current.state === "pending" && !directoryAbsent)
+            await tracker.requireIdleWorkspaceForCancellation(work);
+          // Record intake closure before destructive cleanup; a retry after
+          // either a lost response or an orphan marker still has exact scope.
+          await workspaces.sealPreparation(issueId, session, generation);
+          if (current.state === "pending") {
+            const scope = { issueId, sessionId: session, generation: current.generation };
+            if (directoryAbsent) {
+              if (!(await workspaces.recoverRemovedPreparation(scope))) throw refused();
+            } else {
+              invalidatePendingTools(issueId);
+              await workspaces.remove(issueId, current.generation, session);
+            }
+          }
+          if ((await workspaces.inspectInterruptedPreparation(issueId, session)).state !== "absent")
+            throw refused();
+          return { state: "sealed" };
+        });
+      }
       case CANCEL_PREPARATION:
       case PREPARATION_STATUS:
       case TERMINATION_STATUS: {
@@ -703,6 +770,7 @@ export function createRunnerHandler({
         if (generation !== undefined) validateGeneration(generation);
         const work = workspaces.worktreePath(issueId);
         requireNotRemoving(issueId);
+        if (!checkpoint) await requireUnsealedPreparation(issueId, session);
         if (admittedBundles.import >= 2)
           throw new RunnerError("limit", "The runner already has two Git bundle imports admitted.");
         admittedBundles.import++;
@@ -727,6 +795,20 @@ export function createRunnerHandler({
                 if (runningChildren.has(issueId))
                   throw new RunnerError("conflict", "A workspace command is still running.");
                 await tracker.requireIdleWorkspaceForCancellation(work);
+                // A removal can be requested while the workspace idle check awaits I/O.
+                if (upload.removalRequested)
+                  throw new RunnerError(
+                    "conflict",
+                    "Workspace removal was requested during upload.",
+                  );
+                requireNotRemoving(issueId);
+                if (!checkpoint) await requireUnsealedPreparation(issueId, session);
+                if (upload.removalRequested)
+                  throw new RunnerError(
+                    "conflict",
+                    "Workspace removal was requested during upload.",
+                  );
+                requireNotRemoving(issueId);
                 if (generation !== undefined && reference !== undefined && slot !== undefined) {
                   await importWorkspaceCheckpoint(
                     workspaces,

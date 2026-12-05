@@ -1,7 +1,18 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+} from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
@@ -49,6 +60,17 @@ interface GenerationRecord {
 interface StoredGeneration {
   record: GenerationRecord;
   source: "state" | "legacy";
+}
+
+export type InterruptedPreparation =
+  | { state: "absent" | "complete" | "unknown" }
+  | { state: "pending"; generation: string };
+
+interface PreparationSeal {
+  version: 1;
+  issueId: string;
+  sessionId: string;
+  generation: string | null;
 }
 
 interface ExistingWorkspaceStatus extends WorktreeStatus {
@@ -396,13 +418,19 @@ export class Workspaces {
     return path.join(this.issuePath(issueId), "home");
   }
 
-  private async checkedIssue(issueId: string, create = false) {
+  private async checkedIssue(
+    issueId: string,
+    create = false,
+    issueCreated?: (identity: string | undefined) => void,
+  ) {
     const target = this.issuePath(issueId);
     for (const entry of [this.root, path.join(this.root, "issues"), target]) {
       if (!(await exists(entry))) {
         if (!create) return false;
         try {
           await mkdir(entry, { recursive: entry === this.root });
+          if (entry === target && issueCreated !== undefined)
+            issueCreated(await directoryIdentity(entry));
         } catch (error) {
           if (errorCode(error) !== "EEXIST") throw error;
         }
@@ -571,6 +599,17 @@ export class Workspaces {
     }
   }
 
+  async requireFreshPreparation(issueId: string, sessionId: string) {
+    const stored = await this.readGeneration(issueId).catch(() => {
+      throw new RunnerError("upstream", "The workspace generation could not be saved.");
+    });
+    // External pending records survive directory loss and cannot be replaced.
+    if (stored?.record.prepareComplete === false)
+      throw new RunnerError("conflict", "The previous workspace preparation must be reconciled.");
+    if (await this.isPreparationSealed(issueId, sessionId))
+      throw new RunnerError("conflict", "The workspace preparation's session is sealed.");
+  }
+
   private async beginGeneration(issueId: string, sessionId: string): Promise<GenerationRecord> {
     const issueIdentity = await directoryIdentity(this.issuePath(issueId));
     if (issueIdentity === undefined) throw staleGeneration();
@@ -658,6 +697,173 @@ export class Workspaces {
     }
   }
 
+  /** Read-only, queue-scoped reconciliation evidence; never reveal another session's generation. */
+  async inspectInterruptedPreparation(
+    issueId: string,
+    sessionId: string,
+  ): Promise<InterruptedPreparation> {
+    this.issuePath(issueId);
+    if (!isRunnerSessionId(sessionId))
+      throw new RunnerError("invalid_input", "The session ID is invalid.");
+    try {
+      const issueExists = await this.checkedIssue(issueId);
+      const stored = await this.readGeneration(issueId);
+      if (stored === undefined) {
+        const worktree = issueExists && (await directoryIdentity(this.worktreePath(issueId)));
+        return { state: worktree ? "unknown" : "absent" };
+      }
+      const { record, source } = stored;
+      if (
+        source !== "state" ||
+        record.issueIdentity === undefined ||
+        record.sessionId === undefined ||
+        record.prepareComplete === undefined ||
+        (issueExists && !(await this.matchesGenerationDirectory(issueId, stored)))
+      )
+        return { state: "unknown" };
+      if (record.sessionId !== sessionId) return { state: "absent" };
+      return record.prepareComplete
+        ? { state: "complete" }
+        : { state: "pending", generation: record.generation };
+    } catch {
+      return { state: "unknown" };
+    }
+  }
+
+  private async preparationSealPath(issueId: string, sessionId: string, create = false) {
+    if (!isRunnerSessionId(sessionId))
+      throw new RunnerError("invalid_input", "The session ID is invalid.");
+    const state = await this.generationStatePath(issueId, create);
+    return state === undefined
+      ? undefined
+      : path.join(path.dirname(state), `${issueId}.${sessionId}.sealed.json`);
+  }
+
+  private async readPreparationSeal(
+    issueId: string,
+    sessionId: string,
+  ): Promise<PreparationSeal | undefined> {
+    try {
+      const target = await this.preparationSealPath(issueId, sessionId);
+      if (target === undefined) return undefined;
+      const fd = await open(
+        target,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const info = await fd.stat();
+        const uid = process.geteuid?.();
+        if (
+          !info.isFile() ||
+          info.size <= 0 ||
+          info.size > MAX_GENERATION_BYTES ||
+          (info.mode & 0o077) !== 0 ||
+          (uid !== undefined && info.uid !== uid)
+        )
+          throw new Error("Invalid preparation seal file.");
+        const buffer = Buffer.alloc(MAX_GENERATION_BYTES + 1);
+        const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
+        if (bytesRead !== info.size) throw new Error("Preparation seal changed while reading.");
+        const raw = buffer.subarray(0, bytesRead).toString("utf8");
+        const value: unknown = JSON.parse(raw);
+        if (
+          !raw.endsWith("\n") ||
+          value === null ||
+          typeof value !== "object" ||
+          Object.keys(value).length !== 4 ||
+          !("version" in value) ||
+          value.version !== 1 ||
+          !("issueId" in value) ||
+          value.issueId !== issueId ||
+          !("sessionId" in value) ||
+          value.sessionId !== sessionId ||
+          !("generation" in value) ||
+          (value.generation !== null && !isGeneration(value.generation))
+        )
+          throw new Error("Invalid preparation seal.");
+        return { version: 1, issueId, sessionId, generation: value.generation };
+      } finally {
+        await fd.close();
+      }
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return undefined;
+      if (error instanceof RunnerError && error.error.code === "invalid_input") throw error;
+      throw new RunnerError("conflict", "The preparation seal could not be verified.");
+    }
+  }
+
+  async isPreparationSealed(issueId: string, sessionId: string, generation?: string) {
+    if (generation !== undefined) validateGeneration(generation);
+    const seal = await this.readPreparationSeal(issueId, sessionId);
+    return seal !== undefined && (generation === undefined || seal.generation === generation);
+  }
+
+  async isUnstartedPreparationSealed(issueId: string, sessionId: string) {
+    return (await this.readPreparationSeal(issueId, sessionId))?.generation === null;
+  }
+
+  private async syncPreparationSealDirectory(target: string) {
+    if (process.platform === "win32") return;
+    const directory = await open(
+      path.dirname(target),
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+
+  /** Caller has verified process absence and serializes all issue admissions. */
+  async sealPreparation(issueId: string, sessionId: string, generation?: string): Promise<void> {
+    if (generation !== undefined) validateGeneration(generation);
+    const target = await this.preparationSealPath(issueId, sessionId, true);
+    if (target === undefined)
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
+    const expected = generation ?? null;
+    const existing = await this.readPreparationSeal(issueId, sessionId);
+    if (existing !== undefined) {
+      if (existing.generation !== expected) throw staleGeneration();
+      await this.syncPreparationSealDirectory(target);
+      return;
+    }
+    const observed = await this.inspectInterruptedPreparation(issueId, sessionId);
+    if (
+      generation === undefined
+        ? observed.state !== "absent"
+        : observed.state !== "pending" || observed.generation !== generation
+    )
+      throw staleGeneration();
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    let created = false;
+    try {
+      const fd = await open(temporary, "wx", 0o600);
+      created = true;
+      try {
+        const seal: PreparationSeal = { version: 1, issueId, sessionId, generation: expected };
+        await fd.writeFile(`${JSON.stringify(seal)}\n`);
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+      // Atomically publish without overwriting a concurrent or older seal.
+      try {
+        await link(temporary, target);
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        if ((await this.readPreparationSeal(issueId, sessionId))?.generation !== expected)
+          throw staleGeneration();
+      }
+      await this.syncPreparationSealDirectory(target);
+    } catch (error) {
+      if (error instanceof RunnerError) throw error;
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
+    } finally {
+      if (created) await rm(temporary, { force: true }).catch(() => {});
+    }
+  }
+
   private isOrphanedPreparation(stored: StoredGeneration, generation: string, sessionId: string) {
     const { record, source } = stored;
     return (
@@ -707,9 +913,29 @@ export class Workspaces {
   async beginBundlePreparation(issueId: string, sessionId: string): Promise<string> {
     if (!isRunnerSessionId(sessionId))
       throw new RunnerError("invalid_input", "The session ID is invalid.");
-    await this.checkedIssue(issueId, true);
+    await this.requireFreshPreparation(issueId, sessionId);
+    let createdIdentity: string | undefined;
+    await this.checkedIssue(issueId, true, (identity) => {
+      createdIdentity = identity;
+    });
     if (await directoryIdentity(this.worktreePath(issueId))) throw staleGeneration();
-    return (await this.beginGeneration(issueId, sessionId)).generation;
+    try {
+      return (await this.beginGeneration(issueId, sessionId)).generation;
+    } catch (error) {
+      const target = this.issuePath(issueId);
+      if (createdIdentity !== undefined) {
+        try {
+          if (
+            (await directoryIdentity(target)) === createdIdentity &&
+            (await this.readGeneration(issueId)) === undefined
+          )
+            await rmdir(target); // Never remove files or a predecessor's directory.
+        } catch {
+          // Keep the safe original error. A published pending generation remains recoverable.
+        }
+      }
+      throw error;
+    }
   }
 
   async prepareBranch(
@@ -720,6 +946,8 @@ export class Workspaces {
     if (!isRunnerSessionId(sessionId))
       throw new RunnerError("invalid_input", "The session ID is invalid.");
     validateBranch(branch);
+    if (pending === undefined) await this.requireFreshPreparation(issueId, sessionId);
+    else if (await this.isPreparationSealed(issueId, sessionId)) throw staleGeneration();
     await this.requireCommit(
       issueId,
       start,
@@ -774,8 +1002,12 @@ export class Workspaces {
     return { path: work, head: start, created: true, generation: record.generation };
   }
 
-  async status(issueId: string, includeIgnored = false): Promise<WorktreeStatus> {
-    return this.readWorktreeStatus(issueId, includeIgnored, includeIgnored);
+  async status(
+    issueId: string,
+    includeIgnored = false,
+    attestIndex = includeIgnored,
+  ): Promise<WorktreeStatus> {
+    return this.readWorktreeStatus(issueId, includeIgnored, attestIndex);
   }
 
   private async readWorktreeStatus(
@@ -898,12 +1130,18 @@ export class Workspaces {
     return stored.record.generation;
   }
 
-  async statusWithGeneration(issueId: string, includeIgnored = false): Promise<WorkspaceStatus> {
+  async statusWithGeneration(
+    issueId: string,
+    includeIgnored = false,
+    attestIndex = includeIgnored,
+  ): Promise<WorkspaceStatus> {
     // Preserve checked parent directories and do not run Git when there is no worktree.
     const worktreeMissing =
       (await this.checkedIssue(issueId)) &&
       (await directoryIdentity(this.worktreePath(issueId))) === undefined;
-    const status = worktreeMissing ? undefined : await this.status(issueId, includeIgnored);
+    const status = worktreeMissing
+      ? undefined
+      : await this.status(issueId, includeIgnored, attestIndex);
     const stored = await this.readGeneration(issueId).catch((error: unknown) => {
       if (error instanceof RunnerError && error.error.code === "conflict") return undefined;
       throw error;
@@ -1061,8 +1299,8 @@ export class Workspaces {
       }
     }
     await rm(target, { force: true, recursive: true });
-    // The workspace is gone. A leftover state record is harmless and a
-    // subsequent prepare will always write a fresh fence.
+    // A leftover pending record must be reconciled by its exact owner before
+    // any future preparation can replace it.
     await this.discardGeneration(issueId).catch(() => {});
     return generation === undefined ? "unguarded" : "checked";
   }

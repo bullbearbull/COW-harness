@@ -1,4 +1,4 @@
-import type { FinalizationWorkspace } from "./finalization-ports.js";
+import type { FinalizationWorkspace, PreparationRecovery } from "./finalization-ports.js";
 import type { WorkerWorkspace } from "./workspace.js";
 
 /** Refuse new runner operations immediately when the Engine releases ownership. */
@@ -40,9 +40,11 @@ export function fenceFinalizationWorkspace(
     ...(workspace.recoverInterruptedPreparation === undefined
       ? {}
       : {
-          recoverInterruptedPreparation: (sessionId: string) =>
+          recoverInterruptedPreparation: (sessionId: string, recovery: PreparationRecovery) =>
             run(
-              () => workspace.recoverInterruptedPreparation?.(sessionId) ?? Promise.resolve(false),
+              () =>
+                workspace.recoverInterruptedPreparation?.(sessionId, recovery) ??
+                Promise.resolve(false),
             ),
         }),
     running: (...args) => run(() => workspace.running(...args)),

@@ -1066,7 +1066,7 @@ export class ProcessTracker {
     }
   }
 
-  async requirePreparationTermination(session: string, worktree: string, generation: string) {
+  async requirePreparationTermination(session: string, worktree: string, generation?: string) {
     const result = await this.terminationResult(session, worktree, generation);
     if (result.state === "gone") return;
     if (result.reason === "absence_unverified") throw bundleAbsenceUnverified();

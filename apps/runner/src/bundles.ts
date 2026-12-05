@@ -957,6 +957,7 @@ export async function prepareWorkspaceBundle(
 ) {
   const { issueId, branch, head } = input;
   validateBranch(branch);
+  await workspaces.requireFreshPreparation(issueId, input.sessionId);
   const { format, quarantine } = await verifySeedBundle(head, dir, file, program, unbundleOptions);
   const footprint = await checkoutFootprint(quarantine, dir, program, null, head);
   let release: (() => void) | undefined;
@@ -998,34 +999,40 @@ export async function prepareWorkspaceBundle(
       { issueId, sessionId: input.sessionId, branch, start: head },
       pending,
     );
-    const refs = await git(
-      workspaces.repoPath(issueId),
-      dir,
-      program,
-      "for-each-ref",
-      "--format=%(objectname) %(refname)",
-      "refs/cow/checkpoint/",
-    );
-    for (const row of refs.split("\n").filter(Boolean)) {
-      const [sha, ref] = row.split(" ");
-      if (
-        sha === undefined ||
-        ref === undefined ||
-        !/^refs\/cow\/checkpoint\/ses_[0-9A-Za-z]{1,64}\/(?:[0-9]|[12][0-9]|3[01])$/u.test(ref) ||
-        ref.startsWith(`refs/cow/checkpoint/${input.sessionId}/`)
-      )
-        continue;
-      await workspaces.requireBundleOwner(issueId, prepared.generation, input.sessionId);
-      await git(
+    try {
+      const refs = await git(
         workspaces.repoPath(issueId),
         dir,
         program,
-        "update-ref",
-        "--no-deref",
-        "-d",
-        ref,
-        sha,
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/cow/checkpoint/",
       );
+      for (const row of refs.split("\n").filter(Boolean)) {
+        const [sha, ref] = row.split(" ");
+        if (
+          sha === undefined ||
+          ref === undefined ||
+          !/^refs\/cow\/checkpoint\/ses_[0-9A-Za-z]{1,64}\/(?:[0-9]|[12][0-9]|3[01])$/u.test(ref) ||
+          ref.startsWith(`refs/cow/checkpoint/${input.sessionId}/`)
+        )
+          continue;
+        await workspaces.requireBundleOwner(issueId, prepared.generation, input.sessionId);
+        await git(
+          workspaces.repoPath(issueId),
+          dir,
+          program,
+          "update-ref",
+          "--no-deref",
+          "-d",
+          ref,
+          sha,
+        );
+      }
+    } catch {
+      // A fully prepared generation must still get its receipt. Stale refs
+      // can be handled separately without hiding the completed workspace.
+      console.warn("The runner could not retire previous checkout checkpoint refs.");
     }
     return prepared;
   } finally {

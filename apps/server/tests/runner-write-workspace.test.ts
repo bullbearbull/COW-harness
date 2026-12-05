@@ -351,6 +351,7 @@ function adapterFixture() {
     branch: issue.branch,
     generation,
     clean: true,
+    changed: [],
     prepareComplete: true,
   }));
   const client = {
@@ -360,6 +361,12 @@ function adapterFixture() {
     preparationStatus: vi.fn(async () => ({ state: "present" })),
     stopAll: vi.fn(async () => ({ stopped: 0 })),
     cancelPreparation: vi.fn(async () => ({})),
+    inspectInterruptedPreparation: vi.fn<RunnerClient["inspectInterruptedPreparation"]>(
+      async () => ({ state: "complete" }),
+    ),
+    sealInterruptedPreparation: vi.fn<RunnerClient["sealInterruptedPreparation"]>(async () => ({
+      state: "sealed",
+    })),
     terminationStatus: vi.fn(async () => ({ state: "gone" })),
   };
   const repo = new FakeRepo();
@@ -523,30 +530,96 @@ it("leaves a completed preparation with a missing worktree locked", async () => 
   await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
     error: { code: "conflict" },
   });
-  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(false);
+  await expect(
+    f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration: vi.fn() }),
+  ).resolves.toBe(false);
+  expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
   await expect(f.adapter.preparationAbsent(f.session.id)).resolves.toBe(false);
   expect(f.client.cancelPreparation).not.toHaveBeenCalled();
 });
 
-it("recovers an exact pending preparation after losing engine memory", async () => {
+it("seals only the exact journaled generation across a failed pending recovery", async () => {
   const f = adapterFixture();
-  f.client.status.mockResolvedValue({
-    ...(await f.client.status()),
-    prepareComplete: false,
-    worktreeMissing: true,
-  } as Awaited<ReturnType<typeof f.client.status>>);
-  f.client.cancelPreparation.mockImplementation(async () => {
-    f.client.status.mockRejectedValue(new RunnerError("not_found", "The fixture was removed."));
-    f.client.preparationStatus.mockResolvedValue({ state: "absent" });
-    return {};
-  });
-  await expect(f.adapter.recoverInterruptedPreparation(f.session.id)).resolves.toBe(true);
-  expect(f.client.cancelPreparation).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      sessionId: f.session.id,
-      generation: expect.any(String),
-    }),
+  const generation = (await f.client.status()).generation;
+  f.client.inspectInterruptedPreparation.mockResolvedValueOnce({ state: "pending", generation });
+  f.client.sealInterruptedPreparation.mockRejectedValueOnce(
+    new RunnerError("upstream", "Seal response lost."),
   );
+  const recordGeneration = vi.fn();
+  await expect(
+    f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration }),
+  ).rejects.toMatchObject({ error: { code: "upstream" } });
+  expect(recordGeneration).toHaveBeenCalledExactlyOnceWith(generation);
+  expect(recordGeneration.mock.invocationCallOrder[0]).toBeLessThan(
+    f.client.sealInterruptedPreparation.mock.invocationCallOrder[0] ?? 0,
+  );
+
+  // No fresh inspection may switch to another generation, even on a retry.
+  await expect(
+    f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration, generation }),
+  ).resolves.toBe(true);
+  expect(f.client.inspectInterruptedPreparation).toHaveBeenCalledExactlyOnceWith({
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+  });
+  expect(f.client.sealInterruptedPreparation.mock.calls).toEqual(
+    [1, 2].map(() => [{ issueId: f.issue.id, sessionId: f.session.id, generation }]),
+  );
+  expect(f.client.cancelPreparation).not.toHaveBeenCalled();
+  expect(f.client.stopAll).not.toHaveBeenCalled();
+});
+
+it("seals an absent session and can bind a pending generation discovered after a failed seal", async () => {
+  const f = adapterFixture();
+  const generation = (await f.client.status()).generation;
+  f.client.inspectInterruptedPreparation
+    .mockResolvedValueOnce({ state: "absent" })
+    .mockResolvedValueOnce({ state: "pending", generation });
+  f.client.sealInterruptedPreparation.mockRejectedValueOnce(
+    new RunnerError("conflict", "The preparation arrived before the seal."),
+  );
+  const recordGeneration = vi.fn();
+  await expect(
+    f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration }),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
+  expect(recordGeneration).not.toHaveBeenCalled();
+  expect(f.client.sealInterruptedPreparation).toHaveBeenNthCalledWith(1, {
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+  });
+  await expect(
+    f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration }),
+  ).resolves.toBe(true);
+  expect(recordGeneration).toHaveBeenCalledExactlyOnceWith(generation);
+  expect(f.client.sealInterruptedPreparation).toHaveBeenNthCalledWith(2, {
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+    generation,
+  });
+});
+
+it.each(["complete", "unknown"] as const)(
+  "does not seal when the authenticated recovery probe is %s",
+  async (state) => {
+    const f = adapterFixture();
+    f.client.inspectInterruptedPreparation.mockResolvedValueOnce({ state });
+    const recordGeneration = vi.fn();
+    await expect(
+      f.adapter.recoverInterruptedPreparation(f.session.id, { recordGeneration }),
+    ).resolves.toBe(false);
+    expect(recordGeneration).not.toHaveBeenCalled();
+    expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
+  },
+);
+
+it("uses a non-attesting guarded status for initial reporting, not ownership checks", async () => {
+  const f = adapterFixture();
+  await f.adapter.inspect(f.session.id, false);
+  expect(f.client.status).toHaveBeenLastCalledWith(f.issue.id, true, false);
+  await f.adapter.inspect(f.session.id);
+  expect(f.client.status).toHaveBeenLastCalledWith(f.issue.id, true, true);
+  await f.prepare();
+  expect(f.client.status).toHaveBeenLastCalledWith(f.issue.id, false);
 });
 
 it("audits an authorized checkpoint upload even when the runner acknowledgment is lost", async () => {

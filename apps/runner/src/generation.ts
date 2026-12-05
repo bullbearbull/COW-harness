@@ -29,4 +29,9 @@ export interface SessionGeneration {
 export type PreparationState = "present" | "absent" | "unknown";
 export const CANCEL_PREPARATION = "/v1/workspaces/cancel-preparation";
 export const PREPARATION_STATUS = "/v1/workspaces/preparation-status";
+export const INSPECT_INTERRUPTED_PREPARATION = "/v1/workspaces/inspect-interrupted-preparation";
+export const SEAL_INTERRUPTED_PREPARATION = "/v1/workspaces/seal-interrupted-preparation";
+export type InterruptedPreparation =
+  | { state: "absent" | "complete" | "unknown" }
+  | { state: "pending"; generation: string };
 export const TERMINATION_STATUS = "/v1/sessions/termination-status";
