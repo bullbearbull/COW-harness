@@ -646,6 +646,141 @@ describe("HTTP API", () => {
     ]);
   });
 
+  it("shares the StepFun flight and cooldown across owners without writing unrequested projects", async () => {
+    const s = setup();
+    const other = s.engine.addPerson({ handle: "alternate", displayName: "Alternate" });
+    const otherProject = s.engine.createProject({
+      key: "ALT",
+      name: "Alternate project",
+      ownerId: other.id,
+    });
+    const unrequested = s.engine.createProject({
+      key: "IDLE",
+      name: "Not requesting",
+      ownerId: other.id,
+    });
+    const app = createApi(s.engine, {
+      tokens: [
+        { token: TOKEN, personId: s.ownerId },
+        { token: OTHER_TOKEN, personId: other.id },
+      ],
+    });
+    const sentinel = "synthetic-key-must-not-leak";
+    vi.stubEnv("STEPFUN_API_KEY", sentinel);
+    let finish: (response: Response) => void = () => {};
+    const upstream = vi.fn<typeof fetch>(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", upstream);
+    const refresh = (id: string, token: string) =>
+      app.request(`/api/projects/${id}/provider-accounts/stepfun/refresh`, {
+        method: "POST",
+        headers: headers(token),
+      });
+    const list = async (id: string, token: string) =>
+      (
+        await app.request(`/api/projects/${id}/provider-accounts`, { headers: headers(token) })
+      ).json();
+
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "provider_api");
+    for (const id of [otherProject.id, unrequested.id]) {
+      s.engine.saveProviderAccount(id, other.id, "stepfun", "provider_api");
+    }
+    const blank = {
+      provider: "stepfun",
+      balanceSource: "provider_api",
+      lastBalance: null,
+      checkedAt: null,
+    };
+    const a = refresh(s.projectId, TOKEN);
+    const b = refresh(otherProject.id, OTHER_TOKEN);
+    const outsider = await refresh(s.projectId, OTHER_TOKEN);
+    const missing = await refresh("missing", OTHER_TOKEN);
+    expect(outsider.status).toBe(404);
+    expect(await outsider.text()).toBe(await missing.text());
+    await vi.waitFor(() => expect(upstream).toHaveBeenCalledTimes(1));
+    finish(Response.json({ balance: 3, ignored: sentinel }));
+    const sample = { ...blank, lastBalance: 3, checkedAt: s.clock.iso() };
+    for (const response of await Promise.all([a, b])) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ account: sample });
+    }
+    expect(await list(s.projectId, TOKEN)).toEqual({ accounts: [sample] });
+    expect(await list(otherProject.id, OTHER_TOKEN)).toEqual({ accounts: [sample] });
+    expect((await refresh(unrequested.id, OTHER_TOKEN)).status).toBe(409);
+    s.clock.advance(29_999);
+    expect((await refresh(unrequested.id, OTHER_TOKEN)).status).toBe(409);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(await list(unrequested.id, OTHER_TOKEN)).toEqual({ accounts: [blank] });
+
+    s.clock.advance(1);
+    upstream.mockRejectedValueOnce(new Error(sentinel));
+    const c = refresh(s.projectId, TOKEN);
+    const d = refresh(otherProject.id, OTHER_TOKEN);
+    for (const response of await Promise.all([c, d])) {
+      expect(response.status).toBe(502);
+      expect(await response.json()).toEqual({
+        error: {
+          code: "upstream",
+          message: "Provider balance could not be refreshed.",
+          retryable: true,
+        },
+      });
+    }
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(await list(s.projectId, TOKEN)).toEqual({ accounts: [sample] });
+    expect(await list(otherProject.id, OTHER_TOKEN)).toEqual({ accounts: [sample] });
+    expect(await list(unrequested.id, OTHER_TOKEN)).toEqual({ accounts: [blank] });
+  });
+
+  it("redacts counted samples and requires a fresh sample after changing back to Provider API", async () => {
+    const s = setup();
+    const app = api(s);
+    vi.stubEnv("STEPFUN_API_KEY", "synthetic-owner-key");
+    const upstream = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ balance: 15 }));
+    vi.stubGlobal("fetch", upstream);
+    const root = `/api/projects/${s.projectId}/provider-accounts`;
+    const save = async (balanceSource: string) =>
+      (
+        await app.request(`${root}/stepfun`, {
+          method: "PUT",
+          headers: headers(),
+          body: JSON.stringify({ balanceSource }),
+        })
+      ).json();
+    const refresh = () =>
+      app.request(`${root}/stepfun/refresh`, { method: "POST", headers: headers() });
+    const blank = {
+      provider: "stepfun",
+      balanceSource: "provider_api",
+      lastBalance: null,
+      checkedAt: null,
+    };
+    expect(await save("provider_api")).toEqual({ account: blank });
+    expect((await refresh()).status).toBe(200);
+    expect(await save("provider_api")).toEqual({
+      account: { ...blank, lastBalance: 15, checkedAt: s.clock.iso() },
+    });
+    expect(await save("counted")).toEqual({ account: { ...blank, balanceSource: "counted" } });
+    expect(await (await app.request(root, { headers: headers() })).json()).toEqual({
+      accounts: [{ ...blank, balanceSource: "counted" }],
+    });
+    expect(await save("provider_api")).toEqual({ account: blank });
+    expect(await (await app.request(root, { headers: headers() })).json()).toEqual({
+      accounts: [blank],
+    });
+    expect((await refresh()).status).toBe(409);
+    s.clock.advance(30_000);
+    upstream.mockResolvedValueOnce(Response.json({ balance: 22 }));
+    expect(await (await refresh()).json()).toEqual({
+      account: { ...blank, lastBalance: 22, checkedAt: s.clock.iso() },
+    });
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects malformed model management requests and foreign project access", async () => {
     const s = setup();
     const app = api(s);

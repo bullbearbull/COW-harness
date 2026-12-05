@@ -710,10 +710,10 @@ it("opens ready setup independently of a hung protection lookup and coalesces au
     ).status,
   ).toBe(200);
   const path = `/api/projects/${s.projectId}/setup/repository-protection`;
-  expect((await s.app.request(path, request(OTHER_TOKEN))).status).toBe(403);
+  expect((await s.app.request(path, request(OTHER_TOKEN))).status).toBe(404);
   expect(probe).not.toHaveBeenCalled();
 
-  const member = vi.spyOn(s.engine, "requireMember");
+  const member = vi.spyOn(s.engine.board, "getProject");
   try {
     const first = s.app.request(path, request());
     const second = s.app.request(path, request());
@@ -757,7 +757,7 @@ it("opens ready setup independently of a hung protection lookup and coalesces au
   }
 });
 
-it("isolates protection caches and flights by project but normalizes repository casing within one project", async () => {
+it("shares normalized repository protection across owners but isolates distinct repositories", async () => {
   const lookup =
     deferred<Awaited<ReturnType<NonNullable<SetupOptions["defaultBranchProtection"]>>>>();
   const protection = {
@@ -772,38 +772,59 @@ it("isolates protection caches and flights by project but normalizes repository 
     .mockImplementationOnce(() => lookup.promise)
     .mockResolvedValue(protection);
   const s = fixture({ branchHead: async () => "a".repeat(40), defaultBranchProtection: probe });
-  const other = s.engine.createProject({ key: "OTHER", name: "Other project", ownerId: s.ownerId });
+  const other = s.engine.createProject({
+    key: "OTHER",
+    name: "Other project",
+    ownerId: s.outsider.id,
+  });
+  const different = s.engine.createProject({
+    key: "DISTINCT",
+    name: "Distinct repository",
+    ownerId: s.ownerId,
+  });
   const primaryEndpoint = `${s.repo}-protection`;
   const otherRepo = `/api/projects/${other.id}/setup/repository`;
   const otherEndpoint = `${otherRepo}-protection`;
-  const setRepo = (path: string, repo: string) =>
-    s.app.request(path, request(OWNER_TOKEN, { repo, baseBranch: "project-base" }));
+  const differentRepo = `/api/projects/${different.id}/setup/repository`;
+  const setRepo = (path: string, repo: string, token = OWNER_TOKEN) =>
+    s.app.request(path, request(token, { repo, baseBranch: "project-base" }));
   expect((await setRepo(s.repo, "Acme/App")).status).toBe(200);
-  expect((await setRepo(otherRepo, "acme/app")).status).toBe(200);
+  expect((await setRepo(otherRepo, "acme/app", OTHER_TOKEN)).status).toBe(200);
+  expect((await setRepo(differentRepo, "acme/other")).status).toBe(200);
   const time = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
   try {
     const first = s.app.request(primaryEndpoint, request());
     await vi.waitFor(() => expect(probe).toHaveBeenCalledExactlyOnceWith("Acme/App"));
     expect((await setRepo(s.repo, "acme/app")).status).toBe(200);
     const sameProject = s.app.request(primaryEndpoint, request());
-    const otherProject = await s.app.request(otherEndpoint, request());
-    expect(await otherProject.json()).toEqual({
-      repo: "acme/app",
-      protection,
-      checkedAt: "2023-11-14T22:13:20.000Z",
-    });
-    expect(probe.mock.calls).toEqual([["Acme/App"], ["acme/app"]]);
+    const otherProject = s.app.request(otherEndpoint, request(OTHER_TOKEN));
+    const separate = await s.app.request(`${differentRepo}-protection`, request());
+    expect(await separate.json()).toMatchObject({ repo: "acme/other", protection });
+    expect(probe.mock.calls).toEqual([["Acme/App"], ["acme/other"]]);
+
+    const outsider = await s.app.request(primaryEndpoint, request(OTHER_TOKEN));
+    const missing = await s.app.request(
+      primaryEndpoint.replace(s.projectId, "missing"),
+      request(OTHER_TOKEN),
+    );
+    expect(outsider.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(await outsider.text()).toBe(await missing.text());
+
     lookup.resolve(protection);
     expect(await (await first).json()).toMatchObject({ repo: "Acme/App", protection });
     expect(await (await sameProject).json()).toMatchObject({ repo: "acme/app", protection });
-
-    time.mockReturnValue(1_700_000_044_999);
-    expect(await (await s.app.request(primaryEndpoint, request())).json()).toEqual({
+    const shared = {
       repo: "acme/app",
       protection,
       checkedAt: "2023-11-14T22:13:20.000Z",
-    });
-    expect((await s.app.request(primaryEndpoint, request(OTHER_TOKEN))).status).toBe(403);
+    };
+    expect(await (await otherProject).json()).toEqual(shared);
+
+    time.mockReturnValue(1_700_000_044_999);
+    expect(await (await s.app.request(primaryEndpoint, request())).json()).toEqual(shared);
+    expect(await (await s.app.request(otherEndpoint, request(OTHER_TOKEN))).json()).toEqual(shared);
+    expect((await s.app.request(primaryEndpoint, request(OTHER_TOKEN))).status).toBe(404);
     expect(probe).toHaveBeenCalledTimes(2);
 
     time.mockReturnValue(1_700_000_045_000);

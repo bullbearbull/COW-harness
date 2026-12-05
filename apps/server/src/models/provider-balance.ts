@@ -4,7 +4,7 @@ import { standardCredentialEnv } from "./paygo.js";
 export const BALANCE_PROVIDER = "stepfun";
 export const BALANCE_UNAVAILABLE =
   "No supported official balance API for this provider or plan. Only StepFun pay-as-you-go is supported.";
-// In-memory throttle per project and provider; only successful samples are persisted.
+// Provider-wide in-memory throttle; successful samples are stored only by requesting projects.
 export const BALANCE_REFRESH_COOLDOWN_MS = 30_000;
 
 const URL = "https://api.stepfun.ai/v1/accounts";
