@@ -598,7 +598,7 @@ describe("Worker finalization", () => {
     const run = f.engine.connector.run.bind(f.engine.connector);
     let turns = 0;
     vi.spyOn(f.engine.connector, "run").mockImplementation((input) => {
-      if (++turns === 2) f.workspace.dirty = [];
+      if (input.role === "worker" && ++turns === 2) f.workspace.dirty = [];
       return run(input);
     });
     const worker = new BuiltinWorkers({

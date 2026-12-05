@@ -36,7 +36,7 @@ describe("agent system prompts", () => {
       expect(engine.tools.available("orchestrator")).toEqual(expect.arrayContaining(tools));
       expect(PROMPT_VERSIONS).toEqual({
         coordinator: "coordinator.v1",
-        orchestrator: "orchestrator.v3",
+        orchestrator: "orchestrator.v4",
       });
     } finally {
       await engine.close();

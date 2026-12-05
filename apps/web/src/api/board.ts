@@ -73,6 +73,7 @@ export interface BoardComment {
 }
 
 export interface BoardSession {
+  noticeBlocked?: "agent_chain_limit";
   id: string;
   roleId: string;
   model: string | null;

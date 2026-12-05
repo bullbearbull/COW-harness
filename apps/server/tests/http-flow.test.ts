@@ -124,6 +124,21 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
         ],
       }),
       { text: "Waiting for the inspection." },
+      (prompt) => ({
+        calls: [
+          {
+            name: "board_query",
+            input: {
+              filter: {
+                kind: "issue",
+                issue: aliasNear(prompt, /issueId[^a-zA-Z0-9_]+(i_\d+)/),
+                sessionId: aliasNear(prompt, /sessionId[^a-zA-Z0-9_]+(s_\d+)/),
+              },
+            },
+          },
+        ],
+      }),
+      { text: "Read the Worker outcome; await the owner's repository review request." },
       {
         calls: [
           { name: "pr_open", input: { ...request, body: SECRET } },
@@ -322,6 +337,20 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
     expect(await fixture.repo.branchHead(REPO, "main")).toBe(fixture.base);
 
     const checks = engine.log.list({ types: ["tool.result"] }).map(({ line }) => line.payload);
+    expect(checks).toContainEqual(
+      expect.objectContaining({
+        tool: "board_query",
+        result: {
+          ok: true,
+          data: {
+            status: "complete",
+            summary: "Inspected export.txt.",
+            questions: [],
+            trust: "external",
+          },
+        },
+      }),
+    );
     const refused = checks.filter(
       (item) => item.result && (item.result as { ok: boolean }).ok === false,
     );

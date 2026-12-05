@@ -1,5 +1,5 @@
 import { MessageKind } from "@cow-harness/protocol";
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import { agentWake, agentWakeChain, event, thread } from "../db/schema.js";
@@ -11,11 +11,24 @@ export type Wake = typeof agentWake.$inferSelect;
 export const WORKER_UNRESPONSIVE = "session.unresponsive";
 export const WORKER_STALE = "session.stale";
 export const WORKER_RUN_LIMIT = "session.run_limit";
+export const WORKER_COMPLETED = "session.worker_completed";
+export const WORKER_FAILED = "session.worker_failed";
+export const WORKER_QUESTION = "session.worker_question";
+
+const results = [WORKER_COMPLETED, WORKER_FAILED, WORKER_QUESTION] as const;
+const overlappingWatchdogs = [WORKER_STALE, WORKER_RUN_LIMIT] as const;
+
+export function isWorkerResultWake(type: string): boolean {
+  return results.some((entry) => entry === type);
+}
 
 const workerWakeReasons = {
   [WORKER_UNRESPONSIVE]: "first_activity_timeout",
   [WORKER_STALE]: "activity_stale",
   [WORKER_RUN_LIMIT]: "run_limit_exceeded",
+  [WORKER_COMPLETED]: "worker_completed",
+  [WORKER_FAILED]: "worker_failed",
+  [WORKER_QUESTION]: "worker_question",
 } as const;
 export type WorkerWakeType = keyof typeof workerWakeReasons;
 
@@ -60,7 +73,20 @@ export class WakeStore {
           and(
             eq(agentWake.agentId, agentId),
             eq(event.projectId, line.project),
-            eq(event.type, line.type),
+            or(
+              // Legacy watchdog notices are at most once per session and type.
+              isWorkerResultWake(line.type) ? undefined : eq(event.type, line.type),
+              // A queued watchdog can read the eventual outcome. If it has already
+              // started, give the newly recorded outcome its own serialized turn.
+              isWorkerResultWake(line.type)
+                ? and(eq(agentWake.state, "queued"), inArray(event.type, [...overlappingWatchdogs]))
+                : overlappingWatchdogs.some((type) => type === line.type)
+                  ? and(
+                      inArray(agentWake.state, ["queued", "running"]),
+                      inArray(event.type, [...results]),
+                    )
+                  : undefined,
+            ),
             sql`json_extract(${event.payload}, '$.sessionId') = ${line.payload.sessionId}`,
           ),
         )

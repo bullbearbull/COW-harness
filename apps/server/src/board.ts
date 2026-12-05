@@ -1280,6 +1280,29 @@ export class Board extends BoardData {
       .all();
   }
 
+  setWorkerQuestionResult(id: string, result: Record<string, unknown> | null): void {
+    this.#db.update(t.agentSession).set({ result }).where(eq(t.agentSession.id, id)).run();
+  }
+
+  chainLimitedWorkerNotices(issue: IssueRow, ids: readonly string[]): Set<string> {
+    if (ids.length === 0) return new Set();
+    const sessionId = sql<string>`json_extract(${t.event.payload}, '$.sessionId')`;
+    const rows = this.#db
+      .selectDistinct({ sessionId })
+      .from(t.event)
+      .where(
+        and(
+          eq(t.event.projectId, issue.projectId),
+          eq(t.event.type, "session.wake_blocked"),
+          sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+          sql`json_extract(${t.event.payload}, '$.reason') = 'agent_chain_limit'`,
+          inArray(sessionId, [...ids]),
+        ),
+      )
+      .all();
+    return new Set(rows.map((row) => row.sessionId));
+  }
+
   setSessionState(
     id: string,
     state: SessionState,
@@ -1292,7 +1315,13 @@ export class Board extends BoardData {
       if (before.state === state) return;
       this.#db
         .update(t.agentSession)
-        .set({ state, updatedAt: this.#clock.iso() })
+        .set({
+          state,
+          updatedAt: this.#clock.iso(),
+          ...(before.state === "awaitingInput" && before.result?.status === "needs_input"
+            ? { result: null }
+            : {}),
+        })
         .where(eq(t.agentSession.id, id))
         .run();
       if (

@@ -5,6 +5,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MOVE_SHUTDOWN_MS, Router, Scheduler } from "../src/agents/scheduler.js";
 import { WakeStore } from "../src/agents/wakes.js";
+import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { agentWake } from "../src/db/schema.js";
@@ -69,6 +70,7 @@ function unresponsiveScope(
   projectId: string,
   unthreaded = false,
   ownerId?: string,
+  decisionOnly = false,
 ) {
   const { board } = engine;
   const orchestrator = board.createActor({
@@ -81,7 +83,16 @@ function unresponsiveScope(
     title: "Fixture thread",
     goal: "Fixture goal",
     orchestratorId: orchestrator.id,
-    openEventId: engine.ids.next("evt"),
+    openEventId: decisionOnly
+      ? engine.log.append({
+          projectId,
+          threadId: null,
+          type: "issue.decision_thread_opened",
+          actor: { kind: "system", id: engine.system.id },
+          trust: "relay",
+          payload: {},
+        }).id
+      : engine.ids.next("evt"),
   });
   const meta = {
     ...(ownerId === undefined
@@ -1372,3 +1383,165 @@ it("still rolls back nested transactions from existing callers", () => {
   ).toThrow("outer rollback");
   expect(engine.board.listActors("human").some(({ handle }) => handle === "temp")).toBe(false);
 });
+
+it.each([
+  ["complete", "session.worker_completed", "worker_completed"],
+  ["error", "session.worker_failed", "worker_failed"],
+  ["awaitingInput", "session.worker_question", "worker_question"],
+] as const)(
+  "recovers a single %s outcome wake without passing narratives",
+  async (state, type, reason) => {
+    const { engine, project, quiet, start } = fixture();
+    const { thread, orchestrator, notice } = unresponsiveScope(engine, project.id);
+    const { sessionId, issueId } = notice.payload;
+    const paused = vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+    const event = engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, state, notice);
+      return engine.log.append({
+        ...notice,
+        type,
+        payload: { sessionId, issueId, reason, narrative: "fixture-private-worker-output" },
+      });
+    });
+    expect(rows(engine)).toMatchObject([
+      { agentId: orchestrator.id, triggerId: event.id, state: "queued" },
+    ]);
+    expect(thread.id).toBe(event.thread);
+    paused.mockRestore();
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(quiet.prompts[0]).toContain(reason);
+    expect(quiet.prompts[0]).not.toContain("fixture-private");
+    await next.close();
+    const again = start();
+    await again.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(again)).toMatchObject([{ triggerId: event.id, state: "done", attempts: 1 }]);
+  },
+);
+
+it.each([false, true])(
+  "coalesces a queued stale watchdog and completion in either order (%s)",
+  async (outcomeFirst) => {
+    const { engine, project, quiet, start } = fixture();
+    const { notice } = unresponsiveScope(engine, project.id);
+    const { sessionId, issueId } = notice.payload;
+    const paused = vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+    const completion = {
+      ...notice,
+      type: "session.worker_completed",
+      payload: { sessionId, issueId, reason: "worker_completed" },
+    };
+    const stale = {
+      ...notice,
+      type: "session.stale",
+      payload: { sessionId, issueId, reason: "activity_stale" },
+    };
+    const [first] = engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, "complete", notice);
+      return (outcomeFirst ? [completion, stale] : [stale, completion]).map((record) =>
+        engine.log.append(record),
+      );
+    });
+    expect(rows(engine)).toMatchObject([{ triggerId: first?.id, state: "queued" }]);
+    paused.mockRestore();
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(next)).toMatchObject([{ triggerId: first?.id, state: "done", attempts: 1 }]);
+  },
+);
+
+it.each(["session.stale", "session.worker_completed"] as const)(
+  "records the shared chain-cap refusal for %s in authenticated issue sessions, without reviving it",
+  async (type) => {
+    const { engine, owner, project, quiet, start } = fixture(1);
+    const { thread, notice } = unresponsiveScope(engine, project.id);
+    const { sessionId, issueId } = notice.payload;
+    engine.messages.post({
+      projectId: project.id,
+      from: { kind: "system", id: engine.system.id },
+      to: { kind: "coordinator", id: project.coordinatorId },
+      kind: "chat.message",
+      trust: "relay",
+      body: { text: "Spend the project relay budget." },
+    });
+    await engine.idle();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const blocked = engine.log.transaction(() => {
+      if (type !== "session.stale") engine.board.setSessionState(sessionId, "complete", notice);
+      return engine.log.append({
+        ...notice,
+        type,
+        payload: {
+          sessionId,
+          issueId,
+          reason: type === "session.stale" ? "activity_stale" : "worker_completed",
+          hidden: "private payload",
+        },
+      });
+    });
+    await engine.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(warn).toHaveBeenCalled();
+    expect(
+      engine.log
+        .list({ projectId: project.id, types: ["session.wake_blocked"] })
+        .map(({ line }) => line),
+    ).toMatchObject([
+      {
+        thread: thread.id,
+        causedBy: blocked.id,
+        payload: { issueId, sessionId, reason: "agent_chain_limit" },
+      },
+    ]);
+    expect(rows(engine).map(({ triggerId }) => triggerId)).not.toContain(blocked.id);
+    await engine.close();
+    const next = start();
+    const api = createApi(next, { tokens: [{ token: "fixture-owner-token", personId: owner.id }] });
+    const res = await api.request(`/api/issues/${issueId}/sessions`, {
+      headers: { Authorization: "Bearer fixture-owner-token" },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      sessions: [{ id: sessionId, noticeBlocked: "agent_chain_limit" }],
+    });
+    await next.idle();
+    expect(quiet.prompts).toHaveLength(1);
+    expect(rows(next).map(({ triggerId }) => triggerId)).not.toContain(blocked.id);
+  },
+);
+
+it.each([false, true])(
+  "keeps an outcome journal-only for a human origin or decision-only Orchestrator (%s)",
+  async (decisionOnly) => {
+    const { engine, owner, project, quiet, start } = fixture();
+    const { notice } = unresponsiveScope(
+      engine,
+      project.id,
+      false,
+      decisionOnly ? undefined : owner.id,
+      decisionOnly,
+    );
+    const { sessionId, issueId } = notice.payload;
+    const saved = engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, "complete", notice);
+      return engine.log.append({
+        ...notice,
+        type: "session.worker_completed",
+        payload: { sessionId, issueId, reason: "worker_completed" },
+      });
+    });
+    await engine.idle();
+    expect(rows(engine)).toEqual([]);
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(next.log.get(saved.id)).toBeDefined();
+    expect(rows(next)).toEqual([]);
+    expect(quiet.prompts).toEqual([]);
+  },
+);

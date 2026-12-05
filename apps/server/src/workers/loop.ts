@@ -14,7 +14,14 @@ import {
   tool,
   zodSchema,
 } from "ai";
-import { WORKER_RUN_LIMIT, WORKER_UNRESPONSIVE } from "../agents/wakes.js";
+import {
+  WORKER_COMPLETED,
+  WORKER_FAILED,
+  WORKER_QUESTION,
+  WORKER_RUN_LIMIT,
+  WORKER_UNRESPONSIVE,
+  workerWakeReason,
+} from "../agents/wakes.js";
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
@@ -520,6 +527,11 @@ export class BuiltinWorkers implements WorkerGateway {
             body: [result.summary, ...(result.questions ?? [])].join("\n"),
           },
           "awaitingInput",
+          {
+            status: "needs_input",
+            summary: mask(result.summary, 2048),
+            questions: result.questions?.slice(0, 5).map((question) => mask(question, 1024)) ?? [],
+          },
         );
         return;
       }
@@ -1513,6 +1525,7 @@ export class BuiltinWorkers implements WorkerGateway {
     session: Pick<Runtime, "row" | "issue" | "projectId" | "callerId">,
     body: ActivityBody,
     state?: SessionState,
+    questionResult?: Record<string, unknown>,
   ): void {
     const { board, log } = this.#deps;
     const meta = this.#meta(session);
@@ -1529,7 +1542,18 @@ export class BuiltinWorkers implements WorkerGateway {
         },
         "flat",
       );
+      if (body.type === "elicitation")
+        board.setWorkerQuestionResult(session.row.id, questionResult ?? null);
       if (state !== undefined) board.setSessionState(session.row.id, state, meta);
+      const type =
+        state === "complete" && body.type === "response"
+          ? WORKER_COMPLETED
+          : state === "error" && body.type === "error"
+            ? WORKER_FAILED
+            : state === "awaitingInput" && body.type === "elicitation"
+              ? WORKER_QUESTION
+              : undefined;
+      if (type !== undefined) this.#event(session, type, { reason: workerWakeReason(type) });
     });
   }
 }

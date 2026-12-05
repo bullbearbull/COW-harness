@@ -185,6 +185,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let issueFailure = false;
   let usageVersion = 0;
   let holdUsagePage: Promise<void> | undefined;
+  let workerNoticeBlocked = false;
   let inboxDecision = true;
   let inboxSession = true;
   let inboxMentions = true;
@@ -340,7 +341,12 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       );
     }
     if (path.endsWith("/sessions"))
-      return withPage("sessions", path.includes(issue.id) ? [session] : []);
+      return withPage(
+        "sessions",
+        path.includes(issue.id)
+          ? [{ ...session, ...(workerNoticeBlocked ? { noticeBlocked: "agent_chain_limit" } : {}) }]
+          : [],
+      );
     if (path === `/api/sessions/${session.id}/usage`) {
       const current = usageVersion === 0 ? "next-usage" : `next-usage-${usageVersion}`;
       const cursor = url.searchParams.get("cursor");
@@ -583,6 +589,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         refreshable: true,
         ...(legacyCheck ? { externalState: { ...currentLink.externalState, checkedAt: TS } } : {}),
       };
+    },
+    blockWorkerNotice() {
+      workerNoticeBlocked = true;
     },
     statusEdits,
     updateStatusName(id: string, name: string) {
@@ -1019,6 +1028,20 @@ describe("web project board", () => {
     const links = within(screen.getByRole("region", { name: "Links" }));
     expect(links.getByText(TS, { selector: "time" }).getAttribute("datetime")).toBe(TS);
     expect(screen.queryByText("Linked pull request status could not be verified.")).toBeNull();
+  });
+
+  it("shows a blocked Worker wake in the issue timeline without opening the session", async () => {
+    const server = fakeBoardServer();
+    server.blockWorkerNotice();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const timeline = within(await screen.findByRole("region", { name: "Session timeline" }));
+    expect(
+      await timeline.findByText(
+        "A Worker update was recorded, but automatic delivery was blocked by the project wake limit.",
+      ),
+    ).toBeTruthy();
+    expect(timeline.queryByText("Drafting first.")).toBeNull();
   });
 
   it("shows issue details, posts comments, opens activity, and reuses decisions", async () => {
