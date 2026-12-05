@@ -28,6 +28,8 @@ const MAX_CHECKOUT_ENTRIES = 100_000;
 const checkoutLimit = () =>
   new RunnerError("limit", "The expanded workspace exceeds its checkout budget.");
 export const CHECKPOINT_BUNDLE = "/v1/workspaces/checkpoint-bundle";
+export const CHECKPOINT_INSPECT = "/v1/workspaces/checkpoint-inspect";
+export const CHECKPOINT_APPLY = "/v1/workspaces/checkpoint-apply";
 export const PREPARE_BUNDLE = "/v1/workspaces/prepare-bundle";
 export const IMPORT_BUNDLE = "/v1/workspaces/bundle-import";
 export const EXPORT_BUNDLE = "/v1/workspaces/bundle-export";
@@ -52,6 +54,8 @@ export type BundleTarget = {
   base: string;
   head: string;
 };
+
+export type CheckpointTarget = BundleTarget & { slot: number; reference: string };
 
 const invalid = () => new RunnerError("invalid_input", "The Git bundle is invalid.");
 const conflict = () =>
@@ -736,7 +740,7 @@ export async function workspaceBundle(
   program = "git",
   unbundleOptions: BundleUnpackOptions & { selfContained?: boolean } = {},
 ): Promise<Buffer | undefined> {
-  const { issueId, sessionId, generation, branch, base, head } = input;
+  const { issueId, branch, base, head } = input;
   const ref = `refs/heads/${branch}`;
   const verifyWorkspace = (expected: string) => verifyBundleWorkspace(workspaces, input, expected);
   await verifyWorkspace(mode === "import" ? base : head);
@@ -837,54 +841,128 @@ export async function workspaceBundle(
   });
   const release = await reserveCheckoutVolume(worktree, footprint);
   try {
-    await verifyWorkspace(base);
-    const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
+    await applyExactCheckout(workspaces, input, dir, program);
+    return undefined;
+  } finally {
+    release();
+  }
+}
+
+async function applyExactCheckout(
+  workspaces: Workspaces,
+  input: BundleTarget,
+  dir: string,
+  program: string,
+  verifySource?: () => Promise<void>,
+): Promise<void> {
+  const { issueId, sessionId, generation, branch, base, head } = input;
+  const worktree = workspaces.worktreePath(issueId);
+  const repo = workspaces.repoPath(issueId);
+  const ref = `refs/heads/${branch}`;
+  const destination = (...args: string[]) => git(repo, dir, program, ...args);
+  const verifyWorkspace = (expected: string) => verifyBundleWorkspace(workspaces, input, expected);
+  await verifyWorkspace(base);
+  const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
+  try {
+    await checkout("read-tree", "-m", "-u", base, head);
+    const expectedTree = await destination("rev-parse", `${head}^{tree}`);
+    if (
+      (await checkout("write-tree")) !== expectedTree ||
+      (await checkout("ls-files", "--others", "-z")) !== ""
+    )
+      throw upstream();
+    await checkout("diff-files", "--quiet", "--ignore-submodules=none");
+    await workspaces.requireBundleOwner(issueId, generation, sessionId);
+    await verifySource?.();
+    await destination("update-ref", "--no-deref", ref, head, base);
+    await verifyWorkspace(head);
+  } catch {
     try {
-      await checkout("read-tree", "-m", "-u", base, head);
-      const expectedTree = await destination("rev-parse", `${head}^{tree}`);
-      if (
-        (await checkout("write-tree")) !== expectedTree ||
-        (await checkout("ls-files", "--others", "-z")) !== ""
-      )
-        throw upstream();
-      await checkout("diff-files", "--quiet", "--ignore-submodules=none");
       await workspaces.requireBundleOwner(issueId, generation, sessionId);
-      await destination("update-ref", "--no-deref", ref, head, base);
-      await verifyWorkspace(head);
-    } catch {
-      try {
-        await workspaces.requireBundleOwner(issueId, generation, sessionId);
-        if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
-        const current = await destination("rev-parse", "--verify", ref);
-        if (current === head) {
-          // A failed command acknowledgment does not establish whether the CAS moved the ref.
-          try {
-            await destination("update-ref", "--no-deref", ref, base, head);
-          } catch {
-            // A rollback acknowledgment could also fail after its update. Re-read below.
-          }
-        } else if (current !== base) throw conflict();
-        const observed = await destination("rev-parse", "--verify", ref);
-        if (current === head && observed === head) {
-          // The ref could not be rolled back, but the exact clean checkout may
-          // already be the requested outcome. Do not request needless cleanup.
-          await verifyWorkspace(head);
-          return undefined;
+      if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
+      const current = await destination("rev-parse", "--verify", ref);
+      if (current === head) {
+        // A failed command acknowledgment does not establish whether the CAS moved the ref.
+        try {
+          await destination("update-ref", "--no-deref", ref, base, head);
+        } catch {
+          // A rollback acknowledgment could also fail after its update. Re-read below.
         }
-        if (observed !== base) throw conflict();
-        await checkout("read-tree", "--reset", "-u", base);
-        await verifyWorkspace(base);
-      } catch {
-        throw new RunnerError(
-          "upstream",
-          "Git bundle import could not be rolled back. Workspace cleanup required.",
-        );
+      } else if (current !== base) throw conflict();
+      const observed = await destination("rev-parse", "--verify", ref);
+      if (current === head && observed === head) {
+        // The ref could not be rolled back, but the exact clean checkout may
+        // already be the requested outcome. Do not request needless cleanup.
+        await verifyWorkspace(head);
+        return undefined;
       }
+      if (observed !== base) throw conflict();
+      await checkout("read-tree", "--reset", "-u", base);
+      await verifyWorkspace(base);
+    } catch {
       throw new RunnerError(
         "upstream",
-        "Git bundle import failed. The branch, index, and worktree were restored.",
+        "Git bundle import could not be rolled back. Workspace cleanup required.",
       );
     }
+    throw new RunnerError(
+      "upstream",
+      "Git bundle import failed. The branch, index, and worktree were restored.",
+    );
+  }
+}
+
+/** Use only the authorized session's exact local checkpoint ref. Never fetch or publish. */
+export async function useWorkspaceCheckpoint(
+  workspaces: Workspaces,
+  input: CheckpointTarget,
+  dir: string,
+  program: string,
+  mode: "inspect" | "apply",
+): Promise<{ base: string; head: string; summary: string } | { head: string }> {
+  const { issueId, sessionId, generation, reference, slot, base, head } = input;
+  if (reference !== checkpointAlias(sessionId, slot)) throw invalid();
+  validateSha(base);
+  validateSha(head);
+  if (base.length !== head.length || base === head) throw invalid();
+  await workspaces.requireBundleOwner(issueId, generation, sessionId);
+  const repo = workspaces.repoPath(issueId);
+  const destination = (...args: string[]) => git(repo, dir, program, ...args);
+  const verifySource = async () => {
+    await workspaces.requireBundleOwner(issueId, generation, sessionId);
+    const ref = await destination("for-each-ref", "--format=%(objectname) %(refname)", reference);
+    if (ref !== `${head} ${reference}` || (await destination("cat-file", "-t", head)) !== "commit")
+      throw conflict();
+  };
+  await verifySource();
+  const current = await workspaces.status(issueId, true);
+  if (current.head !== base && current.head !== head) throw conflict();
+  await verifyBundleWorkspace(workspaces, input, current.head);
+  if (mode === "inspect") {
+    const summary = await destination(
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--stat=80,48,50",
+      base,
+      head,
+      "--",
+    );
+    await verifySource();
+    await verifyBundleWorkspace(workspaces, input, current.head);
+    return { base, head, summary };
+  }
+  await destination("merge-base", "--is-ancestor", base, head).catch(() => {
+    throw conflict();
+  });
+  if (current.head === head) return { head };
+  const footprint = await checkoutFootprint(repo, dir, program, base, head);
+  const release = await reserveCheckoutVolume(workspaces.worktreePath(issueId), footprint);
+  try {
+    await verifySource();
+    await applyExactCheckout(workspaces, input, dir, program, verifySource);
+    return { head };
   } finally {
     release();
   }

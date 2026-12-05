@@ -14,11 +14,22 @@ import { createRunnerHandler } from "../../runner/src/server.js";
 import { Workspaces } from "../../runner/src/workspaces.js";
 import { ManualClock } from "../src/clock.js";
 import { Engine } from "../src/engine.js";
+import { projectSettings } from "../src/settings.js";
+import { workerPrompt } from "../src/workers/context.js";
 import { EngineGit } from "../src/workers/engine-git.js";
 import { configureWriteRunner } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
+import { workerToolNames } from "../src/workers/tools.js";
 import { unconnectedWorkspace } from "../src/workers/workspace.js";
-import { FakeRepo, FakeWorkers, ok, openThread, scriptedModel, testRole } from "./helpers.js";
+import {
+  FakeRepo,
+  FakeWorkers,
+  ok,
+  openThread,
+  scriptedModel,
+  setup,
+  testRole,
+} from "./helpers.js";
 
 const token = "fixture-runner-only-test-token";
 const repoName = "acme/app";
@@ -323,6 +334,7 @@ function adapterFixture() {
     branch: issue.branch,
     writes: true,
     finalizedAt: null,
+    publicationAnchor: { expected: null, base },
   };
   const project = { id: issue.projectId, settings: { repo: repoName } };
   const generation = "87654321-4321-4321-8765-876543218765";
@@ -337,6 +349,10 @@ function adapterFixture() {
       { ref: other, sha: alternate },
     ]),
     recordRunnerCheckpointAlias: vi.fn(),
+    withWorkspacePreparation: async <T>(_issueId: string, work: () => Promise<T>) => work(),
+    listVerifiedRunnerCheckpoints: vi.fn(() => [
+      { source: ref, alias: checkpointAlias(session.id, 0), sha, slot: 0 },
+    ]),
   };
   const git = {
     checkoutSeed: vi.fn(async () => new Uint8Array([1])),
@@ -358,6 +374,14 @@ function adapterFixture() {
     status,
     prepareBundle: vi.fn(async () => ({ head: base, generation })),
     importCheckpoint: vi.fn(async () => ({})),
+    inspectWorkspaceCheckpoint: vi.fn<RunnerClient["inspectWorkspaceCheckpoint"]>(async () => ({
+      base,
+      head: sha,
+      summary: "one fixture change",
+    })),
+    applyWorkspaceCheckpoint: vi.fn<RunnerClient["applyWorkspaceCheckpoint"]>(async () => ({
+      head: sha,
+    })),
     preparationStatus: vi.fn(async () => ({ state: "present" })),
     stopAll: vi.fn(async () => ({ stopped: 0 })),
     cancelPreparation: vi.fn(async () => ({})),
@@ -425,6 +449,165 @@ it("aliases each same-issue checked SHA in its exact slot and audits the verifie
     f.alternate,
     "verified",
   );
+});
+
+it("exposes only current approved and verified retained checkpoint aliases as prompt references", async () => {
+  const s = setup();
+  try {
+    const { call } = await openThread(s);
+    const { board } = s.engine;
+    const meta = {
+      actor: call.agent,
+      trust: "principal" as const,
+      projectId: s.projectId,
+      threadId: call.threadId,
+    };
+    const created = board.createIssue(
+      { projectId: s.projectId, title: "Resume fixture", threadId: call.threadId },
+      meta,
+    );
+    const branch = "cow/sample";
+    const issue = board.updateIssue(created.id, { branch }, meta);
+    const session = board.createSession(
+      {
+        issueId: issue.id,
+        workerId: s.workerId,
+        roleId: "worker",
+        model: "test-model",
+        effort: null,
+        trigger: "worker_call",
+        directiveCommentId: null,
+        writes: true,
+        branch,
+        state: "active",
+      },
+      meta,
+    );
+    const alias = checkpointAlias(session.id, 0);
+    const otherAlias = checkpointAlias(session.id, 1);
+    const source = 'refs/cow/unpushed/fixture<&"';
+    const other = "refs/cow/unpushed/authorized-only";
+    const sha = "b".repeat(40);
+    const base = "a".repeat(40);
+    board.recordUnpushed(issue.id, source, sha);
+    board.recordUnpushed(issue.id, other, sha);
+    board.pinSessionPublication(session.id, { expected: null, base });
+    board.recordRunnerCheckpointAlias(issue, session.id, source, alias, sha, "authorized");
+    board.recordRunnerCheckpointAlias(issue, session.id, other, otherAlias, sha, "authorized");
+    expect(board.listVerifiedRunnerCheckpoints(session.id)).toEqual([]);
+
+    board.recordRunnerCheckpointAlias(issue, session.id, source, alias, sha, "verified");
+    const checkpoints = board.listVerifiedRunnerCheckpoints(session.id);
+    expect(checkpoints).toEqual([{ source, alias, sha, slot: 0 }]);
+    const project = board.getProject(s.projectId);
+    if (!project) throw new Error("Missing fixture project.");
+    const spec = testRole("worker", { tools: ["git_diff", "git_commit"] });
+    const prompt = workerPrompt(
+      board,
+      session,
+      issue,
+      spec,
+      projectSettings(project),
+      {
+        sessionId: session.id,
+        issueId: issue.id,
+        workerId: session.workerId,
+        role: "worker",
+        model: "test-model",
+        effort: "medium",
+        directive: "Resume safely.",
+        branch,
+        baseRef: "main",
+      },
+      checkpoints,
+    );
+    expect(prompt).toContain(
+      `<verified-checkpoint source="refs/cow/unpushed/fixture&lt;&amp;&quot;" alias="${alias}" sha="${sha}"/>`,
+    );
+    expect(prompt).not.toContain(otherAlias);
+    board.clearUnpushed(issue.id, [source]);
+    expect(board.listVerifiedRunnerCheckpoints(session.id)).toEqual([]);
+  } finally {
+    await s.engine.close();
+  }
+});
+
+it("only offers checkpoint tools to an authorized write role with corresponding permission", () => {
+  expect([...workerToolNames(testRole("worker", { tools: ["git_diff"] }), true)]).toEqual([
+    "git_diff",
+    "inspect_checkpoint",
+  ]);
+  expect([...workerToolNames(testRole("worker", { tools: ["git_commit"] }), true)]).toEqual([
+    "git_commit",
+    "apply_checkpoint",
+  ]);
+  expect([
+    ...workerToolNames(
+      testRole("worker", { tools: ["inspect_checkpoint", "apply_checkpoint"] }),
+      true,
+    ),
+  ]).toEqual(["inspect_checkpoint", "apply_checkpoint"]);
+  expect([
+    ...workerToolNames(testRole("worker", { tools: ["inspect_checkpoint", "apply_checkpoint"] })),
+  ]).toEqual([]);
+  expect([
+    ...workerToolNames(
+      testRole("explore", { tools: ["git_diff", "inspect_checkpoint", "apply_checkpoint"] }),
+      true,
+    ),
+  ]).toEqual(["git_diff"]);
+});
+
+it("uses trusted scope and does not apply the checkpoint during preparation or inspection", async () => {
+  const f = adapterFixture();
+  const alias = checkpointAlias(f.session.id, 0);
+  await expect(f.prepare([f.ref])).resolves.toEqual({ head: f.session.publicationAnchor.base });
+  expect(f.client.applyWorkspaceCheckpoint).not.toHaveBeenCalled();
+  await expect(
+    f.adapter.call(f.session.id, "inspect_checkpoint", { alias }),
+  ).resolves.toMatchObject({
+    base: f.session.publicationAnchor.base,
+    head: f.sha,
+  });
+  expect(f.client.applyWorkspaceCheckpoint).not.toHaveBeenCalled();
+  await expect(f.adapter.call(f.session.id, "apply_checkpoint", { alias })).resolves.toEqual({
+    head: f.sha,
+  });
+  const expected = {
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+    generation: expect.any(String),
+    branch: f.issue.branch,
+    base: f.session.publicationAnchor.base,
+    head: f.sha,
+    reference: alias,
+    slot: 0,
+  };
+  expect(f.client.inspectWorkspaceCheckpoint).toHaveBeenCalledWith(expected);
+  expect(f.client.applyWorkspaceCheckpoint).toHaveBeenCalledExactlyOnceWith(expected);
+});
+
+it("rejects forged, foreign, stale and revoked checkpoint selections before runner calls", async () => {
+  const f = adapterFixture();
+  const alias = checkpointAlias(f.session.id, 0);
+  await expect(
+    f.adapter.call(f.session.id, "inspect_checkpoint", { alias, head: f.alternate }),
+  ).rejects.toMatchObject({ error: { code: "invalid_input" } });
+  await expect(
+    f.adapter.call(f.session.id, "apply_checkpoint", { alias: checkpointAlias("ses_foreign", 0) }),
+  ).rejects.toMatchObject({ error: { code: "forbidden" } });
+  f.git.retained.mockResolvedValueOnce(f.alternate);
+  await expect(f.adapter.call(f.session.id, "apply_checkpoint", { alias })).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  f.board.listVerifiedRunnerCheckpoints
+    .mockImplementationOnce(() => [{ source: f.ref, alias, sha: f.sha, slot: 0 }])
+    .mockReturnValueOnce([]);
+  await expect(f.adapter.call(f.session.id, "apply_checkpoint", { alias })).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(f.client.inspectWorkspaceCheckpoint).not.toHaveBeenCalled();
+  expect(f.client.applyWorkspaceCheckpoint).not.toHaveBeenCalled();
 });
 
 it("does not import a foreign ref, an unverified SHA, or a list beyond its slot budget", async () => {

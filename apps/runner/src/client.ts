@@ -2,7 +2,10 @@ import {
   BUNDLE_LIMIT,
   BUNDLE_TYPE,
   type BundleTarget,
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
+  type CheckpointTarget,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   PREPARE_BUNDLE,
@@ -486,6 +489,28 @@ export class RunnerClient {
         ...(attestIndex === includeIgnored ? {} : { attestIndex }),
       },
       statusBody,
+    );
+  }
+
+  inspectWorkspaceCheckpoint(input: CheckpointTarget) {
+    return this.request<{ base: string; head: string; summary: string }>(
+      CHECKPOINT_INSPECT,
+      "write",
+      input,
+      (body) =>
+        record(body) &&
+        body.base === input.base &&
+        body.head === input.head &&
+        typeof body.summary === "string",
+    );
+  }
+
+  applyWorkspaceCheckpoint(input: CheckpointTarget) {
+    return this.request<{ head: string }>(
+      CHECKPOINT_APPLY,
+      "write",
+      input,
+      (body) => record(body) && body.head === input.head,
     );
   }
 

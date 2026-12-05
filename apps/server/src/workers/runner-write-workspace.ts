@@ -14,7 +14,7 @@ import {
   type PreparationRecovery,
   PreservationLimit,
 } from "./finalization-ports.js";
-import type { WorkerToolName } from "./tools.js";
+import { CHECKPOINT_SELECTION, isCheckpointTool, type WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 type Source = (
@@ -23,6 +23,8 @@ type Source = (
 type Client = Pick<
   RunnerClient,
   | "importCheckpoint"
+  | "inspectWorkspaceCheckpoint"
+  | "applyWorkspaceCheckpoint"
   | "prepareBundle"
   | "status"
   | "cancelPreparation"
@@ -272,7 +274,64 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     this.#attempts.delete(sessionId);
   }
 
+  async #checkpoint(
+    sessionId: string,
+    tool: "inspect_checkpoint" | "apply_checkpoint",
+    input: unknown,
+  ) {
+    const parsed = CHECKPOINT_SELECTION.safeParse(input);
+    if (!parsed.success)
+      throw new ToolFailure("invalid_input", "An exact checkpoint alias is required.");
+    const { session, issue, project } = this.#load(sessionId);
+    if (!session.writes || session.branch === null) throw notReady();
+    const branch = session.branch;
+    const base = session.publicationAnchor?.base;
+    if (base === undefined) throw unknown();
+
+    const { board, git, client } = this.deps;
+    return board.withWorkspacePreparation(issue.id, async () => {
+      const find = () =>
+        board
+          .listVerifiedRunnerCheckpoints(sessionId)
+          .find(({ alias }) => alias === parsed.data.alias);
+      const approved = find();
+      if (!approved)
+        throw new ToolFailure(
+          "forbidden",
+          "The checkpoint alias is not approved for this session.",
+        );
+      const { scope } = await this.#owned(sessionId);
+      if ((await git.retained(project.id, approved.source)) !== approved.sha) throw unknown();
+      const current = find();
+      if (
+        !current ||
+        current.source !== approved.source ||
+        current.sha !== approved.sha ||
+        current.slot !== approved.slot
+      )
+        throw unknown();
+
+      const target = {
+        ...scope,
+        branch,
+        base,
+        head: approved.sha,
+        slot: approved.slot,
+        reference: approved.alias,
+      };
+      if (tool === "inspect_checkpoint") {
+        const result = await checked(() => client.inspectWorkspaceCheckpoint(target));
+        if (result.base !== base || result.head !== approved.sha) throw unknown();
+        return result;
+      }
+      const result = await checked(() => client.applyWorkspaceCheckpoint(target));
+      if (result.head !== approved.sha) throw unknown();
+      return result;
+    });
+  }
+
   async call(sessionId: string, tool: WorkerToolName, input: unknown) {
+    if (isCheckpointTool(tool)) return this.#checkpoint(sessionId, tool, input);
     const { session, project } = this.#load(sessionId);
     if (!session.writes) return this.deps.read.call(sessionId, tool, input);
     const { scope } = await this.#owned(sessionId);

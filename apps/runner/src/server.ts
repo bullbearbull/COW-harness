@@ -7,7 +7,9 @@ import type { IncomingMessage, RequestListener, ServerResponse } from "node:http
 import { bundleStartupSweep } from "./bundle-storage.js";
 import {
   BUNDLE_TYPE,
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   importWorkspaceCheckpoint,
@@ -15,6 +17,7 @@ import {
   prepareWorkspaceBundle,
   privateBundle,
   receiveBundle,
+  useWorkspaceCheckpoint,
   verifyBundleWorkspace,
   workspaceBundle,
 } from "./bundles.js";
@@ -82,7 +85,9 @@ const readTools = new Set<RunnerTool>([
 const paths = new Set([
   "/v1/health",
   "/v1/workspaces/write-ready",
+  CHECKPOINT_APPLY,
   CHECKPOINT_BUNDLE,
+  CHECKPOINT_INSPECT,
   IMPORT_BUNDLE,
   PREPARE_BUNDLE,
   EXPORT_BUNDLE,
@@ -490,6 +495,48 @@ export function createRunnerHandler({
           workspaces.statusWithGeneration(issueId, includeIgnored, attestIndex),
         );
       }
+      case CHECKPOINT_INSPECT:
+      case CHECKPOINT_APPLY: {
+        const session = sessionId(data.sessionId);
+        const generation = requiredString(data.generation);
+        validateGeneration(generation);
+        const slot = data.slot;
+        if (typeof slot !== "number" || !Number.isSafeInteger(slot)) return invalid();
+        const checkpoint = {
+          issueId,
+          sessionId: session,
+          generation,
+          slot,
+          reference: requiredString(data.reference),
+          branch: requiredString(data.branch),
+          base: requiredString(data.base),
+          head: requiredString(data.head),
+        };
+        return queue(issueId, async () => {
+          requireNotRemoving(issueId);
+          await requireUnsealedPreparation(issueId, session);
+          if (!tracker.canConfirmRuntimeAbsence() || runningChildren.has(issueId))
+            throw new RunnerError(
+              "conflict",
+              "The runner cannot verify an idle checkpoint workspace.",
+            );
+          await workspaces.requireBundleOwner(issueId, generation, session);
+          await tracker.requireIdleWorkspaceForCancellation(work);
+          requireNotRemoving(issueId);
+          await bundleStorageReady;
+          return workspaces.withBundleStorage((root, git) =>
+            privateBundle(root, (dir) =>
+              useWorkspaceCheckpoint(
+                workspaces,
+                checkpoint,
+                dir,
+                git,
+                path === CHECKPOINT_APPLY ? "apply" : "inspect",
+              ),
+            ),
+          );
+        });
+      }
       case INSPECT_INTERRUPTED_PREPARATION:
       case SEAL_INTERRUPTED_PREPARATION: {
         const session = sessionId(data.sessionId);
@@ -737,7 +784,9 @@ export function createRunnerHandler({
         (path === PREPARE_BUNDLE ||
           path === CHECKPOINT_BUNDLE ||
           path === IMPORT_BUNDLE ||
-          path === EXPORT_BUNDLE)
+          path === EXPORT_BUNDLE ||
+          path === CHECKPOINT_INSPECT ||
+          path === CHECKPOINT_APPLY)
       ) {
         // Also covers post-recovery HTTP started as PID 1. Refuse before
         // reading any body, admitting work, or touching bundle storage.

@@ -36,6 +36,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { checkpointAlias, MAX_CHECKPOINTS } from "../../runner/src/bundles.js";
 import { BoardData, DEFAULT_STATUSES, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { afterInboxBoundary, type InboxPageQuery } from "./board/inbox.js";
@@ -58,6 +59,13 @@ export class RepositoryChangeConflict extends ToolFailure {
       `The repository or base branch cannot change while ${pendingRepositoryEffects} repository decisions or effect claims remain.`,
     );
   }
+}
+
+export interface VerifiedCheckpointAlias {
+  source: string;
+  alias: string;
+  sha: string;
+  slot: number;
 }
 
 export type ProjectRow = typeof t.project.$inferSelect;
@@ -1634,6 +1642,59 @@ export class Board extends BoardData {
         { issueId: issue.id, sessionId, source, alias, sha, state },
       );
     });
+  }
+
+  listVerifiedRunnerCheckpoints(sessionId: string): VerifiedCheckpointAlias[] {
+    const session = this.getSession(sessionId);
+    const issue = session && this.getIssue(session.issueId);
+    if (
+      !session?.writes ||
+      session.finalizedAt !== null ||
+      session.branch === null ||
+      session.publicationAnchor === null ||
+      issue?.branch !== session.branch
+    )
+      return [];
+
+    const historyLimit = MAX_CHECKPOINTS * 2;
+    const records = this.#log.list({
+      projectId: issue.projectId,
+      issueId: issue.id,
+      sessionId,
+      types: ["session.checkpoint_alias"],
+      limit: historyLimit + 1,
+    });
+    if (records.length > historyLimit) return [];
+    const byAlias = new Map<string, { approved: VerifiedCheckpointAlias; verified: boolean }>();
+    for (const { line } of records) {
+      const { source, alias, sha, state } = line.payload;
+      if (
+        line.actor.kind !== "system" ||
+        line.trust !== "relay" ||
+        typeof source !== "string" ||
+        typeof alias !== "string" ||
+        typeof sha !== "string" ||
+        !GitSha.safeParse(sha).success
+      )
+        continue;
+      const slot = Number(alias.slice(alias.lastIndexOf("/") + 1));
+      if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_CHECKPOINTS) continue;
+      if (alias !== checkpointAlias(sessionId, slot)) continue;
+      const previous = byAlias.get(alias);
+      if (previous && (previous.approved.sha !== sha || previous.approved.source !== source))
+        return [];
+      if (state === "authorized" && !previous)
+        byAlias.set(alias, { approved: { source, alias, sha, slot }, verified: false });
+      if (state === "verified" && previous) previous.verified = true;
+    }
+
+    const retained = new Map(this.listWorkerCheckpoints(issue).map(({ ref, sha }) => [ref, sha]));
+    return [...byAlias.values()]
+      .filter(
+        ({ approved, verified }) => verified && retained.get(approved.source) === approved.sha,
+      )
+      .map(({ approved }) => approved)
+      .sort((left, right) => left.slot - right.slot);
   }
 
   listWorkerCheckpoints(issue: Pick<IssueRow, "id" | "projectId">) {

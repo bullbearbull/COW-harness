@@ -1684,6 +1684,99 @@ it("requires the current generation and exact bounded session slot before a chec
   expect(await ws.remove(issueId, generation, sessionId)).toBe("checked");
 });
 
+it("inspects only an exact scoped checkpoint and applies it only on explicit clean fast-forward", async () => {
+  const { ws, repo, issueId, branch, first, second } = await makeFixture();
+  const sessionId = "ses_applyCheckpoint";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const reference = checkpointAlias(sessionId, 0);
+  git(repo, "update-ref", reference, second);
+  const input = {
+    issueId,
+    sessionId,
+    generation,
+    branch,
+    base: first,
+    head: second,
+    reference,
+    slot: 0,
+  };
+  const tracker = new ProcessTracker();
+  vi.spyOn(tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  vi.spyOn(tracker, "requireIdleWorkspaceForCancellation").mockResolvedValue(undefined);
+  const token = "fixture-checkpoint-full-token";
+  const readToken = "fixture-checkpoint-read-token";
+  const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token, readToken }));
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing fixture listener");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const client = new RunnerClient({ baseUrl, token });
+    const rawRead = await fetch(`${baseUrl}/v1/workspaces/checkpoint-apply`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${readToken}`, "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    expect(rawRead.status).toBe(403);
+    await expect(client.inspectWorkspaceCheckpoint(input)).resolves.toMatchObject({
+      base: first,
+      head: second,
+      summary: expect.any(String),
+    });
+    const work = ws.worktreePath(issueId);
+    expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    for (const wrong of [
+      { ...input, reference: checkpointAlias("ses_foreign", 0) },
+      { ...input, generation: randomUUID() },
+      { ...input, head: "b".repeat(second.length) },
+      { ...input, reference: checkpointAlias(sessionId, 1) },
+    ]) {
+      await expect(client.applyWorkspaceCheckpoint(wrong)).rejects.toBeInstanceOf(RunnerError);
+      expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    }
+    const tree = git(repo, "rev-parse", `${second}^{tree}`);
+    const divergent = git(
+      repo,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit-tree",
+      tree,
+      "-m",
+      "Unrelated fixture",
+    );
+    const other = checkpointAlias(sessionId, 1);
+    git(repo, "update-ref", other, divergent);
+    await expect(
+      client.applyWorkspaceCheckpoint({
+        ...input,
+        slot: 1,
+        reference: other,
+        head: divergent,
+      }),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    expect(git(work, "rev-parse", "HEAD")).toBe(first);
+    const untracked = path.join(work, "untracked-fixture.txt");
+    await writeFile(untracked, "dirty fixture");
+    await expect(client.applyWorkspaceCheckpoint(input)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await readFile(untracked, "utf8")).toBe("dirty fixture");
+    await rm(untracked);
+    await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
+    await expect(client.applyWorkspaceCheckpoint(input)).resolves.toEqual({ head: second });
+    await expect(ws.status(issueId, true)).resolves.toMatchObject({ head: second, clean: true });
+    expect(git(repo, "rev-parse", reference)).toBe(second);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+});
+
 it("reports and removes ignored outputs only in scoped discard", async () => {
   const { ws, issueId, branch, first } = await makeFixture();
   await ws.prepareBranch({ issueId, sessionId: "ses_scope", branch, start: first });

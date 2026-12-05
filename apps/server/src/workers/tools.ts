@@ -6,6 +6,10 @@ import { ToolFailure } from "../tools/errors.js";
 const path = z.string().min(1);
 const positiveInteger = z.number().int().positive();
 
+export const CHECKPOINT_SELECTION = z.strictObject({
+  alias: z.string().min(1).max(128),
+});
+
 export const WORKER_INPUTS = {
   read_file: z.strictObject({
     path,
@@ -35,6 +39,8 @@ export const WORKER_INPUTS = {
     paths: z.array(path).optional(),
   }),
   git_log: z.strictObject({ max: positiveInteger.optional() }),
+  inspect_checkpoint: CHECKPOINT_SELECTION,
+  apply_checkpoint: CHECKPOINT_SELECTION,
 };
 
 export type WorkerToolName = keyof typeof WORKER_INPUTS;
@@ -51,6 +57,10 @@ export const WORKER_TOOL_DESCRIPTIONS: Record<WorkerToolName, string> = {
   git_diff: "Read workspace Git changes, optionally limited to paths or staged changes.",
   git_commit: "Commit workspace changes to the issue branch. Does not push.",
   git_log: "Read recent commits in the workspace.",
+  inspect_checkpoint:
+    "Inspect a verified retained checkpoint by its advertised alias without changing the workspace.",
+  apply_checkpoint:
+    "Explicitly fast-forward from the pinned base to a verified retained checkpoint by its advertised alias. Does not publish.",
 };
 
 const WRITES = new Set<WorkerToolName>([
@@ -61,13 +71,25 @@ const WRITES = new Set<WorkerToolName>([
   "run_command",
 ]);
 
-export function workerToolNames(spec: RoleSpec): Set<WorkerToolName> {
+export function isCheckpointTool(
+  name: WorkerToolName,
+): name is "inspect_checkpoint" | "apply_checkpoint" {
+  return name === "inspect_checkpoint" || name === "apply_checkpoint";
+}
+
+export function workerToolNames(spec: RoleSpec, canAccessCheckpoints = false): Set<WorkerToolName> {
   const names = new Set<WorkerToolName>();
   for (const name of spec.tools) {
     if (!isWorkerTool(name)) {
       throw new ToolFailure("invalid_input", "Worker role settings contain an unknown tool.");
     }
-    if (spec.writesBranch || !WRITES.has(name)) names.add(name);
+    if (!isCheckpointTool(name) && (spec.writesBranch || !WRITES.has(name))) names.add(name);
+  }
+  if (spec.writesBranch && canAccessCheckpoints) {
+    if (names.has("git_diff") || spec.tools.includes("inspect_checkpoint"))
+      names.add("inspect_checkpoint");
+    if (names.has("git_commit") || spec.tools.includes("apply_checkpoint"))
+      names.add("apply_checkpoint");
   }
   return names;
 }

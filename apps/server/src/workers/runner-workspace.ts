@@ -6,7 +6,7 @@ import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.
 import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
-import type { WorkerToolName } from "./tools.js";
+import { isCheckpointTool, type WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -350,7 +350,7 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
 
   async call(sessionId: string, tool: WorkerToolName, input: unknown): Promise<unknown> {
     checkSession(sessionId);
-    if (!READ_TOOLS.has(tool)) {
+    if (isCheckpointTool(tool) || !READ_TOOLS.has(tool)) {
       throw new ToolFailure("forbidden", "This runner checkout is read-only.");
     }
     const scope = this.#sessions.get(sessionId);
