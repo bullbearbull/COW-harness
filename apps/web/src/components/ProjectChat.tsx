@@ -1,4 +1,4 @@
-import type { ActorKind, MessageEnvelope } from "@cow-harness/protocol";
+import { type ActorKind, EventId, type MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import { MessageForm } from "./MessageForm";
 import { MessageOutputs } from "./MessageOutputs";
@@ -36,7 +36,12 @@ export function ProjectChat({ messages, api, chatDisabled }: Props) {
       <MessageForm
         label="Project message"
         disabled={chatDisabled}
-        onSend={(text) => api.postChat(text)}
+        useSubmissionKey
+        onSend={async (text, key) => {
+          const receipt = await api.postChat(text, key);
+          if (!EventId.safeParse(receipt?.messageId).success)
+            throw new Error("Missing chat delivery receipt.");
+        }}
       />
     </section>
   );
