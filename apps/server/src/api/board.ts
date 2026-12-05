@@ -488,7 +488,17 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   app.get("/api/issues/:issueId/sessions", (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
     const { rows: sessions, nextCursor } = keyed(c, board.listSessions(issue.id));
-    return c.json({ sessions: sessions.map((session) => board.sessionView(session)), nextCursor });
+    const blocked = board.chainLimitedWorkerNotices(
+      issue,
+      sessions.map(({ id }) => id),
+    );
+    return c.json({
+      sessions: sessions.map((session) => ({
+        ...board.sessionView(session),
+        ...(blocked.has(session.id) ? { noticeBlocked: "agent_chain_limit" as const } : {}),
+      })),
+      nextCursor,
+    });
   });
 
   app.get("/api/sessions/:sessionId", (c) => {

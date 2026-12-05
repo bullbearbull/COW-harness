@@ -168,6 +168,12 @@ function IssueSessions({
       <ol className="board-issues">
         {sessions.data?.rows.map((session) => (
           <li key={session.id}>
+            {session.noticeBlocked === "agent_chain_limit" && (
+              <p>
+                A Worker update was recorded, but automatic delivery was blocked by the project wake
+                limit.
+              </p>
+            )}
             <SessionActivity
               api={api}
               revision={revisionFor(`activities:${session.id}`)}

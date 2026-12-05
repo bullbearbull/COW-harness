@@ -132,7 +132,11 @@ export const BoardQueryInput = z.strictObject({
       limit: z.number().int().min(1).max(50).optional(),
       cursor: z.number().int().positive().optional(),
     }),
-    z.strictObject({ kind: z.literal("issue"), issue: z.union([IssueId, IssueKey]) }),
+    z.strictObject({
+      kind: z.literal("issue"),
+      issue: z.union([IssueId, IssueKey]),
+      sessionId: SessionId.optional(),
+    }),
     z.strictObject({ kind: z.literal("teams") }),
     z.strictObject({ kind: z.literal("labels"), team: TeamReference }),
   ]),

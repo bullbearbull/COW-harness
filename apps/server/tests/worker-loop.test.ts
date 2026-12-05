@@ -943,8 +943,16 @@ describe("BuiltinWorkers", () => {
       expect(f.activities().at(-1)).toMatchObject({ type: "error" });
       const notices = f.matching("session.run_limit");
       expect(notices).toHaveLength(overdue ? 1 : 0);
+      const failed = f.matching("session.worker_failed");
+      expect(failed).toHaveLength(1);
+      // The result has its own wake when the watchdog was recorded first.
       expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject(
-        overdue ? [{ agentId: f.orchestrator.id, triggerId: notices[0]?.id, attempts: 1 }] : [],
+        [...notices, ...failed].map(({ id }) => ({
+          agentId: f.orchestrator.id,
+          triggerId: id,
+          state: "done",
+          attempts: 1,
+        })),
       );
     },
   );
@@ -1026,10 +1034,12 @@ describe("BuiltinWorkers", () => {
     expect(
       f.matching("session.tool_failure_observed").map(({ payload }) => payload.fingerprint),
     ).toEqual(["a".repeat(64)]);
-    expect(f.matching("model.turn").map(({ payload }) => payload.callFingerprint)).toEqual([
-      "a".repeat(64),
-      "b".repeat(64),
-    ]);
+    expect(
+      f
+        .matching("model.turn")
+        .filter(({ actor }) => actor.kind === "worker")
+        .map(({ payload }) => payload.callFingerprint),
+    ).toEqual(["a".repeat(64), "b".repeat(64)]);
   });
 
   it.each([
@@ -1123,7 +1133,10 @@ describe("BuiltinWorkers", () => {
       await f.until("complete");
       expect(JSON.stringify(prompts).split("allowed queued directive")).toHaveLength(2);
       expect(JSON.stringify(prompts)).not.toContain("blocked queued directive");
-      expect(f.matching("model.turn").at(-1)?.payload.callFingerprint).toBe(allowed);
+      expect(
+        f.matching("model.turn").findLast(({ actor }) => actor.kind === "worker")?.payload
+          .callFingerprint,
+      ).toBe(allowed);
       expect(JSON.stringify(f.activities()).split("allowed queued directive")).toHaveLength(2);
       expect(JSON.stringify(f.activities())).not.toContain("blocked queued directive");
       expect(f.matching("session.prompt_refused")).toMatchObject([
@@ -1694,6 +1707,12 @@ describe("BuiltinWorkers", () => {
     await f.workers.cancel(f.row.id, "No longer needed.");
     expect(model.doGenerateCalls[0]?.abortSignal?.aborted).toBe(true);
     expect(f.state()).toBe("canceled");
+    for (const type of [
+      "session.worker_completed",
+      "session.worker_failed",
+      "session.worker_question",
+    ])
+      expect(f.matching(type)).toEqual([]);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:canceled"]);
     expect(f.rowNow()?.finalizedAt).not.toBeNull();
     expect(f.matching("session.canceled")[0]?.payload).toMatchObject({
@@ -2199,5 +2218,52 @@ describe("BuiltinWorkers", () => {
       upstream,
     );
     await expect(unconnectedWorkspace.stopAll(f.row.id)).rejects.toMatchObject(upstream);
+  });
+});
+
+it("wakes a real built-in Worker question once and reads the bounded structured result by session", async () => {
+  const question = "What color should it be?\nInclude the accent.";
+  const { model } = scriptedModel([
+    {
+      text: JSON.stringify({
+        status: "needs_input",
+        summary: "One decision",
+        questions: [question],
+      }),
+    },
+  ]);
+  const f = fixture(model, { role: "explore" });
+  await f.start();
+  await f.until("awaitingInput");
+  await f.engine.idle();
+  const events = f.matching("session.worker_question");
+  expect(events.map(({ payload }) => payload)).toEqual([
+    { sessionId: f.row.id, issueId: f.issue.id, reason: "worker_question" },
+  ]);
+  expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject([
+    { agentId: f.orchestrator.id, triggerId: events[0]?.id, attempts: 1, state: "done" },
+  ]);
+  const issue = f.engine.board.getIssue(f.issue.id);
+  if (!issue?.threadId || !events[0]) throw new Error("Missing fixture scope.");
+  const result = await f.engine.tools.run(
+    {
+      agent: { kind: "orchestrator", id: f.orchestrator.id },
+      layer: "orchestrator",
+      projectId: issue.projectId,
+      threadId: issue.threadId,
+      triggerEventId: events[0].id,
+    },
+    "board_query",
+    { filter: { kind: "issue", issue: f.issue.id, sessionId: f.row.id } },
+    "read_question",
+  );
+  expect(result).toEqual({
+    ok: true,
+    data: {
+      status: "awaitingInput",
+      summary: "One decision",
+      questions: [question],
+      trust: "external",
+    },
   });
 });

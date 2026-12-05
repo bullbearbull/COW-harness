@@ -4,11 +4,16 @@ import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
 import {
+  isWorkerResultWake,
   isWorkerWake,
   knownWakeTrigger,
   type WakeStore,
+  WORKER_COMPLETED,
+  WORKER_FAILED,
+  WORKER_QUESTION,
   WORKER_RUN_LIMIT,
   WORKER_STALE,
+  workerResultThreadEligible,
   workerWakeReason,
 } from "./wakes.js";
 
@@ -287,6 +292,26 @@ export class Router {
         const limited = chainLimited.get(stored) ?? [];
         limited.push(stored.line.id);
         chainLimited.set(stored, limited);
+        if (
+          thread !== undefined &&
+          isWorkerWake(stored.line.type) &&
+          typeof stored.line.payload.issueId === "string" &&
+          typeof stored.line.payload.sessionId === "string"
+        ) {
+          log.append({
+            projectId: stored.line.project,
+            threadId: thread.id,
+            actor: { kind: "system", id: systemActorId },
+            trust: "relay",
+            type: "session.wake_blocked",
+            causedBy: stored.line.id,
+            payload: {
+              issueId: stored.line.payload.issueId,
+              sessionId: stored.line.payload.sessionId,
+              reason: "agent_chain_limit",
+            },
+          });
+        }
         return;
       }
     };
@@ -389,15 +414,22 @@ export class Router {
       (line.thread !== null && issue.threadId !== line.thread)
     )
       return undefined;
-    const [creation] = log.list({
+    if (
+      (line.type === WORKER_COMPLETED && session.state !== "complete") ||
+      (line.type === WORKER_FAILED && session.state !== "error") ||
+      (line.type === WORKER_QUESTION && session.state !== "awaitingInput")
+    )
+      return undefined;
+    const creations = log.list({
       projectId: line.project,
       types: ["session.created"],
       sessionId,
       issueId,
       beforeSeq: seq,
-      limit: 1,
+      limit: isWorkerResultWake(line.type) ? 2 : 1,
     });
-    const started = creation?.line;
+    if (creations.length !== 1) return undefined;
+    const started = creations[0]?.line;
     // Only the originating Orchestrator can receive a Worker notice. An
     // issue association (including a decision-only thread) assigns no caller.
     if (
@@ -414,7 +446,9 @@ export class Router {
       thread?.projectId !== line.project ||
       thread.orchestratorId !== started.actor.id ||
       (line.thread !== null && line.thread !== thread.id) ||
-      (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
+      (isWorkerResultWake(line.type)
+        ? !workerResultThreadEligible(thread.status, log.get(thread.openEventId)?.line.type)
+        : line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
     )
       return undefined;
     return thread;

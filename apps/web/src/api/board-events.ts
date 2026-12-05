@@ -90,6 +90,7 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
     case "session.created":
     case "session.updated":
     case "session.finalized":
+    case "session.wake_blocked":
       return [...scoped("sessions", issue), "inbox"];
     default:
       if (type.startsWith("link.") || type === "issue.pull_linked") {

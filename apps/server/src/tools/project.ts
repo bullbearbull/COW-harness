@@ -1,5 +1,10 @@
 import { checkBoundary, checkSecrets, OPEN_SESSION_STATES } from "@cow-harness/policy";
-import { MemoryReadInput, MemoryWriteInput, RequestThreadInput } from "@cow-harness/protocol";
+import {
+  isClosedThread,
+  MemoryReadInput,
+  MemoryWriteInput,
+  RequestThreadInput,
+} from "@cow-harness/protocol";
 import type { TeamRow } from "../board/data.js";
 import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
 import { decisionMemoryNotice, isDecisionMemorySubject } from "../decision-memory.js";
@@ -7,6 +12,7 @@ import type { EventLog } from "../events/log.js";
 import type { Messages } from "../messages.js";
 import { boundaryConfig } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
+import { maskValue } from "./redact.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
 
 const ISSUE_PAGE = 20;
@@ -31,6 +37,150 @@ function getIssue(board: Board, project: ProjectRow, reference: string): IssueRo
     : board.getIssue(reference);
   if (issue === undefined || issue.projectId !== project.id) throw notFound("The issue");
   return issue;
+}
+
+const RESULT_ACTIVITY_LIMIT = 128;
+const SUMMARY_MAX_BYTES = 2048;
+const QUESTION_MAX_BYTES = 1024;
+const QUESTION_LIMIT = 5;
+
+function resultExcerpt(value: string, maxBytes: number): string {
+  const masked = maskValue(value).trim();
+  let size = 0;
+  let end = 0;
+  for (const character of masked) {
+    size += Buffer.byteLength(character);
+    if (size > maxBytes) break;
+    end += character.length;
+  }
+  return masked.slice(0, end);
+}
+
+/**
+ * Result visibility follows the durable session origin, never a decision link
+ * or the issue's current owning thread. Missing and denied results look alike.
+ */
+function readWorkerResult(
+  board: Board,
+  log: EventLog,
+  systemActorId: string,
+  project: ProjectRow,
+  call: ToolCall,
+  issueReference: string,
+  sessionId: string,
+) {
+  const absent = () => notFound("The session result");
+  if (call.layer !== "orchestrator" || call.agent.kind !== "orchestrator" || call.threadId === null)
+    throw absent();
+  const thread = board.getThread(call.threadId);
+  if (
+    thread?.projectId !== project.id ||
+    thread.orchestratorId !== call.agent.id ||
+    isClosedThread(thread.status) ||
+    thread.status === "failed" ||
+    thread.status === "stopped"
+  )
+    throw absent();
+
+  const reference = `${project.key}-`;
+  const issue = issueReference.startsWith(reference)
+    ? board.getIssueByNumber(project.id, Number(issueReference.slice(reference.length)))
+    : board.getIssue(issueReference);
+  const session = board.getSession(sessionId);
+  if (
+    issue?.projectId !== project.id ||
+    session?.issueId !== issue.id ||
+    !["complete", "error", "awaitingInput"].includes(session.state)
+  )
+    throw absent();
+
+  const [origin, duplicate] = log.list({
+    projectId: project.id,
+    types: ["session.created"],
+    sessionId,
+    limit: 2,
+  });
+  if (
+    origin === undefined ||
+    duplicate !== undefined ||
+    origin.line.trust !== "relay" ||
+    (origin.line.thread !== null && origin.line.thread !== thread.id) ||
+    origin.line.actor.kind !== "orchestrator" ||
+    origin.line.actor.id !== call.agent.id ||
+    origin.line.payload.issueId !== issue.id ||
+    origin.line.payload.workerId !== session.workerId
+  )
+    throw absent();
+
+  const status = session.state;
+  const structured = session.result;
+  if (
+    status === "awaitingInput" &&
+    structured?.status === "needs_input" &&
+    typeof structured.summary === "string" &&
+    Array.isArray(structured.questions)
+  ) {
+    return {
+      status,
+      summary: resultExcerpt(structured.summary, SUMMARY_MAX_BYTES),
+      questions: structured.questions
+        .slice(0, QUESTION_LIMIT)
+        .filter((question): question is string => typeof question === "string")
+        .map((question) => resultExcerpt(question, QUESTION_MAX_BYTES)),
+      trust: "external",
+    };
+  }
+
+  const kind =
+    status === "awaitingInput" ? "elicitation" : status === "complete" ? "response" : "error";
+  const activity = log
+    .list({
+      projectId: project.id,
+      types: ["activity.created"],
+      sessionId,
+      afterSeq: origin.seq,
+      latest: RESULT_ACTIVITY_LIMIT,
+    })
+    .findLast(({ line }) => {
+      if (line.payload.sessionId !== session.id || line.payload.type !== kind) return false;
+      // Finalizer recovery logs these terminal activities as system/relay,
+      // potentially against the issue's current thread, not the session origin.
+      if (line.actor.kind === "system")
+        return (
+          kind !== "elicitation" &&
+          line.actor.id === systemActorId &&
+          line.payload.authorId === systemActorId &&
+          line.trust === "relay"
+        );
+      return (
+        (line.thread === null || line.thread === thread.id) &&
+        line.actor.kind === "worker" &&
+        line.actor.id === session.workerId &&
+        line.payload.authorId === session.workerId &&
+        line.trust === (kind === "response" ? "external" : "relay")
+      );
+    })?.line.payload;
+  const body = activity?.body;
+  // Legacy elicitation stored only one display string. Its line breaks do
+  // not reliably delimit individual questions or a separate summary.
+  return {
+    status,
+    summary:
+      kind === "response" &&
+      body !== null &&
+      typeof body === "object" &&
+      "summary" in body &&
+      typeof body.summary === "string"
+        ? resultExcerpt(body.summary, SUMMARY_MAX_BYTES)
+        : kind === "error" && typeof body === "string"
+          ? resultExcerpt(body, SUMMARY_MAX_BYTES)
+          : null,
+    questions:
+      kind === "elicitation" && typeof body === "string"
+        ? [resultExcerpt(body, QUESTION_MAX_BYTES)]
+        : [],
+    trust: "external",
+  };
 }
 
 function teamView(team: TeamRow) {
@@ -140,9 +290,23 @@ export function createProjectHandlers(
   board: Board,
   messages: Messages,
   log: EventLog,
+  systemActorId: string,
 ): ToolHandlers {
   return {
     board_query: ({ filter }, call) => {
+      if (filter.kind === "issue" && filter.sessionId !== undefined) {
+        const project = board.getProject(call.projectId);
+        if (project === undefined) throw notFound("The session result");
+        return readWorkerResult(
+          board,
+          log,
+          systemActorId,
+          project,
+          call,
+          filter.issue,
+          filter.sessionId,
+        );
+      }
       const project = requireProject(board, call.projectId);
       const teams = board.listTeams(project.id);
       switch (filter.kind) {
