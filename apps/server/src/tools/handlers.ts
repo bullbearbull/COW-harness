@@ -196,6 +196,17 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     if (!open && thread.status === "blocked") board.setThreadStatus(threadId, "working");
   }
 
+  function replacementReviewPending(card: DecisionRow) {
+    const detail = card.execution?.detail;
+    return (
+      card.execution?.outcome === "no_effect" &&
+      typeof detail === "object" &&
+      detail !== null &&
+      "reason" in detail &&
+      detail.reason === "replacement_review_pending"
+    );
+  }
+
   async function pendReplacementMerge(
     call: ToolCall,
     thread: ThreadRow,
@@ -203,32 +214,28 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     action: MergeAction,
     liveHead: string,
     message: string,
-    confirmedNoEffect = false,
   ): Promise<void> {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
-    const closed = log.transaction(() => {
+    // Read the replacement summary before retiring the old card. Once closed,
+    // the audit and the notice must already exist in the same transaction.
+    const text = await replacementReview(deps.repo, action, card.id, liveHead);
+    log.transaction(() => {
       const current = ownDecision(card.id, call);
-      const withdrawn = current.status === "withdrawn";
-      const recorded = current.execution?.detail as { reason?: unknown } | undefined;
-      // Withdrawing the old approval while we await the new head does not
-      // discard the host's confirmed refusal or the replacement-review notice.
       if (
-        (withdrawn && (!confirmedNoEffect || recorded?.reason === "head_changed")) ||
+        current.status !== "answered" ||
         current.executedAt !== null ||
         mergeNeedsReconciliation(
           current.execution,
           board.getExternal(effectKey("decision", card.id))?.result === null,
         )
       )
-        return false;
-      if (!withdrawn) board.withdrawDecision(card.id);
+        return;
+      board.withdrawDecision(card.id);
       board.recordExecution(
         card.id,
         {
           ok: false,
-          ...(confirmedNoEffect || current.execution?.outcome === "no_effect"
-            ? { outcome: "no_effect" }
-            : {}),
+          ...(current.execution?.outcome === "no_effect" ? { outcome: "no_effect" } : {}),
           detail: {
             code: "conflict",
             reason: "head_changed",
@@ -239,35 +246,49 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         },
         { ...meta(call), actor, projectId: call.projectId },
       );
-      if (!withdrawn)
-        messages.post({
-          projectId: call.projectId,
-          threadId: thread.id,
-          from: actor,
-          to: owner(project(call)),
-          kind: "decision.close",
-          body: { decisionId: card.id, reason: "The pull request head changed." },
-          replyTo: card.requestEventId,
-          trust: "relay",
-          causedBy: call.callEventId,
-        });
+      messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: actor,
+        to: owner(project(call)),
+        kind: "decision.close",
+        body: { decisionId: card.id, reason: "The pull request head changed." },
+        replyTo: card.requestEventId,
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
+      // No fresh card or approval is created here. The existing message router wakes the Orchestrator.
+      messages.post({
+        projectId: call.projectId,
+        threadId: thread.id,
+        from: actor,
+        to: { kind: "orchestrator", id: thread.orchestratorId },
+        kind: "thread.message",
+        body: { text },
+        trust: "relay",
+        causedBy: call.callEventId,
+      });
       settleThreadStatus(thread.id);
-      return true;
     });
-    if (!closed) return;
+  }
 
-    // No fresh card or approval is created here. The existing message router wakes the Orchestrator.
-    const text = await replacementReview(deps.repo, action, card.id, liveHead);
-    messages.post({
-      projectId: call.projectId,
-      threadId: thread.id,
-      from: actor,
-      to: { kind: "orchestrator", id: thread.orchestratorId },
-      kind: "thread.message",
-      body: { text },
-      trust: "relay",
-      causedBy: call.callEventId,
-    });
+  async function finishReplacementReview(
+    call: ToolCall,
+    thread: ThreadRow,
+    card: DecisionRow,
+    action: MergeAction,
+  ): Promise<never> {
+    const head = GitSha.safeParse(
+      await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
+    );
+    if (!head.success || head.data === action.headSha)
+      throw new ToolFailure(
+        "conflict",
+        "The replacement pull request head could not be confirmed.",
+      );
+    const message = "The pull request head changed. A new merge approval is required.";
+    await pendReplacementMerge(call, thread, card, action, head.data, message);
+    throw new ToolFailure("conflict", message);
   }
 
   async function reconcileMerge(
@@ -670,7 +691,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       log.transaction(() => {
         const thread = ownThread(call);
         const card = ownDecision(input.decisionId, call);
-        if (decisionRecord(card).action?.type === "preserved_ref.discard")
+        const action = decisionRecord(card).action;
+        if (action?.type === "preserved_ref.discard")
           throw new ToolFailure("forbidden", "Preserved work is managed by the project owner.");
         if (card.status !== "open" && card.status !== "answered") {
           throw new ToolFailure("conflict", `The decision card is already ${card.status}.`);
@@ -679,6 +701,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           card.status === "answered" &&
           (card.executedAt !== null ||
             card.execution?.outcome === "result_unknown" ||
+            (action?.type === "pr.merge" &&
+              (mergeNeedsReconciliation(card.execution, false) ||
+                replacementReviewPending(card))) ||
             board.getExternal(effectKey("decision", card.id)) !== undefined)
         ) {
           throw new ToolFailure(
@@ -760,6 +785,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const priorReconciliation = reconcileIfNeeded(card);
       if (priorReconciliation !== undefined) return priorReconciliation;
       requireUnclaimed();
+      if (action.type === "pr.merge" && replacementReviewPending(card))
+        return finishReplacementReview(call, thread, card, action);
       const live = await hostCall(() => readLive(deps, action));
       const fresh = ownDecision(card.id, call);
       if (fresh.status === "withdrawn") {
@@ -771,6 +798,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const freshReconciliation = reconcileIfNeeded(fresh);
       if (freshReconciliation !== undefined) return freshReconciliation;
       requireUnclaimed();
+      if (action.type === "pr.merge" && replacementReviewPending(fresh))
+        return finishReplacementReview(call, thread, fresh, action);
       const check = checkDecisionExecute(decisionRecord(fresh), live, allowed);
       if (!check.ok) {
         if (
@@ -825,32 +854,25 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           (action.type === "pr.merge" && error instanceof MergeNoEffectError) ||
           (action.type === "branch.delete" && error instanceof BranchDeleteNoEffectError)
         ) {
-          // Only a typed no-effect result can release the once-approved claim.
+          const replaceReview =
+            action.type === "pr.merge" &&
+            error instanceof MergeNoEffectError &&
+            error.reason === "head_changed";
+          // Write the recovery marker in the same transaction that releases
+          // the effect claim, before any replacement head or diff reads.
           const preserved = recordFailure(
-            { ok: false, outcome: "no_effect", detail: { ...failure } },
+            {
+              ok: false,
+              outcome: "no_effect",
+              detail: {
+                ...failure,
+                ...(replaceReview ? { reason: "replacement_review_pending" } : {}),
+              },
+            },
             true,
           );
           if (preserved !== undefined) return preserved;
-          if (
-            action.type === "pr.merge" &&
-            error instanceof MergeNoEffectError &&
-            error.reason === "head_changed"
-          ) {
-            const head = GitSha.safeParse(
-              await deps.repo.pullRequestHead(action.repo, action.pr).catch(() => undefined),
-            );
-            if (head.success && head.data !== action.headSha) {
-              await pendReplacementMerge(
-                call,
-                thread,
-                card,
-                action,
-                head.data,
-                failure.message,
-                true,
-              );
-            }
-          }
+          if (replaceReview) return finishReplacementReview(call, thread, card, action);
           throw new ToolFailure(failure.code, failure.message, failure.retryable);
         }
         const merge = action.type === "pr.merge";

@@ -811,7 +811,7 @@ describe("decision cards", () => {
     await s.engine.idle();
   });
 
-  it("keeps the replacement-review audit and notice when the card is withdrawn during head lookup", async () => {
+  it("blocks card withdrawal during the replacement head lookup", async () => {
     const s = setup();
     const { call } = await openThread(s);
     const decisionId = await mergeCard(s, call);
@@ -870,7 +870,7 @@ describe("decision cards", () => {
           { decisionId, reason: "Withdraw the stale review." },
           "tool_concurrent_close",
         ),
-      ).toMatchObject({ ok: true });
+      ).toMatchObject({ ok: false, error: { code: "conflict" } });
     } finally {
       releaseHead(head);
     }
@@ -887,6 +887,114 @@ describe("decision cards", () => {
     expect(s.engine.log.list({ types: ["message.decision.close"] })).toHaveLength(1);
     expect(s.repo.merged).toEqual([]);
     await s.engine.idle();
+  });
+
+  it.each(["timeout", "conflict", "upstream"] as const)(
+    "shares reconciliation with close for a legacy %s merge failure without a claim",
+    async (code) => {
+      const s = setup();
+      try {
+        const { thread, call } = await openThread(s);
+        const decisionId = await mergeCard(s, call);
+        s.engine.answerDecision(decisionId, s.ownerId, 0);
+        await s.engine.idle();
+        s.engine.board.recordExecution(
+          decisionId,
+          { ok: false, detail: { code, message: "An older adapter returned an error." } },
+          { actor: call.agent, trust: "relay", threadId: thread.id, projectId: s.projectId },
+        );
+        const key = effectKey("decision", decisionId);
+        expect(s.engine.board.getExternal(key)).toBeUndefined();
+        expect(
+          await fails(s, call, "decision_close", { decisionId, reason: "Close the old card." }),
+        ).toMatchObject({ code: "conflict", message: expect.stringContaining("unresolved") });
+        expect(s.engine.board.getDecision(decisionId)?.status).toBe("answered");
+        expect(await fails(s, call, "decision_execute", { decisionId })).toMatchObject({
+          code: "conflict",
+          message: expect.stringContaining("Reconcile"),
+        });
+        expect(s.repo.merged).toEqual([]);
+        const mergeSha = "d".repeat(40);
+        vi.spyOn(s.repo, "pullRequestMergeResult").mockResolvedValueOnce({
+          mergeSha,
+          mergedHeadSha: "a".repeat(40),
+        });
+        expect(await ok(s, call, "decision_execute", { decisionId })).toMatchObject({
+          executed: true,
+          reconciled: true,
+          mergeSha,
+        });
+        expect(s.repo.merged).toEqual([]);
+      } finally {
+        await s.engine.close();
+      }
+    },
+  );
+
+  it("recovers an interrupted replacement notice without rerunning the approved merge", async () => {
+    const s = setup();
+    try {
+      const { call } = await openThread(s);
+      const decisionId = await mergeCard(s, call);
+      s.engine.answerDecision(decisionId, s.ownerId, 0);
+      await s.engine.idle();
+      const head = "c".repeat(40);
+      const merge = vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+        s.repo.heads.set(`${REPO}#1`, head);
+        throw new MergeNoEffectError("conflict", "The head changed.", false, "head_changed");
+      });
+      const original = s.engine.messages.post.bind(s.engine.messages);
+      const post = vi.spyOn(s.engine.messages, "post").mockImplementation((input) => {
+        if (input.kind === "thread.message")
+          throw new Error("Fixture interrupted notice delivery.");
+        return original(input);
+      });
+      await fails(s, call, "decision_execute", { decisionId });
+      post.mockRestore();
+
+      expect(s.engine.board.getExternal(effectKey("decision", decisionId))).toBeUndefined();
+      expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+        status: "answered",
+        executedAt: null,
+        execution: { outcome: "no_effect", detail: { reason: "replacement_review_pending" } },
+      });
+      expect(
+        s.engine.log.list({ types: ["message.thread.message", "message.decision.close"] }),
+      ).toHaveLength(0);
+      expect(
+        await fails(s, call, "decision_close", { decisionId, reason: "Close the old card." }),
+      ).toMatchObject({ code: "conflict" });
+
+      const resumed = new ToolRunner(
+        s.engine.log,
+        s.engine.board,
+        createHandlers({
+          log: s.engine.log,
+          board: s.engine.board,
+          messages: s.engine.messages,
+          assignments: s.engine.assignments,
+          modelAvailable: (name) => s.engine.connector.isAvailable(name),
+          ids: s.engine.ids,
+          systemActorId: s.engine.system.id,
+          workers: s.workers,
+          repo: s.repo,
+        }),
+      );
+      expect(
+        await resumed.run(call, "decision_execute", { decisionId }, "tool_resume_notice"),
+      ).toMatchObject({ ok: false, error: { code: "conflict" } });
+      expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+        status: "withdrawn",
+        execution: { detail: { reason: "head_changed", currentHeadSha: head } },
+      });
+      expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(1);
+      expect(s.engine.log.list({ types: ["message.decision.close"] })).toHaveLength(1);
+      await fails(s, call, "decision_execute", { decisionId });
+      expect(merge).toHaveBeenCalledOnce();
+      expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(1);
+    } finally {
+      await s.engine.close();
+    }
   });
 
   it("notifies the Orchestrator without asserting checks or changes that could not be read", async () => {
