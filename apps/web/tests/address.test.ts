@@ -9,15 +9,29 @@ it.each([
   ["http://127.1.2.3", "http://127.1.2.3"],
   ["http://[::1]:8787", "http://[::1]:8787"],
 ])("accepts secure or development address %s", (address, expected) => {
-  expect(normalizeApiAddress(address)).toBe(expected);
+  const origin = address === "" ? "https://workspace.example.test" : new URL(address).origin;
+  expect(normalizeApiAddress(address, origin)).toBe(expected);
 });
 
 it.each(["http://api.example.test", "http://localhost.example.test", "http://192.168.1.2"])(
   "rejects a non-loopback HTTP address %s",
   (address) => {
-    expect(() => normalizeApiAddress(address)).toThrow("Use HTTPS for a remote API address.");
+    expect(() => normalizeApiAddress(address, address)).toThrow(
+      "Use HTTPS for a remote API address.",
+    );
   },
 );
+
+it.each([
+  ["https://api.example.test", "https://workspace.example.test"],
+  ["https://workspace.example.test:8443", "https://workspace.example.test"],
+  ["http://localhost:8787", "http://localhost:5173"],
+  ["https://localhost:5173", "http://localhost:5173"],
+])("rejects API address %s from a different page origin %s", (address, origin) => {
+  expect(() => normalizeApiAddress(address, origin)).toThrow(
+    "This page only supports an API address with the same origin.",
+  );
+});
 
 it.each([
   "https://workspace.example.test",

@@ -1,3 +1,4 @@
+// @vitest-environment-options {"url":"http://localhost:8787/"}
 import { expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../src/api/client";
 

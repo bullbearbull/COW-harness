@@ -80,7 +80,10 @@ function fakeServer(status: DecisionView["status"] = "open") {
   });
 
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
-    const path = String(input);
+    const address = String(input);
+    const path = address.startsWith(`${window.location.origin}/`)
+      ? address.slice(window.location.origin.length)
+      : address;
     const override = overrides.get(path)?.shift();
     if (override) return override();
     if (path.startsWith("/api/setup/status?")) return Response.json(COMPLETE_SETUP);
@@ -160,24 +163,31 @@ async function selectThread() {
 }
 
 describe("minimal web client", () => {
-  it("connects, persists the session, reloads it, and disconnects", async () => {
-    const user = userEvent.setup();
-    const { fetchImpl } = fakeServer();
-    const mounted = render(<App fetchImpl={fetchImpl} />);
-    await user.type(screen.getByLabelText("API token"), connection.token);
-    await user.type(screen.getByLabelText("Project ID"), connection.projectId);
-    await user.click(screen.getByRole("button", { name: "Connect" }));
+  it.each(["", window.location.origin])(
+    "connects, persists, reloads and disconnects with same-origin address %j",
+    async (baseUrl) => {
+      const user = userEvent.setup();
+      const { fetchImpl } = fakeServer();
+      const mounted = render(<App fetchImpl={fetchImpl} />);
+      if (baseUrl !== "") await user.type(screen.getByLabelText("API address (optional)"), baseUrl);
+      await user.type(screen.getByLabelText("API token"), connection.token);
+      await user.type(screen.getByLabelText("Project ID"), connection.projectId);
+      await user.click(screen.getByRole("button", { name: "Connect" }));
 
-    expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
-    expect(JSON.parse(sessionStorage.getItem("cow.connection") ?? "null")).toEqual(connection);
+      expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+      expect(JSON.parse(sessionStorage.getItem("cow.connection") ?? "null")).toEqual({
+        ...connection,
+        baseUrl,
+      });
 
-    mounted.unmount();
-    render(<App fetchImpl={fetchImpl} />);
-    expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Disconnect" }));
-    expect(sessionStorage.getItem("cow.connection")).toBeNull();
-    expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
-  });
+      mounted.unmount();
+      render(<App fetchImpl={fetchImpl} />);
+      expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Disconnect" }));
+      expect(sessionStorage.getItem("cow.connection")).toBeNull();
+      expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
+    },
+  );
 
   it("posts a project message and displays an incoming Coordinator SSE reply once", async () => {
     sessionStorage.setItem("cow.connection", JSON.stringify(connection));
@@ -297,31 +307,37 @@ function detail(title = thread.title) {
   return { thread: { ...thread, title }, messages, decisions: [card] } satisfies ThreadDetail;
 }
 
-it("does not open a remote HTTP connection entered in the form", async () => {
-  const user = userEvent.setup();
-  const { fetchImpl } = fakeServer();
-  render(<App fetchImpl={fetchImpl} />);
-  await user.type(screen.getByLabelText("API address (optional)"), "http://api.example.test");
-  await user.type(screen.getByLabelText("API token"), connection.token);
-  await user.type(screen.getByLabelText("Project ID"), PROJECT);
-  await user.click(screen.getByRole("button", { name: "Connect" }));
-  expect((await screen.findByRole("alert")).textContent).toContain(
-    "Use HTTPS for a remote API address.",
-  );
-  expect(fetchImpl).not.toHaveBeenCalled();
-  expect(sessionStorage.getItem("cow.connection")).toBeNull();
-});
+it.each(["http://api.example.test", "https://api.example.test"])(
+  "does not open or save cross-origin address %s entered in the form",
+  async (address) => {
+    const user = userEvent.setup();
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    await user.type(screen.getByLabelText("API address (optional)"), address);
+    await user.type(screen.getByLabelText("API token"), connection.token);
+    await user.type(screen.getByLabelText("Project ID"), PROJECT);
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "This page only supports an API address with the same origin.",
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("cow.connection")).toBeNull();
+  },
+);
 
-it("does not restore a saved remote HTTP address", () => {
-  sessionStorage.setItem(
-    "cow.connection",
-    JSON.stringify({ ...connection, baseUrl: "http://api.example.test" }),
-  );
-  const { fetchImpl } = fakeServer();
-  render(<App fetchImpl={fetchImpl} />);
-  expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
-  expect(fetchImpl).not.toHaveBeenCalled();
-});
+it.each(["http://api.example.test", "https://api.example.test"])(
+  "does not restore saved cross-origin address %s",
+  (baseUrl) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify({ ...connection, baseUrl }));
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe(
+      "This page only supports an API address with the same origin.",
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
+  },
+);
 
 it("serializes list and detail reads, displays the finished read, and runs one trailing refresh", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
