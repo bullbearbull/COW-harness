@@ -35,6 +35,7 @@ function validIntent(value: unknown): value is StartIntent {
 }
 
 export type IdentityState = "live" | "gone" | "unknown";
+type WriteDeadline = { readonly aborted: boolean; check(): void };
 type Observe = (pid: number, start: string) => IdentityState | Promise<IdentityState>;
 
 class JournalWriteError extends RunnerError {
@@ -97,6 +98,7 @@ export class TrackedProcessJournal {
     private readonly warn = (message: string) => console.warn(message),
     private readonly limit = JOURNAL_LIMIT,
     private readonly writeTimeoutMs = JOURNAL_WRITE_MS,
+    private readonly now = () => performance.now(),
   ) {
     this.root = path.resolve(root);
     this.directory = path.join(this.root, ".runner-processes");
@@ -113,29 +115,46 @@ export class TrackedProcessJournal {
     return next;
   }
 
-  private write<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  afterWritesDrain(task: () => Promise<void>): Promise<void> {
+    return this.tail.then(task);
+  }
+
+  private write<T>(operation: (deadline: WriteDeadline) => Promise<T>): Promise<T> {
     const timeout = () => new RunnerError("timeout", "The runner process journal write timed out.");
     if (this.stalledWrite) return Promise.reject(timeout());
     const controller = new AbortController();
     const { signal } = controller;
+    const expiresAt = this.now() + this.writeTimeoutMs;
     let active = false;
     this.pendingWrites++;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let expire = () => {};
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
+      expire = () => {
+        if (signal.aborted) return;
         const failure = timeout();
         this.writeFailed = true;
         if (active) this.stalledWrite = true;
         controller.abort(failure);
         reject(failure);
-      }, this.writeTimeoutMs);
+      };
+      timer = setTimeout(expire, this.writeTimeoutMs);
     });
+    const check: WriteDeadline = {
+      get aborted() {
+        return signal.aborted;
+      },
+      check: () => {
+        if (this.now() >= expiresAt) expire();
+        signal.throwIfAborted();
+      },
+    };
     const drained = this.serial(async () => {
-      signal.throwIfAborted();
+      check.check();
       active = true;
       try {
-        const value = await operation(signal);
-        signal.throwIfAborted();
+        const value = await operation(check);
+        check.check();
         return value;
       } catch (error) {
         this.writeFailed = true;
@@ -305,11 +324,11 @@ export class TrackedProcessJournal {
 
   /** A timed-out caller will not launch; wait for the real write before repairing disk. */
   private repairUnlaunchedAfterDrain(affected: ReadonlySet<string>): void {
-    void this.tail
-      .then(() => this.write((signal) => this.commit(this.rows, this.intents, affected, signal)))
-      .catch(() => {
-        this.warn("The runner could not clear a never-executed command start intent.");
-      });
+    void this.afterWritesDrain(() =>
+      this.write((signal) => this.commit(this.rows, this.intents, affected, signal)),
+    ).catch(() => {
+      this.warn("The runner could not clear a never-executed command start intent.");
+    });
   }
 
   begin(
@@ -460,16 +479,16 @@ export class TrackedProcessJournal {
     next: Map<number, TrackedProcess>,
     intents: Map<string, StartIntent>,
     affected: ReadonlySet<string>,
-    signal: AbortSignal,
+    deadline: WriteDeadline,
   ) {
     let temporary: string | undefined;
     let renamed = false;
     try {
-      signal.throwIfAborted();
+      deadline.check();
       const contents = this.serialize(next, intents);
       if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
       await this.checkDirectory(true);
-      signal.throwIfAborted();
+      deadline.check();
       if (this.needsArchive) {
         await link(
           this.file,
@@ -482,19 +501,19 @@ export class TrackedProcessJournal {
           "The runner preserved the unreadable process journal before writing new entries.",
         );
       }
-      signal.throwIfAborted();
+      deadline.check();
       const candidate = path.join(this.directory, `${randomUUID()}.tmp`);
       const fd = await open(candidate, "wx", 0o600);
       temporary = candidate;
       try {
-        signal.throwIfAborted();
+        deadline.check();
         await fd.writeFile(contents);
-        signal.throwIfAborted();
+        deadline.check();
         await fd.sync();
       } finally {
         await fd.close();
       }
-      signal.throwIfAborted();
+      deadline.check();
       await rename(temporary, this.file);
       renamed = true;
       temporary = undefined;
@@ -509,7 +528,7 @@ export class TrackedProcessJournal {
           await directory.close();
         }
       }
-      signal.throwIfAborted();
+      deadline.check();
       this.rows = next;
       this.intents = intents;
       this.dirtySessions.clear();

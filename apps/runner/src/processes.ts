@@ -756,8 +756,7 @@ export class ProcessTracker {
       links.set(intent, { pid: pgid, start });
       this.linkedIntents.set(sessionId, links);
     }
-    const fromStart = async () => {
-      await journal.cancelIntent(intent);
+    const unlinkStart = () => {
       if (intent === undefined) return;
       const links = this.linkedIntents.get(sessionId);
       links?.delete(intent);
@@ -774,22 +773,48 @@ export class ProcessTracker {
       this.fenceFailedStart(owner, failedStart);
       throw error;
     };
+    let recoveryScheduled = false;
+    const deferTimedOutCleanup = (error: unknown) => {
+      if (!(error instanceof RunnerError) || error.error.code !== "timeout") return false;
+      if (!recoveryScheduled) {
+        recoveryScheduled = true;
+        void journal
+          .afterWritesDrain(() => this.releaseAbsentStarts(owner, sessionId))
+          .catch(() => {
+            console.warn("The runner could not reconcile a timed-out command registration.");
+          });
+      }
+      return true;
+    };
+    const reconcileAfterClose = async (error: unknown) => {
+      if (deferTimedOutCleanup(error)) return;
+      try {
+        await this.releaseAbsentStarts(owner, sessionId);
+      } catch (cleanupError) {
+        if (!deferTimedOutCleanup(cleanupError)) throw cleanupError;
+      }
+    };
     if (unknown || start === undefined) {
+      const saved = (async () => {
+        if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
+        await journal.cancelIntent(intent);
+        unlinkStart();
+      })().catch(fenceFailure);
       return {
-        saved: (async () => {
-          if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
-          await fromStart();
-        })().catch(fenceFailure),
+        saved,
         closed: async () => {
-          if ((await this.observeGroup(pgid)) === "gone") await fromStart();
-          await this.releaseAbsentStarts(owner);
+          try {
+            await saved;
+          } catch (error) {
+            await reconcileAfterClose(error);
+          }
         },
       };
     }
     const identity = { pid: pgid, start };
     const saved = journal
       .record(sessionId, owner, pgid, start, generation, observe, intent)
-      .then(fromStart)
+      .then(unlinkStart)
       .catch(fenceFailure);
     return {
       saved,
@@ -798,7 +823,7 @@ export class ProcessTracker {
           await saved;
           await journal.remove(sessionId, identity, observe);
         } catch (error) {
-          await this.releaseAbsentStarts(owner);
+          await reconcileAfterClose(error);
           throw error;
         }
       },
@@ -839,7 +864,7 @@ export class ProcessTracker {
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
     if (!this.restored) await this.ready;
-    this.requireNoStartFence(worktree);
+    this.requireNoStartFence(worktree, false);
     const workspace = workspaceKey(worktree);
     const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {

@@ -247,7 +247,8 @@ export function createRunnerHandler({
     }
     const perform = async (checkTime?: () => number) => {
       checkTime?.();
-      await tracker.requireReconciledWorkspace(workspaces.worktreePath(issueId));
+      if (expected === undefined)
+        await tracker.requireReconciledWorkspace(workspaces.worktreePath(issueId));
       checkTime?.();
       const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
       checkTime?.();
