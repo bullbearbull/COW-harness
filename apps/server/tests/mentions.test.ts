@@ -136,13 +136,19 @@ function closeFixture(engine: Engine) {
   if (index >= 0) engines.splice(index, 1);
 }
 
-function reopen(s: ReturnType<typeof fixture>, databasePath: string, workers: WorkerGateway) {
+function reopen(
+  s: ReturnType<typeof fixture>,
+  databasePath: string,
+  workers: WorkerGateway,
+  pauseWorkerDispatch = false,
+) {
   closeFixture(s.engine);
   s.clock.advance(1000);
   const quiet = scriptedModel([]).model;
   const engine = new Engine({
     databasePath,
     workers,
+    pauseWorkerDispatch,
     repo: s.repo,
     clock: s.clock,
     random: counterRandom(),
@@ -837,6 +843,33 @@ describe("board posts and Worker mentions", () => {
         line: { payload: { reason: "changed_branch" } },
       },
     ]);
+  });
+
+  it("retains queued work across a recovery-mode startup despite readiness and drain events", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-board-paused-"));
+    const db = join(dir, "board.sqlite");
+    const one = fixture(setup({ databasePath: db }));
+    let paused: Engine | undefined;
+    try {
+      const { first, pending } = await twoSearchIssues(one);
+      const gateway = new FakeWorkers();
+      paused = reopen(one, db, gateway, true);
+      await paused.recoverBoardDispatches();
+      paused.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+        ...one.meta,
+        projectId: one.projectId,
+      });
+      await paused.idle();
+      expect(gateway.started).toEqual([]);
+      expect(paused.boardCalls.dispatchPaused).toBe(true);
+      expect(paused.boardCalls.dispatchCanSend?.()).toBe(false);
+      expect(paused.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+        { phase: "reserved", outcome: null },
+      ]);
+    } finally {
+      closeFixture(paused ?? one.engine);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("holds reservations across unconnected startups and drains on gateway readiness", async () => {

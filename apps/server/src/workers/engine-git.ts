@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
@@ -96,6 +97,7 @@ type RunOptions = {
   credential?: { origin: string; username: string; token: string };
   allowFailure?: boolean;
   maxBuffer?: number;
+  input?: string;
 };
 
 export class EngineGit implements FinalizationGit {
@@ -149,7 +151,7 @@ export class EngineGit implements FinalizationGit {
     // Engine Git never runs in the Worker directory or reads its config, URLs
     // or hooks. Do not attach command environment, logs or stderr to errors.
     try {
-      const result = await exec(
+      const operation = exec(
         this.#options.git ?? "git",
         ["--git-dir", gitDir, "--no-pager", ...args],
         {
@@ -159,7 +161,11 @@ export class EngineGit implements FinalizationGit {
           env,
         },
       );
-      return result.stdout;
+      if (options.input !== undefined) {
+        operation.child.stdin?.on("error", () => {});
+        operation.child.stdin?.end(options.input);
+      }
+      return (await operation).stdout;
     } catch (error) {
       if (options.allowFailure && error instanceof Error && "code" in error && error.code === 1) {
         return null;
@@ -624,6 +630,52 @@ export class EngineGit implements FinalizationGit {
         "conflict",
         "The preserved Git ref could not be deleted at the approved commit.",
       );
+  }
+
+  #deletionReceipt(reference: string): string {
+    const digest = createHash("sha256").update(reference).digest("hex");
+    return `refs/cow/discard-receipts/${digest}`;
+  }
+
+  async #receiptSha(vault: string, marker: string): Promise<string | null> {
+    const actual = await this.#run(vault, ["rev-parse", "--verify", "--quiet", marker], {
+      allowFailure: true,
+    });
+    return actual === null ? null : sha(actual.toString().trim());
+  }
+
+  async dropExpectedWithReceipt(
+    project: string,
+    reference: string,
+    expected: string,
+    receipt: string,
+    verifyOnly: boolean,
+  ): Promise<void> {
+    const name = ref(reference);
+    const head = sha(expected);
+    const marker = this.#deletionReceipt(receipt);
+    const vault = this.#vault(project);
+    const live = await this.retained(project, name, { requireVault: true });
+    const prior = await this.#receiptSha(vault, marker);
+    if (live === null && prior === head) return;
+    if (verifyOnly || prior !== null || live !== head)
+      throw new ToolFailure("conflict", "The exact preserved Git deletion could not be confirmed.");
+    // The exact-CAS deletion and its receipt share one Git ref transaction.
+    // An absent ref with no receipt never proves success on a retry.
+    await this.#run(vault, ["update-ref", "--stdin"], {
+      input: `start\noption no-deref\ndelete ${name} ${head}\noption no-deref\ncreate ${marker} ${head}\nprepare\ncommit\n`,
+    });
+  }
+
+  async clearDeletionReceipt(project: string, receipt: string, expected: string): Promise<void> {
+    const vault = this.#vault(project);
+    const marker = this.#deletionReceipt(receipt);
+    const head = sha(expected);
+    const current = await this.#receiptSha(vault, marker);
+    if (current === null) return;
+    if (current !== head)
+      throw new ToolFailure("conflict", "The preserved Git deletion receipt changed.");
+    await this.#run(vault, ["update-ref", "--no-deref", "-d", marker, head]);
   }
 
   async drop(project: string, reference: string): Promise<void> {

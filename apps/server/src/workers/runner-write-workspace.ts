@@ -29,7 +29,7 @@ type Client = Pick<
   | "stopAll"
   | "call"
 >;
-type Attempt = { sent: boolean; pending: boolean; refused: boolean };
+type Attempt = { sent: boolean; pending: boolean; refused: boolean; confirmed: boolean };
 const unknown = () =>
   new ToolFailure(
     "conflict",
@@ -127,7 +127,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       (settings.baseBranch ?? "main") !== input.baseRef
     )
       throw unknown();
-    const attempt = { sent: false, pending: true, refused: false };
+    const attempt: Attempt = { sent: false, pending: true, refused: false, confirmed: false };
     this.#attempts.set(input.sessionId, attempt);
     try {
       if (!this.deps.admit()) throw notReady();
@@ -172,6 +172,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         !owned.status.clean
       )
         throw unknown();
+      attempt.confirmed = true;
       for (const [slot, reference] of requestedRefs.entries()) {
         const checkedRef = this.deps.board
           .listWorkerCheckpoints(issue)
@@ -229,7 +230,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     const current = await this.#status(issue.id);
     if (current === null || current.sessionId !== sessionId) {
       // Do not turn a lost prepare response into a confirmed absence.
-      if (local?.sent && !local.refused) throw unknown();
+      if (local?.sent && !local.refused && !local.confirmed) throw unknown();
       if (
         (await checked(() => client.preparationStatus({ issueId: issue.id, sessionId }))).state !==
           "absent" ||
@@ -292,8 +293,13 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       const attempt = this.#attempts.get(sessionId);
       if (
         attempt?.pending ||
-        (attempt?.sent && !attempt.refused) ||
+        (attempt?.sent && !attempt.refused && !attempt.confirmed) ||
         (status !== null && status.sessionId === undefined)
+      )
+        throw unknown();
+      if (
+        attempt?.confirmed &&
+        (!(await this.preparationAbsent(sessionId)) || (await this.running(sessionId)) !== 0)
       )
         throw unknown();
       return null;
