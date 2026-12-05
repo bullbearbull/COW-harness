@@ -370,6 +370,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     thread_note: (input, call) => {
       const thread = threadInProject(input.threadId, call);
       board.requireOpenThread(thread, meta(call), "message");
+      const trigger = log.get(call.triggerEventId)?.line;
+      if (
+        trigger?.project === call.projectId &&
+        trigger.trust === "principal" &&
+        trigger.actor.kind === "human" &&
+        MESSAGE_TYPES.includes(trigger.type) &&
+        !input.citeMessageIds?.length
+      ) {
+        throw new ToolFailure(
+          "invalid_input",
+          "A note sent on a person's turn must cite a person's original message from this project.",
+        );
+      }
       const envelope = messages.post({
         projectId: call.projectId,
         threadId: thread.id,

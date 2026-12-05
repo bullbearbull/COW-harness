@@ -4,7 +4,6 @@ import type { ApiClient } from "../../api/client";
 import type {
   AssignmentSettings,
   CatalogModel,
-  CatalogSettings,
   ModelGroup,
   ProviderAccount,
 } from "../../api/models";
@@ -19,9 +18,76 @@ import { RoleBudgets } from "./RoleBudgets";
 import { Usage } from "./Usage";
 import { UsageHistory } from "./UsageHistory";
 
-interface ModelData extends CatalogSettings {
-  groups: ModelGroup[];
-  accounts: ProviderAccount[];
+/** Each section owns its read and revision, including retries and mutations. */
+function useModelResource<T>(read: () => Promise<T>) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const latest = useRef(0);
+
+  const load = useCallback(
+    async (reportFailure = true): Promise<T> => {
+      const version = ++latest.current;
+      if (reportFailure) setError("");
+      try {
+        const result = await read();
+        if (version !== latest.current) throw new Error("Model settings read was superseded.");
+        setData(result);
+        setError("");
+        return result;
+      } catch (failure) {
+        if (reportFailure && version === latest.current) setError(errorMessage(failure));
+        throw failure;
+      }
+    },
+    [read],
+  );
+
+  const refresh = useCallback(() => {
+    void load().catch(() => {});
+  }, [load]);
+
+  useEffect(() => {
+    setData(null);
+    refresh();
+    return () => {
+      latest.current++;
+    };
+  }, [refresh]);
+
+  function update(change: (previous: T) => T) {
+    // A read started before a successful write must not undo its result.
+    latest.current++;
+    setData((previous) => (previous === null ? null : change(previous)));
+  }
+
+  return { data, error, refresh, load, update };
+}
+
+function ResourceStatus({
+  label,
+  error,
+  retry,
+}: {
+  label: string;
+  error: string;
+  retry: () => void;
+}) {
+  return (
+    <section aria-label={label}>
+      {error ? (
+        <>
+          <p role="alert">
+            {label} could not be loaded. {error}
+          </p>
+          <button type="button" onClick={retry}>
+            Retry {label.toLowerCase()}
+          </button>
+        </>
+      ) : (
+        <p>Loading {label.toLowerCase()}…</p>
+      )}
+    </section>
+  );
 }
 
 export function ModelsPanel({
@@ -34,30 +100,14 @@ export function ModelsPanel({
   usage: ReadonlyMap<string, ModelUsage>;
 }) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [data, setData] = useState<ModelData | null>(null);
-  const [error, setError] = useState("");
+  const catalog = useModelResource(useCallback(() => api.modelCatalog(), [api]));
+  const groups = useModelResource(useCallback(() => api.listGroups(), [api]));
+  const accounts = useModelResource(useCallback(() => api.listAccounts(), [api]));
+  const data = catalog.data;
   const [assignmentSettings, setAssignmentSettings] = useState<AssignmentSettings | null>(null);
   const [assignmentsError, setAssignmentsError] = useState("");
   const latest = useRef(0);
   const initialRevision = useRef(revision);
-
-  useEffect(() => {
-    let current = true;
-    Promise.all([api.modelCatalog(), api.listGroups(), api.listAccounts()]).then(
-      ([catalog, groups, accounts]) => {
-        if (current) {
-          setData({ ...catalog, groups, accounts });
-          setError("");
-        }
-      },
-      (failure: unknown) => {
-        if (current) setError(errorMessage(failure));
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [api]);
 
   const reload = useCallback(async (): Promise<boolean> => {
     const version = ++latest.current;
@@ -86,10 +136,10 @@ export function ModelsPanel({
     void reload();
   }, [revision, reload]);
 
-  async function reloadGroups(): Promise<ModelGroup[]> {
-    const groups = await api.listGroups();
-    setData((previous) => (previous === null ? null : { ...previous, groups }));
-    return groups;
+  function reloadGroups(): Promise<ModelGroup[]> {
+    // With no group data, this read supersedes the initial load and owns
+    // the section's error state. With data, the action reports its own failure.
+    return groups.load(groups.data === null);
   }
 
   async function save(change: ModelAssignmentChange) {
@@ -98,45 +148,31 @@ export function ModelsPanel({
   }
 
   function replaceGroup(group: ModelGroup) {
-    setData((previous) => {
-      if (previous === null) return previous;
-      return {
-        ...previous,
-        groups: previous.groups.some(({ id }) => id === group.id)
-          ? previous.groups.map((old) => (old.id === group.id ? group : old))
-          : [...previous.groups, group],
-      };
-    });
-  }
-
-  function deleteGroup(id: string) {
-    setData((previous) =>
-      previous === null
-        ? null
-        : { ...previous, groups: previous.groups.filter((group) => group.id !== id) },
+    groups.update((previous) =>
+      previous.some(({ id }) => id === group.id)
+        ? previous.map((old) => (old.id === group.id ? group : old))
+        : [...previous, group],
     );
   }
 
+  function deleteGroup(id: string) {
+    groups.update((previous) => previous.filter((group) => group.id !== id));
+  }
+
   function replaceAccount(account: ProviderAccount) {
-    setData((previous) =>
-      previous === null
-        ? null
-        : {
-            ...previous,
-            accounts: previous.accounts.some((old) => old.provider === account.provider)
-              ? previous.accounts.map((old) => (old.provider === account.provider ? account : old))
-              : [...previous.accounts, account],
-          },
+    accounts.update((previous) =>
+      previous.some((old) => old.provider === account.provider)
+        ? previous.map((old) => (old.provider === account.provider ? account : old))
+        : [...previous, account],
     );
   }
 
   return (
     <>
       <h1>Models</h1>
-      {error && <p role="alert">{error}</p>}
       {assignmentsError && <p role="alert">{assignmentsError}</p>}
       {data === null ? (
-        !error && <p>Loading models…</p>
+        <ResourceStatus label="Model catalog" error={catalog.error} retry={catalog.refresh} />
       ) : (
         <>
           <UnavailableModels models={data.models} />
@@ -166,7 +202,7 @@ export function ModelsPanel({
               <BulkAssignments
                 assignments={assignmentSettings.assignments}
                 models={data.models}
-                groups={data.groups}
+                groups={groups.data ?? []}
                 api={api}
                 reload={reload}
                 reloadGroups={reloadGroups}
@@ -188,18 +224,26 @@ export function ModelsPanel({
               </ul>
             </section>
           )}
-          <Groups
-            groups={data.groups}
-            api={api}
-            reloadGroups={reloadGroups}
-            onSave={replaceGroup}
-            onDelete={deleteGroup}
-          />
           {data.providerAdapters !== undefined && (
             <ProviderAdapters adapters={data.providerAdapters} />
           )}
-          <Accounts accounts={data.accounts} api={api} onSave={replaceAccount} />
         </>
+      )}
+      {groups.data === null ? (
+        <ResourceStatus label="Groups" error={groups.error} retry={groups.refresh} />
+      ) : (
+        <Groups
+          groups={groups.data}
+          api={api}
+          reloadGroups={reloadGroups}
+          onSave={replaceGroup}
+          onDelete={deleteGroup}
+        />
+      )}
+      {accounts.data === null ? (
+        <ResourceStatus label="Provider accounts" error={accounts.error} retry={accounts.refresh} />
+      ) : (
+        <Accounts accounts={accounts.data} api={api} onSave={replaceAccount} />
       )}
       <RoleBudgets
         api={api}

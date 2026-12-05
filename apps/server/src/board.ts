@@ -1705,6 +1705,10 @@ export class Board extends BoardData {
       )
       .map(({ id }) => id);
     if (ids.length === 0) return new Set();
+    const status = this.getStatus(issue.projectId, issue.statusId);
+    if (status === undefined || status.type === "completed" || status.type === "canceled")
+      return new Set();
+    const revision = this.issueStatusRevision(issue);
     const linkId = sql<string>`json_extract(${t.event.payload}, '$.linkId')`;
     const rows = this.#db
       .selectDistinct({ linkId })
@@ -1715,6 +1719,7 @@ export class Board extends BoardData {
           eq(t.event.type, "link.completion_blocked"),
           sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
           sql`json_extract(${t.event.payload}, '$.reason') = 'issue_status_changed'`,
+          sql`json_extract(${t.event.payload}, '$.statusRevision') = ${revision}`,
           inArray(linkId, ids),
         ),
       )

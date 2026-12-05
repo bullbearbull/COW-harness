@@ -197,9 +197,45 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   app.post("/api/projects/:projectId/chat", async (c) => {
-    const body = parse(TextBody, await readJson(c.req.raw));
-    const envelope = engine.postChat(c.req.param("projectId"), c.get("personId"), body.text);
-    return c.json({ messageId: envelope.id }, 201);
+    const { text } = parse(TextBody, await readJson(c.req.raw));
+    const projectId = c.req.param("projectId");
+    const personId = c.get("personId");
+    const key = parse(IdempotencyKey.optional(), c.req.header("Idempotency-Key"));
+    if (key === undefined)
+      return c.json({ messageId: engine.postChat(projectId, personId, text).id }, 201);
+
+    const receipt = engine.log.transaction(() => {
+      const project = engine.requireMember(projectId, personId);
+      const scope = `api.chat.create:${project.id}`;
+      // Store a keyed fingerprint, not a second copy of the chat text.
+      const inputHash = engine.board.auditInputFingerprint(JSON.stringify({ text }));
+      const earlier = engine.board.findIdempotent(personId, scope, key);
+      if (earlier !== undefined) {
+        if (earlier.inputHash !== inputHash)
+          throw new ToolFailure(
+            "conflict",
+            "This idempotency key was used with a different input.",
+          );
+        const messageId = earlier.result.messageId;
+        const stored = typeof messageId === "string" ? engine.log.get(messageId)?.line : undefined;
+        if (
+          stored === undefined ||
+          stored.project !== project.id ||
+          stored.thread !== null ||
+          stored.type !== "message.chat.message" ||
+          stored.actor.kind !== "human" ||
+          stored.actor.id !== personId ||
+          stored.trust !== "principal"
+        )
+          throw new ToolFailure("conflict", "The original chat receipt could not be verified.");
+        return { messageId: stored.id };
+      }
+
+      const message = { messageId: engine.postChat(project.id, personId, text).id };
+      engine.board.saveIdempotent(personId, scope, key, inputHash, message);
+      return message;
+    });
+    return c.json(receipt, 201);
   });
 
   registerThreadRoutes(app, engine);

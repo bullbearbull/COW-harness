@@ -951,3 +951,77 @@ it("records and exposes only the paired PR completion refusal after a contributo
     },
   ]);
 });
+
+it.each(["completed", "canceled"] as const)(
+  "hides the completion block after a human moves the issue to %s, without deleting its receipt",
+  async (type) => {
+    const f = fixture();
+    const issue = f.makeIssue();
+    f.link(issue, 1, "closes");
+    const review = f.board.statusOfType(f.projectId, "review", issue.teamId ?? undefined);
+    const terminal = f.board.statusOfType(f.projectId, type, issue.teamId ?? undefined);
+    if (!review || !terminal) throw new Error("Missing fixture statuses.");
+    f.board.updateIssue(issue.id, { statusId: review.id }, f.meta);
+    vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
+    expect((await f.request(issue.id)).status).toBe(200);
+    const getLinks = async () =>
+      ((await (await f.view(issue.id)).json()) as { links: Record<string, unknown>[] }).links;
+    expect((await getLinks())[0]).toHaveProperty("completionBlocked", "issue_status_changed");
+    const getReceipts = () =>
+      f.engine.log.list({ projectId: f.projectId, types: ["link.completion_blocked"] });
+    const before = getReceipts();
+    expect(before).toHaveLength(1);
+    // The normal cancellation flow requires unlinking the pull request first.
+    if (type === "canceled") f.board.removeLink(managed(f, issue.id, 1).id, f.meta);
+    const terminalIssue = f.board.updateIssue(issue.id, { statusId: terminal.id }, f.meta);
+    expect(getReceipts()).toEqual(before);
+    if (type === "canceled") {
+      expect(await getLinks()).toEqual([]);
+      // Model a retained link and a matching terminal-revision audit without
+      // relaxing the cancellation guard or invoking an actual host.
+      f.link(terminalIssue, 1, "closes", "merged");
+      f.board.recordPullCompletionBlocked(
+        terminalIssue,
+        managed(f, issue.id, 1).url,
+        f.board.issueStatusRevision(terminalIssue),
+        f.meta,
+      );
+      expect(getReceipts()).toHaveLength(2);
+    }
+    expect((await getLinks())[0]).not.toHaveProperty("completionBlocked");
+  },
+);
+
+it("hides a stale completion block even after returning to the same status, then shows a new refusal", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  f.link(issue, 1, "closes");
+  const review = f.board.statusOfType(f.projectId, "review", issue.teamId ?? undefined);
+  if (!review) throw new Error("Missing review fixture status.");
+  const firstReview = f.board.updateIssue(issue.id, { statusId: review.id }, f.meta);
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
+  expect((await f.request(issue.id)).status).toBe(200);
+  const getLinks = async () =>
+    ((await (await f.view(issue.id)).json()) as { links: Record<string, unknown>[] }).links;
+  expect((await getLinks())[0]).toHaveProperty("completionBlocked", "issue_status_changed");
+  const firstRevision = f.board.issueStatusRevision(firstReview);
+
+  const active = f.board.updateIssue(issue.id, { statusId: issue.statusId }, f.meta);
+  expect((await getLinks())[0]).not.toHaveProperty("completionBlocked");
+  const rereview = f.board.updateIssue(issue.id, { statusId: review.id }, f.meta);
+  expect((await getLinks())[0]).not.toHaveProperty("completionBlocked");
+
+  f.link(rereview, 1, "closes");
+  const next = f.board.updateIssue(issue.id, { statusId: active.statusId }, f.meta);
+  const nextRevision = f.board.issueStatusRevision(next);
+  f.clock.advance(60_000);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect((await getLinks())[0]).toHaveProperty("completionBlocked", "issue_status_changed");
+  const receipts = f.engine.log.list({
+    projectId: f.projectId,
+    types: ["link.completion_blocked"],
+  });
+  expect(
+    receipts.map(({ line }) => (line.payload as { statusRevision: string }).statusRevision),
+  ).toEqual([firstRevision, nextRevision]);
+});

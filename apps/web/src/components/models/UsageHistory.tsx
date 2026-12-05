@@ -9,6 +9,7 @@ import {
   type UsagePeriod,
 } from "../../api/usage";
 
+const READ_DEADLINE_MS = 15_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PRESETS = { "24h": 1, "7d": 7, "30d": 30 } as const;
 type Preset = keyof typeof PRESETS | "custom";
@@ -18,7 +19,34 @@ function relative(days: number): UsagePeriod {
   return { from: new Date(now - days * DAY_MS).toISOString(), to: new Date(now).toISOString() };
 }
 
+/** Settle on deadline even when the client ignores abort. */
+async function readWithDeadline<T>(parent: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
+  parent.throwIfAborted();
+  const deadline = new AbortController();
+  const signal = AbortSignal.any([parent, deadline.signal]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(parent.reason);
+      parent.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        const failure = new Error("Usage read timed out.");
+        reject(failure);
+        deadline.abort(failure);
+      }, READ_DEADLINE_MS);
+    });
+    return await Promise.race([read(signal), interrupted]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort !== undefined) parent.removeEventListener("abort", onAbort);
+  }
+}
+
+type UsageClient = Pick<ApiClient, "usageHistory" | "usageErrors">;
+
 interface ErrorResults {
+  api: UsageClient;
   period: UsagePeriod;
   source: UsageErrorSource | undefined;
   reload: number;
@@ -37,12 +65,17 @@ function withKeys<T>(rows: T[], identity: (row: T) => string) {
   });
 }
 
-export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "usageErrors"> }) {
+export function UsageHistory({ api }: { api: UsageClient }) {
   const [preset, setPreset] = useState<Preset>("7d");
   const [period, setPeriod] = useState<UsagePeriod>(() => relative(7));
   const [from, setFrom] = useState(() => period.from.slice(0, 16));
   const [to, setTo] = useState(() => period.to.slice(0, 16));
-  const [summary, setSummary] = useState<HistoryResult>();
+  const [summary, setSummary] = useState<{
+    api: UsageClient;
+    period: UsagePeriod;
+    value: HistoryResult;
+  }>();
+  const [reloadSummary, setReloadSummary] = useState(0);
   const [source, setSource] = useState<UsageErrorSource>();
   const [results, setResults] = useState<ErrorResults>();
   const [errorStatus, setErrorStatus] = useState<"loading" | "ready" | "failed">("loading");
@@ -53,14 +86,14 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
   const [invalid, setInvalid] = useState(false);
   const pageRequest = useRef<AbortController | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Retry re-reads totals without changing the selected period or reloading errors.
   useEffect(() => {
     const abort = new AbortController();
     setState("loading");
-    setSummary(undefined);
-    api.usageHistory(period, abort.signal).then(
+    readWithDeadline(abort.signal, (signal) => api.usageHistory(period, signal)).then(
       (result) => {
         if (abort.signal.aborted) return;
-        setSummary(result);
+        setSummary({ api, period, value: result });
         setState("ready");
       },
       () => {
@@ -68,17 +101,19 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
       },
     );
     return () => abort.abort();
-  }, [api, period]);
+  }, [api, period, reloadSummary]);
 
   useEffect(() => {
     const abort = new AbortController();
     setErrorStatus("loading");
     setMoreState("idle");
-    setResults(undefined);
-    api.usageErrors(period, undefined, abort.signal, source).then(
+    readWithDeadline(abort.signal, (signal) =>
+      api.usageErrors(period, undefined, signal, source),
+    ).then(
       (page) => {
         if (abort.signal.aborted) return;
         setResults({
+          api,
           period,
           source,
           reload: reloadErrors,
@@ -130,6 +165,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
     if (
       unsupportedSource ||
       results?.cursor == null ||
+      results.api !== api ||
       results.period !== period ||
       results.source !== source ||
       results.reload !== reloadErrors ||
@@ -141,11 +177,8 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
     setMoreState("loading");
     const requested = results;
     try {
-      const page = await api.usageErrors(
-        requested.period,
-        requested.cursor ?? undefined,
-        abort.signal,
-        requested.source,
+      const page = await readWithDeadline(abort.signal, (signal) =>
+        api.usageErrors(requested.period, requested.cursor ?? undefined, signal, requested.source),
       );
       if (abort.signal.aborted) return;
       setResults((current) =>
@@ -162,7 +195,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
         error.code === "invalid_usage_error_cursor"
       ) {
         setCursorRestart({ period: requested.period, source: requested.source });
-        setResults(undefined);
+        setResults((current) => (current === requested ? { ...current, cursor: null } : current));
         setErrorStatus("loading");
         setMoreState("idle");
         setReloadErrors((current) => current + 1);
@@ -212,22 +245,22 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
       {state === "failed" && (
         <p role="status">
           Usage history could not be loaded.{" "}
-          <button type="button" onClick={() => setPeriod({ ...period })}>
+          <button type="button" onClick={() => setReloadSummary((current) => current + 1)}>
             Retry usage history
           </button>
         </p>
       )}
-      {summary !== undefined && (
+      {summary?.api === api && summary.period === period && (
         <>
           <p>
-            {summary.from} to {summary.to} (end excluded).
+            {summary.value.from} to {summary.value.to} (end excluded).
           </p>
-          {summary.truncated && (
+          {summary.value.truncated && (
             <p role="status">
               Partial usage totals. Narrow the date range to see a complete result.
             </p>
           )}
-          <HistoryTable rows={summary.rows} />
+          <HistoryTable rows={summary.value.rows} />
         </>
       )}
       <h3>Usage errors</h3>
@@ -264,8 +297,8 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
         </p>
       )}
       {results !== undefined &&
+        results.api === api &&
         results.source === source &&
-        results.reload === reloadErrors &&
         results.period === period &&
         (unsupportedSource ? (
           <p role="status">This server does not support filtering by error source.</p>
@@ -309,13 +342,13 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
                 </table>
               </div>
             )}
-            {results.cursor !== null && (
+            {results.cursor !== null && results.reload === reloadErrors && (
               <button
                 type="button"
                 disabled={moreState === "loading"}
                 onClick={() => void loadMore()}
               >
-                Load more errors
+                {moreState === "failed" ? "Retry loading more errors" : "Load more errors"}
               </button>
             )}
             {moreState === "failed" && <p role="status">More usage errors could not be loaded.</p>}
