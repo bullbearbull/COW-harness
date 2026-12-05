@@ -246,7 +246,7 @@ describe("durable routing", () => {
     );
   });
 
-  it("settles only durably completed unknown running wakes, without trying to rerun them", async () => {
+  it("fails unsupported running wakes without exact durable completion and never reruns them", async () => {
     const { engine, owner, project, start, clock, quiet } = fixture();
     const store = new WakeStore(engine.database.db, clock, {
       log: engine.log,
@@ -310,9 +310,9 @@ describe("durable routing", () => {
           }),
           expect.objectContaining({
             triggerId: unconfirmed.id,
-            state: "running",
+            state: "failed",
             attempts: 1,
-            finishedAt: null,
+            finishedAt: expect.any(String),
           }),
         ]),
       );
@@ -322,6 +322,25 @@ describe("durable routing", () => {
         {
           wakeId: `${project.coordinatorId}:${unconfirmed.id}`,
           triggerType: "decision.future_running_wake",
+        },
+      ]);
+      expect(
+        next.log
+          .list({ types: ["agent.wake_completed"] })
+          .map(({ line }) => line)
+          .filter(
+            (line) =>
+              line.causedBy === unconfirmed.id &&
+              line.actor.kind === "system" &&
+              line.payload.attempts === 1,
+          )
+          .map((line) => line.payload),
+      ).toEqual([
+        {
+          agentId: project.coordinatorId,
+          attempts: 1,
+          state: "failed",
+          reason: "unsupported_trigger_interrupted",
         },
       ]);
       expect(quiet.prompts).toHaveLength(0);

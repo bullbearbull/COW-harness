@@ -1,12 +1,12 @@
 import { GitSha, MergeHostOutcome, PreservedRetirement } from "@cow-harness/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
 import type { ApiClient } from "../api/client";
 import type { MergeAnswerState, MergeReview } from "../api/merge-review";
 import type { DecisionView } from "../api/types";
 import { DecisionCard } from "./DecisionCard";
 import { PreservedRetirementDetails } from "./PreservedRetirementDetails";
-import { ReviewDiff } from "./ReviewDiff";
+import { ReviewDiff, useReviewLineComments, visibleReview } from "./ReviewDiff";
 
 interface Props {
   api: ApiClient;
@@ -151,6 +151,12 @@ function MergeReviewPanel({
   );
   const reviewRead = useBoardRead(load, revision);
   const review = reviewRead.data;
+  const comments = useReviewLineComments(api, decision.id, revision);
+  const approvalReview = visibleReview(review, comments.data);
+  const displayedReview = useRef(approvalReview);
+  useLayoutEffect(() => {
+    displayedReview.current = approvalReview;
+  }, [approvalReview]);
   const pending = useRef(false);
   const readController = useRef<AbortController | null>(null);
   useEffect(() => () => readController.current?.abort(), []);
@@ -189,7 +195,9 @@ function MergeReviewPanel({
     revisionChanged ||
     reviewRead.loading ||
     reviewRead.error !== undefined ||
-    review?.mergeable !== true ||
+    comments.loading ||
+    comments.error !== undefined ||
+    approvalReview?.mergeable !== true ||
     merge === undefined;
 
   async function choose(work: Work) {
@@ -223,7 +231,10 @@ function MergeReviewPanel({
         if (
           !pinnedMatch(fresh, decision) ||
           fresh.mergeable !== true ||
-          fresh.baseSha !== review?.baseSha
+          fresh.baseSha !== approvalReview?.baseSha ||
+          fresh.currentHeadSha !== approvalReview?.currentHeadSha ||
+          fresh.baseSha !== displayedReview.current?.baseSha ||
+          fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
         ) {
           setNeedsRead(true);
           return;
@@ -257,6 +268,7 @@ function MergeReviewPanel({
     setNeedsRead(false);
     if (api.mergeAnswerState(decision.id)?.status !== "unconfirmed" && !preflightUnknown) {
       reviewRead.reload();
+      comments.reload();
       onAccepted();
       return;
     }
@@ -283,6 +295,7 @@ function MergeReviewPanel({
       if (!controller.signal.aborted) {
         setBusy(false);
         reviewRead.reload();
+        comments.reload();
         onAccepted();
       }
     }
@@ -408,7 +421,9 @@ function MergeReviewPanel({
         api={api}
         decisionId={decision.id}
         review={review}
-        revision={revision}
+        reviewLoading={reviewRead.loading}
+        reloadReview={reviewRead.reload}
+        latest={comments}
         stale={stale}
       />
       <div className="board-actions">
