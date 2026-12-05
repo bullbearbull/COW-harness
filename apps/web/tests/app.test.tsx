@@ -819,3 +819,66 @@ it("shows Korean Orchestrator setup guidance and retains a refused thread draft 
     JSON.stringify({ text: "Thread draft to keep" }),
   ]);
 });
+
+it("prepends older messages and retains them and the history anchor through a rolling SSE head", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const item = (n: number): MessageEnvelope => ({
+    ...envelope,
+    id: eventId(n),
+    kind: "thread.note",
+    body: { text: `History note ${n}` },
+  });
+  const cursor = eventId(4);
+  const initialPath = `${THREAD_PATH}?cursor=${cursor}`;
+  const initial = deferredResponse();
+  server.reply(THREAD_PATH, async () =>
+    Response.json(
+      { ...detail(), messages: [item(4), item(5)] },
+      { headers: { "X-Cow-Thread-Older-Cursor": cursor } },
+    ),
+  );
+  server.reply(initialPath, () => initial.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const label = "이전 메시지 보기";
+  await user.click(screen.getByRole("button", { name: label }));
+  expect((screen.getByRole("button", { name: label }) as HTMLButtonElement).disabled).toBe(true);
+  expect(count(server, initialPath)).toBe(1);
+
+  server.reply(THREAD_PATH, async () =>
+    Response.json(
+      { ...detail(), messages: [item(5), item(6)] },
+      { headers: { "X-Cow-Thread-Older-Cursor": eventId(5) } },
+    ),
+  );
+  await act(async () => server.note(6, "History note 6"));
+  await screen.findByText("History note 6");
+  const nextCursor = eventId(2);
+  await act(async () =>
+    initial.release(Response.json({ messages: [item(2), item(3)], nextCursor })),
+  );
+  expect(
+    within(screen.getByRole("region", { name: thread.title }))
+      .getAllByText(/^History note /)
+      .map((row) => row.textContent),
+  ).toEqual([
+    "History note 2",
+    "History note 3",
+    "History note 4",
+    "History note 5",
+    "History note 6",
+  ]);
+
+  const finalPath = `${THREAD_PATH}?cursor=${nextCursor}`;
+  server.reply(finalPath, async () => Response.json({ messages: [item(1)] }));
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("History note 1");
+  expect(count(server, finalPath)).toBe(1);
+  expect(screen.queryByRole("button", { name: label })).toBeNull();
+  expect(
+    within(screen.getByRole("region", { name: thread.title }))
+      .getAllByText(/^History note /)
+      .map((row) => row.textContent),
+  ).toEqual(Array.from({ length: 6 }, (_, i) => `History note ${i + 1}`));
+});

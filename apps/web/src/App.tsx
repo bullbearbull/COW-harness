@@ -389,6 +389,9 @@ function ThreadPanel({
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [error, setError] = useState("");
+  const [olderError, setOlderError] = useState("");
+  const [olderLoading, setOlderLoading] = useState(false);
+  const olderRequest = useRef<AbortController | null>(null);
   const latest = useRef(0);
   const queue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
   const previousRevision = useRef(revision);
@@ -401,7 +404,17 @@ function ThreadPanel({
       try {
         const next = await api.getThread(id, controller.signal);
         if (!controller.signal.aborted && version === latest.current) {
-          setDetail(next);
+          setDetail((previous) => {
+            if (previous === null) return next;
+            // Keep the original history boundary even as SSE refreshes the rolling head.
+            const { nextCursor: _newHeadCursor, ...head } = next;
+            const known = new Set(previous.messages.map(({ id }) => id));
+            return {
+              ...head,
+              messages: [...previous.messages, ...next.messages.filter(({ id }) => !known.has(id))],
+              ...(previous.nextCursor === undefined ? {} : { nextCursor: previous.nextCursor }),
+            };
+          });
           setError("");
         }
       } catch (failure) {
@@ -413,6 +426,8 @@ function ThreadPanel({
     current.refresh();
     return () => {
       controller.abort();
+      olderRequest.current?.abort();
+      olderRequest.current = null;
       latest.current += 1;
       current.dispose();
       queue.current = null;
@@ -430,6 +445,36 @@ function ThreadPanel({
     previousStreamRevision.current = streamRevision;
     queue.current?.refresh();
   }, [streamRevision]);
+
+  async function loadOlder() {
+    const cursor = detail?.nextCursor;
+    if (cursor === undefined || olderRequest.current !== null) return;
+    const controller = new AbortController();
+    olderRequest.current = controller;
+    setOlderLoading(true);
+    setOlderError("");
+    try {
+      const page = await api.getOlderThreadMessages(id, cursor, controller.signal);
+      if (controller.signal.aborted) return;
+      setDetail((previous) => {
+        if (previous === null || previous.nextCursor !== cursor) return previous;
+        const { nextCursor: _usedCursor, ...current } = previous;
+        const known = new Set(current.messages.map(({ id }) => id));
+        return {
+          ...current,
+          messages: [...page.messages.filter(({ id }) => !known.has(id)), ...current.messages],
+          ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+        };
+      });
+    } catch (failure) {
+      if (!controller.signal.aborted) setOlderError(errorMessage(failure));
+    } finally {
+      if (olderRequest.current === controller) {
+        olderRequest.current = null;
+        setOlderLoading(false);
+      }
+    }
+  }
 
   return (
     <>
@@ -452,6 +497,11 @@ function ThreadPanel({
           chatDisabled={chatDisabled}
           revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
+          olderMessages={{
+            load: () => void loadOlder(),
+            loading: olderLoading,
+            error: olderError,
+          }}
         />
       ) : (
         !error && <p>Loading thread…</p>
