@@ -24,9 +24,10 @@ export interface MergeReview {
 }
 
 export interface MergeLineCommentPage {
-  baseSha: string;
-  headSha: string;
-  comments: (DiffLineComment & { previousRevision: boolean })[];
+  liveReview: "available" | "unavailable";
+  baseSha: string | null;
+  headSha: string | null;
+  comments: (DiffLineComment & { previousRevision: boolean | null })[];
   nextCursor: string | null;
 }
 

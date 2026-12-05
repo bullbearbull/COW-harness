@@ -373,6 +373,90 @@ describe("minimal web client", () => {
     expect(screen.getByText("The notes are ready.")).toBeTruthy();
   });
 
+  it("offers host recording for an older unresolved merge without duplicating visible cards", async () => {
+    const server = fakeServer();
+    const older: DecisionView = {
+      ...card,
+      status: "answered",
+      requestMessageId: eventId(8),
+      chosen: 0,
+      canRecordMergeHostOutcome: true,
+      request: {
+        ...card.request,
+        question: "Older unresolved merge",
+        options: card.request.options.map((option, index) => ({
+          ...option,
+          executes: index === 0,
+        })),
+        action: {
+          type: "pr.merge",
+          repo: "owner/fixture",
+          pr: 1,
+          headSha: "a".repeat(40),
+          method: "squash",
+        },
+      },
+    };
+    const visible = {
+      ...older,
+      id: `${CARD.slice(0, -1)}1`,
+      request: { ...older.request, question: "Recent unresolved merge" },
+      requestMessageId: eventId(2),
+    };
+    const unrelated = {
+      ...card,
+      id: `${CARD.slice(0, -1)}2`,
+      request: { ...card.request, question: "Unrelated older card" },
+      requestMessageId: eventId(9),
+    };
+    let recorded = false;
+    const threadResponse = async () =>
+      Response.json({
+        thread,
+        messages: [
+          ...messages.slice(0, 1),
+          {
+            ...envelope,
+            id: visible.requestMessageId,
+            kind: "decision.request",
+            body: visible.request,
+          },
+        ],
+        decisions: [...(recorded ? [] : [older]), visible, unrelated],
+      } satisfies ThreadDetail);
+    const threadPath = `/api/threads/${THREAD}`;
+    const recordPath = `/api/decisions/${CARD}/host-outcome`;
+    server.reply(threadPath, threadResponse);
+    server.reply(threadPath, threadResponse);
+    server.reply(recordPath, async () => {
+      recorded = true;
+      return Response.json({ hostOutcome: "not_merged" });
+    });
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const region = screen.getByRole("region", {
+      name: "Earlier merge decisions needing confirmation",
+    });
+    expect(within(region).getByRole("heading", { name: older.request.question })).toBeTruthy();
+    expect(screen.getAllByRole("heading", { name: visible.request.question })).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: unrelated.request.question })).toBeNull();
+    await user.click(within(region).getByRole("button", { name: "Review merge" }));
+    await user.click(within(region).getByRole("button", { name: "Host checked: not merged" }));
+    expect(server.fetchImpl).toHaveBeenCalledWith(
+      recordPath,
+      expect.objectContaining({
+        method: "POST",
+        body: '{"hostOutcome":"not_merged"}',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Earlier merge decisions needing confirmation" }),
+      ).toBeNull(),
+    );
+  });
+
   it("coalesces thread events into one list and detail refresh, and sends thread messages", async () => {
     sessionStorage.setItem("cow.connection", JSON.stringify(connection));
     const { fetchImpl, note } = fakeServer();

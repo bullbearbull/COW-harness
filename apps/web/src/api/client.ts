@@ -1,6 +1,7 @@
 import {
   type DiffLineAnchor,
   type DiffLineComment,
+  type MergeHostOutcome,
   type ModelAssignmentChange,
   ThreadBlocker,
   type ThreadLifecycleAction,
@@ -153,6 +154,14 @@ export class ApiClient {
       undefined,
       "POST",
       idempotencyKey,
+    );
+  }
+
+  recordMergeHostOutcome(decisionId: string, hostOutcome: MergeHostOutcome, signal?: AbortSignal) {
+    return this.request<{ hostOutcome: MergeHostOutcome }>(
+      `/api/decisions/${encodeURIComponent(decisionId)}/host-outcome`,
+      { hostOutcome },
+      signal,
     );
   }
 

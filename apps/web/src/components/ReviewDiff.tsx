@@ -15,44 +15,57 @@ const anchorKey = ({ path, side, line }: Pick<DiffLineAnchor, "path" | "side" | 
   JSON.stringify([path, side, line]);
 const revisionOf = (comment: DiffLineComment) => JSON.stringify([comment.baseSha, comment.headSha]);
 
+function mergeCommentPages(...pages: DiffLineComment[][]): DiffLineComment[] {
+  const byId = new Map<string, DiffLineComment>();
+  for (const page of pages) {
+    for (const comment of page) byId.set(comment.id, comment);
+  }
+  return [...byId.values()].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts));
+}
+
 export function ReviewDiff({
   api,
+  decisionId,
   review,
   revision,
   stale,
 }: {
   api: ApiClient;
-  review: MergeReview;
+  decisionId: string;
+  review?: MergeReview;
   revision: number;
   stale: boolean;
 }) {
   const load = useCallback(
-    (signal: AbortSignal) => api.getMergeLineComments(review.decisionId, undefined, signal),
-    [api, review.decisionId],
+    (signal: AbortSignal) => api.getMergeLineComments(decisionId, undefined, signal),
+    [api, decisionId],
   );
   const latest = useBoardRead(load, revision);
   const [older, setOlder] = useState<DiffLineComment[]>([]);
+  const [seenFirst, setSeenFirst] = useState<DiffLineComment[]>([]);
+  const firstPage = latest.data?.comments;
+  useEffect(() => {
+    if (firstPage !== undefined) setSeenFirst((existing) => mergeCommentPages(existing, firstPage));
+  }, [firstPage]);
   const [olderCursor, setOlderCursor] = useState<string | null>();
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const readOlder = useRef<AbortController | null>(null);
   useEffect(() => () => readOlder.current?.abort(), []);
   const [added, setAdded] = useState<DiffLineComment[]>([]);
-  const comments = new Map<string, DiffLineComment>();
-  for (const comment of [...older, ...(latest.data?.comments ?? []), ...added])
-    comments.set(comment.id, comment);
+  const comments = mergeCommentPages(older, seenFirst, firstPage ?? [], added);
+  const live = latest.data?.liveReview !== "unavailable" ? review : undefined;
   const pageCursor = olderCursor === undefined ? latest.data?.nextCursor : olderCursor;
   const inline = new Map<string, DiffLineComment[]>();
   const history = new Map<string, DiffLineComment[]>();
-  for (const comment of comments.values()) {
-    const onReview =
-      comment.headSha === review.currentHeadSha && comment.baseSha === review.baseSha;
+  for (const comment of live === undefined ? [] : comments) {
+    const onReview = comment.headSha === live?.currentHeadSha && comment.baseSha === live.baseSha;
     const group = onReview ? inline : history;
     const key = onReview ? anchorKey(comment) : revisionOf(comment);
     group.set(key, [...(group.get(key) ?? []), comment]);
   }
 
-  const availableFiles = new Set(review.files.map(({ path }) => path));
+  const availableFiles = new Set(live?.files.map(({ path }) => path));
   const outside = [...inline.values()]
     .flat()
     .filter((comment) => !availableFiles.has(comment.path));
@@ -64,7 +77,7 @@ export function ReviewDiff({
     setLoadingOlder(true);
     setHistoryError("");
     try {
-      const page = await api.getMergeLineComments(review.decisionId, pageCursor, controller.signal);
+      const page = await api.getMergeLineComments(decisionId, pageCursor, controller.signal);
       if (!controller.signal.aborted) {
         setOlder((existing) => [...page.comments, ...existing]);
         setOlderCursor(page.nextCursor);
@@ -79,9 +92,9 @@ export function ReviewDiff({
 
   return (
     <div className="review-diff">
-      <h5>Changed files</h5>
-      {review.truncated && <p>Part of the diff is not available.</p>}
-      {review.files.length === 0 && <p>No changed files reported.</p>}
+      {live !== undefined && <h5>Changed files</h5>}
+      {live?.truncated && <p>Part of the diff is not available.</p>}
+      {live?.files.length === 0 && <p>No changed files reported.</p>}
       {latest.error && (
         <p role="status">
           Diff comments could not be loaded.{" "}
@@ -90,19 +103,35 @@ export function ReviewDiff({
           </button>
         </p>
       )}
-      {review.files.map((file) => (
+      {live === undefined && comments.length > 0 && (
+        <section aria-label="Saved diff comments">
+          <h5>Saved diff comments</h5>
+          <p>The current review revision is unavailable.</p>
+          <ul>
+            {comments.map((comment) => (
+              <li key={comment.id}>
+                <code>
+                  {api.reviewText(comment.path)}:{comment.side}:{comment.line}
+                </code>{" "}
+                <p>{api.reviewText(comment.body)}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {live?.files.map((file) => (
         <DiffFile
-          key={file.path}
+          key={JSON.stringify([live.baseSha, live.currentHeadSha, file.path])}
           api={api}
           file={file}
           inline={inline}
           stale={stale}
           onPost={async (side, line, body, key) => {
             const { comment } = await api.postMergeLineComment(
-              review.decisionId,
+              decisionId,
               {
-                baseSha: review.baseSha,
-                headSha: review.currentHeadSha,
+                baseSha: live.baseSha,
+                headSha: live.currentHeadSha,
                 path: file.path,
                 side,
                 line,

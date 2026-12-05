@@ -480,6 +480,19 @@ describe("revision-pinned diff line comments", () => {
         expect(s.diff.mock.calls.length).toBe(before);
         expect(await (await s.post({}, s.ownerToken, key)).json()).toEqual({ comment });
         expect(await (await s.get(s.commentsPath)).json()).toMatchObject({ comments: [comment] });
+        expect(
+          await ok(s, s.call, "decision_diff_comments", { decisionId: s.decisionId }),
+        ).toMatchObject({ comments: [comment], nextCursor: null });
+        expect(
+          (
+            await fails(
+              s,
+              { ...s.call, agent: { kind: "orchestrator", id: s.ownerId } },
+              "decision_diff_comments",
+              { decisionId: s.decisionId },
+            )
+          ).code,
+        ).toBe("forbidden");
 
         const residual = s.engine.log.append({
           projectId: s.projectId,
@@ -590,6 +603,62 @@ describe("revision-pinned diff line comments", () => {
       expect((await s.post()).status).toBe(400);
       expect(s.engine.log.list({ types: ["decision.diff_comment_created"] })).toHaveLength(0);
       expect((await s.post({ side: "old", line: 11 })).status).toBe(201);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("returns stored comments when the host is unavailable or status and diff disagree", async () => {
+    const s = await lineFixture();
+    try {
+      const created = await s.post();
+      expect(created.status).toBe(201);
+      const { comment } = await created.json();
+      const stored = {
+        comments: [{ ...comment, previousRevision: null }],
+        nextCursor: null,
+        liveReview: "unavailable",
+        baseSha: null,
+        headSha: null,
+      };
+      s.diff.mockRejectedValueOnce(new ToolFailure("upstream", "The fixture host is unavailable."));
+      const unavailable = await s.get(s.commentsPath);
+      expect(unavailable.status).toBe(200);
+      expect(unavailable.headers.get("Cache-Control")).toBe("no-store");
+      expect(await unavailable.json()).toEqual(stored);
+      s.diff.mockResolvedValueOnce({
+        headSha: current,
+        baseSha: base,
+        files: [file],
+        truncated: false,
+      });
+      const mismatched = await s.get(s.commentsPath);
+      expect(mismatched.status).toBe(200);
+      expect(await mismatched.json()).toEqual(stored);
+      const recovered = await s.get(s.commentsPath);
+      expect(await recovered.json()).toMatchObject({
+        liveReview: "available",
+        baseSha: base,
+        headSha: approved,
+        comments: [{ ...comment, previousRevision: false }],
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("does not downgrade authorization or missing-card errors to archived success", async () => {
+    const s = await lineFixture();
+    try {
+      expect((await s.post()).status).toBe(201);
+      const hostCalls = s.diff.mock.calls.length;
+      expect((await s.get(s.commentsPath, s.visitorToken)).status).toBe(403);
+      expect((await s.get(s.commentsPath.replace(s.decisionId, "missing"))).status).toBe(404);
+      expect(s.diff.mock.calls.length).toBe(hostCalls);
+      s.diff.mockRejectedValueOnce(new ToolFailure("forbidden", "Review host access was denied."));
+      expect((await s.get(s.commentsPath)).status).toBe(403);
+      s.diff.mockRejectedValueOnce(new ToolFailure("not_found", "Review was not found."));
+      expect((await s.get(s.commentsPath)).status).toBe(404);
     } finally {
       await s.engine.close();
     }
