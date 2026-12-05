@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { errorCode, RunnerError } from "./errors.js";
 import { isInside, resolveWorkspacePath, withWorkspaceDirectory } from "./paths.js";
 import { currentStat, type ProcessTracker, stillRunning, workspaceKey } from "./processes.js";
@@ -226,21 +227,34 @@ function launch(
   // do not constrain the filesystem or network access of an allowed program.
   let registered = Promise.resolve();
   const completion = new Promise<CommandResult>((resolve, reject) => {
-    const child = spawn(program, args, {
-      shell: false,
-      cwd,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...options.env,
-        PATH: options.path ?? process.env.PATH ?? "",
-        HOME: ctx.home,
-        LANG: "C.UTF-8",
-        CI: "1",
-        COW_SESSION: ctx.sessionId,
-        COW_WORKSPACE: workspaceKey(ctx.worktree),
-      },
-    });
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(program, args, {
+        shell: false,
+        cwd,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...options.env,
+          PATH: options.path ?? process.env.PATH ?? "",
+          HOME: ctx.home,
+          LANG: "C.UTF-8",
+          CI: "1",
+          COW_SESSION: ctx.sessionId,
+          COW_WORKSPACE: workspaceKey(ctx.worktree),
+        },
+      });
+    } catch {
+      // No child exists to settle this intent; await its removal before returning.
+      registered = ctx.tracker.cancelCommandStart(intent).catch(() => {
+        throw new RunnerError(
+          "upstream",
+          "The workspace command could not be started and its start intent could not be cleared.",
+        );
+      });
+      reject(new RunnerError("upstream", "The workspace command could not be started."));
+      return;
+    }
     // The response may time out or reject before the process has closed.
     // Register its separate lifetime synchronously with spawn and admission.
     onChildClose?.(new Promise<void>((closed) => child.once("close", closed)));
