@@ -1,9 +1,16 @@
 import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
-import type { Board } from "../board.js";
+import type { Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
-import { isWorkerWake, knownWakeTrigger, type WakeStore, workerWakeReason } from "./wakes.js";
+import {
+  isWorkerWake,
+  knownWakeTrigger,
+  type WakeStore,
+  WORKER_RUN_LIMIT,
+  WORKER_STALE,
+  workerWakeReason,
+} from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
@@ -252,19 +259,14 @@ export class Router {
   ) {}
 
   attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
-    const chainLimited = new WeakSet<StoredEvent>();
-    const prepareWake = log.subscribeBeforeCommit((stored) => {
-      const { line } = stored;
-      if (!knownWakeTrigger(line.type)) return;
-      const target =
-        line.type === DIFF_COMMENT_CREATED
-          ? this.#diffCommentTarget(line)
-          : isWorkerWake(line.type)
-            ? this.#workerWatchdogTarget(stored, log)
-            : this.#target(line.payload as MessageEnvelope);
-      if (target === undefined) return;
-      const thread =
-        stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
+    const chainLimited = new WeakMap<StoredEvent, string[]>();
+    const deferred = new WeakMap<StoredEvent, StoredEvent[]>();
+    const enqueueDurably = (
+      stored: StoredEvent,
+      target: string,
+      thread: ThreadRow | undefined,
+      commit: StoredEvent,
+    ): boolean => {
       if (thread !== undefined && isClosedThread(thread.status)) {
         this.board.recordClosedThreadRejection(
           thread,
@@ -276,30 +278,84 @@ export class Router {
           },
           "wake",
         );
-        return;
+        return false;
       }
-      // Owner answers already have an atomic outbox, including their own
-      // model-unavailable retry and first-call fence. Do not journal them twice.
+      // Owner answers already have their own atomic outbox.
       if (stored.line.type === "message.decision.answer") {
         if (stored.line.trust === "principal") this.store.resetChain(stored.line.project);
+        return false;
+      }
+      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit") {
+        const limited = chainLimited.get(commit) ?? [];
+        limited.push(stored.line.id);
+        chainLimited.set(commit, limited);
+        return false;
+      }
+      return true;
+    };
+    const prepareWake = log.subscribeBeforeCommit((stored) => {
+      const { line, seq } = stored;
+      if (line.type === "issue.updated") {
+        const link = this.#newIssueThread(line, systemActorId);
+        if (link === undefined) return;
+        // Route the original journal entries, not a fresh copy of the notice.
+        // The linked issue and its wake rows commit together.
+        let afterSeq: number | undefined;
+        for (;;) {
+          const pending = log.list({
+            projectId: line.project,
+            threadId: null,
+            types: [WORKER_STALE, WORKER_RUN_LIMIT],
+            issueId: link.issueId,
+            afterSeq,
+            beforeSeq: seq,
+            limit: 100,
+          });
+          for (const notice of pending) {
+            const recipient = this.#workerWatchdogThread(notice, log);
+            if (recipient?.source !== "linked" || recipient.thread.id !== link.thread.id) continue;
+            if (enqueueDurably(notice, link.thread.orchestratorId, link.thread, stored)) {
+              const notices = deferred.get(stored) ?? [];
+              notices.push(notice);
+              deferred.set(stored, notices);
+            }
+          }
+          if (pending.length < 100) break;
+          afterSeq = pending.at(-1)?.seq;
+        }
         return;
       }
-      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit")
-        chainLimited.add(stored);
+      if (!knownWakeTrigger(line.type)) return;
+      const watchdog = isWorkerWake(line.type)
+        ? this.#workerWatchdogThread(stored, log)
+        : undefined;
+      const target =
+        line.type === DIFF_COMMENT_CREATED
+          ? this.#diffCommentTarget(line)
+          : isWorkerWake(line.type)
+            ? watchdog?.thread.orchestratorId
+            : this.#target(line.payload as MessageEnvelope);
+      if (target === undefined) return;
+      const thread =
+        watchdog?.thread ?? (line.thread === null ? undefined : this.board.getThread(line.thread));
+      enqueueDurably(stored, target, thread, stored);
     });
-    // A rolled-back event never reaches this listener; its marker is weak so
-    // the aborted transaction also cannot leave diagnostics buffered in memory.
+    // Rolled-back events are never announced and weak markers do not retain them.
     const diagnoseLimit = log.subscribe((stored) => {
-      if (chainLimited.delete(stored)) {
-        const { project, id } = stored.line;
-        console.warn(`agent chain limit reached in ${project}; ${id} wakes nobody`);
+      for (const id of chainLimited.get(stored) ?? []) {
+        console.warn(`agent chain limit reached in ${stored.line.project}; ${id} wakes nobody`);
       }
+      chainLimited.delete(stored);
     });
     const prepare = () => {
       prepareWake();
       diagnoseLimit();
     };
-    const dispatch = log.subscribe((stored) => this.route(stored));
+    const dispatch = log.subscribe((stored) => {
+      this.route(stored);
+      for (const notice of deferred.get(stored) ?? []) this.route(notice);
+      deferred.delete(stored);
+    });
     try {
       for (const wake of this.store.recover(log, systemActorId)) {
         const trigger = log.get(wake.triggerId)?.line;
@@ -350,10 +406,36 @@ export class Router {
     }
   }
 
-  #workerWatchdogTarget({ line, seq }: StoredEvent, log: EventLog): string | undefined {
+  #newIssueThread(line: StoredEvent["line"], systemActorId: string) {
+    const { issueId, changes } = line.payload;
+    if (typeof issueId !== "string" || changes === null || typeof changes !== "object") return;
+    const binding = (changes as { threadId?: { from?: unknown; to?: unknown } }).threadId;
+    if (binding?.from !== null || typeof binding.to !== "string" || line.thread !== binding.to)
+      return;
+    const project = this.board.getProject(line.project);
+    const authorized =
+      (line.actor.kind === "human" &&
+        line.trust === "principal" &&
+        line.actor.id === project?.ownerId) ||
+      (line.actor.kind === "system" && line.trust === "relay" && line.actor.id === systemActorId);
+    if (!authorized) return;
+    const issue = this.board.getIssue(issueId);
+    const thread = this.board.getThread(binding.to);
+    if (
+      issue?.projectId !== line.project ||
+      issue.threadId !== binding.to ||
+      thread?.projectId !== line.project
+    )
+      return;
+    return { issueId, thread };
+  }
+
+  #workerWatchdogThread(
+    { line, seq }: StoredEvent,
+    log: EventLog,
+  ): { thread: ThreadRow; source: "caller" | "linked" } | undefined {
     const { sessionId, issueId } = line.payload;
     if (
-      line.thread === null ||
       line.actor.kind !== "worker" ||
       line.trust !== "relay" ||
       !isWorkerWake(line.type) ||
@@ -364,31 +446,52 @@ export class Router {
       return undefined;
     const session = this.board.getSession(sessionId);
     const issue = this.board.getIssue(issueId);
-    const thread = this.board.getThread(line.thread);
     if (
-      session === undefined ||
-      session.workerId !== line.actor.id ||
+      session?.workerId !== line.actor.id ||
       session.issueId !== issueId ||
       issue?.projectId !== line.project ||
-      issue.threadId !== line.thread ||
-      thread?.projectId !== line.project
+      (line.thread !== null && issue.threadId !== line.thread)
     )
       return undefined;
     const [creation] = log.list({
       projectId: line.project,
-      threadId: line.thread,
       types: ["session.created"],
       sessionId,
       issueId,
       beforeSeq: seq,
       limit: 1,
     });
+    const started = creation?.line;
+    if (started?.payload.workerId !== session.workerId) return undefined;
+
+    if (started.actor.kind === "orchestrator" && started.trust === "relay") {
+      const thread =
+        started.thread === null
+          ? this.board.threadOfOrchestrator(started.actor.id)
+          : this.board.getThread(started.thread);
+      if (
+        thread?.projectId !== line.project ||
+        thread.orchestratorId !== started.actor.id ||
+        (line.thread !== null && line.thread !== thread.id) ||
+        (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
+      )
+        return undefined;
+      return { thread, source: "caller" };
+    }
+    // No caller thread: use the explicitly linked same-project thread only
+    // for a threadless stale/run-limit notice from an owner-created session.
+    // Never guess or route to a foreign or different recorded caller.
     if (
-      creation?.line.actor.kind !== "orchestrator" ||
-      creation.line.actor.id !== thread.orchestratorId
+      line.thread !== null ||
+      (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT) ||
+      issue.threadId === null ||
+      started.actor.kind !== "human" ||
+      started.trust !== "principal" ||
+      started.actor.id !== this.board.getProject(line.project)?.ownerId
     )
       return undefined;
-    return thread.orchestratorId;
+    const thread = this.board.getThread(issue.threadId);
+    return thread?.projectId === line.project ? { thread, source: "linked" } : undefined;
   }
 
   #diffCommentTarget(line: StoredEvent["line"]): string | undefined {

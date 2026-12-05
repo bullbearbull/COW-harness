@@ -918,6 +918,38 @@ describe("BuiltinWorkers", () => {
   });
 
   it.each([true, false])(
+    "records a provider rejection before the timer only when already overdue (%s)",
+    async (overdue) => {
+      vi.useFakeTimers();
+      const response = gate();
+      const model = new MockLanguageModelV4({
+        doGenerate: async () => {
+          await response.waiting;
+          throw new Error("Synthetic provider failure.");
+        },
+      });
+      const f = fixture(model, {
+        spec: { limits: { ...testRole("worker").limits, maxRunMinutes: 1 } },
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(model.doGenerateCalls).toHaveLength(1);
+      f.clock.advance(overdue ? 60_001 : 59_999);
+      response.open();
+      // Only release microtasks; the deadline's timer has not fired.
+      await vi.advanceTimersByTimeAsync(0);
+      await f.engine.idle();
+      expect(f.state()).toBe("error");
+      expect(f.activities().at(-1)).toMatchObject({ type: "error" });
+      const notices = f.matching("session.run_limit");
+      expect(notices).toHaveLength(overdue ? 1 : 0);
+      expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject(
+        overdue ? [{ agentId: f.orchestrator.id, triggerId: notices[0]?.id, attempts: 1 }] : [],
+      );
+    },
+  );
+
+  it.each([true, false])(
     "keeps cancellation while recording a limit only if it expired first (%s)",
     async (deadlineFirst) => {
       vi.useFakeTimers();

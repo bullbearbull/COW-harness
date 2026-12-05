@@ -7,7 +7,7 @@ import {
   type ThreadId,
   type Trust,
 } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { auditInstallation, event, modelTurnInput } from "../db/schema.js";
@@ -36,7 +36,7 @@ export interface StoredEvent {
 
 export interface EventQuery {
   projectId?: string;
-  threadId?: string;
+  threadId?: string | null;
   types?: string[];
   /** Only events attributed to this exact cause. */
   causedBy?: string;
@@ -263,7 +263,10 @@ export class EventLog {
   list(query: EventQuery = {}): StoredEvent[] {
     const conditions: SQL[] = [];
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
-    if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
+    if (query.threadId !== undefined)
+      conditions.push(
+        query.threadId === null ? isNull(event.threadId) : eq(event.threadId, query.threadId),
+      );
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
     if (query.causedBy !== undefined) conditions.push(eq(event.causedBy, query.causedBy));
     if (
