@@ -79,8 +79,13 @@ function fixture() {
         ts,
         payload,
       }),
-    get: (suffix: string, query?: Record<string, string>, bearer = token) =>
-      app.request(`/api/projects/${s.projectId}/usage${suffix}?${new URLSearchParams(query)}`, {
+    get: (
+      suffix: string,
+      query?: Record<string, string>,
+      bearer = token,
+      projectId = s.projectId,
+    ) =>
+      app.request(`/api/projects/${projectId}/usage${suffix}?${new URLSearchParams(query)}`, {
         headers: { Authorization: `Bearer ${bearer}` },
       }),
   };
@@ -196,6 +201,7 @@ describe("project model usage history", () => {
       expect(result.errors).toEqual([
         {
           ts: sameTime,
+          source: "model",
           model: "Audit model",
           provider: "fixture.chat",
           code: "other",
@@ -261,7 +267,7 @@ describe("project model usage history", () => {
         "tie-new",
         "tie-middle",
       ]);
-      expect(first.nextCursor).toMatch(/^v1\.[A-Za-z0-9_-]{40}$/u);
+      expect(first.nextCursor).toMatch(/^e1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/u);
       add("outside newer", "2026-12-01T03:00:00Z", s.outsideProject.id);
       add("outside tie", newer, s.outsideProject.id);
       expect(await (await s.get("/errors", query)).json()).toEqual(first);
@@ -278,6 +284,215 @@ describe("project model usage history", () => {
       expect(
         (await s.get("/errors", { ...query, to: newer, cursor: first.nextCursor })).status,
       ).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("merges all four scoped sources by descending time and sequence without projecting raw diagnostics", async () => {
+    const s = fixture();
+    try {
+      const joined = "2026-12-01T02:00:00Z";
+      const older = "2026-12-01T01:00:00Z";
+      const secret = "Bearer sk-fixture-secret private/path.txt person-fixture-name";
+      const append = (
+        type: string,
+        payload: Record<string, unknown>,
+        fixture: {
+          ts?: string;
+          projectId?: string;
+          worker?: boolean;
+        } = {},
+      ) =>
+        s.engine.log.append({
+          ts: fixture.ts ?? joined,
+          projectId: fixture.projectId ?? s.projectId,
+          threadId: null,
+          actor: fixture.worker
+            ? { kind: "worker", id: s.workerId }
+            : { kind: "system", id: s.engine.system.id },
+          trust: "relay",
+          type,
+          payload: type === "tool.result" ? { callId: "usage-fixture", ...payload } : payload,
+        });
+      const result = (code: string) => ({
+        ok: false,
+        error: { code, message: secret, retryable: true },
+      });
+      s.turn(older, {
+        modelName: "Explore",
+        provider: "example.chat",
+        errorKind: "timeout",
+        error: secret,
+      });
+      s.turn(joined, {
+        modelName: "Coordinator",
+        provider: "example.chat",
+        errorKind: "provider",
+        error: secret,
+      });
+      append(
+        "session.tool_failure_observed",
+        { passed: false, key: secret, input: secret },
+        { worker: true },
+      );
+      append("session.tool_failure_observed", { passed: true, output: secret }, { worker: true });
+      append("tool.result", { tool: "pr_status", result: result("timeout") });
+      append("thread.lifecycle_rejected", { message: secret, name: secret });
+      // A repo-facing operation denied at the policy boundary does not
+      // establish that the external host failed.
+      append("tool.result", { tool: "pr_open", result: result("forbidden") }, { ts: older });
+      append("issue.recovery_cleanup_failed", { message: secret, output: secret }, { ts: older });
+      append(
+        "tool.result",
+        { tool: "pr_open", result: result("timeout") },
+        { projectId: s.outsideProject.id },
+      );
+      append(
+        "session.tool_failure_observed",
+        { passed: false },
+        { projectId: s.outsideProject.id, worker: true },
+      );
+      const query = { from, to, limit: "2" };
+      const pageOneResponse = await s.get("/errors", query);
+      const raw = await pageOneResponse.text();
+      expect(pageOneResponse.status).toBe(200);
+      expect(raw).not.toContain("private/path.txt");
+      expect(raw).not.toContain("person-fixture-name");
+      expect(raw).not.toContain("sk-fixture-secret");
+      const one = JSON.parse(raw);
+      expect(one.errors.map((row: { source: string }) => row.source)).toEqual([
+        "board_engine",
+        "repository_host",
+      ]);
+      expect(one.errors[1]).toMatchObject({ model: null, provider: null, code: "timeout" });
+      const two = await (await s.get("/errors", { ...query, cursor: one.nextCursor })).json();
+      expect(two.errors.map((row: { source: string }) => row.source)).toEqual([
+        "worker_tool",
+        "model",
+      ]);
+      const three = await (await s.get("/errors", { ...query, cursor: two.nextCursor })).json();
+      expect(three.errors.map((row: { code: string }) => row.code)).toEqual(["other", "forbidden"]);
+      expect(JSON.stringify(three)).not.toContain("private/path.txt");
+      const four = await (await s.get("/errors", { ...query, cursor: three.nextCursor })).json();
+      expect(four).toMatchObject({
+        errors: [{ source: "model", model: "Explore" }],
+        nextCursor: null,
+      });
+      for (const [source, length] of [
+        ["model", 2],
+        ["worker_tool", 1],
+        ["repository_host", 1],
+        ["board_engine", 3],
+      ] as const) {
+        const only = await (await s.get("/errors", { from, to, source })).json();
+        expect(only.errors.map((row: { source: string }) => row.source)).toEqual(
+          Array(length).fill(source),
+        );
+      }
+
+      const model = await (
+        await s.get("/errors", { from, to, limit: "1", source: "model" })
+      ).json();
+      expect(model).toMatchObject({ errors: [{ source: "model", model: "Coordinator" }] });
+      const olderModel = await (
+        await s.get("/errors", {
+          from,
+          to,
+          limit: "1",
+          source: "model",
+          cursor: model.nextCursor,
+        })
+      ).json();
+      expect(olderModel).toMatchObject({
+        errors: [{ source: "model", model: "Explore" }],
+        nextCursor: null,
+      });
+      const lastCursorChar = model.nextCursor.slice(-1);
+      const tampered = model.nextCursor.slice(0, -1) + (lastCursorChar === "A" ? "Q" : "A");
+      expect((await s.get("/errors", { from, to, source: "model", cursor: tampered })).status).toBe(
+        400,
+      );
+      expect((await s.get("/errors", { from, to, cursor: model.nextCursor })).status).toBe(400);
+      expect(
+        (await s.get("/errors", { ...query, cursor: one.nextCursor, source: "repository_host" }))
+          .status,
+      ).toBe(400);
+      expect(
+        (await s.get("/errors", { ...query, cursor: one.nextCursor, from: older })).status,
+      ).toBe(400);
+      expect((await s.get("/errors", { ...query, source: "unknown" })).status).toBe(400);
+      const foreign = await (
+        await s.get("/errors", { ...query, limit: "1" }, outsideToken, s.outsideProject.id)
+      ).json();
+      expect(foreign.nextCursor).toEqual(expect.any(String));
+      expect((await s.get("/errors", { ...query, cursor: foreign.nextCursor })).status).toBe(400);
+      expect((await s.get("/errors", query, outsideToken)).status).toBe(403);
+      const implicit = await (await s.get("/errors", { limit: "1" })).json();
+      s.clock.advance(1000);
+      const continuation = await (
+        await s.get("/errors", { limit: "1", cursor: implicit.nextCursor })
+      ).json();
+      expect(continuation).toMatchObject({
+        from: implicit.from,
+        to: implicit.to,
+        errors: [{ source: "repository_host" }],
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("uses scoped repository decision receipts without relabeling ambiguous outside effects", async () => {
+    const s = fixture();
+    try {
+      const ts = "2026-12-01T01:00:00Z";
+      const meta = {
+        ts,
+        projectId: s.projectId,
+        threadId: null,
+        actor: { kind: "system" as const, id: s.engine.system.id },
+        trust: "relay" as const,
+      };
+      const secret = "Bearer sk-fixture-secret person-fixture-name private/path.txt";
+      const failure = (type: string, payload: Record<string, unknown>) => {
+        const cause = s.engine.log.append({
+          ...meta,
+          type: "session.fixture_request",
+          payload: {},
+        });
+        s.engine.log.append({ ...meta, type, causedBy: cause.id, payload });
+        s.engine.log.append({
+          ...meta,
+          type: "tool.result",
+          causedBy: cause.id,
+          payload: {
+            callId: "fixture",
+            tool: "decision_execute",
+            result: {
+              ok: false,
+              error: { code: "timeout", message: secret, retryable: false },
+            },
+          },
+        });
+      };
+      failure("decision.result_unknown", {
+        code: "timeout",
+        reason: "merge_outcome_unknown",
+        adapterMessage: secret,
+      });
+      failure("decision.no_effect", { code: "conflict", retryable: true, message: secret });
+      failure("decision.result_unknown", { code: "upstream", adapterMessage: secret });
+      const response = await s.get("/errors", { from, to });
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      expect(raw).not.toMatch(/fixture-secret|person-fixture|private\/path/);
+      expect(JSON.parse(raw).errors).toMatchObject([
+        { source: "board_engine", code: "upstream" },
+        { source: "repository_host", code: "conflict" },
+        { source: "repository_host", code: "timeout" },
+      ]);
+      expect(JSON.parse(raw).errors).toHaveLength(3);
     } finally {
       await s.engine.close();
     }

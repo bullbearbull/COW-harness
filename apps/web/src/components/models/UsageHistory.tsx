@@ -1,6 +1,13 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../api/client";
-import type { HistoricalUsageRow, UsageError, UsagePeriod } from "../../api/usage";
+import {
+  type HistoricalUsageRow,
+  type UsageHistory as HistoryResult,
+  USAGE_ERROR_SOURCES,
+  type UsageError,
+  type UsageErrorSource,
+  type UsagePeriod,
+} from "../../api/usage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PRESETS = { "24h": 1, "7d": 7, "30d": 30 } as const;
@@ -11,10 +18,10 @@ function relative(days: number): UsagePeriod {
   return { from: new Date(now - days * DAY_MS).toISOString(), to: new Date(now).toISOString() };
 }
 
-interface Results {
+interface ErrorResults {
   period: UsagePeriod;
-  rows: HistoricalUsageRow[];
-  truncated: boolean;
+  source: UsageErrorSource | undefined;
+  reload: number;
   errors: UsageError[];
   cursor: string | null;
 }
@@ -35,7 +42,11 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
   const [period, setPeriod] = useState<UsagePeriod>(() => relative(7));
   const [from, setFrom] = useState(() => period.from.slice(0, 16));
   const [to, setTo] = useState(() => period.to.slice(0, 16));
-  const [results, setResults] = useState<Results>();
+  const [summary, setSummary] = useState<HistoryResult>();
+  const [source, setSource] = useState<UsageErrorSource>();
+  const [results, setResults] = useState<ErrorResults>();
+  const [errorStatus, setErrorStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [reloadErrors, setReloadErrors] = useState(0);
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [moreState, setMoreState] = useState<"idle" | "loading" | "failed">("idle");
   const [invalid, setInvalid] = useState(false);
@@ -44,25 +55,39 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
   useEffect(() => {
     const abort = new AbortController();
     setState("loading");
-    setMoreState("idle");
-    setResults(undefined);
-    Promise.all([
-      api.usageHistory(period, abort.signal),
-      api.usageErrors(period, undefined, abort.signal),
-    ]).then(
-      ([summary, errors]) => {
+    setSummary(undefined);
+    api.usageHistory(period, abort.signal).then(
+      (result) => {
         if (abort.signal.aborted) return;
-        setResults({
-          period,
-          rows: summary.rows,
-          truncated: summary.truncated,
-          errors: errors.errors,
-          cursor: errors.nextCursor,
-        });
+        setSummary(result);
         setState("ready");
       },
       () => {
         if (!abort.signal.aborted) setState("failed");
+      },
+    );
+    return () => abort.abort();
+  }, [api, period]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    setErrorStatus("loading");
+    setMoreState("idle");
+    setResults(undefined);
+    api.usageErrors(period, undefined, abort.signal, source).then(
+      (page) => {
+        if (abort.signal.aborted) return;
+        setResults({
+          period,
+          source,
+          reload: reloadErrors,
+          errors: page.errors,
+          cursor: page.nextCursor,
+        });
+        setErrorStatus("ready");
+      },
+      () => {
+        if (!abort.signal.aborted) setErrorStatus("failed");
       },
     );
     return () => {
@@ -70,7 +95,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
       pageRequest.current?.abort();
       pageRequest.current = null;
     };
-  }, [api, period]);
+  }, [api, period, source, reloadErrors]);
 
   function rangeChange(value: Preset) {
     setPreset(value);
@@ -105,6 +130,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
         requested.period,
         requested.cursor ?? undefined,
         abort.signal,
+        requested.source,
       );
       if (abort.signal.aborted) return;
       setResults((current) =>
@@ -165,60 +191,103 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
           </button>
         </p>
       )}
-      {results !== undefined && (
+      {summary !== undefined && (
         <>
           <p>
-            {results.period.from} to {results.period.to} (end excluded).
+            {summary.from} to {summary.to} (end excluded).
           </p>
-          {results.truncated && (
+          {summary.truncated && (
             <p role="status">
               Partial usage totals. Narrow the date range to see a complete result.
             </p>
           )}
-          <HistoryTable rows={results.rows} />
-          <h3>Model errors</h3>
-          {results.errors.length === 0 ? (
-            <p>No model errors in this period.</p>
-          ) : (
-            <div className="table-scroll">
-              <table aria-label="Model errors">
-                <thead>
-                  <tr>
-                    <th scope="col">Time (UTC)</th>
-                    <th scope="col">Model</th>
-                    <th scope="col">Provider</th>
-                    <th scope="col">Code</th>
-                    <th scope="col">Message</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {withKeys(results.errors, (error) =>
-                    JSON.stringify([error.ts, error.model, error.provider, error.code]),
-                  ).map(({ row: error, key }) => (
-                    <tr key={key}>
-                      <td>{error.ts}</td>
-                      <td>{error.model}</td>
-                      <td>{error.provider}</td>
-                      <td>{error.code}</td>
-                      <td>{error.message}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {results.cursor !== null && (
-            <button
-              type="button"
-              disabled={moreState === "loading"}
-              onClick={() => void loadMore()}
-            >
-              Load more errors
-            </button>
-          )}
-          {moreState === "failed" && <p role="status">More model errors could not be loaded.</p>}
+          <HistoryTable rows={summary.rows} />
         </>
       )}
+      <h3>Usage errors</h3>
+      <label>
+        Error source{" "}
+        <select
+          value={source ?? ""}
+          onChange={(change) => {
+            const value = change.target.value;
+            setSource(
+              Object.hasOwn(USAGE_ERROR_SOURCES, value) ? (value as UsageErrorSource) : undefined,
+            );
+          }}
+        >
+          <option value="">All sources</option>
+          {Object.entries(USAGE_ERROR_SOURCES).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {errorStatus === "loading" && <p role="status">Loading usage errors…</p>}
+      {errorStatus === "failed" && (
+        <p role="status">
+          Usage errors could not be loaded.{" "}
+          <button type="button" onClick={() => setReloadErrors((current) => current + 1)}>
+            Retry usage errors
+          </button>
+        </p>
+      )}
+      {results !== undefined &&
+        results.source === source &&
+        results.reload === reloadErrors &&
+        results.period === period && (
+          <>
+            {results.errors.length === 0 ? (
+              <p>No usage errors for this selection.</p>
+            ) : (
+              <div className="table-scroll">
+                <table aria-label="Usage errors">
+                  <thead>
+                    <tr>
+                      <th scope="col">Time (UTC)</th>
+                      <th scope="col">Source</th>
+                      <th scope="col">Model</th>
+                      <th scope="col">Provider</th>
+                      <th scope="col">Code</th>
+                      <th scope="col">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {withKeys(results.errors, (error) =>
+                      JSON.stringify([
+                        error.ts,
+                        error.source,
+                        error.model,
+                        error.provider,
+                        error.code,
+                      ]),
+                    ).map(({ row: error, key }) => (
+                      <tr key={key}>
+                        <td>{error.ts}</td>
+                        <td>{USAGE_ERROR_SOURCES[error.source]}</td>
+                        <td>{error.model ?? "—"}</td>
+                        <td>{error.provider ?? "—"}</td>
+                        <td>{error.code}</td>
+                        <td>{error.message}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {results.cursor !== null && (
+              <button
+                type="button"
+                disabled={moreState === "loading"}
+                onClick={() => void loadMore()}
+              >
+                Load more errors
+              </button>
+            )}
+            {moreState === "failed" && <p role="status">More usage errors could not be loaded.</p>}
+          </>
+        )}
     </section>
   );
 }

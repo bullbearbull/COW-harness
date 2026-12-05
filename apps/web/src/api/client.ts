@@ -29,7 +29,13 @@ import type {
 } from "./models";
 import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
-import type { RoleBudgetView, UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
+import type {
+  RoleBudgetView,
+  UsageErrorPage,
+  UsageErrorSource,
+  UsageHistory,
+  UsagePeriod,
+} from "./usage";
 
 export interface Connection {
   baseUrl: string;
@@ -304,9 +310,15 @@ export class ApiClient {
     return this.request(this.projectEndpoint(`/usage?${query}`), undefined, signal);
   }
 
-  usageErrors(period: UsagePeriod, cursor?: string, signal?: AbortSignal): Promise<UsageErrorPage> {
+  usageErrors(
+    period: UsagePeriod,
+    cursor?: string,
+    signal?: AbortSignal,
+    source?: UsageErrorSource,
+  ): Promise<UsageErrorPage> {
     const query = new URLSearchParams({ from: period.from, to: period.to });
     if (cursor !== undefined) query.set("cursor", cursor);
+    if (source !== undefined) query.set("source", source);
     return this.request(this.projectEndpoint(`/usage/errors?${query}`), undefined, signal);
   }
 

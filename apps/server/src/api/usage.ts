@@ -1,5 +1,4 @@
-import { EventId } from "@cow-harness/protocol";
-import { and, asc, desc, eq, gt, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { event } from "../db/schema.js";
@@ -10,6 +9,14 @@ import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { ApiEnv } from "./app.js";
 import { parse } from "./input.js";
+import { usageErrorCursors } from "./usage-error-cursor.js";
+import {
+  displayNonModelError,
+  NON_MODEL_ERROR_EVENTS,
+  nonModelErrorCode,
+  nonModelSource,
+  UsageErrorSource,
+} from "./usage-error-source.js";
 import { sessionUsageCursors } from "./usage-session-cursor.js";
 
 export { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
@@ -27,22 +34,6 @@ const PageSize = z
   .regex(/^[1-9]\d{0,2}$/u)
   .transform(Number)
   .pipe(z.number().max(100));
-// The event identifier is already public to this project. Unlike the database
-// sequence, it does not expose global ordering or the volume of other projects.
-const Cursor = z
-  .string()
-  .regex(/^v1\.[A-Za-z0-9_-]{40}$/u)
-  .transform((cursor) => {
-    const raw = cursor.slice(3);
-    const bytes = Buffer.from(raw, "base64url");
-    return bytes.toString("base64url") === raw ? bytes.toString("utf8") : "";
-  })
-  .pipe(EventId);
-
-function encodeCursor(id: string): string {
-  return `v1.${Buffer.from(id, "utf8").toString("base64url")}`;
-}
-
 const ERROR_TEXT: Record<ModelErrorKind, string> = {
   auth: "The provider rejected authentication.",
   rate_limit: "The provider rate limit was reached.",
@@ -133,6 +124,7 @@ function compare(left: string | null, right: string | null): number {
 export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
   const db = engine.database.db;
   const sessionCursors = sessionUsageCursors();
+  const errorCursors = usageErrorCursors();
 
   app.get("/api/projects/:projectId/usage", (c) => {
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
@@ -279,10 +271,29 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/projects/:projectId/usage/errors", (c) => {
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
-    const { from, to, start, end } = period(c.req.query(), engine.clock.now());
-    const limit = parse(PageSize.optional(), c.req.query("limit")) ?? 25;
-    const cursor = parse(Cursor.optional(), c.req.query("cursor"));
-    const errorScope = and(modelScope(project.id), failed);
+    const query = c.req.query();
+    const source = parse(UsageErrorSource.optional(), query.source);
+    const cursor =
+      query.cursor === undefined
+        ? undefined
+        : errorCursors.decode(query.cursor, project.id, source);
+    const requested =
+      cursor !== undefined && query.from === undefined && query.to === undefined ? cursor : query;
+    const { from, to, start, end } = period(requested, engine.clock.now());
+    const invalidCursor = () =>
+      new ToolFailure("invalid_input", "This error cursor is not in the selected usage period.");
+    if (cursor !== undefined && (cursor.from !== from || cursor.to !== to)) throw invalidCursor();
+    const limit = parse(PageSize.optional(), query.limit) ?? 25;
+    const modelErrors = and(modelScope(project.id), failed);
+    const nonModelErrors = and(
+      eq(event.projectId, project.id),
+      inArray(event.type, NON_MODEL_ERROR_EVENTS),
+      source === undefined
+        ? sql`${nonModelSource} IS NOT NULL`
+        : eq(nonModelSource, source === "model" ? "" : source),
+    );
+    const includeModel = source === undefined || source === "model";
+    const includeOther = source !== "model";
     const bounds = timeRange(start / 1000, end / 1000);
     const anchor =
       cursor === undefined
@@ -290,52 +301,118 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
         : db
             .select({ ts: timestamp, seq: event.seq })
             .from(event)
-            .where(and(errorScope, bounds, eq(event.id, cursor)))
+            .where(
+              and(
+                eq(event.projectId, project.id),
+                bounds,
+                eq(event.id, cursor.id),
+                includeModel && includeOther
+                  ? or(modelErrors, nonModelErrors)
+                  : includeModel
+                    ? modelErrors
+                    : nonModelErrors,
+              ),
+            )
             .get();
-    if (cursor !== undefined && anchor === undefined)
-      throw new ToolFailure(
-        "invalid_input",
-        "This error cursor is not in the selected usage period.",
-      );
-    const readPage = (size: number, boundary: SQL | undefined, tied = false) =>
+    if (cursor !== undefined && anchor === undefined) throw invalidCursor();
+
+    const readModel = (size: number, boundary: SQL, tied = false) =>
       db
-        .select({ id: event.id, ts: event.ts, model, provider, kind: identifier("errorKind") })
+        .select({
+          id: event.id,
+          ts: event.ts,
+          time: timestamp,
+          seq: event.seq,
+          model,
+          provider,
+          kind: identifier("errorKind"),
+        })
         .from(event)
-        .where(and(errorScope, boundary))
+        .where(and(modelErrors, boundary))
         .orderBy(...(tied ? [desc(event.seq)] : [desc(timestamp), desc(event.seq)]))
         .limit(size)
         .all();
-    // Split the keyset into two index ranges rather than sorting the union
-    // of an OR: tied timestamps seek by seq, then earlier timestamps by date.
-    const rows =
-      anchor === undefined
-        ? readPage(limit + 1, bounds)
-        : readPage(
+    // Keep the model-only expression index and its two range seeks. Other
+    // events have no timestamp expression index. The project range and period
+    // remain bounded, and only the top page of each stream leaves SQLite.
+    const models = !includeModel
+      ? []
+      : anchor === undefined
+        ? readModel(limit + 1, bounds)
+        : readModel(
             limit + 1,
-            and(sql`${timestamp} = ${anchor.ts}`, lt(event.seq, anchor.seq)),
+            sql`${timestamp} = ${anchor.ts} AND ${event.seq} < ${anchor.seq}`,
             true,
           );
-    if (anchor !== undefined && rows.length <= limit) {
-      rows.push(...readPage(limit + 1 - rows.length, timeRange(start / 1000, anchor.ts)));
+    if (includeModel && anchor !== undefined && models.length <= limit) {
+      models.push(...readModel(limit + 1 - models.length, timeRange(start / 1000, anchor.ts)));
     }
-    const hasMore = rows.length > limit;
-    if (hasMore) rows.pop();
-    const last = rows.at(-1);
-    const nextCursor = hasMore && last !== undefined ? encodeCursor(last.id) : null;
-    const errors = rows.map(({ ts, model, provider, kind }) => {
-      return {
-        ts,
-        model: displayIdentifier(model),
-        provider: displayIdentifier(provider),
-        ...fixedError(kind),
-      };
-    });
+    const other = !includeOther
+      ? []
+      : db
+          .select({
+            id: event.id,
+            ts: event.ts,
+            time: timestamp,
+            seq: event.seq,
+            source: nonModelSource,
+            code: nonModelErrorCode,
+          })
+          .from(event)
+          .where(
+            and(
+              nonModelErrors,
+              bounds,
+              anchor === undefined
+                ? undefined
+                : or(
+                    sql`${timestamp} < ${anchor.ts}`,
+                    sql`${timestamp} = ${anchor.ts} AND ${event.seq} < ${anchor.seq}`,
+                  ),
+            ),
+          )
+          .orderBy(desc(timestamp), desc(event.seq))
+          .limit(limit + 1)
+          .all();
+    const rows = [
+      ...models.map((item) => ({
+        id: item.id,
+        time: item.time,
+        seq: item.seq,
+        error: {
+          ts: item.ts,
+          source: "model" as const,
+          model: displayIdentifier(item.model),
+          provider: displayIdentifier(item.provider),
+          ...fixedError(item.kind),
+        },
+      })),
+      ...other.flatMap((item) =>
+        item.source === null
+          ? []
+          : [
+              {
+                id: item.id,
+                time: item.time,
+                seq: item.seq,
+                error: {
+                  ts: item.ts,
+                  source: item.source,
+                  model: null,
+                  provider: null,
+                  ...displayNonModelError(item.source, item.code),
+                },
+              },
+            ],
+      ),
+    ].sort((left, right) => right.time - left.time || right.seq - left.seq);
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    const nextCursor =
+      rows.length > limit && last !== undefined
+        ? errorCursors.encode(last.id, from, to, project.id, source)
+        : null;
     c.header("Cache-Control", "no-store");
-    return c.json({
-      from,
-      to,
-      errors,
-      nextCursor,
-    });
+    return c.json({ from, to, errors: page.map(({ error }) => error), nextCursor });
   });
 }
