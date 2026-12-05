@@ -529,6 +529,7 @@ export function checkSessionId(sessionId: string): void {
 
 export class ProcessTracker {
   private readonly tracked = new Map<string, Map<number, string | undefined>>();
+  private readonly linkedIntents = new Map<string, Map<string, { pid: number; start?: string }>>();
   private readonly workspaceOwners = new Map<string, string>();
   private readonly admissions = new Map<string, Admission>();
   private readonly workspaceAdmissions = new Map<string, WorkspaceAdmission>();
@@ -711,20 +712,34 @@ export class ProcessTracker {
     const owner = this.workspaceOwners.get(sessionId);
     const journal = this.journal;
     if (journal === undefined || owner === undefined) return undefined;
+    if (intent !== undefined) {
+      const links = this.linkedIntents.get(sessionId) ?? new Map();
+      links.set(intent, { pid: pgid, start });
+      this.linkedIntents.set(sessionId, links);
+    }
+    const fromStart = async () => {
+      await journal.cancelIntent(intent);
+      if (intent === undefined) return;
+      const links = this.linkedIntents.get(sessionId);
+      links?.delete(intent);
+      if (links?.size === 0) this.linkedIntents.delete(sessionId);
+    };
     const observe = (pid: number, ticks: string) => this.observeGroup(pid, ticks);
     if (unknown || start === undefined) {
       return {
         saved: (async () => {
           if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
-          await journal.cancelIntent(intent);
+          await fromStart();
         })(),
         closed: async () => {
-          if ((await this.observeGroup(pgid)) === "gone") await journal.cancelIntent(intent);
+          if ((await this.observeGroup(pgid)) === "gone") await fromStart();
         },
       };
     }
     const identity = { pid: pgid, start };
-    const saved = journal.record(sessionId, owner, pgid, start, generation, observe, intent);
+    const saved = journal
+      .record(sessionId, owner, pgid, start, generation, observe, intent)
+      .then(fromStart);
     return {
       saved,
       closed: async () => {
@@ -732,14 +747,34 @@ export class ProcessTracker {
           await saved;
           await journal.remove(sessionId, identity, observe);
         } catch (error) {
-          if ((await observe(pgid, identity.start)) === "gone") await journal.cancelIntent(intent);
+          if ((await observe(pgid, identity.start)) === "gone") await fromStart();
           throw error;
         }
       },
     };
   }
 
-  private async forgetTracked(sessionId: string) {
+  private async forgetTracked(sessionId: string, workspaceCleanup = false) {
+    const verifyAbsent = async (pid: number, start?: string) => {
+      if ((await this.observeGroup(pid, start)) === "gone") return;
+      if (workspaceCleanup)
+        throw new RunnerError(
+          "conflict",
+          "A tracked workspace group could not be verified stopped.",
+        );
+      throw verificationError();
+    };
+    if (process.platform === "linux") {
+      for (const [pid, start] of this.tracked.get(sessionId) ?? []) {
+        if (start === undefined) await verifyAbsent(pid);
+      }
+    }
+    for (const [intent, { pid, start }] of this.linkedIntents.get(sessionId) ?? []) {
+      await verifyAbsent(pid, start);
+      await this.journal?.cancelIntent(intent);
+      this.linkedIntents.get(sessionId)?.delete(intent);
+    }
+    if (this.linkedIntents.get(sessionId)?.size === 0) this.linkedIntents.delete(sessionId);
     await this.journal?.remove(sessionId, undefined, (pid, start) => this.observeGroup(pid, start));
     for (const pid of this.tracked.get(sessionId)?.keys() ?? []) this.recovered.delete(pid);
     this.tracked.delete(sessionId);
@@ -808,17 +843,6 @@ export class ProcessTracker {
       if ([...groups.keys()].some((group) => groupExists(group))) throw conflict();
     } catch {
       throw conflict();
-    }
-    if (this.journal !== undefined) {
-      for (const [session, tracked] of this.tracked) {
-        if (this.workspaceOwners.get(session) !== workspace) continue;
-        for (const [pid, start] of tracked) {
-          if (start === undefined) continue;
-          await this.journal.remove(session, { pid, start }, (group, ticks) =>
-            this.observeGroup(group, ticks),
-          );
-        }
-      }
     }
   }
 
@@ -1383,7 +1407,18 @@ export class ProcessTracker {
   async alive(sessionId: string, worktree: string): Promise<number[]> {
     if (!this.restored) await this.ready;
     this.requireNoStartFence(worktree);
-    return (await this.find(sessionId, worktree)).pids;
+    const { pids } = await this.find(sessionId, worktree);
+    if (pids.length === 0) {
+      for (const [group, start] of this.tracked.get(sessionId) ?? []) {
+        if (
+          start !== undefined &&
+          this.recovered.get(group) === start &&
+          (await this.observeGroup(group, start)) !== "gone"
+        )
+          throw verificationError();
+      }
+    }
+    return pids;
   }
 
   async stopAll(
@@ -1474,7 +1509,7 @@ export class ProcessTracker {
     }
     for (const [session, owner] of this.workspaceOwners) {
       if (owner === workspace) {
-        await this.forgetTracked(session);
+        await this.forgetTracked(session, true);
         this.workspaceOwners.delete(session);
         const sessionAdmission = this.admissions.get(session);
         sessionAdmission?.cleanups.delete(workspace);

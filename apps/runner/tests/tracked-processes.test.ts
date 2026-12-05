@@ -1,9 +1,33 @@
+import { constants } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { temp } from "./fixture.js";
+
+const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const fd = await actual.open(...args);
+      if (
+        typeof args[1] === "number" &&
+        (args[1] & constants.O_DIRECTORY) !== 0 &&
+        failDirectorySync.remaining > 0
+      ) {
+        fd.sync = async () => {
+          failDirectorySync.remaining -= 1;
+          throw new Error("Fixture directory sync failed.");
+        };
+      }
+      return fd;
+    },
+  };
+});
 
 async function fixture() {
   const { root } = await temp();
@@ -24,20 +48,22 @@ async function fixture() {
   const deliver = vi.fn(() => false);
   let unknown = false;
   let exitOnMarker = false;
+  let unmarkedOutside = false;
   const inspection = {
     table: async () =>
       new Map([live, survivingMember].flatMap((item) => (item ? [[item.pid, item] as const] : []))),
     readEnvironment: async () => {
+      if (unmarkedOutside) return "";
       if (exitOnMarker) {
         live = undefined;
         return "COW_SESSION=ses_Other";
       }
       throw Object.assign(new Error("fixture"), { code: "EACCES" });
     },
-    readCwd: async () => ({
-      directory: workspace,
-      identity: await stat(workspace, { bigint: true }),
-    }),
+    readCwd: async () =>
+      unmarkedOutside
+        ? { directory: root, identity: undefined, outsideByPath: true as const }
+        : { directory: workspace, identity: await stat(workspace, { bigint: true }) },
     readUid: async () => process.geteuid?.() ?? 1000,
     readIdentity: async (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
@@ -55,8 +81,7 @@ async function fixture() {
   };
   const journal = path.join(root, ".runner-processes", "tracked.json");
   const tracker = () => new ProcessTracker(inspection, operations, open());
-  const register = async () => {
-    const initial = tracker();
+  const register = async (initial = tracker()) => {
     await initial.ready;
     initial.bindWorkspace(session, workspace);
     const item = initial.track(session, 1297023, generation);
@@ -68,7 +93,8 @@ async function fixture() {
     journal,
     open,
     snapshot: inspection.table,
-    leaveMember() {
+    leaveMember(outside = false) {
+      unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
     },
     session,
@@ -361,6 +387,138 @@ it.runIf(process.platform === "linux")(
     await expect(restart.alive(f.session, f.workspace)).rejects.toMatchObject({
       error: { code: "upstream" },
     });
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "clears an unmatched intent on a later verified stop if initial writes both failed",
+  async () => {
+    const f = await fixture();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const directory = path.dirname(f.journal);
+    await rename(directory, `${directory}.saved`);
+    await writeFile(directory, "fixture obstruction");
+    const registration = tracker.track(f.session, 1297023, null, intent);
+    if (registration === undefined) throw new Error("Fixture registration is missing.");
+    await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+    f.vanished();
+    f.leaveMember(true);
+    await expect(tracker.stopAll(f.session, f.workspace, { graceMs: 0 })).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+    f.vanished();
+    f.deliver.mockClear();
+    await expect(registration.closed()).rejects.toMatchObject({ error: { code: "upstream" } });
+    await rm(directory);
+    await rename(`${directory}.saved`, directory);
+    expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toHaveLength(1);
+    await expect(tracker.stopAll(f.session, f.workspace, { graceMs: 0 })).resolves.toEqual({
+      stopped: 0,
+    });
+    expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    await expect(f.tracker().requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "never reports an empty recovered session while an unmarked group member survives",
+  async () => {
+    const f = await fixture();
+    await f.register();
+    f.vanished();
+    f.leaveMember(true);
+    const restarted = f.tracker();
+    await expect(restarted.alive(f.session, f.workspace)).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+    f.vanished();
+    await expect(restarted.alive(f.session, f.workspace)).resolves.toEqual([]);
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "clears a never-executed intent after a post-rename directory sync failure",
+  async () => {
+    const f = await fixture();
+    const journal = f.open();
+    const beginLaunch = vi.fn();
+    const prior = await journal.begin("ses_other", f.workspace, null, () => "unknown");
+    try {
+      failDirectorySync.remaining = 1;
+      await expect(
+        journal.begin(f.session, f.workspace, null, () => "unknown").then(beginLaunch),
+      ).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(failDirectorySync.remaining).toBe(0);
+      // Recovery removes only the rejected intent; an independently
+      // outstanding intent remains a restart fence.
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+        expect.objectContaining({ id: prior, session: "ses_other" }),
+      ]);
+      await journal.cancelIntent(prior);
+      await expect(f.tracker().requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(beginLaunch).not.toHaveBeenCalled();
+    } finally {
+      failDirectorySync.remaining = 0;
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "keeps an unknown-start group fenced until absent without signaling the unmarked survivor",
+  async () => {
+    const f = await fixture();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    f.vanished();
+    f.leaveMember(true);
+    const registration = tracker.track(f.session, 1297023, null, intent);
+    if (registration === undefined) throw new Error("Fixture registration is missing.");
+    await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+    await expect(tracker.stopWorkspace(f.workspace)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(/stopping/);
+    expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toHaveLength(1);
+    f.vanished();
+    await expect(tracker.stopWorkspace(f.workspace)).resolves.toEqual({
+      skippedOutsideWorkspace: 0,
+    });
+    expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "checks a stopped workspace without touching its journal, including a pending dirty rewrite",
+  async () => {
+    const f = await fixture();
+    const tracker = f.tracker();
+    const child = await f.register(tracker);
+    const directory = path.dirname(f.journal);
+    const prior = await readFile(f.journal, "utf8");
+    f.vanished();
+    await rename(directory, `${directory}.saved`);
+    await writeFile(directory, "fixture obstruction");
+    await expect(child.closed()).rejects.toMatchObject({ error: { code: "upstream" } });
+    try {
+      await expect(
+        tracker.requireStoppedWorkspaceGroups(f.workspace, f.snapshot, () => false),
+      ).resolves.toBeUndefined();
+      expect(await readFile(path.join(`${directory}.saved`, "tracked.json"), "utf8")).toBe(prior);
+    } finally {
+      await rm(directory);
+      await rename(`${directory}.saved`, directory);
+    }
+    await tracker.stopWorkspace(f.workspace);
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
     expect(f.deliver).not.toHaveBeenCalled();
   },
 );

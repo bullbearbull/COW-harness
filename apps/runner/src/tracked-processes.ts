@@ -37,6 +37,12 @@ function validIntent(value: unknown): value is StartIntent {
 export type IdentityState = "live" | "gone" | "unknown";
 type Observe = (pid: number, start: string) => IdentityState | Promise<IdentityState>;
 
+class JournalWriteError extends RunnerError {
+  constructor(readonly renamed: boolean) {
+    super("upstream", "The runner could not persist its process journal.");
+  }
+}
+
 const JOURNAL_LIMIT = 4 * 1024 * 1024;
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
 const SESSION = /^ses_[0-9A-Za-z_]{1,128}$/u;
@@ -252,7 +258,22 @@ export class TrackedProcessJournal {
         throw new RunnerError("upstream", "The runner could not scope the process journal intent.");
       const intents = new Map(this.intents).set(entry.id, entry);
       const rows = await this.fit(new Map(this.rows), intents, observe);
-      await this.commit(rows, intents, new Set([session]));
+      const affected = new Set([session]);
+      try {
+        await this.commit(rows, intents, affected);
+      } catch (error) {
+        if (error instanceof JournalWriteError && error.renamed) {
+          // This exact intent is already visible on disk, but command
+          // admission cannot proceed after a failed durability barrier.
+          // Rewrite the previous state (which excludes this never-used ID).
+          try {
+            await this.commit(this.rows, this.intents, affected);
+          } catch {
+            this.warn("The runner could not clear a never-executed command start intent.");
+          }
+        }
+        throw error;
+      }
       return entry.id;
     });
   }
@@ -372,6 +393,7 @@ export class TrackedProcessJournal {
     affected: ReadonlySet<string>,
   ) {
     let temporary: string | undefined;
+    let renamed = false;
     try {
       const contents = this.serialize(next, intents);
       if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
@@ -398,6 +420,7 @@ export class TrackedProcessJournal {
         await fd.close();
       }
       await rename(temporary, this.file);
+      renamed = true;
       temporary = undefined;
       if (process.platform !== "win32") {
         const directory = await open(
@@ -417,7 +440,7 @@ export class TrackedProcessJournal {
       // Keep prior rows until a complete commit. If rename succeeded but
       // directory sync failed, the next write must reconcile the disk.
       for (const session of affected) this.dirtySessions.add(session);
-      throw new RunnerError("upstream", "The runner could not persist its process journal.");
+      throw new JournalWriteError(renamed);
     } finally {
       if (temporary !== undefined) {
         await rm(temporary, { force: true }).catch(() => {
