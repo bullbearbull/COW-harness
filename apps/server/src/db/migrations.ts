@@ -500,6 +500,10 @@ CREATE INDEX IF NOT EXISTS event_worker_failure_history
   ON event(project_id, json_extract(payload, '$.issueId'), seq DESC, json_extract(payload, '$.sessionId'))
   WHERE type IN ('session.call_identity', 'session.failure_sample', 'session.failure_clear');
 `,
+  `
+CREATE INDEX IF NOT EXISTS event_decision_memory_evidence
+  ON event(project_id, type, json_extract(payload, '$.memoryId'), seq);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

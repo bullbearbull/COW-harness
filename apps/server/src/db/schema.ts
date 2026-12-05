@@ -188,6 +188,12 @@ export const event = sqliteTable(
     causedBy: text("caused_by"),
   },
   (table) => [
+    index("event_decision_memory_evidence").on(
+      table.projectId,
+      table.type,
+      sql`json_extract(${table.payload}, '$.memoryId')`,
+      table.seq,
+    ),
     index("event_model_usage_history")
       .on(table.projectId, sql`unixepoch(${table.ts}, 'subsec') DESC`, sql`${table.seq} DESC`)
       .where(sql`${table.type} = 'model.turn'`),

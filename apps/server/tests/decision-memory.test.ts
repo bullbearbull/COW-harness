@@ -2,6 +2,7 @@ import * as policy from "@cow-harness/policy";
 import { AliasTable, MemoryWriteInput } from "@cow-harness/protocol";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
+import { migrate } from "../src/db/migrations.js";
 import { memory, project } from "../src/db/schema.js";
 import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
 import { coordinatorCall, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
@@ -37,6 +38,45 @@ async function createCard(
   });
   return String(result.decisionId);
 }
+
+it("uses the v23 index for the actual scoped decision-memory evidence lookup on existing data", async () => {
+  const f = fixture();
+  const { call } = await openThread(f);
+  const id = await createCard(f, call);
+  f.engine.answerDecision(id, f.ownerId, 0);
+  const page = f.engine.board.readMemory(f.projectId, "decisions");
+  if (page === undefined) throw new Error("Fixture decision page missing.");
+  const sqlite = f.engine.database.sqlite;
+  sqlite.exec("DROP INDEX event_decision_memory_evidence; PRAGMA user_version = 22");
+  const read = () => ok(f, call, "memory_read", { subject: "decisions" });
+  const before = await read();
+  migrate(sqlite);
+  expect(sqlite.pragma("user_version", { simple: true })).toBe(23);
+  // Simulate a preexisting index with a v22 schema marker as well as a normal reopen.
+  sqlite.pragma("user_version = 22");
+  migrate(sqlite);
+  migrate(sqlite);
+  expect(sqlite.pragma("user_version", { simple: true })).toBe(23);
+
+  const prepare = vi.spyOn(sqlite, "prepare");
+  let query: string | undefined;
+  try {
+    expect(await read()).toEqual(before);
+    query = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.includes("'$.memoryId'"));
+  } finally {
+    prepare.mockRestore();
+  }
+  if (query === undefined)
+    throw new Error("The decision-memory evidence statement was not prepared.");
+  const plan = sqlite
+    .prepare(`EXPLAIN QUERY PLAN ${query}`)
+    .all(f.projectId, "memory.updated", page.id, 128) as { detail: string }[];
+  const detail = plan.map(({ detail }) => detail).join(" ");
+  expect(detail).toContain(
+    "USING INDEX event_decision_memory_evidence (project_id=? AND type=? AND <expr>=?)",
+  );
+  expect(detail).not.toContain("TEMP B-TREE");
+});
 
 it("stores literal masked text once and makes the system-audited decision readable in another thread", async () => {
   const f = fixture();
@@ -193,10 +233,16 @@ it.each(["non_system", "unknown"] as const)(
     };
     const data = await ok(f, call, "memory_read", { subject });
     expect(data).toEqual({ subject, content: combined, decisionMemoryProvenance: provenance });
-    expect(await ok(f, call, "memory_read", {})).toEqual({
-      subjects: ["decisions", subject],
-      decisionMemoryProvenance: [{ subject, ...provenance }],
-    });
+    const list = vi.spyOn(f.engine.log, "list");
+    const readPage = vi.spyOn(f.engine.board, "readMemory");
+    try {
+      expect(await ok(f, call, "memory_read", {})).toEqual({ subjects: ["decisions", subject] });
+      expect(readPage).not.toHaveBeenCalled();
+      expect(list.mock.calls.some(([query]) => query?.memoryId !== undefined)).toBe(false);
+    } finally {
+      readPage.mockRestore();
+      list.mockRestore();
+    }
     const result = aliasDecisionMemoryResult(
       f.engine.board,
       f.engine.log,
@@ -396,10 +442,7 @@ it("rejects agent writes to reserved topics, permits reads and leaves old agent 
       decisionMemoryProvenance: { source: "non_system" },
     });
   }
-  expect(await ok(f, call, "memory_read", {})).toEqual({
-    subjects: ["decisions"],
-    decisionMemoryProvenance: [{ subject: "decisions", source: "non_system" }],
-  });
+  expect(await ok(f, call, "memory_read", {})).toEqual({ subjects: ["decisions"] });
   const id = await createCard(f, call);
   f.engine.answerDecision(id, f.ownerId, 0);
   expect(f.engine.board.readMemory(f.projectId, "decisions")?.updatedBy).toBe(coordinator.agent.id);
@@ -506,6 +549,28 @@ it("honors explicit boundary switches but defaults to checking both if the setti
       label: "[withheld]",
       withheld: ["question", "label"],
     },
+  ]);
+});
+
+it("honors a project boundary snippet exception without permitting other occurrences of a registered name", async () => {
+  const name = "Fidella Sprig";
+  const f = fixture();
+  f.engine.addPerson({ handle: "snippet-fixture", displayName: name });
+  const exception = `Approve ${name} fixture?`;
+  settings(f, { boundary: { allowedSnippets: [exception] } });
+  const { call } = await openThread(f);
+  const permitted = await createCard(f, call, exception);
+  const withheld = await createCard(f, call, `Send to ${name}?`);
+  f.engine.answerDecision(permitted, f.ownerId, 0);
+  f.engine.answerDecision(withheld, f.ownerId, 0);
+  const { content } = await ok(f, call, "memory_read", { subject: "decisions" });
+  expect(
+    String(content)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+  ).toMatchObject([
+    { decisionId: permitted, question: exception },
+    { decisionId: withheld, question: "[withheld]", withheld: ["question"] },
   ]);
 });
 

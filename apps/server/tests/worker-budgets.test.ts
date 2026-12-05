@@ -368,7 +368,7 @@ it("upgrades v21 idempotently and uses both partial indexes for the actual monit
     );
     sqlite.pragma("user_version = 21");
     migrate(sqlite);
-    expect(sqlite.pragma("user_version", { simple: true })).toBe(22);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     sqlite.exec(MIGRATIONS[21] ?? "");
     migrate(sqlite);
     const prepare = vi.spyOn(sqlite, "prepare");
