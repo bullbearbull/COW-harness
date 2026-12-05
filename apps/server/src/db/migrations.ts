@@ -457,6 +457,25 @@ ALTER TABLE external_effect ADD COLUMN attempt TEXT;
 ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
 `,
   `ALTER TABLE external_effect ADD COLUMN expected_head TEXT;`,
+  `
+CREATE TABLE agent_wake (
+  agent_id TEXT NOT NULL REFERENCES actor(id),
+  trigger_id TEXT NOT NULL REFERENCES event(id),
+  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  queued_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (agent_id, trigger_id)
+);
+CREATE INDEX agent_wake_trigger ON agent_wake(trigger_id);
+CREATE INDEX agent_wake_pending ON agent_wake(state) WHERE state IN ('queued', 'running');
+CREATE INDEX event_wake_tool_call ON event(actor_id, caused_by) WHERE type = 'tool.call';
+CREATE TABLE agent_wake_chain (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES project(id),
+  count INTEGER NOT NULL CHECK (count >= 0)
+);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

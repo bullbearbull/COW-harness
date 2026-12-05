@@ -10,6 +10,7 @@ import {
 import { DecisionAnswerModelUnavailable, recoverDecisionOutbox } from "./agents/decision-outbox.js";
 import { runMove } from "./agents/move.js";
 import { Router, Scheduler } from "./agents/scheduler.js";
+import { WakeStore } from "./agents/wakes.js";
 import {
   type ActorRow,
   Board,
@@ -126,6 +127,8 @@ export class Engine {
   readonly scheduler: Scheduler;
   readonly system: ActorRow;
   readonly #detach: () => void;
+  readonly #detachWakePreparation: () => void;
+  readonly #builtin: BuiltinWorkers | undefined;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
   readonly #workers: WorkerGateway;
@@ -143,6 +146,7 @@ export class Engine {
   #drain: Promise<void> | undefined;
   #drainRequested = false;
   #dispatchClosed = false;
+  #closing: Promise<void> | undefined;
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
@@ -159,6 +163,7 @@ export class Engine {
       }
     }
     this.database = openDatabase(options.databasePath, { engineLease: true });
+    const startupCleanup: (() => void)[] = [];
     try {
       this.log = new EventLog(this.database, this.ids, this.clock);
       this.board = new Board(this.database.db, this.log, this.ids, this.clock);
@@ -203,6 +208,7 @@ export class Engine {
         options.stopRecoveredRead,
       );
       this.registerRecoveredReadStop = readRecovery.registerStop;
+      startupCleanup.push(readRecovery.close);
       recoverInterruptedDispatches(this.board, this.log, this.system.id);
       const finalizationRecovery = finish?.recover().catch(() => {
         console.error("Worker finalization recovery remains pending.");
@@ -248,6 +254,7 @@ export class Engine {
             }
           : (builtin ?? unconnectedWorkers));
       this.#workers = workers;
+      this.#builtin = options.workers === undefined ? builtin : undefined;
       // A fresh database has nothing for a startup scan to reconcile. Any
       // existing reservations must be classified before event-driven draining.
       this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;
@@ -295,11 +302,13 @@ export class Engine {
         maxSteps: options.maxSteps ?? 8,
       };
       let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
-      this.scheduler = new Scheduler(async (agentId, triggerId) => {
+      const wakes = new WakeStore(this.database.db, this.clock);
+      this.scheduler = new Scheduler(async (agentId, triggerId, signal) => {
         try {
-          await runMove(moveDeps, agentId, triggerId);
+          await runMove(moveDeps, agentId, triggerId, signal);
         } catch (error) {
           if (
+            signal.aborted ||
             !(error instanceof DecisionAnswerModelUnavailable) ||
             decisionRecovery?.modelUnavailable(triggerId) !== true
           )
@@ -307,9 +316,14 @@ export class Engine {
         } finally {
           decisionRecovery?.moveSettled(triggerId);
         }
+      }, wakes);
+      startupCleanup.push(() => {
+        void this.scheduler.close();
       });
-      const router = new Router(this.board, this.scheduler, options.maxAgentChain ?? 20);
-      const detachRouter = router.attach(this.log);
+      const router = new Router(this.board, this.scheduler, wakes, options.maxAgentChain ?? 20);
+      const routerHooks = router.attach(this.log, this.system.id);
+      this.#detachWakePreparation = routerHooks.prepare;
+      startupCleanup.push(routerHooks.prepare, routerHooks.dispatch);
       decisionRecovery = recoverDecisionOutbox({
         board: this.board,
         log: this.log,
@@ -320,6 +334,7 @@ export class Engine {
           this.connector.isAvailable(this.assignments.forTurn(projectId, "orchestrator").model),
         route: (stored) => router.route(stored),
       });
+      startupCleanup.push(decisionRecovery.close);
       const detachRecovery =
         finish === undefined
           ? undefined
@@ -359,10 +374,11 @@ export class Engine {
         decisionRecovery?.close();
         detachWorkerReady?.();
         detachDispatch();
-        detachRouter();
+        routerHooks.dispatch();
         detachRecovery?.();
       };
     } catch (error) {
+      for (const cleanup of startupCleanup.reverse()) cleanup();
       this.database.close();
       throw error;
     }
@@ -795,12 +811,24 @@ export class Engine {
     while (this.#drain) await this.#drain;
   }
 
-  close(): void {
+  close(): Promise<void> {
+    if (this.#closing !== undefined) return this.#closing;
     this.#detach();
     this.#dispatchRecoveryAbort.abort();
     clearTimeout(this.#dispatchRecoveryTimer);
     this.#dispatchRecoveryTimer = undefined;
-    this.database.close();
+    const draining = this.scheduler.close(this.#builtin?.shutdown());
+    const closeDatabase = () => {
+      this.#detachWakePreparation();
+      this.database.close();
+    };
+    if (draining === undefined) {
+      closeDatabase();
+      this.#closing = Promise.resolve();
+    } else {
+      this.#closing = draining.then(closeDatabase);
+    }
+    return this.#closing;
   }
 }
 

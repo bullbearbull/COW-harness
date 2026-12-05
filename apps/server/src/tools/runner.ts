@@ -75,10 +75,11 @@ export class ToolRunner {
     tool: string,
     input: unknown,
     callId: string,
+    signal?: AbortSignal,
   ): Promise<AnyToolResult> {
     const key = call.agent.id;
     const previous = this.#queues.get(key) ?? Promise.resolve();
-    const next = previous.then(() => this.#run(call, tool, input, callId));
+    const next = previous.then(() => this.#run(call, tool, input, callId, signal));
     const settled = next.catch(() => undefined);
     this.#queues.set(key, settled);
     void settled.then(() => {
@@ -92,7 +93,10 @@ export class ToolRunner {
     tool: string,
     input: unknown,
     callId: string,
+    signal?: AbortSignal,
   ): Promise<AnyToolResult> {
+    signal?.throwIfAborted();
+    if (!this.#log.isOpen) throw new Error("The engine is closed.");
     const projected = projectToolAuditInput(this.#board, call.projectId, tool, input);
     const safeInput = maskToolInput(projected);
     const inputHash =
@@ -122,6 +126,8 @@ export class ToolRunner {
       result = { ok: false, error: toToolError(error) };
     }
 
+    signal?.throwIfAborted();
+    if (!this.#log.isOpen) throw new Error("The engine is closed.");
     this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -177,6 +183,9 @@ export class ToolRunner {
     }
     const save = (data: unknown) => {
       const safe = maskValue(data);
+      // Save completed work before propagating cancellation. Recovery fences
+      // uncertain outcomes that outlive the database and cannot be saved.
+      if (!this.#log.isOpen) return safe;
       this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: safe ?? null });
       return safe;
     };

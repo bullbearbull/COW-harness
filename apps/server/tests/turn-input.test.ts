@@ -110,6 +110,9 @@ describe("recorded model inputs", () => {
       const before = auditKey();
       expect(before).toBeInstanceOf(Buffer);
       sqlite.exec(`
+        DROP TABLE agent_wake;
+        DROP TABLE agent_wake_chain;
+        DROP INDEX event_wake_tool_call;
         DROP TABLE model_turn_input;
         ALTER TABLE agent_session DROP COLUMN publication_anchor;
         ALTER TABLE external_effect DROP COLUMN attempt;
@@ -131,6 +134,9 @@ describe("recorded model inputs", () => {
     try {
       const { sqlite } = s.engine.database;
       sqlite.exec(`
+        DROP TABLE agent_wake;
+        DROP TABLE agent_wake_chain;
+        DROP INDEX event_wake_tool_call;
         ALTER TABLE agent_session DROP COLUMN publication_anchor;
         ALTER TABLE external_effect DROP COLUMN attempt;
         ALTER TABLE worker_finish DROP COLUMN publication_refusal;
