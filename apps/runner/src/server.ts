@@ -435,7 +435,12 @@ export function createRunnerHandler({
     let status: number | undefined;
     try {
       if (path === "/v1/health" && req.method === "GET") {
-        send(res, 200, { ok: true, workspaceGenerations: true, readOnlyDetachedHead: true });
+        send(res, 200, {
+          ok: true,
+          workspaceGenerations: true,
+          readOnlyDetachedHead: true,
+          processJournal: tracker.journalHealth(),
+        });
         return;
       }
       const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];

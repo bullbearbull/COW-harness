@@ -1,12 +1,24 @@
+import { once } from "node:events";
 import { constants } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { createRunnerHandler, RunnerClient, Workspaces } from "../src/index.js";
 import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { temp } from "./fixture.js";
 
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
+const pauseFileSync = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
+
+function latch() {
+  let resolve = () => {};
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -24,6 +36,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           throw new Error("Fixture directory sync failed.");
         };
       }
+      const wait = pauseFileSync.wait;
+      if (args[1] === "wx" && wait !== undefined) {
+        pauseFileSync.wait = undefined;
+        const sync = fd.sync.bind(fd);
+        fd.sync = async () => {
+          await wait();
+          await sync();
+        };
+      }
       return fd;
     },
   };
@@ -34,7 +55,15 @@ async function fixture() {
   const session = "ses_fixture";
   const generation = "87654321-4321-4321-8765-876543218765";
   const warn = vi.fn();
-  const open = () => new TrackedProcessJournal(root, "fixture-boot", "fixture-namespace", warn);
+  const open = (writeTimeoutMs?: number) =>
+    new TrackedProcessJournal(
+      root,
+      "fixture-boot",
+      "fixture-namespace",
+      warn,
+      undefined,
+      writeTimeoutMs,
+    );
   const workspace = open().workspace("iss_fixture");
   await mkdir(workspace, { recursive: true });
   let live: LinuxProcess | undefined = {
@@ -87,7 +116,8 @@ async function fixture() {
     },
   };
   const journal = path.join(root, ".runner-processes", "tracked.json");
-  const tracker = () => new ProcessTracker(inspection, operations, open());
+  const tracker = (writeTimeoutMs?: number) =>
+    new ProcessTracker(inspection, operations, open(writeTimeoutMs));
   const register = async (initial = tracker()) => {
     await initial.ready;
     initial.bindWorkspace(session, workspace);
@@ -97,6 +127,7 @@ async function fixture() {
     return item;
   };
   return {
+    root,
     journal,
     open,
     snapshot: inspection.table,
@@ -180,7 +211,9 @@ it.runIf(process.platform === "linux")(
     expect(liveness).not.toHaveBeenCalled();
     expect(f.deliver).not.toHaveBeenCalled();
     expect(f.warn).toHaveBeenCalledWith(expect.stringContaining("discarded"));
-    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    });
   },
 );
 
@@ -332,7 +365,9 @@ it.runIf(process.platform === "linux")(
     ).resolves.toBeUndefined();
     const again = f.tracker();
     await again.ready;
-    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+    });
   },
 );
 
@@ -508,7 +543,7 @@ it.runIf(process.platform === "linux")(
     await expect(tracker.stopWorkspace(f.workspace)).rejects.toMatchObject({
       error: { code: "conflict" },
     });
-    expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(/stopping/);
+    expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(/could not be verified/);
     expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toHaveLength(1);
     f.vanished();
     await expect(tracker.stopWorkspace(f.workspace)).resolves.toEqual({
@@ -543,5 +578,151 @@ it.runIf(process.platform === "linux")(
     await tracker.stopWorkspace(f.workspace);
     expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
     expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "applies the classified startup fences without waiting for a pruned journal write",
+  async () => {
+    const f = await fixture();
+    const original = f.tracker();
+    await f.register(original);
+    const independent = f.open().workspace("iss_independent");
+    await original.beginCommand("ses_retained", f.workspace, null);
+    f.newStart();
+    const entered = latch();
+    const release = latch();
+    pauseFileSync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    const restarted = f.tracker(350);
+    try {
+      await entered.promise;
+      await restarted.ready;
+      expect(restarted.journalHealth()).toEqual({ write: "pending", cleanup: "pending" });
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(
+        restarted.requireStoppedWorkspaceGroups(
+          independent,
+          async () => new Map(),
+          () => false,
+        ),
+      ).resolves.toBeUndefined();
+      await expect(restarted.stopWorkspace(independent)).resolves.toEqual({
+        skippedOutsideWorkspace: 0,
+      });
+      await vi.waitFor(() => {
+        expect(restarted.journalHealth()).toEqual({ write: "failed", cleanup: "failed" });
+      });
+    } finally {
+      release.resolve();
+      pauseFileSync.wait = undefined;
+      await vi.waitFor(async () => {
+        expect((await readdir(path.dirname(f.journal))).some((name) => name.endsWith(".tmp"))).toBe(
+          false,
+        );
+      });
+    }
+  },
+);
+
+it("times out stalled writes and never lets a late staged write replace the journal", async () => {
+  const f = await fixture();
+  const journal = f.open(250);
+  const entered = latch();
+  const release = latch();
+  const existing = await journal.begin(f.session, f.workspace, null, () => "unknown");
+  pauseFileSync.wait = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const pending = journal.begin("ses_stalled", f.workspace, null, () => "unknown");
+  void pending.catch(() => {});
+  try {
+    await entered.promise;
+    expect(journal.health()).toEqual({ write: "pending", cleanup: "idle" });
+    await expect(pending).rejects.toMatchObject({ error: { code: "timeout" } });
+    expect(journal.health()).toEqual({ write: "failed", cleanup: "idle" });
+    await expect(
+      journal.begin("ses_skipped", f.workspace, null, () => "unknown"),
+    ).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+  } finally {
+    release.resolve();
+    pauseFileSync.wait = undefined;
+    await vi.waitFor(async () => {
+      expect((await readdir(path.dirname(f.journal))).some((name) => name.endsWith(".tmp"))).toBe(
+        false,
+      );
+    });
+  }
+  expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+    expect.objectContaining({ id: existing, session: f.session }),
+  ]);
+  await journal.cancelIntent(existing);
+  expect(journal.health()).toBeUndefined();
+});
+
+it.runIf(process.platform === "linux")(
+  "fences a failed registration on the running runner until its group is confirmed absent",
+  async () => {
+    const f = await fixture();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const recheck = tracker.commandAdmission(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const token = "fixture-token-for-local-runner";
+    const workspaces = new Workspaces({ root: f.root });
+    const server = createServer(createRunnerHandler({ workspaces, tracker, token }));
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Missing fixture port.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      failDirectorySync.remaining = 1;
+      const registration = tracker.track(f.session, 1297023, null, intent);
+      if (registration === undefined) throw new Error("Missing fixture registration.");
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(recheck).toThrow(/could not be verified/);
+      for (const operation of [
+        () => client.reset("iss_fixture", "1".repeat(40)),
+        () => client.discard("iss_fixture"),
+      ]) {
+        await expect(operation()).rejects.toMatchObject({
+          error: { code: "conflict", message: expect.stringContaining("could not be verified") },
+        });
+      }
+      expect(() => tracker.commandAdmission("ses_other", f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(
+        tracker.requireReconciledWorkspace(f.open().workspace("iss_independent")),
+      ).resolves.toBeUndefined();
+      f.vanished();
+      f.leaveMember();
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      f.vanished();
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(() => tracker.commandAdmission("ses_other", f.workspace)).not.toThrow();
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+      expect(f.deliver).not.toHaveBeenCalled();
+    } finally {
+      failDirectorySync.remaining = 0;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
   },
 );

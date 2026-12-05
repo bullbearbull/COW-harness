@@ -770,10 +770,18 @@ export class Workspaces {
   }
 
   async commandGeneration(issueId: string): Promise<string | null> {
-    const stored = await this.readGeneration(issueId);
+    const recovery = () =>
+      new RunnerError(
+        "conflict",
+        "The workspace generation could not be verified. Recover the pending preparation or clean up the workspace before running commands.",
+      );
+    const stored = await this.readGeneration(issueId).catch((error: unknown) => {
+      if (error instanceof RunnerError && error.error.code === "conflict") throw recovery();
+      throw error;
+    });
     if (stored === undefined) return null; // A legacy, unguarded workspace.
-    if (!(await this.matchesGenerationDirectory(issueId, stored))) throw staleGeneration();
-    if (stored.record.prepareComplete === false) throw staleGeneration();
+    if (!(await this.matchesGenerationDirectory(issueId, stored))) throw recovery();
+    if (stored.record.prepareComplete === false) throw recovery();
     return stored.record.generation;
   }
 
