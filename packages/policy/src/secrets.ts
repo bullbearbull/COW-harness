@@ -73,8 +73,36 @@ const INTEGRITY = /^sha(?:1|256|384|512)-/;
 
 type Range = { start: number; end: number };
 
-function overlaps(a: Range, b: Range): boolean {
-  return a.start < b.end && b.start < a.end;
+function byPosition(left: Range, right: Range): number {
+  return left.start - right.start || left.end - right.end;
+}
+
+/** Sorted spans are disjoint. Touching endpoints do not overlap. */
+function mergeOverlaps<T extends Range>(ranges: readonly T[]): T[] {
+  const result: T[] = [];
+  for (const range of [...ranges].sort(byPosition)) {
+    const last = result.at(-1);
+    if (last !== undefined && range.start < last.end) {
+      last.end = Math.max(last.end, range.end);
+    } else {
+      // The stable sort keeps the same winner as the original sweep: earliest
+      // start, then shortest range, then first encountered among exact ties.
+      result.push({ ...range });
+    }
+  }
+  return result;
+}
+
+function lowerBound<T>(items: readonly T[], before: (item: T) => boolean): number {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    const item = items[mid];
+    if (item !== undefined && before(item)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 function lineStarts(text: string): number[] {
@@ -127,6 +155,9 @@ function collectKnown(text: string): SecretFinding[] {
   const findings: SecretFinding[] = [];
   for (const format of KNOWN_FORMATS) {
     const pattern = new RegExp(format.pattern.source, `${format.pattern.flags}d`);
+    // The global pattern's own matches cannot overlap each other, so only
+    // earlier formats need to be indexed for OpenAI's suppression rule.
+    const earlier = format.kind === "openai_key" ? mergeOverlaps(findings) : undefined;
     for (const match of text.matchAll(pattern)) {
       const value = match[format.valueGroup];
       if (format.kind === "assignment") {
@@ -136,8 +167,9 @@ function collectKnown(text: string): SecretFinding[] {
       }
       if (value === undefined) continue;
       const range = captureRange(match, format.valueGroup);
-      if (format.kind === "openai_key") {
-        if (findings.some((finding) => overlaps(range, finding))) continue;
+      if (earlier !== undefined) {
+        const candidate = earlier[lowerBound(earlier, (known) => known.end <= range.start)];
+        if (candidate !== undefined && candidate.start < range.end) continue;
       }
       findings.push({ kind: format.kind, ...range, line: 1 });
     }
@@ -152,11 +184,17 @@ function collectKnown(text: string): SecretFinding[] {
  */
 function urlPieces(text: string): Range[] {
   const pieces: Range[] = [];
+  let coveredThrough = -1;
   for (const match of text.matchAll(URL_START)) {
     const start = match.index ?? 0;
     const schemeEnd = start + match[0].length;
+    // A nested scheme ends just after a slash within the current path. Its
+    // pieces would repeat a suffix in identical order up to the same delimiter.
+    // Repeating that suffix changes neither its first/last piece nor first-wins.
+    if (schemeEnd <= coveredThrough) continue;
     let end = schemeEnd;
     while (end < text.length && text[end] !== "?" && !/\s/.test(text[end] ?? "")) end += 1;
+    coveredThrough = end;
     let pieceStart = schemeEnd;
     let cursor = schemeEnd;
     while (cursor < end) {
@@ -171,11 +209,27 @@ function urlPieces(text: string): Range[] {
   return pieces;
 }
 
+type IndexedUrlPiece = Range & { ordinal: number };
+
 /** One value to judge: the chunk itself, or one piece of a URL path. */
-function entropyCandidates(start: number, end: number, urlPaths: readonly Range[]): Range[] {
-  const pieces = urlPaths.filter(
-    (piece) => piece.end > piece.start && piece.start >= start && piece.end <= end,
-  );
+function entropyCandidates(
+  start: number,
+  end: number,
+  urlPaths: readonly IndexedUrlPiece[],
+): Range[] {
+  const pieces: IndexedUrlPiece[] = [];
+  for (
+    let index = lowerBound(urlPaths, (piece) => piece.start < start);
+    index < urlPaths.length;
+    index += 1
+  ) {
+    const piece = urlPaths[index];
+    if (piece === undefined || piece.start >= end) break;
+    if (piece.end <= end) pieces.push(piece);
+  }
+  // Nested URL paths can produce pieces out of position order, so retain
+  // the parser's first-wins candidate order after indexing by start.
+  pieces.sort((left, right) => left.ordinal - right.ordinal);
   if (pieces.length === 0) return [{ start, end }];
   const candidates = pieces.map((piece) => ({ start: piece.start, end: piece.end }));
   if (pieces[0]?.start !== start) candidates.unshift({ start, end: pieces[0]?.start ?? start });
@@ -202,41 +256,76 @@ function isHighEntropy(value: string): boolean {
 
 /** The sub-ranges of `range` that no range in `covered` overlaps. */
 function uncoveredRanges(range: Range, covered: readonly Range[]): Range[] {
-  let gaps: Range[] = [{ start: range.start, end: range.end }];
-  for (const block of covered) {
-    if (block.end <= block.start) continue;
-    const next: Range[] = [];
-    for (const gap of gaps) {
-      if (block.end <= gap.start || block.start >= gap.end) {
-        next.push(gap);
-        continue;
-      }
-      if (gap.start < block.start) next.push({ start: gap.start, end: block.start });
-      if (block.end < gap.end) next.push({ start: block.end, end: gap.end });
-    }
-    gaps = next;
+  const gaps: Range[] = [];
+  let cursor = range.start;
+  for (
+    let index = lowerBound(covered, (block) => block.end <= cursor);
+    index < covered.length && cursor < range.end;
+    index += 1
+  ) {
+    const block = covered[index];
+    if (block === undefined || block.start >= range.end) break;
+    if (cursor < block.start) gaps.push({ start: cursor, end: block.start });
+    cursor = Math.max(cursor, block.end);
   }
-  return gaps.filter((gap) => gap.end > gap.start);
+  if (cursor < range.end) gaps.push({ start: cursor, end: range.end });
+  return gaps;
+}
+
+/** Earliest accepted candidate wins, even when nested URL pieces arrive out of order. */
+function collectChunkEntropy(
+  text: string,
+  candidates: readonly Range[],
+  findings: SecretFinding[],
+): void {
+  if (candidates.length <= 1) {
+    const range = candidates[0];
+    if (range !== undefined && isHighEntropy(text.slice(range.start, range.end)))
+      findings.push({ kind: "high_entropy", ...range, line: 1 });
+    return;
+  }
+  const starts = [...new Set(candidates.map(({ start }) => start))].sort((a, b) => a - b);
+  // Fenwick tree of prefix maximum ends. A prefix query before range.end
+  // detects overlap only if an accepted range also ends after range.start.
+  const maxEnd = new Float64Array(starts.length + 1);
+  for (const range of candidates) {
+    let prefix = lowerBound(starts, (start) => start < range.end);
+    let furthest = 0;
+    while (prefix > 0) {
+      furthest = Math.max(furthest, maxEnd[prefix] ?? 0);
+      prefix -= prefix & -prefix;
+    }
+    if (furthest > range.start || !isHighEntropy(text.slice(range.start, range.end))) continue;
+    findings.push({ kind: "high_entropy", ...range, line: 1 });
+    for (
+      let index = lowerBound(starts, (start) => start < range.start) + 1;
+      index < maxEnd.length;
+      index += index & -index
+    ) {
+      maxEnd[index] = Math.max(maxEnd[index] ?? 0, range.end);
+    }
+  }
 }
 
 function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[] {
   const findings: SecretFinding[] = [];
-  const urlPaths = urlPieces(text);
+  const urlPaths = urlPieces(text)
+    .map((piece, ordinal) => ({ ...piece, ordinal }))
+    .filter((piece) => piece.end > piece.start)
+    .sort(byPosition);
+  const covered = mergeOverlaps(claimed);
 
   for (const match of text.matchAll(ENTROPY_CHUNK)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
-
-    for (const candidate of entropyCandidates(start, end, urlPaths)) {
-      // A known-format finding may cover only part of the candidate: judge each
-      // uncovered sub-range on its own so a high-entropy tail is still caught.
-      for (const range of uncoveredRanges(candidate, claimed)) {
-        if (findings.some((finding) => overlaps(range, finding))) continue;
-        const value = text.slice(range.start, range.end);
-        if (!isHighEntropy(value)) continue;
-        findings.push({ kind: "high_entropy", ...range, line: 1 });
-      }
-    }
+    // Chunks cannot overlap each other. Only this chunk's candidate gaps
+    // participate in first-wins selection; known formats are fixed.
+    const candidates = entropyCandidates(start, end, urlPaths);
+    collectChunkEntropy(
+      text,
+      candidates.flatMap((candidate) => uncoveredRanges(candidate, covered)),
+      findings,
+    );
   }
   return findings;
 }
@@ -248,30 +337,7 @@ function collectEntropy(text: string, claimed: SecretFinding[]): SecretFinding[]
  */
 export function scanSecrets(text: string): SecretFinding[] {
   const known = collectKnown(text);
-  const findings = [...known, ...collectEntropy(text, known)];
-  findings.sort((a, b) => a.start - b.start || a.end - b.end);
-
-  // Overlapping findings become one span that covers both, so no tail of an
-  // overlapping value stays visible. Findings that only touch stay separate.
-  const kept: SecretFinding[] = [];
-  for (const finding of findings) {
-    let merged: SecretFinding = { ...finding };
-    for (let index = 0; index < kept.length; index += 1) {
-      const other = kept[index];
-      if (other === undefined || !overlaps(merged, other)) continue;
-      merged = {
-        kind: other.start <= merged.start ? other.kind : merged.kind,
-        start: Math.min(merged.start, other.start),
-        end: Math.max(merged.end, other.end),
-        line: 1,
-      };
-      kept.splice(index, 1);
-      index = -1;
-    }
-    kept.push(merged);
-  }
-  kept.sort((a, b) => a.start - b.start || a.end - b.end);
-
+  const kept = mergeOverlaps([...known, ...collectEntropy(text, known)]);
   const starts = lineStarts(text);
   for (const finding of kept) finding.line = lineAt(starts, finding.start);
   return kept;

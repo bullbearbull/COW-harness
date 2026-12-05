@@ -9,6 +9,7 @@ import {
   redactSecrets,
   scanSecrets,
 } from "../src/index.js";
+import { scanSecrets as scanLegacySecrets } from "./fixtures/legacy-secrets.js";
 
 // Fake values are built by concatenation so that no scanner, hook or reviewer
 // mistakes them for live credentials.
@@ -256,4 +257,99 @@ describe("scanSecrets partial overlap with a known format", () => {
     expect(findings[0]?.start).toBe(0);
     expect(findings[0]?.end).toBe(AWS_KEY.length);
   });
+});
+
+describe("scanSecrets indexed ranges", () => {
+  it("preserves the legacy result on seeded inputs, including nested URL candidates and crossing spans", () => {
+    let state = 0x54c8fba1;
+    const next = (size: number) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state >>> 8) % size;
+    };
+    const glyphs = "abcdefghijklmnopABCDEFGHJKNOPQRSTUV0123456789-_";
+    const entropy = () => {
+      let result = "";
+      const length = 6 + next(60);
+      for (let index = 0; index < length; index += 1) result += glyphs[next(glyphs.length)];
+      return result;
+    };
+    const parts = [
+      () => GITHUB_TOKEN,
+      () => ANTHROPIC_KEY,
+      () => OPENAI_KEY,
+      () => URL_CREDENTIAL,
+      () => HIGH_ENTROPY,
+      () => PRIVATE_KEY,
+      () => ASSIGNMENT,
+      () => `password=${OPENAI_KEY}!${entropy()}`,
+      () => `apiKey: ${GITHUB_TOKEN}${entropy()}`,
+      () =>
+        `http://example.test/${entropy()}/nested+http://host.test/${entropy()}/${GITHUB_TOKEN}?${entropy()}`,
+      () => `HTTPS://outer.test//${entropy()}+http://inner.test/${entropy()}?${entropy()}`,
+      () => `scheme://user:${GITHUB_TOKEN}@example.test/${entropy()}`,
+      () => entropy(),
+      () => "plain text",
+    ];
+    const separators = ["", " ", " : ", "\n", "\r\n", ",", "/", "🍃", "?"];
+    const inputs = [
+      `password=${ANTHROPIC_KEY}!${GITHUB_TOKEN}!${OPENAI_KEY}\n${SLACK_TOKEN}`,
+      `scheme://user:${GITHUB_TOKEN}@example.test/${HIGH_ENTROPY}\n${AWS_KEY}${GOOGLE_KEY}`,
+    ];
+    for (let collection = 0; collection < 400; collection += 1) {
+      let input = "";
+      const length = 3 + next(32);
+      for (let index = 0; index < length; index += 1) {
+        input +=
+          (parts[next(parts.length)]?.() ?? "") + (separators[next(separators.length)] ?? "");
+      }
+      inputs.push(input);
+    }
+    for (const input of inputs) {
+      expect(JSON.stringify(scanSecrets(input))).toBe(JSON.stringify(scanLegacySecrets(input)));
+    }
+  });
+
+  it("scans thousands of overlapping inline values within a generous time bound", () => {
+    const count = 12_000;
+    const prefix = "password=";
+    const suffix = "!synthetic42";
+    const credential = OPENAI_KEY + suffix;
+    const line = `${prefix}${credential}\n`;
+    const started = performance.now();
+    const findings = scanSecrets(line.repeat(count));
+    const elapsed = performance.now() - started;
+    expect(findings).toHaveLength(count);
+    expect(findings[0]).toEqual({
+      kind: "openai_key",
+      start: prefix.length,
+      end: prefix.length + credential.length,
+      line: 1,
+    });
+    const finalStart = (count - 1) * line.length + prefix.length;
+    expect(findings.at(-1)).toEqual({
+      kind: "openai_key",
+      start: finalStart,
+      end: finalStart + credential.length,
+      line: count,
+    });
+    expect(elapsed).toBeLessThan(2_500);
+  });
+});
+
+it.each(["separate", "nested"] as const)("limits scanning work across %s URL pieces", (kind) => {
+  const count = 12_000;
+  const piece = `https://example.test/plain/${HIGH_ENTROPY}/stable`;
+  const separator = kind === "nested" ? "/" : "\n";
+  const sample = Array(35).fill(piece).join(separator);
+  expect(JSON.stringify(scanSecrets(sample))).toBe(JSON.stringify(scanLegacySecrets(sample)));
+  const text = Array(count).fill(piece).join(separator);
+  const start = performance.now();
+  const findings = scanSecrets(text);
+  const elapsed = performance.now() - start;
+  expect(findings).toHaveLength(count);
+  expect(findings.at(-1)).toMatchObject({
+    kind: "high_entropy",
+    line: kind === "nested" ? 1 : count,
+  });
+  expect(elapsed).toBeLessThan(2_500);
 });
