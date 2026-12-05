@@ -243,3 +243,43 @@ it("rejects an MCP token identical to the owner token before serving", async () 
     if (child.exitCode === null) child.kill();
   }
 }, 12_000);
+
+it.each([
+  "short-test-token",
+  "fixture_read_token_with space",
+  "fixture_read/token_with_slash",
+  "fixture_read_token_with_newline\n",
+  "x".repeat(4097),
+])(
+  "rejects an unsendable MCP read token before startup (%#)",
+  async (fake) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
+      cwd: new URL("../", import.meta.url),
+      stdio: ["ignore", "ignore", "pipe"],
+      env: {
+        ...process.env,
+        COW_DATABASE: ":memory:",
+        COW_MCP: "0",
+        COW_MCP_READ_TOKEN: fake,
+        COW_OWNER_TOKEN: "fixture_owner_token_not_the_read_token",
+        COW_MODELS: "{}",
+        COW_COORDINATOR_MODEL: "fixture",
+      },
+    });
+    let stderr = "";
+    child.stderr.on("data", (buf: Buffer) => {
+      stderr += buf.toString();
+    });
+    try {
+      const [code] = await once(child, "close");
+      expect(code).toBe(1);
+      expect(stderr.trim()).toBe(
+        "COW_MCP_READ_TOKEN must be 24–4096 URL-safe characters (letters, digits, '.', '_', '~', '-').",
+      );
+      expect(stderr).not.toContain(fake);
+    } finally {
+      if (child.exitCode === null) child.kill();
+    }
+  },
+  12_000,
+);

@@ -23,10 +23,39 @@ const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
 const INLINE_AUTH =
   /\b(?:authorization|proxy[-_ ]?authorization|cookies?|set[-_ ]?cookie|api[-_ ]?key|access[-_ ]?(?:token|key)|refresh[-_ ]?token|client[-_ ]?secret|private[-_ ]?key|password|passwd|credentials?)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic)\s+[^\s<>"'`]+|[^\s,;]+)|\b(?:bearer|basic)\s+[^\s<>"'`]+/gi;
 
+let previousToken: string | undefined;
+let previousPattern: RegExp | undefined;
+
+function mcpTokenPattern(): RegExp | undefined {
+  const token = process.env.COW_MCP_READ_TOKEN;
+  if (token === previousToken) return previousPattern;
+  previousToken = token;
+  previousPattern =
+    token !== undefined && token.length >= 24
+      ? new RegExp(
+          Array.from(token, (char) => {
+            const literal = `\\u{${char.codePointAt(0)?.toString(16)}}`;
+            const bytes = Array.from(
+              Buffer.from(char),
+              (byte) =>
+                `%${byte
+                  .toString(16)
+                  .padStart(2, "0")
+                  .replace(/[a-f]/g, (hex) => `[${hex}${hex.toUpperCase()}]`)}`,
+            ).join("");
+            return `(?:${literal}|${bytes})`;
+          }).join(""),
+          "gu",
+        )
+      : undefined;
+  return previousPattern;
+}
+
 function stripUrlMetadata(
   input: string,
   mask: (text: string) => string,
   preserveCleanAddress: boolean,
+  mcpToken: RegExp | undefined,
 ): string {
   try {
     const url = new URL(input);
@@ -37,7 +66,10 @@ function stripUrlMetadata(
     url.password = "";
     url.search = "";
     url.hash = "";
-    url.pathname = url.pathname
+    // Work on the whole path before per-segment masking: a legacy token can
+    // contain a literal or encoded slash, including mixed encodings.
+    const path = mcpToken ? url.pathname.replace(mcpToken, "%3CSECRET%3E") : url.pathname;
+    url.pathname = path
       .split("/")
       .map((part) => {
         const decoded = decodeURIComponent(part);
@@ -56,14 +88,11 @@ export function redactText(
   mask: (text: string) => string = identity,
   preserveCleanAddress = true,
 ): string {
-  const configuredMcpToken = process.env.COW_MCP_READ_TOKEN;
-  const withoutMcpToken =
-    configuredMcpToken !== undefined && configuredMcpToken.length >= 24
-      ? text.replaceAll(configuredMcpToken, "<SECRET>")
-      : text;
-  const transportSafe = withoutMcpToken
+  const token = mcpTokenPattern();
+  const urlsSafe = text
     .replace(COOKIE_HEADER, "<SECRET>")
-    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress))
+    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token));
+  const transportSafe = (token ? urlsSafe.replace(token, "<SECRET>") : urlsSafe)
     .replace(DATA_URL, "<DATA>")
     .replace(INLINE_AUTH, "<SECRET>");
   return redactSecrets(mask(transportSafe)).text;

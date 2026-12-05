@@ -106,6 +106,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     personId: entry.personId,
   }));
   const readToken = options.mcpReadToken;
+  if (readToken !== undefined) validateMcpReadToken(readToken.token);
   const readHash = readToken === undefined ? undefined : digest(readToken.token);
   if (readHash !== undefined && tokens.some(({ hash }) => knownDigest(hash, readHash))) {
     throw new Error("COW_MCP_READ_TOKEN must differ from the owner token.");
@@ -146,8 +147,9 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   // explicitly reject use of a configured scoped bearer outside enabled MCP.
   app.use("*", async (c, next) => {
     if (
+      options.mcp !== undefined &&
       readHash !== undefined &&
-      (options.mcp === undefined || c.req.path !== "/mcp") &&
+      c.req.path !== "/mcp" &&
       knownDigest(readHash, bearerDigest(c.req.raw))
     )
       return unauthorized(c);
@@ -453,9 +455,19 @@ export function sameApiToken(left: string, right: string): boolean {
   return knownDigest(digest(left), digest(right));
 }
 
-/** Route scoped bearer requests through API guards even when the UI is served. */
-export function scopedMcpBearer(token: string | undefined): (request: Request) => boolean {
-  if (token === undefined) return () => false;
+export function validateMcpReadToken(token: string): void {
+  if (token.length < 24 || token.length > 4096 || /[^A-Za-z0-9._~-]/u.test(token))
+    throw new Error(
+      "COW_MCP_READ_TOKEN must be 24–4096 URL-safe characters (letters, digits, '.', '_', '~', '-').",
+    );
+}
+
+/** Route scoped bearer requests through API guards only when MCP is enabled. */
+export function scopedMcpBearer(
+  token: string | undefined,
+  enabled: boolean,
+): (request: Request) => boolean {
+  if (!enabled || token === undefined) return () => false;
   const hash = digest(token);
   return (request) => knownDigest(hash, bearerDigest(request));
 }

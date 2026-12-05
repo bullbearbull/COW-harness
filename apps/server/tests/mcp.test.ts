@@ -310,7 +310,7 @@ it("allows only enabled MCP discovery and read tools with the owner's actual mem
   }
   expect((await f.call("ping", {}, readAuth)).status).toBe(401);
   expect((await f.call("ping")).status).toBe(200);
-  expect((await fixture(false, true).call("server/discover", {}, readAuth)).status).toBe(401);
+  expect((await fixture(false, true).call("server/discover", {}, readAuth)).status).toBe(404);
   expect((await fixture(false, true).call("server/discover")).status).toBe(404);
 });
 
@@ -320,7 +320,7 @@ it("rejects a read bearer for REST reads and writes, SSE, health, and the served
   try {
     await writeFile(join(dist, "index.html"), "<html>Fixture dashboard</html>");
     const serveWeb = await withWebUi(f.api.fetch, dist);
-    const isScoped = scopedMcpBearer(readToken);
+    const isScoped = scopedMcpBearer(readToken, true);
     const fetch = (request: Request) =>
       isScoped(request) ? f.api.fetch(request) : serveWeb(request);
     for (const path of [
@@ -347,6 +347,35 @@ it("rejects a read bearer for REST reads and writes, SSE, health, and the served
     expect(f.engine.board.listIssues(f.projectId)).toHaveLength(0);
     expect((await fetch(new Request(`${origin}/`))).status).toBe(200);
     expect((await f.rest("/health")).status).toBe(200);
+  } finally {
+    await rm(dist, { recursive: true, force: true });
+  }
+});
+
+it("treats a configured disabled MCP bearer like an unknown bearer on API and UI paths", async () => {
+  const f = fixture(false, true);
+  const dist = await mkdtemp(join(tmpdir(), "cow-disabled-bearer-web-"));
+  try {
+    await writeFile(join(dist, "index.html"), "<html>Fixture dashboard</html>");
+    const web = await withWebUi(f.api.fetch, dist);
+    const isScoped = scopedMcpBearer(readToken, false);
+    const request = (path: string, token: string) =>
+      new Request(`${origin}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    const fetch = (req: Request) => (isScoped(req) ? f.api.fetch(req) : web(req));
+    for (const [path, status] of [
+      ["/", 200],
+      ["/api/health", 200],
+      ["/api/projects", 401],
+      ["/mcp", 404],
+    ] as const) {
+      const configured = request(path, readToken);
+      expect(isScoped(configured)).toBe(false);
+      const known = await fetch(configured);
+      const unknown = await fetch(request(path, "fixture-unrecognized-token"));
+      expect(known.status, path).toBe(status);
+      expect(known.status, path).toBe(unknown.status);
+      expect(await known.text(), path).toBe(await unknown.text());
+    }
   } finally {
     await rm(dist, { recursive: true, force: true });
   }

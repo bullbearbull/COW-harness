@@ -45,7 +45,7 @@ that option is not implemented. Disconnect to clear the saved connection.
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `COW_MCP` | Off | Set to `1` for the authenticated `POST /mcp` board read endpoint. |
-| `COW_MCP_READ_TOKEN` | Unset | Optional secret, at least 24 characters, distinct from `COW_OWNER_TOKEN`. |
+| `COW_MCP_READ_TOKEN` | Unset | Optional secret, 24–4096 URL-safe characters (letters, digits, `-_.~`), no whitespace, distinct from `COW_OWNER_TOKEN`; recognized only when MCP is enabled. |
 
 Give MCP clients the read-only token, not the owner token. The read token only
 works for discovery and the board read tools on enabled MCP, with the owner's
