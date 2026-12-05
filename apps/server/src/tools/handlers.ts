@@ -33,6 +33,7 @@ import {
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
+import { listDiffComments, requireMergeDecision } from "../merge-line-comments.js";
 import {
   MERGE_OUTCOME_UNKNOWN,
   type MergeAction,
@@ -742,6 +743,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         settleThreadStatus(thread.id);
         return { messageId: envelope.id };
       }),
+
+    decision_diff_comments: (input, call) => {
+      const thread = ownThread(call);
+      const card = ownDecision(input.decisionId, call);
+      requireMergeDecision(card);
+      return listDiffComments(log, thread, card.id, input.before);
+    },
 
     decision_execute: async (input, call) => {
       const thread = ownThread(call);

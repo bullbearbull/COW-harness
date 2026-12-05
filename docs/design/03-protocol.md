@@ -146,6 +146,7 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | `checklist_update(title, steps)` | 체크리스트를 통째로 바꾼다 | 예 |
 | `decision_request(DecisionRequest)` | 결정 카드를 올린다 | 예 |
 | `decision_close(decisionId, reason)` | 필요 없어진 카드를 거둔다 | 예 |
+| `decision_diff_comments(decisionId, before?)` | 내 스레드의 커밋 고정 줄 댓글을 읽는다. 댓글은 병합 승인으로 취급하지 않는다 | 예 |
 | `report(outcome, summary, outputs)` | Coordinator에 보고한다 | 예 |
 | `request_thread(text, citeMessageIds?, idempotencyKey?)` | Coordinator에 새 스레드를 부탁한다 | 예 |
 | `issue_save(issue)`, `comment_save(issueId, body, parentId?)` | 이슈와 댓글을 쓴다 | 예 |

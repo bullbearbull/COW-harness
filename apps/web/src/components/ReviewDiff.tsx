@@ -1,0 +1,326 @@
+import {
+  type DiffLineAnchor,
+  type DiffLineComment,
+  type DiffSide,
+  unifiedDiffRows,
+} from "@cow-harness/protocol";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useBoardRead } from "../api/board-read";
+import type { ApiClient } from "../api/client";
+import { type MergeReview, type MergeReviewFile, newMergeAnswerKey } from "../api/merge-review";
+import { errorMessage } from "./MessageForm";
+
+const SIDES: DiffSide[] = ["old", "new"];
+const anchorKey = ({ path, side, line }: Pick<DiffLineAnchor, "path" | "side" | "line">) =>
+  JSON.stringify([path, side, line]);
+const revisionOf = (comment: DiffLineComment) => JSON.stringify([comment.baseSha, comment.headSha]);
+
+export function ReviewDiff({
+  api,
+  review,
+  revision,
+  stale,
+}: {
+  api: ApiClient;
+  review: MergeReview;
+  revision: number;
+  stale: boolean;
+}) {
+  const load = useCallback(
+    (signal: AbortSignal) => api.getMergeLineComments(review.decisionId, undefined, signal),
+    [api, review.decisionId],
+  );
+  const latest = useBoardRead(load, revision);
+  const [older, setOlder] = useState<DiffLineComment[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>();
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const readOlder = useRef<AbortController | null>(null);
+  useEffect(() => () => readOlder.current?.abort(), []);
+  const [added, setAdded] = useState<DiffLineComment[]>([]);
+  const comments = new Map<string, DiffLineComment>();
+  for (const comment of [...older, ...(latest.data?.comments ?? []), ...added])
+    comments.set(comment.id, comment);
+  const pageCursor = olderCursor === undefined ? latest.data?.nextCursor : olderCursor;
+  const inline = new Map<string, DiffLineComment[]>();
+  const history = new Map<string, DiffLineComment[]>();
+  for (const comment of comments.values()) {
+    const onReview =
+      comment.headSha === review.currentHeadSha && comment.baseSha === review.baseSha;
+    const group = onReview ? inline : history;
+    const key = onReview ? anchorKey(comment) : revisionOf(comment);
+    group.set(key, [...(group.get(key) ?? []), comment]);
+  }
+
+  const availableFiles = new Set(review.files.map(({ path }) => path));
+  const outside = [...inline.values()]
+    .flat()
+    .filter((comment) => !availableFiles.has(comment.path));
+
+  async function more() {
+    if (!pageCursor || readOlder.current) return;
+    const controller = new AbortController();
+    readOlder.current = controller;
+    setLoadingOlder(true);
+    setHistoryError("");
+    try {
+      const page = await api.getMergeLineComments(review.decisionId, pageCursor, controller.signal);
+      if (!controller.signal.aborted) {
+        setOlder((existing) => [...page.comments, ...existing]);
+        setOlderCursor(page.nextCursor);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted) setHistoryError(errorMessage(failure));
+    } finally {
+      if (!controller.signal.aborted) setLoadingOlder(false);
+      readOlder.current = null;
+    }
+  }
+
+  return (
+    <div className="review-diff">
+      <h5>Changed files</h5>
+      {review.truncated && <p>Part of the diff is not available.</p>}
+      {review.files.length === 0 && <p>No changed files reported.</p>}
+      {latest.error && (
+        <p role="status">
+          Diff comments could not be loaded.{" "}
+          <button type="button" onClick={latest.reload}>
+            Retry comments
+          </button>
+        </p>
+      )}
+      {review.files.map((file) => (
+        <DiffFile
+          key={file.path}
+          api={api}
+          file={file}
+          inline={inline}
+          stale={stale}
+          onPost={async (side, line, body, key) => {
+            const { comment } = await api.postMergeLineComment(
+              review.decisionId,
+              {
+                baseSha: review.baseSha,
+                headSha: review.currentHeadSha,
+                path: file.path,
+                side,
+                line,
+                body,
+              },
+              key,
+            );
+            setAdded((rows) => [...rows, comment]);
+            latest.reload();
+          }}
+        />
+      ))}
+      {outside.length > 0 && (
+        <section aria-label="Comments outside the available files">
+          <h5>Comments outside the available files</h5>
+          <ul>
+            {outside.map((comment) => (
+              <li key={comment.id}>
+                <code>
+                  {api.reviewText(comment.path)}:{comment.side}:{comment.line}
+                </code>{" "}
+                {api.reviewText(comment.body)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {history.size > 0 && (
+        <section aria-label="Comments on previous revisions">
+          <h5>Comments on previous revisions</h5>
+          {[...history].map(([revisionKey, entries]) => (
+            <section key={revisionKey}>
+              <h6>
+                {api.reviewText(entries[0]?.headSha ?? "")} (base{" "}
+                {api.reviewText(entries[0]?.baseSha ?? "")})
+              </h6>
+              <ul>
+                {entries.map((entry) => (
+                  <li key={entry.id}>
+                    <code>
+                      {api.reviewText(entry.path)}:{entry.side}:{entry.line}
+                    </code>
+                    <p>{api.reviewText(entry.body)}</p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </section>
+      )}
+      {historyError && <p role="status">{historyError}</p>}
+      {pageCursor && (
+        <button type="button" disabled={loadingOlder} onClick={() => void more()}>
+          Load older comments
+        </button>
+      )}
+    </div>
+  );
+}
+
+function DiffFile({
+  api,
+  file,
+  inline,
+  stale,
+  onPost,
+}: {
+  api: ApiClient;
+  file: MergeReviewFile;
+  inline: ReadonlyMap<string, DiffLineComment[]>;
+  stale: boolean;
+  onPost: (side: DiffSide, line: number, body: string, key: string) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState<{ side: DiffSide; line: number }>();
+  const [body, setBody] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const receipt = useRef<{ input: string; key: string } | undefined>(undefined);
+  const sanitized = api.reviewText(file.patch ?? "");
+  const redactedRows = sanitized.split("\n");
+  // A multi-line secret can collapse display rows. Retain the original safe
+  // preview without offering anchors attached to misaligned display text.
+  const aligned = redactedRows.length === (file.patch ?? "").split("\n").length;
+  const rows =
+    open && aligned && file.patch !== null ? unifiedDiffRows(file.patch, file.patchTruncated) : [];
+  const fileComments = SIDES.flatMap((side) =>
+    [...inline.values()]
+      .flat()
+      .filter((comment) => comment.path === file.path && comment.side === side),
+  );
+  const shown = new Set(
+    rows.flatMap((row) =>
+      SIDES.flatMap((side) =>
+        row[side] === undefined ? [] : [anchorKey({ path: file.path, side, line: row[side] })],
+      ),
+    ),
+  );
+  const unshown = fileComments.filter((comment) => !shown.has(anchorKey(comment)));
+  const path = api.reviewText(file.path);
+
+  async function send() {
+    if (!selected || !body.trim() || busy || stale) return;
+    const payload = JSON.stringify([selected.side, selected.line, body.trim()]);
+    if (receipt.current?.input !== payload)
+      receipt.current = { input: payload, key: newMergeAnswerKey() };
+    setError("");
+    setBusy(true);
+    try {
+      await onPost(selected.side, selected.line, body.trim(), receipt.current.key);
+      setBody("");
+      setSelected(undefined);
+      receipt.current = undefined;
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        {path} ({api.reviewText(file.status)}, +{file.additions}/−{file.deletions})
+      </summary>
+      {file.previousPath !== undefined && <p>Previously: {api.reviewText(file.previousPath)}</p>}
+      {file.patchTruncated && <p>Patch truncated.</p>}
+      {file.patch === null ? (
+        <p>No patch available.</p>
+      ) : !open || !aligned ? (
+        <pre>{sanitized}</pre>
+      ) : (
+        <section className="review-diff-patch" aria-label={`Diff for ${path}`}>
+          {rows.map((row) => (
+            <div className="review-diff-row" key={row.index}>
+              <div className="review-diff-line">
+                {SIDES.map((side) => {
+                  const line = row[side];
+                  if (line === undefined) return <span className="review-diff-gutter" key={side} />;
+                  return (
+                    <button
+                      type="button"
+                      className="review-diff-gutter"
+                      key={side}
+                      aria-label={`Comment on ${path} ${side} line ${line}`}
+                      disabled={busy || stale}
+                      onClick={() => {
+                        setSelected({ side, line });
+                        setBody("");
+                        setError("");
+                        receipt.current = undefined;
+                      }}
+                    >
+                      {line}
+                    </button>
+                  );
+                })}
+                <code>{redactedRows[row.index] ?? ""}</code>
+              </div>
+              {SIDES.map((side) => {
+                const line = row[side];
+                if (line === undefined) return null;
+                const entries = inline.get(anchorKey({ path: file.path, side, line })) ?? [];
+                return (
+                  <div key={side}>
+                    {entries.length > 0 && (
+                      <ul aria-label={`Comments on ${side} line ${line}`}>
+                        {entries.map((entry) => (
+                          <li key={entry.id}>{api.reviewText(entry.body)}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {selected?.side === side && selected.line === line && (
+                      <form
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void send();
+                        }}
+                      >
+                        <label>
+                          Comment on {side} line {line}
+                          <textarea
+                            value={body}
+                            onChange={(event) => setBody(event.currentTarget.value)}
+                            maxLength={2000}
+                            disabled={busy}
+                            required
+                          />
+                        </label>
+                        <button type="submit" disabled={busy || stale || body.trim() === ""}>
+                          Post comment
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setSelected(undefined)}
+                        >
+                          Cancel
+                        </button>
+                        {error && <p role="alert">{error}</p>}
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </section>
+      )}
+      {unshown.length > 0 && open && (
+        <ul aria-label="Comments outside the available patch">
+          {unshown.map((comment) => (
+            <li key={comment.id}>
+              {comment.side} {comment.line}: {api.reviewText(comment.body)}
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}

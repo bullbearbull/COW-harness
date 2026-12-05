@@ -9,6 +9,6 @@ describe("PROTOCOL_SCHEMA_VERSION", () => {
   });
 
   it("is 3 after keyed board-comment creation", () => {
-    expect(PROTOCOL_SCHEMA_VERSION).toBe(3);
+    expect(PROTOCOL_SCHEMA_VERSION).toBe(4);
   });
 });

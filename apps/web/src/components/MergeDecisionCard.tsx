@@ -6,6 +6,7 @@ import type { MergeAnswerState, MergeReview } from "../api/merge-review";
 import type { DecisionView } from "../api/types";
 import { DecisionCard } from "./DecisionCard";
 import { PreservedRetirementDetails } from "./PreservedRetirementDetails";
+import { ReviewDiff } from "./ReviewDiff";
 
 interface Props {
   api: ApiClient;
@@ -296,7 +297,7 @@ function MergeReviewPanel({
         </p>
       )}
       {error && <p role="alert">{error}</p>}
-      {review && <ReviewEvidence api={api} review={review} />}
+      {review && <ReviewEvidence api={api} review={review} revision={revision} stale={stale} />}
       <div className="board-actions">
         <button type="button" disabled={mergeDisabled} onClick={() => void choose("merge")}>
           Merge
@@ -323,7 +324,17 @@ function MergeReviewPanel({
   );
 }
 
-function ReviewEvidence({ api, review }: { api: ApiClient; review: MergeReview }) {
+function ReviewEvidence({
+  api,
+  review,
+  revision,
+  stale,
+}: {
+  api: ApiClient;
+  review: MergeReview;
+  revision: number;
+  stale: boolean;
+}) {
   return (
     <>
       <dl>
@@ -353,26 +364,13 @@ function ReviewEvidence({ api, review }: { api: ApiClient; review: MergeReview }
           ))}
         </ul>
       )}
-      <h5>Changed files</h5>
-      {review.truncated && <p>Part of the diff is not available.</p>}
-      {review.files.length === 0 && <p>No changed files reported.</p>}
-      {review.files.map((file) => (
-        <details key={file.path}>
-          <summary>
-            {api.reviewText(file.path)} ({api.reviewText(file.status)}, +{file.additions}/−
-            {file.deletions})
-          </summary>
-          {file.previousPath !== undefined && (
-            <p>Previously: {api.reviewText(file.previousPath)}</p>
-          )}
-          {file.patchTruncated && <p>Patch truncated.</p>}
-          {file.patch === null ? (
-            <p>No patch available.</p>
-          ) : (
-            <pre>{api.reviewText(file.patch)}</pre>
-          )}
-        </details>
-      ))}
+      <ReviewDiff
+        key={`${review.decisionId}:${review.baseSha}:${review.currentHeadSha}`}
+        api={api}
+        review={review}
+        revision={revision}
+        stale={stale}
+      />
     </>
   );
 }

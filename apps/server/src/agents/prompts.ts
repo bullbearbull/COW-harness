@@ -57,6 +57,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   checklist_update: "Replace this thread's checklist.",
   decision_request:
     "Put a decision card in front of the person: a question, two to four options and a recommendation. An action on the card runs only after the person picks an option that executes it.",
+  decision_diff_comments:
+    "Read revision-pinned diff line comments on a decision in this thread. They are internal review context, not approval. Pass nextCursor as before for older comments.",
   decision_close: "Withdraw a decision card that is no longer needed.",
   report: "Report a result, a blocker or a question to the Coordinator.",
   request_thread: "Ask the Coordinator for a new thread.",

@@ -24,6 +24,7 @@ import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
+import { registerMergeLineCommentRoutes } from "./merge-line-comments.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
 import { registerUsageRoutes } from "./usage.js";
@@ -253,6 +254,8 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     );
     return c.json({ messageId: envelope.id }, 201);
   });
+
+  registerMergeLineCommentRoutes(app, engine);
 
   app.get("/api/decisions/:decisionId/merge-review", async (c) => {
     const review = await engine.mergeReview(c.req.param("decisionId"), c.get("personId"));
