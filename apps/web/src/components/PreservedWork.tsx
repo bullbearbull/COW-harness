@@ -21,7 +21,7 @@ export function PreservedWork({
 }) {
   const load = useCallback((signal: AbortSignal) => api.listPreservedRefs(id, signal), [api, id]);
   const read = useBoardRead(load, revision);
-  if (read.data?.length === 0) return null;
+  if (read.data?.length === 0 && read.error === undefined) return null;
   return (
     <section aria-label="Preserved work">
       <h3>Preserved work</h3>

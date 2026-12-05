@@ -329,7 +329,12 @@ export class WorkerFinalizer {
         const issue = eligible();
         if (issue === undefined) return;
         await git.drop(issue.projectId, ref);
-        board.clearUnpushed(issueId, [ref]);
+        board.clearUnpushed(issueId, [ref], {
+          projectId: issue.projectId,
+          threadId: issue.threadId,
+          actor: { kind: "system", id: this.#deps.systemActorId },
+          trust: "relay",
+        });
         signal?.throwIfAborted();
       }
     });
@@ -567,10 +572,11 @@ export class WorkerFinalizer {
         const proof = plan.consumedProof ?? [];
         if (proof.some((item) => item.ref === retained.ref && item.sha === retained.sha)) {
           // Reconcile a crash after the Git removal but before the row update.
-          if (current === null) board.clearUnpushed(target.issue.id, [retained.ref]);
+          if (current === null)
+            board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
           else if (current === retained.sha) {
             await git.drop(target.project.id, retained.ref);
-            board.clearUnpushed(target.issue.id, [retained.ref]);
+            board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
           }
         } else if (
           current === retained.sha &&
@@ -580,7 +586,7 @@ export class WorkerFinalizer {
           plan = { ...plan, consumedProof: [...proof, { ref: retained.ref, sha: retained.sha }] };
           board.updateFinish(id, { plan: { ...plan } });
           await git.drop(target.project.id, retained.ref);
-          board.clearUnpushed(target.issue.id, [retained.ref]);
+          board.clearUnpushed(target.issue.id, [retained.ref], this.#meta(target));
         }
       }
     }

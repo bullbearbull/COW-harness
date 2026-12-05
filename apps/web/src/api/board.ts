@@ -181,7 +181,7 @@ export class BoardClient extends ApiClient {
   }
 
   executePreservedRefDiscard(id: string, decisionId: string) {
-    return this.request<{ discarded: true }>(
+    return this.request<{ discarded: true } | { discarded: false; alreadyCleared: true }>(
       `${issuePath(id)}/preserved-refs/decisions/${encodeURIComponent(decisionId)}/execute`,
       {},
     );

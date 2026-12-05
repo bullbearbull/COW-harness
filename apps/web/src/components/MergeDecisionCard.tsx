@@ -22,7 +22,11 @@ export function WorkspaceDecisionCard(props: Props) {
     return (
       <section className="decision" aria-label="Preserved work decision">
         <h3>{decision.request.question}</h3>
-        <p>Review or retry this decision in the issue’s preserved work section.</p>
+        <p>
+          {decision.execution?.detail.reason === "preserved_ref_already_cleared"
+            ? "The preserved work was already cleared; no discard was performed."
+            : "Review or retry this decision in the issue’s preserved work section."}
+        </p>
       </section>
     );
   return (

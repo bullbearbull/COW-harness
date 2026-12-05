@@ -153,6 +153,7 @@ export class PreservedRefs {
         this.board.answerDecision(card.id, chosen, personId, "principal") === undefined
       )
         throw conflict("This decision was already answered or withdrawn.");
+      this.board.unblockThreadWithoutOpenDecisions(card.threadId);
       // This owner-only local decision does not start an agent/tool execution.
       this.log.append({
         ...meta,
@@ -165,7 +166,15 @@ export class PreservedRefs {
   async execute(issue: IssueRow, personId: string, decisionId: string) {
     this.#requireOwner(issue, personId);
     const { card, action } = this.#card(issue, decisionId);
-    projectRepo(this.#requireOwner(issue, personId), action.repo);
+    const detail = card.execution?.detail;
+    if (
+      card.status === "withdrawn" &&
+      typeof detail === "object" &&
+      detail !== null &&
+      "reason" in detail &&
+      detail.reason === "preserved_ref_already_cleared"
+    )
+      return { discarded: false as const, alreadyCleared: true as const };
     if (
       card.status !== "answered" ||
       card.answerTrust !== "principal" ||
@@ -176,11 +185,10 @@ export class PreservedRefs {
         "forbidden",
         "Approve this exact preserved commit before discarding it.",
       );
-    const ports = this.#requirePorts();
     const { projectId } = issue;
     const key = effectKey("preserved-ref-discard", projectId, issue.id, action.ref, action.sha);
     const hash = effectKey("approved-card", decisionId);
-    let result: { discarded: true } | undefined;
+    let result: { discarded: true } | { discarded: false; alreadyCleared: true } | undefined;
 
     await this.board.withClosedRecovery(issue.id, async () => {
       const previous = this.board.getExternal(key);
@@ -190,8 +198,23 @@ export class PreservedRefs {
         result = { discarded: true };
         return;
       }
-      if (this.#retained(issue, action.ref)?.sha !== action.sha)
-        throw conflict("The recorded preserved commit changed.");
+      const recorded = this.#retained(issue, action.ref);
+      if (recorded === undefined) {
+        this.log.transaction(() => {
+          this.board.closeClearedPreservedDecision(
+            card,
+            action.ref,
+            action.sha,
+            this.#meta(issue, personId),
+          );
+          this.board.releaseExternal(key);
+        });
+        result = { discarded: false, alreadyCleared: true };
+        return;
+      }
+      if (recorded.sha !== action.sha) throw conflict("The recorded preserved commit changed.");
+      projectRepo(this.#requireOwner(issue, personId), action.repo);
+      const ports = this.#requirePorts();
       const session = this.#session(issue, action.ref);
       if (this.board.listSessions(issue.id).some((row) => row.writes && row.finalizedAt === null))
         throw conflict("Wait for this issue's write sessions to finish first.");

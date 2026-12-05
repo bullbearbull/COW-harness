@@ -11,9 +11,10 @@ import {
   EngineGit,
   type FinalizationGit,
   type FinalizationWorkspace,
+  WorkerFinalizer,
 } from "../src/engine.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import { openThread, scriptedModel, setup } from "./helpers.js";
+import { ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const COMMIT = "a".repeat(40);
 const MOVED = "b".repeat(40);
@@ -34,7 +35,9 @@ async function fixture() {
     if (refs.get(ref) !== sha) throw new ToolFailure("conflict", "The Git ref moved.");
     refs.delete(ref);
   });
-  const drop = vi.fn(noOperation);
+  const drop = vi.fn(async (_project: string, ref: string) => {
+    refs.delete(ref);
+  });
   const git: FinalizationGit = {
     inspect: async () => {
       throw new Error("not used");
@@ -142,8 +145,20 @@ async function fixture() {
     return engine;
   }
 
+  const finalizer = new WorkerFinalizer({
+    board,
+    log: s.engine.log,
+    ids: s.engine.ids,
+    workspace,
+    git,
+    repo: s.repo,
+    systemActorId: s.engine.system.id,
+  });
   return {
     ...s,
+    call,
+    meta,
+    finalizer,
     issue,
     session,
     ref,
@@ -272,3 +287,85 @@ it("uses Git's atomic old SHA check on the exact local ref", async () => {
   expect(await git.retained(project, ref)).toBeNull();
   expect(await git.retained(project, unrelated)).toBe(actual);
 });
+
+it("unblocks a thread when its last card is answered without creating an agent turn", async () => {
+  const f = await fixture();
+  const { decisionId } = await ok(f, f.call, "decision_request", {
+    question: "Which approach?",
+    options: [
+      { label: "A", consequence: "First" },
+      { label: "B", consequence: "Second" },
+    ],
+    recommended: 0,
+  });
+  const card = await f.open();
+  const thread = f.call.threadId;
+  if (thread === null) throw new Error("fixture thread missing");
+  expect(f.engine.board.getThread(thread)?.status).toBe("blocked");
+  f.engine.answerDecision(String(decisionId), f.ownerId, 0);
+  await f.engine.idle();
+  expect(f.engine.board.getThread(thread)?.status).toBe("blocked");
+  const agentAnswers = f.engine.log.list({ threadId: thread, types: ["message.decision.answer"] });
+  expect((await f.request(`${card}/answer`, { chosen: 0 })).status).toBe(200);
+  await f.engine.idle();
+  expect(f.engine.board.getThread(thread)?.status).toBe("working");
+  expect(f.engine.log.list({ threadId: thread, types: ["message.decision.answer"] })).toEqual(
+    agentAnswers,
+  );
+});
+
+it.each(["worker cleanup", "absent row"] as const)(
+  "closes an approved but unexecuted discard after %s and releases repository changes",
+  async (source) => {
+    const f = await fixture();
+    const card = await f.open();
+    const id = card.split("/").at(-1) ?? "";
+    expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+    const board = f.engine.board;
+    const change = () =>
+      board.setProjectRepository(f.projectId, { repo: "acme/app", baseBranch: "new-base" });
+    expect(change).toThrow(/repository decisions or effect claims/);
+    if (source === "worker cleanup") {
+      if (f.issue.teamId === null) throw new Error("fixture team missing");
+      const done = board
+        .listStatuses(f.projectId, f.issue.teamId)
+        .find((status) => status.type === "completed");
+      if (done === undefined) throw new Error("fixture completion status missing");
+      board.updateIssue(f.issue.id, { statusId: done.id }, f.meta);
+      await f.finalizer.cleanupClosed(f.issue.id);
+      expect(board.getDecision(id)?.status).toBe("withdrawn");
+      expect(f.drop).toHaveBeenCalledExactlyOnceWith(f.projectId, f.ref);
+    } else {
+      board.clearUnpushed(f.issue.id, [f.ref]);
+      f.refs.delete(f.ref);
+      expect(board.getDecision(id)?.status).toBe("answered");
+      expect(change).toThrow(/repository decisions or effect claims/);
+    }
+    expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({
+      discarded: false,
+      alreadyCleared: true,
+    });
+    expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({
+      discarded: false,
+      alreadyCleared: true,
+    });
+    expect(board.getDecision(id)).toMatchObject({
+      status: "withdrawn",
+      executedAt: null,
+      execution: {
+        ok: false,
+        outcome: "no_effect",
+        detail: { reason: "preserved_ref_already_cleared" },
+      },
+    });
+    expect(change).not.toThrow();
+    expect(f.dropExpected).not.toHaveBeenCalled();
+    expect(f.discardPreparation).not.toHaveBeenCalled();
+    expect(
+      f.engine.log.list({ projectId: f.projectId, types: ["decision.no_effect"] }),
+    ).toHaveLength(1);
+    expect(
+      f.engine.log.list({ projectId: f.projectId, types: ["decision.executed"] }),
+    ).toHaveLength(0);
+  },
+);
