@@ -7,8 +7,13 @@ import {
   writeFile as writeLocal,
 } from "node:fs/promises";
 import path from "node:path";
-import { expect, it } from "vitest";
-import { isMissingSearchDescendant } from "../src/files.js";
+import { expect, it, vi } from "vitest";
+import {
+  isMissingSearchDescendant,
+  SEARCH_MAX_BYTES,
+  SEARCH_MAX_RESULTS,
+  SEARCH_TIMEOUT_MS,
+} from "../src/files.js";
 import {
   deleteFile,
   editFile,
@@ -189,3 +194,36 @@ it.runIf(process.platform === "linux")(
     });
   },
 );
+
+it("marks searches truncated at the hard match count even if the caller asks for more", async () => {
+  const { work } = await temp();
+  await writeLocal(path.join(work, "rows"), "needle\n".repeat(SEARCH_MAX_RESULTS + 10));
+  const result = await searchCode(work, { query: "needle", maxResults: 10_000 });
+  expect(result.matches).toHaveLength(SEARCH_MAX_RESULTS);
+  expect(result.truncated).toBe(true);
+});
+
+it("bounds the serialized search response by UTF-8 bytes", async () => {
+  const { work } = await temp();
+  await writeLocal(path.join(work, "wide"), `needle${"多".repeat(300)}\n`.repeat(100));
+  const result = await searchCode(work, { query: "needle" });
+  expect(result.truncated).toBe(true);
+  expect(result.matches.length).toBeGreaterThan(0);
+  expect(result.matches.length).toBeLessThan(100);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(SEARCH_MAX_BYTES);
+});
+
+it("returns a typed timeout for the whole search, not just regex matching", async () => {
+  const { work } = await temp();
+  const clock = vi
+    .spyOn(performance, "now")
+    .mockReturnValue(SEARCH_TIMEOUT_MS + 1)
+    .mockReturnValueOnce(0);
+  try {
+    await expect(searchCode(work, { query: "literal" })).rejects.toMatchObject({
+      error: { code: "timeout" },
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});

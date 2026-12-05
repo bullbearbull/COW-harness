@@ -9,7 +9,7 @@ export function startRunner(config: RunnerConfig) {
   const server = createServer(
     createRunnerHandler({
       workspaces: new Workspaces({ root: config.root }),
-      tracker: new ProcessTracker(),
+      tracker: ProcessTracker.durable(config.root),
       token: config.token,
       readToken: config.readToken,
       commandPath: config.commandPath,

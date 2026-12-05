@@ -769,6 +769,14 @@ export class Workspaces {
     }
   }
 
+  async commandGeneration(issueId: string): Promise<string | null> {
+    const stored = await this.readGeneration(issueId);
+    if (stored === undefined) return null; // A legacy, unguarded workspace.
+    if (!(await this.matchesGenerationDirectory(issueId, stored))) throw staleGeneration();
+    if (stored.record.prepareComplete === false) throw staleGeneration();
+    return stored.record.generation;
+  }
+
   async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
     // Preserve checked parent directories and do not run Git when there is no worktree.
     const worktreeMissing =
