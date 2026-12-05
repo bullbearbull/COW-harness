@@ -687,3 +687,52 @@ describe("first-run API", () => {
     expect(s.engine.board.getProject(s.projectId)?.settings).toEqual(before);
   });
 });
+
+it("projects only safe default branch protection fields into nonblocking setup status", async () => {
+  const privateText = "https://fixture-user:fixture-secret@host.invalid/p";
+  const probe = vi.fn<NonNullable<SetupOptions["defaultBranchProtection"]>>();
+  const s = fixture({ branchHead: async () => "a".repeat(40), defaultBranchProtection: probe });
+  expect(
+    (
+      await s.app.request(
+        s.repo,
+        request(OWNER_TOKEN, { repo: "acme/app", baseBranch: "integration" }),
+      )
+    ).status,
+  ).toBe(200);
+  expect(probe).not.toHaveBeenCalled();
+  expect((await s.app.request(s.status, request(OTHER_TOKEN))).status).toBe(403);
+  expect(probe).not.toHaveBeenCalled();
+  const requestStatus = async (problem: object) => {
+    const returned = await s.app.request(s.status, request());
+    expect(returned.status).toBe(200);
+    const body = await returned.text();
+    expect(body).not.toContain(privateText);
+    expect(JSON.parse(body)).toMatchObject({
+      steps: { repository: true },
+      repository: { repo: "acme/app", baseBranch: "integration" },
+      repositoryProtection: problem,
+    });
+  };
+  probe.mockResolvedValueOnce({
+    status: "protected",
+    pullRequestRequired: true,
+    forcePushBlocked: null,
+  });
+  await requestStatus({ status: "protected", pullRequestRequired: true, forcePushBlocked: null });
+  probe.mockResolvedValueOnce({
+    status: "unprotected",
+    pullRequestRequired: false,
+    forcePushBlocked: false,
+  });
+  await requestStatus({
+    status: "unprotected",
+    pullRequestRequired: false,
+    forcePushBlocked: false,
+  });
+  probe.mockResolvedValueOnce({ status: "unknown", reason: "access_unavailable" });
+  await requestStatus({ status: "unknown", reason: "access_unavailable" });
+  probe.mockRejectedValueOnce(new Error(privateText));
+  await requestStatus({ status: "unknown", reason: "host_unavailable" });
+  expect(probe.mock.calls).toEqual(Array(4).fill(["acme/app"]));
+});

@@ -16,6 +16,7 @@ export {
 } from "./names.js";
 export type {
   BranchComparison,
+  BranchProtectionStatus,
   PullRequestDiff,
   PullRequestFile,
   PullRequestMergeResult,

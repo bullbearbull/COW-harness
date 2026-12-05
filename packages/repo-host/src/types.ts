@@ -82,7 +82,20 @@ export interface RepositoryIdentity {
   name: string;
 }
 
+export type BranchProtectionStatus =
+  | {
+      status: "protected" | "unprotected";
+      /** Null means existing read permissions cannot attest that particular rule. */
+      pullRequestRequired: boolean | null;
+      forcePushBlocked: boolean | null;
+    }
+  | {
+      status: "unknown";
+      reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
+    };
+
 export interface RepoHost {
+  defaultBranchProtection?(repo: string): Promise<BranchProtectionStatus>;
   /** The hosting service behind branch queries, not an address selected by an agent. */
   repositoryIdentity?(repo: string): RepositoryIdentity | undefined;
   /** Omit for a host whose repository names use exact comparison. */

@@ -444,3 +444,23 @@ it("saves an Explore model assignment and clears the missing-model advisory", as
   await expect.poll(() => screen.queryByText(/explore 모델 지정 필요/)).toBeNull();
   expect(screen.getByLabelText<HTMLSelectElement>("Model for explore").value).toBe("Second");
 });
+
+it.each([
+  [
+    { status: "protected", pullRequestRequired: true, forcePushBlocked: true },
+    /Protected\. Pull requests are required\. Force pushes are blocked\./,
+  ],
+  [
+    { status: "unprotected", pullRequestRequired: false, forcePushBlocked: false },
+    /Not protected\./,
+  ],
+  [{ status: "unknown", reason: "access_unavailable" }, /Could not verify \(access_unavailable\)/],
+] as const)(
+  "shows default branch protection in the completed workspace without blocking setup (%j)",
+  async (repositoryProtection, expected) => {
+    const mock = fake({ ...COMPLETE_SETUP, repositoryProtection });
+    render(<App fetchImpl={mock.fetchImpl} />);
+    expect(await screen.findByText(expected)).toBeTruthy();
+    expect(screen.queryByText("First-run setup")).toBeNull();
+  },
+);

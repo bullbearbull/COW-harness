@@ -24,6 +24,23 @@ export function RepositoryDeferredNotice() {
   );
 }
 
+export function RepositoryProtectionNotice({
+  protection,
+}: {
+  protection?: SetupStatus["repositoryProtection"];
+}) {
+  if (protection === undefined) return null;
+  if (protection.status === "unknown")
+    return <p role="note">Default branch protection: Could not verify ({protection.reason}).</p>;
+  return (
+    <p role="note">
+      Default branch protection: {protection.status === "protected" ? "Protected" : "Not protected"}
+      .{protection.pullRequestRequired === true && " Pull requests are required."}
+      {protection.forcePushBlocked === true && " Force pushes are blocked."}
+    </p>
+  );
+}
+
 export function SetupGate({
   api,
   onDisconnect,
@@ -76,6 +93,7 @@ export function SetupGate({
           </button>
         )}
         {status?.repositoryDeferred && <RepositoryDeferredNotice />}
+        <RepositoryProtectionNotice protection={status?.repositoryProtection} />
         {error && (
           <>
             <p role="alert">{error}</p>

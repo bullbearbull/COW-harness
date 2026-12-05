@@ -8,6 +8,7 @@ import { MergeNoEffectError, PullOpenNoEffectError, RepoHostError } from "./erro
 import { validateBranch, validatePullRequestNumber, validateRepo, validateSha } from "./names.js";
 import type {
   BranchComparison,
+  BranchProtectionStatus,
   PullRequestDiff,
   PullRequestFile,
   PullRequestOpened,
@@ -559,6 +560,11 @@ export class LocalGitRepoHost implements RepoHost {
     const tree = result.stdout.split("\n")[0]?.trim();
     if (result.code !== 0 || !tree) throw upstream();
     return tree;
+  }
+
+  async defaultBranchProtection(): Promise<BranchProtectionStatus> {
+    // A Git directory has no reliable read view of a remote branch policy.
+    return { status: "unknown", reason: "unsupported" };
   }
 
   async branchHead(repo: string, branch: string): Promise<string | null> {

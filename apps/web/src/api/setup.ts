@@ -12,6 +12,16 @@ export interface SetupStatus {
   owner: { displayName: string };
   repository: RepositorySettings | null;
   repositoryDeferred: boolean;
+  repositoryProtection?:
+    | {
+        status: "protected" | "unprotected";
+        pullRequestRequired: boolean | null;
+        forcePushBlocked: boolean | null;
+      }
+    | {
+        status: "unknown";
+        reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
+      };
   chatReady?: { coordinator: boolean; orchestrator: boolean };
   workerRoleConfigured: boolean;
   workerWrites?: { state: string; detail: string };

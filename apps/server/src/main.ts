@@ -247,7 +247,9 @@ const app = createApi(engine, {
       state: writeRunner.status(),
       detail: writeRunnerReason[writeRunner.status()],
     }),
-    ...(repository === undefined ? {} : { branchHead: repo.branchHead }),
+    ...(repository === undefined
+      ? {}
+      : { branchHead: repo.branchHead, defaultBranchProtection: repo.defaultBranchProtection }),
   },
   serviceHealth: () => ({ runner: runnerHealth.current(), web: webHealth }),
 });

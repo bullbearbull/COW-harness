@@ -778,3 +778,74 @@ describe("GitHub repo host", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe("default branch protection read", () => {
+  it("reads the host default and active rules only through bounded GETs", async () => {
+    const { adapter, fetch } = host(
+      json({ default_branch: "release/current", private_notes: "private-placeholder" }),
+      json({ name: "release/current", protected: true }),
+      json([{ type: "pull_request" }, { type: "non_fast_forward" }]),
+    );
+    await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual({
+      status: "protected",
+      pullRequestRequired: true,
+      forcePushBlocked: true,
+    });
+    expect(fetch.mock.calls.map(([url, options]) => [url, options?.method, options?.body])).toEqual(
+      [
+        [ROOT, "GET", undefined],
+        [`${ROOT}/branches/release%2Fcurrent`, "GET", undefined],
+        [`${ROOT}/rules/branches/release%2Fcurrent?per_page=100`, "GET", undefined],
+      ],
+    );
+    expect(fetch.mock.calls.every(([, options]) => options?.redirect === "error")).toBe(true);
+  });
+
+  it.each([
+    [true, { status: "protected", pullRequestRequired: null, forcePushBlocked: null }],
+    [false, { status: "unprotected", pullRequestRequired: false, forcePushBlocked: false }],
+  ])(
+    "distinguishes a classic protection flag (%s) from missing rule details",
+    async (flag, expected) => {
+      const { adapter } = host(
+        json({ default_branch: "main" }),
+        json({ name: "main", protected: flag }),
+        json([]),
+      );
+      await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual(expected);
+    },
+  );
+
+  it.each([403, 404])(
+    "returns a fixed unknown reason for HTTP %i without exposing the body",
+    async (status) => {
+      const { adapter } = host(
+        json({ default_branch: "main" }),
+        json({ name: "main", protected: false }),
+        json({ message: `secret ${TOKEN} at https://user:private@host.invalid` }, { status }),
+      );
+      await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual({
+        status: "unknown",
+        reason: "access_unavailable",
+      });
+    },
+  );
+
+  it("returns only a reason code on network errors and stops before following pagination", async () => {
+    const offline = host(new Error(`private diagnostic ${TOKEN}`));
+    await expect(offline.adapter.defaultBranchProtection(REPO)).resolves.toEqual({
+      status: "unknown",
+      reason: "host_unavailable",
+    });
+    const paged = host(
+      json({ default_branch: "main" }),
+      json({ name: "main", protected: false }),
+      json([], { headers: { Link: '<https://untrusted.invalid/>; rel="next"' } }),
+    );
+    await expect(paged.adapter.defaultBranchProtection(REPO)).resolves.toEqual({
+      status: "unknown",
+      reason: "incomplete",
+    });
+    expect(paged.fetch).toHaveBeenCalledTimes(3);
+  });
+});

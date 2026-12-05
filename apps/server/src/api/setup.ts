@@ -1,6 +1,7 @@
 import { checkSecrets } from "@cow-harness/policy";
 import type { Hono } from "hono";
 import { z } from "zod";
+import type { BranchProtectionStatus } from "../../../../packages/repo-host/src/types.js";
 import { RepositoryChangeConflict } from "../board.js";
 import type { Engine } from "../engine.js";
 import { getAdapter } from "../models/adapters.js";
@@ -19,6 +20,7 @@ export interface SetupOptions {
   credentialStatus?: () => readonly ProviderCredentialStatus[];
   /** An authenticated read on the configured repository host; no write port. */
   branchHead?: RepoHost["branchHead"];
+  defaultBranchProtection?: RepoHost["defaultBranchProtection"];
   workerWriteStatus?: () => { state: WriteRunnerStatus; detail: string };
 }
 
@@ -95,8 +97,38 @@ function credentialSummary(options: SetupOptions): ProviderCredentialStatus[] {
   ].sort((a, b) => a.envName.localeCompare(b.envName));
 }
 
+async function protectionSummary(
+  options: SetupOptions,
+  repo: string,
+): Promise<BranchProtectionStatus> {
+  if (options.defaultBranchProtection === undefined)
+    return { status: "unknown", reason: "unsupported" };
+  try {
+    const result = await options.defaultBranchProtection(repo);
+    if (result.status === "protected" || result.status === "unprotected") {
+      return {
+        status: result.status,
+        pullRequestRequired:
+          typeof result.pullRequestRequired === "boolean" ? result.pullRequestRequired : null,
+        forcePushBlocked:
+          typeof result.forcePushBlocked === "boolean" ? result.forcePushBlocked : null,
+      };
+    }
+    if (
+      result.status === "unknown" &&
+      ["access_unavailable", "host_unavailable", "unsupported", "incomplete"].includes(
+        result.reason,
+      )
+    )
+      return { status: "unknown", reason: result.reason };
+  } catch {
+    // Never expose transport errors, URLs, headers or raw host responses.
+  }
+  return { status: "unknown", reason: "host_unavailable" };
+}
+
 export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options: SetupOptions) {
-  app.get("/api/setup/status", (c) => {
+  app.get("/api/setup/status", async (c) => {
     c.header("Cache-Control", "no-store");
     const personId = c.get("personId");
     const projectId = c.req.query("projectId");
@@ -150,6 +182,9 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       nextStep: STEPS.find((step) => !steps[step]) ?? null,
       owner: { displayName },
       repository: repo,
+      ...(repo === null
+        ? {}
+        : { repositoryProtection: await protectionSummary(options, repo.repo) }),
       repositoryDeferred,
       providers,
       chatReady,
