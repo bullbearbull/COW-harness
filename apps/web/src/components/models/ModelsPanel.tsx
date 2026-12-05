@@ -32,6 +32,7 @@ export function ModelsPanel({
   revision: number;
   usage: ReadonlyMap<string, ModelUsage>;
 }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [data, setData] = useState<ModelData | null>(null);
   const [error, setError] = useState("");
   const [assignmentSettings, setAssignmentSettings] = useState<AssignmentSettings | null>(null);
@@ -200,7 +201,14 @@ export function ModelsPanel({
         </>
       )}
       <Usage models={usage} />
-      <UsageHistory api={api} />
+      <button
+        type="button"
+        aria-expanded={historyOpen}
+        onClick={() => setHistoryOpen(!historyOpen)}
+      >
+        {historyOpen ? "Hide usage history" : "Show usage history"}
+      </button>
+      {historyOpen && <UsageHistory api={api} />}
     </>
   );
 }

@@ -476,6 +476,18 @@ CREATE TABLE agent_wake_chain (
   count INTEGER NOT NULL CHECK (count >= 0)
 );
 `,
+  `
+CREATE INDEX IF NOT EXISTS agent_activity_latest_elicitation
+  ON agent_activity(session_id, type, ephemeral, created_at DESC, id DESC);
+`,
+  `
+CREATE INDEX IF NOT EXISTS event_model_usage_history
+  ON event(project_id, unixepoch(ts, 'subsec') DESC, seq DESC)
+  WHERE type = 'model.turn';
+CREATE INDEX IF NOT EXISTS event_model_error_history
+  ON event(project_id, unixepoch(ts, 'subsec') DESC, seq DESC)
+  WHERE type = 'model.turn' AND json_type(payload, '$.error') = 'text';
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

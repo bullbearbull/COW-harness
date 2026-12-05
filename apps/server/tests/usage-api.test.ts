@@ -138,7 +138,7 @@ describe("project model usage history", () => {
       s.turn(sameTime, failure);
       s.turn(sameTime, { ...failure, errorKind: "unrecognized-upstream-detail" });
       const outside = s.turn(sameTime, failure, s.outsideProject.id);
-      const foreignCursor = String(s.engine.log.get(outside.id)?.seq);
+      const foreignCursor = `v1.${Buffer.from(outside.id, "utf8").toString("base64url")}`;
       const first = await s.get("/errors", { from, to, limit: "1" });
       const raw = await first.text();
       expect(first.status).toBe(200);
@@ -162,6 +162,113 @@ describe("project model usage history", () => {
         errors: [{ code: "auth", message: "The provider rejected authentication." }],
       });
       expect((await s.get("/errors", { from, to, cursor: foreignCursor })).status).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+  it("preserves distinct catalog labels and masks control characters", async () => {
+    const s = fixture();
+    try {
+      for (const modelName of [
+        "Explore+",
+        "Review+",
+        "Explore",
+        "Line\nbreak",
+        "Bidi\u202Espoof",
+      ]) {
+        s.turn(from, { modelName, provider: "fixture.chat", step: 1 });
+      }
+      const result = await (await s.get("", { from, to })).json();
+      expect(result.rows.map((row: { model: string }) => row.model).sort()).toEqual([
+        "Explore",
+        "Explore+",
+        "Review+",
+        "Unknown",
+        "Unknown",
+      ]);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("keeps cursors stable when another project writes and pages across timestamp ties", async () => {
+    const s = fixture();
+    try {
+      const older = "2026-12-01T01:00:00Z";
+      const newer = "2026-12-01T02:00:00Z";
+      const add = (name: string, ts: string, project?: string) =>
+        s.turn(
+          ts,
+          { modelName: name, provider: "fixture.chat", error: "Safe fixture error" },
+          project,
+        );
+      add("oldest", older);
+      add("old", older);
+      add("tie-old", newer);
+      add("tie-middle", newer);
+      add("tie-new", newer);
+
+      const query = { from, to, limit: "2" };
+      const first = await (await s.get("/errors", query)).json();
+      expect(first.errors.map((error: { model: string }) => error.model)).toEqual([
+        "tie-new",
+        "tie-middle",
+      ]);
+      expect(first.nextCursor).toMatch(/^v1\.[A-Za-z0-9_-]{40}$/u);
+      add("outside newer", "2026-12-01T03:00:00Z", s.outsideProject.id);
+      add("outside tie", newer, s.outsideProject.id);
+      expect(await (await s.get("/errors", query)).json()).toEqual(first);
+
+      const second = await (await s.get("/errors", { ...query, cursor: first.nextCursor })).json();
+      expect(second.errors.map((error: { model: string }) => error.model)).toEqual([
+        "tie-old",
+        "old",
+      ]);
+      const third = await (await s.get("/errors", { ...query, cursor: second.nextCursor })).json();
+      expect(third.errors.map((error: { model: string }) => error.model)).toEqual(["oldest"]);
+      expect(third.nextCursor).toBeNull();
+      expect((await s.get("/errors", { ...query, cursor: "15" })).status).toBe(400);
+      expect(
+        (await s.get("/errors", { ...query, to: newer, cursor: first.nextCursor })).status,
+      ).toBe(400);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("uses migrated expression indexes for period and bounded error queries", async () => {
+    const s = fixture();
+    try {
+      const plan = (statement: string, ...values: (string | number)[]) =>
+        (
+          s.engine.database.sqlite.prepare(`EXPLAIN QUERY PLAN ${statement}`).all(...values) as {
+            detail: string;
+          }[]
+        ).map(({ detail }) => detail);
+      const range =
+        "project_id = ? AND type = 'model.turn' AND unixepoch(ts, 'subsec') >= ? AND unixepoch(ts, 'subsec') < ?";
+      const start = Date.parse(from) / 1000;
+      const end = Date.parse(to) / 1000;
+      expect(
+        plan(`SELECT count(*) FROM event WHERE ${range}`, s.projectId, start, end).join(" "),
+      ).toContain("USING INDEX event_model_usage_history");
+      const scope =
+        "project_id = ? AND type = 'model.turn' AND json_type(payload, '$.error') = 'text'";
+      const time = "unixepoch(ts, 'subsec')";
+      for (const [bounds, sort, values] of [
+        [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end]],
+        [`${time} = ? AND seq < ?`, "seq DESC", [start, 15]],
+        [`${time} >= ? AND ${time} < ?`, `${time} DESC, seq DESC`, [start, end - 1]],
+      ] as const) {
+        const details = plan(
+          `SELECT id FROM event WHERE ${scope} AND ${bounds} ORDER BY ${sort} LIMIT ?`,
+          s.projectId,
+          ...values,
+          3,
+        ).join(" ");
+        expect(details).toContain("USING INDEX event_model_error_history");
+        expect(details).not.toContain("TEMP B-TREE");
+      }
     } finally {
       await s.engine.close();
     }

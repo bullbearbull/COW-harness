@@ -1,3 +1,4 @@
+import { EventId } from "@cow-harness/protocol";
 import { and, desc, eq, lt, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -21,11 +22,21 @@ const PageSize = z
   .regex(/^[1-9]\d{0,2}$/u)
   .transform(Number)
   .pipe(z.number().max(100));
+// The event identifier is already public to this project. Unlike the database
+// sequence, it does not expose global ordering or the volume of other projects.
 const Cursor = z
   .string()
-  .regex(/^[1-9]\d{0,15}$/u)
-  .transform(Number)
-  .pipe(z.number().int());
+  .regex(/^v1\.[A-Za-z0-9_-]{40}$/u)
+  .transform((cursor) => {
+    const raw = cursor.slice(3);
+    const bytes = Buffer.from(raw, "base64url");
+    return bytes.toString("base64url") === raw ? bytes.toString("utf8") : "";
+  })
+  .pipe(EventId);
+
+function encodeCursor(id: string): string {
+  return `v1.${Buffer.from(id, "utf8").toString("base64url")}`;
+}
 
 const ERROR_TEXT: Record<ModelErrorKind, string> = {
   auth: "The provider rejected authentication.",
@@ -72,15 +83,15 @@ function total(field: "inputTokens" | "outputTokens" | "costUsd") {
     AND ${value} BETWEEN 0 AND 1e15 THEN CAST(${value} AS REAL) ELSE NULL END)`;
 }
 function displayIdentifier(value: string | null): string {
-  if (value === null || !/^[\p{L}\p{N}_.:() /-]+$/u.test(value)) return "Unknown";
+  if (value === null || /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value)) return "Unknown";
   return maskValue(value);
 }
-function rangeFilter(projectId: string, start: number, end: number): SQL | undefined {
-  return and(
-    eq(event.projectId, projectId),
-    eq(event.type, "model.turn"),
-    sql`${timestamp} >= ${start / 1000} AND ${timestamp} < ${end / 1000}`,
-  );
+function modelScope(projectId: string) {
+  return and(eq(event.projectId, projectId), sql`${event.type} = 'model.turn'`);
+}
+
+function timeRange(startSeconds: number, endSeconds: number): SQL {
+  return sql`${timestamp} >= ${startSeconds} AND ${timestamp} < ${endSeconds}`;
 }
 
 export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
@@ -102,7 +113,8 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
       .from(event)
       .where(
         and(
-          rangeFilter(project.id, start, end),
+          modelScope(project.id),
+          timeRange(start / 1000, end / 1000),
           sql`${model} IS NOT NULL`,
           or(failed, sql`json_type(${event.payload}, '$.step') IN ('integer','real')`),
         ),
@@ -124,39 +136,47 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
     const { from, to, start, end } = period(c.req.query(), engine.clock.now());
     const limit = parse(PageSize.optional(), c.req.query("limit")) ?? 25;
     const cursor = parse(Cursor.optional(), c.req.query("cursor"));
-    const filter = and(rangeFilter(project.id, start, end), failed);
+    const errorScope = and(modelScope(project.id), failed);
+    const bounds = timeRange(start / 1000, end / 1000);
     const anchor =
       cursor === undefined
         ? undefined
         : db
             .select({ ts: timestamp, seq: event.seq })
             .from(event)
-            .where(and(filter, eq(event.seq, cursor)))
+            .where(and(errorScope, bounds, eq(event.id, cursor)))
             .get();
     if (cursor !== undefined && anchor === undefined)
       throw new ToolFailure(
         "invalid_input",
         "This error cursor is not in the selected usage period.",
       );
-    const rows = db
-      .select({ seq: event.seq, ts: event.ts, model, provider, kind: identifier("errorKind") })
-      .from(event)
-      .where(
-        and(
-          filter,
-          anchor === undefined
-            ? undefined
-            : or(
-                sql`${timestamp} < ${anchor.ts}`,
-                and(sql`${timestamp} = ${anchor.ts}`, lt(event.seq, anchor.seq)),
-              ),
-        ),
-      )
-      .orderBy(desc(timestamp), desc(event.seq))
-      .limit(limit + 1)
-      .all();
-    const page = rows.slice(0, limit);
-    const errors = page.map(({ ts, model, provider, kind }) => {
+    const readPage = (size: number, boundary: SQL | undefined, tied = false) =>
+      db
+        .select({ id: event.id, ts: event.ts, model, provider, kind: identifier("errorKind") })
+        .from(event)
+        .where(and(errorScope, boundary))
+        .orderBy(...(tied ? [desc(event.seq)] : [desc(timestamp), desc(event.seq)]))
+        .limit(size)
+        .all();
+    // Split the keyset into two index ranges rather than sorting the union
+    // of an OR: tied timestamps seek by seq, then earlier timestamps by date.
+    const rows =
+      anchor === undefined
+        ? readPage(limit + 1, bounds)
+        : readPage(
+            limit + 1,
+            and(sql`${timestamp} = ${anchor.ts}`, lt(event.seq, anchor.seq)),
+            true,
+          );
+    if (anchor !== undefined && rows.length <= limit) {
+      rows.push(...readPage(limit + 1 - rows.length, timeRange(start / 1000, anchor.ts)));
+    }
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    const last = rows.at(-1);
+    const nextCursor = hasMore && last !== undefined ? encodeCursor(last.id) : null;
+    const errors = rows.map(({ ts, model, provider, kind }) => {
       const code =
         kind !== null && Object.hasOwn(ERROR_TEXT, kind) ? (kind as ModelErrorKind) : "other";
       return {
@@ -174,7 +194,7 @@ export function registerUsageRoutes(app: Hono<ApiEnv>, engine: Engine): void {
       from,
       to,
       errors,
-      nextCursor: rows.length > limit ? String(page.at(-1)?.seq) : null,
+      nextCursor,
     });
   });
 }

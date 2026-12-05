@@ -123,6 +123,8 @@ function fakeServer(
       );
     }
     if (path === "/threads") return Response.json({ threads: [] });
+    if (path.startsWith("/usage?")) return Response.json({ rows: [] });
+    if (path.startsWith("/usage/errors?")) return Response.json({ errors: [], nextCursor: null });
     if (path === "/models") return Response.json({ models, providerAdapters: adapters });
     if (path === "/model-assignments") {
       if (init?.method !== "POST") {
@@ -316,6 +318,25 @@ afterEach(() => {
 });
 
 describe("models", () => {
+  it("loads history and errors only when usage history is expanded", async () => {
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    const user = await openModels();
+    const usageReads = () =>
+      fetchImpl.mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.startsWith(`${API}/usage`));
+    const trigger = screen.getByRole("button", { name: "Show usage history" });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(usageReads()).toEqual([]);
+    await user.click(trigger);
+    expect(await screen.findByText("No model errors in this period.")).toBeTruthy();
+    expect(usageReads()).toEqual([
+      expect.stringContaining(`${API}/usage?`),
+      expect.stringContaining(`${API}/usage/errors?`),
+    ]);
+  });
+
   it("shows the subscription terms on the model list and in assignment settings", async () => {
     const termsURL = "https://docs.z.ai/legal-agreement/subscription-terms";
     const { fetchImpl } = fakeServer(

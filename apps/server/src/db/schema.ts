@@ -170,20 +170,31 @@ export const modelTurnInput = sqliteTable("model_turn_input", {
   json: text("json").notNull(),
 });
 
-export const event = sqliteTable("event", {
-  seq: integer("seq").primaryKey({ autoIncrement: true }),
-  id: text("id").notNull(),
-  projectId: text("project_id").notNull(),
-  threadId: text("thread_id"),
-  ts: text("ts").notNull(),
-  type: text("type").notNull(),
-  schemaVersion: integer("schema_version").notNull(),
-  actorKind: text("actor_kind").notNull(),
-  actorId: text("actor_id").notNull(),
-  trust: text("trust").notNull(),
-  payload: text("payload", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
-  causedBy: text("caused_by"),
-});
+export const event = sqliteTable(
+  "event",
+  {
+    seq: integer("seq").primaryKey({ autoIncrement: true }),
+    id: text("id").notNull(),
+    projectId: text("project_id").notNull(),
+    threadId: text("thread_id"),
+    ts: text("ts").notNull(),
+    type: text("type").notNull(),
+    schemaVersion: integer("schema_version").notNull(),
+    actorKind: text("actor_kind").notNull(),
+    actorId: text("actor_id").notNull(),
+    trust: text("trust").notNull(),
+    payload: text("payload", { mode: "json" }).notNull().$type<Record<string, unknown>>(),
+    causedBy: text("caused_by"),
+  },
+  (table) => [
+    index("event_model_usage_history")
+      .on(table.projectId, sql`unixepoch(${table.ts}, 'subsec') DESC`, sql`${table.seq} DESC`)
+      .where(sql`${table.type} = 'model.turn'`),
+    index("event_model_error_history")
+      .on(table.projectId, sql`unixepoch(${table.ts}, 'subsec') DESC`, sql`${table.seq} DESC`)
+      .where(sql`${table.type} = 'model.turn' AND json_type(${table.payload}, '$.error') = 'text'`),
+  ],
+);
 
 export const agentWake = sqliteTable(
   "agent_wake",
@@ -312,18 +323,30 @@ export const boardDispatch = sqliteTable("board_dispatch", {
   outcome: text("outcome", { mode: "json" }).$type<DispatchOutcome>(),
 });
 
-export const agentActivity = sqliteTable("agent_activity", {
-  id: text("id").primaryKey(),
-  sessionId: text("session_id").notNull(),
-  type: text("type").$type<ActivityKind>().notNull(),
-  body: text("body", { mode: "json" }).$type<Extract<Activity, { body: unknown }>["body"]>(),
-  action: text("action"),
-  parameter: text("parameter"),
-  result: text("result"),
-  ephemeral: integer("ephemeral", { mode: "boolean" }).notNull().default(false),
-  authorId: text("author_id").notNull(),
-  createdAt: text("created_at").notNull(),
-});
+export const agentActivity = sqliteTable(
+  "agent_activity",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    type: text("type").$type<ActivityKind>().notNull(),
+    body: text("body", { mode: "json" }).$type<Extract<Activity, { body: unknown }>["body"]>(),
+    action: text("action"),
+    parameter: text("parameter"),
+    result: text("result"),
+    ephemeral: integer("ephemeral", { mode: "boolean" }).notNull().default(false),
+    authorId: text("author_id").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("agent_activity_latest_elicitation").on(
+      table.sessionId,
+      table.type,
+      table.ephemeral,
+      sql`${table.createdAt} DESC`,
+      sql`${table.id} DESC`,
+    ),
+  ],
+);
 
 export const link = sqliteTable("link", {
   id: text("id").primaryKey(),
