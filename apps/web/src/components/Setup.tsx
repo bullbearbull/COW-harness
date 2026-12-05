@@ -363,8 +363,8 @@ function AssignmentStep({
       <p>Choose a registered model for the Coordinator, Orchestrator and Worker.</p>
       {!workerRoleConfigured && (
         <p>
-          No Worker roles are registered. The native server does not enroll a role during startup.
-          If you operate a custom server integration, register an approved role there using{" "}
+          The default Worker role is not configured. The native server does not enroll it at
+          startup. If you operate a custom server integration, register an approved role there using{" "}
           <code>Engine.addWorker</code>, then return here to assign its model. You can continue
           configuring the Coordinator and Orchestrator without a Worker.
         </p>
