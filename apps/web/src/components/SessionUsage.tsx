@@ -18,6 +18,26 @@ function message(failure: unknown) {
   return failure instanceof ApiError ? failure.message : "Session usage could not be loaded.";
 }
 
+type Page = BoardPage<SessionModelUsage, string>;
+
+// Like the activity pager, start refreshes at page one and follow only fresh
+// cursors. Keep the old complete window visible until its replacement arrives.
+async function readWindow(api: BoardClient, id: string, pages: number, signal: AbortSignal) {
+  const rows = new Map<string, SessionModelUsage>();
+  const seen = new Set<string>();
+  let nextCursor: string | null = null;
+  for (let count = 0; count < pages; count++) {
+    const page: Page = await api.listSessionUsage(id, nextCursor ?? undefined, signal);
+    signal.throwIfAborted();
+    for (const row of page.rows) rows.set(row.id, row);
+    nextCursor = page.nextCursor;
+    if (nextCursor === null) break;
+    if (seen.has(nextCursor)) throw new Error("The server repeated a session usage cursor.");
+    seen.add(nextCursor);
+  }
+  return { rows: [...rows.values()], nextCursor };
+}
+
 export function SessionUsage({
   api,
   id,
@@ -27,21 +47,21 @@ export function SessionUsage({
   id: string;
   revision: number;
 }) {
-  type Page = BoardPage<SessionModelUsage, string>;
   const [page, setPage] = useState<Page>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [refresh, setRefresh] = useState(0);
   const lifecycle = useRef<AbortController | null>(null);
   const pending = useRef(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: revision and refresh intentionally refetch the first page
+  const visiblePages = useRef(1);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revision and refresh intentionally refresh the visible page window
   useEffect(() => {
     const abort = new AbortController();
     lifecycle.current = abort;
     pending.current = true;
     setLoading(true);
     setError(undefined);
-    api.listSessionUsage(id, undefined, abort.signal).then(
+    readWindow(api, id, visiblePages.current, abort.signal).then(
       (result) => {
         if (abort.signal.aborted) return;
         pending.current = false;
@@ -65,8 +85,13 @@ export function SessionUsage({
     setError(undefined);
     try {
       const next = await api.listSessionUsage(id, page.nextCursor, abort.signal);
-      if (!abort.signal.aborted)
-        setPage({ rows: [...page.rows, ...next.rows], nextCursor: next.nextCursor });
+      if (!abort.signal.aborted) {
+        if (next.nextCursor === page.nextCursor)
+          throw new Error("The server repeated a session usage cursor.");
+        visiblePages.current++;
+        const rows = new Map([...page.rows, ...next.rows].map((row) => [row.id, row]));
+        setPage({ rows: [...rows.values()], nextCursor: next.nextCursor });
+      }
     } catch (failure) {
       if (!abort.signal.aborted) setError(message(failure));
     } finally {

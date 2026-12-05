@@ -5,7 +5,7 @@ export type BoardScope =
   | "teams"
   | "inbox"
   | `issues:${string}`
-  | `${"issue" | "labels" | "comments" | "links" | "sessions" | "activities" | "decisions"}:${string}`;
+  | `${"issue" | "labels" | "comments" | "links" | "sessions" | "activities" | "sessionUsage" | "decisions"}:${string}`;
 
 export type BoardRevision = (scope: BoardScope) => number;
 
@@ -16,7 +16,15 @@ function field(value: unknown, key: string): unknown {
 }
 
 function scoped(
-  type: "issue" | "labels" | "comments" | "links" | "sessions" | "activities" | "decisions",
+  type:
+    | "issue"
+    | "labels"
+    | "comments"
+    | "links"
+    | "sessions"
+    | "activities"
+    | "sessionUsage"
+    | "decisions",
   id: unknown,
 ): BoardScope[] {
   return typeof id === "string" && id !== "" ? [`${type}:${id}`] : [];
@@ -64,6 +72,8 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
     case "comment.created":
     case "comment.edited":
       return scoped("comments", issue);
+    case "model.turn":
+      return scoped("sessionUsage", field(field(payload, "refs"), "sessionId"));
     case "activity.created":
       if ((field(payload, "ephemeral") ?? field(field(payload, "activity"), "ephemeral")) === true)
         return [];

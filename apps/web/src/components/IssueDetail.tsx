@@ -170,6 +170,7 @@ function IssueSessions({
             <SessionActivity
               api={api}
               revision={revisionFor(`activities:${session.id}`)}
+              usageRevision={revisionFor(`sessionUsage:${session.id}`)}
               session={session}
             />
           </li>
@@ -183,8 +184,9 @@ function IssueSessions({
 function SessionActivity({
   api,
   revision,
+  usageRevision,
   session,
-}: Omit<IssueProps, "id"> & { session: BoardSession }) {
+}: Omit<IssueProps, "id"> & { session: BoardSession; usageRevision: number }) {
   const [open, setOpen] = useState(false);
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -197,7 +199,7 @@ function SessionActivity({
       <p>실행 계획 없음</p>
       {open && (
         <>
-          <SessionUsage api={api} revision={revision} id={session.id} />
+          <SessionUsage api={api} revision={revision + usageRevision} id={session.id} />
           <ActivityList api={api} revision={revision} id={session.id} />
         </>
       )}
