@@ -41,7 +41,7 @@ erDiagram
 | `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 고칠 수 없다. 2절 |
 | `link` | `id`, `issue_id`, `kind`, `url`, `relation`, `external_state` | PR이면 `relation`은 `closes`, `contributes`, `links` 중 하나. `external_state`에 PR 상태와 head |
 | `document` | `id`, `project_id`, `title`, `body` | 계획, 개요 같은 문서 |
-| `thread` | `id`, `project_id`, `title`, `status`, `orchestrator_id` | 02의 스레드 상태 |
+| `thread` | `id`, `project_id`, `title`, `status`, `hidden`, `orchestrator_id` | 02의 스레드 상태. 저장된 `done`과 숨김 표시를 합쳐 API의 `hidden` 상태로 보여 준다 |
 | `decision` | `id`, `thread_id`, `issue_id`, `request`, `status`, `chosen`, `answered_by`, `answered_at`, `executed_at`, `execution` | 03의 결정 카드. `status`는 `open`, `answered`, `withdrawn` |
 | `memory` | `id`, `project_id`, `subject`, `content`, `updated_by` | 주제 하나에 문서 하나 |
 | `model_assignment` | `id`, `project_id`, `target`, `model`, `effort`, `changed_by`, `changed_at` | 모델 배정(02의 R17). `target`은 `coordinator`, `orchestrator` 또는 역할 id다. Coordinator 배정의 `effort`는 늘 비어 있다. 바꿀 때마다 이전 값과 새 값이 이벤트 기록에 남는다 |

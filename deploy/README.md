@@ -186,7 +186,9 @@ runner before backing up workspace files.
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
-readable by an older server.
+readable by an older server. Once the database reaches schema v21, an older
+binary requires restoring a pre-upgrade backup. Restoring that backup loses
+database writes made after it was taken.
 
 For a code-only rollback that retains a schema-compatible database, restore the
 pre-upgrade database if you need to remove the seeded Explore role and can

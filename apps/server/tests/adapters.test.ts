@@ -79,6 +79,7 @@ describe.each(PROVIDERS)("$id adapter", ({ id, hasEffort, local, port }) => {
           "thread_note",
           "thread_list",
           "thread_read",
+          "thread_status",
           "chat_reply",
           "memory_read",
           "memory_write",

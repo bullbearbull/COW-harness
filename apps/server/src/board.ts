@@ -8,11 +8,14 @@ import {
   DecisionRequestShape,
   type Effort,
   type IssueSpec,
+  isClosedThread,
   type ProjectId,
   type RoleId,
   type RoleSpec,
   SessionState,
+  type ThreadBlocker,
   type ThreadId,
+  type ThreadLifecycleAction,
   type ThreadState,
   type Trust,
 } from "@cow-harness/protocol";
@@ -41,6 +44,7 @@ import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
+import { replacementReviewPending } from "./merge-review.js";
 import { effectKey } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
@@ -57,7 +61,12 @@ export class RepositoryChangeConflict extends ToolFailure {
 export type ProjectRow = typeof t.project.$inferSelect;
 export type ActorRow = typeof t.actor.$inferSelect;
 export type StatusRow = typeof t.status.$inferSelect;
-export type ThreadRow = typeof t.thread.$inferSelect;
+type StoredThread = typeof t.thread.$inferSelect;
+export type ThreadRow = Omit<StoredThread, "hidden">;
+
+function visibleThread({ hidden, ...row }: StoredThread): ThreadRow {
+  return hidden ? { ...row, status: "hidden" } : row;
+}
 export type IssueRow = typeof t.issue.$inferSelect;
 export type CommentRow = typeof t.comment.$inferSelect;
 export type SessionRow = typeof t.agentSession.$inferSelect;
@@ -426,53 +435,233 @@ export class Board extends BoardData {
     id?: string;
   }): ThreadRow {
     const now = this.#clock.iso();
-    return this.#db
-      .insert(t.thread)
-      .values({
-        id: input.id ?? this.#ids.next("thr"),
-        projectId: input.projectId,
-        title: input.title,
-        goal: input.goal,
-        status: "working",
-        orchestratorId: input.orchestratorId,
-        openEventId: input.openEventId,
-        checklist: null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning()
-      .get();
+    return visibleThread(
+      this.#db
+        .insert(t.thread)
+        .values({
+          id: input.id ?? this.#ids.next("thr"),
+          projectId: input.projectId,
+          title: input.title,
+          goal: input.goal,
+          status: "working",
+          orchestratorId: input.orchestratorId,
+          openEventId: input.openEventId,
+          checklist: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning()
+        .get(),
+    );
   }
 
   getThread(id: string): ThreadRow | undefined {
-    return this.#db.select().from(t.thread).where(eq(t.thread.id, id)).get();
+    const row = this.#db.select().from(t.thread).where(eq(t.thread.id, id)).get();
+    return row === undefined ? undefined : visibleThread(row);
   }
 
   threadOfOrchestrator(orchestratorId: string): ThreadRow | undefined {
-    return this.#db
+    const row = this.#db
       .select()
       .from(t.thread)
       .where(eq(t.thread.orchestratorId, orchestratorId))
       .get();
+    return row === undefined ? undefined : visibleThread(row);
   }
 
   listThreads(projectId: string, status?: ThreadState): ThreadRow[] {
-    const where =
-      status === undefined
-        ? eq(t.thread.projectId, projectId)
-        : and(eq(t.thread.projectId, projectId), eq(t.thread.status, status));
     return this.#db
       .select()
       .from(t.thread)
-      .where(where)
+      .where(
+        and(
+          eq(t.thread.projectId, projectId),
+          eq(t.thread.hidden, status === "hidden"),
+          status === undefined || status === "hidden" ? undefined : eq(t.thread.status, status),
+        ),
+      )
       .orderBy(asc(t.thread.createdAt), asc(t.thread.id))
+      .all()
+      .map(visibleThread);
+  }
+
+  changeThreadLifecycle(
+    id: string,
+    action: ThreadLifecycleAction,
+    meta: ChangeMeta,
+  ): { status: string; accepted: boolean; changed: boolean; blockers: ThreadBlocker[] } {
+    return this.#log.transaction(() => {
+      const thread = this.getThread(id);
+      if (thread === undefined) throw new ToolFailure("not_found", "The thread was not found.");
+      const status = action === "complete" ? "done" : action === "hide" ? "hidden" : "working";
+      const auditMeta = { ...meta, threadId: thread.id };
+      if (thread.status === status) {
+        // An earlier reopen may have committed before the queued-wake lookup
+        // failed. A repeated request retries dispatch without changing state.
+        if (action === "reopen")
+          this.#event("thread.wake_retry_requested", thread.projectId, auditMeta, { threadId: id });
+        return { status, accepted: true, changed: false, blockers: [] };
+      }
+      if (action !== "reopen") {
+        const blockers = this.#threadBlockers(thread);
+        if (blockers.length > 0) {
+          this.#event("thread.lifecycle_rejected", thread.projectId, auditMeta, {
+            action,
+            status: thread.status,
+            blockers,
+          });
+          return { status: thread.status, accepted: false, changed: false, blockers };
+        }
+      }
+      if (
+        (action === "hide" && thread.status !== "done") ||
+        (action === "complete" && thread.status === "hidden") ||
+        (action === "reopen" && !isClosedThread(thread.status))
+      ) {
+        this.#event("thread.lifecycle_rejected", thread.projectId, auditMeta, {
+          action,
+          status: thread.status,
+          reason: "invalid_transition",
+        });
+        return { status: thread.status, accepted: false, changed: false, blockers: [] };
+      }
+      this.#writeThreadStatus(id, status);
+      this.#event("thread.status_changed", thread.projectId, auditMeta, {
+        threadId: id,
+        action,
+        before: thread.status,
+        after: status,
+      });
+      return { status, accepted: true, changed: true, blockers: [] };
+    });
+  }
+
+  #threadBlockers(thread: ThreadRow): ThreadBlocker[] {
+    const blockers: ThreadBlocker[] = [];
+    for (const card of this.listDecisions(thread.id)) {
+      if (card.status === "open") blockers.push({ kind: "decision", id: card.id });
+      const request = DecisionRequestShape.safeParse(card.request);
+      if (
+        request.success &&
+        request.data.action?.type === "pr.merge" &&
+        (this.getExternal(effectKey("decision", card.id))?.result === null ||
+          (card.status === "answered" &&
+            card.answerTrust === "principal" &&
+            card.chosen !== null &&
+            request.data.options[card.chosen]?.executes === true &&
+            card.executedAt === null &&
+            (card.execution?.outcome !== "no_effect" || replacementReviewPending(card.execution))))
+      ) {
+        blockers.push({ kind: "merge", id: card.id });
+      }
+    }
+    const sessions = this.#db
+      .select({ id: t.agentSession.id })
+      .from(t.agentSession)
+      .innerJoin(t.issue, eq(t.issue.id, t.agentSession.issueId))
+      .where(
+        and(
+          eq(t.issue.projectId, thread.projectId),
+          eq(t.issue.threadId, thread.id),
+          or(
+            inArray(t.agentSession.state, [...OPEN_SESSION_STATES]),
+            and(eq(t.agentSession.writes, true), isNull(t.agentSession.finalizedAt)),
+          ),
+        ),
+      )
+      .orderBy(asc(t.agentSession.id))
       .all();
+    for (const { id } of sessions) blockers.push({ kind: "worker_session", id });
+    const wakes = this.#db
+      .selectDistinct({ id: t.agentWake.triggerId })
+      .from(t.agentWake)
+      .innerJoin(t.event, eq(t.event.id, t.agentWake.triggerId))
+      .where(
+        and(
+          eq(t.event.projectId, thread.projectId),
+          eq(t.event.threadId, thread.id),
+          inArray(t.agentWake.state, ["queued", "running"]),
+        ),
+      )
+      .orderBy(asc(t.agentWake.triggerId))
+      .all();
+    const wakeIds = new Set(wakes.map(({ id }) => id));
+    // Decision answers have a separate durable outbox backed by their event
+    // and completion marker. Read just identifiers, never message bodies.
+    const answers = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .innerJoin(
+        t.decision,
+        eq(t.decision.id, sql`json_extract(${t.event.payload}, '$.body.decisionId')`),
+      )
+      .where(
+        and(
+          eq(t.event.projectId, thread.projectId),
+          eq(t.event.threadId, thread.id),
+          eq(t.event.type, "message.decision.answer"),
+          eq(t.event.trust, "principal"),
+          eq(t.decision.threadId, thread.id),
+          or(
+            and(eq(t.decision.status, "answered"), isNull(t.decision.executedAt)),
+            // The answer has its own lifecycle even after the repository
+            // effect succeeds or the card is withdrawn during the move.
+            sql`EXISTS (
+              SELECT 1 FROM event AS started
+              WHERE started.project_id = ${t.event.projectId}
+                AND started.thread_id = ${t.event.threadId}
+                AND started.caused_by = ${t.event.id}
+                AND started.type = 'decision.answer_started'
+            )`,
+          ),
+          sql`NOT EXISTS (
+          SELECT 1 FROM event AS marker
+          WHERE marker.project_id = ${t.event.projectId}
+            AND marker.thread_id = ${t.event.threadId}
+            AND marker.caused_by = ${t.event.id}
+            AND marker.type = 'decision.answer_processed'
+        )`,
+        ),
+      )
+      .orderBy(asc(t.event.seq))
+      .all();
+    for (const { id } of answers) wakeIds.add(id);
+    for (const id of wakeIds) blockers.push({ kind: "wake", id });
+    return blockers;
+  }
+
+  requireOpenThread(thread: ThreadRow, meta: ChangeMeta, operation: "message" | "wake") {
+    if (!isClosedThread(thread.status)) return;
+    this.recordClosedThreadRejection(thread, meta, operation);
+    throw new ToolFailure("conflict", "Reopen this thread before sending new work.");
+  }
+
+  recordClosedThreadRejection(thread: ThreadRow, meta: ChangeMeta, operation: "message" | "wake") {
+    this.#event(
+      "thread.work_rejected",
+      thread.projectId,
+      { ...meta, threadId: thread.id },
+      {
+        operation,
+        status: thread.status,
+        reason: "thread_closed",
+      },
+    );
   }
 
   setThreadStatus(id: string, status: ThreadState): void {
+    const thread = this.getThread(id);
+    if (thread !== undefined && !isClosedThread(thread.status)) this.#writeThreadStatus(id, status);
+  }
+
+  #writeThreadStatus(id: string, status: ThreadState): void {
     this.#db
       .update(t.thread)
-      .set({ status, updatedAt: this.#clock.iso() })
+      .set({
+        status: status === "hidden" ? "done" : status,
+        hidden: status === "hidden",
+        updatedAt: this.#clock.iso(),
+      })
       .where(eq(t.thread.id, id))
       .run();
   }
@@ -810,6 +999,9 @@ export class Board extends BoardData {
     return this.#log.transaction(() => {
       const issue = this.getIssue(input.issueId);
       if (issue === undefined) throw new Error("issue disappeared");
+      const thread = issue.threadId === null ? undefined : this.getThread(issue.threadId);
+      if (thread !== undefined && isClosedThread(thread.status))
+        throw new ToolFailure("conflict", "Reopen this thread before starting a Worker.");
       const now = this.#clock.iso();
       const row = this.#db
         .insert(t.agentSession)
