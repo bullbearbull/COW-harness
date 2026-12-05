@@ -2,7 +2,12 @@ import type { ModelAssignmentChange } from "@cow-harness/protocol";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../api/client";
 import type { AssignmentRow, CatalogModel } from "../api/models";
-import { SETUP_STEPS, type SetupStatus, type SetupStep } from "../api/setup";
+import {
+  type RepositoryProtection,
+  SETUP_STEPS,
+  type SetupStatus,
+  type SetupStep,
+} from "../api/setup";
 import { errorMessage } from "./MessageForm";
 import { Assignments } from "./models/Assignments";
 import { PlanNotice } from "./models/PlanNotice";
@@ -25,18 +30,48 @@ export function RepositoryDeferredNotice() {
 }
 
 export function RepositoryProtectionNotice({
-  protection,
+  api,
+  setup,
 }: {
-  protection?: SetupStatus["repositoryProtection"];
+  api: ApiClient;
+  setup: SetupStatus | null;
 }) {
-  if (protection === undefined) return null;
+  const repo = setup?.repositoryProtectionAvailable ? setup.repository?.repo : undefined;
+  const [summary, setSummary] = useState<{ repo: string; protection: RepositoryProtection } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (repo === undefined) return;
+    const controller = new AbortController();
+    void api
+      .repositoryProtection(controller.signal)
+      .then((response) => {
+        if (!controller.signal.aborted && response.repo === repo) setSummary(response);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted)
+          setSummary({ repo, protection: { status: "unknown", reason: "host_unavailable" } });
+      });
+    return () => controller.abort();
+  }, [api, repo]);
+
+  if (repo === undefined || summary?.repo !== repo) return null;
+  const { protection } = summary;
   if (protection.status === "unknown")
-    return <p role="note">Default branch protection: Could not verify ({protection.reason}).</p>;
+    return (
+      <p role="note">
+        Default branch visible rules: Could not verify. Bypass exceptions are unknown.
+      </p>
+    );
   return (
     <p role="note">
-      Default branch protection: {protection.status === "protected" ? "Protected" : "Not protected"}
-      .{protection.pullRequestRequired === true && " Pull requests are required."}
-      {protection.forcePushBlocked === true && " Force pushes are blocked."}
+      Default branch visible rules:{" "}
+      {protection.status === "protected" ? "Protection reported" : "No protection reported"}.
+      {protection.pullRequestRequired === true && " A pull request rule is visible."}
+      {protection.forcePushBlocked === true && " A force-push restriction is visible."}
+      {protection.bypassVisibility === "exceptions_visible"
+        ? " Bypass exceptions are visible."
+        : " Bypass exceptions are unknown."}
     </p>
   );
 }
@@ -93,7 +128,7 @@ export function SetupGate({
           </button>
         )}
         {status?.repositoryDeferred && <RepositoryDeferredNotice />}
-        <RepositoryProtectionNotice protection={status?.repositoryProtection} />
+        <RepositoryProtectionNotice api={api} setup={status} />
         {error && (
           <>
             <p role="alert">{error}</p>

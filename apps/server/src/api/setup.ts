@@ -112,6 +112,8 @@ async function protectionSummary(
           typeof result.pullRequestRequired === "boolean" ? result.pullRequestRequired : null,
         forcePushBlocked:
           typeof result.forcePushBlocked === "boolean" ? result.forcePushBlocked : null,
+        bypassVisibility:
+          result.bypassVisibility === "exceptions_visible" ? "exceptions_visible" : "unknown",
       };
     }
     if (
@@ -127,8 +129,39 @@ async function protectionSummary(
   return { status: "unknown", reason: "host_unavailable" };
 }
 
+function setupRepository(project: { settings: { repo?: unknown; baseBranch?: unknown } }) {
+  const result = RepositoryBody.safeParse({
+    repo: project.settings.repo,
+    baseBranch: project.settings.baseBranch,
+  });
+  return result.success && Object.values(result.data).every((value) => checkSecrets(value).ok)
+    ? result.data
+    : null;
+}
+
 export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options: SetupOptions) {
-  app.get("/api/setup/status", async (c) => {
+  // This mount has a single configured host credential. Every caller still
+  // passes project membership before it can join any repository lookup.
+  const protectionFlights = new Map<string, Promise<BranchProtectionStatus>>();
+  app.get("/api/projects/:projectId/setup/repository-protection", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const projectId = c.req.param("projectId");
+    const personId = c.get("personId");
+    const repository = setupRepository(engine.requireMember(projectId, personId));
+    if (repository === null) throw notFound("The setup repository");
+    const { repo } = repository;
+    let flight = protectionFlights.get(repo);
+    if (flight === undefined) {
+      flight = protectionSummary(options, repo).finally(() => protectionFlights.delete(repo));
+      protectionFlights.set(repo, flight);
+    }
+    const protection = await flight;
+    const updated = setupRepository(engine.requireMember(projectId, personId));
+    if (updated?.repo !== repo) throw notFound("The setup repository");
+    return c.json({ repo, protection });
+  });
+
+  app.get("/api/setup/status", (c) => {
     c.header("Cache-Control", "no-store");
     const personId = c.get("personId");
     const projectId = c.req.query("projectId");
@@ -145,14 +178,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       checkSecrets(owner.displayName).ok
         ? owner.displayName
         : "";
-    const repository = RepositoryBody.safeParse({
-      repo: project.settings.repo,
-      baseBranch: project.settings.baseBranch,
-    });
-    const repo =
-      repository.success && Object.values(repository.data).every((value) => checkSecrets(value).ok)
-        ? repository.data
-        : null;
+    const repo = setupRepository(project);
     const repositoryDeferred = options.branchHead === undefined;
     const providers = credentialSummary(options);
     const models = engine.assignments.list(project.id);
@@ -182,9 +208,7 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
       nextStep: STEPS.find((step) => !steps[step]) ?? null,
       owner: { displayName },
       repository: repo,
-      ...(repo === null
-        ? {}
-        : { repositoryProtection: await protectionSummary(options, repo.repo) }),
+      repositoryProtectionAvailable: repo !== null && options.defaultBranchProtection !== undefined,
       repositoryDeferred,
       providers,
       chatReady,

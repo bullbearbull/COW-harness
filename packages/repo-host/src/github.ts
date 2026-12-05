@@ -411,14 +411,30 @@ export class GitHubRepoHost implements RepoHost {
       if (!rulesResponse.ok) return unknown(rulesResponse);
       if (/rel="next"/u.test(rulesResponse.headers.get("link") ?? ""))
         return { status: "unknown", reason: "incomplete" };
-      const rules = list(await tryJson(rulesResponse)).map((entry) => str(obj(entry).type));
+      const visibleRules = list(await tryJson(rulesResponse)).map(obj);
+      const rules = visibleRules.map((entry) => str(entry.type));
       const protectedBranch = branchData.protected || rules.length > 0;
+      // Branch endpoints often omit bypass actors. Only report affirmative
+      // evidence, never private identifiers or the absence of exceptions.
+      const visibleBypass = visibleRules.some(
+        ({ bypass_actors }) =>
+          Array.isArray(bypass_actors) &&
+          bypass_actors.some(
+            (actor: unknown) =>
+              actor !== null &&
+              typeof actor === "object" &&
+              "actor_type" in actor &&
+              typeof actor.actor_type === "string" &&
+              actor.actor_type.length > 0,
+          ),
+      );
       // A protected branch can also have classic rules that this credential
       // cannot inspect. An unobserved individual rule is not proof of absence.
       return {
         status: protectedBranch ? "protected" : "unprotected",
         pullRequestRequired: rules.includes("pull_request") || (protectedBranch ? null : false),
         forcePushBlocked: rules.includes("non_fast_forward") || (protectedBranch ? null : false),
+        bypassVisibility: visibleBypass ? "exceptions_visible" : "unknown",
       };
     } catch {
       return { status: "unknown", reason: "host_unavailable" };

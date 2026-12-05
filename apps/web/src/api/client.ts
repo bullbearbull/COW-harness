@@ -27,7 +27,7 @@ import type {
   ModelGroup,
   ProviderAccount,
 } from "./models";
-import type { RepositorySettings, SetupStatus } from "./setup";
+import type { RepositoryProtection, RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
 import type { RoleBudgetView, UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
 
@@ -97,6 +97,12 @@ export class ApiClient {
       undefined,
       signal,
     );
+  }
+
+  repositoryProtection(
+    signal?: AbortSignal,
+  ): Promise<{ repo: string; protection: RepositoryProtection }> {
+    return this.request(this.projectEndpoint("/setup/repository-protection"), undefined, signal);
   }
 
   saveOwnerName(displayName: string): Promise<{ displayName: string }> {

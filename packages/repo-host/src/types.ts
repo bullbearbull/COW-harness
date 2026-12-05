@@ -88,6 +88,8 @@ export type BranchProtectionStatus =
       /** Null means existing read permissions cannot attest that particular rule. */
       pullRequestRequired: boolean | null;
       forcePushBlocked: boolean | null;
+      /** Positive evidence only; missing lists cannot disprove bypass exceptions. */
+      bypassVisibility: "exceptions_visible" | "unknown";
     }
   | {
       status: "unknown";

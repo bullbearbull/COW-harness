@@ -3,10 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { AssignmentRow, CatalogModel } from "../src/api/models";
-import { SETUP_STEPS, type SetupStatus } from "../src/api/setup";
+import { type RepositoryProtection, SETUP_STEPS, type SetupStatus } from "../src/api/setup";
 import { COMPLETE_SETUP, PROJECT } from "./fixtures";
 
 const PROJECT_API = `/api/projects/${PROJECT}`;
+const PROTECTION_API = `${PROJECT_API}/setup/repository-protection`;
 const STATUS_API = `/api/setup/status?projectId=${PROJECT}`;
 const MODELS: CatalogModel[] = [
   { name: "Example", effort: false, provider: "demo", modelId: "one" },
@@ -23,7 +24,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function fake(setup: SetupStatus) {
+function fake(setup: SetupStatus, protection?: () => Promise<RepositoryProtection>) {
   let data = structuredClone(setup);
   const targets: AssignmentRow["target"][] = ["coordinator", "orchestrator"];
   if (setup.exploreRoleConfigured) targets.push("explore");
@@ -54,6 +55,8 @@ function fake(setup: SetupStatus) {
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input);
     if (path === STATUS_API) return Response.json(data);
+    if (path === PROTECTION_API && protection && data.repository)
+      return Response.json({ repo: data.repository.repo, protection: await protection() });
     if (path === `${PROJECT_API}/setup/owner`) {
       const owner = JSON.parse(String(init?.body)) as SetupStatus["owner"];
       update({ owner: true }, { owner });
@@ -447,20 +450,48 @@ it("saves an Explore model assignment and clears the missing-model advisory", as
 
 it.each([
   [
-    { status: "protected", pullRequestRequired: true, forcePushBlocked: true },
-    /Protected\. Pull requests are required\. Force pushes are blocked\./,
+    {
+      status: "protected",
+      pullRequestRequired: true,
+      forcePushBlocked: true,
+      bypassVisibility: "exceptions_visible",
+    },
+    /Protection reported\. A pull request rule is visible\. A force-push restriction is visible\. Bypass exceptions are visible\./,
   ],
   [
-    { status: "unprotected", pullRequestRequired: false, forcePushBlocked: false },
-    /Not protected\./,
+    {
+      status: "unprotected",
+      pullRequestRequired: false,
+      forcePushBlocked: false,
+      bypassVisibility: "unknown",
+    },
+    /No protection reported\. Bypass exceptions are unknown\./,
   ],
-  [{ status: "unknown", reason: "access_unavailable" }, /Could not verify \(access_unavailable\)/],
+  [
+    { status: "unknown", reason: "access_unavailable" },
+    /Could not verify\. Bypass exceptions are unknown\./,
+  ],
 ] as const)(
-  "shows default branch protection in the completed workspace without blocking setup (%j)",
+  "describes visible rules and bypass evidence without claiming enforcement (%j)",
   async (repositoryProtection, expected) => {
-    const mock = fake({ ...COMPLETE_SETUP, repositoryProtection });
+    const mock = fake(
+      { ...COMPLETE_SETUP, repositoryProtectionAvailable: true },
+      async () => repositoryProtection,
+    );
     render(<App fetchImpl={mock.fetchImpl} />);
-    expect(await screen.findByText(expected)).toBeTruthy();
+    const notice = await screen.findByText(expected);
+    expect(notice.textContent).toMatch(/Default branch visible rules/);
+    expect(notice.textContent).not.toMatch(/required|are blocked|not protected/i);
     expect(screen.queryByText("First-run setup")).toBeNull();
   },
 );
+
+it("opens the ready workspace while optional protection metadata remains unresolved", async () => {
+  const lookup = vi.fn(() => new Promise<RepositoryProtection>(() => {}));
+  const mock = fake({ ...COMPLETE_SETUP, repositoryProtectionAvailable: true }, lookup);
+  render(<App fetchImpl={mock.fetchImpl} />);
+  expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+  expect(lookup).toHaveBeenCalledOnce();
+  expect(screen.queryByText(/Default branch visible rules/)).toBeNull();
+  expect(screen.queryByText("First-run setup")).toBeNull();
+});

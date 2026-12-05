@@ -256,7 +256,7 @@ function Workspace({
         </button>
       </header>
       {setup?.repositoryDeferred && <RepositoryDeferredNotice />}
-      <RepositoryProtectionNotice protection={setup?.repositoryProtection} />
+      <RepositoryProtectionNotice api={api} setup={setup} />
       {(!chatReady.coordinator || !chatReady.orchestrator) && (
         <p role="note" lang="ko">
           모델이 준비되지 않은 채팅은 사용할 수 없습니다.{" "}

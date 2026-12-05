@@ -12,16 +12,7 @@ export interface SetupStatus {
   owner: { displayName: string };
   repository: RepositorySettings | null;
   repositoryDeferred: boolean;
-  repositoryProtection?:
-    | {
-        status: "protected" | "unprotected";
-        pullRequestRequired: boolean | null;
-        forcePushBlocked: boolean | null;
-      }
-    | {
-        status: "unknown";
-        reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
-      };
+  repositoryProtectionAvailable?: boolean;
   chatReady?: { coordinator: boolean; orchestrator: boolean };
   workerRoleConfigured: boolean;
   workerWrites?: { state: string; detail: string };
@@ -34,3 +25,15 @@ export interface SetupStatus {
     plan?: { id: string; termsURL: string; enabled: boolean };
   }[];
 }
+
+export type RepositoryProtection =
+  | {
+      status: "protected" | "unprotected";
+      pullRequestRequired: boolean | null;
+      forcePushBlocked: boolean | null;
+      bypassVisibility: "exceptions_visible" | "unknown";
+    }
+  | {
+      status: "unknown";
+      reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
+    };

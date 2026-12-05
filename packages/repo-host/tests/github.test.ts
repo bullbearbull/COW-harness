@@ -790,6 +790,7 @@ describe("default branch protection read", () => {
       status: "protected",
       pullRequestRequired: true,
       forcePushBlocked: true,
+      bypassVisibility: "unknown",
     });
     expect(fetch.mock.calls.map(([url, options]) => [url, options?.method, options?.body])).toEqual(
       [
@@ -802,8 +803,24 @@ describe("default branch protection read", () => {
   });
 
   it.each([
-    [true, { status: "protected", pullRequestRequired: null, forcePushBlocked: null }],
-    [false, { status: "unprotected", pullRequestRequired: false, forcePushBlocked: false }],
+    [
+      true,
+      {
+        status: "protected",
+        pullRequestRequired: null,
+        forcePushBlocked: null,
+        bypassVisibility: "unknown",
+      },
+    ],
+    [
+      false,
+      {
+        status: "unprotected",
+        pullRequestRequired: false,
+        forcePushBlocked: false,
+        bypassVisibility: "unknown",
+      },
+    ],
   ])(
     "distinguishes a classic protection flag (%s) from missing rule details",
     async (flag, expected) => {
@@ -815,6 +832,35 @@ describe("default branch protection read", () => {
       await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual(expected);
     },
   );
+
+  it("summarizes explicitly visible bypass evidence without disclosing actors", async () => {
+    const { adapter, fetch } = host(
+      json({ default_branch: "main" }),
+      json({ name: "main", protected: true }),
+      json([
+        {
+          type: "pull_request",
+          bypass_actors: [
+            {
+              actor_id: 123456,
+              actor_type: "Team",
+              bypass_mode: "always",
+              actor_name: "private-team",
+            },
+          ],
+        },
+      ]),
+    );
+    const summary = await adapter.defaultBranchProtection(REPO);
+    expect(summary).toEqual({
+      status: "protected",
+      pullRequestRequired: true,
+      forcePushBlocked: null,
+      bypassVisibility: "exceptions_visible",
+    });
+    expect(JSON.stringify(summary)).not.toMatch(/private-team|123456/);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
 
   it.each([403, 404])(
     "returns a fixed unknown reason for HTTP %i without exposing the body",
