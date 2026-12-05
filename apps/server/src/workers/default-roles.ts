@@ -1,14 +1,46 @@
 import type { Engine } from "../engine.js";
 import { ActorHandleConflict } from "../tools/errors.js";
 
-/** Seed the native read-only role without overwriting saved operator settings. */
+/** Seed native roles without overwriting saved operator settings. */
 export function registerDefaultWorkerRoles(
   engine: Pick<Engine, "addWorker" | "board">,
   coordinatorStartupModel: string | undefined,
   warn: (message: string) => void,
+  writeConfigured = false,
 ): void {
-  if (engine.board.getWorkerByRole("explore") !== undefined) return;
   const model = coordinatorStartupModel;
+  if (writeConfigured && model?.trim() && engine.board.getWorkerByRole("worker") === undefined) {
+    try {
+      engine.addWorker({
+        id: "worker",
+        displayName: "Worker",
+        defaultModel: model,
+        fallbackModels: [],
+        tools: [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "delete_file",
+          "list_dir",
+          "search_code",
+          "git_status",
+          "git_diff",
+          "git_log",
+          "git_commit",
+          "run_command",
+        ],
+        writesBranch: true,
+        limits: { maxRunMinutes: 30, maxSteps: 80, maxConcurrent: 2 },
+        effort: { allowed: ["low", "medium", "high"], default: "medium" },
+        rules:
+          "Work only in the assigned issue workspace. Commit approved changes. Never publish, push, or open a pull request.",
+      });
+    } catch (error) {
+      if (!(error instanceof ActorHandleConflict)) throw error;
+      warn("The default write Worker role was not registered: its handle is already in use.");
+    }
+  }
+  if (engine.board.getWorkerByRole("explore") !== undefined) return;
   if (!model?.trim()) {
     warn(
       "The default explore role was not registered: no Coordinator startup model is configured.",
