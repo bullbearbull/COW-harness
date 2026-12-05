@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { ApiClient } from "../src/api/client";
 import type {
   AssignmentChangeRecord,
   AssignmentRow,
@@ -12,6 +13,7 @@ import type {
   ProviderAccount,
   ProviderAdapterSummary,
 } from "../src/api/models";
+import { ModelsPanel } from "../src/components/models/ModelsPanel";
 import { COMPLETE_SETUP, chatEvent, eventId, PROJECT, streamEntry, TS } from "./fixtures";
 
 const ACTOR = "act_01JF3Q2A4B5C6D7E8F9G0H1J2K";
@@ -385,6 +387,79 @@ afterEach(() => {
 });
 
 describe("models", () => {
+  it.each([
+    ["/provider-accounts", "Provider accounts", "Groups"],
+    ["/model-groups", "Groups", "Provider accounts"],
+  ])("isolates %s read failures and retries only that section", async (endpoint, label, other) => {
+    const server = fakeServer();
+    const original = server.fetchImpl.getMockImplementation();
+    if (!original) throw new Error("Missing fixture lookup");
+    let first = true;
+    server.fetchImpl.mockImplementation(async (input, init) => {
+      if (String(input) === `${API}${endpoint}` && first) {
+        first = false;
+        return new Response(null, { status: 503 });
+      }
+      return original(input, init);
+    });
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await openModels();
+
+    const failed = await screen.findByRole("region", { name: label });
+    expect(within(failed).getByRole("alert").textContent).toContain(`${label} could not be loaded`);
+    expect(await screen.findByRole("heading", { name: other })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Unavailable models" })).toBeTruthy();
+    const unaffected = [
+      "/models",
+      "/model-assignments",
+      endpoint === "/model-groups" ? "/provider-accounts" : "/model-groups",
+    ];
+    for (const path of unaffected) expect(reads(server.fetchImpl, path)).toHaveLength(1);
+    await user.click(within(failed).getByRole("button", { name: `Retry ${label.toLowerCase()}` }));
+    expect(await screen.findByRole("heading", { name: label })).toBeTruthy();
+    expect(reads(server.fetchImpl, endpoint)).toHaveLength(2);
+    for (const path of unaffected) expect(reads(server.fetchImpl, path)).toHaveLength(1);
+  });
+
+  it("does not let older section responses replace data after a newer connection read", async () => {
+    const older = fakeServer();
+    const newer = fakeServer();
+    const original = older.fetchImpl.getMockImplementation();
+    if (!original) throw new Error("Missing fixture lookup");
+    let release: (response: Response) => void = () => {};
+    const delayed = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    older.fetchImpl.mockImplementation(async (input, init) =>
+      String(input) === `${API}/provider-accounts` ? delayed : original(input, init),
+    );
+    const connection = { baseUrl: "", token: "example", projectId: PROJECT };
+    const oldApi = new ApiClient(connection, older.fetchImpl);
+    const newApi = new ApiClient(connection, newer.fetchImpl);
+    const usage = new Map();
+    const { rerender } = render(<ModelsPanel api={oldApi} revision={0} usage={usage} />);
+    await waitFor(() => expect(reads(older.fetchImpl, "/provider-accounts")).toHaveLength(1));
+
+    rerender(<ModelsPanel api={newApi} revision={0} usage={usage} />);
+    await screen.findByRole("rowheader", { name: "example.test" });
+    await act(async () =>
+      release(
+        Response.json({
+          accounts: [
+            {
+              provider: "stale.example.test",
+              balanceSource: "counted",
+              lastBalance: null,
+              checkedAt: null,
+            },
+          ],
+        }),
+      ),
+    );
+    expect(screen.getByRole("rowheader", { name: "example.test" })).toBeTruthy();
+    expect(screen.queryByText("stale.example.test")).toBeNull();
+  });
+
   it("shows known use, the threshold and unknown role budget amounts", async () => {
     const server = fakeServer();
     server.showRoleBudgets();
