@@ -1271,8 +1271,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
               board.linkRemovedAfter(issue, link.url, startedAfter)
             )
               continue;
-            applyLinkedPullStatus(board, deps.repo, issue, link, status, change);
-            applied.push(issue.id);
+            if (applyLinkedPullStatus(board, deps.repo, issue, link, status, change))
+              applied.push(issue.id);
           }
         });
         for (const issueId of applied) observation.applied(issueId);

@@ -1527,7 +1527,7 @@ export class Board extends BoardData {
     issue: IssueRow,
     repo: string,
     cursor: number,
-    pulls: readonly IssuePullRow[],
+    pulls: readonly { pull: IssuePullRow; link: LinkRow }[],
   ): boolean {
     return (
       this.#db
@@ -1537,17 +1537,27 @@ export class Board extends BoardData {
           and(
             eq(t.event.projectId, issue.projectId),
             gt(t.event.seq, cursor),
-            eq(t.event.type, "issue.pull_linked"),
             sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
-            sql`json_extract(${t.event.payload}, '$.repo') = ${repo}`,
-            sql`EXISTS (
-              SELECT 1 FROM json_each(${JSON.stringify(
-                pulls.map((pull) => [pull.pr, pull.state, pull.headSha]),
-              )}) AS current_pull
-              WHERE json_extract(current_pull.value, '$[0]') = json_extract(${t.event.payload}, '$.pr')
-                AND (json_extract(current_pull.value, '$[1]') != json_extract(${t.event.payload}, '$.state')
-                  OR json_extract(current_pull.value, '$[2]') != json_extract(${t.event.payload}, '$.headSha'))
-            )`,
+            or(
+              and(
+                eq(t.event.type, "issue.pull_linked"),
+                sql`json_extract(${t.event.payload}, '$.repo') = ${repo}`,
+                sql`EXISTS (
+                  SELECT 1 FROM json_each(${JSON.stringify(
+                    pulls.map(({ pull }) => [pull.pr, pull.state, pull.headSha]),
+                  )}) AS current_pull
+                  WHERE json_extract(current_pull.value, '$[0]') = json_extract(${t.event.payload}, '$.pr')
+                    AND (json_extract(current_pull.value, '$[1]') != json_extract(${t.event.payload}, '$.state')
+                      OR json_extract(current_pull.value, '$[2]') != json_extract(${t.event.payload}, '$.headSha'))
+                )`,
+              ),
+              and(
+                eq(t.event.type, "link.state_updated"),
+                sql`json_extract(${t.event.payload}, '$.linkId') IN (
+                  SELECT value FROM json_each(${JSON.stringify(pulls.map(({ link }) => link.id))})
+                )`,
+              ),
+            ),
           ),
         )
         .get() !== undefined

@@ -552,6 +552,7 @@ it("excludes a forged legacy check from the issue link view and accepts real leg
   expect(managed(f, issue.id, 1).externalState?.checkedAt).toBe(checkedAt);
   const initial = (await (await f.view(issue.id)).json()) as { links: { externalState: object }[] };
   expect(initial.links[0]?.externalState).not.toHaveProperty("checkedAt");
+  expect(initial.links[0]).not.toHaveProperty("checkedAt");
 
   vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(f.merged(issue, 1));
   expect((await f.request(issue.id)).status).toBe(200);
@@ -584,4 +585,145 @@ it("excludes a forged legacy check from the issue link view and accepts real leg
       { refreshable: true, checkedAt, externalState: { checkedAt } },
     ],
   });
+});
+
+it.each([false, true])(
+  "orders refresh fencing by the individual identity read (agent starts after PR 2: %s)",
+  async (agentAfterSecondRead) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    f.link(issue, 1, "contributes");
+    f.link(issue, 2, "closes");
+    const first = deferred<ReturnType<typeof f.merged>>();
+    const second = deferred<ReturnType<typeof f.merged>>();
+    const agentResult = deferred<ReturnType<typeof f.merged>>();
+    const identity = vi
+      .spyOn(f.host, "pullRequestIdentity")
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const full = vi
+      .spyOn(f.host, "pullRequestStatus")
+      .mockImplementation(() => agentResult.promise);
+    const linkArgs = { repo: REPO, pr: 2, issueId: issue.id, relation: "closes" };
+
+    const refreshing = f.request(issue.id);
+    await vi.waitFor(() => expect(identity).toHaveBeenCalledExactlyOnceWith(REPO, 1));
+    const advanceToSecond = async () => {
+      first.resolve({ ...f.merged(issue, 1), state: "closed" });
+      await vi.waitFor(() => expect(identity).toHaveBeenNthCalledWith(2, REPO, 2));
+    };
+    if (agentAfterSecondRead) await advanceToSecond();
+    const agent = agentAfterSecondRead
+      ? ok(f, call, "pr_link_issue", linkArgs)
+      : fails(f, call, "pr_link_issue", linkArgs);
+    await vi.waitFor(() => expect(full).toHaveBeenCalledExactlyOnceWith(REPO, 2));
+    if (!agentAfterSecondRead) await advanceToSecond();
+
+    second.resolve({ ...f.merged(issue, 2), state: "closed" });
+    expect((await refreshing).status).toBe(200);
+    expect(managed(f, issue.id, 2).externalState?.state).toBe("closed");
+    agentResult.resolve({ ...f.merged(issue, 2), state: "open" });
+    if (agentAfterSecondRead) {
+      expect(await agent).toMatchObject({ state: "open" });
+      expect(managed(f, issue.id, 2).externalState?.state).toBe("open");
+    } else {
+      expect(await agent).toMatchObject({ code: "conflict" });
+      expect(managed(f, issue.id, 2).externalState?.state).toBe("closed");
+    }
+  },
+);
+
+it("accepts a PR 2 status write while only PR 1 is being read and then verifies PR 2", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "contributes");
+  f.link(issue, 2, "closes", "closed");
+  const first = deferred<ReturnType<typeof f.merged>>();
+  const identity = vi
+    .spyOn(f.host, "pullRequestIdentity")
+    .mockImplementationOnce(() => first.promise)
+    .mockResolvedValueOnce(f.merged(issue, 2));
+  vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue({
+    ...f.merged(issue, 2),
+    state: "open",
+    headSha: "b".repeat(40),
+  });
+
+  const refreshing = f.request(issue.id);
+  await vi.waitFor(() => expect(identity).toHaveBeenCalledExactlyOnceWith(REPO, 1));
+  await ok(f, call, "pr_status", { repo: REPO, pr: 2 });
+  expect(managed(f, issue.id, 2).externalState?.state).toBe("open");
+  first.resolve({ ...f.merged(issue, 1), state: "closed" });
+  expect((await refreshing).status).toBe(200);
+  expect(identity).toHaveBeenNthCalledWith(2, REPO, 2);
+  expect(managed(f, issue.id, 2).externalState?.state).toBe("merged");
+  expect(f.board.getStatus(f.projectId, f.board.getIssue(issue.id)?.statusId ?? "")?.type).toBe(
+    "completed",
+  );
+});
+
+it("does not supersede a waiting refresh when a newer pr_status does not write", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "closes");
+  const held = deferred<ReturnType<typeof f.merged>>();
+  const identity = vi
+    .spyOn(f.host, "pullRequestIdentity")
+    .mockImplementationOnce(() => held.promise);
+  vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue({
+    ...f.merged(issue, 1),
+    headSha: "a".repeat(40),
+    state: "open",
+  });
+  const refresh = f.request(issue.id);
+  await vi.waitFor(() => expect(identity).toHaveBeenCalledExactlyOnceWith(REPO, 1));
+  const before = managed(f, issue.id, 1);
+  await ok(f, call, "pr_status", { repo: REPO, pr: 1 });
+  expect(managed(f, issue.id, 1)).toEqual(before);
+  held.resolve(f.merged(issue, 1));
+  expect((await refresh).status).toBe(200);
+  expect(managed(f, issue.id, 1).externalState?.state).toBe("merged");
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(identity).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks after a managed link PATCH and restore but not after an unrelated link edit", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  f.link(issue, 1, "contributes");
+  const unrelated = f.board.upsertLink(
+    issue.id,
+    { kind: "url", relation: "links", url: "https://example.test/reference" },
+    f.meta,
+  );
+  const identity = vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue({
+    ...f.merged(issue, 1),
+    headSha: "a".repeat(40),
+    state: "open",
+  });
+  const patch = (linkId: string, externalState: object) =>
+    f.api.request(`/api/links/${linkId}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${OWNER}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ externalState }),
+    });
+  expect((await f.request(issue.id)).status).toBe(200);
+  const link = managed(f, issue.id, 1);
+  expect((await patch(unrelated.id, { state: "closed" })).status).toBe(200);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(identity).toHaveBeenCalledTimes(1);
+
+  expect(
+    (await patch(link.id, { ...link.externalState, state: "closed", headSha: "b".repeat(40) }))
+      .status,
+  ).toBe(200);
+  expect((await patch(link.id, { ...link.externalState })).status).toBe(200);
+  expect(managed(f, issue.id, 1).externalState).toEqual(link.externalState);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(identity).toHaveBeenCalledTimes(2);
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(identity).toHaveBeenCalledTimes(2);
 });
