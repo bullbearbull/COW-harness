@@ -97,7 +97,7 @@ async function seedRepo(root: string, repo: string) {
   return start;
 }
 
-async function prepare(fixture: Awaited<ReturnType<typeof setup>>) {
+async function prepare(fixture: { root: string; client: RunnerClient }) {
   const { path: repo } = await fixture.client.ensureRepo(issueId, "sha1");
   const start = await seedRepo(fixture.root, repo);
   const prepared = await fixture.client.prepare({ issueId, sessionId, branch, start });
@@ -246,6 +246,7 @@ describe("runner configuration", () => {
       ok: true,
       readOnlyDetachedHead: true,
       workspaceGenerations: true,
+      sessionOwnership: process.platform === "linux",
     });
     await close(server);
     expect(process.listeners("SIGTERM").filter((listener) => !before.has(listener))).toHaveLength(
@@ -280,6 +281,7 @@ describe("runner HTTP service", () => {
       ok: true,
       workspaceGenerations: true,
       readOnlyDetachedHead: true,
+      sessionOwnership: process.platform === "linux",
     });
     for (const authorization of [undefined, `Bearer ${randomToken()}`]) {
       const response = await fetch(`${baseUrl}/v1/repos/ensure`, {
@@ -1827,3 +1829,130 @@ it("returns a typed search timeout while the workspace read is still pending", a
   requireWorktree.mockImplementation(actualRequire);
   await expect(requestSearch("Initial")).resolves.toMatchObject({ status: 200 });
 });
+
+it.runIf(process.platform === "linux")(
+  "rejects a different preparation owner and recovers cancellation evidence after a lost response and restart",
+  async () => {
+    const { root } = await temp();
+    const token = randomToken();
+    const start = async () => {
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const baseUrl = await opened(server);
+      return { root, server, baseUrl, client: new RunnerClient({ baseUrl, token }) };
+    };
+    const first = await start();
+    const { generation, start: head } = await prepare(first);
+    const scope = { issueId, sessionId, generation };
+    const wrongSession = { ...scope, sessionId: "ses_Other" };
+    const wrongGeneration = { ...scope, generation: "87654321-4321-4321-8765-876543218765" };
+    for (const wrong of [wrongSession, wrongGeneration]) {
+      await expect(first.client.cancelPreparation(wrong)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(first.client.terminationStatus(wrong)).resolves.toEqual({ state: "unknown" });
+      await expect(first.client.status(issueId)).resolves.toMatchObject({ generation, head });
+    }
+    await expect(first.client.preparationStatus(scope)).resolves.toEqual({ state: "present" });
+    await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
+    const dropResponse: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      await response.body?.cancel();
+      if (!response.ok) throw new Error("The fixture request failed before losing its response.");
+      throw new Error("Fixture lost the successful response.");
+    };
+    const disconnected = new RunnerClient({ baseUrl: first.baseUrl, token, fetch: dropResponse });
+    await expect(disconnected.cancelPreparation(scope)).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+    await expect(first.client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
+    await close(first.server);
+    const restarted = await start();
+    await expect(restarted.client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
+    await expect(restarted.client.cancelPreparation(scope)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "confirms termination separately from a lost stop reply, including after restart",
+  async () => {
+    const { root } = await temp();
+    const token = randomToken();
+    const start = async () => {
+      const server = startRunner({
+        root,
+        token,
+        host: "127.0.0.1",
+        port: 0,
+        commandPath: path.dirname(process.execPath),
+      });
+      const baseUrl = await opened(server);
+      return { root, server, baseUrl, client: new RunnerClient({ baseUrl, token }) };
+    };
+    const first = await start();
+    const { generation } = await prepare(first);
+    const scope = { issueId, sessionId, generation };
+    const command = settle(
+      first.client.call({
+        issueId,
+        sessionId,
+        tool: "run_command",
+        input: { argv: ["node", "-e", "setInterval(() => {}, 1000)"], timeoutMs: 4000 },
+        allow: [{ program: "node" }],
+      }),
+    );
+    try {
+      await vi.waitFor(async () => {
+        await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "live" });
+      });
+      await expect(first.client.cancelPreparation(scope)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      const disconnected = new RunnerClient({
+        baseUrl: first.baseUrl,
+        token,
+        fetch: async (input, init) => {
+          const response = await fetch(input, init);
+          expect(response.ok).toBe(true);
+          await response.body?.cancel();
+          throw new Error("Fixture lost the successful stop response.");
+        },
+      });
+      await expect(disconnected.stopAll(sessionId, issueId)).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+      await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
+    } finally {
+      await first.client.stopAll(sessionId, issueId).catch(() => {});
+      await command;
+      await close(first.server);
+    }
+    const restarted = await start();
+    await expect(restarted.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "cancels only the owner of a pending generation with no worktree",
+  async () => {
+    const { root } = await temp();
+    const token = randomToken();
+    const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+    const client = new RunnerClient({ baseUrl: await opened(server), token });
+    const { path: repo } = await client.ensureRepo(issueId, "sha1");
+    const start = await seedRepo(root, repo);
+    const occupied = path.join(root, "other-checkout");
+    git(repo, "worktree", "add", "--quiet", "-b", branch, occupied, start);
+    await expect(client.prepare({ issueId, sessionId, branch, start })).rejects.toBeInstanceOf(
+      RunnerError,
+    );
+    const pending = await client.status(issueId);
+    if (!pending.worktreeMissing) throw new Error("Expected pending preparation.");
+    const scope = { issueId, sessionId, generation: pending.generation };
+    await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "present" });
+    await expect(client.cancelPreparation(scope)).resolves.toEqual({});
+    await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
+    expect(await readFile(path.join(occupied, "tracked.txt"), "utf8")).toBe("Initial content\n");
+  },
+);

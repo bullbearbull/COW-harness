@@ -964,3 +964,127 @@ it.runIf(process.platform === "linux")(
     }
   },
 );
+
+it.runIf(process.platform === "linux")(
+  "reports only an exactly scoped verified group live and never guesses unknown as gone",
+  async () => {
+    const f = await fixture();
+    const generation = "87654321-4321-4321-8765-876543218765";
+    await f.register();
+    const restored = f.tracker();
+    await expect(restored.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "live",
+    );
+    await expect(restored.terminationState(f.session, f.workspace, "old-generation")).resolves.toBe(
+      "unknown",
+    );
+    f.markUnknown();
+    await expect(restored.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+    const reloadWhileUnknown = f.tracker();
+    await expect(
+      reloadWhileUnknown.terminationState(f.session, f.workspace, generation),
+    ).resolves.toBe("unknown");
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it("does not turn a published journal result into a deadline rejection", async () => {
+  const f = await fixture();
+  let syncing = false;
+  let publicationCheck = false;
+  const journal = f.open(5_000, () => {
+    if (!syncing) return 0;
+    if (publicationCheck) return 5_001;
+    publicationCheck = true;
+    return 0;
+  });
+  try {
+    pauseDirectorySync.wait = async () => {
+      syncing = true;
+    };
+    const intent = await journal.begin(f.session, f.workspace, null, () => "gone");
+    expect(publicationCheck).toBe(true);
+    expect(intent).toEqual(expect.any(String));
+    expect(journal.recoveredIntents()).toEqual([expect.objectContaining({ id: intent })]);
+    expect(journal.health()).toBeUndefined();
+  } finally {
+    pauseDirectorySync.wait = undefined;
+  }
+});
+
+it.runIf(process.platform === "linux")(
+  "restores the failed-start mutation fence after a timeout between rename and directory sync",
+  async () => {
+    const f = await fixture();
+    let clock = 0;
+    const journal = f.open(5_000, () => clock);
+    const tracker = f.withJournal(journal);
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    const entered = latch();
+    const release = latch();
+    pauseDirectorySync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const registration = tracker.track(f.session, 1297023, null, intent);
+    if (registration === undefined) throw new Error("Missing fixture registration.");
+    void registration.saved.catch(() => {});
+    let restarted: ProcessTracker;
+    try {
+      await waitForSync(entered.promise, registration.saved);
+      clock = 5_001;
+      await vi.advanceTimersByTimeAsync(clock);
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "timeout" } });
+      const renamed = JSON.parse(await readFile(f.journal, "utf8"));
+      expect(renamed.intents).toBeUndefined();
+      expect(renamed.entries).toEqual([expect.objectContaining({ registrationPending: true })]);
+      restarted = f.tracker();
+      await restarted.ready;
+      expect(() => restarted.commandAdmission(f.session, f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+    } finally {
+      vi.useRealTimers();
+      pauseDirectorySync.wait = undefined;
+      release.resolve();
+      await journal.afterWritesDrain(async () => {});
+    }
+    const token = "fixture-runner-restart-token";
+    const server = createServer(
+      createRunnerHandler({
+        workspaces: new Workspaces({ root: f.root }),
+        tracker: restarted,
+        token,
+      }),
+    );
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("Missing fixture port.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      for (const mutation of [
+        client.reset("iss_fixture", "1".repeat(40)),
+        client.discard("iss_fixture"),
+      ])
+        await expect(mutation).rejects.toMatchObject({ error: { code: "conflict" } });
+      f.vanished();
+      await expect(restarted.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(() => restarted.commandAdmission(f.session, f.workspace)).not.toThrow();
+      expect(f.deliver).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
+);

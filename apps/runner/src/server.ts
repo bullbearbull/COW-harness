@@ -15,7 +15,15 @@ import {
   withinSearchDeadline,
   writeFile,
 } from "./files.js";
-import { GUARDED_PREPARE, GUARDED_REMOVE, isRunnerSessionId } from "./generation.js";
+import {
+  CANCEL_PREPARATION,
+  GUARDED_PREPARE,
+  GUARDED_REMOVE,
+  isRunnerSessionId,
+  PREPARATION_STATUS,
+  TERMINATION_STATUS,
+  validateGeneration,
+} from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
 import type { ProcessTracker } from "./processes.js";
 import { validateSha, type Workspaces } from "./workspaces.js";
@@ -62,6 +70,9 @@ const paths = new Set([
   "/v1/workspaces/commits",
   "/v1/workspaces/remove",
   GUARDED_REMOVE,
+  CANCEL_PREPARATION,
+  PREPARATION_STATUS,
+  TERMINATION_STATUS,
   "/v1/sessions/stop",
 ]);
 
@@ -368,6 +379,34 @@ export function createRunnerHandler({
       }
       case "/v1/workspaces/status":
         return queue(issueId, () => workspaces.statusWithGeneration(issueId));
+      case CANCEL_PREPARATION:
+      case PREPARATION_STATUS:
+      case TERMINATION_STATUS: {
+        const session = sessionId(data.sessionId);
+        const generation = requiredString(data.generation);
+        validateGeneration(generation);
+        const scope = { issueId, sessionId: session, generation };
+        return queue(issueId, async () => {
+          if (path === PREPARATION_STATUS) {
+            return { state: await workspaces.preparationState(scope) };
+          }
+          if (path === TERMINATION_STATUS) {
+            if ((await workspaces.preparationState(scope)) !== "present")
+              return { state: "unknown" };
+            return { state: await tracker.terminationState(session, work, generation) };
+          }
+          requireNotRemoving(issueId);
+          // Validate before touching commands, directories or journal state.
+          await workspaces.requirePreparationOwner(scope);
+          if ((await tracker.terminationState(session, work, generation)) !== "gone") {
+            throw new RunnerError("conflict", "The preparation's commands may still be running.");
+          }
+          await tracker.requireIdleWorkspaceForCancellation(work);
+          await workspaces.remove(issueId, generation, session);
+          // Deliberately NOT a receipt of absence. Use PREPARATION_STATUS for evidence.
+          return {};
+        });
+      }
       case "/v1/workspaces/discard":
         return queue(issueId, async () => {
           await tracker.requireReconciledWorkspace(work);
@@ -439,6 +478,7 @@ export function createRunnerHandler({
         send(res, 200, {
           ok: true,
           workspaceGenerations: true,
+          sessionOwnership: process.platform === "linux",
           readOnlyDetachedHead: true,
           processJournal: tracker.journalHealth(),
         });

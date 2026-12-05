@@ -32,6 +32,7 @@ export {
   type WriteFileInput,
   writeFile,
 } from "./files.js";
+export type { PreparationState, SessionGeneration } from "./generation.js";
 export {
   type GitCommitInput,
   type GitDiffInput,
@@ -44,6 +45,7 @@ export { startRunner } from "./main.js";
 export { resolveInside } from "./paths.js";
 export { ProcessTracker } from "./processes.js";
 export { createRunnerHandler, type RunnerHandlerOptions, type RunnerTool } from "./server.js";
+export type { IdentityState as SessionTerminationState } from "./tracked-processes.js";
 export {
   type PendingWorkspaceStatus,
   type PreparedWorktree,
