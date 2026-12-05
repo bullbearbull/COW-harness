@@ -41,7 +41,7 @@ erDiagram
 | `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 고칠 수 없다. 2절 |
 | `link` | `id`, `issue_id`, `kind`, `url`, `relation`, `external_state` | PR이면 `relation`은 `closes`, `contributes`, `links` 중 하나. `external_state`에 PR 상태와 head |
 | `document` | `id`, `project_id`, `title`, `body` | 계획, 개요 같은 문서 |
-| `thread` | `id`, `project_id`, `title`, `status`, `orchestrator_id` | 02의 스레드 상태 |
+| `thread` | `id`, `project_id`, `title`, `status`, `hidden`, `orchestrator_id` | 02의 스레드 상태. 저장된 `done`과 숨김 표시를 합쳐 API의 `hidden` 상태로 보여 준다 |
 | `decision` | `id`, `thread_id`, `issue_id`, `request`, `status`, `chosen`, `answered_by`, `answered_at`, `executed_at`, `execution` | 03의 결정 카드. `status`는 `open`, `answered`, `withdrawn` |
 | `memory` | `id`, `project_id`, `subject`, `content`, `updated_by` | 주제 하나에 문서 하나 |
 | `model_assignment` | `id`, `project_id`, `target`, `model`, `effort`, `changed_by`, `changed_at` | 모델 배정(02의 R17). `target`은 `coordinator`, `orchestrator` 또는 역할 id다. Coordinator 배정의 `effort`는 늘 비어 있다. 바꿀 때마다 이전 값과 새 값이 이벤트 기록에 남는다 |
@@ -262,11 +262,11 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 ## 7. 화면
 
 - 이슈 목록과 칸반(상태별 열). 팀과 태그로 거른다.
-- 이슈 페이지: 본문, 댓글, 세션 타임라인(활동, plan, 사용량), 링크(PR 상태와 head), 관련 결정 카드.
+- 이슈 페이지: 본문, 댓글, 세션 타임라인(활동, plan, 사용량), 링크(PR 상태와 head), 관련 결정 카드. 세션을 펼치면 사용량을 시간순으로 조회하며, 페이지를 모두 읽기 전까지 합계는 읽은 호출 기준으로 표시한다.
 - 프로젝트 채팅: 사람과 Coordinator의 대화.
 - 스레드: 체크리스트, 메시지, 결정 카드. 사람이 카드에서 바로 고른다.
 - 받은 알림: 나를 부른 댓글, 소유자 답을 기다리는 열린 결정 카드, 사람의 입력을 기다리는 `awaitingInput` 세션. 이슈가 없는 스레드 결정은 해당 스레드로 연결한다. 단순 지연·동시 실행 한도로 대기하는 세션은 표시하지 않는다.
-- 모델·사용량: 대상(Coordinator, Orchestrator, 역할)마다 배정된 모델과 effort를 보고 바꾼다. 개별, 그룹, 전체, 특정 모델을 다른 모델로 바꿀 수 있다(02의 R17). effort를 지원하지 않는 모델은 "지원 안 함"으로 보인다. 기간별 사용량과 비용, 공급자별 잔액, 오류 목록을 보여 주고, 오류마다 출처(모델 공급자, Worker 도구, 저장소 호스트, 게시판·엔진)를 붙인다.
+- 모델·사용량: 대상(Coordinator, Orchestrator, 역할)마다 배정된 모델과 effort를 보고 바꾼다. 개별, 그룹, 전체, 특정 모델을 다른 모델로 바꿀 수 있다(02의 R17). effort를 지원하지 않는 모델은 "지원 안 함"으로 보인다. 기간별 사용량과 비용, 공급자별 잔액, 오류 목록을 보여 주고, 오류마다 출처(모델 공급자, Worker 도구, 저장소 호스트, 게시판·엔진)를 붙인다. 기간별 집계는 최신 모델 호출 기록 최대 2,048건을 읽고, 초과하면 부분 결과와 기간을 줄이라는 안내를 표시한다.
 
 화면을 어떻게 배치할지(대시보드, 보기 전환)는 따로 정한다. 이 절은 화면에 들어갈 것의 목록이다.
 

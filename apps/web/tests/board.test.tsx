@@ -166,6 +166,8 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   const submissions = new Map<string, BoardComment>();
   let serial = 10;
   let issueFailure = false;
+  let usageVersion = 0;
+  let holdUsagePage: Promise<void> | undefined;
   let inboxDecision = true;
   let inboxSession = true;
   let inboxMentions = true;
@@ -309,6 +311,46 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     }
     if (path.endsWith("/sessions"))
       return withPage("sessions", path.includes(issue.id) ? [session] : []);
+    if (path === `/api/sessions/${session.id}/usage`) {
+      const current = usageVersion === 0 ? "next-usage" : `next-usage-${usageVersion}`;
+      const cursor = url.searchParams.get("cursor");
+      if (cursor !== null && cursor !== current) return new Response(null, { status: 409 });
+      if (cursor === current) {
+        await holdUsagePage;
+        return Response.json({
+          rows: [
+            {
+              id: "usage-later",
+              ts: TS,
+              model: "Review+",
+              role: "worker",
+              inputTokens: null,
+              outputTokens: null,
+              costUsd: null,
+              failed: true,
+              error: { code: "auth", message: "The provider rejected authentication." },
+            },
+          ],
+          nextCursor: null,
+        });
+      }
+      return Response.json({
+        rows: [
+          {
+            id: "usage-start",
+            ts: TS,
+            model: "Explore+",
+            role: "worker",
+            inputTokens: 9 + 5 * usageVersion,
+            outputTokens: 4,
+            costUsd: 0.2,
+            failed: false,
+            error: null,
+          },
+        ],
+        nextCursor: current,
+      });
+    }
     if (path === `/api/sessions/${session.id}/activities`)
       return withPage("activities", [firstPrompt, activity]);
     if (path === `/api/threads/${THREAD}`) {
@@ -526,6 +568,10 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     },
     editLink(state: string, head: string) {
       currentLink = { ...link, externalState: { state, head } };
+    },
+    refreshUsage(hold?: Promise<void>) {
+      usageVersion++;
+      holdUsagePage = hold;
     },
     failIssues(fail: boolean) {
       issueFailure = fail;
@@ -751,11 +797,24 @@ describe("web project board", () => {
     expect(screen.getByText(/Stored head: draft-tip/)).toBeTruthy();
     expect(screen.getByText(/Stored head: Not recorded/)).toBeTruthy();
     expect(screen.queryByRole("link", { name: "javascript:void(0)" })).toBeNull();
-    expect(await screen.findByText("Plan: Not available from the API.")).toBeTruthy();
-    expect(screen.getByText("Usage: Not available from the API.")).toBeTruthy();
+    expect(await screen.findByText("실행 계획 없음")).toBeTruthy();
+    expect(
+      server.requests().filter((path) => path.startsWith(`/api/sessions/${session.id}/usage`)),
+    ).toEqual([]);
     const sessions = screen.getByRole("region", { name: "Session timeline" });
     await user.click(within(sessions).getByText(/worker: active/));
     expect(await screen.findByText("Drafting first.")).toBeTruthy();
+    const usage = within(sessions).getByRole("region", { name: "Session model usage" });
+    expect(await within(usage).findByText(/Partial total .*9 input tokens/)).toBeTruthy();
+    await user.click(within(usage).getByRole("button", { name: "Load more session usage" }));
+    expect(await within(usage).findByText(/Session total: 2 calls.*1 errors/)).toBeTruthy();
+    expect(within(usage).getByText(/provider rejected authentication/)).toBeTruthy();
+    expect(
+      server.requests().filter((path) => path.startsWith(`/api/sessions/${session.id}/usage`)),
+    ).toEqual([
+      `/api/sessions/${session.id}/usage`,
+      `/api/sessions/${session.id}/usage?cursor=next-usage`,
+    ]);
     const prompt = within(sessions).getByText(firstPrompt.body);
     const timeline = prompt.closest("ol");
     if (timeline === null) throw new Error("Missing activity timeline.");
@@ -778,6 +837,65 @@ describe("web project board", () => {
     expect(server.fetchImpl).toHaveBeenCalledWith(
       `/api/decisions/${CARD}/answer`,
       expect.objectContaining({ method: "POST", body: '{"chosen":0}' }),
+    );
+  });
+
+  it("refreshes an activity-invalidated usage window with fresh cursors without shrinking totals", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const sessions = await screen.findByRole("region", { name: "Session timeline" });
+    await user.click(await within(sessions).findByText(/worker: active/));
+    const usage = await within(sessions).findByRole("region", { name: "Session model usage" });
+    await user.click(await within(usage).findByRole("button", { name: "Load more session usage" }));
+    expect(await within(usage).findByText(/Session total: 2 calls.*9 input tokens/)).toBeTruthy();
+
+    const refreshed = deferred();
+    server.refreshUsage(refreshed.promise);
+    await act(async () => {
+      server.emit("activity.created", { activity: { sessionId: session.id, ephemeral: false } });
+    });
+    await waitFor(() =>
+      expect(server.requests()).toContain(`/api/sessions/${session.id}/usage?cursor=next-usage-1`),
+    );
+    expect(within(usage).getByText(/Session total: 2 calls.*9 input tokens/)).toBeTruthy();
+    refreshed.resolve();
+    expect(await within(usage).findByText(/Session total: 2 calls.*14 input tokens/)).toBeTruthy();
+    expect(within(usage).getByText(/provider rejected authentication/)).toBeTruthy();
+  });
+
+  it("invalidates usage only for the model turn's matching expanded session", async () => {
+    const server = fakeBoardServer();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const sessions = await screen.findByRole("region", { name: "Session timeline" });
+    const summary = await within(sessions).findByText(/worker: active/);
+    const path = `/api/sessions/${session.id}/usage`;
+    const usageReads = () => server.requests().filter((request) => request.startsWith(path)).length;
+    await act(async () => {
+      server.emit("model.turn", { refs: { sessionId: session.id, issueId: issue.id } });
+    });
+    expect(usageReads()).toBe(0);
+
+    await user.click(summary);
+    const usage = await within(sessions).findByRole("region", { name: "Session model usage" });
+    expect(await within(usage).findByText(/9 input tokens/)).toBeTruthy();
+    const activityPath = `/api/sessions/${session.id}/activities`;
+    const activityCount = server.requests().filter((request) => request === activityPath).length;
+    await act(async () => {
+      server.emit("model.turn", { refs: { sessionId: "another-session", issueId: issue.id } });
+      server.emit("model.turn", { sessionId: session.id });
+    });
+    expect(usageReads()).toBe(1);
+
+    server.refreshUsage();
+    await act(async () => {
+      server.emit("model.turn", { refs: { sessionId: session.id, issueId: issue.id } });
+    });
+    expect(await within(usage).findByText(/14 input tokens/)).toBeTruthy();
+    expect(usageReads()).toBe(2);
+    expect(server.requests().filter((request) => request === activityPath)).toHaveLength(
+      activityCount,
     );
   });
 

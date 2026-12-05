@@ -133,7 +133,8 @@ type MergeMethod = "squash" | "merge" | "rebase";
 | --- | --- |
 | `thread_open(title, goal, citeMessageIds, constraints?)` | 새 스레드와 Orchestrator를 만든다 |
 | `thread_note(threadId, text, citeMessageIds?)` | 스레드에 메모를 보낸다 |
-| `thread_list(state?)`, `thread_read(threadId, cursor?)` | 스레드 목록과 내용을 읽는다 |
+| `thread_list(state?)`, `thread_read(threadId, cursor?)` | 스레드 목록과 내용을 읽는다. 기본 목록은 숨김 스레드를 제외한다 |
+| `thread_status(threadId, action)` | 스레드를 완료(`complete`), 숨김(`hide`), 다시 열기(`reopen`)한다. 거절 시 남은 일의 종류와 ID를 돌려준다 |
 | `chat_reply(text, outputs?)` | 사람에게 답한다 |
 | `memory_read(subject?)`, `memory_write(subject, content)` | 기억을 읽고 쓴다 |
 | `board_query(filter)` | 게시판을 읽는다(쓰기는 없다) |

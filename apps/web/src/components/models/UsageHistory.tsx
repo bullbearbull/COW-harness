@@ -14,6 +14,7 @@ function relative(days: number): UsagePeriod {
 interface Results {
   period: UsagePeriod;
   rows: HistoricalUsageRow[];
+  truncated: boolean;
   errors: UsageError[];
   cursor: string | null;
 }
@@ -54,6 +55,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
         setResults({
           period,
           rows: summary.rows,
+          truncated: summary.truncated,
           errors: errors.errors,
           cursor: errors.nextCursor,
         });
@@ -168,6 +170,11 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
           <p>
             {results.period.from} to {results.period.to} (end excluded).
           </p>
+          {results.truncated && (
+            <p role="status">
+              Partial usage totals. Narrow the date range to see a complete result.
+            </p>
+          )}
           <HistoryTable rows={results.rows} />
           <h3>Model errors</h3>
           {results.errors.length === 0 ? (

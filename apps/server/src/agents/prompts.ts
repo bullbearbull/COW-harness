@@ -49,6 +49,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   thread_note: "Send a note to a thread's Orchestrator, optionally citing the person's messages.",
   thread_list: "List the project's threads, optionally by state.",
   thread_read: "Read a thread's messages, oldest first. Pass nextCursor to read on.",
+  thread_status:
+    "Complete, hide a completed thread, or reopen a thread. A rejected transition lists unfinished work; do not bypass it.",
   chat_reply: "Reply to the person in the project chat.",
   memory_read: "Read project memory.",
   memory_write: "Write a project memory document.",

@@ -45,7 +45,21 @@ export const ThreadState = z.enum([
   "blocked",
   "review_ready",
   "done",
+  "hidden",
   "failed",
   "stopped",
 ]);
 export type ThreadState = z.infer<typeof ThreadState>;
+
+export const ThreadLifecycleAction = z.enum(["complete", "hide", "reopen"]);
+export type ThreadLifecycleAction = z.infer<typeof ThreadLifecycleAction>;
+
+export const ThreadBlocker = z.strictObject({
+  kind: z.enum(["decision", "worker_session", "wake", "merge"]),
+  id: z.string().min(1).max(128),
+});
+export type ThreadBlocker = z.infer<typeof ThreadBlocker>;
+
+export function isClosedThread(status: string): boolean {
+  return status === "done" || status === "hidden";
+}

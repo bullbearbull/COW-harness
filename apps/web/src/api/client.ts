@@ -1,4 +1,10 @@
-import type { DiffLineAnchor, DiffLineComment, ModelAssignmentChange } from "@cow-harness/protocol";
+import {
+  type DiffLineAnchor,
+  type DiffLineComment,
+  type ModelAssignmentChange,
+  ThreadBlocker,
+  type ThreadLifecycleAction,
+} from "@cow-harness/protocol";
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
@@ -42,6 +48,7 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly retryable: boolean,
+    readonly blockers: ThreadBlocker[] = [],
   ) {
     super(message);
     this.name = "ApiError";
@@ -57,7 +64,10 @@ export function projectPath(connection: Connection): string {
 }
 
 type MessageReceipt = { messageId: string };
-type ErrorResponse = { error?: { code?: unknown; message?: unknown; retryable?: unknown } };
+type ErrorResponse = {
+  blockers?: unknown;
+  error?: { code?: unknown; message?: unknown; retryable?: unknown };
+};
 
 export class ApiClient {
   private readonly mergeAnswers = new Map<string, MergeAnswerState>();
@@ -119,6 +129,13 @@ export class ApiClient {
       undefined,
       cache,
     );
+  }
+
+  changeThreadLifecycle(
+    threadId: string,
+    action: ThreadLifecycleAction,
+  ): Promise<{ status: string }> {
+    return this.request(`/api/threads/${encodeURIComponent(threadId)}/lifecycle`, { action });
   }
 
   postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
@@ -379,6 +396,12 @@ export class ApiClient {
       typeof error?.code === "string" ? error.code : "upstream",
       token.length === 0 ? message : message.replaceAll(token, "[redacted]"),
       error?.retryable === true,
+      Array.isArray(result?.blockers)
+        ? result.blockers.flatMap((entry) => {
+            const parsed = ThreadBlocker.safeParse(entry);
+            return parsed.success ? [parsed.data] : [];
+          })
+        : [],
     );
   }
 }
