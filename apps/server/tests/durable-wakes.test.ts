@@ -205,7 +205,7 @@ describe("durable routing", () => {
     expect(quiet.prompts).toEqual([]);
   });
 
-  it("replays a running wake without tool evidence once, but not after a second interruption", async () => {
+  it("replays a running wake without model or tool evidence once, but not after a second interruption", async () => {
     const { engine, owner, project, start, clock, quiet } = fixture();
     const trigger = engine.postChat(project.id, owner.id, "Interrupted fixture");
     const store = new WakeStore(engine.database.db, clock);
@@ -266,6 +266,88 @@ describe("durable routing", () => {
       payload: { status: "operator_review_required", reason: "tool_call_recorded", attempts: 1 },
     });
   });
+
+  it("does not replay a wake with a recorded model turn even without a tool call", async () => {
+    const { engine, owner, project, start, clock, quiet } = fixture();
+    const trigger = engine.postChat(project.id, owner.id, "Model fence fixture");
+    const store = new WakeStore(engine.database.db, clock);
+    expect(store.start(project.coordinatorId, trigger.id)).toBe(1);
+    engine.log.append({
+      projectId: project.id,
+      threadId: null,
+      type: "model.turn",
+      actor: { kind: "coordinator", id: project.coordinatorId },
+      trust: "relay",
+      causedBy: trigger.id,
+      payload: { role: "coordinator" },
+    });
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(quiet.prompts).toEqual([]);
+    expect(rows(next)).toMatchObject([{ triggerId: trigger.id, state: "failed", attempts: 1 }]);
+    expect(next.log.list({ types: ["agent.wake_interrupted"] })[0]?.line).toMatchObject({
+      causedBy: trigger.id,
+      payload: { status: "operator_review_required", reason: "model_turn_recorded", attempts: 1 },
+    });
+  });
+
+  it.each([false, true])(
+    "retries only the completion write and recovers its marker if retries exhaust (%s)",
+    async (exhausted) => {
+      const { engine: seed, owner, project, start, quiet } = fixture();
+      await seed.close();
+      const model = scriptedModel([
+        { calls: [{ name: "thread_list", input: {} }] },
+        { text: "Done." },
+      ]);
+      const engine = start(model.model);
+      vi.useFakeTimers();
+      const retry = vi.spyOn(WakeStore.prototype, "finish");
+      const busy = () => {
+        throw Object.assign(new Error("Fixture completion contention."), { code: "SQLITE_BUSY" });
+      };
+      if (exhausted) retry.mockImplementation(busy);
+      else retry.mockImplementationOnce(busy);
+      const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const trigger = engine.postChat(project.id, owner.id, "Completion fixture.");
+        const idle = engine.idle();
+        await vi.runAllTimersAsync();
+        await idle;
+        expect(retry).toHaveBeenCalledTimes(exhausted ? 5 : 2);
+        expect(retry.mock.calls).toEqual(
+          Array.from({ length: exhausted ? 5 : 2 }, () => [
+            project.coordinatorId,
+            trigger.id,
+            1,
+            "done",
+          ]),
+        );
+        expect(warn).toHaveBeenCalledTimes(exhausted ? 1 : 0);
+        expect(engine.log.list({ types: ["tool.call"] })).toHaveLength(1);
+        const marker = engine.log.list({ types: ["agent.wake_completed"] });
+        expect(marker).toHaveLength(1);
+        expect(marker[0]?.line).toMatchObject({
+          causedBy: trigger.id,
+          payload: { agentId: project.coordinatorId, attempts: 1, state: "done" },
+        });
+        expect(rows(engine)).toMatchObject([
+          { triggerId: trigger.id, attempts: 1, state: exhausted ? "running" : "done" },
+        ]);
+        retry.mockRestore();
+        await engine.close();
+        const next = start();
+        await next.idle();
+        expect(quiet.prompts).toEqual([]);
+        expect(rows(next)).toMatchObject([{ triggerId: trigger.id, attempts: 1, state: "done" }]);
+        expect(next.log.list({ types: ["agent.wake_interrupted"] })).toEqual([]);
+      } finally {
+        retry.mockRestore();
+        await closeAfterFakeDeadline(engine);
+      }
+    },
+  );
 
   it("does not make duplicate moves from a repeated committed notification", async () => {
     const { engine, owner, project, quiet, clock } = fixture();

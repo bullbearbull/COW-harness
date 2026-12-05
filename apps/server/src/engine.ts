@@ -68,6 +68,7 @@ import {
   recoverLostReadRuntimes,
 } from "./workers/unstarted.js";
 import type { WorkerWorkspace } from "./workers/workspace.js";
+import { fenceFinalizationWorkspace, fenceWorkspace } from "./workers/workspace-fence.js";
 
 export type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 export { BuiltinWorkers, EngineGit, WorkerFinalizer };
@@ -141,6 +142,7 @@ export class Engine {
   #dispatchRecovered = false;
   #dispatchReservationsScanned = false;
   readonly #dispatchRecoveryAbort = new AbortController();
+  readonly #finalizationFence = new AbortController();
   #dispatchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   #dispatchRecoveryBackoff = DISPATCH_RECOVERY_RETRY_MIN_MS;
   #drain: Promise<void> | undefined;
@@ -185,8 +187,13 @@ export class Engine {
         this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
         this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
       const finalization = options.finalization;
-      const finish =
+      const lifetime = this.#finalizationFence.signal;
+      const writableWorkspace =
         finalization === undefined
+          ? undefined
+          : fenceFinalizationWorkspace(finalization.workspace, lifetime);
+      const finish =
+        finalization === undefined || writableWorkspace === undefined
           ? undefined
           : new WorkerFinalizer({
               board: this.board,
@@ -194,7 +201,8 @@ export class Engine {
               ids: this.ids,
               repo: options.repo,
               messages: this.messages,
-              workspace: finalization.workspace,
+              workspace: writableWorkspace,
+              lifetime,
               systemActorId: this.system.id,
               git:
                 "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
@@ -216,13 +224,16 @@ export class Engine {
       this.#recovery = Promise.all([readRecovery.firstPass, finalizationRecovery]).then(() => {});
       const legacyWriteWorkspaceAbsent =
         options.legacyWriteWorkspaceAbsent ??
-        (finalization === undefined
+        (writableWorkspace === undefined
           ? undefined
           : async (sessionId: string) =>
-              (await finalization.workspace.inspect(sessionId)) === null &&
-              (await finalization.workspace.running(sessionId)) === 0);
+              (await writableWorkspace.inspect(sessionId)) === null &&
+              (await writableWorkspace.running(sessionId)) === 0);
       const readOnly = options.readOnlyWorkers;
-      const workspace = finalization?.workspace ?? readOnly?.workspace(this.board);
+      const borrowedWorkspace =
+        writableWorkspace === undefined ? readOnly?.workspace(this.board) : undefined;
+      const workspace =
+        writableWorkspace ?? (borrowedWorkspace && fenceWorkspace(borrowedWorkspace, lifetime));
       const builtin =
         workspace === undefined
           ? undefined
@@ -302,7 +313,10 @@ export class Engine {
         maxSteps: options.maxSteps ?? 8,
       };
       let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
-      const wakes = new WakeStore(this.database.db, this.clock);
+      const wakes = new WakeStore(this.database.db, this.clock, {
+        log: this.log,
+        systemActorId: this.system.id,
+      });
       this.scheduler = new Scheduler(async (agentId, triggerId, signal) => {
         try {
           await runMove(moveDeps, agentId, triggerId, signal);
@@ -378,6 +392,7 @@ export class Engine {
         detachRecovery?.();
       };
     } catch (error) {
+      this.#finalizationFence.abort(error);
       for (const cleanup of startupCleanup.reverse()) cleanup();
       this.database.close();
       throw error;
@@ -819,6 +834,7 @@ export class Engine {
     this.#dispatchRecoveryTimer = undefined;
     const draining = this.scheduler.close(this.#builtin?.shutdown());
     const closeDatabase = () => {
+      this.#finalizationFence.abort(new Error("The engine no longer owns Worker workspaces."));
       this.#detachWakePreparation();
       this.database.close();
     };

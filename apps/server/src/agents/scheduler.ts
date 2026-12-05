@@ -5,11 +5,11 @@ import { describeError } from "../models/connector.js";
 import type { WakeStore } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
-const CLAIM_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
+const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
 
 // Drizzle may wrap the SQLite error. Walk a bounded chain and retry only
 // contention, not corruption, bad queries or other non-transient failures.
-function retryableClaimError(error: unknown): boolean {
+function retryableWakeError(error: unknown): boolean {
   for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 5; depth++) {
     if (
       "code" in cause &&
@@ -43,12 +43,14 @@ export class Scheduler {
   #drain: Promise<void> | undefined;
   readonly #stopRunning = new Set<() => void>();
   readonly #cancelClaims = new Set<() => void>();
+  readonly #cancelFinishes = new Set<() => void>();
   #pending = 0;
   #waiters: (() => void)[] = [];
 
   constructor(
     run: MoveRunner,
-    private readonly store?: Pick<WakeStore, "start" | "finish">,
+    private readonly store?: Pick<WakeStore, "start" | "finish"> &
+      Partial<Pick<WakeStore, "recordCompletion">>,
   ) {
     this.#run = run;
   }
@@ -75,9 +77,9 @@ export class Scheduler {
               attempts = store.start(agentId, triggerEventId);
               break;
             } catch (error) {
-              const delay = CLAIM_RETRY_DELAYS_MS[retry];
-              if (delay === undefined || !retryableClaimError(error)) throw error;
-              await this.#waitToReclaim(delay);
+              const delay = WAKE_RETRY_DELAYS_MS[retry];
+              if (delay === undefined || !retryableWakeError(error)) throw error;
+              await this.#waitToRetry(this.#cancelClaims, delay);
             }
           }
           if (attempts === undefined) return;
@@ -100,8 +102,25 @@ export class Scheduler {
             state = "failed";
             if (!signal.aborted) this.#logError(error);
           }
-          if (!signal.aborted && attempts !== undefined)
-            store?.finish(agentId, triggerEventId, attempts, state);
+          if (store !== undefined && attempts !== undefined) {
+            // A retry settles only the current fenced row, never the model move.
+            // A committed completion marker also lets startup recover an exhausted write.
+            let recorded = false;
+            for (let retry = 0; !signal.aborted; retry++) {
+              try {
+                if (!recorded) {
+                  store.recordCompletion?.(agentId, triggerEventId, attempts, state);
+                  recorded = true;
+                }
+                store.finish(agentId, triggerEventId, attempts, state);
+                break;
+              } catch (error) {
+                const delay = WAKE_RETRY_DELAYS_MS[retry];
+                if (delay === undefined || !retryableWakeError(error)) throw error;
+                await this.#waitToRetry(this.#cancelFinishes, delay);
+              }
+            }
+          }
         } finally {
           this.#stopRunning.delete(stop);
           this.#running.delete(settled);
@@ -133,6 +152,7 @@ export class Scheduler {
     for (const cancel of this.#cancelClaims) cancel();
     const stop = () => {
       this.#lifetime.abort();
+      for (const cancel of this.#cancelFinishes) cancel();
       for (const release of this.#stopRunning) release();
       this.#notifyIdle();
     };
@@ -155,15 +175,15 @@ export class Scheduler {
     return this.#drain;
   }
 
-  #waitToReclaim(delay: number): Promise<void> {
+  #waitToRetry(waiters: Set<() => void>, delay: number): Promise<void> {
     return new Promise((resolve) => {
       const resume = () => {
         clearTimeout(timer);
-        this.#cancelClaims.delete(resume);
+        waiters.delete(resume);
         resolve();
       };
       const timer = setTimeout(resume, delay);
-      this.#cancelClaims.add(resume);
+      waiters.add(resume);
     });
   }
 
