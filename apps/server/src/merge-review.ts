@@ -57,7 +57,7 @@ export async function replacementReview(
   action: MergeAction,
   decisionId: string,
   observedHead: string,
-): Promise<string> {
+): Promise<{ headSha: string; text: string }> {
   const [diffResult, statusResult] = await Promise.allSettled([
     repo.pullRequestDiff(action.repo, action.pr),
     repo.pullRequestStatus(action.repo, action.pr),
@@ -91,11 +91,12 @@ export async function replacementReview(
         : `Checks: ${counts.passed} passed, ${counts.failed} failed, ${counts.pending} pending.`;
   }
   // Use bounded counts and validated identifiers, not untrusted patch or check text.
-  return [
+  const text = [
     `Merge decision ${decisionId} was closed because the pull request head changed.`,
     `Current observed head: ${head}.`,
     changes,
     checks,
     "Review this revision and ask the owner to confirm a new merge decision. The previous approval does not apply.",
   ].join("\n");
+  return { headSha: head, text };
 }

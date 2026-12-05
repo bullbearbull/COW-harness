@@ -169,6 +169,7 @@ describe("minimal web client", () => {
       const user = userEvent.setup();
       const { fetchImpl } = fakeServer();
       const mounted = render(<App fetchImpl={fetchImpl} />);
+      expect(screen.getByLabelText<HTMLSelectElement>("토큰 저장 방식").value).toBe("tab");
       if (baseUrl !== "") await user.type(screen.getByLabelText("API address (optional)"), baseUrl);
       await user.type(screen.getByLabelText("API token"), connection.token);
       await user.type(screen.getByLabelText("Project ID"), connection.projectId);
@@ -188,6 +189,74 @@ describe("minimal web client", () => {
       expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
     },
   );
+
+  it("clears an earlier stored token on selecting memory and asks for login after reload", async () => {
+    const user = userEvent.setup();
+    const { fetchImpl } = fakeServer();
+    const mounted = render(<App fetchImpl={fetchImpl} />);
+    const cookies = document.cookie;
+    const local = { ...localStorage };
+    // A previous tab-mode entry may have survived until the mode is changed.
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+
+    await user.selectOptions(screen.getByLabelText("토큰 저장 방식"), "memory");
+    expect(sessionStorage.getItem("cow.connection")).toBeNull();
+    await user.type(screen.getByLabelText("API token"), connection.token);
+    await user.type(screen.getByLabelText("Project ID"), connection.projectId);
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
+    expect({ ...sessionStorage }).toEqual({ "cow.token-storage": "memory" });
+    expect({ ...localStorage }).toEqual(local);
+    expect(document.cookie).toBe(cookies);
+
+    mounted.unmount();
+    render(<App fetchImpl={fetchImpl} />);
+    expect(screen.getByText("토큰을 메모리에만 두어서 다시 로그인이 필요해요.")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>("API token").value).toBe("");
+    expect(screen.getByLabelText<HTMLSelectElement>("토큰 저장 방식").value).toBe("memory");
+
+    await user.type(screen.getByLabelText("API token"), connection.token);
+    await user.type(screen.getByLabelText("Project ID"), connection.projectId);
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    await user.click(await screen.findByRole("button", { name: "Disconnect" }));
+    expect(screen.getByLabelText<HTMLInputElement>("API token").value).toBe("");
+    expect({ ...sessionStorage }).toEqual({ "cow.token-storage": "memory" });
+  });
+
+  it("does not restore a stale tab credential if the saved preference is memory", () => {
+    sessionStorage.setItem("cow.token-storage", "memory");
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    expect(screen.getByRole("button", { name: "Connect" })).toBeTruthy();
+    expect(sessionStorage.getItem("cow.connection")).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("discards a late project lookup after switching to memory mode", async () => {
+    const user = userEvent.setup();
+    const { fetchImpl, reply } = fakeServer();
+    let resolveLookup: (response: Response) => void = () => {};
+    reply(
+      "/api/projects",
+      () =>
+        new Promise((resolve) => {
+          resolveLookup = resolve;
+        }),
+    );
+    render(<App fetchImpl={fetchImpl} />);
+    await user.type(screen.getByLabelText("API token"), connection.token);
+    await user.click(screen.getByRole("button", { name: "Find projects" }));
+    await user.selectOptions(screen.getByLabelText("토큰 저장 방식"), "memory");
+    await act(async () => {
+      resolveLookup(
+        Response.json({ projects: [{ id: connection.projectId, key: "APP", name: "Fixture" }] }),
+      );
+    });
+    expect(screen.queryByLabelText("Available projects")).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>("Project ID").value).toBe("");
+    expect(sessionStorage.getItem("cow.connection")).toBeNull();
+  });
 
   it("posts a project message and displays an incoming Coordinator SSE reply once", async () => {
     sessionStorage.setItem("cow.connection", JSON.stringify(connection));

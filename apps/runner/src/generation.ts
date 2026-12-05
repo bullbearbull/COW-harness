@@ -19,3 +19,14 @@ export function isRunnerSessionId(value: unknown): value is string {
 
 export const GUARDED_PREPARE = "/v1/workspaces/prepare-guarded";
 export const GUARDED_REMOVE = "/v1/workspaces/remove-guarded";
+
+export interface SessionGeneration {
+  issueId: string;
+  sessionId: string;
+  generation: string;
+}
+
+export type PreparationState = "present" | "absent" | "unknown";
+export const CANCEL_PREPARATION = "/v1/workspaces/cancel-preparation";
+export const PREPARATION_STATUS = "/v1/workspaces/preparation-status";
+export const TERMINATION_STATUS = "/v1/sessions/termination-status";

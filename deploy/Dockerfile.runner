@@ -19,7 +19,7 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -o node -g node /runner-data/workspaces
+    && install -d -o node -g node /runner-data
 
 COPY --from=build /app/apps/runner/package.json ./package.json
 COPY --from=build /runner/ ./

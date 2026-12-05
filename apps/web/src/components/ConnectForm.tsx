@@ -1,14 +1,25 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { normalizeApiAddress } from "../api/address";
 import { ApiClient, type Connection, type ProjectSummary } from "../api/client";
+import type { TokenStorageMode } from "../api/connection-storage";
 
 interface Props {
   onConnect: (connection: Connection) => void;
   initialError?: string;
   fetchImpl?: typeof fetch | undefined;
+  storageMode?: TokenStorageMode;
+  onStorageMode?: (mode: TokenStorageMode) => void;
+  memoryNotice?: boolean;
 }
 
-export function ConnectForm({ onConnect, initialError, fetchImpl }: Props) {
+export function ConnectForm({
+  onConnect,
+  initialError,
+  fetchImpl,
+  storageMode = "tab",
+  onStorageMode,
+  memoryNotice,
+}: Props) {
   const [baseUrl, setBaseUrl] = useState("");
   const [token, setToken] = useState("");
   const [projectId, setProjectId] = useState("");
@@ -118,6 +129,26 @@ export function ConnectForm({ onConnect, initialError, fetchImpl }: Props) {
             }}
           />
         </label>
+        {onStorageMode && (
+          <label lang="ko">
+            토큰 저장 방식
+            <select
+              value={storageMode}
+              onChange={(event) => {
+                resetLookup();
+                onStorageMode(event.target.value === "memory" ? "memory" : "tab");
+              }}
+            >
+              <option value="tab">이 탭에 기억</option>
+              <option value="memory">메모리에만</option>
+            </select>
+          </label>
+        )}
+        {memoryNotice && (
+          <p role="status" lang="ko">
+            토큰을 메모리에만 두어서 다시 로그인이 필요해요.
+          </p>
+        )}
         <button type="button" onClick={loadProjects} disabled={loading || !token.trim()}>
           {loading ? "Loading projects…" : "Find projects"}
         </button>
