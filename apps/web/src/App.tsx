@@ -374,12 +374,16 @@ function Workspace({
   );
 }
 
+// Allow only one extra rolling head beyond the last explicit history load.
+const THREAD_HEAD_SIZE = 100;
+
 type ThreadTimeline = {
   detail: ThreadDetail;
-  hasHistory: boolean;
+  historyLimit?: number;
   pending?: {
     controller: AbortController;
     bridge: MessageEnvelope[];
+    bridgeLimit: number;
   };
 };
 
@@ -393,31 +397,33 @@ function mergeThreadHead(previous: ThreadTimeline | null, next: ThreadDetail): T
   if (previous === null || !next.messages.some(({ id }) => known.has(id))) {
     // Disjoint heads cannot be stitched without missing messages. The new head
     // and its own cursor let the user read the gap normally, newest first.
-    return { detail: next, hasHistory: false };
+    return { detail: next };
   }
 
   const pending =
     previous.pending === undefined
-      ? {}
+      ? undefined
       : {
-          pending: {
-            ...previous.pending,
-            bridge: appendThreadMessages(previous.pending.bridge, next.messages),
-          },
+          ...previous.pending,
+          bridge: appendThreadMessages(previous.pending.bridge, next.messages),
         };
-  if (!previous.hasHistory) return { detail: next, hasHistory: false, ...pending };
+  // A stalled older read cannot accumulate an unbounded bridge. The current
+  // cursor stays usable: retry from that boundary instead of stitching a gap.
+  const reachablePending =
+    pending !== undefined && pending.bridge.length <= pending.bridgeLimit ? { pending } : {};
+  if (previous.historyLimit === undefined) return { detail: next, ...reachablePending };
 
   const { nextCursor: _newHeadCursor, ...head } = next;
+  const combined = appendThreadMessages(previous.detail.messages, next.messages);
+  const messages = combined.slice(-previous.historyLimit);
+  // Keep the retained range contiguous and let the same older-page API recover
+  // evicted rows from its new oldest message, even if history once reached EOF.
+  const nextCursor =
+    messages.length < combined.length ? messages[0]?.id : previous.detail.nextCursor;
   return {
-    detail: {
-      ...head,
-      messages: appendThreadMessages(previous.detail.messages, next.messages),
-      ...(previous.detail.nextCursor === undefined
-        ? {}
-        : { nextCursor: previous.detail.nextCursor }),
-    },
-    hasHistory: true,
-    ...pending,
+    detail: { ...head, messages, ...(nextCursor === undefined ? {} : { nextCursor }) },
+    historyLimit: previous.historyLimit,
+    ...reachablePending,
   };
 }
 
@@ -435,11 +441,13 @@ function ThreadPanel({
   chatDisabled: boolean;
 }) {
   const [timeline, setTimeline] = useState<ThreadTimeline | null>(null);
-  const detail = timeline?.detail ?? null;
+  const [pinnedDetail, setPinnedDetail] = useState<ThreadDetail | null>(null);
+  const detail = pinnedDetail ?? timeline?.detail ?? null;
   const [error, setError] = useState("");
   const [olderError, setOlderError] = useState<{ cursor: string; error: string }>();
   const [recording, setRecording] = useState(0);
   const recordingNow = useRef(0);
+  const recordingEpoch = useRef(0);
   const olderRequest = useRef<{ controller: AbortController; cursor: string } | null>(null);
   const latest = useRef(0);
   const queue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
@@ -450,10 +458,15 @@ function ThreadPanel({
     const controller = new AbortController();
     const current = createRefreshQueue(async () => {
       const version = ++latest.current;
+      const hostOutcomeEpoch = recordingEpoch.current;
       try {
         const next = await api.getThread(id, controller.signal);
         if (!controller.signal.aborted && version === latest.current) {
           setTimeline((previous) => mergeThreadHead(previous, next));
+          // Only a fresh read started after recording ended may move the
+          // mounted card. A racing SSE reply may still contain the old result.
+          if (recordingNow.current === 0 && recordingEpoch.current === hostOutcomeEpoch)
+            setPinnedDetail(null);
           setError("");
         }
       } catch (failure) {
@@ -485,10 +498,22 @@ function ThreadPanel({
     queue.current?.refresh();
   }, [streamRevision]);
 
+  const pendingController = timeline?.pending?.controller;
+  useEffect(() => {
+    if (olderRequest.current !== null && olderRequest.current.controller !== pendingController) {
+      olderRequest.current.controller.abort();
+      olderRequest.current = null;
+    }
+  }, [pendingController]);
+
   function recordHostOutcomePending(pending: boolean) {
     recordingNow.current += pending ? 1 : -1;
+    recordingEpoch.current += 1;
     setRecording(recordingNow.current);
     if (pending) {
+      // Pin the rendered view, not the state updater's latest view: an older
+      // response can have queued a placement change that React has not rendered.
+      if (recordingNow.current === 1) setPinnedDetail(detail);
       // A click in the opposite order must not allow a late history response
       // to move the card while the outcome request is active either.
       olderRequest.current?.controller.abort();
@@ -503,7 +528,12 @@ function ThreadPanel({
 
   async function loadOlder() {
     const cursor = detail?.nextCursor;
-    if (cursor === undefined || recordingNow.current > 0 || olderRequest.current?.cursor === cursor)
+    if (
+      cursor === undefined ||
+      pinnedDetail !== null ||
+      recordingNow.current > 0 ||
+      olderRequest.current?.cursor === cursor
+    )
       return;
     olderRequest.current?.controller.abort();
     const controller = new AbortController();
@@ -511,7 +541,14 @@ function ThreadPanel({
     setOlderError(undefined);
     setTimeline((current) =>
       current?.detail.nextCursor === cursor
-        ? { ...current, pending: { controller, bridge: current.detail.messages } }
+        ? {
+            ...current,
+            pending: {
+              controller,
+              bridge: current.detail.messages,
+              bridgeLimit: current.detail.messages.length + THREAD_HEAD_SIZE,
+            },
+          }
         : current,
     );
     try {
@@ -521,17 +558,14 @@ function ThreadPanel({
         if (current?.pending?.controller !== controller || controller.signal.aborted)
           return current;
         const { nextCursor: _usedCursor, ...head } = current.detail;
-        const known = new Set(current.pending.bridge.map(({ id }) => id));
+        const messages = appendThreadMessages(page.messages, current.pending.bridge);
         return {
           detail: {
             ...head,
-            messages: [
-              ...page.messages.filter(({ id }) => !known.has(id)),
-              ...current.pending.bridge,
-            ],
+            messages,
             ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
           },
-          hasHistory: true,
+          historyLimit: messages.length + THREAD_HEAD_SIZE,
         };
       });
     } catch (failure) {
@@ -572,7 +606,7 @@ function ThreadPanel({
           onHostOutcomeRecording={recordHostOutcomePending}
           olderMessages={{
             load: () => void loadOlder(),
-            disabled: recording > 0 || timeline?.pending !== undefined,
+            disabled: pinnedDetail !== null || recording > 0 || timeline?.pending !== undefined,
             error:
               olderError !== undefined && olderError.cursor === detail.nextCursor
                 ? olderError.error
