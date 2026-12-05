@@ -1012,14 +1012,30 @@ export abstract class BoardData {
       .get();
   }
 
-  listMemorySubjects(projectId: string): string[] {
-    return this.dataDb
+  hasMemorySubject(projectId: string, subject: string): boolean {
+    return (
+      this.dataDb
+        .select({ subject: t.memory.subject })
+        .from(t.memory)
+        .where(and(eq(t.memory.projectId, projectId), eq(t.memory.subject, subject)))
+        .get() !== undefined
+    );
+  }
+
+  listMemorySubjects(projectId: string, page?: { after?: string; limit: number }): string[] {
+    const query = this.dataDb
       .select({ subject: t.memory.subject })
       .from(t.memory)
-      .where(eq(t.memory.projectId, projectId))
-      .orderBy(asc(t.memory.subject))
-      .all()
-      .map(({ subject }) => subject);
+      .where(
+        and(
+          eq(t.memory.projectId, projectId),
+          page?.after === undefined ? undefined : gt(t.memory.subject, page.after),
+        ),
+      )
+      .orderBy(asc(t.memory.subject));
+    return (page === undefined ? query.all() : query.limit(page.limit).all()).map(
+      ({ subject }) => subject,
+    );
   }
 
   getIssueByNumber(projectId: string, number: number): IssueRow | undefined {

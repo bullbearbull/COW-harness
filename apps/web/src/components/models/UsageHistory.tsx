@@ -120,8 +120,15 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
     setPeriod({ from: new Date(start).toISOString(), to: new Date(end).toISOString() });
   }
 
+  const unsupportedSource =
+    source !== undefined &&
+    source !== "model" &&
+    results?.source === source &&
+    results.errors.some((error) => !Object.hasOwn(error, "source"));
+
   async function loadMore() {
     if (
+      unsupportedSource ||
       results?.cursor == null ||
       results.period !== period ||
       results.source !== source ||
@@ -259,7 +266,10 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
       {results !== undefined &&
         results.source === source &&
         results.reload === reloadErrors &&
-        results.period === period && (
+        results.period === period &&
+        (unsupportedSource ? (
+          <p role="status">This server does not support filtering by error source.</p>
+        ) : (
           <>
             {results.errors.length === 0 ? (
               <p>No usage errors for this selection.</p>
@@ -288,7 +298,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
                     ).map(({ row: error, key }) => (
                       <tr key={key}>
                         <td>{error.ts}</td>
-                        <td>{USAGE_ERROR_SOURCES[error.source]}</td>
+                        <td>{USAGE_ERROR_SOURCES[error.source ?? "model"]}</td>
                         <td>{error.model ?? "—"}</td>
                         <td>{error.provider ?? "—"}</td>
                         <td>{error.code}</td>
@@ -310,7 +320,7 @@ export function UsageHistory({ api }: { api: Pick<ApiClient, "usageHistory" | "u
             )}
             {moreState === "failed" && <p role="status">More usage errors could not be loaded.</p>}
           </>
-        )}
+        ))}
     </section>
   );
 }

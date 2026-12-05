@@ -121,3 +121,36 @@ it("discards a rejected cursor, then retries from page one if the refresh fails"
   ]);
   expect(screen.queryByRole("button", { name: "Load more errors" })).toBeNull();
 });
+
+it("does not present source-less legacy errors as non-model results", async () => {
+  const api = {
+    usageHistory: vi.fn(async (period: UsagePeriod) => ({ ...period, truncated: false, rows: [] })),
+    usageErrors: vi.fn(async (period: UsagePeriod) => ({
+      ...period,
+      nextCursor: "legacy-next",
+      errors: [
+        {
+          ts: period.from,
+          model: "Explore",
+          provider: "Fixture",
+          code: "timeout",
+          message: "Legacy model event.",
+        },
+      ],
+    })),
+  };
+  render(<UsageHistory api={api} />);
+  const user = userEvent.setup();
+  const select = screen.getByLabelText("Error source");
+  expect(await screen.findByText("Legacy model event.")).toBeTruthy();
+  await user.selectOptions(select, "repository_host");
+  expect(
+    await screen.findByText("This server does not support filtering by error source."),
+  ).toBeTruthy();
+  expect(screen.queryByText("Legacy model event.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Load more errors" })).toBeNull();
+  await user.selectOptions(select, "model");
+  expect(await screen.findByText("Legacy model event.")).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "Model provider" })).toBeTruthy();
+  expect(screen.queryByText(/does not support filtering/)).toBeNull();
+});
