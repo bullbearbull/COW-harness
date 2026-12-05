@@ -1,9 +1,10 @@
 import * as policy from "@cow-harness/policy";
-import { MemoryWriteInput } from "@cow-harness/protocol";
+import { AliasTable, MemoryWriteInput } from "@cow-harness/protocol";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { memory, project } from "../src/db/schema.js";
-import { coordinatorCall, fails, ok, openThread, setup } from "./helpers.js";
+import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
+import { coordinatorCall, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
 const wait = { label: "Wait", consequence: "Stop." };
@@ -70,6 +71,146 @@ it("stores literal masked text once and makes the system-audited decision readab
     },
   ]);
 });
+
+it("aliases embedded IDs only on the live model surface", async () => {
+  const quiet = scriptedModel([]).model;
+  const model = scriptedModel([
+    { text: "Opened." },
+    { text: "Answer recorded." },
+    { calls: [{ name: "memory_read", input: { subject: "decisions" } }] },
+    (prompt) => {
+      type Result = {
+        content: Array<{ toolName?: string; output?: { value?: { data?: { content: string } } } }>;
+      };
+      const messages = JSON.parse(prompt) as Result[];
+      const memory = messages
+        .flatMap(({ content }) => content)
+        .find((item) => item.toolName === "memory_read" && item.output !== undefined);
+      const row = JSON.parse(memory?.output?.value?.data?.content ?? "{}");
+      return { calls: [{ name: "decision_diff_comments", input: { decisionId: row.decisionId } }] };
+    },
+    { text: "Read." },
+  ]);
+  const f = fixture({
+    models: { coordinator: { model: quiet }, orchestrator: { model: model.model } },
+  });
+  const { call, thread } = await openThread(f);
+  const { decisionId } = await ok(f, call, "decision_request", {
+    question: "Merge the reviewed fixture?",
+    options: [{ label: "Merge", consequence: "Merge this revision.", executes: true }, wait],
+    recommended: 1,
+    action: {
+      type: "pr.merge",
+      repo: "acme/app",
+      pr: 5,
+      headSha: "a".repeat(40),
+      method: "squash",
+    },
+  });
+  const id = String(decisionId);
+  const answer = f.engine.answerDecision(id, f.ownerId, 1);
+  await f.engine.idle();
+  const before = f.engine.board.readMemory(f.projectId, "decisions")?.content;
+  expect(before).toContain(id);
+  f.engine.postThreadMessage(thread.id, f.ownerId, "Read the decision ledger.");
+  await f.engine.idle();
+  const last = model.prompts.at(-1) ?? "";
+  expect(last).toContain("memory_read");
+  for (const raw of [id, thread.id, f.ownerId, answer.replyTo, answer.id]) {
+    if (raw !== undefined && raw !== null) expect(last).not.toContain(raw);
+  }
+  expect(last).toMatch(/decisionId[^\n]+d_[1-9]/u);
+  expect(last).toMatch(/requestEventId[^\n]+m_[1-9]/u);
+  const called = f.engine.log.list({ projectId: f.projectId, types: ["tool.call", "tool.result"] });
+  expect(
+    called.map(({ line }) => line.payload).filter(({ tool }) => tool === "decision_diff_comments"),
+  ).toMatchObject([
+    { input: { decisionId: id } },
+    { result: { ok: true, data: { comments: [] } } },
+  ]);
+  expect(f.engine.board.readMemory(f.projectId, "decisions")?.content).toBe(before);
+});
+
+it.each(["non_system", "unknown"] as const)(
+  "flags a %s prefix but recognizes only its witnessed automatic suffix",
+  async (source) => {
+    const f = fixture();
+    const { chat, call, thread } = await openThread(f);
+    const id = await createCard(f, call);
+    const answer = f.engine.answerDecision(id, f.ownerId, 0);
+    const genuine = f.engine.board.readMemory(f.projectId, "decisions")?.content;
+    if (genuine === undefined) throw new Error("Fixture decision row missing.");
+    // Deliberately copy the exact same syntactically valid row and add
+    // malformed text. Neither shape nor the page's last system writer proves
+    // the provenance of an earlier line.
+    const prefix = `${genuine}\nlegacy prose, not JSON`;
+    const subject = "decisions-2";
+    const memoryId = f.engine.ids.next("mem");
+    const actor =
+      source === "non_system"
+        ? coordinatorCall(f, chat.id).agent
+        : { kind: "system" as const, id: f.engine.system.id };
+    f.engine.database.db
+      .insert(memory)
+      .values({
+        id: memoryId,
+        projectId: f.projectId,
+        subject,
+        content: prefix,
+        updatedBy: actor.id,
+        updatedAt: f.clock.iso(),
+      })
+      .run();
+    if (source === "non_system") {
+      f.engine.log.append({
+        projectId: f.projectId,
+        threadId: null,
+        type: "memory.updated",
+        actor,
+        trust: "relay",
+        payload: { memoryId, subject, previousLength: 0, newLength: prefix.length },
+      });
+    }
+    const combined = `${prefix}\n${genuine}`;
+    if (source === "unknown") {
+      // A system last-writer without an event naming that page is not proof.
+      expect(await ok(f, call, "memory_read", { subject })).toMatchObject({
+        decisionMemoryProvenance: { source: "unknown" },
+      });
+    }
+    f.engine.board.writeMemory(f.projectId, subject, combined, {
+      actor: { kind: "system", id: f.engine.system.id },
+      trust: "relay",
+      threadId: thread.id,
+      causedBy: answer.id,
+    });
+    const provenance = {
+      source: "mixed",
+      nonAutomaticLines: [
+        { line: 1, source },
+        { line: 2, source },
+      ],
+    };
+    const data = await ok(f, call, "memory_read", { subject });
+    expect(data).toEqual({ subject, content: combined, decisionMemoryProvenance: provenance });
+    expect(await ok(f, call, "memory_read", {})).toEqual({
+      subjects: ["decisions", subject],
+      decisionMemoryProvenance: [{ subject, ...provenance }],
+    });
+    const result = aliasDecisionMemoryResult(
+      f.engine.board,
+      f.engine.log,
+      f.projectId,
+      { ok: true, data },
+      new AliasTable(),
+    ) as { data: { content: string } };
+    const [copied, malformed, automatic] = result.data.content.split("\n");
+    expect(copied).toBe(genuine);
+    expect(malformed).toBe("legacy prose, not JSON");
+    expect(JSON.parse(automatic ?? "{}")).toMatchObject({ decisionId: "d_1", threadId: "t_1" });
+    expect(f.engine.board.readMemory(f.projectId, subject)?.content).toBe(combined);
+  },
+);
 
 it("moves to the next subject only when the joined UTF-8 document reaches the existing limit", async () => {
   const f = fixture();
@@ -252,8 +393,13 @@ it("rejects agent writes to reserved topics, permits reads and leaves old agent 
     expect(await ok(f, actor, "memory_read", { subject: "decisions" })).toEqual({
       subject: "decisions",
       content: "Legacy authored content.",
+      decisionMemoryProvenance: { source: "non_system" },
     });
   }
+  expect(await ok(f, call, "memory_read", {})).toEqual({
+    subjects: ["decisions"],
+    decisionMemoryProvenance: [{ subject: "decisions", source: "non_system" }],
+  });
   const id = await createCard(f, call);
   f.engine.answerDecision(id, f.ownerId, 0);
   expect(f.engine.board.readMemory(f.projectId, "decisions")?.updatedBy).toBe(coordinator.agent.id);

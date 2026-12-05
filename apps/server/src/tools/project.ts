@@ -2,7 +2,8 @@ import { checkBoundary, checkSecrets, OPEN_SESSION_STATES } from "@cow-harness/p
 import { MemoryReadInput, MemoryWriteInput, RequestThreadInput } from "@cow-harness/protocol";
 import type { TeamRow } from "../board/data.js";
 import type { Board, ChangeMeta, IssueRow, ProjectRow } from "../board.js";
-import { isDecisionMemorySubject } from "../decision-memory.js";
+import { decisionMemoryNotice, isDecisionMemorySubject } from "../decision-memory.js";
+import type { EventLog } from "../events/log.js";
 import type { Messages } from "../messages.js";
 import { boundaryConfig } from "../settings.js";
 import { notFound, ToolFailure } from "./errors.js";
@@ -115,7 +116,11 @@ export function projectToolAuditInput(
   return input ?? null;
 }
 
-export function createProjectHandlers(board: Board, messages: Messages): ToolHandlers {
+export function createProjectHandlers(
+  board: Board,
+  messages: Messages,
+  log: EventLog,
+): ToolHandlers {
   return {
     board_query: ({ filter }, call) => {
       const project = requireProject(board, call.projectId);
@@ -186,11 +191,28 @@ export function createProjectHandlers(board: Board, messages: Messages): ToolHan
 
     memory_read: ({ subject }, call) => {
       requireProject(board, call.projectId);
-      if (subject === undefined) return { subjects: board.listMemorySubjects(call.projectId) };
+      if (subject === undefined) {
+        const subjects = board.listMemorySubjects(call.projectId);
+        const notices = subjects.flatMap((name) => {
+          if (!isDecisionMemorySubject(name)) return [];
+          const page = board.readMemory(call.projectId, name);
+          const provenance =
+            page === undefined ? { source: "unknown" } : decisionMemoryNotice(board, log, page);
+          return provenance === undefined ? [] : [{ subject: name, ...provenance }];
+        });
+        return { subjects, ...(notices.length === 0 ? {} : { decisionMemoryProvenance: notices }) };
+      }
       checkMemory(subject);
       const memory = board.readMemory(call.projectId, subject);
       if (memory === undefined) throw notFound("The memory subject");
-      return { subject: memory.subject, content: memory.content };
+      const provenance = isDecisionMemorySubject(subject)
+        ? decisionMemoryNotice(board, log, memory)
+        : undefined;
+      return {
+        subject: memory.subject,
+        content: memory.content,
+        ...(provenance === undefined ? {} : { decisionMemoryProvenance: provenance }),
+      };
     },
 
     memory_write: ({ subject, content }, call) => {
