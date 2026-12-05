@@ -811,6 +811,84 @@ describe("decision cards", () => {
     await s.engine.idle();
   });
 
+  it("keeps the replacement-review audit and notice when the card is withdrawn during head lookup", async () => {
+    const s = setup();
+    const { call } = await openThread(s);
+    const decisionId = await mergeCard(s, call);
+    s.engine.answerDecision(decisionId, s.ownerId, 0);
+    await s.engine.idle();
+
+    const head = "c".repeat(40);
+    let markWaiting = () => {};
+    let releaseHead = (_value: string) => {};
+    const waiting = new Promise<void>((resolve) => {
+      markWaiting = resolve;
+    });
+    const release = new Promise<string>((resolve) => {
+      releaseHead = resolve;
+    });
+    const original = s.repo.pullRequestHead.bind(s.repo);
+    vi.spyOn(s.repo, "pullRequestHead")
+      .mockImplementationOnce(original)
+      .mockImplementationOnce(async () => {
+        markWaiting();
+        return release;
+      });
+    vi.spyOn(s.repo, "mergePullRequest").mockImplementationOnce(async () => {
+      s.repo.heads.set(`${REPO}#1`, head);
+      throw new MergeNoEffectError("conflict", "The head changed.", false, "head_changed");
+    });
+
+    // A second tool runner has a separate queue but shares durable state.
+    const concurrent = new ToolRunner(
+      s.engine.log,
+      s.engine.board,
+      createHandlers({
+        log: s.engine.log,
+        board: s.engine.board,
+        messages: s.engine.messages,
+        assignments: s.engine.assignments,
+        modelAvailable: (name) => s.engine.connector.isAvailable(name),
+        ids: s.engine.ids,
+        systemActorId: s.engine.system.id,
+        workers: s.workers,
+        repo: s.repo,
+      }),
+    );
+    const execution = fails(s, call, "decision_execute", { decisionId });
+    try {
+      await Promise.race([
+        waiting,
+        execution.then(() => {
+          throw new Error("No replacement head lookup.");
+        }),
+      ]);
+      expect(
+        await concurrent.run(
+          call,
+          "decision_close",
+          { decisionId, reason: "Withdraw the stale review." },
+          "tool_concurrent_close",
+        ),
+      ).toMatchObject({ ok: true });
+    } finally {
+      releaseHead(head);
+    }
+    expect((await execution).code).toBe("conflict");
+    expect(s.engine.board.getDecision(decisionId)).toMatchObject({
+      status: "withdrawn",
+      executedAt: null,
+      execution: {
+        outcome: "no_effect",
+        detail: { reason: "head_changed", currentHeadSha: head },
+      },
+    });
+    expect(s.engine.log.list({ types: ["message.thread.message"] })).toHaveLength(1);
+    expect(s.engine.log.list({ types: ["message.decision.close"] })).toHaveLength(1);
+    expect(s.repo.merged).toEqual([]);
+    await s.engine.idle();
+  });
+
   it("notifies the Orchestrator without asserting checks or changes that could not be read", async () => {
     const s = setup();
     const { call } = await openThread(s);

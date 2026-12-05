@@ -208,8 +208,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     const actor: ActorRef = { kind: "system", id: deps.systemActorId };
     const closed = log.transaction(() => {
       const current = ownDecision(card.id, call);
+      const withdrawn = current.status === "withdrawn";
+      const recorded = current.execution?.detail as { reason?: unknown } | undefined;
+      // Withdrawing the old approval while we await the new head does not
+      // discard the host's confirmed refusal or the replacement-review notice.
       if (
-        current.status === "withdrawn" ||
+        (withdrawn && (!confirmedNoEffect || recorded?.reason === "head_changed")) ||
         current.executedAt !== null ||
         mergeNeedsReconciliation(
           current.execution,
@@ -217,7 +221,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         )
       )
         return false;
-      board.withdrawDecision(card.id);
+      if (!withdrawn) board.withdrawDecision(card.id);
       board.recordExecution(
         card.id,
         {
@@ -235,17 +239,18 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         },
         { ...meta(call), actor, projectId: call.projectId },
       );
-      messages.post({
-        projectId: call.projectId,
-        threadId: thread.id,
-        from: actor,
-        to: owner(project(call)),
-        kind: "decision.close",
-        body: { decisionId: card.id, reason: "The pull request head changed." },
-        replyTo: card.requestEventId,
-        trust: "relay",
-        causedBy: call.callEventId,
-      });
+      if (!withdrawn)
+        messages.post({
+          projectId: call.projectId,
+          threadId: thread.id,
+          from: actor,
+          to: owner(project(call)),
+          kind: "decision.close",
+          body: { decisionId: card.id, reason: "The pull request head changed." },
+          replyTo: card.requestEventId,
+          trust: "relay",
+          causedBy: call.callEventId,
+        });
       settleThreadStatus(thread.id);
       return true;
     });

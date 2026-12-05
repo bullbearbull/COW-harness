@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { constants } from "node:fs";
+import { lstat, open, realpath, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { DiffPreview, MAX_DIFF_FILES, MAX_PATCH_BYTES } from "./diff.js";
@@ -199,44 +200,90 @@ function parseCommits(output: string): BranchComparison["commits"] {
   return commits;
 }
 
-function canonicalGitDirectory(directory: string): string {
+const MAX_GIT_POINTER_BYTES = 1024n * 1024n;
+
+function missing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function unresolvedGitFile(): RepoHostError {
+  return new RepoHostError("invalid_input", "The configured local Git file could not be resolved.");
+}
+
+async function readGitPointer(path: string): Promise<string> {
+  const before = await lstat(path, { bigint: true });
+  if (!before.isFile() || before.size > MAX_GIT_POINTER_BYTES) throw unresolvedGitFile();
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (
+      !info.isFile() ||
+      info.size > MAX_GIT_POINTER_BYTES ||
+      before.dev !== info.dev ||
+      before.ino !== info.ino
+    )
+      throw unresolvedGitFile();
+    // Bound the read even if the file grows between checking and reading it.
+    const size = Number(info.size);
+    const bytes = Buffer.alloc(size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== size) throw unresolvedGitFile();
+    return bytes.toString("utf8", 0, length);
+  } finally {
+    await file.close();
+  }
+}
+
+async function canonicalGitDirectory(directory: string): Promise<string> {
   let canonical: string;
   try {
-    canonical = realpathSync.native(directory);
-  } catch {
-    // The directory may not have been provisioned yet; Git will report that
-    // separately if used. Still detect duplicate normalized configured paths.
+    canonical = await realpath(directory);
+  } catch (error) {
+    // Retain normalized identity for a not-yet-provisioned path, but reject
+    // an existing dangling symlink (or another unresolvable configured path).
+    if (!missing(error)) throw unresolvedGitFile();
+    const exists = await lstat(directory).then(
+      () => true,
+      (failure: unknown) => {
+        if (missing(failure)) return false;
+        throw unresolvedGitFile();
+      },
+    );
+    if (exists) throw unresolvedGitFile();
     return resolve(directory);
   }
   try {
-    const file = statSync(canonical, { throwIfNoEntry: true });
-    if (file.isDirectory()) return canonical;
-    // Git bounds gitfiles to 1 MiB. Resolve relative pointers at the gitfile,
-    // never at the service's working directory.
-    if (file.isFile() && file.size <= 1024 * 1024) {
-      const match = /^gitdir: ([^\0\r\n]+)\r?\n?$/.exec(readFileSync(canonical, "utf8"));
-      if (match?.[1]) {
-        const target = realpathSync.native(resolve(dirname(canonical), match[1]));
-        // A linked worktree stores refs/objects in the common directory
-        // while a bare or primary repository stores them in the target.
-        const commonFile = resolve(target, "commondir");
-        const commonStat = statSync(commonFile, { throwIfNoEntry: false });
-        const common =
-          commonStat === undefined
-            ? target
-            : resolve(target, readFileSync(commonFile, "utf8").replace(/[\r\n]+$/, ""));
-        if (
-          statSync(resolve(target, "HEAD")).isFile() &&
-          statSync(resolve(common, "objects")).isDirectory() &&
-          statSync(resolve(common, "refs")).isDirectory()
-        )
-          return target;
-      }
+    if ((await stat(canonical)).isDirectory()) return canonical;
+    const match = /^gitdir: ([^\0\r\n]+)\r?\n?$/.exec(await readGitPointer(canonical));
+    if (match?.[1]) {
+      // Git interprets a relative pointer from the supplied gitfile's
+      // location, not from the resolved final symlink or process cwd.
+      const target = await realpath(resolve(dirname(resolve(directory)), match[1]));
+      const commonFile = resolve(target, "commondir");
+      const commonPointer = await readGitPointer(commonFile).catch((error: unknown) => {
+        if (missing(error)) return undefined;
+        throw error;
+      });
+      const common =
+        commonPointer === undefined
+          ? target
+          : resolve(target, commonPointer.replace(/[\r\n]+$/, ""));
+      if (
+        (await stat(resolve(target, "HEAD"))).isFile() &&
+        (await stat(resolve(common, "objects"))).isDirectory() &&
+        (await stat(resolve(common, "refs"))).isDirectory()
+      )
+        return target;
     }
   } catch {
     // Collapse file read and resolution failures without exposing host paths.
   }
-  throw new RepoHostError("invalid_input", "The configured local Git file could not be resolved.");
+  throw unresolvedGitFile();
 }
 
 export class LocalGitRepoHost implements RepoHost {
@@ -274,7 +321,7 @@ export class LocalGitRepoHost implements RepoHost {
     };
   }
 
-  private path(repo: string): string {
+  private async path(repo: string): Promise<string> {
     validateRepo(repo);
     if (!Object.hasOwn(this.paths, repo)) {
       throw new RepoHostError("not_found", "The local repository was not found.");
@@ -284,8 +331,12 @@ export class LocalGitRepoHost implements RepoHost {
     const aliases = Object.entries(this.paths).filter(
       ([name, directory]) => name !== repo && directory,
     );
-    const canonical = canonicalGitDirectory(path);
-    if (aliases.map(([, directory]) => canonicalGitDirectory(directory)).includes(canonical))
+    const canonical = await canonicalGitDirectory(path);
+    // Re-read on every lookup so a repaired alias cannot evade duplicate detection.
+    const resolvedAliases = await Promise.all(
+      aliases.map(([, directory]) => canonicalGitDirectory(directory).catch(() => undefined)),
+    );
+    if (resolvedAliases.includes(canonical))
       throw new RepoHostError(
         "invalid_input",
         "Local repository names must use distinct Git directories.",
@@ -512,13 +563,13 @@ export class LocalGitRepoHost implements RepoHost {
 
   async branchHead(repo: string, branch: string): Promise<string | null> {
     validateBranch(branch);
-    return this.branchSha(this.path(repo), branch);
+    return this.branchSha(await this.path(repo), branch);
   }
 
   async deleteBranch(input: Parameters<RepoHost["deleteBranch"]>[0]): Promise<void> {
     validateBranch(input.branch);
     validateSha(input.sha);
-    const path = this.path(input.repo);
+    const path = await this.path(input.repo);
     const result = await this.command(path, ["update-ref", "-d", ref(input.branch), input.sha]);
     if (result.code !== 0) {
       if ((await this.branchSha(path, input.branch)) !== input.sha) {
@@ -533,7 +584,7 @@ export class LocalGitRepoHost implements RepoHost {
   ): Promise<PullRequestOpened> {
     validateBranch(input.base);
     validateBranch(input.head);
-    const path = this.path(input.repo);
+    const path = await this.path(input.repo);
     const baseSha = await this.branchSha(path, input.base);
     const headSha = await this.branchSha(path, input.head);
     if (baseSha === null || headSha === null) {
@@ -560,7 +611,7 @@ export class LocalGitRepoHost implements RepoHost {
   async findOpenPullRequest(input: Parameters<RepoHost["openPullRequest"]>[0]) {
     validateBranch(input.base);
     validateBranch(input.head);
-    const path = this.path(input.repo);
+    const path = await this.path(input.repo);
     const candidates = (await this.readPulls(path)).pulls.flatMap((pull, index) =>
       pull.state === "open" &&
       pull.head === input.head &&
@@ -574,7 +625,7 @@ export class LocalGitRepoHost implements RepoHost {
   }
 
   async pullRequestHead(repo: string, pr: number): Promise<string> {
-    const path = this.path(repo);
+    const path = await this.path(repo);
     const { pull, head } = await this.currentPull(path, pr);
     if (head === null) throw new RepoHostError("not_found", `Branch ${pull.head} was not found.`);
     return head;
@@ -584,7 +635,7 @@ export class LocalGitRepoHost implements RepoHost {
     repo: string,
     pr: number,
   ): ReturnType<RepoHost["pullRequestMergeResult"]> {
-    const path = this.path(repo);
+    const path = await this.path(repo);
     const pull = this.pull((await this.readPulls(path)).pulls, pr);
     return pull.state === "merged" && pull.mergeSha !== undefined
       ? { mergeSha: pull.mergeSha, mergedHeadSha: pull.headSha }
@@ -595,7 +646,7 @@ export class LocalGitRepoHost implements RepoHost {
     input: Parameters<RepoHost["mergePullRequest"]>[0],
   ): Promise<{ sha: string }> {
     validateSha(input.headSha);
-    const path = this.path(input.repo);
+    const path = await this.path(input.repo);
     const snapshot = await this.readPulls(path);
     const pull = this.pull(snapshot.pulls, input.pr);
     if (pull.state !== "open")
@@ -667,7 +718,7 @@ export class LocalGitRepoHost implements RepoHost {
   async compareBranches(repo: string, base: string, head: string): Promise<BranchComparison> {
     validateBranch(base);
     validateBranch(head);
-    const path = this.path(repo);
+    const path = await this.path(repo);
     const baseSha = await this.requireBranch(path, base);
     const headSha = await this.requireBranch(path, head);
     const mergeBaseSha = (await this.requireOutput(path, ["merge-base", baseSha, headSha])).trim();
@@ -699,7 +750,7 @@ export class LocalGitRepoHost implements RepoHost {
   }
 
   async pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff> {
-    const path = this.path(repo);
+    const path = await this.path(repo);
     const pull = this.pull((await this.readPulls(path)).pulls, pr);
     const baseSha = await this.requireBranch(path, pull.base);
     const headSha = await this.requireBranch(path, pull.head);
@@ -781,7 +832,7 @@ export class LocalGitRepoHost implements RepoHost {
   }
 
   async pullRequestIdentity(repo: string, pr: number): ReturnType<RepoHost["pullRequestIdentity"]> {
-    const { pull, head } = await this.currentPull(this.path(repo), pr);
+    const { pull, head } = await this.currentPull(await this.path(repo), pr);
     return {
       number: pr,
       url: pullUrl(repo, pr),
@@ -794,7 +845,7 @@ export class LocalGitRepoHost implements RepoHost {
   }
 
   async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
-    const path = this.path(repo);
+    const path = await this.path(repo);
     const { pull, head } = await this.currentPull(path, pr);
     const base = pull.state === "open" ? await this.branchSha(path, pull.base) : null;
     const mergeable =
