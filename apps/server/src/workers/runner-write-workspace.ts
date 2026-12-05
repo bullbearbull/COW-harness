@@ -184,6 +184,16 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         const alias = checkpointAlias(session.id, slot);
         const bundle = await git.seed(project.id, reference, checkedRef.sha, alias);
         signal.throwIfAborted();
+        // Record before crossing the runner boundary: an alias can exist
+        // even when the HTTP acknowledgment never reaches this process.
+        this.deps.board.recordRunnerCheckpointAlias(
+          issue,
+          session.id,
+          reference,
+          alias,
+          checkedRef.sha,
+          "authorized",
+        );
         await checked(() =>
           client.importCheckpoint(
             { ...owned.scope, head: checkedRef.sha, reference: alias, slot },
@@ -196,6 +206,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
           reference,
           alias,
           checkedRef.sha,
+          "verified",
         );
       }
       signal.throwIfAborted();

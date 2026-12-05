@@ -242,6 +242,19 @@ it.runIf(process.platform === "linux")(
       });
       await expect(client.importCheckpoint({ ...scope, slot: 0 }, refSeed)).resolves.toEqual({});
       expect(git(workspaces.repoPath(issueId), "rev-parse", reference)).toBe(retained.sha);
+      const retainedIssue = s.engine.board.getIssue(issueId);
+      if (!retainedIssue) throw new Error("Missing issue");
+      for (const phase of ["authorized", "authorized", "verified", "verified"] as const)
+        s.engine.board.recordRunnerCheckpointAlias(
+          retainedIssue,
+          sessionId,
+          retained.ref,
+          reference,
+          retained.sha,
+          phase,
+        );
+      const audit = s.engine.log.list({ sessionId, types: ["session.checkpoint_alias"] });
+      expect(audit.map(({ line }) => line.payload.state)).toEqual(["authorized", "verified"]);
       expect(await storage.retained(s.projectId, retained.ref)).toBe(retained.sha);
     } finally {
       await s.engine.close();
@@ -349,12 +362,13 @@ it("aliases each same-issue checked SHA in its exact slot and audits the verifie
     new Uint8Array([2]),
   );
   expect(f.board.recordRunnerCheckpointAlias).toHaveBeenNthCalledWith(
-    2,
+    4,
     f.issue,
     f.session.id,
     f.other,
     checkpointAlias(f.session.id, 1),
     f.alternate,
+    "verified",
   );
 });
 
@@ -400,4 +414,23 @@ it("requires affirmative runner absence before calling a missing preparation dis
   f.client.preparationStatus.mockResolvedValueOnce({ state: "absent" });
   await expect(f.adapter.discardPreparation(f.session.id)).resolves.toBeUndefined();
   expect(f.client.terminationStatus).toHaveBeenCalledOnce();
+});
+
+it("audits an authorized checkpoint upload even when the runner acknowledgment is lost", async () => {
+  const f = adapterFixture();
+  f.client.importCheckpoint.mockRejectedValueOnce(
+    new RunnerError("upstream", "Fixture response lost."),
+  );
+  await expect(f.prepare([f.ref])).rejects.toMatchObject({ error: { code: "upstream" } });
+  expect(f.board.recordRunnerCheckpointAlias).toHaveBeenCalledExactlyOnceWith(
+    f.issue,
+    f.session.id,
+    f.ref,
+    checkpointAlias(f.session.id, 0),
+    f.sha,
+    "authorized",
+  );
+  expect(f.board.recordRunnerCheckpointAlias.mock.invocationCallOrder[0]).toBeLessThan(
+    f.client.importCheckpoint.mock.invocationCallOrder[0] ?? 0,
+  );
 });
