@@ -64,6 +64,7 @@ export interface HistoricalUsageRow extends Omit<ModelUsage, "modelName"> {
 
 export interface UsageHistory extends UsagePeriod {
   rows: HistoricalUsageRow[];
+  truncated: boolean;
 }
 
 export interface UsageError {
@@ -77,4 +78,16 @@ export interface UsageError {
 export interface UsageErrorPage extends UsagePeriod {
   errors: UsageError[];
   nextCursor: string | null;
+}
+
+export interface SessionModelUsage {
+  id: string;
+  ts: string;
+  role: string;
+  model: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number | null;
+  failed: boolean;
+  error: Pick<UsageError, "code" | "message"> | null;
 }

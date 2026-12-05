@@ -11,6 +11,7 @@ it("switches the historical period, submits custom UTC values and pages safe err
   const api = {
     usageHistory: vi.fn(async (period: UsagePeriod) => ({
       ...period,
+      truncated: true,
       rows: [
         {
           model: "Explore",
@@ -40,6 +41,7 @@ it("switches the historical period, submits custom UTC values and pages safe err
   const user = userEvent.setup();
   render(<UsageHistory api={api} />);
   expect(await screen.findByRole("table", { name: "Historical model usage" })).toBeTruthy();
+  expect(screen.getByText(/Narrow the date range/)).toBeTruthy();
   expect(await screen.findByText("The model call timed out.")).toBeTruthy();
   const range = () => api.usageHistory.mock.lastCall?.[0];
   const length = () => {
