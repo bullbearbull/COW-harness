@@ -8,6 +8,10 @@ interface EventStreamOptions {
   connection: Connection;
   signal: AbortSignal;
   onEvent: (line: EventLogLine) => void;
+  /** Rebuild stream-derived totals when the lost cursor requires reading from the beginning. */
+  onReplayStart?: () => void;
+  /** Feed the rebuild across lost-cursor recovery and its later resumptions. */
+  onReplayDuplicate?: (line: EventLogLine) => void;
   onStatus?: (status: StreamStatus, detail?: string) => void;
   since?: string;
   fetchImpl?: typeof fetch;
@@ -79,8 +83,9 @@ export function openEventStream(options: EventStreamOptions): void {
         // During the one cursor-free response, replay is oldest-first. Freeze the
         // bounded pre-recovery window so old frames cannot evict newer duplicates
         // before they arrive. The resume cursor still advances on applied frames.
-        const recovering = openingWithoutCursor;
+        const recovering = didResetCursor && !headers.has("Last-Event-ID");
         openingWithoutCursor = false;
+        if (recovering) options.onReplayStart?.();
         // Reuse the regular reopen notification so the workspace refreshes once.
         onStatus?.("open");
         const decoder = new TextDecoder();
@@ -97,9 +102,13 @@ export function openEventStream(options: EventStreamOptions): void {
             retryDetail = "Invalid event. Reconnecting from the last applied event.";
             throw new Error(retryDetail);
           }
-          if (appliedIds.has(parsed.data.id)) return;
+          const alreadyApplied = appliedIds.has(parsed.data.id);
+          // A cursor-based reconnect can resume a partial rebuild, so a frame
+          // known to the original stream may still be new to the rebuild.
+          if (alreadyApplied && !didResetCursor) return;
           try {
-            onEvent(parsed.data);
+            if (alreadyApplied) options.onReplayDuplicate?.(parsed.data);
+            else onEvent(parsed.data);
           } catch {
             retryDetail = "Could not apply event. Reconnecting from the last applied event.";
             throw new Error(retryDetail);

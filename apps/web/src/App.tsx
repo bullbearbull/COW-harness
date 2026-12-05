@@ -1,4 +1,4 @@
-import { MessageEnvelope } from "@cow-harness/protocol";
+import { type EventLogLine, MessageEnvelope } from "@cow-harness/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BoardClient } from "./api/board";
 import { type BoardScope, boardScopes } from "./api/board-events";
@@ -132,7 +132,12 @@ function Workspace({
   useEffect(() => {
     const controller = new AbortController();
     const seen = new Set<string>();
-    const acceptTurn = recentTurnIds();
+    let acceptTurn = recentTurnIds();
+    function countTurn(line: EventLogLine) {
+      if (line.type === "model.turn" && acceptTurn(line.id)) {
+        setUsage((previous) => addTurn(previous, line.payload));
+      }
+    }
     const assignments = createRefreshQueue(async () => {
       if (!controller.signal.aborted) setAssignmentRevision((revision) => revision + 1);
     });
@@ -178,6 +183,11 @@ function Workspace({
         }
         opened = true;
       },
+      onReplayStart: () => {
+        acceptTurn = recentTurnIds();
+        setUsage(new Map());
+      },
+      onReplayDuplicate: countTurn,
       onEvent: (line) => {
         const scopes = line.project === connection.projectId ? boardScopes(line) : [];
         if (scopes.length > 0) {
@@ -190,9 +200,7 @@ function Workspace({
         if (line.project === connection.projectId && line.type === "memory.updated")
           setMemoryRevision((revision) => revision + 1);
         if (line.type === "model.assignment") assignments.schedule();
-        if (line.type === "model.turn" && acceptTurn(line.id)) {
-          setUsage((previous) => addTurn(previous, line.payload));
-        }
+        countTurn(line);
         if (
           line.type.startsWith("message.thread.") ||
           line.type.startsWith("message.decision.") ||

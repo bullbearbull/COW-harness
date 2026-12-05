@@ -37,7 +37,8 @@ const RECENT_TURN_LIMIT = 256;
 /**
  * The server resumes strictly after Last-Event-ID. This fixed-size window
  * ignores additional nearby transport replays without assuming event IDs
- * sort across server process restarts.
+ * sort across server process restarts. A cursor-free replay re-creates this
+ * window and the totals together, counting each row of the ordered log once.
  */
 export function recentTurnIds(): (id: string) => boolean {
   const seen = new Set<string>();

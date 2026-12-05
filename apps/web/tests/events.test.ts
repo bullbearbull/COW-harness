@@ -292,6 +292,41 @@ it("reopens once without a lost cursor and does not reapply previously delivered
   controller.abort();
 });
 
+it("resumes from the last skipped frame when cursor-free replay only delivers duplicates", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const onReplayStart = vi.fn();
+  const onReplayDuplicate = vi.fn();
+  const one = chatEvent(1, "One");
+  const two = chatEvent(2, "Two");
+  const three = chatEvent(3, "Three");
+  const encoder = new TextEncoder();
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(response(encoder.encode([one, two, three].map(streamEntry).join(""))))
+    .mockResolvedValueOnce(invalidResume())
+    .mockResolvedValueOnce(response(encoder.encode([one, two].map(streamEntry).join(""))))
+    .mockResolvedValueOnce(new Response(new ReadableStream()));
+  openEventStream({
+    connection,
+    signal: controller.signal,
+    onEvent,
+    onReplayStart,
+    onReplayDuplicate,
+    fetchImpl,
+    retryDelaysMs: [100],
+  });
+  await vi.advanceTimersByTimeAsync(200);
+  expect(onEvent.mock.calls).toEqual([[one], [two], [three]]);
+  expect(onReplayStart).toHaveBeenCalledOnce();
+  expect(onReplayDuplicate.mock.calls).toEqual([[one], [two]]);
+  expect(
+    fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get("Last-Event-ID")),
+  ).toEqual([null, three.id, null, two.id]);
+  controller.abort();
+});
+
 it("retains exactly the last 5,000 applied IDs for cursor-free replay", async () => {
   vi.useFakeTimers();
   const controller = new AbortController();
