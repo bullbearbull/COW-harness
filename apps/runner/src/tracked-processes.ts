@@ -303,6 +303,15 @@ export class TrackedProcessJournal {
     });
   }
 
+  /** A timed-out caller will not launch; wait for the real write before repairing disk. */
+  private repairUnlaunchedAfterDrain(affected: ReadonlySet<string>): void {
+    void this.tail
+      .then(() => this.write((signal) => this.commit(this.rows, this.intents, affected, signal)))
+      .catch(() => {
+        this.warn("The runner could not clear a never-executed command start intent.");
+      });
+  }
+
   begin(
     session: string,
     workspace: string,
@@ -320,14 +329,16 @@ export class TrackedProcessJournal {
       try {
         await this.commit(rows, intents, affected, signal);
       } catch (error) {
-        if (error instanceof JournalWriteError && error.renamed && !signal.aborted) {
-          // This exact intent is already visible on disk, but command
-          // admission cannot proceed after a failed durability barrier.
-          // Rewrite the previous state (which excludes this never-used ID).
+        if (error instanceof JournalWriteError && signal.aborted) {
+          this.repairUnlaunchedAfterDrain(affected);
+        } else if (error instanceof JournalWriteError && error.renamed) {
+          // No command can launch after a failed durability barrier. Rewrite
+          // the last confirmed state, keeping all independently owned intents.
           try {
             await this.commit(this.rows, this.intents, affected, signal);
           } catch {
-            this.warn("The runner could not clear a never-executed command start intent.");
+            if (signal.aborted) this.repairUnlaunchedAfterDrain(affected);
+            else this.warn("The runner could not clear a never-executed command start intent.");
           }
         }
         throw error;

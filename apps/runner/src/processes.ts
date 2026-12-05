@@ -594,9 +594,12 @@ export class ProcessTracker {
     }
   }
 
-  private requireNoStartFence(worktree: string) {
+  private requireNoStartFence(worktree: string, includeFailedStarts = true) {
     const workspace = workspaceKey(worktree);
-    if (this.fencedWorkspaces.has(workspace) || (this.failedStarts.get(workspace)?.size ?? 0) > 0)
+    if (
+      this.fencedWorkspaces.has(workspace) ||
+      (includeFailedStarts && (this.failedStarts.get(workspace)?.size ?? 0) > 0)
+    )
       throw new RunnerError(
         "conflict",
         "A previous command start could not be verified. Workspace operations require operator reconciliation.",
@@ -619,10 +622,11 @@ export class ProcessTracker {
     this.failedStarts.set(workspace, starts);
   }
 
-  private async releaseAbsentStarts(workspace: string) {
+  private async releaseAbsentStarts(workspace: string, sessionId?: string) {
     const starts = this.failedStarts.get(workspace);
     if (starts === undefined) return;
     for (const failed of starts) {
+      if (sessionId !== undefined && failed.session !== sessionId) continue;
       if ((await this.observeGroup(failed.pid, failed.start)) !== "gone") continue;
       await this.journal?.cancelIntent(failed.intent);
       if (failed.start !== undefined) {
@@ -1473,10 +1477,9 @@ export class ProcessTracker {
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
     if (!this.restored) await this.ready;
-    const failedWorkspace = workspaceKey(worktree);
-    if (this.failedStarts.has(failedWorkspace)) await this.releaseAbsentStarts(failedWorkspace);
-    if ((this.failedStarts.get(failedWorkspace)?.size ?? 0) > 0) throw verificationError();
-    this.requireNoStartFence(worktree);
+    // In-process starts still have their exact process identity available to
+    // the regular verified stop. A restart-only fence has no such proof.
+    this.requireNoStartFence(worktree, false);
     checkSessionId(sessionId);
     const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
@@ -1504,6 +1507,13 @@ export class ProcessTracker {
           grace,
           cleanup.confirmed,
         );
+        if (this.failedStarts.has(workspace)) {
+          await this.releaseAbsentStarts(workspace, sessionId);
+          if (
+            [...(this.failedStarts.get(workspace) ?? [])].some((item) => item.session === sessionId)
+          )
+            throw verificationError();
+        }
         if (owner === workspace || admission.cleanups.size === 1)
           await this.forgetTracked(sessionId);
         admission.cleanups.delete(workspace);
@@ -1522,8 +1532,7 @@ export class ProcessTracker {
     if (process.platform !== "linux") throw unsupportedWorkspace();
     if (!this.restored) await this.ready;
     const workspace = workspaceKey(worktree);
-    if (this.failedStarts.has(workspace)) await this.releaseAbsentStarts(workspace);
-    this.requireNoStartFence(worktree);
+    this.requireNoStartFence(worktree, false);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;
     const { confirmed } = admission;
@@ -1544,6 +1553,8 @@ export class ProcessTracker {
       if ((await observe()).pids.length > 0) {
         throw new RunnerError("upstream", "Some processes of the workspace did not stop.");
       }
+      if (this.failedStarts.has(workspace)) await this.releaseAbsentStarts(workspace);
+      this.requireNoStartFence(worktree);
     } catch (error) {
       if (!signalDelivered) throw error;
       if (error instanceof RunnerError) {

@@ -10,6 +10,9 @@ import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { temp } from "./fixture.js";
 
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
+const pauseDirectorySync = vi.hoisted(() => ({
+  wait: undefined as (() => Promise<void>) | undefined,
+}));
 const pauseFileSync = vi.hoisted(() => ({ wait: undefined as (() => Promise<void>) | undefined }));
 
 function latch() {
@@ -34,6 +37,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         fd.sync = async () => {
           failDirectorySync.remaining -= 1;
           throw new Error("Fixture directory sync failed.");
+        };
+      }
+      const waitDirectory = pauseDirectorySync.wait;
+      if (
+        typeof args[1] === "number" &&
+        (args[1] & constants.O_DIRECTORY) !== 0 &&
+        waitDirectory !== undefined
+      ) {
+        pauseDirectorySync.wait = undefined;
+        const sync = fd.sync.bind(fd);
+        fd.sync = async () => {
+          await waitDirectory();
+          await sync();
         };
       }
       const wait = pauseFileSync.wait;
@@ -79,6 +95,7 @@ async function fixture() {
   let unknown = false;
   let exitOnMarker = false;
   let unmarkedOutside = false;
+  let verifyMarker = false;
   const inspection = {
     table: async () =>
       new Map(
@@ -88,6 +105,7 @@ async function fixture() {
       ),
     readEnvironment: async () => {
       if (unmarkedOutside) return "";
+      if (verifyMarker) return `COW_SESSION=${session}\0COW_WORKSPACE=${workspace}\0`;
       if (exitOnMarker) {
         live = undefined;
         return "COW_SESSION=ses_Other";
@@ -131,6 +149,9 @@ async function fixture() {
     journal,
     open,
     snapshot: inspection.table,
+    markVerified() {
+      verifyMarker = true;
+    },
     leaveMember(outside = false) {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
@@ -723,6 +744,75 @@ it.runIf(process.platform === "linux")(
         server.close(() => resolve());
         server.closeAllConnections();
       });
+    }
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "rewrites a never-launched intent after a post-rename deadline and physical drain",
+  async () => {
+    const f = await fixture();
+    const journal = f.open(250);
+    const entered = latch();
+    const release = latch();
+    const launch = vi.fn();
+    pauseDirectorySync.wait = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    const request = journal.begin(f.session, f.workspace, null, () => "unknown").then(launch);
+    void request.catch(() => {});
+    try {
+      await entered.promise;
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toEqual([
+        expect.objectContaining({ session: f.session }),
+      ]);
+      await expect(request).rejects.toMatchObject({ error: { code: "timeout" } });
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      pauseDirectorySync.wait = undefined;
+      release.resolve();
+    }
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    });
+    await expect(f.tracker().requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+  },
+);
+
+it.runIf(process.platform === "linux").each(["session", "workspace"] as const)(
+  "lets a verified %s stop drain an active failed-start fence",
+  async (scope) => {
+    const f = await fixture();
+    f.markVerified();
+    const tracker = f.tracker();
+    await tracker.ready;
+    tracker.bindWorkspace(f.session, f.workspace);
+    const intent = await tracker.beginCommand(f.session, f.workspace, null);
+    failDirectorySync.remaining = 1;
+    try {
+      const registration = tracker.track(f.session, 1297023, null, intent);
+      if (!registration) throw new Error("Missing fixture registration.");
+      await expect(registration.saved).rejects.toMatchObject({ error: { code: "upstream" } });
+      expect(() => tracker.commandAdmission(f.session, f.workspace)).toThrow(
+        /could not be verified/,
+      );
+      f.deliver.mockImplementation(() => {
+        f.vanished();
+        return true;
+      });
+      await expect(
+        scope === "workspace"
+          ? tracker.stopWorkspace(f.workspace)
+          : tracker.stopAll(f.session, f.workspace, { graceMs: 0 }),
+      ).resolves.toBeDefined();
+      expect(f.deliver.mock.calls).toEqual(
+        expect.arrayContaining([expect.arrayContaining(["SIGTERM"])]),
+      );
+      await expect(tracker.requireReconciledWorkspace(f.workspace)).resolves.toBeUndefined();
+      expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toBeUndefined();
+    } finally {
+      failDirectorySync.remaining = 0;
     }
   },
 );
