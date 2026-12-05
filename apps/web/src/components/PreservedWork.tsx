@@ -81,6 +81,9 @@ function PreservedEntry({
         ) : (
           <section className="decision" aria-label="Discard preserved work">
             <p>Discard this local copy of the commit? No remote branch will be deleted.</p>
+            <p>
+              Ref <code>{ref}</code>, commit <code>{sha}</code>
+            </p>
             {decision.status === "open" && (
               <button
                 type="button"

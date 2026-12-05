@@ -199,7 +199,7 @@ export class PreservedRefs {
         return;
       }
       const recorded = this.#retained(issue, action.ref);
-      if (recorded === undefined) {
+      if (recorded === undefined && previous === undefined) {
         this.log.transaction(() => {
           this.board.closeClearedPreservedDecision(
             card,
@@ -207,19 +207,20 @@ export class PreservedRefs {
             action.sha,
             this.#meta(issue, personId),
           );
-          this.board.releaseExternal(key);
         });
         result = { discarded: false, alreadyCleared: true };
         return;
       }
-      if (recorded.sha !== action.sha) throw conflict("The recorded preserved commit changed.");
+      if (recorded !== undefined && recorded.sha !== action.sha)
+        throw conflict("The recorded preserved commit changed.");
       projectRepo(this.#requireOwner(issue, personId), action.repo);
       const ports = this.#requirePorts();
       const session = this.#session(issue, action.ref);
       if (this.board.listSessions(issue.id).some((row) => row.writes && row.finalizedAt === null))
         throw conflict("Wait for this issue's write sessions to finish first.");
       const live = await ports.git.retained(projectId, action.ref);
-      if (live !== action.sha && !(live === null && previous?.result === null))
+      const reconcile = live === null && previous?.result === null;
+      if ((!reconcile && live !== action.sha) || (recorded === undefined && !reconcile))
         throw conflict("The preserved Git ref moved or is no longer present.");
 
       // Reconcile a crash after Git CAS but before the SQL commit. The durable
@@ -260,7 +261,8 @@ export class PreservedRefs {
         }
       }
       this.log.transaction(() => {
-        if (this.#retained(issue, action.ref)?.sha !== action.sha)
+        const current = this.#retained(issue, action.ref);
+        if (current?.sha !== action.sha && !(current === undefined && reconcile))
           throw conflict("The recorded preserved commit changed during cleanup.");
         this.board.clearUnpushed(issue.id, [action.ref]);
         this.board.finishExternal(key, { discarded: true });

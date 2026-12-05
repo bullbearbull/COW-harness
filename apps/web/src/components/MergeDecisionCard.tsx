@@ -22,11 +22,7 @@ export function WorkspaceDecisionCard(props: Props) {
     return (
       <section className="decision" aria-label="Preserved work decision">
         <h3>{decision.request.question}</h3>
-        <p>
-          {decision.execution?.detail.reason === "preserved_ref_already_cleared"
-            ? "The preserved work was already cleared; no discard was performed."
-            : "Review or retry this decision in the issue’s preserved work section."}
-        </p>
+        <p>{preservedDecisionStatus(decision)}</p>
       </section>
     );
   return (
@@ -37,6 +33,20 @@ export function WorkspaceDecisionCard(props: Props) {
       onAccepted={onAccepted}
     />
   );
+}
+
+function preservedDecisionStatus(decision: DecisionView): string {
+  if (decision.execution?.detail.reason === "preserved_ref_already_cleared")
+    return "The preserved work was already cleared; no discard was performed.";
+  if (decision.execution?.ok === true) return "The local copy was discarded.";
+  if (decision.status === "open")
+    return "Review this decision in the issue’s preserved work section.";
+  if (decision.status === "answered") {
+    if (decision.chosen === 0) return "The local copy was kept.";
+    if (decision.chosen === 1 && decision.executedAt === null)
+      return "Retry the approved discard in the issue’s preserved work section.";
+  }
+  return "This preserved work decision is closed.";
 }
 
 function MergeDecisionCard(props: Props) {

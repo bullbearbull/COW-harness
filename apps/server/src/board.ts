@@ -1289,6 +1289,11 @@ export class Board extends BoardData {
     this.#db.insert(t.issueUnpushed).values({ issueId, ref, sha }).onConflictDoNothing().run();
   }
 
+  hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
+    const key = effectKey("preserved-ref-discard", projectId, issueId, ref, sha);
+    return this.getExternal(key)?.result === null;
+  }
+
   clearUnpushed(issueId: string, refs: string[], cleanup?: ChangeMeta & { projectId: string }) {
     if (refs.length === 0) return;
     this.#log.transaction(() => {
@@ -1297,17 +1302,16 @@ export class Board extends BoardData {
         .where(and(eq(t.issueUnpushed.issueId, issueId), inArray(t.issueUnpushed.ref, refs)))
         .returning()
         .all();
-      if (cleanup === undefined || removed.length === 0 || cleanup.threadId === null) return;
-      const cards = this.listDecisions(cleanup.threadId);
+      if (cleanup === undefined || removed.length === 0) return;
+      const cards = cleanup.threadId === null ? [] : this.listDecisions(cleanup.threadId);
       for (const { ref, sha } of removed) {
+        if (this.hasPendingPreservedDiscard(cleanup.projectId, issueId, ref, sha)) {
+          // Keep the local listing and the owner's retry anchor until its receipt settles.
+          this.recordUnpushed(issueId, ref, sha);
+          continue;
+        }
         for (const card of cards) {
-          if (
-            card.issueId === issueId &&
-            this.closeClearedPreservedDecision(card, ref, sha, cleanup)
-          )
-            this.releaseExternal(
-              effectKey("preserved-ref-discard", cleanup.projectId, issueId, ref, sha),
-            );
+          if (card.issueId === issueId) this.closeClearedPreservedDecision(card, ref, sha, cleanup);
         }
       }
     });
@@ -1339,7 +1343,8 @@ export class Board extends BoardData {
         action?.type !== "preserved_ref.discard" ||
         action.issueId !== current.issueId ||
         action.ref !== ref ||
-        action.sha !== sha
+        action.sha !== sha ||
+        this.hasPendingPreservedDiscard(meta.projectId, action.issueId, ref, sha)
       )
         return false;
       this.withdrawDecision(current.id);

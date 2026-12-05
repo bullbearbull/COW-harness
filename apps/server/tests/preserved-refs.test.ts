@@ -239,6 +239,46 @@ it("reconciles an interruption after the local ref was deleted without removing 
   expect(restarted.board.listUnpushed(f.issue.id)).toHaveLength(0);
 });
 
+it.each(["worker cleanup", "missing listing"] as const)(
+  "keeps a claimed owner discard for retry after %s",
+  async (caseName) => {
+    const f = await fixture();
+    const card = await f.open();
+    const id = card.split("/").at(-1) ?? "";
+    expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+    f.dropExpected.mockImplementationOnce(async () => {
+      f.refs.delete(f.ref);
+      throw new ToolFailure("upstream", "The local result was not delivered in the fixture.");
+    });
+    expect((await f.request(`${card}/execute`, {})).status).toBe(502);
+    const board = f.engine.board;
+    if (f.issue.teamId === null) throw new Error("fixture team missing");
+    const done = board
+      .listStatuses(f.projectId, f.issue.teamId)
+      .find((status) => status.type === "completed");
+    if (done === undefined) throw new Error("fixture completion status missing");
+    board.updateIssue(f.issue.id, { statusId: done.id }, f.meta);
+    await f.finalizer.cleanupClosed(f.issue.id);
+    expect(board.getDecision(id)).toMatchObject({ status: "answered", execution: null });
+    const listed = await (await f.request()).json();
+    expect(listed).toMatchObject({ refs: [{ ref: f.ref, decision: { id, status: "answered" } }] });
+    expect(() =>
+      board.setProjectRepository(f.projectId, { repo: "acme/app", baseBranch: "new-base" }),
+    ).toThrow(/repository decisions or effect claims/);
+    if (caseName === "missing listing") board.clearUnpushed(f.issue.id, [f.ref]);
+    expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
+    expect(board.getDecision(id)).toMatchObject({ status: "answered", execution: { ok: true } });
+    expect(f.drop).not.toHaveBeenCalled();
+    expect(f.dropExpected).toHaveBeenCalledTimes(1);
+    expect(
+      f.engine.log.list({ projectId: f.projectId, types: ["decision.no_effect"] }),
+    ).toHaveLength(0);
+    expect(
+      f.engine.log.list({ projectId: f.projectId, types: ["decision.executed"] }),
+    ).toHaveLength(1);
+  },
+);
+
 it("refuses to discard when a card was answered Keep", async () => {
   const f = await fixture();
   const card = await f.open();

@@ -324,10 +324,11 @@ export class WorkerFinalizer {
     };
     await board.withClosedRecovery(issueId, async () => {
       if (eligible() === undefined) return;
-      for (const { ref } of board.listUnpushed(issueId)) {
+      for (const { ref, sha } of board.listUnpushed(issueId)) {
         signal?.throwIfAborted();
         const issue = eligible();
         if (issue === undefined) return;
+        if (board.hasPendingPreservedDiscard(issue.projectId, issueId, ref, sha)) continue;
         await git.drop(issue.projectId, ref);
         board.clearUnpushed(issueId, [ref], {
           projectId: issue.projectId,
@@ -569,6 +570,15 @@ export class WorkerFinalizer {
         if (!start.consumed.includes(retained.ref)) continue;
         control.signal?.throwIfAborted();
         const current = await git.retained(target.project.id, retained.ref);
+        if (
+          board.hasPendingPreservedDiscard(
+            target.project.id,
+            target.issue.id,
+            retained.ref,
+            retained.sha,
+          )
+        )
+          continue;
         const proof = plan.consumedProof ?? [];
         if (proof.some((item) => item.ref === retained.ref && item.sha === retained.sha)) {
           // Reconcile a crash after the Git removal but before the row update.
