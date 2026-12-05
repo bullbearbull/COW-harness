@@ -322,6 +322,8 @@ describe("board posts and Worker mentions", () => {
     });
     expect(s.workers.started[0]).toMatchObject({ directive: first.comment.body });
     const follow = { body: "Now check the tests @worker @WORKER." };
+    const gateway: WorkerGateway = s.workers;
+    const prompt = vi.spyOn(gateway, "prompt");
     const second = await json(s.request(path, "POST", follow, "post-2"), 201);
     expect(second.mentionDispatches).toMatchObject([
       { role: "worker", sessionId, status: "prompted" },
@@ -329,6 +331,15 @@ describe("board posts and Worker mentions", () => {
     expect(await json(s.request(path, "POST", follow, "post-2"), 201)).toEqual(second);
     expect(s.workers.started).toHaveLength(1);
     expect(s.workers.prompted).toEqual([{ sessionId, text: follow.body }]);
+    const attempt = s.engine.log.list({
+      projectId: s.projectId,
+      issueId: issue.id,
+      sessionId,
+      types: ["session.prompt_attempted"],
+      latest: 1,
+    })[0]?.line;
+    expect(attempt?.payload.source).toBe("mention");
+    expect(prompt.mock.calls[0]?.[2]?.attemptId).toBe(attempt?.id);
     expect(s.board.listComments(issue.id)).toHaveLength(2);
     expect(s.board.listMentions(issue.id)).toMatchObject([
       { commentId: first.comment.id, sessionId },
@@ -1091,6 +1102,215 @@ describe("board posts and Worker mentions", () => {
     ]);
     expect(s.workers.prompted.map(({ text }) => text)).toEqual([a.body, b.body]);
   });
+
+  it.each(["marker", "lookup"] as const)(
+    "recovers a refused delegate start without replay when optional %s fails",
+    async (failure) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-refusal-recovery-"));
+      const db = join(dir, "board.sqlite");
+      const s = fixture(setup({ databasePath: db }));
+      let engine = s.engine;
+      try {
+        const { first, pending } = await twoSearchIssues(s);
+        const pendingWorkers = new FakeWorkers();
+        engine = reopen(s, db, pendingWorkers);
+        const staged = fixture({ ...s, engine, workers: pendingWorkers });
+        engines.pop();
+        const issue = staged.issue();
+        const path = `/issues/${issue.id}`;
+        const patch = { delegateId: s.workerId, description: "Refused fixture start." };
+        const sent = await json(staged.request(path, "PATCH", patch));
+        expect(sent.dispatch).toMatchObject({ status: "pending" });
+        const row = staged.board
+          .boardDispatchesToRecover()
+          .find(({ sessionId }) => sessionId === sent.dispatch.sessionId);
+        if (row === undefined) throw new Error("Missing reserved fixture start.");
+        expect(staged.board.claimBoardDispatch(row.id, "previous-boot")).toBe(true);
+        const meta = { ...s.meta, projectId: s.projectId, causedBy: row.postEventId };
+        staged.engine.log.append({
+          ...meta,
+          type: "session.start_refused",
+          payload: { issueId: issue.id, sessionId: row.sessionId },
+        });
+        if (failure === "lookup") {
+          // The refusal already released the lease before the process exited.
+          staged.board.setSessionState(row.sessionId, "error", meta);
+          staged.board.finalizeSession(row.sessionId, meta);
+        }
+        const workers = new FakeWorkers();
+        engine = reopen(staged, db, workers);
+        const api = fixture({ ...s, engine, workers });
+        engines.pop();
+        const log = engine.log;
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        if (failure === "marker") {
+          const append = log.append.bind(log);
+          vi.spyOn(log, "append").mockImplementation((event) => {
+            if (event.type === "session.start_rejected") throw new Error("Fixture marker failure.");
+            return append(event);
+          });
+        } else {
+          const list = log.list.bind(log);
+          vi.spyOn(log, "list").mockImplementation((query) => {
+            if (query?.types?.includes("session.start_refused")) {
+              throw new Error("Fixture lookup failure.");
+            }
+            return list(query);
+          });
+        }
+        engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+          ...s.meta,
+          projectId: s.projectId,
+        });
+        await engine.recoverBoardDispatches();
+        await engine.idle();
+        expect(warn).toHaveBeenCalledOnce();
+        expect(log.list({ types: ["session.start_rejected"] })).toEqual([]);
+        expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+          phase: "settled",
+          outcome: { status: failure === "marker" ? "failed" : "unknown" },
+        });
+        expect(engine.board.getSession(row.sessionId)).toMatchObject({
+          state: "error",
+          finalizedAt: expect.any(String),
+        });
+        expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+          { phase: "settled", outcome: { status: "started" } },
+        ]);
+        expect(workers.started.map(({ directive }) => directive)).toEqual(["@search queued"]);
+        if (failure === "lookup") {
+          expect(await json(api.request(path, "PATCH", patch))).not.toHaveProperty("dispatch");
+          expect(workers.started).toHaveLength(1);
+        } else {
+          const proof = log.list({
+            types: ["session.updated"],
+            issueId: issue.id,
+            sessionId: row.sessionId,
+            causedBy: row.postEventId,
+            latest: 1,
+          })[0]?.line;
+          expect(proof?.payload).toMatchObject({
+            confirmedStartRefusal: true,
+            state: { to: "error" },
+          });
+          const retry = await json(api.request(path, "PATCH", patch));
+          expect(retry.dispatch).toMatchObject({
+            status: "started",
+            sessionId: expect.any(String),
+          });
+          expect(retry.dispatch.sessionId).not.toBe(row.sessionId);
+          expect(workers.started.map(({ directive }) => directive)).toEqual([
+            "@search queued",
+            patch.description,
+          ]);
+        }
+      } finally {
+        if (engines.includes(engine)) closeFixture(engine);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["exact Worker", "different attempt", "late Worker", "late canonical"] as const)(
+    "retries a settled delegate prompt only with exact refusal evidence (%s)",
+    async (proof) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-prompt-refusal-recovery-"));
+      const db = join(dir, "board.sqlite");
+      const s = fixture(setup({ databasePath: db }));
+      let engine = s.engine;
+      try {
+        const issue = s.issue({ description: "Fixture initial request." });
+        const path = `/issues/${issue.id}`;
+        await json(s.request(path, "PATCH", { delegateId: s.workerId }));
+        await json(s.request(path, "PATCH", { delegateId: null }));
+        const patch = { delegateId: s.workerId, description: "Fixture follow-up request." };
+        const sent = await json(s.request(path, "PATCH", patch));
+        expect(sent.dispatch).toMatchObject({ status: "prompted" });
+        const sessionId = sent.dispatch.sessionId;
+        const attempt = s.engine.log.list({
+          projectId: s.projectId,
+          issueId: issue.id,
+          sessionId,
+          types: ["session.prompt_attempted"],
+          latest: 1,
+        })[0]?.line;
+        if (attempt === undefined) throw new Error("Missing authored fixture prompt.");
+        const post = s.engine.log.append({
+          ...s.meta,
+          projectId: s.projectId,
+          type: "session.directive_queued",
+          payload: { issueId: issue.id, sessionId, directive: patch.description },
+        });
+        // Reconstruct the durable receipt left if the old process accepted
+        // the queued prompt but exited before recording its acknowledgement.
+        const row = s.board.reserveBoardDispatch({
+          postId: post.id,
+          postEventId: post.id,
+          sessionId,
+          roleId: "worker",
+          source: "delegate",
+          mentionId: null,
+          recipe: { kind: "prompt", attemptId: attempt.id, queued: true },
+        });
+        expect(s.board.claimBoardDispatch(row.id, "previous-boot")).toBe(true);
+        expect(s.workers.prompted).toHaveLength(1);
+        const late = proof.startsWith("late");
+        const refusal = {
+          projectId: s.projectId,
+          threadId: issue.threadId,
+          actor: { kind: "worker", id: s.workerId } as const,
+          trust: "relay" as const,
+          type: proof === "late canonical" ? "session.prompt_rejected" : "session.prompt_refused",
+          causedBy: proof === "different attempt" ? row.postEventId : attempt.id,
+          payload: { issueId: issue.id, sessionId, reason: "repeated_failure" },
+        } as const;
+        if (!late) s.engine.log.append(refusal);
+        const workers = new FakeWorkers();
+        const gateway: WorkerGateway = workers;
+        const prompt = vi.spyOn(gateway, "prompt");
+        engine = reopen(s, db, workers);
+        const api = fixture({ ...s, engine, workers });
+        engines.pop();
+        const list = engine.log.list.bind(engine.log);
+        const lookup = late
+          ? vi.spyOn(engine.log, "list").mockImplementation((query) => {
+              if (query?.types?.includes("session.prompt_refused"))
+                throw new Error("Fixture lookup failure.");
+              return list(query);
+            })
+          : undefined;
+        if (late) vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        await engine.recoverBoardDispatches();
+        lookup?.mockRestore();
+        expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+          phase: "settled",
+          outcome: { status: proof === "exact Worker" ? "failed" : "unknown" },
+        });
+        expect(prompt).not.toHaveBeenCalled();
+        if (late) {
+          expect(await json(api.request(path, "PATCH", patch))).not.toHaveProperty("dispatch");
+          expect(prompt).not.toHaveBeenCalled();
+          engine.log.append(refusal);
+        }
+        const retried = await json(api.request(path, "PATCH", patch));
+        if (proof !== "different attempt") {
+          expect(retried).toMatchObject({
+            dispatch: { status: "prompted", sessionId: row.sessionId },
+          });
+          expect(prompt).toHaveBeenCalledOnce();
+          const next = prompt.mock.calls[0]?.[2]?.attemptId;
+          expect(next).toEqual(expect.any(String));
+          expect(next).not.toBe(attempt.id);
+        } else {
+          expect(retried).not.toHaveProperty("dispatch");
+          expect(prompt).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (engines.includes(engine)) closeFixture(engine);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("keeps requests and drain fenced while retrying durable inherited settlement", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cow-board-recovery-write-"));
@@ -2010,6 +2230,7 @@ describe("board posts and Worker mentions", () => {
     ]);
     expect(gateway).toHaveBeenCalledWith(expect.any(String), "@worker follow-up", {
       requireRuntime: true,
+      attemptId: expect.any(String),
       fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
     });
   });

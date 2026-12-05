@@ -1205,21 +1205,9 @@ export class Board extends BoardData {
         .get() !== undefined
     )
       return false;
-    // A late refusal for an older attempt must not reopen a retry after a newer attempt.
-    const exactAttempt = and(eventScope, eq(t.event.causedBy, attempt.id));
-    const rejected = this.#db
-      .select({ id: t.event.id })
-      .from(t.event)
-      .where(and(exactAttempt, eq(t.event.type, "session.prompt_rejected")))
-      .get();
-    if (rejected !== undefined) return true;
-
-    // This independent Worker proof can survive a failed optional rejection
-    // audit/UI note. Require its own delegate attempt, not a mention receipt.
-    if (attempt.source !== "delegate") return false;
-    // Some live delegate PATCHes don't create a board-dispatch row. If a
-    // row does exist, do not override an in-flight or ambiguous receipt.
-    const unconfirmedBuffer = this.#db
+    // A late refusal may correct an unknown receipt, but not while the
+    // exact attempt is still being settled. A receipt alone is not proof.
+    const pendingBuffer = this.#db
       .select({ id: t.boardDispatch.id })
       .from(t.boardDispatch)
       .where(
@@ -1228,11 +1216,25 @@ export class Board extends BoardData {
           eq(t.boardDispatch.source, "delegate"),
           sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
           sql`json_extract(${t.boardDispatch.recipe}, '$.attemptId') = ${attempt.id}`,
-          sql`(${t.boardDispatch.phase} <> 'settled' OR json_extract(${t.boardDispatch.outcome}, '$.status') IS NOT 'prompted')`,
+          ne(t.boardDispatch.phase, "settled"),
         ),
       )
       .get();
-    if (unconfirmedBuffer !== undefined) return false;
+    if (pendingBuffer !== undefined) return false;
+    const exactAttempt = and(
+      eventScope,
+      eq(t.event.causedBy, attempt.id),
+      sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+    );
+    const rejected = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(and(exactAttempt, eq(t.event.type, "session.prompt_rejected")))
+      .get();
+    if (rejected !== undefined) return true;
+    // Independent Worker proof can survive a failed optional rejection audit.
+    // Require the explicit delegate source, not a mention or a legacy attempt.
+    if (attempt.source !== "delegate") return false;
     return (
       this.#db
         .select({ id: t.event.id })
@@ -1243,7 +1245,6 @@ export class Board extends BoardData {
             eq(t.event.type, "session.prompt_refused"),
             eq(t.event.actorKind, "worker"),
             eq(t.event.actorId, workerId),
-            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
             sql`json_extract(${t.event.payload}, '$.reason') = 'repeated_failure'`,
           ),
         )

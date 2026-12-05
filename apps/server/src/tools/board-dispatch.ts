@@ -104,6 +104,20 @@ function fallbackPost(
       };
 }
 
+/** Optional evidence may be unavailable without preventing durable settlement. */
+function safelyStoredRefusal(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+): DispatchOutcome | undefined {
+  try {
+    return deps.log.savepoint(() => storedRefusal(deps, row, post));
+  } catch {
+    console.warn("The engine could not read the Worker refusal evidence.");
+    return undefined;
+  }
+}
+
 function finish(
   deps: WorkerCallDeps,
   row: BoardDispatchRow,
@@ -126,12 +140,32 @@ function finish(
       ? { status: "started", sessionId: row.sessionId }
       : proposed;
     if (!board.settleBoardDispatch(row.id, phase, outcome)) return;
-    if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
-      // This request was never sent: release only its own pending lease.
-      if (board.getSession(row.sessionId)?.state === "pending") {
+    const confirmedStartRefusal =
+      phase === "sending" &&
+      row.recipe.kind === "start" &&
+      outcome.status === "failed" &&
+      (reason === "confirmed_refusal" ||
+        (row.source === "delegate" && safelyStoredRefusal(deps, row, post) !== undefined));
+    if (
+      row.recipe.kind === "start" &&
+      outcome.status === "failed" &&
+      (phase === "reserved" || confirmedStartRefusal) &&
+      board.getSession(row.sessionId)?.state === "pending"
+    ) {
+      // Never free the lease of an uncertain send; release only this reserved or refused start.
+      if (confirmedStartRefusal && row.source === "delegate") {
+        board.setSessionState(
+          row.sessionId,
+          "error",
+          { ...meta, causedBy: row.postEventId },
+          { confirmedStartRefusal: true },
+        );
+      } else {
         board.setSessionState(row.sessionId, "error", meta);
-        if (post.session.writes) board.finalizeSession(row.sessionId, meta);
       }
+      if (post.session.writes) board.finalizeSession(row.sessionId, meta);
+    }
+    if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
       log.append({ ...meta, type: "session.start_released", payload: { ...ids, reason } });
       if (
         row.source === "delegate" &&
@@ -149,13 +183,7 @@ function finish(
         payload: { ...ids, ...(reason === undefined ? {} : { reason }) },
       });
     }
-    if (
-      phase === "sending" &&
-      row.recipe.kind === "start" &&
-      row.source === "delegate" &&
-      outcome.status === "failed" &&
-      (reason === "confirmed_refusal" || storedRefusal(deps, row, post) !== undefined)
-    ) {
+    if (confirmedStartRefusal && row.source === "delegate") {
       const recordRetry = () => {
         const scope = {
           projectId: issue.projectId,
@@ -172,17 +200,11 @@ function finish(
           });
         }
       };
-      if (reason === "confirmed_refusal") {
-        // On recovery, the definitive settlement and retry marker commit together.
-        recordRetry();
-      } else {
-        // Live refusal already has independent causal evidence. A failed
-        // optional marker may not undo the lease release or failed receipt.
-        try {
-          log.savepoint(recordRetry);
-        } catch {
-          console.warn("The engine could not record the Worker start refusal.");
-        }
+      // Independent refusal evidence remains even if the optional marker fails.
+      try {
+        log.savepoint(recordRetry);
+      } catch {
+        console.warn("The engine could not record the Worker start refusal.");
       }
     }
     if (
@@ -583,6 +605,16 @@ function storedRefusal(
           : ["session.prompt_rejected"],
       latest: 1,
     }).length > 0 ||
+    (!start &&
+      row.source === "delegate" &&
+      deps.log
+        .list({ ...scope, types: ["session.prompt_refused"] })
+        .some(
+          ({ line }) =>
+            line.actor.kind === "worker" &&
+            line.actor.id === post.session.workerId &&
+            line.payload.reason === "repeated_failure",
+        )) ||
     (start &&
       deps.log.list({ ...scope, types: ["session.updated"] }).some(({ line }) => {
         const state = line.payload.state;
@@ -623,7 +655,7 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
         if (row.recipe.kind === "start" && post.session.startObserved) {
           finish(deps, row, "sending", { status: "started", sessionId: row.sessionId }, post);
         } else {
-          const refused = storedRefusal(deps, row, post);
+          const refused = safelyStoredRefusal(deps, row, post);
           finish(
             deps,
             row,

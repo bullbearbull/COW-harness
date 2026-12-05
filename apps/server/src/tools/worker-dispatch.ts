@@ -654,7 +654,7 @@ export async function sendBoardWorkerCall(
       }
       await deps.workers.prompt(sessionId, directive, {
         requireRuntime: true,
-        ...(source === "delegate" ? { attemptId: recipe.attemptId } : {}),
+        attemptId: recipe.attemptId,
         ...(fingerprint === undefined ? {} : { fingerprint }),
       });
     } catch (error) {

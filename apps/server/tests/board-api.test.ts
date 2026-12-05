@@ -1032,7 +1032,18 @@ describe("board HTTP API", () => {
     const retried = await (await checked(s.request, path, "PATCH", 200, patch)).json();
     expect(retried).toMatchObject({ dispatch: { status: "prompted", sessionId } });
     expect(prompt).toHaveBeenCalledTimes(2);
-    expect(prompt.mock.calls[1]?.[2]?.attemptId).not.toBe(attempt);
+    const nextAttempt = prompt.mock.calls[1]?.[2]?.attemptId;
+    expect(nextAttempt).toEqual(expect.any(String));
+    expect(nextAttempt).not.toBe(attempt);
+    expect(
+      s.engine.log.list({
+        projectId: s.projectId,
+        issueId: issue.id,
+        sessionId,
+        types: ["session.prompt_attempted"],
+        latest: 1,
+      })[0]?.line.id,
+    ).toBe(nextAttempt);
   });
 
   it.each(["", "   "] as const)(
