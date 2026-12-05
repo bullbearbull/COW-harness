@@ -17,6 +17,7 @@ import {
 import { currentStat, type LinuxProcess, stillRunning } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
+import { fixtureRuntime } from "./fixture-runtime.js";
 
 const servers = new Set<Server>();
 
@@ -1899,8 +1900,9 @@ it.runIf(process.platform === "linux")(
   async () => {
     const { root } = await temp({ freshRoot: true });
     const token = randomToken();
+    const trackerFor = fixtureRuntime();
     const start = async () => {
-      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 }, trackerFor(root));
       const baseUrl = await opened(server);
       return { root, server, baseUrl, client: new RunnerClient({ baseUrl, token }) };
     };
@@ -1945,14 +1947,18 @@ it.runIf(process.platform === "linux")(
   async () => {
     const { root } = await temp({ freshRoot: true });
     const token = randomToken();
+    const trackerFor = fixtureRuntime();
     const start = async () => {
-      const server = startRunner({
-        root,
-        token,
-        host: "127.0.0.1",
-        port: 0,
-        commandPath: path.dirname(process.execPath),
-      });
+      const server = startRunner(
+        {
+          root,
+          token,
+          host: "127.0.0.1",
+          port: 0,
+          commandPath: path.dirname(process.execPath),
+        },
+        trackerFor(root),
+      );
       const baseUrl = await opened(server);
       return { root, server, baseUrl, client: new RunnerClient({ baseUrl, token }) };
     };
@@ -2006,7 +2012,8 @@ it.runIf(process.platform === "linux")(
   async () => {
     const { root } = await temp({ freshRoot: true });
     const token = randomToken();
-    const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+    const trackerFor = fixtureRuntime();
+    const server = startRunner({ root, token, host: "127.0.0.1", port: 0 }, trackerFor(root));
     const client = new RunnerClient({ baseUrl: await opened(server), token });
     const { path: repo } = await client.ensureRepo(issueId, "sha1");
     const start = await seedRepo(root, repo);
@@ -2030,8 +2037,9 @@ it.runIf(process.platform === "linux")(
   async () => {
     const { root } = await temp({ freshRoot: true });
     const token = randomToken();
+    const trackerFor = fixtureRuntime();
     const restart = async () => {
-      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 }, trackerFor(root));
       const client = new RunnerClient({ baseUrl: await opened(server), token });
       return { client, server };
     };
@@ -2247,8 +2255,9 @@ it.runIf(process.platform === "linux")(
   async () => {
     const { root } = await temp({ freshRoot: true });
     const token = randomToken();
+    const trackerFor = fixtureRuntime();
     const boot = async () => {
-      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 }, trackerFor(root));
       const client = new RunnerClient({ baseUrl: await opened(server), token });
       return { root, server, client };
     };

@@ -9,9 +9,9 @@ import { expect, it, vi } from "vitest";
 import { checkpointAlias } from "../../runner/src/bundles.js";
 import { RunnerClient } from "../../runner/src/client.js";
 import { RunnerError } from "../../runner/src/errors.js";
-import { ProcessTracker } from "../../runner/src/processes.js";
 import { createRunnerHandler } from "../../runner/src/server.js";
 import { Workspaces } from "../../runner/src/workspaces.js";
+import { fixtureRuntime } from "../../runner/tests/fixture-runtime.js";
 import { ManualClock } from "../src/clock.js";
 import { Engine } from "../src/engine.js";
 import { projectSettings } from "../src/settings.js";
@@ -85,7 +85,9 @@ it.runIf(process.platform === "linux").each(["success", "failed", "killed"] as c
   async (mode) => {
     const root = await mkdtemp(join(tmpdir(), "cow-write-adapter-"));
     const runnerRoot = join(root, "runner");
-    const tracker = ProcessTracker.durable(runnerRoot);
+    // Keep real Git, the HTTP runner and its journal; only the process
+    // population belongs to this fixture, not to concurrent workspace tests.
+    const tracker = fixtureRuntime()(runnerRoot);
     const wrapper = join(root, "git-seed-fixture");
     const pendingRecord = join(root, "observed-generation");
     await writeFile(
