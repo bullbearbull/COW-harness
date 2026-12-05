@@ -136,7 +136,7 @@ export function validateSha(sha: string) {
   }
 }
 
-function validateBranch(branch: string) {
+export function validateBranch(branch: string) {
   // Check each ref component as well as the name as a whole, before giving
   // caller-controlled text to any Git subcommand.
   const components = branch.split("/");
@@ -767,6 +767,16 @@ export class Workspaces {
       if (error instanceof RunnerError && error.error.code === "timeout") throw error;
       throw unverifiedSubmodule();
     }
+  }
+
+  async requireBundleOwner(issueId: string, generation: string, sessionId: string) {
+    await this.requireWorktree(issueId);
+    const { record } = await this.verifyGeneration(issueId, generation, sessionId);
+    if (record.sessionId !== sessionId || record.prepareComplete !== true) throw staleGeneration();
+  }
+
+  withBundleStorage<T>(use: (root: string, git: string) => Promise<T>): Promise<T> {
+    return use(this.root, this.program);
   }
 
   async commandGeneration(issueId: string): Promise<string | null> {

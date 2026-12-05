@@ -61,14 +61,15 @@ export function observeRunnerHealth(probe?: () => Promise<RunnerHealth>) {
 export function configureRunner(env: Environment, fetch?: typeof globalThis.fetch) {
   const writes = flag(env, "COW_WORKER_WRITES");
   const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
+  const allowPlaintextRunnerTraffic = flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_READ_TOKEN;
   if (!baseUrl) return { client: undefined, probe: undefined, writes };
   try {
-    validatedRunnerUrl(baseUrl, allowPrivateNetwork);
+    validatedRunnerUrl(baseUrl, allowPrivateNetwork, allowPlaintextRunnerTraffic);
   } catch {
     throw new Error(
-      "COW_RUNNER_URL must be a valid HTTP(S) runner address; non-loopback HTTP requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1 and a private address or single-label host. Use HTTPS for any other host.",
+      "COW_RUNNER_URL must be a valid HTTP(S) runner address; non-loopback HTTP requires COW_RUNNER_ALLOW_PRIVATE_NETWORK=1, COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=1, and a private address or single-label host. Use HTTPS for any other host.",
     );
   }
   if (!token?.trim()) {
@@ -84,7 +85,7 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   if (!/^[!-~]{24,}$/u.test(token)) {
     throw new Error("COW_RUNNER_READ_TOKEN must be at least 24 visible ASCII characters.");
   }
-  const options = { baseUrl, token, allowPrivateNetwork, fetch };
+  const options = { baseUrl, token, allowPrivateNetwork, allowPlaintextRunnerTraffic, fetch };
   const client = new RunnerClient({ ...options, timeoutMs: READ_MS });
   const health = new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
   return { client, probe: () => probeRunner(health), writes };

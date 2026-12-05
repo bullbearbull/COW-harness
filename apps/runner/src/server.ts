@@ -4,6 +4,16 @@
 // from other containers; it does not provide isolation inside this container.
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
+import {
+  BUNDLE_TYPE,
+  EXPORT_BUNDLE,
+  IMPORT_BUNDLE,
+  privateBundle,
+  receiveBundle,
+  tidyBundles,
+  verifyBundleWorkspace,
+  workspaceBundle,
+} from "./bundles.js";
 import { type CommandRule, startCommand } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
 import {
@@ -26,6 +36,7 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
+  bundleExportWriteTimeoutMs?: number;
 }
 
 const TOOLS = [
@@ -54,6 +65,8 @@ const readTools = new Set<RunnerTool>([
 
 const paths = new Set([
   "/v1/health",
+  IMPORT_BUNDLE,
+  EXPORT_BUNDLE,
   "/v1/repos/ensure",
   GUARDED_PREPARE,
   "/v1/workspaces/status",
@@ -160,6 +173,8 @@ async function readBody(req: IncomingMessage): Promise<Fields> {
   }
 }
 
+const BUNDLE_EXPORT_WRITE_TIMEOUT_MS = 30_000;
+
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed) return;
   const json = JSON.stringify(body);
@@ -173,7 +188,10 @@ export function createRunnerHandler({
   token,
   readToken,
   commandPath,
+  bundleExportWriteTimeoutMs = BUNDLE_EXPORT_WRITE_TIMEOUT_MS,
 }: RunnerHandlerOptions): RequestListener {
+  const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
+  const admittedBundles = { import: 0, export: 0 };
   const expectedToken = digest(token);
   const readDigest = readToken ? digest(readToken) : undefined;
   if (readDigest !== undefined && timingSafeEqual(expectedToken, readDigest)) {
@@ -181,6 +199,7 @@ export function createRunnerHandler({
   }
   const queues = new Map<string, Promise<unknown>>();
   const removing = new Set<string>();
+  const pendingUploads = new Map<string, Set<{ removalRequested: boolean }>>();
   const runningChildren = new Map<string, number>();
 
   function trackCommand(issueId: string, closed: Promise<void>) {
@@ -399,6 +418,7 @@ export function createRunnerHandler({
         const removalSession = data.sessionId === undefined ? undefined : sessionId(data.sessionId);
         requireNotRemoving(issueId);
         removing.add(issueId);
+        for (const upload of pendingUploads.get(issueId) ?? []) upload.removalRequested = true;
         return queue(issueId, async () => {
           const { skippedOutsideWorkspace } = await tracker.stopWorkspace(
             await workspaces.workspaceForRemoval(issueId, generation, removalSession),
@@ -460,6 +480,110 @@ export function createRunnerHandler({
       }
       if (!full && (tool === undefined || !readTools.has(tool))) {
         throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      if (path === IMPORT_BUNDLE || path === EXPORT_BUNDLE) {
+        const input =
+          path === IMPORT_BUNDLE
+            ? {
+                issueId: req.headers["cow-issue"],
+                sessionId: req.headers["cow-session"],
+                generation: req.headers["cow-generation"],
+                branch: req.headers["cow-branch"],
+                base: req.headers["cow-base"],
+                head: req.headers["cow-head"],
+              }
+            : await readBody(req);
+        let branch = requiredString(input.branch);
+        if (path === IMPORT_BUNDLE) {
+          try {
+            branch = decodeURIComponent(branch);
+          } catch {
+            return invalid();
+          }
+        }
+        const target = {
+          issueId: requiredString(input.issueId),
+          sessionId: sessionId(input.sessionId),
+          generation: requiredString(input.generation),
+          branch,
+          base: requiredString(input.base),
+          head: requiredString(input.head),
+        };
+        const work = workspaces.worktreePath(target.issueId);
+        const importing = path === IMPORT_BUNDLE;
+        const mode = importing ? "import" : "export";
+        if (admittedBundles[mode] >= 2)
+          throw new RunnerError(
+            "limit",
+            `The runner already has two Git bundle ${mode}s admitted.`,
+          );
+        admittedBundles[mode]++;
+        const upload = { removalRequested: false };
+        const requireNoRemoval = () => {
+          if (upload.removalRequested) {
+            throw new RunnerError("conflict", "Workspace removal was requested during upload.");
+          }
+          requireNotRemoving(target.issueId);
+        };
+        const requireReady = async () => {
+          requireNoRemoval();
+          if (runningChildren.has(target.issueId))
+            throw new RunnerError("conflict", "A workspace command is still running.");
+          await tracker.requireStoppedWorkspaceGroups(work);
+          await verifyBundleWorkspace(workspaces, target, importing ? target.base : target.head);
+          requireNoRemoval();
+        };
+        try {
+          if (importing) {
+            await queue(target.issueId, async () => {
+              await requireReady();
+              const pending = pendingUploads.get(target.issueId) ?? new Set();
+              pending.add(upload);
+              pendingUploads.set(target.issueId, pending);
+            });
+          }
+          await bundleStorageReady;
+          const result = await workspaces.withBundleStorage((root, git) =>
+            privateBundle(root, async (dir, file) => {
+              if (importing) await receiveBundle(req, file);
+              return queue(target.issueId, async () => {
+                await requireReady();
+                return workspaceBundle(workspaces, target, dir, file, mode, git);
+              });
+            }),
+          );
+          if (result === undefined) send(res, 200, { head: target.head });
+          else if (!res.destroyed) {
+            res.writeHead(200, {
+              "content-type": BUNDLE_TYPE,
+              "content-length": result.length,
+              "cache-control": "no-store",
+            });
+            await new Promise<void>((resolve) => {
+              // Bound time spent holding a slot when the HTTP peer stops
+              // reading. Upload receipt has its own separate deadline.
+              const timer = setTimeout(() => res.destroy(), bundleExportWriteTimeoutMs);
+              const done = () => {
+                clearTimeout(timer);
+                res.off("close", done);
+                resolve();
+              };
+              res.once("close", done);
+              try {
+                res.end(result, done);
+              } catch {
+                res.destroy();
+                done();
+              }
+            });
+          }
+        } finally {
+          const pending = pendingUploads.get(target.issueId);
+          pending?.delete(upload);
+          if (pending?.size === 0) pendingUploads.delete(target.issueId);
+          admittedBundles[mode]--;
+        }
+        return;
       }
       const data = await readBody(req);
       if (!full && data.expectedDetachedHead === undefined) {

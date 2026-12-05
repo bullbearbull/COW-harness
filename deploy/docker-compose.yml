@@ -18,8 +18,11 @@ services:
       COW_DATABASE: /data/cow.db
       COW_HOST: "0.0.0.0"
       COW_PORT: "8080"
-      COW_RUNNER_URL: http://runner:8788
+      COW_RUNNER_URL: ${COW_RUNNER_URL:-http://runner:8788}
       COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1"
+      # Plaintext (bearer tokens and repository contents) is only for the isolated
+      # Compose network with no published runner port. Set to 0 for an HTTPS runner.
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: ${COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC:-1}
       # Override env_file so the API container never receives the full credential.
       COW_RUNNER_TOKEN: ""
       COW_RUNNER_READ_TOKEN: "${COW_RUNNER_READ_TOKEN:-}"
