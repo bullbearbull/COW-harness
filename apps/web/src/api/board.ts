@@ -1,4 +1,4 @@
-import type { Activity } from "@cow-harness/protocol";
+import type { Activity, PreservedRetirement } from "@cow-harness/protocol";
 import { ApiClient, projectPath } from "./client";
 
 /** An opaque server token; current issue lists may still return a JSON number. */
@@ -101,6 +101,7 @@ export interface PreservedRef {
     | "retained_without_publication";
   canDiscard: boolean;
   retired?: true;
+  retirement?: PreservedRetirement;
   decision: { id: string; status: "open" | "answered" } | null;
 }
 

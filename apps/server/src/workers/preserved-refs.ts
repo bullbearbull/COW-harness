@@ -2,6 +2,7 @@ import {
   DecisionRequest,
   DecisionRequestShape,
   type GitSha,
+  PreservedRetirement,
   type ThreadId,
 } from "@cow-harness/protocol";
 import type { Board, DecisionRow, IssueRow } from "../board.js";
@@ -31,6 +32,23 @@ function actionOf(card: DecisionRow | undefined) {
   return action?.type === "preserved_ref.discard" ? action : undefined;
 }
 
+function retirementEvidence(receipt: ReturnType<Board["getExternal"]>): PreservedRetirement {
+  const phase = receipt?.result?.phase;
+  if (phase === "workspace_removed")
+    return { lastConfirmedStage: phase, remainingCleanup: ["reconcile_listing"] };
+  if (phase === "git_deleted")
+    return {
+      lastConfirmedStage: phase,
+      remainingCleanup: ["verify_workspace", "reconcile_listing"],
+    };
+  return {
+    lastConfirmedStage: receipt === undefined ? "not_started" : "git_claimed",
+    // Retirement itself never probes Git or the runner. A claim without an
+    // effect acknowledgement cannot prove either presence or absence.
+    remainingCleanup: ["verify_git_ref", "verify_workspace", "reconcile_listing"],
+  };
+}
+
 function conflict(message: string) {
   return new ToolFailure("conflict", message);
 }
@@ -52,6 +70,14 @@ export class PreservedRefs {
       issue.threadId === null || !owner ? [] : this.board.listDecisions(issue.threadId).reverse();
     return this.board.listUnpushed(issue.id).map(({ ref, sha }) => {
       const discard = this.board.preservedDiscardState(issue.projectId, issue.id, ref, sha);
+      const retired =
+        discard === "retired"
+          ? PreservedRetirement.safeParse(
+              this.board.getExternal(
+                effectKey("preserved-ref-discard", issue.projectId, issue.id, ref, sha),
+              )?.result?.retirement,
+            )
+          : undefined;
       const sessionId = sessionIdOf(ref);
       const session = sessionId === undefined ? undefined : this.board.getSession(sessionId);
       const reason =
@@ -84,6 +110,7 @@ export class PreservedRefs {
           (discard === "none" || discard === "pending") &&
           this.ports?.git.dropExpected !== undefined,
         ...(discard === "retired" ? { retired: true as const } : {}),
+        ...(retired?.success ? { retirement: retired.data } : {}),
         decision: decision === undefined ? null : { id: decision.id, status: decision.status },
       };
     });
@@ -93,6 +120,7 @@ export class PreservedRefs {
     this.#requireOwner(issue, personId);
     this.#requirePorts();
     return this.log.transaction(() => {
+      this.board.assertPreservedDiscardRequestAvailable(issue.id);
       const current = this.board.getIssue(issue.id) ?? issue;
       const row = this.#retained(current, ref);
       if (row?.sha !== sha) throw conflict("The recorded preserved commit changed.");
@@ -231,7 +259,8 @@ export class PreservedRefs {
       const session = this.#session(issue, action.ref);
       const live = await ports.git.retained(projectId, action.ref, { requireVault: true });
       const reconcile = live === null && previous !== undefined;
-      const gitDeleted = previous?.result?.phase === "git_deleted";
+      const workspaceRemoved = previous?.result?.phase === "workspace_removed";
+      const gitDeleted = workspaceRemoved || previous?.result?.phase === "git_deleted";
       if (
         (!reconcile && live !== action.sha) ||
         (recorded === undefined && !reconcile) ||
@@ -281,12 +310,15 @@ export class PreservedRefs {
       // Leave the journal pending until both cleanup and SQL recording settle.
       // If the workspace is already absent, this is a DB-only retry and does
       // not need to wait for a newly started write session.
-      this.board.finishExternal(key, { phase: "git_deleted" });
-      if ((await checkWorkspace()) !== null) {
-        guardWrites();
-        await ports.workspace.discardPreparation(session.id);
-        if ((await ports.workspace.inspect(session.id)) !== null)
-          throw conflict("The runner did not verify removal of the recorded session workspace.");
+      if (!workspaceRemoved) {
+        this.board.finishExternal(key, { phase: "git_deleted" });
+        if ((await checkWorkspace()) !== null) {
+          guardWrites();
+          await ports.workspace.discardPreparation(session.id);
+          if ((await ports.workspace.inspect(session.id)) !== null)
+            throw conflict("The runner did not verify removal of the recorded session workspace.");
+        }
+        this.board.finishExternal(key, { phase: "workspace_removed" });
       }
       this.log.transaction(() => {
         const current = this.#retained(issue, action.ref);
@@ -342,16 +374,22 @@ export class PreservedRefs {
         const recorded = this.#retained(issue, action.ref);
         if (recorded === undefined) this.board.recordUnpushed(issue.id, action.ref, action.sha);
         this.board.claimExternal(key, hash);
-        this.board.finishExternal(key, { retired: true });
+        const retirement = retirementEvidence(previous);
+        this.board.finishExternal(key, { retired: true, retirement });
         // Retain evidence as-listed; never touch Git or the workspace on retirement.
         this.board.withdrawDecision(card.id);
         this.board.recordExecution(
           card.id,
           {
             ok: false,
-            outcome: "no_effect",
+            ...(retirement.lastConfirmedStage === "not_started"
+              ? { outcome: "no_effect" as const }
+              : retirement.lastConfirmedStage === "git_claimed"
+                ? { outcome: "result_unknown" as const }
+                : {}),
             detail: {
               reason: "preserved_discard_retired",
+              ...retirement,
               issueId: issue.id,
               ref: action.ref,
               sha: action.sha,

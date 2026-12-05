@@ -129,7 +129,17 @@ it("can retire without write ports and then shows the inert recovery listing", a
   } as const;
   vi.spyOn(api, "listPreservedRefs")
     .mockResolvedValueOnce([{ ...entry, decision: { id: "decision", status: "answered" } }])
-    .mockResolvedValue([{ ...entry, retired: true, decision: null }]);
+    .mockResolvedValue([
+      {
+        ...entry,
+        retired: true,
+        decision: null,
+        retirement: {
+          lastConfirmedStage: "git_deleted",
+          remainingCleanup: ["verify_workspace", "reconcile_listing"],
+        },
+      },
+    ]);
   const retire = vi.spyOn(api, "retirePreservedRefDiscard").mockResolvedValue({ retired: true });
   const execute = vi.spyOn(api, "executePreservedRefDiscard");
   render(<PreservedWork api={api} id="issue" revision={0} />);
@@ -139,6 +149,12 @@ it("can retire without write ports and then shows the inert recovery listing", a
   expect(screen.queryByRole("button", { name: "Retry approved discard" })).toBeNull();
   await userEvent.click(button);
   await screen.findByText(/Listed for manual recovery/);
+  expect(
+    screen.getByText(/Git deletion was confirmed; workspace removal was not confirmed/),
+  ).toBeTruthy();
+  expect(screen.getByRole("list", { name: "Remaining manual cleanup" }).textContent).toContain(
+    "Verify the recorded workspace",
+  );
   expect(retire).toHaveBeenCalledExactlyOnceWith("issue", "decision");
   expect(execute).not.toHaveBeenCalled();
 });

@@ -526,6 +526,39 @@ it("makes no workspace mutation when the ref moves at the Git CAS", async () => 
   expect(f.discardPreparation).not.toHaveBeenCalled();
 });
 
+it("keeps a closed issue's exact ref while its decision-only thread is opened and after Keep", async () => {
+  const f = await fixture({ threadless: true });
+  const board = f.engine.board;
+  if (f.issue.teamId === null) throw new Error("fixture team missing");
+  const done = board
+    .listStatuses(f.projectId, f.issue.teamId)
+    .find((status) => status.type === "completed");
+  if (done === undefined) throw new Error("fixture completion status missing");
+
+  // Close without a listing, then model a local checkpoint discovered afterwards.
+  board.clearUnpushed(f.issue.id, [f.ref]);
+  board.updateIssue(f.issue.id, { statusId: done.id }, f.meta);
+  await f.engine.idle();
+  await f.finalizer.cleanupClosed(f.issue.id);
+  board.recordUnpushed(f.issue.id, f.ref, COMMIT);
+
+  const card = await f.open();
+  expect(board.getIssue(f.issue.id)?.threadId).not.toBeNull();
+  await f.engine.idle();
+  await f.finalizer.cleanupClosed(f.issue.id);
+  expect(f.drop).not.toHaveBeenCalled();
+  expect(f.refs.get(f.ref)).toBe(COMMIT);
+  expect((await f.request(`${card}/answer`, { chosen: 0 })).status).toBe(200);
+
+  const other = "refs/cow/unpushed/ses_00000000000000000000000003";
+  f.refs.set(other, MOVED);
+  board.recordUnpushed(f.issue.id, other, MOVED);
+  await f.finalizer.cleanupClosed(f.issue.id);
+  expect(f.drop).toHaveBeenCalledExactlyOnceWith(f.projectId, other);
+  expect(f.refs.get(f.ref)).toBe(COMMIT);
+  expect(board.listUnpushed(f.issue.id)).toMatchObject([{ ref: f.ref, sha: COMMIT }]);
+});
+
 it.each(["disabled ports", "moved after interrupted discard"] as const)(
   "lets only the owner retire an approved discard with %s, opening rollback and only its repository gate",
   async (mode) => {
@@ -556,10 +589,19 @@ it.each(["disabled ports", "moved after interrupted discard"] as const)(
     expect(f.drop).not.toHaveBeenCalled();
     expect(f.refs.get(f.ref)).toBe(mode === "disabled ports" ? COMMIT : MOVED);
     expect((await (await f.request()).json()).refs).toMatchObject([
-      { ref: f.ref, canDiscard: false, retired: true },
+      {
+        ref: f.ref,
+        canDiscard: false,
+        retired: true,
+        retirement: {
+          lastConfirmedStage: mode === "disabled ports" ? "not_started" : "git_claimed",
+          remainingCleanup: ["verify_git_ref", "verify_workspace", "reconcile_listing"],
+        },
+      },
     ]);
     expect(board.listWorkerCheckpoints(f.issue)).toEqual([]);
-    expect(engine.log.list({ types: ["decision.no_effect"] })).toMatchObject([
+    const event = mode === "disabled ports" ? "decision.no_effect" : "decision.result_unknown";
+    expect(engine.log.list({ types: [event] })).toMatchObject([
       {
         line: {
           actor: { kind: "human", id: f.ownerId },
@@ -577,6 +619,57 @@ it.each(["disabled ports", "moved after interrupted discard"] as const)(
     expect(() =>
       board.setProjectRepository(f.projectId, { repo: "acme/app", baseBranch: "new-base" }),
     ).not.toThrow();
+  },
+);
+
+it.each([
+  [false, "git_deleted", ["verify_workspace", "reconcile_listing"]],
+  [true, "workspace_removed", ["reconcile_listing"]],
+] as const)(
+  "records known partial discard on retirement after workspace cleared=%s",
+  async (cleared, lastConfirmedStage, remainingCleanup) => {
+    const f = await fixture();
+    const card = await f.open();
+    const id = card.split("/").at(-1) ?? "";
+    expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+    if (cleared) {
+      vi.spyOn(f.engine.board, "clearUnpushed").mockImplementationOnce(() => {
+        throw new ToolFailure("upstream", "Fixture SQL write failed.");
+      });
+    } else {
+      f.discardPreparation.mockRejectedValueOnce(
+        new ToolFailure("upstream", "Fixture workspace cleanup failed."),
+      );
+    }
+    expect((await f.request(`${card}/execute`, {})).status).toBe(502);
+    expect(f.refs.has(f.ref)).toBe(false);
+    const engine = f.restart({ connect: false });
+    expect(() => assertPreservedDiscardRollbackReady(f.databasePath)).toThrow(/unresolved/);
+    expect(await (await f.request(`${card}/retire`, {})).json()).toEqual({ retired: true });
+    expect((await (await f.request()).json()).refs).toMatchObject([
+      {
+        ref: f.ref,
+        retired: true,
+        canDiscard: false,
+        retirement: { lastConfirmedStage, remainingCleanup },
+      },
+    ]);
+    expect(engine.board.getDecision(id)?.execution).toEqual({
+      ok: false,
+      detail: {
+        reason: "preserved_discard_retired",
+        issueId: f.issue.id,
+        ref: f.ref,
+        sha: COMMIT,
+        lastConfirmedStage,
+        remainingCleanup,
+      },
+    });
+    expect(engine.log.list({ types: ["decision.no_effect"] })).toHaveLength(0);
+    expect(engine.log.list({ types: ["decision.refused"] })).toMatchObject([
+      { line: { payload: { lastConfirmedStage, remainingCleanup } } },
+    ]);
+    expect(() => assertPreservedDiscardRollbackReady(f.databasePath)).not.toThrow();
   },
 );
 

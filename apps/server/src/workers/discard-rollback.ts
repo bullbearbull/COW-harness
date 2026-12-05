@@ -9,7 +9,7 @@ export function assertPreservedDiscardRollbackReady(databasePath: string): void 
       .prepare(
         `SELECT 1 FROM external_effect
          WHERE key LIKE 'preserved-ref-discard:%'
-           AND (result IS NULL OR json_extract(result, '$.phase') = 'git_deleted')
+           AND (result IS NULL OR json_extract(result, '$.phase') IN ('git_deleted', 'workspace_removed'))
          UNION ALL
          SELECT 1 FROM decision
          WHERE status = 'answered' AND chosen = 1 AND answer_trust = 'principal'

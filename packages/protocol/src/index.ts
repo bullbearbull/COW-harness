@@ -28,6 +28,7 @@ export {
   DecisionRequestShape,
   GuardedAction,
   MergeMethod,
+  PreservedRetirement,
 } from "./decisions.js";
 export { EventLogLine } from "./events.js";
 export {

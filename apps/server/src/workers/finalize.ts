@@ -364,7 +364,7 @@ export class WorkerFinalizer {
         signal?.throwIfAborted();
         const issue = eligible();
         if (issue === undefined) return;
-        if (board.preservedDiscardState(issue.projectId, issueId, ref, sha) !== "none") continue;
+        if (board.protectsPreservedRefFromClosedCleanup(issue, ref, sha)) continue;
         await git.drop(issue.projectId, ref);
         // A confirmed deletion can settle beyond the local recovery budget,
         // but not after this Engine has released ownership of the board.

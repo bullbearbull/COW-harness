@@ -1298,10 +1298,48 @@ export class Board extends BoardData {
   preservedDiscardState(projectId: string, issueId: string, ref: string, sha: string) {
     const key = effectKey("preserved-ref-discard", projectId, issueId, ref, sha);
     const receipt = this.getExternal(key);
-    if (receipt?.result === null || receipt?.result?.phase === "git_deleted") return "pending";
+    if (
+      receipt?.result === null ||
+      receipt?.result?.phase === "git_deleted" ||
+      receipt?.result?.phase === "workspace_removed"
+    )
+      return "pending";
     if (receipt?.result?.discarded === true) return "discarded";
     if (receipt?.result?.retired === true) return "retired";
     return "none";
+  }
+
+  /** A decision must not be issued after automatic cleanup admitted a deletion. */
+  assertPreservedDiscardRequestAvailable(issueId: string): void {
+    this.#assertNotCleaning(issueId);
+  }
+
+  /** The owner may keep an exact ref even after closing the issue. */
+  protectsPreservedRefFromClosedCleanup(issue: IssueRow, ref: string, sha: string): boolean {
+    if (this.preservedDiscardState(issue.projectId, issue.id, ref, sha) !== "none") return true;
+    if (issue.threadId === null) return false;
+    const owner = this.getProject(issue.projectId)?.ownerId;
+    return this.listDecisions(issue.threadId).some((card) => {
+      if (
+        card.issueId !== issue.id ||
+        (card.status !== "open" &&
+          !(
+            card.status === "answered" &&
+            card.chosen === 0 &&
+            card.answerTrust === "principal" &&
+            card.answeredBy === owner
+          ))
+      )
+        return false;
+      const request = DecisionRequestShape.safeParse(card.request);
+      const action = request.success ? request.data.action : undefined;
+      return (
+        action?.type === "preserved_ref.discard" &&
+        action.issueId === issue.id &&
+        action.ref === ref &&
+        action.sha === sha
+      );
+    });
   }
 
   hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
