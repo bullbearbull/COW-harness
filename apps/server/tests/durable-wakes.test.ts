@@ -54,21 +54,26 @@ function fixture(maxAgentChain?: number) {
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
 describe("durable routing", () => {
-  it("migrates a main v14 database to wake schema v15 without changing its audit key", () => {
+  it("migrates main v15 to wake schema v16 without changing audit or stored model input", () => {
     const { engine } = fixture();
     const { sqlite } = engine.database;
     const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
     const originalKey = auditKey();
+    const snapshot = { sha: "a".repeat(64), json: JSON.stringify({ fixture: "redacted request" }) };
+    sqlite
+      .prepare("INSERT INTO model_turn_input (sha, json) VALUES (?, ?)")
+      .run(snapshot.sha, snapshot.json);
     sqlite.exec(`
       DROP TABLE agent_wake;
       DROP TABLE agent_wake_chain;
       DROP INDEX event_wake_tool_call;
-      PRAGMA user_version = 14;
+      PRAGMA user_version = 15;
     `);
     migrate(sqlite);
-    expect(sqlite.pragma("user_version", { simple: true })).toBe(15);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(16);
     expect(rows(engine)).toEqual([]);
     expect(auditKey()).toEqual(originalKey);
+    expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([snapshot]);
   });
 
   it.each(["postChat", "thread_open"] as const)(

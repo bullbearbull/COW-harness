@@ -51,7 +51,7 @@ const MESSAGE_KINDS = [
 ] as const;
 
 const EVENT_TYPE_PATTERN = new RegExp(
-  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|agent\\.wake_interrupted|tool\\.call|tool\\.result|policy\\.boundary_checked|model\\.(?:turn|assignment)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
+  `^(?:message\\.(?:${MESSAGE_KINDS.join("|")})|agent\\.wake_interrupted|tool\\.call|tool\\.result|policy\\.boundary_checked|model\\.(?:turn|assignment|input_snapshot_warning)|activity\\.created|memory\\.updated|(?:session|decision|issue|comment|link)\\.[a-z_]+)$`,
 );
 
 /**
@@ -118,6 +118,20 @@ export const EventLogLine = z
             message: issue.message,
           });
         }
+      }
+    } else if (value.type === "model.turn") {
+      if (
+        value.payload.inputSha !== undefined &&
+        !z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .safeParse(value.payload.inputSha).success
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["payload", "inputSha"],
+          message: "inputSha must be a lowercase SHA-256 hexadecimal digest",
+        });
       }
     } else if (value.type === "policy.boundary_checked") {
       const result = BoundaryCheckPayload.safeParse(value.payload);

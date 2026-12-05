@@ -708,24 +708,29 @@ export class BuiltinWorkers implements WorkerGateway {
         prompt,
         tools,
         maxSteps: remaining,
-        record: (entry) => {
+        captureInput: true,
+        signal,
+        record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
           const payload =
             "text" in entry && entry.text !== undefined
               ? { ...entry, text: mask(entry.text, Number.MAX_SAFE_INTEGER) }
               : { ...entry };
-          this.#deps.log.append({
-            projectId,
-            threadId: issue.threadId,
-            type: "model.turn",
-            actor: { kind: "worker", id: row.workerId },
-            trust: "relay",
-            payload: {
-              role: request.role,
-              refs: { sessionId: row.id, issueId: issue.id },
-              ...payload,
+          this.#deps.log.appendModelTurn(
+            {
+              projectId,
+              threadId: issue.threadId,
+              actor: { kind: "worker", id: row.workerId },
+              trust: "relay",
+              payload: {
+                role: request.role,
+                refs: { sessionId: row.id, issueId: issue.id },
+                ...payload,
+              },
             },
-          });
+            snapshot,
+            captureFailed,
+          );
         },
         workerGenerate: (options) =>
           generateText({

@@ -8,12 +8,14 @@ import {
   type LanguageModelUsage,
   RetryError,
   type ToolSet,
+  wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
+import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
 export interface ModelPrice {
@@ -100,10 +102,11 @@ export interface ModelRun {
   tools: ToolSet;
   /** Model calls in this run. */
   maxSteps: number;
-  signal?: AbortSignal | undefined;
   workerGenerate?: typeof generateText<ToolSet>;
+  captureInput?: boolean;
+  signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
-  record: (entry: ModelRecord) => void;
+  record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
 }
 
 const ERROR_TEXT_LIMIT = 500;
@@ -226,47 +229,108 @@ export class ModelConnector {
     const mask = entry.maskCredential ?? ((text: string) => text);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
+    let snapshot: StoredTurnInput | undefined;
+    let captureFailed = false;
+    // When there is no snapshot metadata, retain the established single-argument callback.
+    const recordTurn = (entry: ModelRecord, input?: StoredTurnInput, failed = false) => {
+      if (input !== undefined || failed) request.record(entry, input, failed);
+      else request.record(entry);
+    };
     try {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
         throw new PlanPresetDisabled(entry.plan);
+      const model = !request.captureInput
+        ? entry.model
+        : wrapLanguageModel({
+            model: entry.model,
+            middleware: {
+              transformParams: async ({ params }) => {
+                // At this boundary SDK preparation (including any Worker override)
+                // has run; the adapter has not yet added transport credentials.
+                try {
+                  snapshot = turnInputSnapshot(
+                    {
+                      provider: entry.model.provider,
+                      model: entry.model.modelId,
+                      modelName: request.model,
+                      effort: params.reasoning ?? null,
+                      messages: params.prompt,
+                      tools: params.tools ?? [],
+                      toolChoice: params.toolChoice,
+                      responseFormat: params.responseFormat,
+                      maxOutputTokens: params.maxOutputTokens,
+                      temperature: params.temperature,
+                      stopSequences: params.stopSequences,
+                      topP: params.topP,
+                      topK: params.topK,
+                      presencePenalty: params.presencePenalty,
+                      frequencyPenalty: params.frequencyPenalty,
+                      seed: params.seed,
+                    },
+                    mask,
+                  );
+                  captureFailed = false;
+                } catch {
+                  snapshot = undefined;
+                  captureFailed = true;
+                }
+                return params;
+              },
+            },
+          });
       await (request.workerGenerate ?? generateText)({
-        model: entry.model,
+        model,
+        ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
         ...(effort === null ? {} : { reasoning: effort }),
         system: request.system,
         prompt: request.prompt,
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
-        ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
         onStepStart: () => {
+          snapshot = undefined;
+          captureFailed = false;
           started = this.#clock.now();
         },
         onStepFinish: (step) => {
-          request.record({
-            step: step.stepNumber,
-            provider: step.model.provider,
-            model: step.model.modelId,
-            modelName: request.model,
-            effort,
-            ...tokens(step.usage),
-            costUsd: costUsd(step.usage, entry.price),
-            durationMs: this.#clock.now() - started,
-            finishReason: step.finishReason,
-            toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
-            ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
-          });
+          if (request.signal?.aborted) return;
+          recordTurn(
+            {
+              step: step.stepNumber,
+              provider: step.model.provider,
+              model: step.model.modelId,
+              modelName: request.model,
+              effort,
+              ...tokens(step.usage),
+              costUsd: costUsd(step.usage, entry.price),
+              durationMs: this.#clock.now() - started,
+              finishReason: step.finishReason,
+              toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
+              ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
+            },
+            snapshot,
+            captureFailed,
+          );
+          snapshot = undefined;
+          captureFailed = false;
         },
       });
     } catch (error) {
       const failure = describeError(error, mask);
-      request.record({
-        provider: entry.model.provider,
-        model: entry.model.modelId,
-        modelName: request.model,
-        effort,
-        ...failure,
-      });
       const cause = RetryError.isInstance(error) ? error.lastError : error;
+      const canceled =
+        request.signal?.aborted || (cause instanceof Error && cause.name === "AbortError");
+      recordTurn(
+        {
+          provider: entry.model.provider,
+          model: entry.model.modelId,
+          modelName: request.model,
+          effort,
+          ...failure,
+        },
+        canceled ? undefined : snapshot,
+        !canceled && captureFailed,
+      );
       if (
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||
