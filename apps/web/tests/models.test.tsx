@@ -282,6 +282,26 @@ function fakeServer(
       return new Response(null, { status: 204 });
     }
     if (path === "/provider-accounts") return Response.json({ accounts });
+    if (path === "/provider-accounts/stepfun" && init?.method === "PUT") {
+      const account = {
+        provider: "stepfun",
+        balanceSource: "provider_api",
+        lastBalance: null,
+        checkedAt: null,
+      } as const;
+      accounts.push(account);
+      return Response.json({ account });
+    }
+    if (path === "/provider-accounts/stepfun/refresh" && init?.method === "POST") {
+      const account = {
+        provider: "stepfun",
+        balanceSource: "provider_api",
+        lastBalance: 0,
+        checkedAt: TS,
+      } as const;
+      accounts = accounts.map((current) => (current.provider === "stepfun" ? account : current));
+      return Response.json({ account });
+    }
     if (path === "/provider-accounts/example.test" && init?.method === "PUT") {
       const account = { ...accounts[0], ...JSON.parse(String(init.body)) } as ProviderAccount;
       accounts = [account];
@@ -866,7 +886,8 @@ describe("models", () => {
     render(<App fetchImpl={fetchImpl} />);
     const user = await openModels();
     const accounts = within(screen.getByRole("region", { name: "Provider accounts" }));
-    expect(accounts.getByText("17")).toBeTruthy();
+    expect(accounts.getByText(/No supported official balance API/)).toBeTruthy();
+    expect(accounts.queryByText("17")).toBeNull();
     expect(accounts.queryByRole("textbox")).toBeNull();
     const source = accounts.getByLabelText<HTMLSelectElement>("Balance source for example.test");
     await user.selectOptions(source, "counted");
@@ -877,6 +898,32 @@ describe("models", () => {
       expect.objectContaining({
         method: "PUT",
         body: JSON.stringify({ balanceSource: "counted" }),
+      }),
+    );
+  });
+
+  it("shows StepFun as opt-in and refreshes only on click with no assumed currency", async () => {
+    const { fetchImpl } = fakeServer();
+    render(<App fetchImpl={fetchImpl} />);
+    const user = await openModels();
+    const accounts = within(screen.getByRole("region", { name: "Provider accounts" }));
+    expect(accounts.queryByRole("button", { name: "Refresh balance" })).toBeNull();
+    const source = accounts.getByLabelText<HTMLSelectElement>("Balance source for stepfun");
+    expect(source.value).toBe("counted");
+    await user.selectOptions(source, "provider_api");
+    const refresh = await accounts.findByRole("button", { name: "Refresh balance" });
+    expect(fetchImpl).not.toHaveBeenCalledWith(
+      `${API}/provider-accounts/stepfun/refresh`,
+      expect.anything(),
+    );
+    await user.click(refresh);
+    expect(await accounts.findByText("0 (currency unconfirmed)")).toBeTruthy();
+    expect(accounts.getByText(TS).getAttribute("datetime")).toBe(TS);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      `${API}/provider-accounts/stepfun/refresh`,
+      expect.objectContaining({
+        method: "POST",
+        body: undefined,
       }),
     );
   });

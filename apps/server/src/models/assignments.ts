@@ -18,6 +18,30 @@ import { roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import type { ModelCatalog } from "./connector.js";
 
+import {
+  BALANCE_PROVIDER,
+  BALANCE_REFRESH_COOLDOWN_MS,
+  BALANCE_UNAVAILABLE,
+  readProviderBalance,
+} from "./provider-balance.js";
+
+const accountFields = {
+  provider: providerAccount.provider,
+  balanceSource: providerAccount.balanceSource,
+  lastBalance: providerAccount.lastBalance,
+  checkedAt: providerAccount.checkedAt,
+};
+
+interface BalanceRefresh {
+  nextAttemptAt: number;
+  pending?: Promise<{
+    provider: string;
+    balanceSource: BalanceSource;
+    lastBalance: number | null;
+    checkedAt: string | null;
+  }>;
+}
+
 const TURN_TARGETS = ["coordinator", "orchestrator"] as const;
 type TurnTarget = (typeof TURN_TARGETS)[number];
 
@@ -361,14 +385,11 @@ export class ModelAssignments {
       .run();
   }
 
+  #balanceRefreshes = new Map<string, BalanceRefresh>();
+
   accounts(projectId: string) {
     return this.#deps.db
-      .select({
-        provider: providerAccount.provider,
-        balanceSource: providerAccount.balanceSource,
-        lastBalance: providerAccount.lastBalance,
-        checkedAt: providerAccount.checkedAt,
-      })
+      .select(accountFields)
       .from(providerAccount)
       .where(eq(providerAccount.projectId, projectId))
       .orderBy(providerAccount.provider)
@@ -376,19 +397,77 @@ export class ModelAssignments {
   }
 
   saveAccount(projectId: string, provider: string, balanceSource: BalanceSource) {
-    return this.#deps.db
+    if (balanceSource === "provider_api" && provider !== BALANCE_PROVIDER) {
+      throw new ToolFailure("invalid_input", BALANCE_UNAVAILABLE);
+    }
+    const account = this.#deps.db
       .insert(providerAccount)
       .values({ id: this.#deps.ids.next("pac"), projectId, provider, balanceSource })
       .onConflictDoUpdate({
         target: [providerAccount.projectId, providerAccount.provider],
         set: { balanceSource },
       })
-      .returning({
-        provider: providerAccount.provider,
-        balanceSource: providerAccount.balanceSource,
-        lastBalance: providerAccount.lastBalance,
-        checkedAt: providerAccount.checkedAt,
-      })
+      .returning(accountFields)
       .get();
+    if (provider === BALANCE_PROVIDER && balanceSource === "counted") {
+      const previous = this.#balanceRefreshes.get(projectId);
+      if (previous) {
+        // Invalidate in-flight writes without making toggling a cooldown bypass.
+        this.#balanceRefreshes.set(projectId, { nextAttemptAt: previous.nextAttemptAt });
+      }
+    }
+    return account;
+  }
+
+  refreshAccount(projectId: string, provider: string) {
+    if (provider !== BALANCE_PROVIDER) {
+      throw new ToolFailure("invalid_input", BALANCE_UNAVAILABLE);
+    }
+    const scope = and(
+      eq(providerAccount.projectId, projectId),
+      eq(providerAccount.provider, provider),
+    );
+    const account = this.#deps.db.select(accountFields).from(providerAccount).where(scope).get();
+    if (!account) throw notFound("Provider account");
+    if (account.balanceSource !== "provider_api") {
+      throw new ToolFailure("conflict", "Select Provider API before refreshing the balance.");
+    }
+
+    const now = this.#deps.clock.now();
+    for (const [id, entry] of this.#balanceRefreshes) {
+      if (!entry.pending && entry.nextAttemptAt <= now) this.#balanceRefreshes.delete(id);
+    }
+    const previous = this.#balanceRefreshes.get(projectId);
+    if (previous?.pending) return previous.pending;
+    if (previous) {
+      throw new ToolFailure(
+        "conflict",
+        "Provider balance was requested recently. Try again shortly.",
+        true,
+      );
+    }
+    const attempt: BalanceRefresh = {
+      nextAttemptAt: now + BALANCE_REFRESH_COOLDOWN_MS,
+    };
+    this.#balanceRefreshes.set(projectId, attempt);
+    attempt.pending = readProviderBalance()
+      .then((lastBalance) => {
+        if (this.#balanceRefreshes.get(projectId) !== attempt) {
+          throw new ToolFailure("conflict", "The provider balance source changed.");
+        }
+        const checkedAt = this.#deps.clock.iso();
+        const updated = this.#deps.db
+          .update(providerAccount)
+          .set({ lastBalance, checkedAt })
+          .where(and(scope, eq(providerAccount.balanceSource, "provider_api")))
+          .returning(accountFields)
+          .get();
+        if (!updated) throw notFound("Provider account");
+        return updated;
+      })
+      .finally(() => {
+        delete attempt.pending;
+      });
+    return attempt.pending;
   }
 }

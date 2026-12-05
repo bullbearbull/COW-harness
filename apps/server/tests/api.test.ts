@@ -1,10 +1,15 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
 import { fails, ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 const TOKEN = "owner-token-0123456789abcdef";
 const OTHER_TOKEN = "other-token-0123456789abcdef";
@@ -487,29 +492,158 @@ describe("HTTP API", () => {
     expect(s.engine.assignments.groups(s.projectId)).toHaveLength(3);
   });
 
-  it("stores provider balance preferences without requiring credentials", async () => {
+  it("allows Provider API only for the exact StepFun pay-as-you-go account", async () => {
     const s = setup();
     const app = api(s);
     const path = `/api/projects/${s.projectId}/provider-accounts`;
-    const listed = await app.request(path, { headers: headers() });
-    expect(listed.status).toBe(200);
-    expect(await listed.json()).toEqual({ accounts: [] });
-    const response = await app.request(`${path}/anthropic`, {
-      method: "PUT",
-      headers: headers(),
-      body: JSON.stringify({ balanceSource: "provider_api" }),
-    });
-    const account = {
-      provider: "anthropic",
-      balanceSource: "provider_api",
-      lastBalance: null,
-      checkedAt: null,
-    };
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ account });
+    const write = (provider: string, balanceSource = "provider_api") =>
+      app.request(`${path}/${provider}`, {
+        method: "PUT",
+        headers: headers(),
+        body: JSON.stringify({ balanceSource }),
+      });
+    for (const provider of [
+      "anthropic",
+      "zai",
+      "minimax",
+      "qwencloud",
+      "stepfun-step-plan",
+      "StepFun",
+    ]) {
+      expect((await write(provider)).status).toBe(400);
+    }
     expect(await (await app.request(path, { headers: headers() })).json()).toEqual({
-      accounts: [account],
+      accounts: [],
     });
+    expect((await write("minimax", "counted")).status).toBe(200);
+    const response = await write("stepfun");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      account: {
+        provider: "stepfun",
+        balanceSource: "provider_api",
+        lastBalance: null,
+        checkedAt: null,
+      },
+    });
+  });
+
+  it("refreshes only on demand, coalesces requests and preserves the last sample on failure", async () => {
+    const s = setup();
+    const app = api(s);
+    const fakeKey = "synthetic-owner-key";
+    const handler = vi.fn<typeof fetch>();
+    vi.stubEnv("STEPFUN_API_KEY", fakeKey);
+    vi.stubEnv("STEPFUN_PLAN_API_KEY", "different-synthetic-plan-key");
+    vi.stubGlobal("fetch", handler);
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "provider_api");
+    const path = `/api/projects/${s.projectId}/provider-accounts/stepfun/refresh`;
+    const refresh = (url = path, token = TOKEN) =>
+      app.request(url, { method: "POST", headers: headers(token) });
+    const hidden = await refresh(path, OTHER_TOKEN);
+    const missing = await refresh(path.replace(s.projectId, "missing"), OTHER_TOKEN);
+    expect(hidden.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(await hidden.text()).toBe(await missing.text());
+    expect((await refresh(path.replace("stepfun", "stepfun-step-plan"))).status).toBe(400);
+    await app.request(path.replace("/stepfun/refresh", ""), { headers: headers() });
+    expect(handler).not.toHaveBeenCalled();
+
+    let finish: (response: Response) => void = () => {};
+    handler.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const first = refresh();
+    const second = refresh();
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    finish(
+      Response.json({ balance: 0, type: "untrusted", currency: "USD", total_cash_balance: 500 }),
+    );
+    const [one, two] = await Promise.all([first, second]);
+    expect(one.status).toBe(200);
+    expect(one.headers.get("cache-control")).toBe("no-store");
+    expect(two.status).toBe(200);
+    const sample = {
+      provider: "stepfun",
+      balanceSource: "provider_api",
+      lastBalance: 0,
+      checkedAt: s.clock.iso(),
+    };
+    expect(await one.json()).toEqual({ account: sample });
+    expect(await two.json()).toEqual({ account: sample });
+    expect(handler).toHaveBeenCalledWith(
+      "https://api.stepfun.ai/v1/accounts",
+      expect.objectContaining({
+        method: "GET",
+        headers: { Authorization: `Bearer ${fakeKey}`, Accept: "application/json" },
+        redirect: "error",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect((await refresh()).status).toBe(409);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    for (const outcome of [
+      () => Promise.reject(new Error(fakeKey)),
+      () => Promise.resolve(Response.json({ detail: fakeKey }, { status: 403 })),
+      () => Promise.resolve(new Response("not JSON")),
+      () => Promise.resolve(Response.json({ balance: "42", detail: fakeKey })),
+      () => Promise.resolve(Response.json({ balance: 1, oversized: "x".repeat(17_000) })),
+      () => Promise.resolve(new Response('{"balance":1e400}')),
+    ]) {
+      s.clock.advance(30_000);
+      handler.mockImplementationOnce(outcome);
+      const failure = await refresh();
+      expect(failure.status).toBe(502);
+      expect(await failure.json()).toEqual({
+        error: {
+          code: "upstream",
+          message: "Provider balance could not be refreshed.",
+          retryable: true,
+        },
+      });
+      expect(s.engine.assignments.accounts(s.projectId)).toEqual([sample]);
+    }
+    s.clock.advance(30_000);
+    vi.stubEnv("STEPFUN_API_KEY", "");
+    expect((await refresh()).status).toBe(502);
+    expect(handler).toHaveBeenCalledTimes(7);
+  });
+
+  it("does not write an in-flight sample after switching balance sources", async () => {
+    const s = setup();
+    const app = api(s);
+    vi.stubEnv("STEPFUN_API_KEY", "synthetic-owner-key");
+    let finish: (response: Response) => void = () => {};
+    const handler = vi.fn<typeof fetch>(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", handler);
+    const path = `/api/projects/${s.projectId}/provider-accounts/stepfun/refresh`;
+    const refresh = () => app.request(path, { method: "POST", headers: headers() });
+    expect((await refresh()).status).toBe(404);
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "counted");
+    expect((await refresh()).status).toBe(409);
+    expect(handler).not.toHaveBeenCalled();
+
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "provider_api");
+    const running = refresh();
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "counted");
+    s.engine.saveProviderAccount(s.projectId, s.ownerId, "stepfun", "provider_api");
+    finish(Response.json({ balance: 45 }));
+    expect((await running).status).toBe(409);
+    expect((await refresh()).status).toBe(409);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(s.engine.assignments.accounts(s.projectId)).toEqual([
+      { provider: "stepfun", balanceSource: "provider_api", lastBalance: null, checkedAt: null },
+    ]);
   });
 
   it("rejects malformed model management requests and foreign project access", async () => {

@@ -123,9 +123,9 @@ export function ModelsPanel({
         ? null
         : {
             ...previous,
-            accounts: previous.accounts.map((old) =>
-              old.provider === account.provider ? account : old,
-            ),
+            accounts: previous.accounts.some((old) => old.provider === account.provider)
+              ? previous.accounts.map((old) => (old.provider === account.provider ? account : old))
+              : [...previous.accounts, account],
           },
     );
   }
