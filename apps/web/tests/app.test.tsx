@@ -384,7 +384,10 @@ describe("minimal web client", () => {
       request: {
         ...card.request,
         question: "Older unresolved merge",
-        options: [{ ...card.request.options[0], executes: true }, card.request.options[1]],
+        options: card.request.options.map((option, index) => ({
+          ...option,
+          executes: index === 0,
+        })),
         action: {
           type: "pr.merge",
           repo: "owner/fixture",
