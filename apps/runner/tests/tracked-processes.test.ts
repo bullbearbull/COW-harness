@@ -20,6 +20,10 @@ const failHandoff = vi.hoisted(() => ({
   clear: false,
   relatch: false,
   cleared: false,
+  readFailure: false,
+  bundleReadPath: undefined as string | undefined,
+  beforeUnlink: undefined as (() => Promise<void>) | undefined,
+  beforeRead: undefined as (() => void) | undefined,
 }));
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
 const pauseDirectorySync = vi.hoisted(() => ({
@@ -56,7 +60,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) => {
+      if (String(args[0]) === failHandoff.bundleReadPath)
+        return Promise.reject(
+          Object.assign(new Error("Synthetic bundle read error"), {
+            code: "EMFILE",
+          }),
+        );
+      return actual.readdir(...args);
+    },
     unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      if (path.basename(String(args[0])) === "coverage-recovery.handoff")
+        await failHandoff.beforeUnlink?.();
       await actual.unlink(...args);
       if (failHandoff.clear && path.basename(String(args[0])) === "coverage-recovery.pending") {
         failHandoff.cleared = true;
@@ -79,6 +94,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         path.basename(String(args[0])) === "coverage-recovery.pending"
       )
         throw new Error("Fixture pending marker relatch failed.");
+      if (path.basename(String(args[0])) === "tracked.json" && typeof args[1] === "number") {
+        failHandoff.beforeRead?.();
+        if (failHandoff.readFailure)
+          throw Object.assign(new Error("Synthetic journal read error"), { code: "EACCES" });
+      }
       const fd = await actual.open(...args);
       if (
         typeof args[1] === "number" &&
@@ -1487,6 +1507,161 @@ it.each(["missing", "malformed", "changed", "wrong-boot", "reused"] as const)(
   },
 );
 
+it("advises a normal retry when verification times out before claiming the receipt", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  const before = await readFile(f.handoff);
+  const journal = await readFile(f.file);
+  let now = 0;
+  const current = new TrackedProcessJournal(
+    f.root,
+    "fixture-same-boot",
+    "normal-start",
+    vi.fn(),
+    undefined,
+    5_000,
+    () => now,
+  );
+  await current.restore(() => "gone");
+  try {
+    failHandoff.beforeRead = () => {
+      now = 5_001;
+    };
+    await current.consumeRecoveryHandoff();
+    await current.afterWritesDrain(async () => {});
+  } finally {
+    failHandoff.beforeRead = undefined;
+  }
+  expect(current.health()).toMatchObject({ recovery: "recovery_startup_retry" });
+  expect(current.canConfirmRuntimeAbsence()).toBe(false);
+  await expect(readFile(f.handoff)).resolves.toEqual(before);
+  await expect(readFile(f.file)).resolves.toEqual(journal);
+  const retry = f.journal("retry-normal");
+  await retry.restore(() => "gone");
+  await retry.consumeRecoveryHandoff();
+  expect(retry.canConfirmRuntimeAbsence()).toBe(true);
+});
+
+it("guides operators to check the receipt when unlink is still pending at timeout", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  const receipt = await readFile(f.handoff);
+  const beforeJournal = await readFile(f.file);
+  const current = f.journal("normal-start");
+  await current.restore(() => "gone");
+  const entered = latch();
+  const release = latch();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  failHandoff.beforeUnlink = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  try {
+    const consumed = current.consumeRecoveryHandoff();
+    await waitForSync(entered.promise, consumed);
+    await vi.advanceTimersByTimeAsync(5_001);
+    await consumed;
+    expect(current.health()).toMatchObject({ recovery: "recovery_receipt_check_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    await expect(readFile(f.handoff)).resolves.toEqual(receipt);
+  } finally {
+    failHandoff.beforeUnlink = undefined;
+    release.resolve();
+    await current.afterWritesDrain(async () => {});
+    vi.useRealTimers();
+  }
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(f.file)).resolves.toEqual(beforeJournal);
+  expect(current.health()).toMatchObject({ recovery: "recovery_receipt_check_required" });
+});
+
+it.each([
+  { withReceipt: true, nested: false },
+  { withReceipt: false, nested: false },
+  { withReceipt: true, nested: true },
+])(
+  "requires a storage check on bundle read failure (receipt: $withReceipt, nested: $nested)",
+  async ({ withReceipt, nested }) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    if (!withReceipt) await rm(f.handoff);
+    const current = f.journal("normal-start");
+    await current.restore(() => "gone");
+    try {
+      const storage = path.join(f.root, ".runner-bundle-v2-Abc123");
+      await mkdir(storage);
+      failHandoff.bundleReadPath = nested ? storage : f.root;
+      await current.consumeRecoveryHandoff();
+    } finally {
+      failHandoff.bundleReadPath = undefined;
+    }
+    expect(current.health()).toMatchObject({ recovery: "recovery_storage_check_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    if (withReceipt) await expect(readFile(f.handoff)).resolves.toBeInstanceOf(Buffer);
+  },
+);
+
+it.each([true, false])(
+  "classifies verifyJournal storage errors regardless of restore success (%s)",
+  async (restoreReadable) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    const current = f.journal("normal-start");
+    const receipt = await readFile(f.handoff);
+    try {
+      failHandoff.readFailure = !restoreReadable;
+      await current.restore(() => "gone");
+      failHandoff.readFailure = true;
+      await current.consumeRecoveryHandoff();
+    } finally {
+      failHandoff.readFailure = false;
+    }
+    expect(current.health()).toMatchObject({ recovery: "recovery_storage_check_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    await expect(readFile(f.handoff)).resolves.toEqual(receipt);
+  },
+);
+
+it("rejects a non-regular receipt before writing the offline pending marker", async () => {
+  const f = await handoffFixture();
+  await f.prepare();
+  await rm(f.handoff);
+  await mkdir(f.handoff);
+  const journal = await readFile(f.file);
+  const current = f.journal("normal-start");
+  await current.restore(() => "gone");
+  await current.consumeRecoveryHandoff();
+  expect(current.health()).toMatchObject({ recovery: "recovery_receipt_not_regular" });
+  const verify = vi.fn(async () => true);
+  await expect(current.recoverCoverage(true, verify, true)).rejects.toThrow(
+    "recovery_receipt_not_regular",
+  );
+  expect(verify).not.toHaveBeenCalled();
+  await expect(readFile(f.file)).resolves.toEqual(journal);
+  await expect(stat(f.handoff)).resolves.toMatchObject({ mode: expect.any(Number) });
+  await expect(
+    readFile(path.join(path.dirname(f.handoff), "coverage-recovery.pending")),
+  ).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each([true, false])(
+  "prioritizes destination bundle cleanup on incomplete startup (receipt exists: %s)",
+  async (withReceipt) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    if (!withReceipt) await rm(f.handoff);
+    const dir = path.join(f.root, ".runner-bundle-v2-Abc123");
+    await mkdir(dir);
+    await markBundleUnpack(dir, "destination");
+    const current = f.journal("normal-start");
+    await current.restore(() => "gone");
+    await current.consumeRecoveryHandoff();
+    expect(current.health()).toMatchObject({ recovery: "recovery_bundle_cleanup_required" });
+    expect(current.canConfirmRuntimeAbsence()).toBe(false);
+    if (withReceipt) await expect(readFile(f.handoff)).resolves.toBeInstanceOf(Buffer);
+  },
+);
+
 it("durable claim followed by interrupted binding cannot be used after restart", async () => {
   const f = await handoffFixture();
   await f.prepare();
@@ -1507,12 +1682,69 @@ it("durable claim followed by interrupted binding cannot be used after restart",
   );
   const check = spawnSync(process.execPath, [script, f.root], { encoding: "utf8" });
   expect(check.status).toBe(1);
-  expect(check.stderr).toContain("starting the current runner normally (with init)");
+  expect(check.stderr).toContain("offline_recovery_required");
+  expect(check.stderr).toContain("Repeat the documented offline runner recovery");
+  expect(check.stderr).not.toContain("Complete recovery by starting");
   expect(check.stderr).not.toContain(f.root);
-  const restarted = f.journal("next-normal");
-  await restarted.restore(() => "gone");
-  await restarted.consumeRecoveryHandoff();
-  expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
+  expect(current.health()).toMatchObject({ recovery: "recovery_storage_check_required" });
+  const warn = vi.fn();
+  const restarted = new TrackedProcessJournal(f.root, "fixture-same-boot", "next-normal", warn);
+  const tracker = new ProcessTracker(undefined, undefined, restarted, true);
+  await tracker.ready;
+  expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("offline_recovery_required"));
+  const token = "synthetic-recovery-token";
+  const server = createServer(
+    createRunnerHandler({
+      token,
+      workspaces: new Workspaces({ root: f.root }),
+      tracker,
+      runtimePid: 2,
+    }),
+  ).listen(0, "127.0.0.1");
+  try {
+    if (!server.listening) await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener.");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const response = await fetch(`${origin}/v1/health`);
+    const health = await response.json();
+    expect(response.status).toBe(200);
+    expect(health).not.toHaveProperty("processJournal.recovery");
+    const invalid = await fetch(`${origin}/v1/health`, {
+      headers: { authorization: "Bearer synthetic-invalid-token" },
+    });
+    expect(await invalid.json()).not.toHaveProperty("processJournal.recovery");
+    const authenticated = await fetch(`${origin}/v1/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const detail = await authenticated.json();
+    expect(detail).toMatchObject({ processJournal: { recovery: "offline_recovery_required" } });
+    expect(JSON.stringify(detail)).not.toContain(f.root);
+    expect(JSON.stringify(detail)).not.toContain("fixture-same-boot");
+    expect(health).not.toHaveProperty("writeWorkspaces");
+    expect(JSON.stringify(health)).not.toContain(f.root);
+    expect(JSON.stringify(health)).not.toContain("fixture-same-boot");
+    const client = new RunnerClient({ baseUrl: origin, token });
+    await expect(
+      client.prepareBundle(
+        {
+          issueId: "iss_fixture",
+          sessionId: "ses_fixture",
+          branch: "cow/fixture",
+          head: "a".repeat(40),
+        },
+        Buffer.from("fixture"),
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "The runner cannot verify workspace process coverage." },
+    });
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
 });
 
 it.runIf(process.platform === "linux")(

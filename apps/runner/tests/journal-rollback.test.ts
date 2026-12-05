@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -49,15 +50,76 @@ it("passes the stopped-runner preflight only for a readable legacy-compatible jo
   expect(inspect().status).toBe(1);
 });
 
-it("requires normal initialized startup to consume a handoff before rollback", async () => {
-  const { root } = await temp();
-  const dir = path.join(root, ".runner-processes");
-  await mkdir(dir, { mode: 0o700 });
-  const handoff = path.join(dir, "coverage-recovery.handoff");
-  await writeFile(handoff, "synthetic receipt");
-  const result = spawnSync(process.execPath, [script, root], { encoding: "utf8" });
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain("starting the current runner normally (with init)");
-  expect(result.stderr).not.toContain(root);
-  expect(await readFile(handoff, "utf8")).toBe("synthetic receipt");
-});
+it.runIf(process.platform === "linux")(
+  "only recommends normal startup for a safe receipt bound to the current boot and exact journal",
+  async () => {
+    const { root } = await temp();
+    const dir = path.join(root, ".runner-processes");
+    await mkdir(dir, { mode: 0o700 });
+    const handoff = path.join(dir, "coverage-recovery.handoff");
+    const journalPath = path.join(dir, "tracked.json");
+    const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+    const namespace = "fixture-recovery-namespace";
+    const journal = JSON.stringify({
+      version: 1,
+      boot,
+      namespace,
+      incompleteCoverage: true,
+      entries: [],
+    });
+    await writeFile(journalPath, journal, { mode: 0o600 });
+    const info = await stat(journalPath, { bigint: true });
+    const receipt = JSON.stringify({
+      version: 1,
+      nonce: randomUUID(),
+      boot,
+      namespace,
+      hash: createHash("sha256").update(journal).digest("hex"),
+      identity: `${info.dev}:${info.ino}:${info.ctimeNs}`,
+    });
+    for (const [value, expected] of [
+      [receipt, "unconsumed_handoff"],
+      ["synthetic malformed receipt", "offline_recovery_required"],
+      [receipt.replace(boot, "other-boot"), "offline_recovery_required"],
+    ] as const) {
+      await writeFile(handoff, value, { mode: 0o600 });
+      const result = spawnSync(process.execPath, [script, root], { encoding: "utf8" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(expected);
+      expect(result.stderr.includes("Complete recovery by starting")).toBe(
+        expected === "unconsumed_handoff",
+      );
+      expect(result.stderr).not.toContain(root);
+      expect(result.stderr).not.toContain(boot);
+      expect(await readFile(handoff, "utf8")).toBe(value);
+      expect(await readFile(journalPath, "utf8")).toBe(journal);
+    }
+    await writeFile(handoff, receipt, { mode: 0o600 });
+    const inspect = () => spawnSync(process.execPath, [script, root], { encoding: "utf8" });
+    const guidance = (code: string) => {
+      const result = inspect();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(code);
+      expect(result.stderr).not.toContain("Complete recovery by starting");
+      expect(result.stderr).not.toContain(root);
+      expect(result.stderr).not.toContain("coverage-recovery.handoff");
+    };
+    await chmod(dir, 0o755);
+    guidance("recovery_storage_check_required");
+    await chmod(dir, 0o700);
+
+    const bundle = path.join(root, ".runner-bundle-v2-Abc123");
+    await mkdir(bundle);
+    await writeFile(path.join(bundle, "unpack-quarantine-untracked"), "");
+    expect(inspect().stderr).toContain("unconsumed_handoff");
+    await writeFile(path.join(bundle, "unpack-destination-untracked"), "");
+    guidance("recovery_bundle_cleanup_required");
+    await rm(handoff);
+    guidance("recovery_bundle_cleanup_required");
+    await rm(bundle, { recursive: true });
+    await mkdir(handoff);
+    guidance("recovery_receipt_not_regular");
+    expect((await stat(handoff)).isDirectory()).toBe(true);
+    expect(await readFile(journalPath, "utf8")).toBe(journal);
+  },
+);
