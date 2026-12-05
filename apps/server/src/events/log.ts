@@ -9,8 +9,9 @@ import {
 import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import { event } from "../db/schema.js";
+import { event, modelTurnInput } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
+import type { StoredTurnInput } from "../models/turn-input.js";
 import { maskToolInput, maskValue } from "../tools/redact.js";
 
 export interface AppendInput {
@@ -135,6 +136,56 @@ export class EventLog {
     if (this.#pending !== null) this.#pending.push(stored);
     else this.#announce(stored);
     return line;
+  }
+
+  /** Commit a snapshot only alongside the turn referencing it. */
+  appendModelTurn(
+    input: Omit<AppendInput, "type">,
+    snapshot?: StoredTurnInput,
+    captureFailed = false,
+  ): EventLogLine {
+    return this.transaction(() => {
+      if (snapshot !== undefined) {
+        try {
+          return this.savepoint(() => {
+            this.#storeModelTurnInput(snapshot);
+            return this.append({
+              ...input,
+              type: "model.turn",
+              payload: { ...input.payload, inputSha: snapshot.sha },
+            });
+          });
+        } catch {
+          captureFailed = true;
+        }
+      }
+      if (captureFailed) {
+        this.append({
+          projectId: input.projectId,
+          threadId: input.threadId,
+          actor: input.actor,
+          trust: input.trust,
+          ...(input.causedBy === undefined ? {} : { causedBy: input.causedBy }),
+          type: "model.input_snapshot_warning",
+          payload: {},
+        });
+      }
+      return this.append({ ...input, type: "model.turn" });
+    });
+  }
+
+  /** Server-internal store; no API or event contains the snapshot JSON. */
+  #storeModelTurnInput(input: StoredTurnInput): void {
+    this.#database.db.insert(modelTurnInput).values(input).onConflictDoNothing().run();
+  }
+
+  getModelTurnInput(sha: string): Record<string, unknown> | undefined {
+    const row = this.#database.db
+      .select({ json: modelTurnInput.json })
+      .from(modelTurnInput)
+      .where(eq(modelTurnInput.sha, sha))
+      .get();
+    return row === undefined ? undefined : JSON.parse(row.json);
   }
 
   get(id: string): StoredEvent | undefined {
