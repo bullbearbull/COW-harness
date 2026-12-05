@@ -727,7 +727,7 @@ it("marks thread detail stale after a failed refresh and reconciles on stream re
   expect(screen.queryByText(/Thread data may be out of date/)).toBeNull();
 });
 
-it("retains an unconfirmed draft without sending again automatically", async () => {
+it("reuses the key only when retrying an unconfirmed project message", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
   const server = fakeServer();
   server.reply(CHAT_PATH, async () => {
@@ -746,6 +746,16 @@ it("retains an unconfirmed draft without sending again automatically", async () 
   await user.click(screen.getByRole("button", { name: "Send again" }));
   expect(count(server, CHAT_PATH)).toBe(2);
   expect(screen.queryByRole("alert")).toBeNull();
+  expect(message.value).toBe("");
+  await user.type(message, "Please review the draft");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  const sent = server.fetchImpl.mock.calls.filter(([path]) => path === CHAT_PATH);
+  expect(sent).toHaveLength(3);
+  const keys = sent.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(keys[2]).not.toBe(keys[0]);
 });
 
 it("uses a rejection error instead of an unknown outcome for a refused message", async () => {
