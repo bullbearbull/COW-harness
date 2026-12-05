@@ -214,6 +214,19 @@ export class BoardClient extends ApiClient {
     );
   }
 
+  createIssue(
+    input: { teamId: string; title: string; description: string; statusId: string },
+    idempotencyKey: string,
+  ) {
+    return this.request<BoardIssueWriteResponse>(
+      `${projectPath(this.connection)}/issues`,
+      input,
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
+  }
+
   async getIssue(id: string, signal?: AbortSignal) {
     const result = await this.request<BoardIssueResponse>(issuePath(id), undefined, signal);
     return result.issue;

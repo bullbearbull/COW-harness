@@ -353,6 +353,7 @@ function Workspace({
           ) : selected === "board" ? (
             <BoardView
               api={api}
+              setupReady={setup?.nextStep === null}
               onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
             />
