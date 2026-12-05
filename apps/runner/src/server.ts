@@ -36,6 +36,7 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
+  bundleExportWriteTimeoutMs?: number;
 }
 
 const TOOLS = [
@@ -172,6 +173,8 @@ async function readBody(req: IncomingMessage): Promise<Fields> {
   }
 }
 
+const BUNDLE_EXPORT_WRITE_TIMEOUT_MS = 30_000;
+
 function send(res: ServerResponse, status: number, body: unknown) {
   if (res.destroyed) return;
   const json = JSON.stringify(body);
@@ -185,6 +188,7 @@ export function createRunnerHandler({
   token,
   readToken,
   commandPath,
+  bundleExportWriteTimeoutMs = BUNDLE_EXPORT_WRITE_TIMEOUT_MS,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
   const admittedBundles = { import: 0, export: 0 };
@@ -556,12 +560,21 @@ export function createRunnerHandler({
               "cache-control": "no-store",
             });
             await new Promise<void>((resolve) => {
+              // Bound time spent holding a slot when the HTTP peer stops
+              // reading. Upload receipt has its own separate deadline.
+              const timer = setTimeout(() => res.destroy(), bundleExportWriteTimeoutMs);
               const done = () => {
+                clearTimeout(timer);
                 res.off("close", done);
                 resolve();
               };
               res.once("close", done);
-              res.end(result, done);
+              try {
+                res.end(result, done);
+              } catch {
+                res.destroy();
+                done();
+              }
             });
           }
         } finally {

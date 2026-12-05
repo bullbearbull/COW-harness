@@ -281,8 +281,12 @@ export class RunnerClient {
       throw timeout();
     }
 
-    if (bundle?.download && response.ok) {
-      if (response.headers.get("content-type") !== BUNDLE_TYPE || response.body === null) {
+    let body: unknown;
+    if (bundle?.download) {
+      if (
+        (response.ok && response.headers.get("content-type") !== BUNDLE_TYPE) ||
+        response.body === null
+      ) {
         cancelResponse();
         throw invalidResponse();
       }
@@ -298,7 +302,9 @@ export class RunnerClient {
           chunks.push(item.value);
         }
         if (size === 0) throw invalidResponse();
-        return Buffer.concat(chunks, size) as T;
+        const payload = Buffer.concat(chunks, size);
+        if (response.ok) return payload as T;
+        body = JSON.parse(payload.toString("utf8"));
       } catch (error) {
         void reader.cancel().catch(() => {});
         if (timedOut(error, signal)) throw timeout();
@@ -307,13 +313,13 @@ export class RunnerClient {
       } finally {
         reader.releaseLock();
       }
-    }
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch (error) {
-      if (timedOut(error, signal)) throw timeout();
-      throw invalidResponse();
+    } else {
+      try {
+        body = await response.json();
+      } catch (error) {
+        if (timedOut(error, signal)) throw timeout();
+        throw invalidResponse();
+      }
     }
     if (!response.ok) {
       const failure = errorFrom(body);

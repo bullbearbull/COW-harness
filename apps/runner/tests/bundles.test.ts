@@ -1,10 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { createServer, request } from "node:http";
+import { type ClientRequest, createServer, request } from "node:http";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import {
   BUNDLE_LIMIT,
+  EXPORT_BUNDLE,
   IMPORT_BUNDLE,
   privateBundle,
   tidyBundles,
@@ -13,11 +15,22 @@ import {
 import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from "../src/index.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
-const failedCleanup = vi.hoisted(() => ({ path: "" }));
+const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false }));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const fd = await actual.open(...args);
+      if (failedCleanup.uploadWrite && args[1] === "wx") {
+        fd.writeFile = async () => {
+          throw Object.assign(new Error("ENOSPC: fixture internal storage path"), {
+            code: "ENOSPC",
+          });
+        };
+      }
+      return fd;
+    },
     rm: async (...args: Parameters<typeof actual.rm>) => {
       if (args[0] === failedCleanup.path) throw new Error("Synthetic temporary cleanup failure");
       return actual.rm(...args);
@@ -104,6 +117,15 @@ it("transfers only a validated Git branch across the authenticated generation bo
     ).rejects.toMatchObject({
       error: { code: "conflict" },
     });
+    failedCleanup.uploadWrite = true;
+    try {
+      await expect(client.importBundle(input, exported)).rejects.toMatchObject({
+        error: { code: "upstream", message: "The Git bundle operation did not complete." },
+      });
+      expect(await client.status(receiverId)).toMatchObject({ head: first, clean: true });
+    } finally {
+      failedCleanup.uploadWrite = false;
+    }
     await expect(client.importBundle(input, await readFile(additional))).rejects.toMatchObject({
       error: { code: "conflict" },
     });
@@ -521,3 +543,124 @@ it("uses one head value for bundle upload and response confirmation", async () =
   });
   await expect(client.importBundle(target, new Uint8Array([1]))).resolves.toEqual({ head });
 });
+
+const downloadFixture = {
+  issueId: "iss_fixture",
+  sessionId: "ses_fixture",
+  generation: "fixture",
+  branch: "cow/fixture",
+  base: "1".repeat(40),
+  head: "2".repeat(40),
+};
+
+it("preserves typed errors for bounded unsuccessful bundle downloads", async () => {
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async () =>
+      Response.json(
+        { error: { code: "conflict", message: "Fixture conflict", retryable: false } },
+        { status: 409 },
+      ),
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "conflict", message: "Fixture conflict" },
+  });
+});
+
+it("cancels an unsuccessful download body once it exceeds the binary response limit", async () => {
+  const cancel = vi.fn();
+  const chunk = new Uint8Array(1024 * 1024);
+  let produced = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      produced++;
+      controller.enqueue(chunk);
+    },
+    cancel,
+  });
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async () => new Response(body, { status: 502 }),
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  expect(produced).toBeGreaterThan(BUNDLE_LIMIT / chunk.length);
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("releases both export slots after two clients stop reading their responses", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const origin = path.resolve(repo, "../../../origin");
+  // This ordinary binary file results in a response too large to buffer in a
+  // loopback socket whose client has paused reading.
+  const bytes = randomBytes(8 * 1024 * 1024);
+  await writeFile(path.join(origin, "fixture.bin"), bytes);
+  git(origin, "add", "fixture.bin");
+  git(origin, "commit", "-m", "Add binary export fixture");
+  const head = git(origin, "rev-parse", "HEAD");
+  git(origin, "push", "--quiet", repo, "HEAD:refs/heads/main");
+
+  const token = "fixture-bundle-token";
+  const sessionId = "ses_export";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
+  const input = { issueId, sessionId, generation, branch, base: first, head };
+  const server = createServer(
+    createRunnerHandler({
+      workspaces: ws,
+      tracker: new ProcessTracker(),
+      token,
+      bundleExportWriteTimeoutMs: 1800,
+    }),
+  ).listen(0, "127.0.0.1");
+  const pausedRequests: ClientRequest[] = [];
+  let abortedExports = 0;
+  server.on("request", (req, res) => {
+    if (req.url === EXPORT_BUNDLE) {
+      res.once("close", () => {
+        if (res.statusCode === 200 && !res.writableFinished) abortedExports++;
+      });
+    }
+  });
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener.");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const client = new RunnerClient({ baseUrl, token });
+    const pauseDownload = () =>
+      new Promise<number | undefined>((resolve, reject) => {
+        const req = request(
+          baseUrl + EXPORT_BUNDLE,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+          },
+          (res) => {
+            res.on("error", () => {});
+            res.pause();
+            resolve(res.statusCode);
+          },
+        );
+        pausedRequests.push(req);
+        req.on("error", reject);
+        req.end(JSON.stringify(input));
+      });
+    expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
+    await expect(client.exportBundle(input)).rejects.toMatchObject({ error: { code: "limit" } });
+    await vi.waitFor(() => expect(abortedExports).toBe(2), { timeout: 3500 });
+    const bundle = await client.exportBundle(input);
+    expect(bundle.length).toBeGreaterThanOrEqual(bytes.length);
+  } finally {
+    for (const req of pausedRequests) req.destroy();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+}, 10_000);

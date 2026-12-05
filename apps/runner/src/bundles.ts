@@ -124,7 +124,9 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
   if (req.headers["content-type"] !== BUNDLE_TYPE) throw invalid();
   const header = req.headers["content-length"];
   if (header !== undefined && Number(header) > BUNDLE_LIMIT) throw limit();
-  const fd = await open(file, "wx", 0o600);
+  const fd = await open(file, "wx", 0o600).catch(() => {
+    throw upstream();
+  });
   const expired = new AbortController();
   const timeout = new RunnerError("timeout", "Git bundle upload timed out.");
   const expire = setTimeout(() => expired.abort(timeout), UPLOAD_TIMEOUT_MS);
@@ -156,7 +158,9 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
       const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += value.length;
       if (size > BUNDLE_LIMIT) throw limit();
-      await fd.writeFile(value);
+      await fd.writeFile(value).catch(() => {
+        throw upstream();
+      });
     }
     if (!req.complete || size === 0 || (header !== undefined && Number(header) !== size))
       throw invalid();
@@ -166,7 +170,9 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
   } finally {
     clearTimeout(expire);
     void iterator.return?.().catch(() => {});
-    await fd.close();
+    await fd.close().catch(() => {
+      throw upstream();
+    });
   }
 }
 

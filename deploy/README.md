@@ -5,9 +5,10 @@
    `COW_OWNER_TOKEN` for the UI/API, `COW_RUNNER_TOKEN` for full runner access,
    and `COW_RUNNER_READ_TOKEN` for guarded reads. Generate each independently
    with `openssl rand -hex 32`. Keep values and provider credentials out of
-   version control. For the default isolated `http://runner:8788` link,
-   explicitly set `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=1`, or configure
-   `COW_RUNNER_URL` to a trusted HTTPS runner endpoint instead.
+   version control. Compose enables plaintext for the default isolated
+   `http://runner:8788` link with no published runner port. When using a trusted
+   HTTPS runner endpoint, set `COW_RUNNER_URL` to that endpoint and set
+   `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0`.
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -122,13 +123,12 @@ single-label hosts, and private IP literals; use HTTPS for any other host.
 Only the runner gets the full credential in the default Compose deployment.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
-Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides, but does not
-enable plaintext traffic by default. To start the server with the default
-`http://runner:8788` endpoint, explicitly set `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=1`
-in the Compose environment. Otherwise configure `COW_RUNNER_URL` to a trusted
-HTTPS runner endpoint (the runner itself does not terminate TLS). Outside
-Compose, configure the runner
-URL and read token together to enable guarded reads. The server never reads or
+Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides and defaults
+the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
+`http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
+`COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
+Outside Compose, plaintext defaults to off. Configure the runner URL and
+read token together to enable guarded reads. The server never reads or
 uses the full token, regardless of the write setting. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
 Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
@@ -162,7 +162,8 @@ alive or the group cannot be verified. Guarded Git subprocesses are timed out
 so a stalled Git operation releases the issue queue. Keep the runner exclusive to the engine and trusted provisioner,
 and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
-The runner HTTP API does not clone, fetch, push, or exchange bundles.
+The runner HTTP API does not clone, fetch, or push. The default server
+does not use the runner's full-token bundle routes.
 On server restart, the engine closes only sessions recorded as belonging to its
 ephemeral read runtime. Older or unverified reservations are left untouched.
 `COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
