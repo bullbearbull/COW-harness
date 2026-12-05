@@ -29,11 +29,17 @@ export interface SetupStatus {
 export type RepositoryProtection =
   | {
       status: "protected" | "unprotected";
+      branch?: string; // Older setup responses omit the checked branch.
       pullRequestRequired: boolean | null;
       forcePushBlocked: boolean | null;
       bypassVisibility: "exceptions_visible" | "unknown";
     }
   | {
       status: "unknown";
-      reason: "access_unavailable" | "host_unavailable" | "unsupported" | "incomplete";
+      reason:
+        | "access_unavailable"
+        | "host_unavailable"
+        | "unsupported"
+        | "incomplete"
+        | "default_branch_changed";
     };

@@ -785,9 +785,11 @@ describe("default branch protection read", () => {
       json({ default_branch: "release/current", private_notes: "private-placeholder" }),
       json({ name: "release/current", protected: true }),
       json([{ type: "pull_request" }, { type: "non_fast_forward" }]),
+      json({ default_branch: "release/current" }),
     );
     await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual({
       status: "protected",
+      branch: "release/current",
       pullRequestRequired: true,
       forcePushBlocked: true,
       bypassVisibility: "unknown",
@@ -797,9 +799,11 @@ describe("default branch protection read", () => {
         [ROOT, "GET", undefined],
         [`${ROOT}/branches/release%2Fcurrent`, "GET", undefined],
         [`${ROOT}/rules/branches/release%2Fcurrent?per_page=100`, "GET", undefined],
+        [ROOT, "GET", undefined],
       ],
     );
     expect(fetch.mock.calls.every(([, options]) => options?.redirect === "error")).toBe(true);
+    expect(fetch.mock.calls.every(([, options]) => options?.cache === "no-store")).toBe(true);
   });
 
   it.each([
@@ -807,6 +811,7 @@ describe("default branch protection read", () => {
       true,
       {
         status: "protected",
+        branch: "main",
         pullRequestRequired: null,
         forcePushBlocked: null,
         bypassVisibility: "unknown",
@@ -816,6 +821,7 @@ describe("default branch protection read", () => {
       false,
       {
         status: "unprotected",
+        branch: "main",
         pullRequestRequired: false,
         forcePushBlocked: false,
         bypassVisibility: "unknown",
@@ -828,6 +834,7 @@ describe("default branch protection read", () => {
         json({ default_branch: "main" }),
         json({ name: "main", protected: flag }),
         json([]),
+        json({ default_branch: "main" }),
       );
       await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual(expected);
     },
@@ -850,16 +857,37 @@ describe("default branch protection read", () => {
           ],
         },
       ]),
+      json({ default_branch: "main" }),
     );
     const summary = await adapter.defaultBranchProtection(REPO);
     expect(summary).toEqual({
       status: "protected",
+      branch: "main",
       pullRequestRequired: true,
       forcePushBlocked: null,
       bypassVisibility: "exceptions_visible",
     });
     expect(JSON.stringify(summary)).not.toMatch(/private-team|123456/);
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("refuses old rules if the repository default changed before verification finished", async () => {
+    const { adapter, fetch } = host(
+      json({ default_branch: "old-main" }),
+      json({ name: "old-main", protected: true }),
+      json([{ type: "pull_request" }]),
+      json({ default_branch: "new-main" }),
+    );
+    await expect(adapter.defaultBranchProtection(REPO)).resolves.toEqual({
+      status: "unknown",
+      reason: "default_branch_changed",
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      ROOT,
+      `${ROOT}/branches/old-main`,
+      `${ROOT}/rules/branches/old-main?per_page=100`,
+      ROOT,
+    ]);
   });
 
   it.each([403, 404])(

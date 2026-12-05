@@ -452,6 +452,7 @@ it.each([
   [
     {
       status: "protected",
+      branch: "actual/default",
       pullRequestRequired: true,
       forcePushBlocked: true,
       bypassVisibility: "exceptions_visible",
@@ -461,6 +462,7 @@ it.each([
   [
     {
       status: "unprotected",
+      branch: "actual/default",
       pullRequestRequired: false,
       forcePushBlocked: false,
       bypassVisibility: "unknown",
@@ -470,6 +472,10 @@ it.each([
   [
     { status: "unknown", reason: "access_unavailable" },
     /Could not verify\. Bypass exceptions are unknown\./,
+  ],
+  [
+    { status: "unknown", reason: "default_branch_changed" },
+    /Could not verify\. The default branch changed during the check\. Bypass exceptions are unknown\./,
   ],
 ] as const)(
   "describes visible rules and bypass evidence without claiming enforcement (%j)",
@@ -481,6 +487,8 @@ it.each([
     render(<App fetchImpl={mock.fetchImpl} />);
     const notice = await screen.findByText(expected);
     expect(notice.textContent).toMatch(/Default branch visible rules/);
+    if ("branch" in repositoryProtection)
+      expect(notice.textContent).toContain(`(${repositoryProtection.branch})`);
     expect(notice.textContent).not.toMatch(/required|are blocked|not protected/i);
     expect(screen.queryByText("First-run setup")).toBeNull();
   },

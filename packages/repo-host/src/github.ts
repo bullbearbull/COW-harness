@@ -174,6 +174,7 @@ export class GitHubRepoHost implements RepoHost {
     method: Method,
     body?: object,
     signal = AbortSignal.timeout(this.timeoutMs),
+    cache?: RequestCache,
   ): Promise<Response> {
     const headers = {
       Authorization: `Bearer ${this.token}`,
@@ -189,6 +190,7 @@ export class GitHubRepoHost implements RepoHost {
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "error",
         signal,
+        ...(cache === undefined ? {} : { cache }),
       });
     } catch (error) {
       if (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) {
@@ -383,7 +385,7 @@ export class GitHubRepoHost implements RepoHost {
       const prefix = repoPath(repo);
       const deadline = AbortSignal.timeout(Math.min(4_000, this.timeoutMs));
       const get = (suffix: string) =>
-        this.request(`${this.apiUrl}${prefix}${suffix}`, "GET", undefined, deadline);
+        this.request(`${this.apiUrl}${prefix}${suffix}`, "GET", undefined, deadline, "no-store");
       const unknown = (response: Response): BranchProtectionStatus => ({
         status: "unknown",
         reason: [401, 403, 404].includes(response.status)
@@ -412,6 +414,13 @@ export class GitHubRepoHost implements RepoHost {
       if (/rel="next"/u.test(rulesResponse.headers.get("link") ?? ""))
         return { status: "unknown", reason: "incomplete" };
       const visibleRules = list(await tryJson(rulesResponse)).map(obj);
+      // Use the same metadata read and total deadline; never attach results for
+      // a confirmed former branch to the repository's current default branch.
+      const confirmed = await get("");
+      if (!confirmed.ok) return unknown(confirmed);
+      const currentBranch = str(obj(await tryJson(confirmed)).default_branch);
+      if (currentBranch === "") return { status: "unknown", reason: "incomplete" };
+      if (currentBranch !== branch) return { status: "unknown", reason: "default_branch_changed" };
       const rules = visibleRules.map((entry) => str(entry.type));
       const protectedBranch = branchData.protected || rules.length > 0;
       // Branch endpoints often omit bypass actors. Only report affirmative
@@ -432,6 +441,7 @@ export class GitHubRepoHost implements RepoHost {
       // cannot inspect. An unobserved individual rule is not proof of absence.
       return {
         status: protectedBranch ? "protected" : "unprotected",
+        branch,
         pullRequestRequired: rules.includes("pull_request") || (protectedBranch ? null : false),
         forcePushBlocked: rules.includes("non_fast_forward") || (protectedBranch ? null : false),
         bypassVisibility: visibleBypass ? "exceptions_visible" : "unknown",

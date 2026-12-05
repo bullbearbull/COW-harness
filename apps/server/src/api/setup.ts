@@ -25,6 +25,8 @@ export interface SetupOptions {
 }
 
 const STEPS = ["owner", "repository", "providers", "assignments"] as const;
+const PROTECTION_CACHE_MS = 45_000;
+const PROTECTION_CACHE_SIZE = 128;
 const OwnerBody = z.strictObject({
   displayName: z
     .string()
@@ -106,8 +108,12 @@ async function protectionSummary(
   try {
     const result = await options.defaultBranchProtection(repo);
     if (result.status === "protected" || result.status === "unprotected") {
+      const branch = BranchName.safeParse(result.branch);
+      if (!branch.success || branch.data !== result.branch || !checkSecrets(branch.data).ok)
+        return { status: "unknown", reason: "incomplete" };
       return {
         status: result.status,
+        branch: branch.data,
         pullRequestRequired:
           typeof result.pullRequestRequired === "boolean" ? result.pullRequestRequired : null,
         forcePushBlocked:
@@ -118,9 +124,13 @@ async function protectionSummary(
     }
     if (
       result.status === "unknown" &&
-      ["access_unavailable", "host_unavailable", "unsupported", "incomplete"].includes(
-        result.reason,
-      )
+      [
+        "access_unavailable",
+        "host_unavailable",
+        "unsupported",
+        "incomplete",
+        "default_branch_changed",
+      ].includes(result.reason)
     )
       return { status: "unknown", reason: result.reason };
   } catch {
@@ -143,6 +153,29 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
   // This mount has a single configured host credential. Every caller still
   // passes project membership before it can join any repository lookup.
   const protectionFlights = new Map<string, Promise<BranchProtectionStatus>>();
+  const protectionCache = new Map<string, { value: BranchProtectionStatus; expiresAt: number }>();
+  async function protectionFor(repo: string, key: string) {
+    const cached = protectionCache.get(key);
+    if (cached !== undefined && cached.expiresAt > Date.now()) return cached.value;
+    if (cached !== undefined) protectionCache.delete(key);
+    let flight = protectionFlights.get(key);
+    if (flight === undefined) {
+      flight = protectionSummary(options, repo)
+        .then((value) => {
+          if (value.status !== "unknown") {
+            if (protectionCache.size >= PROTECTION_CACHE_SIZE) {
+              const oldest = protectionCache.keys().next().value;
+              if (oldest !== undefined) protectionCache.delete(oldest);
+            }
+            protectionCache.set(key, { value, expiresAt: Date.now() + PROTECTION_CACHE_MS });
+          }
+          return value;
+        })
+        .finally(() => protectionFlights.delete(key));
+      protectionFlights.set(key, flight);
+    }
+    return flight;
+  }
   app.get("/api/projects/:projectId/setup/repository-protection", async (c) => {
     c.header("Cache-Control", "no-store");
     const projectId = c.req.param("projectId");
@@ -150,14 +183,10 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     const repository = setupRepository(engine.requireMember(projectId, personId));
     if (repository === null) throw notFound("The setup repository");
     const { repo } = repository;
-    let flight = protectionFlights.get(repo);
-    if (flight === undefined) {
-      flight = protectionSummary(options, repo).finally(() => protectionFlights.delete(repo));
-      protectionFlights.set(repo, flight);
-    }
-    const protection = await flight;
+    const key = repo.toLowerCase();
+    const protection = await protectionFor(repo, key);
     const updated = setupRepository(engine.requireMember(projectId, personId));
-    if (updated?.repo !== repo) throw notFound("The setup repository");
+    if (updated?.repo.toLowerCase() !== key) throw notFound("The setup repository");
     return c.json({ repo, protection });
   });
 

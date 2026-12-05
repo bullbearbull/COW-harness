@@ -60,13 +60,22 @@ export function RepositoryProtectionNotice({
   if (protection.status === "unknown")
     return (
       <p role="note">
-        Default branch visible rules: Could not verify. Bypass exceptions are unknown.
+        Default branch visible rules: Could not verify.
+        {protection.reason === "default_branch_changed" &&
+          " The default branch changed during the check."}
+        {" Bypass exceptions are unknown."}
       </p>
     );
   return (
     <p role="note">
-      Default branch visible rules:{" "}
-      {protection.status === "protected" ? "Protection reported" : "No protection reported"}.
+      Default branch visible rules
+      {protection.branch && (
+        <>
+          {" "}
+          (<bdi>{protection.branch}</bdi>)
+        </>
+      )}
+      : {protection.status === "protected" ? "Protection reported" : "No protection reported"}.
       {protection.pullRequestRequired === true && " A pull request rule is visible."}
       {protection.forcePushBlocked === true && " A force-push restriction is visible."}
       {protection.bypassVisibility === "exceptions_visible"
