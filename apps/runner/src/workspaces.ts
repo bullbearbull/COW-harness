@@ -629,18 +629,20 @@ export class Workspaces {
     issueId,
     sessionId,
     generation,
-  }: SessionGeneration): Promise<PreparationState> {
+  }: Omit<SessionGeneration, "generation"> & { generation?: string }): Promise<PreparationState> {
     try {
       const issueExists = await this.checkedIssue(issueId);
       const stored = await this.readGeneration(issueId);
       if (!issueExists) {
         if (stored === undefined) return "absent";
+        if (generation === undefined) return "unknown";
         return this.isOrphanedPreparation(stored, generation, sessionId) ? "present" : "unknown";
       }
       if (stored === undefined) return "unknown";
       if (!(await this.matchesGenerationDirectory(issueId, stored))) return "unknown";
       if (stored.record.sessionId === undefined) return "unknown";
-      return stored.record.generation === generation && stored.record.sessionId === sessionId
+      return stored.record.sessionId === sessionId &&
+        (generation === undefined || stored.record.generation === generation)
         ? "present"
         : "absent";
     } catch {
@@ -864,12 +866,12 @@ export class Workspaces {
     return stored.record.generation;
   }
 
-  async statusWithGeneration(issueId: string): Promise<WorkspaceStatus> {
+  async statusWithGeneration(issueId: string, includeIgnored = false): Promise<WorkspaceStatus> {
     // Preserve checked parent directories and do not run Git when there is no worktree.
     const worktreeMissing =
       (await this.checkedIssue(issueId)) &&
       (await directoryIdentity(this.worktreePath(issueId))) === undefined;
-    const status = worktreeMissing ? undefined : await this.status(issueId);
+    const status = worktreeMissing ? undefined : await this.status(issueId, includeIgnored);
     const stored = await this.readGeneration(issueId).catch((error: unknown) => {
       if (error instanceof RunnerError && error.error.code === "conflict") return undefined;
       throw error;
@@ -904,10 +906,12 @@ export class Workspaces {
     };
   }
 
-  async discardChanges(issueId: string): Promise<string[]> {
-    const { changed } = await this.status(issueId);
+  async discardChanges(issueId: string, includeIgnored = false): Promise<string[]> {
+    const { changed } = await this.status(issueId, includeIgnored);
     await this.runWorktreeGit(issueId, ["reset", "--hard", "HEAD"]);
-    await this.runWorktreeGit(issueId, ["clean", "-fd"]);
+    await this.runWorktreeGit(issueId, ["clean", includeIgnored ? "-fdx" : "-fd"]);
+    if (includeIgnored && !(await this.status(issueId, true)).clean)
+      throw new RunnerError("conflict", "The scoped workspace still contains changes.");
     return changed.map((entry) => entry.path);
   }
 

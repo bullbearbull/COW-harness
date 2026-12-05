@@ -24,6 +24,7 @@ import {
   type FinalizationWorkspace,
   type FinishControl,
   type FinishResult,
+  PreservationLimit,
   type PublicationRefusal,
   publicationRefusalMessage,
   type Quarantine,
@@ -69,6 +70,7 @@ const Plan = z.strictObject({
   unpushedSha: z.string().nullable(),
   consume: z.boolean(),
   verificationRejected: z.literal("limit").optional(),
+  preservationBlockedHead: z.string().optional(),
   resetSource: z.enum(["candidate", "reset"]).optional(),
   remoteConflict: z.boolean().optional(),
   publicationRefused: z
@@ -232,6 +234,7 @@ export class WorkerFinalizer {
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
+    if (Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined) return;
     let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
       const { workspace } = this.#deps;
@@ -438,6 +441,8 @@ export class WorkerFinalizer {
         ...(plan.success && plan.data.unpushedSha !== null ? { unpushedRef: target.unpushed } : {}),
       };
     }
+    if (Plan.safeParse(start.plan).data?.preservationBlockedHead !== undefined)
+      throw new PreservationLimit();
     if (control.preparationDiscarded || control.preparationNotStarted) {
       // The prepare never became model-visible. The confirmed discard is the
       // cleanup barrier; there is no session worktree to inspect or push.
@@ -873,7 +878,32 @@ export class WorkerFinalizer {
           ...(refused === undefined ? {} : { publicationRefused: refused }),
         };
       }
-      const bundle = await verification(() => workspace.bundle(target.row.id, target.branch));
+      const bundle = await verification(async () => {
+        try {
+          return await workspace.bundle(target.row.id, target.branch);
+        } catch (error) {
+          if (!(error instanceof PreservationLimit)) throw error;
+          this.#deps.log.transaction(() => {
+            this.#deps.board.updateFinish(target.row.id, {
+              plan: {
+                headSha: null,
+                filesChanged: [],
+                resetHead: null,
+                unpushedSha: null,
+                consume: false,
+                preservationBlockedHead: state.head,
+              },
+            });
+            this.#event(target, "session.preservation_blocked", {
+              head: state.head,
+              reason: "full_bundle_limit",
+              operatorRequired: true,
+            });
+            this.#activity(target, "preservation_blocked", [error.error.message]);
+          });
+          throw error;
+        }
+      });
       control.signal?.throwIfAborted();
       const quarantine = await verification(() =>
         git.inspect({
@@ -1251,7 +1281,8 @@ export class WorkerFinalizer {
       messages !== undefined &&
       ((thread !== undefined && (action === "commit_rejected" || action === "push_deferred")) ||
         action === "recovery_retained" ||
-        action === "verification_rejected")
+        action === "verification_rejected" ||
+        action === "preservation_blocked")
     ) {
       const recipients = [
         ...(thread === undefined
@@ -1279,6 +1310,7 @@ async function verification<T>(check: () => Promise<T>): Promise<T> {
   try {
     return await check();
   } catch (error) {
+    if (error instanceof PreservationLimit) throw error;
     if (error instanceof ToolFailure && error.error.code === "limit") {
       throw new VerificationLimit(error.error.message);
     }

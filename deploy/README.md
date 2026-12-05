@@ -130,8 +130,8 @@ the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
 `http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
 `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
 Outside Compose, plaintext defaults to off. Configure the runner URL and
-read token together to enable guarded reads. The server never reads or
-uses the full token, regardless of the write setting. A URL without a read
+read token together to enable guarded reads. The default Compose server
+is not given the full runner token. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
 Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
 Keep both ports off public interfaces unless a corresponding access design
@@ -173,7 +173,12 @@ An explicitly approved deployment can opt in by supplying the already
 configured full runner credential to the server, with a verified checkout
 source and a runner that supports cancelable preparation, exact session
 ownership, independent process verification, and bundle finalization.
+Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
+server's existing full runner credential needed for recovery and cleanup.
 Verified results are retained on the server without host publication.
+Write Workers currently require the complete Git history to fit within a
+64 MiB self-contained bundle. If the export exceeds that limit, the exact
+head stays locked in the runner for operator review.
 
 Prefer prebuilt or offline inputs. If outbound access is approved, use a
 separate, restricted egress network or proxy in a deployment override rather

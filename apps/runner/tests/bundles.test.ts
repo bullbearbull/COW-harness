@@ -7,9 +7,12 @@ import { expect, it, vi } from "vitest";
 import {
   BUNDLE_LIMIT,
   checkCheckoutBudget,
+  checkpointAlias,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
+  importWorkspaceCheckpoint,
   privateBundle,
+  reserveCheckoutVolume,
   tidyBundles,
   workspaceBundle,
 } from "../src/bundles.js";
@@ -23,11 +26,20 @@ import {
 import { readLinuxProcessTable, stillRunning } from "../src/processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
-const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false, procUnavailable: false }));
+const failedCleanup = vi.hoisted(() => ({
+  path: "",
+  uploadWrite: false,
+  procUnavailable: false,
+  disk: 0n,
+}));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    statfs: (async (...args: Parameters<typeof actual.statfs>) =>
+      failedCleanup.disk === 0n
+        ? actual.statfs(...args)
+        : { bavail: failedCleanup.disk, bsize: 1n }) as typeof actual.statfs,
     open: async (...args: Parameters<typeof actual.open>) => {
       const fd = await actual.open(...args);
       if (failedCleanup.uploadWrite && args[1] === "wx") {
@@ -1064,6 +1076,131 @@ it("budgets expanded bytes for each changed path even when it reuses one blob", 
     { error: { code: "limit" } },
   );
   await expect(
-    checkCheckoutBudget(origin, root, "git", base, head, 20_000n),
+    checkCheckoutBudget(origin, root, "git", base, head, 26_000n),
   ).resolves.toBeUndefined();
+});
+
+it("reserves shared checkout capacity across directories on the same volume", async () => {
+  const { home, work } = await temp();
+  failedCleanup.disk = 32n * 1024n * 1024n + 100n;
+  try {
+    const [first, second] = await Promise.allSettled([
+      reserveCheckoutVolume(home, 65n),
+      reserveCheckoutVolume(work, 65n),
+    ]);
+    const results = [first, second];
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toMatchObject([
+      { reason: { error: { code: "limit" } } },
+    ]);
+    for (const result of results)
+      if (result.status === "fulfilled") {
+        result.value();
+        result.value();
+      }
+    (await reserveCheckoutVolume(work, 100n))();
+  } finally {
+    failedCleanup.disk = 0n;
+  }
+});
+
+it("accounts for CRLF checkout expansion without spending the workspace", async () => {
+  const { root } = await temp();
+  const repo = path.join(root, "attrs");
+  await mkdir(repo);
+  git(repo, "init", "-q");
+  git(repo, "config", "user.name", "Fixture");
+  git(repo, "config", "user.email", "fixture@example.test");
+  await writeFile(path.join(repo, ".gitattributes"), "*.txt text eol=crlf\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Set checkout attributes");
+  const base = git(repo, "rev-parse", "HEAD");
+  await writeFile(path.join(repo, "sample.txt"), "\n".repeat(4000));
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Add sample text");
+  const head = git(repo, "rev-parse", "HEAD");
+  await expect(checkCheckoutBudget(repo, root, "git", base, head, 10_000n)).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  await expect(
+    checkCheckoutBudget(repo, root, "git", base, head, 13_000n),
+  ).resolves.toBeUndefined();
+});
+
+it("requires the current generation and exact bounded session slot before a checkpoint alias import", async () => {
+  const { ws, repo, issueId, branch, first, second } = await makeFixture();
+  const { root } = await temp();
+  const sessionId = "ses_checkpoint";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  const alias = checkpointAlias(sessionId, 0);
+  const other = checkpointAlias(sessionId, 1);
+  const original = "refs/cow/unpushed/ses_original";
+  git(repo, "update-ref", original, second);
+  git(repo, "update-ref", alias, second);
+  const file = path.join(root, "fixture.bundle");
+  git(repo, "bundle", "create", file, alias);
+  git(repo, "update-ref", "-d", alias);
+  const input = { issueId, sessionId, generation, head: second, reference: alias, slot: 0 };
+  for (const wrong of [
+    { ...input, reference: original },
+    { ...input, reference: other },
+    { ...input, reference: checkpointAlias("ses_foreign", 0) },
+    { ...input, slot: 32 },
+  ]) {
+    await expect(importWorkspaceCheckpoint(ws, wrong, root, file, "git")).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+  }
+  await expect(
+    importWorkspaceCheckpoint(ws, { ...input, head: first }, root, file, "git"),
+  ).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  const operations: string[] = [];
+  const beginUnpack = async () => {
+    operations.push("begin");
+    return "intent";
+  };
+  const settleUnpack = async (intent: string | undefined) => {
+    expect(intent).toBe("intent");
+    operations.push("settle");
+  };
+  await expect(
+    importWorkspaceCheckpoint(ws, input, root, file, "git", {
+      beginUnpack,
+      settleUnpack,
+    }),
+  ).resolves.toBeUndefined();
+  expect(operations).toEqual(["begin", "settle", "begin", "settle"]);
+  expect(git(repo, "rev-parse", alias)).toBe(second);
+  expect(git(repo, "rev-parse", original)).toBe(second);
+  expect(await ws.remove(issueId, generation, sessionId)).toBe("checked");
+});
+
+it("reports and removes ignored outputs only in scoped discard", async () => {
+  const { ws, issueId, branch, first } = await makeFixture();
+  await ws.prepareBranch({ issueId, sessionId: "ses_scope", branch, start: first });
+  const worktree = ws.worktreePath(issueId);
+  await mkdir(path.join(worktree, "ignored"));
+  await writeFile(path.join(worktree, "ignored", "generated"), "fixture");
+  expect((await ws.status(issueId)).clean).toBe(true);
+  expect((await ws.statusWithGeneration(issueId, true)).clean).toBe(false);
+  expect(await ws.discardChanges(issueId)).toEqual([]);
+  expect(await ws.discardChanges(issueId, true)).toContain("ignored/generated");
+  expect((await ws.statusWithGeneration(issueId, true)).clean).toBe(true);
+});
+
+it("does not classify an absent worktree as absence of a previously completed preparation", async () => {
+  const { ws, issueId, branch, first } = await makeFixture();
+  const sessionId = "ses_scoped";
+  const prepared = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+  await rm(ws.worktreePath(issueId), { recursive: true, force: true });
+  await expect(ws.statusWithGeneration(issueId)).rejects.toMatchObject({
+    error: { code: "not_found" },
+  });
+  const scope = { issueId, sessionId, generation: prepared.generation };
+  expect(await ws.preparationState(scope)).toBe("present");
+  expect(await ws.preparationState({ issueId, sessionId })).toBe("present");
+  expect(await ws.remove(issueId, prepared.generation, sessionId)).toBe("checked");
+  expect(await ws.preparationState(scope)).toBe("absent");
 });

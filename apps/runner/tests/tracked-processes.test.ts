@@ -1227,3 +1227,19 @@ it.runIf(process.platform === "linux")(
     expect(restored.canConfirmRuntimeAbsence()).toBe(true);
   },
 );
+
+it.runIf(process.platform === "linux")(
+  "does not admit termination while an unverified started group still exists",
+  async () => {
+    const f = await fixture(true);
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const tracker = f.tracker();
+    await tracker.ready;
+    const intent = await tracker.beginCommand(f.session, f.workspace, generation);
+    tracker.fenceUnverifiedBundleGroup(f.workspace, f.session, 1297023, intent);
+    expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("unknown");
+    f.vanished();
+    expect(await tracker.terminationState(f.session, f.workspace, generation)).toBe("gone");
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);

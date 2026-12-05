@@ -117,6 +117,8 @@ export type IssuePatch = Partial<
   >
 > & { teamId?: string | undefined };
 
+export const ENGINE_SYSTEM_HANDLE = "engine";
+
 /**
  * The board and thread tables (05 §1). Every change that 06 §1 lists
  * (`issue.*`, `comment.*`, `session.*`, `decision.*`) writes its event in the
@@ -1365,6 +1367,27 @@ export class Board extends BoardData {
 
   hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
     return this.preservedDiscardState(projectId, issueId, ref, sha) === "pending";
+  }
+
+  recordRunnerCheckpointAlias(
+    issue: IssueRow,
+    sessionId: string,
+    source: string,
+    alias: string,
+    sha: string,
+  ) {
+    const system = this.getActorByHandle(ENGINE_SYSTEM_HANDLE);
+    if (system?.kind !== "system") throw new Error("The engine system actor is unavailable.");
+    this.#event(
+      "workspace.checkpoint_alias",
+      issue.projectId,
+      {
+        threadId: issue.threadId,
+        actor: { kind: "system", id: system.id },
+        trust: "relay",
+      },
+      { issueId: issue.id, sessionId, source, alias, sha },
+    );
   }
 
   listWorkerCheckpoints(issue: Pick<IssueRow, "id" | "projectId">) {

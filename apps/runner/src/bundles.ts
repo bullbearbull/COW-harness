@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, open, readdir, readFile, rm, statfs, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { devNull } from "node:os";
 import path from "node:path";
@@ -19,6 +19,17 @@ export const CHECKPOINT_BUNDLE = "/v1/workspaces/checkpoint-bundle";
 export const PREPARE_BUNDLE = "/v1/workspaces/prepare-bundle";
 export const IMPORT_BUNDLE = "/v1/workspaces/bundle-import";
 export const EXPORT_BUNDLE = "/v1/workspaces/bundle-export";
+export const MAX_CHECKPOINTS = 32;
+export function checkpointAlias(sessionId: string, slot: number) {
+  if (
+    !/^ses_[0-9A-Za-z]{1,64}$/u.test(sessionId) ||
+    !Number.isInteger(slot) ||
+    slot < 0 ||
+    slot >= MAX_CHECKPOINTS
+  )
+    throw invalid();
+  return `refs/cow/checkpoint/${sessionId}/${slot}`;
+}
 export const BUNDLE_TYPE = "application/octet-stream";
 
 export type BundleTarget = {
@@ -43,7 +54,10 @@ const UNBUNDLE_STOP_TIMEOUT_MS = 5_000;
 export type BundleUnpackOptions = {
   timeoutMs?: number;
   stopTimeoutMs?: number;
-  fenceUnverifiedGroup?: (pid: number) => void;
+  beginUnpack?: () => Promise<string | undefined> | undefined;
+  settleUnpack?: (intent: string | undefined) => Promise<void>;
+  unpackScope?: { session: string; workspace: string };
+  fenceUnverifiedGroup?: (pid: number, intent?: string) => void;
 };
 
 class UnverifiedUnbundle extends RunnerError {
@@ -103,6 +117,9 @@ async function gitBundleNoOutput(
     timeoutMs = GIT_TIMEOUT_MS,
     rejectInput = false,
     stopTimeoutMs = UNBUNDLE_STOP_TIMEOUT_MS,
+    beginUnpack,
+    settleUnpack,
+    unpackScope,
     fenceUnverifiedGroup,
   }: BundleUnpackOptions & { isolatedGroup?: boolean; rejectInput?: boolean } = {},
 ): Promise<void> {
@@ -111,12 +128,28 @@ async function gitBundleNoOutput(
   // The caller holds the issue queue and admits only a stopped workspace.
   // Quarantine has its own pack directory, isolated from other imports.
   const before = isolatedGroup ? new Set(await temporaryPacks(packs)) : undefined;
-  const child = spawn(program, gitArgs(...args), {
-    cwd,
-    env: gitEnv(home),
-    detached,
-    stdio: "ignore",
-  });
+  const intent = isolatedGroup ? await beginUnpack?.() : undefined;
+  const child = (() => {
+    try {
+      return spawn(program, gitArgs(...args), {
+        cwd,
+        env: {
+          ...gitEnv(home),
+          ...(unpackScope === undefined
+            ? {}
+            : { COW_SESSION: unpackScope.session, COW_WORKSPACE: unpackScope.workspace }),
+        },
+        detached,
+        stdio: "ignore",
+      });
+    } catch (error) {
+      return { error };
+    }
+  })();
+  if ("error" in child) {
+    if (isolatedGroup) await settleUnpack?.(intent);
+    throw upstream();
+  }
   let failedToStart = false;
   child.once("error", () => {
     failedToStart = true;
@@ -129,8 +162,8 @@ async function gitBundleNoOutput(
       closed,
       delay(timeoutMs, expired, { signal: deadline.signal }),
     ]);
+    const pid = child.pid;
     if (code === expired) {
-      const pid = child.pid;
       if (detached && pid !== undefined) {
         try {
           process.kill(-pid, "SIGKILL");
@@ -138,18 +171,27 @@ async function gitBundleNoOutput(
           child.kill("SIGKILL");
         }
       } else child.kill("SIGKILL");
-
+    }
+    if (detached && pid !== undefined) {
       const stop = new AbortController();
       const confirmed = await Promise.race([
-        closed.then(() =>
-          detached && pid !== undefined ? waitForUnbundleGroup(pid, stop.signal) : true,
-        ),
+        closed.then(() => waitForUnbundleGroup(pid, stop.signal)),
         delay(stopTimeoutMs, false, { signal: stop.signal }),
       ]).finally(() => stop.abort());
-      if (isolatedGroup && !confirmed) {
-        if (pid !== undefined) fenceUnverifiedGroup?.(pid);
+      if (!confirmed) {
+        fenceUnverifiedGroup?.(pid, intent);
         throw new UnverifiedUnbundle();
       }
+    } else if (code === expired && isolatedGroup) {
+      await closed;
+    }
+    try {
+      if (isolatedGroup) await settleUnpack?.(intent);
+    } catch {
+      if (pid !== undefined) fenceUnverifiedGroup?.(pid, intent);
+      throw new UnverifiedUnbundle();
+    }
+    if (code === expired) {
       if (before !== undefined) {
         await (async () => {
           for (const name of await temporaryPacks(packs)) {
@@ -229,6 +271,7 @@ async function streamGit(
   program: string,
   args: string[],
   consume: (chunk: Buffer) => void | Promise<void>,
+  allowNoMatch = false,
 ) {
   const child = spawn(program, gitArgs(...args), {
     cwd,
@@ -245,7 +288,8 @@ async function streamGit(
   }, GIT_TIMEOUT_MS);
   try {
     for await (const chunk of child.stdout) await consume(chunk);
-    if ((await closed) !== 0 || expired) throw upstream();
+    const status = await closed;
+    if ((status !== 0 && !(allowNoMatch && status === 1)) || expired) throw upstream();
   } catch (error) {
     child.kill("SIGKILL");
     await closed;
@@ -279,7 +323,7 @@ function scanRecords(
 
 /** Measure new checkout blobs before repository or worktree mutation.
  * Count duplicate blob references once per changed path, not once per object. */
-export async function checkCheckoutBudget(
+async function checkoutFootprint(
   cwd: string,
   home: string,
   program: string,
@@ -287,10 +331,7 @@ export async function checkCheckoutBudget(
   head: string,
   budget = CHECKOUT_LIMIT,
 ) {
-  const free = await statfs(home, { bigint: true });
-  let remaining = free.bavail * free.bsize - CHECKOUT_RESERVE;
-  if (remaining > budget) remaining = budget;
-  if (remaining < 0n) throw checkoutLimit();
+  let remaining = budget;
   const added = new Map<string, bigint>();
   if (base !== null) {
     await streamGit(
@@ -315,6 +356,32 @@ export async function checkCheckoutBudget(
       ),
     );
   }
+  let transforms = false;
+  for (const tree of [head, ...(base === null ? [] : [base])]) {
+    // The active attributes during Git's update can come from either tree.
+    await streamGit(
+      cwd,
+      home,
+      program,
+      [
+        "grep",
+        "--text",
+        "-l",
+        "-e",
+        "working-tree-encoding",
+        "-e",
+        "ident",
+        tree,
+        "--",
+        ".gitattributes",
+        ":(glob)**/.gitattributes",
+      ],
+      () => {
+        transforms = true;
+      },
+      true,
+    );
+  }
   await streamGit(
     cwd,
     home,
@@ -335,13 +402,66 @@ export async function checkCheckoutBudget(
         const count = base === null ? 1n : (added.get(object) ?? 0n);
         if (base !== null) added.delete(object);
         // Include a conservative per-path allowance for filesystem block and metadata use.
-        remaining -= (BigInt(size) + 4096n) * count;
+        // CRLF can double a blob. Attributes can also request ident expansion or
+        // an output encoding, so conservatively allow both for attributed trees.
+        const factor = transforms ? 1024n : 2n;
+        remaining -= (BigInt(size) * factor + 4096n) * count;
         if (remaining < 0n) throw checkoutLimit();
       },
       160,
     ),
   );
   if (added.size !== 0) throw invalid();
+  return budget - remaining;
+}
+
+const checkoutReservations = new Map<bigint, bigint>();
+const checkoutAdmission = new Map<bigint, Promise<void>>();
+
+export async function reserveCheckoutVolume(home: string, bytes: bigint) {
+  const { dev } = await stat(home, { bigint: true });
+  const ahead = checkoutAdmission.get(dev);
+  let unlock = () => {};
+  const turn = new Promise<void>((resolve) => {
+    unlock = resolve;
+  });
+  checkoutAdmission.set(dev, turn);
+  try {
+    await ahead;
+    // Serialize probes/admissions. Snapshot before statfs so a checkout
+    // finishing while the sample is in flight cannot invalidate that sample.
+    const alreadyReserved = checkoutReservations.get(dev) ?? 0n;
+    const free = await statfs(home, { bigint: true });
+    if (bytes > free.bavail * free.bsize - CHECKOUT_RESERVE - alreadyReserved)
+      throw checkoutLimit();
+    checkoutReservations.set(dev, (checkoutReservations.get(dev) ?? 0n) + bytes);
+  } finally {
+    unlock();
+    if (checkoutAdmission.get(dev) === turn) checkoutAdmission.delete(dev);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (checkoutReservations.get(dev) ?? 0n) - bytes;
+    if (remaining === 0n) checkoutReservations.delete(dev);
+    else checkoutReservations.set(dev, remaining);
+  };
+}
+
+export async function checkCheckoutBudget(
+  cwd: string,
+  home: string,
+  program: string,
+  base: string | null,
+  head: string,
+  budget = CHECKOUT_LIMIT,
+) {
+  const release = await reserveCheckoutVolume(
+    home,
+    await checkoutFootprint(cwd, home, program, base, head, budget),
+  );
+  release();
 }
 
 export async function receiveBundle(req: IncomingMessage, file: string): Promise<void> {
@@ -560,60 +680,67 @@ export async function workspaceBundle(
   ).catch(() => {
     throw invalid();
   });
-  await checkCheckoutBudget(quarantine, dir, program, base, head);
-  await verifyWorkspace(base);
-  // Only verified objects enter the real repository; unbundle does not move refs.
-  await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
-    isolatedGroup: true,
-    ...unbundleOptions,
-  });
-  await verifyWorkspace(base);
-  const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
+  const release = await reserveCheckoutVolume(
+    worktree,
+    await checkoutFootprint(quarantine, dir, program, base, head),
+  );
   try {
-    await checkout("read-tree", "-m", "-u", base, head);
-    const expectedTree = await destination("rev-parse", `${head}^{tree}`);
-    if (
-      (await checkout("write-tree")) !== expectedTree ||
-      (await checkout("ls-files", "--others", "-z")) !== ""
-    )
-      throw upstream();
-    await checkout("diff-files", "--quiet", "--ignore-submodules=none");
-    await workspaces.requireBundleOwner(issueId, generation, sessionId);
-    await destination("update-ref", "--no-deref", ref, head, base);
-    await verifyWorkspace(head);
-  } catch {
+    await verifyWorkspace(base);
+    // Only verified objects enter the real repository; unbundle does not move refs.
+    await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
+      isolatedGroup: true,
+      ...unbundleOptions,
+    });
+    await verifyWorkspace(base);
+    const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
     try {
+      await checkout("read-tree", "-m", "-u", base, head);
+      const expectedTree = await destination("rev-parse", `${head}^{tree}`);
+      if (
+        (await checkout("write-tree")) !== expectedTree ||
+        (await checkout("ls-files", "--others", "-z")) !== ""
+      )
+        throw upstream();
+      await checkout("diff-files", "--quiet", "--ignore-submodules=none");
       await workspaces.requireBundleOwner(issueId, generation, sessionId);
-      if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
-      const current = await destination("rev-parse", "--verify", ref);
-      if (current === head) {
-        // A failed command acknowledgment does not establish whether the CAS moved the ref.
-        try {
-          await destination("update-ref", "--no-deref", ref, base, head);
-        } catch {
-          // A rollback acknowledgment could also fail after its update. Re-read below.
-        }
-      } else if (current !== base) throw conflict();
-      const observed = await destination("rev-parse", "--verify", ref);
-      if (current === head && observed === head) {
-        // The ref could not be rolled back, but the exact clean checkout may
-        // already be the requested outcome. Do not request needless cleanup.
-        await verifyWorkspace(head);
-        return undefined;
-      }
-      if (observed !== base) throw conflict();
-      await checkout("read-tree", "--reset", "-u", base);
-      await verifyWorkspace(base);
+      await destination("update-ref", "--no-deref", ref, head, base);
+      await verifyWorkspace(head);
     } catch {
+      try {
+        await workspaces.requireBundleOwner(issueId, generation, sessionId);
+        if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
+        const current = await destination("rev-parse", "--verify", ref);
+        if (current === head) {
+          // A failed command acknowledgment does not establish whether the CAS moved the ref.
+          try {
+            await destination("update-ref", "--no-deref", ref, base, head);
+          } catch {
+            // A rollback acknowledgment could also fail after its update. Re-read below.
+          }
+        } else if (current !== base) throw conflict();
+        const observed = await destination("rev-parse", "--verify", ref);
+        if (current === head && observed === head) {
+          // The ref could not be rolled back, but the exact clean checkout may
+          // already be the requested outcome. Do not request needless cleanup.
+          await verifyWorkspace(head);
+          return undefined;
+        }
+        if (observed !== base) throw conflict();
+        await checkout("read-tree", "--reset", "-u", base);
+        await verifyWorkspace(base);
+      } catch {
+        throw new RunnerError(
+          "upstream",
+          "Git bundle import could not be rolled back. Workspace cleanup required.",
+        );
+      }
       throw new RunnerError(
         "upstream",
-        "Git bundle import could not be rolled back. Workspace cleanup required.",
+        "Git bundle import failed. The branch, index, and worktree were restored.",
       );
     }
-    throw new RunnerError(
-      "upstream",
-      "Git bundle import failed. The branch, index, and worktree were restored.",
-    );
+  } finally {
+    release();
   }
 }
 
@@ -623,6 +750,7 @@ async function verifySeedBundle(
   file: string,
   program: string,
   unbundleOptions: BundleUnpackOptions,
+  exactCheckpoint?: string,
 ) {
   validateSha(head);
   const format = head.length === 40 ? ("sha1" as const) : ("sha256" as const);
@@ -644,7 +772,11 @@ async function verifySeedBundle(
     observed !== head ||
     extra !== undefined ||
     reference === undefined ||
-    !/^refs\/cow\/(?:seed|(?:reset|candidate|unpushed)\/ses_[0-9A-Za-z]{1,64})$/u.test(reference)
+    (exactCheckpoint === undefined
+      ? !/^refs\/cow\/(?:seed|(?:reset|candidate|unpushed)\/ses_[0-9A-Za-z]{1,64})$/u.test(
+          reference,
+        )
+      : reference !== exactCheckpoint)
   )
     throw conflict();
   await gitBundleNoOutput(quarantine, dir, program, ["bundle", "verify", "--quiet", file], {
@@ -665,7 +797,7 @@ async function verifySeedBundle(
       if (entry.startsWith("?")) throw invalid();
     }),
   );
-  return { format, quarantine, reference };
+  return { format, quarantine };
 }
 
 /** Seed a guarded preparation from a single, exact, self-contained checked bundle. */
@@ -680,35 +812,77 @@ export async function prepareWorkspaceBundle(
   const { issueId, branch, head } = input;
   validateBranch(branch);
   const { format, quarantine } = await verifySeedBundle(head, dir, file, program, unbundleOptions);
-  await checkCheckoutBudget(quarantine, dir, program, null, head);
-  // If an earlier import was interrupted after writing the index or files
-  // but before moving the ref, never overwrite its residual changes.
-  const existing = await workspaces.statusWithGeneration(issueId).catch((error: unknown) => {
-    if (error instanceof RunnerError && error.error.code === "not_found") return undefined;
-    throw error;
-  });
-  if (existing?.worktreeMissing === true || (existing !== undefined && !existing.clean))
-    throw new RunnerError(
-      "conflict",
-      "The previous workspace is incomplete or dirty. Inspect and reconcile it before starting another Worker.",
-    );
-  if (
-    existing !== undefined &&
-    (existing.branch !== branch || !(await workspaces.status(issueId, true)).clean)
-  )
-    throw conflict();
-  await workspaces.ensureRepo(issueId, format);
-  await gitBundleNoOutput(
-    workspaces.repoPath(issueId),
+  const release = await reserveCheckoutVolume(
     dir,
-    program,
-    ["bundle", "unbundle", file],
-    {
-      isolatedGroup: true,
-      ...unbundleOptions,
-    },
+    await checkoutFootprint(quarantine, dir, program, null, head),
   );
-  return workspaces.prepareBranch({ issueId, sessionId: input.sessionId, branch, start: head });
+  try {
+    // If an earlier import was interrupted after writing the index or files
+    // but before moving the ref, never overwrite its residual changes.
+    const existing = await workspaces.statusWithGeneration(issueId).catch((error: unknown) => {
+      if (error instanceof RunnerError && error.error.code === "not_found") return undefined;
+      throw error;
+    });
+    if (existing?.worktreeMissing === true || (existing !== undefined && !existing.clean))
+      throw new RunnerError(
+        "conflict",
+        "The previous workspace is incomplete or dirty. Inspect and reconcile it before starting another Worker.",
+      );
+    if (
+      existing !== undefined &&
+      (existing.branch !== branch || !(await workspaces.status(issueId, true)).clean)
+    )
+      throw conflict();
+    await workspaces.ensureRepo(issueId, format);
+    await gitBundleNoOutput(
+      workspaces.repoPath(issueId),
+      dir,
+      program,
+      ["bundle", "unbundle", file],
+      {
+        isolatedGroup: true,
+        ...unbundleOptions,
+      },
+    );
+    const prepared = await workspaces.prepareBranch({
+      issueId,
+      sessionId: input.sessionId,
+      branch,
+      start: head,
+    });
+    const refs = await git(
+      workspaces.repoPath(issueId),
+      dir,
+      program,
+      "for-each-ref",
+      "--format=%(objectname) %(refname)",
+      "refs/cow/checkpoint/",
+    );
+    for (const row of refs.split("\n").filter(Boolean)) {
+      const [sha, ref] = row.split(" ");
+      if (
+        sha === undefined ||
+        ref === undefined ||
+        !/^refs\/cow\/checkpoint\/ses_[0-9A-Za-z]{1,64}\/(?:[0-9]|[12][0-9]|3[01])$/u.test(ref) ||
+        ref.startsWith(`refs/cow/checkpoint/${input.sessionId}/`)
+      )
+        continue;
+      await workspaces.requireBundleOwner(issueId, prepared.generation, input.sessionId);
+      await git(
+        workspaces.repoPath(issueId),
+        dir,
+        program,
+        "update-ref",
+        "--no-deref",
+        "-d",
+        ref,
+        sha,
+      );
+    }
+    return prepared;
+  } finally {
+    release();
+  }
 }
 
 export async function importWorkspaceCheckpoint(
@@ -719,6 +893,7 @@ export async function importWorkspaceCheckpoint(
     generation: string;
     head: string;
     reference: string;
+    slot: number;
   },
   dir: string,
   file: string,
@@ -727,9 +902,8 @@ export async function importWorkspaceCheckpoint(
 ) {
   const { issueId, sessionId, generation, head, reference } = input;
   await workspaces.requireBundleOwner(issueId, generation, sessionId);
-  if (!/^refs\/cow\/unpushed\/ses_[0-9A-Za-z]{1,64}$/u.test(reference)) throw invalid();
-  const verified = await verifySeedBundle(head, dir, file, program, unbundleOptions);
-  if (verified.reference !== reference) throw conflict();
+  if (reference !== checkpointAlias(sessionId, input.slot)) throw invalid();
+  await verifySeedBundle(head, dir, file, program, unbundleOptions, reference);
   const repo = workspaces.repoPath(issueId);
   const destination = (...args: string[]) => git(repo, dir, program, ...args);
   const existingRef = await destination(

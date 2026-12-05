@@ -534,7 +534,12 @@ export class EngineGit implements FinalizationGit {
     }
   }
 
-  async seed(project: string, reference: string, expected: string): Promise<Uint8Array> {
+  async seed(
+    project: string,
+    reference: string,
+    expected: string,
+    alias?: string,
+  ): Promise<Uint8Array> {
     const name = ref(reference);
     if ((await this.retained(project, name)) !== sha(expected)) {
       throw new CheckpointMissing();
@@ -553,7 +558,24 @@ export class EngineGit implements FinalizationGit {
       if (heads?.length !== 1 || heads[0] !== `${expected} ${name}`) throw new CheckpointMissing();
       if ((await stat(file)).size > MAX_BUNDLE)
         throw new ToolFailure("limit", "The workspace seed exceeds the bundle limit.");
-      return await readFile(file);
+      const bundle = await readFile(file);
+      if (alias === undefined) return bundle;
+      if (!/^refs\/cow\/checkpoint\/ses_[0-9A-Za-z]{26}\/(?:[0-9]|[12][0-9]|3[01])$/u.test(alias))
+        throw new ToolFailure("invalid_input", "The checkpoint alias is invalid.");
+      // A full seed has one header ref and no prerequisites. Only rename that
+      // verified ASCII header line; the independently verified pack is unchanged.
+      const end = bundle.indexOf("\n\n");
+      const start = bundle.lastIndexOf(10, end - 1) + 1;
+      if (end < 0 || bundle.toString("ascii", start, end) !== `${expected} ${name}`)
+        throw new CheckpointMissing();
+      const aliased = Buffer.concat([
+        bundle.subarray(0, start),
+        Buffer.from(`${expected} ${alias}`),
+        bundle.subarray(end),
+      ]);
+      if (aliased.length > MAX_BUNDLE)
+        throw new ToolFailure("limit", "The workspace seed exceeds the bundle limit.");
+      return aliased;
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,3 +1,4 @@
+import { checkpointAlias, MAX_CHECKPOINTS } from "../../../runner/src/bundles.js";
 import type { RunnerClient } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { SessionGeneration } from "../../../runner/src/generation.js";
@@ -8,7 +9,7 @@ import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { EngineGit } from "./engine-git.js";
-import type { FinalizationWorkspace } from "./finalization-ports.js";
+import { type FinalizationWorkspace, PreservationLimit } from "./finalization-ports.js";
 import type { WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
@@ -82,10 +83,10 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     return { issueId, sessionId, generation: status.generation };
   }
 
-  async #status(issueId: string): Promise<WorkspaceStatus | null> {
+  async #status(issueId: string, includeIgnored = false): Promise<WorkspaceStatus | null> {
     return checked(async () => {
       try {
-        return await this.deps.client.status(issueId);
+        return await this.deps.client.status(issueId, includeIgnored);
       } catch (error) {
         if (error instanceof RunnerError && error.error.code === "not_found") return null;
         throw error;
@@ -110,6 +111,11 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
 
   async prepare(input: WorkspacePrepare, signal: AbortSignal) {
     if (input.branch === null) return this.deps.read.prepare(input, signal);
+    for (const id of this.#attempts.keys()) {
+      // Finalized sessions have a durable disposition, so their live attempt
+      // evidence is no longer needed. Never evict unresolved attempts.
+      if (this.deps.board.getSession(id)?.finalizedAt != null) this.#attempts.delete(id);
+    }
     const { session, issue, project } = this.#load(input.sessionId);
     const { client, repo, git, source } = this.deps;
     const settings = projectSettings(project);
@@ -134,7 +140,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       if (session.publicationAnchor && session.publicationAnchor.base !== head) throw unknown();
       const references = this.deps.board.listWorkerCheckpoints(issue);
       const requestedRefs = input.unpushedRefs ?? [];
-      if (requestedRefs.length > 32)
+      if (requestedRefs.length > MAX_CHECKPOINTS)
         throw new ToolFailure("limit", "Too many retained checkpoints for one Worker.");
       for (const ref of requestedRefs) {
         const recorded = references.find((entry) => entry.ref === ref);
@@ -166,17 +172,33 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         !owned.status.clean
       )
         throw unknown();
-      for (const reference of requestedRefs) {
-        const checkedRef = references.find((entry) => entry.ref === reference);
-        if (checkedRef === undefined) throw unknown();
-        const bundle = await git.seed(project.id, reference, checkedRef.sha);
+      for (const [slot, reference] of requestedRefs.entries()) {
+        const checkedRef = this.deps.board
+          .listWorkerCheckpoints(issue)
+          .find((entry) => entry.ref === reference);
+        if (
+          checkedRef === undefined ||
+          (await git.retained(project.id, reference)) !== checkedRef.sha
+        )
+          throw unknown();
+        const alias = checkpointAlias(session.id, slot);
+        const bundle = await git.seed(project.id, reference, checkedRef.sha, alias);
         signal.throwIfAborted();
         await checked(() =>
-          client.importCheckpoint({ ...owned.scope, head: checkedRef.sha, reference }, bundle),
+          client.importCheckpoint(
+            { ...owned.scope, head: checkedRef.sha, reference: alias, slot },
+            bundle,
+          ),
+        );
+        this.deps.board.recordRunnerCheckpointAlias(
+          issue,
+          session.id,
+          reference,
+          alias,
+          checkedRef.sha,
         );
       }
       signal.throwIfAborted();
-      this.#attempts.delete(input.sessionId);
       return { head };
     } finally {
       attempt.pending = false;
@@ -197,7 +219,12 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     if (current === null || current.sessionId !== sessionId) {
       // Do not turn a lost prepare response into a confirmed absence.
       if (local?.sent && !local.refused) throw unknown();
-      if ((await this.running(sessionId)) !== 0) throw unknown();
+      if (
+        (await checked(() => client.preparationStatus({ issueId: issue.id, sessionId }))).state !==
+          "absent" ||
+        (await this.running(sessionId)) !== 0
+      )
+        throw unknown();
       this.#attempts.delete(sessionId);
       return;
     }
@@ -249,10 +276,12 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
 
   async inspect(sessionId: string) {
     const { session, issue } = this.#load(sessionId);
-    const status = await this.#status(issue.id);
+    const status = await this.#status(issue.id, true);
     if (status === null || status.sessionId !== sessionId) {
+      const attempt = this.#attempts.get(sessionId);
       if (
-        this.#attempts.get(sessionId)?.pending ||
+        attempt?.pending ||
+        (attempt?.sent && !attempt.refused) ||
         (status !== null && status.sessionId === undefined)
       )
         throw unknown();
@@ -293,15 +322,21 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     const { scope, session, status } = await this.#owned(sessionId);
     const base = session.publicationAnchor?.base;
     if (base === undefined || branch !== session.branch || !status.clean) throw unknown();
-    return checked(() =>
-      this.deps.client.exportBundle({
-        ...scope,
-        branch,
-        base,
-        head: status.head,
-        selfContained: true,
-      }),
-    );
+    return checked(async () => {
+      try {
+        return await this.deps.client.exportBundle({
+          ...scope,
+          branch,
+          base,
+          head: status.head,
+          selfContained: true,
+        });
+      } catch (error) {
+        if (error instanceof RunnerError && error.error.code === "limit" && !error.error.retryable)
+          throw new PreservationLimit();
+        throw error;
+      }
+    });
   }
 
   async restore(input: Parameters<FinalizationWorkspace["restore"]>[0]) {

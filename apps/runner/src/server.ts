@@ -227,9 +227,13 @@ export function createRunnerHandler({
   const pendingTools = new Map<string, Set<{ removed: boolean }>>();
   const runningChildren = new Map<string, number>();
 
-  const runnerUnpackOptions = (work: string, session: string) => ({
+  const runnerUnpackOptions = (work: string, session: string, generation?: string) => ({
     ...bundleUnpackDeadlines,
-    fenceUnverifiedGroup: (pid: number) => tracker.fenceUnverifiedBundleGroup(work, session, pid),
+    beginUnpack: () => tracker.beginCommand(session, work, generation ?? null),
+    settleUnpack: (intent: string | undefined) => tracker.cancelCommandStart(intent),
+    unpackScope: { session, workspace: work },
+    fenceUnverifiedGroup: (pid: number, intent?: string) =>
+      tracker.fenceUnverifiedBundleGroup(work, session, pid, intent),
   });
 
   function trackCommand(issueId: string, closed: Promise<void>) {
@@ -456,7 +460,9 @@ export function createRunnerHandler({
         });
       }
       case "/v1/workspaces/status":
-        return queue(issueId, () => workspaces.statusWithGeneration(issueId));
+        return queue(issueId, () =>
+          workspaces.statusWithGeneration(issueId, data.includeIgnored === true),
+        );
       case CANCEL_PREPARATION:
       case PREPARATION_STATUS:
       case TERMINATION_STATUS: {
@@ -478,11 +484,18 @@ export function createRunnerHandler({
             if (current?.sessionId === session) return { state: "unknown" };
             return { state: await tracker.terminationState(session, work, undefined) };
           }
+          if (path === PREPARATION_STATUS) {
+            if (pendingUploads.has(issueId)) return { state: "unknown" };
+            return {
+              state: await workspaces.preparationState({
+                issueId,
+                sessionId: session,
+                ...(generation === undefined ? {} : { generation }),
+              }),
+            };
+          }
           if (generation === undefined) return invalid();
           const scope = { issueId, sessionId: session, generation };
-          if (path === PREPARATION_STATUS) {
-            return { state: await workspaces.preparationState(scope) };
-          }
           if (path === TERMINATION_STATUS) {
             if ((await workspaces.preparationState(scope)) !== "present")
               return { state: "unknown" };
@@ -520,7 +533,7 @@ export function createRunnerHandler({
             if ((await tracker.terminationState(session, work, generation)) !== "gone")
               throw new RunnerError("conflict", "The preparation's commands may still be running.");
           }
-          return { paths: await workspaces.discardChanges(issueId) };
+          return { paths: await workspaces.discardChanges(issueId, data.generation !== undefined) };
         });
       case "/v1/workspaces/reset": {
         const sha = requiredString(data.sha);
@@ -651,6 +664,10 @@ export function createRunnerHandler({
         const checkpoint = path === CHECKPOINT_BUNDLE;
         const generation = checkpoint ? requiredString(req.headers["cow-generation"]) : undefined;
         const reference = checkpoint ? requiredString(req.headers["cow-checkpoint"]) : undefined;
+        const rawSlot = checkpoint ? requiredString(req.headers["cow-checkpoint-slot"]) : undefined;
+        if (rawSlot !== undefined && !/^(?:[0-9]|[12][0-9]|3[01])$/u.test(rawSlot))
+          return invalid();
+        const slot = rawSlot === undefined ? undefined : Number(rawSlot);
         let branch: string | undefined;
         if (!checkpoint) {
           try {
@@ -684,14 +701,14 @@ export function createRunnerHandler({
                 if (runningChildren.has(issueId))
                   throw new RunnerError("conflict", "A workspace command is still running.");
                 await tracker.requireIdleWorkspaceForCancellation(work);
-                if (generation !== undefined && reference !== undefined) {
+                if (generation !== undefined && reference !== undefined && slot !== undefined) {
                   await importWorkspaceCheckpoint(
                     workspaces,
-                    { issueId, sessionId: session, generation, head, reference },
+                    { issueId, sessionId: session, generation, head, reference, slot },
                     dir,
                     file,
                     git,
-                    runnerUnpackOptions(work, session),
+                    runnerUnpackOptions(work, session, generation),
                   );
                   return {};
                 }
@@ -750,6 +767,7 @@ export function createRunnerHandler({
           throw new RunnerError(
             "limit",
             `The runner already has two Git bundle ${mode}s admitted.`,
+            true,
           );
         admittedBundles[mode]++;
         const upload = { removalRequested: false };
@@ -791,7 +809,7 @@ export function createRunnerHandler({
               return queue(target.issueId, async () => {
                 await requireReady();
                 return workspaceBundle(workspaces, target, dir, file, mode, git, {
-                  ...runnerUnpackOptions(work, target.sessionId),
+                  ...runnerUnpackOptions(work, target.sessionId, target.generation),
                   selfContained:
                     !importing && "selfContained" in input && input.selfContained === true,
                 });

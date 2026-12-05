@@ -659,8 +659,8 @@ export class ProcessTracker {
   }
 
   /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */
-  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number) {
-    this.fenceFailedStart(workspaceKey(worktree), { session, pid });
+  fenceUnverifiedBundleGroup(worktree: string, session: string, pid: number, intent?: string) {
+    this.fenceFailedStart(workspaceKey(worktree), { session, pid, ...(intent ? { intent } : {}) });
   }
 
   private fenceFailedStart(workspace: string, failed: FailedStart) {
@@ -928,6 +928,11 @@ export class ProcessTracker {
       const workspace = workspaceKey(worktree);
       const owner = this.workspaceOwners.get(session);
       if (process.platform !== "linux" || (owner !== undefined && owner !== workspace))
+        return "unknown";
+      await this.releaseAbsentStarts(workspace, session);
+      if (
+        [...(this.failedStarts.get(workspace) ?? [])].some((failed) => failed.session === session)
+      )
         return "unknown";
       let unknown =
         this.journal?.canConfirmRuntimeAbsence() !== true || this.fencedWorkspaces.has(workspace);

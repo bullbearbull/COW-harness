@@ -402,7 +402,7 @@ export class RunnerClient {
   }
 
   importCheckpoint(
-    input: SessionGeneration & { head: string; reference: string },
+    input: SessionGeneration & { head: string; reference: string; slot: number },
     upload: Uint8Array,
   ) {
     if (upload.byteLength > BUNDLE_LIMIT)
@@ -415,6 +415,7 @@ export class RunnerClient {
         "cow-generation": input.generation,
         "cow-head": input.head,
         "cow-checkpoint": input.reference,
+        "cow-checkpoint-slot": String(input.slot),
       },
     });
   }
@@ -467,15 +468,20 @@ export class RunnerClient {
     return this.request<PreparedWorktree>(GUARDED_PREPARE, "write", input, preparedBody);
   }
 
-  status(issueId: string) {
-    return this.request<WorkspaceStatus>("/v1/workspaces/status", "read", { issueId }, statusBody);
+  status(issueId: string, includeIgnored = false) {
+    return this.request<WorkspaceStatus>(
+      "/v1/workspaces/status",
+      "read",
+      { issueId, ...(includeIgnored ? { includeIgnored } : {}) },
+      statusBody,
+    );
   }
 
   cancelPreparation(scope: SessionGeneration) {
     return this.request<Record<string, never>>(CANCEL_PREPARATION, "write", scope, emptyBody);
   }
 
-  preparationStatus(scope: SessionGeneration) {
+  preparationStatus(scope: Omit<SessionGeneration, "generation"> & { generation?: string }) {
     return this.request<{ state: PreparationState }>(
       PREPARATION_STATUS,
       "read",

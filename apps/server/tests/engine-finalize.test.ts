@@ -25,6 +25,7 @@ import { trustedRemote } from "../src/workers/engine-git.js";
 import {
   type CommitScan,
   type FinishControl,
+  PreservationLimit,
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
@@ -2720,4 +2721,21 @@ describe("engine-owned Git", () => {
       ).hostname,
     ).toBe("git.example.test");
   });
+});
+
+it("blocks release and does not retry a durable full-seed preservation limit", async () => {
+  const f = await fixture();
+  const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
+  await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
+  expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
+    preservationBlockedHead: CLEAN,
+  });
+  expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+  expect(f.workspace.head).toBe(CLEAN);
+  expect(f.git.pushes).toEqual([]);
+  await f.finalizer.recover();
+  await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
+  expect(bundle).toHaveBeenCalledOnce();
+  expect(f.workspace.operations).not.toContain("discard-preparation");
+  expect(f.engine.log.list({ types: ["session.preservation_blocked"] })).toHaveLength(1);
 });

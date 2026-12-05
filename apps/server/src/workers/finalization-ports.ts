@@ -3,6 +3,15 @@ import type { ProjectRow } from "../board.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { WorkerWorkspace } from "./workspace.js";
 
+export class PreservationLimit extends ToolFailure {
+  constructor() {
+    super(
+      "limit",
+      "Preservation limit exceeded. Operator review required; the worktree and branch remain locked.",
+    );
+  }
+}
+
 export type TerminalOutcome = "done" | "error" | "canceled";
 
 export interface FinalizationWorkspace extends WorkerWorkspace {

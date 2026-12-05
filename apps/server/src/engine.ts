@@ -14,6 +14,7 @@ import {
   type ActorRow,
   Board,
   type ChangeMeta,
+  ENGINE_SYSTEM_HANDLE,
   type IssueRow,
   type ProjectRow,
   type ThreadRow,
@@ -108,7 +109,6 @@ export interface EngineOptions {
   maxAgentChain?: number;
 }
 
-const SYSTEM_HANDLE = "engine";
 const DISPATCH_RECOVERY_RETRY_MIN_MS = 100;
 const DISPATCH_RECOVERY_RETRY_MAX_MS = 5000;
 
@@ -188,8 +188,12 @@ export class Engine {
         console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
       }
       this.system =
-        this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
-        this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+        this.board.listActors("system").find((actor) => actor.handle === ENGINE_SYSTEM_HANDLE) ??
+        this.board.createActor({
+          kind: "system",
+          handle: ENGINE_SYSTEM_HANDLE,
+          displayName: "Engine",
+        });
       const finalization = options.finalization;
       const git =
         finalization === undefined
