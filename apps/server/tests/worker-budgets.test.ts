@@ -12,7 +12,11 @@ import { PROJECT_USAGE_ROW_LIMIT } from "../src/models/usage-limits.js";
 import { prepareWorkerCall, sendBoardWorkerCall } from "../src/tools/worker-dispatch.js";
 import { budgetCycle } from "../src/workers/budget-cron.js";
 import { listRoleBudgets } from "../src/workers/budgets.js";
-import { callFingerprint, workerToolObservation } from "../src/workers/repeated-failures.js";
+import {
+  callFingerprint,
+  REPEATED_WORKER_FAILURE_MESSAGE,
+  workerToolObservation,
+} from "../src/workers/repeated-failures.js";
 import {
   counterRandom,
   FakeRepo,
@@ -103,6 +107,57 @@ it("calculates project role budgets, exposes unknown USD and reads legacy allowa
       unknownCalls: 0,
       cycleStart: "2026-12-05T06:00:00.000Z",
     });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("keeps 300 ten-cent turns at the exact USD threshold and alerts on the 301st", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const worker = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 32, alertBelow: 2 }),
+    );
+    const ledger = () => engine.log.list({ projectId, types: ["session.budget_alert"] });
+    const app = createApi(engine, { tokens: [{ token: "owner-fixture", personId: s.ownerId }] });
+    const read = async () => {
+      const response = await app.request(`/api/projects/${projectId}/role-budgets`, {
+        headers: { authorization: "Bearer owner-fixture" },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const charge = () => turn(engine, projectId, worker.id, { role: "explore", costUsd: 0.1 });
+    for (let index = 0; index < 300; index++) charge();
+    expect(ledger()).toHaveLength(0);
+    expect(await read()).toMatchObject({
+      budgets: [{ unit: "usd", used: 30, remaining: 2, status: "ok" }],
+    });
+    charge();
+    expect(ledger()).toHaveLength(1);
+    expect(await read()).toMatchObject({
+      budgets: [{ unit: "usd", used: 30.1, remaining: 1.9, status: "below" }],
+    });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("retains configured USD fractions finer than a microdollar", async () => {
+  const { engine, projectId, clock } = setup();
+  try {
+    const worker = engine.addWorker(
+      budgetRole("explore", {
+        unit: "usd",
+        allowance: 1.00000001,
+        alertBelow: 0.00000002,
+      }),
+    );
+    turn(engine, projectId, worker.id, { role: "explore", costUsd: 1 });
+    expect(listRoleBudgets(engine.database.db, engine.board, clock, projectId)).toMatchObject([
+      { unit: "usd", used: 1, remaining: 0.00000001, status: "below" },
+    ]);
   } finally {
     await engine.close();
   }
@@ -228,6 +283,149 @@ it.each(["done", "hidden"] as const)(
     }
   },
 );
+
+it("retains failure samples, retries an unsaved notice, then deduplicates the successful notice", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { thread, call } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Notice write fixture" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const started = await ok(s, call, "worker_call", {
+      issueId: issue.id,
+      role: "explore",
+      directive: "Inspect fixture",
+      reason: "Fixture",
+    });
+    const sessionId = String(started.sessionId);
+    const failure = () =>
+      turn(
+        engine,
+        projectId,
+        worker.id,
+        {
+          role: "explore",
+          refs: { issueId: issue.id, sessionId },
+          error: "private fixture detail",
+          errorKind: "provider",
+        },
+        thread.id,
+      );
+    const entries = (type: string) => engine.log.list({ projectId, types: [type] });
+    const notices = () =>
+      entries("message.thread.note").filter(({ line }) =>
+        JSON.stringify(line.payload.body).includes("repeatedly failed"),
+      );
+    const post = engine.messages.post.bind(engine.messages);
+    vi.spyOn(engine.messages, "post").mockImplementationOnce((input) => {
+      post(input);
+      throw new Error("Synthetic notice save failure");
+    });
+    failure();
+    failure();
+    failure();
+    expect(entries("session.failure_sample")).toHaveLength(3);
+    expect(notices()).toHaveLength(0);
+    expect(entries("session.failure_notice")).toHaveLength(0);
+    failure();
+    failure();
+    expect(entries("session.failure_sample")).toHaveLength(5);
+    const [notice] = notices();
+    expect(notices()).toHaveLength(1);
+    expect(entries("session.failure_notice")).toMatchObject([
+      { line: { causedBy: notice?.line.id } },
+    ]);
+    expect(JSON.stringify(notice)).not.toContain("private fixture detail");
+  } finally {
+    await engine.close();
+  }
+});
+
+it("keeps one legacy failure notice when its first delivery receipt write fails", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { thread, call } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Legacy failure notice" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const started = await ok(s, call, "worker_call", {
+      issueId: issue.id,
+      role: "explore",
+      directive: "Inspect fixture",
+      reason: "Fixture",
+    });
+    const sessionId = String(started.sessionId);
+    const fingerprint = "4".repeat(64);
+    const from = { kind: "system" as const, id: engine.system.id };
+    const meta = { projectId, threadId: thread.id, actor: from, trust: "relay" as const };
+    let cause: string | undefined;
+    for (let index = 0; index < 3; index++) {
+      cause = engine.log.append({ ...meta, type: "session.legacy_failure", payload: {} }).id;
+      engine.log.append({
+        ...meta,
+        type: "session.failure_sample",
+        causedBy: cause,
+        payload: { sessionId, issueId: issue.id, fingerprint, key: "model:provider" },
+      });
+    }
+    const original = engine.messages.post({
+      projectId,
+      threadId: thread.id,
+      from,
+      to: { kind: "orchestrator", id: thread.orchestratorId },
+      kind: "thread.note",
+      trust: "relay",
+      causedBy: cause,
+      body: { text: REPEATED_WORKER_FAILURE_MESSAGE },
+    });
+
+    const log = engine.log.append.bind(engine.log);
+    let receipts = 0;
+    vi.spyOn(engine.log, "append").mockImplementation((input) => {
+      if (input.type === "session.failure_notice" && ++receipts === 1)
+        throw new Error("synthetic receipt write failure");
+      return log(input);
+    });
+    const failure = () =>
+      turn(
+        engine,
+        projectId,
+        worker.id,
+        {
+          role: "explore",
+          refs: { issueId: issue.id, sessionId },
+          callFingerprint: fingerprint,
+          error: "fixture",
+          errorKind: "provider",
+        },
+        thread.id,
+      );
+    const entries = (type: string) =>
+      engine.log.list({ projectId, threadId: thread.id, types: [type] });
+    failure();
+    expect(entries("session.failure_notice")).toEqual([]);
+    expect(entries("session.failure_sample").at(-1)?.line.payload.legacyNoticeId).toBe(original.id);
+    failure();
+    failure();
+    expect(receipts).toBe(2);
+    expect(entries("session.failure_notice")).toMatchObject([{ line: { causedBy: original.id } }]);
+    expect(
+      entries("message.thread.note")
+        .filter(({ line }) =>
+          JSON.stringify(line.payload.body).includes(REPEATED_WORKER_FAILURE_MESSAGE),
+        )
+        .map(({ line }) => line.id),
+    ).toEqual([original.id]);
+  } finally {
+    await engine.close();
+  }
+});
 
 it("does not resend identical recurring model failures, but preserves configured fallback and project isolation", async () => {
   const s = setup();
