@@ -95,6 +95,13 @@ function fake(setup: SetupStatus) {
             workerAssignmentReady: assignments.some(
               ({ target, registered }) => target === "worker" && registered,
             ),
+            ...(data.exploreRoleConfigured
+              ? {
+                  exploreAssignmentReady: assignments.some(
+                    ({ target, registered }) => target === "explore" && registered,
+                  ),
+                }
+              : {}),
           },
         );
       }
@@ -404,4 +411,29 @@ it("shows the native Explore model row and missing-model note without presenting
   expect(screen.queryByLabelText("Model for search")).toBeNull();
   expect(screen.queryByLabelText("Model for worker")).toBeNull();
   expect(screen.getByText(/search role will be added when web tools are available/)).toBeTruthy();
+});
+
+it("saves an Explore model assignment and clears the missing-model advisory", async () => {
+  const server = fake({
+    ...COMPLETE_SETUP,
+    exploreRoleConfigured: true,
+    exploreAssignmentReady: false,
+    steps: { ...COMPLETE_SETUP.steps, assignments: false },
+    nextStep: "assignments",
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={server.fetchImpl} />);
+  expect(await screen.findByText(/explore 모델 지정 필요/)).toBeTruthy();
+  const model = await screen.findByLabelText<HTMLSelectElement>("Model for explore");
+  await user.selectOptions(model, "Second");
+  await user.click(screen.getByRole("button", { name: "Save explore" }));
+  expect(server.fetchImpl).toHaveBeenCalledWith(
+    `${PROJECT_API}/model-assignments`,
+    expect.objectContaining({
+      method: "POST",
+      body: '{"change":{"scope":"one","target":"explore","model":"Second"}}',
+    }),
+  );
+  await expect.poll(() => screen.queryByText(/explore 모델 지정 필요/)).toBeNull();
+  expect(screen.getByLabelText<HTMLSelectElement>("Model for explore").value).toBe("Second");
 });

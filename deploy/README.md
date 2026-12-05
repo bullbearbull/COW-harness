@@ -188,6 +188,19 @@ volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
 readable by an older server.
 
+For a code-only rollback that retains a schema-compatible database, restore the
+pre-upgrade database if you need to remove the seeded Explore role and can
+discard the intervening database changes. To retain those changes, pause
+dispatch, stop the server, and back up SQLite. There is no role-disable API.
+After verifying the Explore actor was automatically seeded rather than created
+by an operator, use SQLite maintenance on the stopped database to set the
+existing `actor.disabled` field to `1` for that exact actor ID, constrained to
+`kind = 'worker'` and `handle = 'explore'`. Confirm only the intended row
+changed. Keep the row, role ID, assignments and history intact. The disabled
+row prevents reseeding and new dispatch when booting a version that seeds
+Explore. Do not use this procedure to cancel active sessions or to make an
+incompatible database readable.
+
 1. Stop the upgraded server and pause Worker dispatch. Stop and reconcile
    runner-owned processes and workspaces created after the backup; the restored
    database cannot know about them.
@@ -195,7 +208,8 @@ readable by an older server.
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
    effects without operator confirmation. Use the upgraded server to retry or
-   retire every outstanding preserved-work discard. Do not let an older
+   retire every outstanding preserved-work discard and resolve pending replacement
+   reviews so their superseded approvals are withdrawn. Do not let an older
    finalizer process the affected workspace or ref. With the upgraded server
    stopped, run this read-only gate using the **upgraded image**, before
    restoring the database or starting any older engine:
