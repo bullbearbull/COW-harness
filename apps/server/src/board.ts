@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
-  type ActorKind,
+  ActorKind,
   type ActorRef,
   type ChecklistUpdate,
   type DecisionRequest,
@@ -41,7 +41,7 @@ import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
 import { effectKey } from "./repositories/tools.js";
-import { ToolFailure } from "./tools/errors.js";
+import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
 
 export class RepositoryChangeConflict extends ToolFailure {
@@ -146,7 +146,7 @@ export class Board extends BoardData {
     displayName: string;
     workerSpec?: RoleSpec;
   }): ActorRow {
-    return this.#db
+    const created = this.#db
       .insert(t.actor)
       .values({
         id: this.#ids.next("act"),
@@ -157,8 +157,18 @@ export class Board extends BoardData {
         disabled: false,
         createdAt: this.#clock.iso(),
       })
+      .onConflictDoNothing({ target: t.actor.handle })
       .returning()
       .get();
+    if (created !== undefined) return created;
+
+    const existing = this.getActorByHandle(input.handle);
+    if (existing === undefined) throw new Error("The conflicting actor handle could not be read.");
+    throw new ActorHandleConflict(input.handle, ActorKind.parse(existing.kind), input.kind);
+  }
+
+  getActorByHandle(handle: string): ActorRow | undefined {
+    return this.#db.select().from(t.actor).where(eq(t.actor.handle, handle)).get();
   }
 
   getActor(id: string): ActorRow | undefined {
