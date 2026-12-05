@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -92,6 +92,8 @@ process.exit(result.status ?? 1);
   };
   return {
     adapter,
+    bare,
+    directory,
     reopen,
     open,
     base,
@@ -112,6 +114,24 @@ afterEach(async () => {
   await Promise.all(
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
+});
+
+it("rejects two repository names for one canonical Git directory", async () => {
+  const f = await fixture();
+  const alias = join(f.directory, "alias");
+  await symlink(f.bare, alias, "junction");
+  const expectConflict = async (other: string) => {
+    const host = new LocalGitRepoHost({ repos: { [REPO]: f.bare, "owner/other": other } });
+    await expect(host.branchHead(REPO, "main")).rejects.toMatchObject({
+      error: {
+        code: "invalid_input",
+        message: "Local repository names must use distinct Git directories.",
+      },
+    });
+  };
+  await expectConflict(f.bare);
+  await expectConflict(alias);
+  await expect(f.adapter.branchHead(REPO, "main")).resolves.toBe(f.base);
 });
 
 describe("local git repo host", () => {
