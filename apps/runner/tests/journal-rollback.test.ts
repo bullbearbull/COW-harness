@@ -123,3 +123,46 @@ it.runIf(process.platform === "linux")(
     expect(await readFile(journalPath, "utf8")).toBe(journal);
   },
 );
+
+it.each(["EMFILE", "EIO"])(
+  "keeps rollback closed when receipt open fails with %s",
+  async (code) => {
+    const { root } = await temp();
+    const dir = path.join(root, ".runner-processes");
+    await mkdir(dir, { mode: 0o700 });
+    const receipt = path.join(dir, "coverage-recovery.handoff");
+    await writeFile(receipt, "Fixture malformed receipt", { mode: 0o600 });
+    const preload = path.join(root, "receipt-read-error.mjs");
+    await writeFile(
+      preload,
+      `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const original = fs.promises.open;
+fs.promises.open = function(file, ...args) {
+  if (file === ${JSON.stringify(receipt)}) {
+    return Promise.reject(Object.assign(new Error("Fixture private error: " + file), {
+      code: ${JSON.stringify(code)},
+    }));
+  }
+  return original.call(this, file, ...args);
+};
+syncBuiltinESMExports();
+`,
+    );
+    const rejected = spawnSync(process.execPath, ["--import", preload, script, root], {
+      encoding: "utf8",
+    });
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain("recovery_storage_check_required");
+    expect(rejected.stderr).not.toContain("offline_recovery_required");
+    expect(rejected.stderr).not.toContain(root);
+    expect(rejected.stderr).not.toContain("Fixture private error");
+    expect(await readFile(receipt, "utf8")).toBe("Fixture malformed receipt");
+
+    const invalid = spawnSync(process.execPath, [script, root], { encoding: "utf8" });
+    expect(invalid.status).toBe(1);
+    expect(invalid.stderr).toContain("offline_recovery_required");
+    expect(invalid.stderr).not.toContain("recovery_storage_check_required");
+    expect(invalid.stderr).not.toContain(root);
+  },
+);

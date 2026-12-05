@@ -22,6 +22,7 @@ const failHandoff = vi.hoisted(() => ({
   cleared: false,
   readFailure: false,
   bundleReadPath: undefined as string | undefined,
+  pauseBundleRead: undefined as { path: string; wait: () => Promise<void> } | undefined,
   beforeUnlink: undefined as (() => Promise<void>) | undefined,
   beforeRead: undefined as (() => void) | undefined,
 }));
@@ -67,7 +68,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
             code: "EMFILE",
           }),
         );
-      return actual.readdir(...args);
+      const pause = failHandoff.pauseBundleRead;
+      return String(args[0]) === pause?.path
+        ? pause.wait().then(() => actual.readdir(...args))
+        : actual.readdir(...args);
     },
     unlink: async (...args: Parameters<typeof actual.unlink>) => {
       if (path.basename(String(args[0])) === "coverage-recovery.handoff")
@@ -1656,9 +1660,109 @@ it.each([true, false])(
     const current = f.journal("normal-start");
     await current.restore(() => "gone");
     await current.consumeRecoveryHandoff();
-    expect(current.health()).toMatchObject({ recovery: "recovery_bundle_cleanup_required" });
+    await expect
+      .poll(() => current.health())
+      .toMatchObject({
+        recovery: "recovery_bundle_cleanup_required",
+      });
     expect(current.canConfirmRuntimeAbsence()).toBe(false);
     if (withReceipt) await expect(readFile(f.handoff)).resolves.toBeInstanceOf(Buffer);
+  },
+);
+
+it.each([
+  { marker: false, recovery: "offline_recovery_required" },
+  { marker: true, recovery: "recovery_bundle_cleanup_required" },
+])(
+  "opens HTTP while bundle storage is unread and updates recovery guidance to $recovery",
+  async ({ marker, recovery }) => {
+    const f = await handoffFixture();
+    await f.prepare();
+    await rm(f.handoff);
+    const bundle = path.join(f.root, ".runner-bundle-v2-Abc123");
+    await mkdir(bundle);
+    if (marker) await markBundleUnpack(bundle, "destination");
+    const entered = latch();
+    const release = latch();
+    failHandoff.pauseBundleRead = {
+      path: bundle,
+      wait: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    };
+    const tracker = new ProcessTracker(undefined, undefined, f.journal("normal-start"), true);
+    const token = "synthetic-recovery-token";
+    const config = { root: f.root, token, host: "127.0.0.1", port: 0 };
+    let server: ReturnType<typeof createServer> | undefined;
+    const started = runRunner(config, [], {
+      trackerFor: () => tracker,
+      listen: () => {
+        server = createServer(
+          createRunnerHandler({
+            token,
+            workspaces: new Workspaces({ root: f.root }),
+            tracker,
+            runtimePid: 2,
+          }),
+        ).listen(0, config.host);
+        return server;
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(server?.listening).toBe(true), { timeout: 2_000 });
+      await started;
+      await entered.promise;
+      const address = server?.address();
+      if (!address || typeof address === "string") throw new Error("Missing listener.");
+      const origin = `http://127.0.0.1:${address.port}`;
+      const health = async (full: boolean) => {
+        const res = await fetch(`${origin}/v1/health`, {
+          headers: full ? { authorization: `Bearer ${token}` } : {},
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      expect(await health(true)).toMatchObject({
+        processJournal: { recovery: "recovery_storage_check_required" },
+      });
+      expect(await health(false)).not.toHaveProperty("processJournal.recovery");
+      const client = new RunnerClient({ baseUrl: origin, token, timeoutMs: 2_000 });
+      const bundleInput = {
+        issueId: "iss_fixture",
+        sessionId: "ses_fixture",
+        branch: "cow/fixture",
+        head: "a".repeat(40),
+      };
+      const expectSeedBlocked = () =>
+        expect(client.prepareBundle(bundleInput, Buffer.from("fixture"))).rejects.toMatchObject({
+          error: {
+            code: "conflict",
+            message: "The runner cannot verify workspace process coverage.",
+          },
+        });
+      await expectSeedBlocked();
+      await expect(
+        client.exportBundle({
+          ...bundleInput,
+          generation: "12345678-1234-4234-8234-123456789abc",
+          base: "b".repeat(40),
+        }),
+      ).rejects.toMatchObject({ error: { code: "absence_unverified" } });
+      release.resolve();
+      await expect.poll(() => health(true)).toMatchObject({ processJournal: { recovery } });
+      expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
+      await expectSeedBlocked();
+    } finally {
+      failHandoff.pauseBundleRead = undefined;
+      release.resolve();
+      await started.catch(() => {});
+      if (server !== undefined) {
+        const listening = server;
+        listening.closeAllConnections();
+        await new Promise<void>((resolve) => listening.close(() => resolve()));
+      }
+    }
   },
 );
 
@@ -1692,7 +1796,9 @@ it("durable claim followed by interrupted binding cannot be used after restart",
   const tracker = new ProcessTracker(undefined, undefined, restarted, true);
   await tracker.ready;
   expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining("offline_recovery_required"));
+  await vi.waitFor(() =>
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("offline_recovery_required")),
+  );
   const token = "synthetic-recovery-token";
   const server = createServer(
     createRunnerHandler({

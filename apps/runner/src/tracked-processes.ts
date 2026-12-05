@@ -63,7 +63,7 @@ const RECOVERY_GUIDANCE = {
   offline_recovery_required:
     "Repeat the documented offline runner recovery, then start the current runner normally with init.",
   recovery_storage_check_required:
-    "Resolve process journal storage errors first, then repeat the documented offline recovery if the receipt is gone.",
+    "Wait for pending storage checks or resolve storage errors before repeating offline recovery.",
 } as const;
 type RecoveryGuidance = keyof typeof RECOVERY_GUIDANCE;
 const isRecoveryStorageError = (code: string | undefined) =>
@@ -109,6 +109,7 @@ export class TrackedProcessJournal {
   private startupCleanup: "idle" | "pending" | "failed" = "idle";
   private incompleteEmptyJournal = false;
   private recoveryGuidance: RecoveryGuidance | undefined;
+  private missingReceiptStorageCheck: Promise<void> | undefined;
 
   private adviseRecovery(code: RecoveryGuidance) {
     if (this.recoveryGuidance === code) return;
@@ -553,6 +554,26 @@ export class TrackedProcessJournal {
     return receipt !== undefined;
   }
 
+  private checkMissingReceiptStorage() {
+    if (this.missingReceiptStorageCheck !== undefined) return;
+    // This is diagnostics only: a clear store is not proof of process absence.
+    // A stalled filesystem read must not hold the tracking/startup barrier.
+    this.adviseRecovery("recovery_storage_check_required");
+    this.missingReceiptStorageCheck = canRecoverBundleCoverage(this.root, true)
+      .then((clear) => {
+        if (!this.recoveryBlocked && !this.canConfirmRuntimeAbsence())
+          this.adviseRecovery(
+            clear ? "offline_recovery_required" : "recovery_bundle_cleanup_required",
+          );
+      })
+      .catch(() => {
+        // Pending and failed checks both require storage verification first.
+      })
+      .finally(() => {
+        this.missingReceiptStorageCheck = undefined;
+      });
+  }
+
   /** Only the next normal, initialized runner may bind a verified empty journal. */
   async consumeRecoveryHandoff() {
     if (this.canConfirmRuntimeAbsence() || this.recoveryBlocked) return;
@@ -577,10 +598,7 @@ export class TrackedProcessJournal {
         throw error;
       });
       if (!receiptExists) {
-        if (this.incompleteEmptyJournal) {
-          await checkBundleStorage();
-          this.adviseRecovery("offline_recovery_required");
-        }
+        if (this.incompleteEmptyJournal) this.checkMissingReceiptStorage();
         return;
       }
       await this.write(async (deadline) => {
