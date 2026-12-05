@@ -42,6 +42,7 @@ import {
   type WorkerGateway,
   WorkerStartRejected,
 } from "./ports.js";
+import { createIssuePullRefresh } from "./repositories/pull-refresh.js";
 import { effectKey, hostCall, projectRepo } from "./repositories/tools.js";
 import { roleSpec } from "./settings.js";
 import {
@@ -146,6 +147,7 @@ export class Engine {
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly refreshIssuePulls: ReturnType<typeof createIssuePullRefresh>;
   readonly #decisionMemoryNameDetector: NameDetector | undefined;
   readonly preservedRefs: PreservedRefs;
   readonly #dispatchBootId = randomUUID();
@@ -185,6 +187,13 @@ export class Engine {
     try {
       this.log = new EventLog(this.database, this.ids, this.clock);
       this.board = new Board(this.database.db, this.log, this.ids, this.clock);
+      this.refreshIssuePulls = createIssuePullRefresh({
+        board: this.board,
+        log: this.log,
+        host: this.#repo,
+        clock: this.clock,
+        requireMember: (projectId, personId) => this.requireMember(projectId, personId),
+      });
       this.messages = new Messages(this.log, this.ids, this.clock);
       this.assignments = new ModelAssignments({
         db: this.database.db,

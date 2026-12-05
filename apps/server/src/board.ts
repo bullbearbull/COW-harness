@@ -1429,6 +1429,22 @@ export class Board extends BoardData {
     this.#db.update(t.externalEffect).set({ result }).where(eq(t.externalEffect.key, key)).run();
   }
 
+  listIssuePulls(issueId: string, repo: string, urls?: readonly string[]): IssuePullRow[] {
+    if (urls?.length === 0) return [];
+    return this.#db
+      .select()
+      .from(t.issuePull)
+      .where(
+        and(
+          eq(t.issuePull.issueId, issueId),
+          eq(t.issuePull.repo, repo),
+          urls === undefined ? undefined : inArray(t.issuePull.url, urls),
+        ),
+      )
+      .orderBy(asc(t.issuePull.pr))
+      .all();
+  }
+
   listPullLinks(repo: string, pr: number): IssuePullRow[] {
     return this.#db
       .select()
@@ -1479,8 +1495,15 @@ export class Board extends BoardData {
   linkPull(
     input: Omit<IssuePullRow, "statusBasis">,
     meta: ChangeMeta & { projectId: string },
+    checkedAt?: string,
   ): Omit<IssuePullRow, "statusBasis"> {
     return this.#log.transaction(() => {
+      const prior = this.pullLink(input.issueId, input.repo, input.pr);
+      const priorCheck =
+        prior === undefined || prior.url === input.url
+          ? undefined
+          : this.findIssueLink(input.issueId, prior.url)?.externalState?.checkedAt;
+      const timestamp = checkedAt ?? (typeof priorCheck === "string" ? priorCheck : undefined);
       const linked = this.#db
         .insert(t.issuePull)
         .values(input)
@@ -1509,9 +1532,13 @@ export class Board extends BoardData {
           },
         },
         meta,
+        timestamp,
       );
       const { statusBasis: _basis, ...view } = linked;
-      this.#event("issue.pull_linked", meta.projectId, meta, view);
+      this.#event("issue.pull_linked", meta.projectId, meta, {
+        ...view,
+        ...(checkedAt === undefined ? {} : { checkedAt }),
+      });
       return view;
     });
   }

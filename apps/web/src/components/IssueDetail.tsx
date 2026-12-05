@@ -58,7 +58,7 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
               (issue.threadId === null ? 0 : revisionFor(`decisions:${issue.threadId}`))
             }
           />
-          <IssueLinks api={api} revision={revisionFor(`links:${id}`)} id={id} />
+          <IssueLinks key={id} api={api} revision={revisionFor(`links:${id}`)} id={id} />
           <section aria-label="Decisions for this issue">
             <h3>Decisions for this issue</h3>
             {issue.threadId === null ? (
@@ -248,9 +248,35 @@ function IssueLinks({ api, revision, id }: IssueProps) {
     [api, id],
   );
   const links = useBoardPages(load, revision);
+  const inflight = useRef<AbortController | undefined>(undefined);
+  const [state, setState] = useState<"idle" | "pending" | "error">("idle");
+  useEffect(() => () => inflight.current?.abort(), []);
+  const refresh = async () => {
+    if (inflight.current !== undefined) return;
+    const controller = new AbortController();
+    inflight.current = controller;
+    setState("pending");
+    try {
+      const result = await api.refreshIssuePulls(id, controller.signal);
+      if (controller.signal.aborted) return;
+      setState("idle");
+      // Even an empty result can mean the PR was unlinked in another tab.
+      if (result.checkedAt === null || typeof result.checkedAt === "string") links.reload();
+    } catch {
+      if (!controller.signal.aborted) setState("error");
+    } finally {
+      if (inflight.current === controller) inflight.current = undefined;
+    }
+  };
   return (
     <section aria-label="Links">
       <h3>Links</h3>
+      {links.data?.rows.some((link) => link.refreshable) && (
+        <button type="button" disabled={state === "pending"} onClick={() => void refresh()}>
+          {state === "pending" ? "Checking pull request status…" : "Refresh pull request status"}
+        </button>
+      )}
+      {state === "error" && <p role="status">Linked pull request status could not be verified.</p>}
       <BoardReadStatus read={links} label="links" />
       {links.data?.rows.length === 0 && <p>No links yet.</p>}
       <ul className="board-issues">
@@ -274,7 +300,8 @@ function externalLink(value: string): string | undefined {
 
 function StoredLink({ link }: { link: BoardLink }) {
   const url = externalLink(link.url);
-  const { state, head } = link.externalState ?? {};
+  const { state, head, headSha, checkedAt } = link.externalState ?? {};
+  const displayedHead = headSha ?? head;
   return (
     <li>
       {url ? (
@@ -289,7 +316,13 @@ function StoredLink({ link }: { link: BoardLink }) {
         <p className="board-content">
           Stored PR state: {typeof state === "string" ? state : "Not recorded"}
           <br />
-          Stored head: {typeof head === "string" ? head : "Not recorded"}
+          Stored head: {typeof displayedHead === "string" ? displayedHead : "Not recorded"}
+          {link.refreshable && typeof checkedAt === "string" && (
+            <>
+              <br />
+              Last checked: <time dateTime={checkedAt}>{checkedAt}</time>
+            </>
+          )}
         </p>
       )}
     </li>
