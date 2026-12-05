@@ -296,6 +296,7 @@ describe("board HTTP API", () => {
         "issue.updated",
         "session.created",
         "activity.created",
+        "session.call_identity",
         "issue.updated",
       ],
       {
@@ -317,6 +318,16 @@ describe("board HTTP API", () => {
       statusId: "in_progress",
     });
     expect(issue).not.toHaveProperty("branchWorkerId");
+    const identity = s.engine.log.list({
+      projectId: s.projectId,
+      issueId: issue.id,
+      types: ["session.call_identity"],
+    })[0];
+    expect(identity?.line.payload).toEqual({
+      issueId: issue.id,
+      sessionId: expect.any(String),
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    });
     const path = `/issues/${issue.id}`;
     expect(await (await checked(s.request, path)).json()).toEqual({ issue });
     const patch = await written(s, path, "PATCH", 200, "issue.updated", {

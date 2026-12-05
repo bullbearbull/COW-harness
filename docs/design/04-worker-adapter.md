@@ -28,6 +28,7 @@ interface RoleSpec {
     maxDirectiveChars?: number;     // Worker가 읽는 지시·명세 길이 한도
     budget?: {                      // 비용 한도
       unit: "usd" | "tokens";
+      allowance?: number;           // 같은 단위의 주기당 총량
       resetCron?: string;           // 하루 사용량처럼 주기적으로 초기화되면
       alertBelow?: number;          // 남은 양이 이보다 적으면 알린다
     };
@@ -165,9 +166,9 @@ Worker의 보고는 `external` 신뢰 수준이다. Orchestrator는 `branch`, `h
 | `maxConcurrent`에 닿음 | 새 세션을 `pending`으로 두고, 자리가 나면 시작한다 |
 | 공급자가 멈추거나 모델 한도에 닿음 | 모델 커넥터가 오류 종류를 남긴다. Orchestrator가 같은 역할의 `fallbackModels`로 다시 부른다(02의 R8) |
 | 예산이 `alertBelow` 아래 | Orchestrator와 사람에게 알린다 |
-| 같은 이슈에서 같은 실패가 되풀이됨 | 같은 호출을 반복하지 않고, Orchestrator가 일을 보류하거나 다른 모델로 옮긴다 |
+| 같은 이슈의 같은 호출에서 같은 종류의 실패가 3회 연속 발생 | 같은 호출을 다시 보내지 않고 Orchestrator에게 보류하거나 같은 역할의 다른 허용 모델을 고르라고 알린다 |
 
-사용량과 비용은 어댑터의 보고가 아니라 모델 커넥터의 기록(`model.turn`의 토큰과 비용)에서 센다. 잔액은 공급자가 조회 API를 주면 그 값을, 주지 않으면 COW-harness가 센 사용량을 보여 준다(05의 `provider_account`).
+사용량과 비용은 어댑터의 보고가 아니라 모델 커넥터의 기록(`model.turn`의 토큰과 비용)에서 센다. 잔액은 공급자가 조회 API를 주면 그 값을, 주지 않으면 COW-harness가 센 사용량을 보여 준다(05의 `provider_account`). 역할 예산에는 선택 항목인 `allowance`(주기당 총량)를 사용한다. 총량이 없으면 사용량만 표시하고 남은 양과 알림은 제공하지 않는다. 초기화는 UTC cron을 따르며 비용을 모르는 호출을 따로 센다.
 
 ## 7. 보안
 

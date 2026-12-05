@@ -1,0 +1,184 @@
+import { RoleId, type RoleSpec } from "@cow-harness/protocol";
+import { and, eq, sql } from "drizzle-orm";
+import type { Board } from "../board.js";
+import type { Clock } from "../clock.js";
+import type { Db } from "../db/open.js";
+import { event } from "../db/schema.js";
+import type { EventLog, StoredEvent } from "../events/log.js";
+import type { Messages } from "../messages.js";
+import { roleSpec } from "../settings.js";
+import { budgetCycle } from "./budget-cron.js";
+
+const ALERT = "session.budget_alert";
+export type BudgetStatus = "ok" | "below" | "unknown" | "invalid_schedule";
+interface BudgetContext {
+  board: Board;
+  log: EventLog;
+  db: Db;
+  clock: Clock;
+  messages: Messages;
+  systemId: string;
+}
+
+function numeric(path: string) {
+  const value = sql`json_extract(${event.payload}, ${path})`;
+  return sql<number | null>`CASE WHEN json_type(${event.payload}, ${path}) IN ('integer','real')
+    AND ${value} BETWEEN 0 AND 1e15 THEN CAST(${value} AS REAL) ELSE NULL END`;
+}
+
+export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now: number) {
+  const budget = spec.limits.budget;
+  if (budget === undefined) return undefined;
+  const base = {
+    role: spec.id,
+    unit: budget.unit,
+    allowance: budget.allowance ?? null,
+    alertBelow: budget.alertBelow ?? null,
+  };
+  let cycleStart: string | null;
+  try {
+    cycleStart = budgetCycle(budget.resetCron, now);
+  } catch {
+    return {
+      ...base,
+      cycleStart: null,
+      used: null,
+      unknownCalls: 0,
+      remaining: null,
+      status: "invalid_schedule" as BudgetStatus,
+    };
+  }
+  const ts = sql`unixepoch(${event.ts}, 'subsec')`;
+  const cost = numeric("$.costUsd");
+  const input = numeric("$.inputTokens");
+  const output = numeric("$.outputTokens");
+  const reading =
+    budget.unit === "usd" ? cost : sql`COALESCE(${input}, 0) + COALESCE(${output}, 0)`;
+  const missing =
+    budget.unit === "usd" ? sql`${cost} IS NULL` : sql`${input} IS NULL OR ${output} IS NULL`;
+  const result = db
+    .select({
+      known: sql<number>`COALESCE(SUM(${reading}), 0)`,
+      unknownCalls: sql<number>`COALESCE(SUM(CASE WHEN ${missing} THEN 1 ELSE 0 END), 0)`,
+    })
+    .from(event)
+    .where(
+      and(
+        eq(event.projectId, projectId),
+        sql`${event.type} = 'model.turn'`,
+        eq(event.actorKind, "worker"),
+        sql`json_extract(${event.payload}, '$.role') = ${spec.id}`,
+        sql`${ts} <= ${now / 1000}`,
+        cycleStart === null ? undefined : sql`${ts} >= ${Date.parse(cycleStart) / 1000}`,
+      ),
+    )
+    .get();
+  const used = result?.known ?? 0;
+  const unknownCalls = result?.unknownCalls ?? 0;
+  const upperRemaining = budget.allowance === undefined ? null : budget.allowance - used;
+  const remaining = unknownCalls === 0 ? upperRemaining : null;
+  // Unknown usage is not free: known usage can prove a breach, never a
+  // healthy balance, while the true remainder cannot be calculated.
+  const margin =
+    budget.alertBelow === undefined || upperRemaining === null
+      ? 0
+      : Number.EPSILON *
+        Math.max(1, Math.abs(used), Math.abs(budget.alertBelow), Math.abs(upperRemaining)) *
+        4;
+  const status: BudgetStatus =
+    upperRemaining === null
+      ? "unknown"
+      : budget.alertBelow !== undefined && upperRemaining < budget.alertBelow - margin
+        ? "below"
+        : remaining === null
+          ? "unknown"
+          : "ok";
+  return { ...base, cycleStart, used, unknownCalls, remaining, status };
+}
+
+export function listRoleBudgets(db: Db, board: Board, clock: Clock, projectId: string) {
+  const now = clock.now();
+  return RoleId.options.flatMap((role) => {
+    const worker = board.getWorkerByRole(role);
+    const spec = worker === undefined ? undefined : roleSpec(worker);
+    const budget = spec === undefined ? undefined : roleBudgetStatus(db, projectId, spec, now);
+    return budget === undefined ? [] : [budget];
+  });
+}
+
+export function attachBudgetMonitoring(deps: BudgetContext): () => void {
+  const { board, log, db, messages, systemId } = deps;
+  return log.subscribeBeforeCommit(({ line }: StoredEvent) => {
+    if (line.type !== "model.turn" || line.actor.kind !== "worker") return;
+    const worker = board.getActor(line.actor.id);
+    if (worker === undefined || worker.kind !== "worker") return;
+    const spec = roleSpec(worker);
+    const budget = spec?.limits.budget;
+    if (
+      spec === undefined ||
+      line.payload.role !== spec.id ||
+      budget?.allowance === undefined ||
+      budget.alertBelow === undefined
+    )
+      return;
+    try {
+      log.savepoint(() => {
+        const now = Date.parse(line.ts);
+        const cycle = budgetCycle(budget.resetCron, now);
+        const seen = db
+          .select({ id: event.id })
+          .from(event)
+          .where(
+            and(
+              eq(event.projectId, line.project),
+              eq(event.type, ALERT),
+              sql`json_extract(${event.payload}, '$.role') = ${spec.id}`,
+              sql`json_extract(${event.payload}, '$.cycle') IS ${cycle}`,
+            ),
+          )
+          .limit(1)
+          .get();
+        if (seen !== undefined) return;
+        const status = roleBudgetStatus(db, line.project, spec, now);
+        if (status?.status !== "below") return;
+        const project = board.getProject(line.project);
+        if (project === undefined) return;
+        const thread = line.thread === null ? undefined : board.getThread(line.thread);
+        const from = { kind: "system" as const, id: systemId };
+        const text = `The ${spec.id} role budget is below its alert threshold (${budget.unit}). This notice does not stop work.`;
+        const alert = log.append({
+          projectId: project.id,
+          threadId: line.thread,
+          actor: from,
+          trust: "relay",
+          type: ALERT,
+          causedBy: line.id,
+          payload: { role: spec.id, cycle },
+        });
+        messages.post({
+          projectId: project.id,
+          from,
+          to: { kind: "human", id: project.ownerId },
+          kind: "chat.message",
+          trust: "relay",
+          causedBy: alert.id,
+          body: { text },
+        });
+        if (thread?.projectId === project.id)
+          messages.post({
+            projectId: project.id,
+            threadId: thread.id,
+            from,
+            to: { kind: "orchestrator", id: thread.orchestratorId },
+            kind: "thread.note",
+            trust: "relay",
+            causedBy: alert.id,
+            body: { text },
+          });
+      });
+    } catch {
+      // A malformed schedule or failed notice must not cancel a Worker turn.
+      // The ledger remains the source from which the next turn can retry.
+    }
+  });
+}

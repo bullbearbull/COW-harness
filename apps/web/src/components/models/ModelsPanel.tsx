@@ -15,6 +15,7 @@ import { Assignments, BulkAssignments } from "./Assignments";
 import { CoordinatorMode, ProviderAdapters } from "./CoordinatorMode";
 import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
+import { RoleBudgets } from "./RoleBudgets";
 import { Usage } from "./Usage";
 import { UsageHistory } from "./UsageHistory";
 
@@ -200,6 +201,10 @@ export function ModelsPanel({
           <Accounts accounts={data.accounts} api={api} onSave={replaceAccount} />
         </>
       )}
+      <RoleBudgets
+        api={api}
+        revision={[...usage.values()].reduce((revision, row) => revision + row.calls, 0)}
+      />
       <Usage models={usage} />
       <button
         type="button"

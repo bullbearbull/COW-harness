@@ -35,6 +35,7 @@ import {
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
+import { workerToolObservation } from "./repeated-failures.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -885,6 +886,15 @@ export class BuiltinWorkers implements WorkerGateway {
       } catch (error) {
         result = toolFailure(error);
       }
+      workerToolObservation(
+        this.#deps.log,
+        this.#meta(session),
+        session.issue.id,
+        session.row.id,
+        name,
+        raw,
+        result,
+      );
       session.actions.set(callId, {
         type: "action",
         action: name,

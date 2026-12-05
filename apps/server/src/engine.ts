@@ -56,12 +56,14 @@ import {
   type WorkerCallDeps,
   type WorkerResume,
 } from "./tools/worker-dispatch.js";
+import { attachBudgetMonitoring } from "./workers/budgets.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import { PreservedRefs } from "./workers/preserved-refs.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
+import { attachRepeatedFailureMonitoring } from "./workers/repeated-failures.js";
 import {
   type LegacyWriteWorkspaceAbsent,
   type RecoveredReadStop,
@@ -355,6 +357,21 @@ export class Engine {
       const routerHooks = router.attach(this.log, this.system.id);
       this.#detachWakePreparation = routerHooks.prepare;
       startupCleanup.push(routerHooks.prepare, routerHooks.dispatch);
+      const detachBudgetMonitoring = attachBudgetMonitoring({
+        board: this.board,
+        log: this.log,
+        db: this.database.db,
+        clock: this.clock,
+        messages: this.messages,
+        systemId: this.system.id,
+      });
+      const detachFailureMonitoring = attachRepeatedFailureMonitoring({
+        board: this.board,
+        log: this.log,
+        messages: this.messages,
+        systemId: this.system.id,
+      });
+      startupCleanup.push(detachBudgetMonitoring, detachFailureMonitoring);
       decisionRecovery = recoverDecisionOutbox({
         board: this.board,
         log: this.log,
@@ -405,6 +422,8 @@ export class Engine {
         decisionRecovery?.close();
         detachWorkerReady?.();
         detachDispatch();
+        detachBudgetMonitoring();
+        detachFailureMonitoring();
         routerHooks.dispatch();
         detachRecovery?.();
       };

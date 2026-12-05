@@ -1,0 +1,283 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { RoleBudget } from "@cow-harness/protocol";
+import { expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { ManualClock } from "../src/clock.js";
+import { Engine } from "../src/engine.js";
+import { budgetCycle } from "../src/workers/budget-cron.js";
+import { listRoleBudgets } from "../src/workers/budgets.js";
+import { workerToolObservation } from "../src/workers/repeated-failures.js";
+import {
+  counterRandom,
+  FakeRepo,
+  ok,
+  openThread,
+  scriptedModel,
+  setup,
+  testRole,
+} from "./helpers.js";
+
+function budgetRole(role: "search" | "explore" | "demo-tester", budget: RoleBudget) {
+  const spec = testRole(role);
+  return { ...spec, limits: { ...spec.limits, budget } };
+}
+
+function turn(
+  engine: Engine,
+  projectId: string,
+  workerId: string,
+  fields: Record<string, unknown>,
+  threadId: string | null = null,
+) {
+  return engine.log.appendModelTurn({
+    projectId,
+    threadId,
+    actor: { kind: "worker", id: workerId },
+    trust: "relay",
+    payload: fields,
+  });
+}
+
+it("evaluates UTC cron boundaries including steps, named weekdays and leap days", () => {
+  expect(budgetCycle("5/20 06 * * mon-fri", Date.parse("2026-12-07T06:44:59Z"))).toBe(
+    "2026-12-07T06:25:00.000Z",
+  );
+  expect(budgetCycle("0 6 * * 1", Date.parse("2026-12-07T06:00:00Z"))).toBe(
+    "2026-12-07T06:00:00.000Z",
+  );
+  expect(budgetCycle("0 6 * * 1", Date.parse("2026-12-07T05:59:59Z"))).toBe(
+    "2026-11-30T06:00:00.000Z",
+  );
+  expect(budgetCycle("0 0 29 feb *", Date.parse("2027-02-28T06:00:00Z"))).toBe(
+    "2024-02-29T00:00:00.000Z",
+  );
+  expect(() => budgetCycle("*/0 12 * * *", Date.now())).toThrow();
+});
+
+it("calculates project role budgets, exposes unknown USD and reads legacy allowance-less settings", async () => {
+  const s = setup();
+  const { engine, projectId, clock } = s;
+  try {
+    const explorer = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 3, resetCron: "0 6 * * *", alertBelow: 1 }),
+    );
+    const search = engine.addWorker(
+      budgetRole("search", { unit: "tokens", allowance: 1000, alertBelow: 100 }),
+    );
+    const demo = engine.addWorker(budgetRole("demo-tester", { unit: "usd", alertBelow: 10 }));
+    const otherOwner = engine.addPerson({ handle: "outside", displayName: "Other owner" });
+    const outside = engine.createProject({ ownerId: otherOwner.id, key: "OUT", name: "Outside" });
+    turn(engine, projectId, explorer.id, { role: "explore", costUsd: 1.25 });
+    turn(engine, projectId, explorer.id, { role: "explore", costUsd: null });
+    turn(engine, outside.id, explorer.id, { role: "explore", costUsd: 100 });
+    turn(engine, projectId, search.id, { role: "search", inputTokens: 14, outputTokens: 3 });
+    turn(engine, projectId, demo.id, { role: "demo-tester", costUsd: 2 });
+    expect(listRoleBudgets(engine.database.db, engine.board, clock, projectId)).toMatchObject([
+      { role: "explore", used: 1.25, unknownCalls: 1, remaining: null, status: "unknown" },
+      { role: "search", used: 17, unknownCalls: 0, remaining: 983, status: "ok" },
+      { role: "demo-tester", used: 2, remaining: null, status: "unknown" },
+    ]);
+    expect(engine.log.list({ projectId, types: ["session.budget_alert"] })).toEqual([]);
+    const app = createApi(engine, {
+      tokens: [
+        { token: "owner-fixture", personId: s.ownerId },
+        { token: "outside-fixture", personId: otherOwner.id },
+      ],
+    });
+    const get = (token: string) =>
+      app.request(`/api/projects/${projectId}/role-budgets`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+    expect((await get("owner-fixture")).status).toBe(200);
+    expect((await get("outside-fixture")).status).toBe(403);
+    clock.advance(24 * 60 * 60_000);
+    expect(listRoleBudgets(engine.database.db, engine.board, clock, projectId)[0]).toMatchObject({
+      used: 0,
+      remaining: 3,
+      unknownCalls: 0,
+      cycleStart: "2026-12-05T06:00:00.000Z",
+    });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("alerts the Owner and relevant Orchestrator exactly once per cycle across engine restart without blocking", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-worker-budget-"));
+  const databasePath = join(root, "cow.sqlite");
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const model = scriptedModel([]).model;
+  const first = setup({ databasePath, clock });
+  let engine = first.engine;
+  try {
+    const { thread } = await openThread(first);
+    const worker = engine.addWorker(
+      budgetRole("explore", { unit: "usd", allowance: 10, alertBelow: 2, resetCron: "0 6 * * *" }),
+    );
+    const alerts = () =>
+      engine.log.list({ projectId: first.projectId, types: ["session.budget_alert"] });
+    turn(engine, first.projectId, worker.id, { role: "explore", costUsd: 8 }, thread.id);
+    expect(alerts()).toHaveLength(0);
+    expect(
+      turn(engine, first.projectId, worker.id, { role: "explore", costUsd: 0.01 }, thread.id).type,
+    ).toBe("model.turn");
+    expect(alerts()).toHaveLength(1);
+    const recipients = engine.log
+      .list({ projectId: first.projectId, types: ["message.chat.message", "message.thread.note"] })
+      .filter(({ line }) => line.causedBy === alerts()[0]?.line.id)
+      .map(({ line }) => line.payload.to);
+    expect(recipients).toEqual([
+      { kind: "human", id: first.ownerId },
+      { kind: "orchestrator", id: thread.orchestratorId },
+    ]);
+    await engine.close();
+    clock.advance(1);
+    engine = new Engine({
+      databasePath,
+      clock,
+      random: counterRandom(),
+      repo: new FakeRepo(),
+      models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    turn(engine, first.projectId, worker.id, { role: "explore", costUsd: 1 }, thread.id);
+    expect(alerts()).toHaveLength(1);
+    clock.advance(24 * 60 * 60_000);
+    turn(engine, first.projectId, worker.id, { role: "explore", costUsd: 9 }, thread.id);
+    expect(alerts()).toHaveLength(2);
+  } finally {
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("does not resend identical recurring model failures, but preserves configured fallback and project isolation", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { thread, call } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Fixture issue" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const input = {
+      issueId: issue.id,
+      role: "explore",
+      directive: "Inspect the fixture.",
+      reason: "Read-only review.",
+    };
+    for (let index = 0; index < 3; index++) {
+      const result = await ok(s, call, "worker_call", input);
+      const sessionId = String(result.sessionId);
+      turn(
+        engine,
+        projectId,
+        worker.id,
+        {
+          role: "explore",
+          modelName: "test-model",
+          refs: { sessionId, issueId: issue.id },
+          errorKind: "timeout",
+          error: "upstream fixture text",
+        },
+        thread.id,
+      );
+      engine.board.setSessionState(sessionId, "error", {
+        projectId,
+        threadId: thread.id,
+        actor: { kind: "worker", id: worker.id },
+        trust: "relay",
+      });
+    }
+    const blocked = await engine.tools.run(call, "worker_call", input, "no fourth start");
+    expect(blocked).toMatchObject({ ok: false, error: { code: "conflict" } });
+    expect(s.workers.started).toHaveLength(3);
+    const notes = engine.log
+      .list({ projectId, types: ["message.thread.note"] })
+      .filter(({ line }) => JSON.stringify(line.payload.body).includes("repeatedly failed"));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.line.payload.to).toEqual({ kind: "orchestrator", id: thread.orchestratorId });
+    expect(JSON.stringify(notes)).not.toContain("upstream fixture text");
+
+    const another = engine.createProject({
+      ownerId: s.ownerId,
+      key: "ALT",
+      name: "Separate project",
+    });
+    const other = { ...s, projectId: another.id };
+    const otherThread = await openThread(other);
+    const otherIssue = engine.board.createIssue(
+      { projectId: another.id, threadId: otherThread.thread.id, title: "Fixture issue" },
+      {
+        actor: otherThread.call.agent,
+        trust: "relay",
+        threadId: otherThread.thread.id,
+      },
+    );
+    await ok(other, otherThread.call, "worker_call", { ...input, issueId: otherIssue.id });
+    await ok(s, call, "worker_call", { ...input, model: "test-model-small" });
+    expect(s.workers.started.map(({ model }) => model)).toEqual([
+      "test-model",
+      "test-model",
+      "test-model",
+      "test-model",
+      "test-model-small",
+    ]);
+  } finally {
+    await engine.close();
+  }
+});
+
+it("detects consecutive same checked command failures rather than combining different failures", async () => {
+  const s = setup();
+  const { engine, projectId } = s;
+  try {
+    const { call, thread } = await openThread(s);
+    const worker = engine.addWorker(testRole("explore"));
+    const issue = engine.board.createIssue(
+      { projectId, threadId: thread.id, title: "Fixture issue" },
+      { actor: call.agent, trust: "relay", threadId: thread.id },
+    );
+    const input = {
+      issueId: issue.id,
+      role: "explore",
+      directive: "Inspect a fixture.",
+      reason: "Read-only review.",
+    };
+    const { sessionId } = await ok(s, call, "worker_call", input);
+    const meta = {
+      projectId,
+      threadId: thread.id,
+      actor: { kind: "worker" as const, id: worker.id },
+      trust: "relay" as const,
+    };
+    const observe = (program: string) =>
+      workerToolObservation(
+        engine.log,
+        meta,
+        issue.id,
+        String(sessionId),
+        "run_command",
+        { argv: [program] },
+        { exitCode: 1 },
+      );
+    const notices = () => engine.log.list({ projectId, types: ["message.thread.note"] });
+    for (const program of ["test", "lint", "test", "test"]) observe(program);
+    expect(notices()).toHaveLength(0);
+    observe("test");
+    observe("test");
+    expect(notices()).toHaveLength(1);
+    expect(await engine.tools.run(call, "worker_call", input, "do not re-prompt")).toMatchObject({
+      ok: false,
+      error: { code: "conflict" },
+    });
+    expect(s.workers.prompted).toHaveLength(0);
+    await ok(s, call, "worker_call", { ...input, directive: "Inspect a separate fixture." });
+    expect(s.workers.prompted).toHaveLength(1);
+  } finally {
+    await engine.close();
+  }
+});

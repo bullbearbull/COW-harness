@@ -108,6 +108,7 @@ function fakeServer(
   let loseCreateResponse = false;
   let changedCreateTargets: AssignmentTarget[] | undefined;
   let failedGroupReads = 0;
+  let includeRoleBudgets = false;
   const assignmentReads: Promise<Response>[] = [];
 
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
@@ -125,6 +126,35 @@ function fakeServer(
     if (path === "/threads") return Response.json({ threads: [] });
     if (path.startsWith("/usage?")) return Response.json({ rows: [] });
     if (path.startsWith("/usage/errors?")) return Response.json({ errors: [], nextCursor: null });
+    if (path === "/role-budgets")
+      return Response.json({
+        budgets: includeRoleBudgets
+          ? [
+              {
+                role: "worker",
+                unit: "tokens",
+                used: 95,
+                remaining: 5,
+                allowance: 100,
+                alertBelow: 10,
+                cycleStart: TS,
+                unknownCalls: 0,
+                status: "below",
+              },
+              {
+                role: "explore",
+                unit: "usd",
+                used: 2,
+                remaining: null,
+                allowance: null,
+                alertBelow: null,
+                cycleStart: null,
+                unknownCalls: 1,
+                status: "unknown",
+              },
+            ]
+          : [],
+      });
     if (path === "/models") return Response.json({ models, providerAdapters: adapters });
     if (path === "/model-assignments") {
       if (init?.method !== "POST") {
@@ -254,6 +284,9 @@ function fakeServer(
   return {
     fetchImpl,
     closeStream: () => stream?.close(),
+    showRoleBudgets: () => {
+      includeRoleBudgets = true;
+    },
     workerTargets: (targets: AssignmentTarget[]) => {
       groups = groups.map((group) => (group.id === "workers" ? { ...group, targets } : group));
     },
@@ -318,6 +351,21 @@ afterEach(() => {
 });
 
 describe("models", () => {
+  it("shows known use, the threshold and unknown role budget amounts", async () => {
+    const server = fakeServer();
+    server.showRoleBudgets();
+    render(<App fetchImpl={server.fetchImpl} />);
+    await openModels();
+    const table = await screen.findByRole("table", { name: "Role budget availability" });
+    const worker = within(table).getByRole("row", { name: /worker/ });
+    expect(within(worker).getByText("95 tokens")).toBeTruthy();
+    expect(within(worker).getByText("5 tokens")).toBeTruthy();
+    expect(within(worker).getByText("Below threshold")).toBeTruthy();
+    const explore = within(table).getByRole("row", { name: /explore/ });
+    expect(within(explore).getByText(/USD 2.*1 calls with unknown usage/)).toBeTruthy();
+    expect(within(explore).getAllByText("Unknown")).toHaveLength(2);
+  });
+
   it("loads history and errors only when usage history is expanded", async () => {
     const { fetchImpl } = fakeServer();
     render(<App fetchImpl={fetchImpl} />);

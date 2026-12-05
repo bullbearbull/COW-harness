@@ -13,6 +13,11 @@ import {
 } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
 import { mask } from "../workers/records.js";
+import {
+  assertWorkerCallNotRepeated,
+  callFingerprint,
+  recordCallIdentity,
+} from "../workers/repeated-failures.js";
 import { isReadStopPending } from "../workers/unstarted.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
@@ -273,6 +278,16 @@ export function prepareWorkerCall(
       );
     }
     assertStoredWorkerModel(stored, deps.modelAvailable);
+    const fingerprint = callFingerprint(
+      log,
+      row.id,
+      issue.id,
+      stored.roleId,
+      stored.model,
+      stored.effort,
+      input.directive,
+    );
+    assertWorkerCallNotRepeated(log, row.id, issue.id, fingerprint);
     if (input.directive.trim() === "") {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
@@ -314,6 +329,8 @@ export function prepareWorkerCall(
         if (attempt.waiting && (source === "worker_call" || persistQueuedDelegate))
           return { sessionId: plan.sessionId, kind: "prompt" as const, queued: true };
         try {
+          assertWorkerCallNotRepeated(log, row.id, issue.id, fingerprint);
+          recordCallIdentity(log, promptMeta, issue.id, plan.sessionId, fingerprint);
           await deps.workers.prompt(plan.sessionId, input.directive, { requireRuntime: true });
         } catch (error) {
           const rejected = error instanceof WorkerPromptRejected;
@@ -346,6 +363,16 @@ export function prepareWorkerCall(
     };
   }
 
+  const fingerprint = callFingerprint(
+    log,
+    row.id,
+    issue.id,
+    spec.id,
+    plan.model,
+    plan.effort,
+    input.directive,
+  );
+  assertWorkerCallNotRepeated(log, row.id, issue.id, fingerprint);
   if (!deps.modelAvailable(plan.model)) {
     throw new ToolFailure(
       "upstream",
@@ -472,6 +499,16 @@ async function sendWorkerStart(
         ? undefined
         : resolveStartResume(deps, request, lookup.project, lookup.issue);
     const resume = pendingResume === undefined ? undefined : await pendingResume;
+    const fingerprint = callFingerprint(
+      log,
+      meta.projectId,
+      issueId,
+      request.role,
+      request.model,
+      request.effort,
+      request.directive,
+    );
+    assertWorkerCallNotRepeated(log, meta.projectId, issueId, fingerprint);
     if (source === "worker_call") {
       if (board.getSession(sessionId)?.state !== "pending")
         throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
@@ -481,6 +518,7 @@ async function sendWorkerStart(
         payload: { sessionId, issueId, external: workers.durableStartEvents !== true },
       });
     }
+    recordCallIdentity(log, meta, issueId, sessionId, fingerprint);
     dispatched = true;
     await workers.start({ ...request, ...resume });
   } catch (error) {
@@ -550,7 +588,24 @@ export async function sendBoardWorkerCall(
       await sendWorkerStart(deps, { ...recipe.request, ...resume, directive }, meta, source);
       return { status: "started", sessionId };
     }
+    const stored = deps.board.getSession(sessionId);
+    if (stored === undefined) return workerStartNotSent(sessionId, notFound("The session"));
+    const fingerprint = callFingerprint(
+      deps.log,
+      meta.projectId,
+      issueId,
+      stored.roleId,
+      stored.model,
+      stored.effort,
+      directive,
+    );
     try {
+      assertWorkerCallNotRepeated(deps.log, meta.projectId, issueId, fingerprint);
+    } catch (error) {
+      return workerStartNotSent(sessionId, error);
+    }
+    try {
+      recordCallIdentity(deps.log, meta, issueId, sessionId, fingerprint);
       await deps.workers.prompt(sessionId, directive, { requireRuntime: true });
     } catch (error) {
       const rejected = error instanceof WorkerPromptRejected;

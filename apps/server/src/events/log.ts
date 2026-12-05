@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import {
   type ActorRef,
   EventLogLine,
@@ -9,7 +10,7 @@ import {
 import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import { event, modelTurnInput } from "../db/schema.js";
+import { auditInstallation, event, modelTurnInput } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
 import type { StoredTurnInput } from "../models/turn-input.js";
 import { maskToolInput, maskValue } from "../tools/redact.js";
@@ -39,6 +40,8 @@ export interface EventQuery {
   types?: string[];
   /** Only events with a matching top-level session identifier. */
   sessionId?: string;
+  /** Only events with a matching top-level issue identifier. */
+  issueId?: string;
   /** Only events whose dispatch explicitly targeted an external gateway. */
   externalDispatch?: true;
   afterSeq?: number;
@@ -69,6 +72,20 @@ export class EventLog {
     this.#database = database;
     this.#ids = ids;
     this.#clock = clock;
+  }
+
+  /** Store equality evidence, not the raw directive or command arguments. */
+  workerMonitorDigest(parts: unknown[]): string {
+    const installation = this.#database.db
+      .select({ key: auditInstallation.key })
+      .from(auditInstallation)
+      .where(eq(auditInstallation.singleton, 1))
+      .get();
+    if (installation === undefined) throw new Error("Worker monitor installation key is missing.");
+    return createHmac("sha256", installation.key)
+      .update("cow-worker-monitor-v1\0")
+      .update(JSON.stringify(parts))
+      .digest("hex");
   }
 
   get isOpen(): boolean {
@@ -235,6 +252,8 @@ export class EventLog {
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
     if (query.sessionId !== undefined)
       conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
+    if (query.issueId !== undefined)
+      conditions.push(sql`json_extract(${event.payload}, '$.issueId') = ${query.issueId}`);
     if (query.externalDispatch)
       conditions.push(sql`json_type(${event.payload}, '$.external') = 'true'`);
     if (query.afterSeq !== undefined) conditions.push(gt(event.seq, query.afterSeq));
