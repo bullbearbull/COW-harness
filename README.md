@@ -4,7 +4,7 @@
 > **공개 전 개발 버전입니다. 사용, 복제, 수정, 재배포를 허락하지 않습니다.**
 > Pre-release. No license is granted. You may not use, copy, modify, or redistribute this repository.
 
-Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입니다. 서버, 실행기(Runner), 웹 UI를 포함하는 개발 버전입니다.
+Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입니다. 서버·러너·웹의 개발용 구현이 있으며, 아직 공개판이 아닙니다.
 
 ## 이용 제한
 
@@ -58,7 +58,15 @@ pnpm --filter @cow-harness/server start
 
 브라우저에서 <http://127.0.0.1:8787>을 열고 API 주소는 비워 둡니다. API 토큰에 위 `COW_OWNER_TOKEN` 값을 입력한 뒤 **Find projects**를 누릅니다. 접근 가능한 프로젝트가 하나면 ID가 자동으로 입력됩니다. 여러 개면 목록에서 고르고, 목록을 불러올 수 없다면 서버 시작 로그의 프로젝트 ID를 직접 입력합니다. **Connect**를 누르면 Setup 또는 작업 화면으로 넘어갑니다.
 
-이 예시는 서버를 다시 시작하면 데이터가 사라집니다. Runner 연결만으로 Worker 역할이 생성되거나 저장소 쓰기가 켜지지는 않습니다. 현재 설정 안내는 [배포 문서](deploy/README.md)와 [서버 설정](docs/design/07-stack.md)을 참고하세요. COW-70 병합 이후에는 [환경 설정 문서](docs/design/09-environment.md)에서 전체 변수 목록을 확인할 수 있습니다.
+이 예시는 서버를 다시 시작하면 데이터가 사라집니다. Runner 연결만으로 Worker 역할이 생성되거나 저장소 쓰기가 켜지지는 않습니다. 나머지 환경 변수는 [환경 변수 표](docs/design/09-environment.md)를 참고하세요.
+
+## 운영 설정
+
+- [환경 변수 표](docs/design/09-environment.md): 앱별 기본값·필수 여부,
+  Compose 덮어쓰기, 공급자 키와 수동 진단 설정.
+- [배포 안내](deploy/README.md): 서버·러너의 네트워크, 자격증명과 작업공간 구성.
+- [구독 플랜 안내](docs/design/08-model-adapters.md#구독-플랜-사용-시-주의):
+  공급자가 허용한 사용 방식인지 확인하고 약관 준수는 사용자가 책임집니다.
 
 ## 개발 흐름 검증
 
