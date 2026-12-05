@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta } from "../src/board.js";
+import { createHandlers } from "../src/tools/handlers.js";
+import { ToolRunner } from "../src/tools/runner.js";
 import { FakeRepo, fails, fakePullStatus, ok, openThread, setup } from "./helpers.js";
 
 const REPO = "acme/app";
@@ -726,4 +728,226 @@ it("rechecks after a managed link PATCH and restore but not after an unrelated l
   expect(identity).toHaveBeenCalledTimes(2);
   expect((await f.request(issue.id)).status).toBe(200);
   expect(identity).toHaveBeenCalledTimes(2);
+});
+
+it("limits link check evidence to the indexed project and PR event type", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  const checkedAt = f.clock.iso();
+  f.link(issue, 1, "closes", "open", checkedAt);
+  f.engine.log.transaction(() => {
+    for (let i = 0; i < 3_000; i += 1)
+      f.engine.log.append({ ...f.meta, type: "issue.updated", payload: { counter: i } });
+  });
+  const db = f.engine.database.sqlite;
+  const prepare = vi.spyOn(db, "prepare");
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [{ checkedAt, externalState: { checkedAt } }],
+  });
+  const queries = prepare.mock.calls.filter(([query]) => query.includes("event AS checked"));
+  expect(queries).toHaveLength(1);
+  const query = queries[0]?.[0];
+  if (!query) throw new Error("Missing check-evidence query.");
+  const plan = db
+    .prepare(`EXPLAIN QUERY PLAN ${query}`)
+    .all(...Array.from({ length: query.split("?").length - 1 }, () => issue.id));
+  expect(plan).toContainEqual(
+    expect.objectContaining({
+      detail: expect.stringMatching(
+        /SEARCH checked (?:EXISTS )?USING INDEX .*\(project_id=\? AND type=\?\)/,
+      ),
+    }),
+  );
+});
+
+it.each(["check-only", "state", "head"] as const)(
+  "commits an older relation edit only when refresh is %s evidence",
+  async (mode) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    f.link(issue, 1, "closes");
+    const hold = deferred<ReturnType<typeof f.merged>>();
+    const full = vi.spyOn(f.host, "pullRequestStatus").mockImplementationOnce(() => hold.promise);
+    const newer = fakePullStatus(REPO, 1, {
+      headRef: issue.branch ?? "unpaired",
+      state: mode === "state" ? "closed" : "open",
+      headSha: (mode === "head" ? "b" : "a").repeat(40),
+    });
+    vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(newer);
+    const args = { repo: REPO, pr: 1, issueId: issue.id, relation: "contributes" };
+    const edit =
+      mode === "check-only"
+        ? ok(f, call, "pr_link_issue", args)
+        : fails(f, call, "pr_link_issue", args);
+    await vi.waitFor(() => expect(full).toHaveBeenCalledOnce());
+    expect((await f.request(issue.id)).status).toBe(200);
+    hold.resolve(fakePullStatus(REPO, 1, { state: "open", headSha: "a".repeat(40) }));
+    if (mode === "check-only")
+      expect(await edit).toMatchObject({
+        relation: "contributes",
+        state: "open",
+        headSha: "a".repeat(40),
+      });
+    else expect(await edit).toMatchObject({ code: "conflict" });
+    expect(managed(f, issue.id, 1)).toMatchObject({
+      relation: mode === "check-only" ? "contributes" : "closes",
+      externalState: { checkedAt: f.clock.iso(), state: newer.state, headSha: newer.headSha },
+    });
+  },
+);
+
+it.each(["contributes", "closes"] as const)(
+  "advances a paired sibling status basis only when %s caused the Review transition",
+  async (relation) => {
+    const f = fixture();
+    const issue = f.makeIssue();
+    f.link(issue, 1, relation, "closed");
+    f.link(issue, 2, "closes");
+    const before = f.board.issueStatusRevision(issue);
+    vi.spyOn(f.host, "pullRequestIdentity").mockImplementation(async (_repo, pr) =>
+      fakePullStatus(REPO, pr, { headRef: issue.branch ?? "unpaired" }),
+    );
+    expect((await f.request(issue.id)).status).toBe(200);
+    const reviewed = f.board.getIssue(issue.id);
+    if (!reviewed) throw new Error("Missing fixture issue.");
+    expect(f.board.getStatus(f.projectId, reviewed.statusId)?.type).toBe("review");
+    const after = f.board.issueStatusRevision(reviewed);
+    expect(after).not.toBe(before);
+    expect(f.board.pullLink(issue.id, REPO, 2)?.statusBasis).toBe(
+      relation === "closes" ? after : before,
+    );
+  },
+);
+
+it("rejects an older relation edit after a check-only refresh and a newer relation edit", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "closes");
+  const older = deferred<ReturnType<typeof f.merged>>();
+  const same = fakePullStatus(REPO, 1, {
+    headRef: issue.branch ?? "unpaired",
+    state: "open",
+    headSha: "a".repeat(40),
+  });
+  const full = vi
+    .spyOn(f.host, "pullRequestStatus")
+    .mockImplementationOnce(() => older.promise)
+    .mockResolvedValueOnce(same);
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(same);
+  const args = { repo: REPO, pr: 1, issueId: issue.id };
+  // Use independent queues over the same engine state to exercise the
+  // overlapping storage fences rather than deadlocking the normal agent queue.
+  const concurrent = new ToolRunner(
+    f.engine.log,
+    f.board,
+    createHandlers({
+      log: f.engine.log,
+      board: f.board,
+      messages: f.engine.messages,
+      assignments: f.engine.assignments,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      modelAvailable: (name) => f.engine.connector.isAvailable(name),
+      workers: f.workers,
+      repo: f.host,
+    }),
+  );
+  const pending = fails(f, call, "pr_link_issue", { ...args, relation: "closes" });
+  try {
+    await vi.waitFor(() => expect(full).toHaveBeenCalledOnce());
+    expect((await f.request(issue.id)).status).toBe(200);
+    expect(
+      await concurrent.run(
+        call,
+        "pr_link_issue",
+        { ...args, relation: "contributes" },
+        "newer_link",
+      ),
+    ).toMatchObject({ ok: true });
+  } finally {
+    older.resolve(same);
+  }
+  expect(await pending).toMatchObject({ code: "conflict" });
+  expect(managed(f, issue.id, 1)).toMatchObject({
+    relation: "contributes",
+    externalState: { checkedAt: f.clock.iso(), state: "open", headSha: "a".repeat(40) },
+  });
+});
+
+it.each(["state", "head"] as const)(
+  "returns a retryable conflict when a state-changing link edit disagrees with refreshed %s",
+  async (difference) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    f.link(issue, 1, "contributes");
+    const older = deferred<ReturnType<typeof f.merged>>();
+    const same = fakePullStatus(REPO, 1, {
+      headRef: issue.branch ?? "unpaired",
+      state: "open",
+      headSha: "a".repeat(40),
+    });
+    const full = vi.spyOn(f.host, "pullRequestStatus").mockImplementationOnce(() => older.promise);
+    vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(same);
+    const pending = fails(f, call, "pr_link_issue", {
+      repo: REPO,
+      pr: 1,
+      issueId: issue.id,
+      relation: "closes",
+    });
+    await vi.waitFor(() => expect(full).toHaveBeenCalledOnce());
+    expect((await f.request(issue.id)).status).toBe(200);
+    older.resolve(
+      difference === "state" ? { ...same, state: "merged" } : { ...same, headSha: "b".repeat(40) },
+    );
+    expect(await pending).toMatchObject({ code: "conflict", retryable: true });
+    expect(managed(f, issue.id, 1)).toMatchObject({
+      relation: "contributes",
+      externalState: { checkedAt: f.clock.iso(), state: "open", headSha: "a".repeat(40) },
+    });
+  },
+);
+
+it("records and exposes only the paired PR completion refusal after a contributor moved the issue", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  f.link(issue, 1, "contributes", "closed");
+  f.link(issue, 2, "closes");
+  const host = vi
+    .spyOn(f.host, "pullRequestIdentity")
+    .mockImplementation(async (_repo, pr) =>
+      fakePullStatus(REPO, pr, { headRef: issue.branch ?? "unpaired" }),
+    );
+  expect((await f.request(issue.id)).status).toBe(200);
+  const reviewStatus = f.board.getIssue(issue.id)?.statusId;
+  expect(f.board.getStatus(f.projectId, reviewStatus ?? "")?.type).toBe("review");
+  f.clock.advance(60_000);
+  host.mockImplementation(async (_repo, pr) => f.merged(issue, pr));
+  expect((await f.request(issue.id)).status).toBe(200);
+  expect(f.board.getIssue(issue.id)?.statusId).toBe(reviewStatus);
+  const contributor = managed(f, issue.id, 1);
+  const closer = managed(f, issue.id, 2);
+  const { links } = (await (await f.view(issue.id)).json()) as {
+    links: { id: string; completionBlocked?: string }[];
+  };
+  expect(links.find(({ id }) => id === contributor.id)).not.toHaveProperty("completionBlocked");
+  expect(links.find(({ id }) => id === closer.id)?.completionBlocked).toBe("issue_status_changed");
+  f.clock.advance(60_000);
+  expect((await f.request(issue.id)).status).toBe(200);
+  const review = f.board.getIssue(issue.id);
+  if (!review) throw new Error("Missing issue.");
+  const receipts = f.engine.log.list({
+    projectId: f.projectId,
+    types: ["link.completion_blocked"],
+  });
+  expect(receipts.map(({ line }) => line.payload)).toEqual([
+    {
+      issueId: issue.id,
+      linkId: closer.id,
+      statusRevision: f.board.issueStatusRevision(review),
+      reason: "issue_status_changed",
+    },
+  ]);
 });
