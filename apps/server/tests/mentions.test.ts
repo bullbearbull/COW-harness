@@ -2268,24 +2268,76 @@ describe("board posts and Worker mentions", () => {
     expect(s.board.getIssue(result.issue.id)).toMatchObject({ statusId: started?.id });
   });
 
-  it("uses the configured directive length limit before invoking a role", async () => {
-    const s = fixture();
-    s.engine.addWorker(
-      testRole("search", {
-        limits: { maxRunMinutes: 10, maxSteps: 10, maxConcurrent: 1, maxDirectiveChars: 8 },
-      }),
-    );
-    const issue = s.issue();
-    const result = await json(
-      s.request(`/issues/${issue.id}/comments`, "POST", { body: "@search review a longer task" }),
-      201,
-    );
-    expect(result.mentionDispatches).toMatchObject([
-      { status: "denied", error: { code: "limit" } },
-    ]);
-    expect(s.board.listSessions(issue.id)).toEqual([]);
-    expect(s.workers.started).toEqual([]);
-  });
+  it.each(["mention", "delegate", "worker_call"] as const)(
+    "enforces the exact role directive length boundary for %s without leaking rejected text",
+    async (source) => {
+      const s = fixture();
+      const worker = s.engine.addWorker(
+        testRole("search", {
+          limits: { maxRunMinutes: 10, maxSteps: 10, maxConcurrent: 3, maxDirectiveChars: 8 },
+        }),
+      );
+      const { thread, call } = await openThread(s);
+      const tooLong =
+        source === "mention" ? "@search private fixture body" : "private fixture body";
+      const error = {
+        code: "limit",
+        message:
+          source === "mention"
+            ? "The Worker call exceeds a configured limit."
+            : "The directive exceeds the role's configured length limit.",
+      };
+      const requestStart = async (directive: string, tooLong: boolean) => {
+        if (source === "delegate") {
+          const result = await json(
+            s.request(s.issues, "POST", {
+              title: "Delegated issue",
+              description: directive,
+              delegateId: worker.id,
+            }),
+            tooLong ? 429 : 201,
+          );
+          return tooLong ? result.error : result.dispatch;
+        }
+        const issue = s.issue({ threadId: thread.id });
+        if (source === "worker_call") {
+          const input = {
+            issueId: issue.id,
+            role: "search",
+            directive,
+            reason: "Verify the configured length limit.",
+          };
+          if (!tooLong) return ok(s, call, "worker_call", input);
+          const denial = await fails(s, call, "worker_call", input);
+          expect(s.board.listSessions(issue.id)).toEqual([]);
+          return denial;
+        }
+        const result = await json(
+          s.request(`/issues/${issue.id}/comments`, "POST", { body: directive }),
+          201,
+        );
+        const seen = result.mentionDispatches[0];
+        if (!tooLong) return seen;
+        expect(seen).toMatchObject({ status: "denied" });
+        expect(s.board.listSessions(issue.id)).toEqual([]);
+        return seen.error;
+      };
+
+      const denial = await requestStart(tooLong, true);
+      expect(denial).toMatchObject(error);
+      expect(JSON.stringify(denial)).not.toContain("private fixture body");
+      expect(s.workers.started).toEqual([]);
+      expect(s.workers.prompted).toEqual([]);
+
+      const atLimit = source === "mention" ? "@search!" : "12345678";
+      const belowLimit = source === "mention" ? "@search" : "1234567";
+      for (const directive of [atLimit, belowLimit]) {
+        const accepted = await requestStart(directive, false);
+        expect(accepted).toMatchObject({ sessionId: expect.any(String) });
+      }
+      expect(s.workers.started.map(({ directive }) => directive)).toEqual([atLimit, belowLimit]);
+    },
+  );
 
   it.each(["complete", "awaitingInput", "error", "canceled"] as const)(
     "only a first response advances a pending session to Started (%s)",

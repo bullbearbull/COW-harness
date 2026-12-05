@@ -19,6 +19,7 @@ import {
 import type { ModelRun } from "../src/models/connector.js";
 import { openPublicationPull } from "../src/repositories/publication.js";
 import { ToolFailure } from "../src/tools/errors.js";
+import { checkOutbound } from "../src/tools/outbound.js";
 import { canonicalJson } from "../src/tools/runner.js";
 import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-dispatch.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
@@ -2245,6 +2246,72 @@ describe("repository tools", () => {
       outsidePaths: ["private/file.ts"],
       headSha: CLEAN,
     });
+  });
+
+  it("reports branch and commit name coverage consistent with the outbound policy audit", async () => {
+    const f = await publicationFixture();
+    const entries = [
+      { kind: "branch_name", text: BRANCH },
+      { kind: "commit_message", text: "Implement requested change." },
+      { kind: "commit_message", text: "Implement for Jane Roe." },
+    ] as const;
+    vi.spyOn(f.repo, "compareBranches").mockResolvedValue({
+      baseSha: BASE,
+      headSha: CLEAN,
+      mergeBaseSha: BASE,
+      aheadBy: 2,
+      behindBy: 0,
+      files: [{ status: "modified", path: "src/file.ts" }],
+      commits: [
+        { sha: OTHER, message: entries[1].text },
+        { sha: CLEAN, message: entries[2].text },
+      ],
+      commitsTruncated: false,
+      filesTruncated: false,
+    });
+    const result = await ok(f, f.call, "repo_branch_verify", {
+      repo: REPO,
+      branch: BRANCH,
+      base: "main",
+      allowedPaths: ["src/**"],
+    });
+    expect(result).toMatchObject({
+      verified: false,
+      outsidePaths: [],
+      boundary: {
+        ok: false,
+        checks: [
+          { nameCoverage: "list", ok: true, nameCheck: "listed", findings: [] },
+          { nameCoverage: "list", ok: true, nameCheck: "listed", findings: [] },
+          {
+            nameCoverage: "list",
+            ok: false,
+            nameCheck: "listed",
+            findings: [{ category: "person_name", line: 1 }],
+          },
+        ],
+      },
+    });
+
+    const { board, log } = f.engine;
+    const project = board.getProject(f.projectId);
+    if (project === undefined) throw new Error("Missing fixture project.");
+    const prior = log.list({ types: ["policy.boundary_checked"] }).length;
+    for (const [index, { kind, text }] of entries.entries()) {
+      const outbound = () => checkOutbound(board, log, project, text, kind, boardMeta(f));
+      if (index === 2) expect(outbound).toThrow(ToolFailure);
+      else expect(outbound).not.toThrow();
+    }
+    expect(
+      log
+        .list({ types: ["policy.boundary_checked"] })
+        .slice(prior)
+        .map(({ line }) => line.payload),
+    ).toEqual([
+      { kind: "branch_name", ok: true, nameCoverage: "list" },
+      { kind: "commit_message", ok: true, nameCoverage: "list" },
+      { kind: "commit_message", ok: false, nameCoverage: "list" },
+    ]);
   });
 
   it("links a PR inside the board and handles a later merge", async () => {
