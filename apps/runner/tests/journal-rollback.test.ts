@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -94,5 +94,32 @@ it.runIf(process.platform === "linux")(
       expect(await readFile(handoff, "utf8")).toBe(value);
       expect(await readFile(journalPath, "utf8")).toBe(journal);
     }
+    await writeFile(handoff, receipt, { mode: 0o600 });
+    const inspect = () => spawnSync(process.execPath, [script, root], { encoding: "utf8" });
+    const guidance = (code: string) => {
+      const result = inspect();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(code);
+      expect(result.stderr).not.toContain("Complete recovery by starting");
+      expect(result.stderr).not.toContain(root);
+      expect(result.stderr).not.toContain("coverage-recovery.handoff");
+    };
+    await chmod(dir, 0o755);
+    guidance("recovery_storage_check_required");
+    await chmod(dir, 0o700);
+
+    const bundle = path.join(root, ".runner-bundle-v2-Abc123");
+    await mkdir(bundle);
+    await writeFile(path.join(bundle, "unpack-quarantine-untracked"), "");
+    expect(inspect().stderr).toContain("unconsumed_handoff");
+    await writeFile(path.join(bundle, "unpack-destination-untracked"), "");
+    guidance("recovery_bundle_cleanup_required");
+    await rm(handoff);
+    guidance("recovery_bundle_cleanup_required");
+    await rm(bundle, { recursive: true });
+    await mkdir(handoff);
+    guidance("recovery_receipt_not_regular");
+    expect((await stat(handoff)).isDirectory()).toBe(true);
+    expect(await readFile(journalPath, "utf8")).toBe(journal);
   },
 );

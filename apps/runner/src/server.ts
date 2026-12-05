@@ -748,6 +748,9 @@ export function createRunnerHandler({
     const logPath = known ? path : "(unknown route)";
     let status: number | undefined;
     try {
+      const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
+      const receivedToken = digest(authorization ?? "");
+      const full = timingSafeEqual(receivedToken, expectedToken);
       if (path === "/v1/health" && req.method === "GET") {
         send(res, 200, {
           ok: true,
@@ -755,13 +758,10 @@ export function createRunnerHandler({
           sessionOwnership: process.platform === "linux",
           ...(tracker.canConfirmRuntimeAbsence() ? { writeWorkspaces: true } : {}),
           readOnlyDetachedHead: true,
-          processJournal: tracker.journalHealth(),
+          processJournal: tracker.journalHealth(full && authorization !== undefined),
         });
         return;
       }
-      const authorization = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
-      const receivedToken = digest(authorization ?? "");
-      const full = timingSafeEqual(receivedToken, expectedToken);
       const read = readDigest !== undefined && timingSafeEqual(receivedToken, readDigest);
       if ((!full && !read) || !authorization) {
         status = 401;

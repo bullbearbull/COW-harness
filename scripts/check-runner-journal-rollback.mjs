@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const MAX_BYTES = 4 * 1024 * 1024;
@@ -65,29 +65,77 @@ async function validReceipt(receipt, journal) {
 }
 
 async function safeDirectory(directory) {
-  if (!(await lstat(directory)).isDirectory()) throw new Error("Invalid journal directory.");
+  const info = await lstat(directory);
+  if (!info.isDirectory()) throw new Error("Invalid journal directory.");
+  return info;
+}
+
+// Stopped-runner counterpart of canRecoverBundleCoverage with uncertain
+// coverage. Do not follow links or attempt to reconcile storage here.
+async function requireBundleStorageClear(root) {
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (/^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(entry.name))
+      throw new Error("recovery_bundle_cleanup_required");
+    if (!/^\.runner-bundle-v2-[A-Za-z0-9]{6}$/u.test(entry.name)) continue;
+    const dir = join(root, entry.name);
+    const clear = await (async () => {
+      if (!(await lstat(dir)).isDirectory()) return false;
+      return (await readdir(dir)).every(
+        (name) =>
+          !name.startsWith("unpack-") ||
+          /^unpack-quarantine-(?:untracked|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/u.test(
+            name,
+          ),
+      );
+    })().catch(() => false);
+    if (!clear) throw new Error("recovery_bundle_cleanup_required");
+  }
+}
+
+function isIncompleteEmptyJournal(evidence) {
+  if (evidence === undefined) return false;
+  let journal;
+  try {
+    journal = JSON.parse(evidence.bytes.toString("utf8"));
+  } catch {
+    return false;
+  }
+  return (
+    journal?.version === 1 &&
+    typeof journal.boot === "string" &&
+    typeof journal.namespace === "string" &&
+    journal.incompleteCoverage === true &&
+    Array.isArray(journal.entries) &&
+    journal.entries.length === 0 &&
+    (journal.intents === undefined ||
+      (Array.isArray(journal.intents) && journal.intents.length === 0))
+  );
 }
 
 async function canRollBack(root) {
   await safeDirectory(root);
   const directory = join(root, ".runner-processes");
+  let directoryInfo;
   try {
-    await safeDirectory(directory);
+    directoryInfo = await safeDirectory(directory);
   } catch (error) {
     if (error.code === "ENOENT") return true;
     throw error;
   }
-  try {
-    await lstat(join(directory, "coverage-recovery.pending"));
-    return false;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
+  if ((directoryInfo.mode & 0o777) !== 0o700) throw new Error("recovery_storage_check_required");
   const receiptPath = join(directory, "coverage-recovery.handoff");
   let receiptExists = false;
   try {
-    await lstat(receiptPath);
+    const entry = await lstat(receiptPath);
+    if (!entry.isFile()) throw new Error("recovery_receipt_not_regular");
     receiptExists = true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  try {
+    await lstat(join(directory, "coverage-recovery.pending"));
+    return false;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
@@ -102,23 +150,19 @@ async function canRollBack(root) {
       if (["EACCES", "EPERM", "EIO", "EROFS"].includes(error.code))
         throw new Error("recovery_storage_check_required");
     }
+    if (valid && journalEvidence.stat.uid !== BigInt(directoryInfo.uid))
+      throw new Error("recovery_storage_check_required");
+    if (valid || isIncompleteEmptyJournal(journalEvidence)) await requireBundleStorageClear(root);
     // Stale or malformed receipt data never suggests a normal restart alone.
     throw new Error(valid ? "unconsumed_handoff" : "offline_recovery_required");
   }
   journalEvidence = await readEvidence(join(directory, "tracked.json"), MAX_BYTES);
   if (journalEvidence === undefined) return true;
   const journal = JSON.parse(journalEvidence.bytes.toString("utf8"));
-  if (
-    journal?.version === 1 &&
-    typeof journal.boot === "string" &&
-    typeof journal.namespace === "string" &&
-    journal.incompleteCoverage === true &&
-    Array.isArray(journal.entries) &&
-    journal.entries.length === 0 &&
-    (journal.intents === undefined ||
-      (Array.isArray(journal.intents) && journal.intents.length === 0))
-  )
+  if (isIncompleteEmptyJournal(journalEvidence)) {
+    await requireBundleStorageClear(root);
     throw new Error("offline_recovery_required");
+  }
   if (
     journal?.version !== 1 ||
     typeof journal.boot !== "string" ||
@@ -178,6 +222,14 @@ try {
   if (error.message === "offline_recovery_required")
     console.error(
       "offline_recovery_required: Repeat the documented offline runner recovery, then start the current runner normally (with init).",
+    );
+  if (error.message === "recovery_receipt_not_regular")
+    console.error(
+      "recovery_receipt_not_regular: The recovery receipt path contains a non-regular entry. Inspect it offline before recovery.",
+    );
+  if (error.message === "recovery_bundle_cleanup_required")
+    console.error(
+      "recovery_bundle_cleanup_required: Reconcile unresolved bundle storage offline before recovering process coverage.",
     );
   if (error.message === "recovery_storage_check_required")
     console.error(

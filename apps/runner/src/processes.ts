@@ -680,8 +680,8 @@ export class ProcessTracker {
     return this.restored && this.journal?.canConfirmRuntimeAbsence() === true;
   }
 
-  journalHealth() {
-    return this.journal?.health();
+  journalHealth(includeRecovery = false) {
+    return this.journal?.health(includeRecovery);
   }
 
   /** Keep an unverified unpacker behind the same no-signal fence as a failed command start. */

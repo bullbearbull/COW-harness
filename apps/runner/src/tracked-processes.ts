@@ -52,12 +52,20 @@ const HANDOFF_LIMIT = 4 * 1024;
 const sha256 = (contents: Buffer) => createHash("sha256").update(contents).digest("hex");
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
 const RECOVERY_GUIDANCE = {
+  recovery_startup_retry:
+    "Retry normal startup of the current runner with init; the recovery receipt was not claimed.",
+  recovery_receipt_not_regular:
+    "The recovery receipt path contains a non-regular entry. Inspect it offline before recovery.",
+  recovery_bundle_cleanup_required:
+    "Reconcile unresolved bundle storage offline before recovering process coverage.",
   offline_recovery_required:
     "Repeat the documented offline runner recovery, then start the current runner normally with init.",
   recovery_storage_check_required:
     "Resolve process journal storage errors first, then repeat the documented offline recovery if the receipt is gone.",
 } as const;
 type RecoveryGuidance = keyof typeof RECOVERY_GUIDANCE;
+const isRecoveryStorageError = (code: string | undefined) =>
+  code !== undefined && ["EACCES", "EPERM", "EIO", "EROFS"].includes(code);
 
 function validEntry(value: unknown): value is TrackedProcess {
   if (value === null || typeof value !== "object") return false;
@@ -106,10 +114,10 @@ export class TrackedProcessJournal {
     this.warn(`Roll-forward recovery (${code}): ${RECOVERY_GUIDANCE[code]}`);
   }
 
-  health() {
+  health(includeRecovery = true) {
     const write = this.writeFailed ? "failed" : this.pendingWrites > 0 ? "pending" : "idle";
     const cleanup = this.startupCleanup;
-    const recovery = this.recoveryGuidance;
+    const recovery = includeRecovery ? this.recoveryGuidance : undefined;
     return write === "idle" && cleanup === "idle" && recovery === undefined
       ? undefined
       : { write, cleanup, ...(recovery === undefined ? {} : { recovery }) };
@@ -530,17 +538,48 @@ export class TrackedProcessJournal {
     }
   }
 
+  private async requireRegularReceipt() {
+    const receipt = await lstat(this.recoveryHandoff).catch((error: unknown) => {
+      if (errorCode(error) === "ENOENT") return undefined;
+      throw error;
+    });
+    if (receipt !== undefined && !receipt.isFile())
+      throw new RunnerError(
+        "conflict",
+        `recovery_receipt_not_regular: ${RECOVERY_GUIDANCE.recovery_receipt_not_regular}`,
+      );
+    return receipt !== undefined;
+  }
+
   /** Only the next normal, initialized runner may bind a verified empty journal. */
   async consumeRecoveryHandoff() {
     if (this.canConfirmRuntimeAbsence() || this.recoveryBlocked) return;
     let claimed = false;
     let storagePhase = false;
+    let storageError = false;
+    let bundleBlocked = false;
+    let nonRegularReceipt = false;
+    const checkBundleStorage = async () => {
+      bundleBlocked = !(await canRecoverBundleCoverage(this.root, true));
+      if (bundleBlocked) throw new Error("Unresolved bundle storage.");
+    };
     try {
       // Ordinary unverified startup with no handoff is not a failed write.
-      await lstat(this.recoveryHandoff);
+      const receiptExists = await this.requireRegularReceipt().catch((error: unknown) => {
+        nonRegularReceipt = error instanceof RunnerError && error.error.code === "conflict";
+        throw error;
+      });
+      if (!receiptExists) {
+        if (this.incompleteEmptyJournal) {
+          await checkBundleStorage();
+          this.adviseRecovery("offline_recovery_required");
+        }
+        return;
+      }
       await this.write(async (deadline) => {
         await this.checkedHandoffDirectory();
         await this.requireRecoveryMarkerAbsent();
+        if (this.incompleteEmptyJournal) await checkBundleStorage();
         const { bytes } = await this.readCoverageFile(this.recoveryHandoff, HANDOFF_LIMIT);
         const record: unknown = JSON.parse(bytes.toString("utf8"));
         if (record === null || typeof record !== "object") throw new Error("Invalid handoff.");
@@ -571,15 +610,20 @@ export class TrackedProcessJournal {
         // the exact bytes, identity, boot and namespace just like current receipts.
         const legacyJournal = JSON.stringify({ version: 1, boot, namespace, entries: [] });
         const verifyJournal = async () => {
-          await this.requireRecoveryMarkerAbsent();
-          const journal = await this.readCoverageFile(this.file, this.limit);
-          if (
-            journal.identity !== identity ||
-            sha256(journal.bytes) !== hash ||
-            ![offlineJournal, legacyJournal].includes(journal.bytes.toString("utf8")) ||
-            !(await canRecoverBundleCoverage(this.root, true))
-          )
-            throw new Error("Stale or unsafe handoff.");
+          try {
+            await this.requireRecoveryMarkerAbsent();
+            const journal = await this.readCoverageFile(this.file, this.limit);
+            if (
+              journal.identity !== identity ||
+              sha256(journal.bytes) !== hash ||
+              ![offlineJournal, legacyJournal].includes(journal.bytes.toString("utf8"))
+            )
+              throw new Error("Stale or unsafe handoff.");
+            await checkBundleStorage();
+          } catch (error) {
+            storageError = isRecoveryStorageError(errorCode(error));
+            throw error;
+          }
         };
         await verifyJournal();
         deadline.check();
@@ -600,12 +644,18 @@ export class TrackedProcessJournal {
     } catch (error) {
       this.restoredCoverage = false;
       const code = errorCode(error);
-      if (
+      if (nonRegularReceipt) {
+        this.adviseRecovery("recovery_receipt_not_regular");
+      } else if (
+        storageError ||
         (storagePhase && code !== "ENOENT") ||
-        (this.incompleteEmptyJournal &&
-          ["EACCES", "EPERM", "EIO", "EROFS"].some((storageCode) => storageCode === code))
+        (this.incompleteEmptyJournal && isRecoveryStorageError(code))
       ) {
         this.adviseRecovery("recovery_storage_check_required");
+      } else if (bundleBlocked) {
+        this.adviseRecovery("recovery_bundle_cleanup_required");
+      } else if (!claimed && error instanceof RunnerError && error.error.code === "timeout") {
+        this.adviseRecovery("recovery_startup_retry");
       } else if (claimed || this.incompleteEmptyJournal) {
         this.adviseRecovery("offline_recovery_required");
       } else if (code !== "ENOENT") {
@@ -641,6 +691,7 @@ export class TrackedProcessJournal {
     try {
       await this.checkDirectory(true);
       await this.checkedHandoffDirectory();
+      await this.requireRegularReceipt();
       await this.persistRecoveryMarker();
       if (!(await verifyEmptyNamespace()))
         throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
