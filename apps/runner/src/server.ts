@@ -6,8 +6,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
 import {
   BUNDLE_TYPE,
+  CHECKPOINT_BUNDLE,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
+  importWorkspaceCheckpoint,
+  PREPARE_BUNDLE,
+  prepareWorkspaceBundle,
   privateBundle,
   receiveBundle,
   tidyBundles,
@@ -73,7 +77,10 @@ const readTools = new Set<RunnerTool>([
 
 const paths = new Set([
   "/v1/health",
+  "/v1/workspaces/write-ready",
+  CHECKPOINT_BUNDLE,
   IMPORT_BUNDLE,
+  PREPARE_BUNDLE,
   EXPORT_BUNDLE,
   "/v1/repos/ensure",
   GUARDED_PREPARE,
@@ -270,6 +277,12 @@ export function createRunnerHandler({
     const session = sessionId(data.sessionId);
     const input = fields(data.input);
     const expected = optionalString(data.expectedDetachedHead);
+    const generation = optionalString(data.generation);
+    const requireOwner = async () => {
+      if (generation === undefined) return;
+      validateGeneration(generation);
+      await workspaces.requireBundleOwner(issueId, generation, session);
+    };
     if (expected !== undefined) {
       validateSha(expected);
       if (!readTools.has(tool)) {
@@ -283,6 +296,7 @@ export function createRunnerHandler({
       const { completion } = await queue(issueId, async () => {
         checkAdmission();
         requireNotRemoving(issueId);
+        await requireOwner();
         const worktree = await workspaces.requireWorktree(
           issueId,
           "The workspace is not prepared.",
@@ -380,6 +394,7 @@ export function createRunnerHandler({
       queue(issueId, async () => {
         checkAdmission();
         checkTime?.();
+        await requireOwner();
         if (expected !== undefined) {
           if (runningChildren.has(issueId)) {
             throw new RunnerError("conflict", "A workspace command is still running.");
@@ -435,10 +450,25 @@ export function createRunnerHandler({
       case PREPARATION_STATUS:
       case TERMINATION_STATUS: {
         const session = sessionId(data.sessionId);
-        const generation = requiredString(data.generation);
-        validateGeneration(generation);
-        const scope = { issueId, sessionId: session, generation };
+        const generation = optionalString(data.generation);
+        if (generation !== undefined) validateGeneration(generation);
         return queue(issueId, async () => {
+          if (path === TERMINATION_STATUS && generation === undefined) {
+            if (pendingUploads.has(issueId)) return { state: "unknown" };
+            // Absence of a directory is not process termination evidence.
+            // A session-scoped process check is still required.
+            const current = await workspaces
+              .statusWithGeneration(issueId)
+              .catch((error: unknown) => {
+                if (error instanceof RunnerError && error.error.code === "not_found")
+                  return undefined;
+                throw error;
+              });
+            if (current?.sessionId === session) return { state: "unknown" };
+            return { state: await tracker.terminationState(session, work, undefined) };
+          }
+          if (generation === undefined) return invalid();
+          const scope = { issueId, sessionId: session, generation };
           if (path === PREPARATION_STATUS) {
             return { state: await workspaces.preparationState(scope) };
           }
@@ -448,7 +478,14 @@ export function createRunnerHandler({
             return { state: await tracker.terminationState(session, work, generation) };
           }
           requireNotRemoving(issueId);
-          if (await workspaces.recoverRemovedPreparation(scope)) return {};
+          if (
+            (await workspaces.preparationState(scope)) === "present" &&
+            (await workspaces.isPreparationDirectoryAbsent(issueId))
+          ) {
+            if ((await tracker.terminationState(session, work, generation)) !== "gone")
+              throw new RunnerError("conflict", "The preparation's commands may still be running.");
+            if (await workspaces.recoverRemovedPreparation(scope)) return {};
+          }
           // Validate before touching commands, directories or journal state.
           await workspaces.requirePreparationOwner(scope);
           if ((await tracker.terminationState(session, work, generation)) !== "gone") {
@@ -464,6 +501,14 @@ export function createRunnerHandler({
       case "/v1/workspaces/discard":
         return queue(issueId, async () => {
           await tracker.requireReconciledWorkspace(work);
+          if (data.generation !== undefined) {
+            const session = sessionId(data.sessionId);
+            const generation = requiredString(data.generation);
+            validateGeneration(generation);
+            await workspaces.requireBundleOwner(issueId, generation, session);
+            if ((await tracker.terminationState(session, work, generation)) !== "gone")
+              throw new RunnerError("conflict", "The preparation's commands may still be running.");
+          }
           return { paths: await workspaces.discardChanges(issueId) };
         });
       case "/v1/workspaces/reset": {
@@ -524,7 +569,14 @@ export function createRunnerHandler({
       }
       case "/v1/sessions/stop": {
         const session = sessionId(data.sessionId);
-        return queue(issueId, () => tracker.stopAll(session, work));
+        return queue(issueId, async () => {
+          if (data.generation !== undefined) {
+            const generation = requiredString(data.generation);
+            validateGeneration(generation);
+            await workspaces.requirePreparationOwner({ issueId, sessionId: session, generation });
+          }
+          return tracker.stopAll(session, work);
+        });
       }
       default:
         throw new RunnerError("not_found", "The route does not exist.");
@@ -546,6 +598,7 @@ export function createRunnerHandler({
           ok: true,
           workspaceGenerations: true,
           sessionOwnership: process.platform === "linux",
+          ...(tracker.canConfirmRuntimeAbsence() ? { writeWorkspaces: true } : {}),
           readOnlyDetachedHead: true,
           processJournal: tracker.journalHealth(),
         });
@@ -567,6 +620,87 @@ export function createRunnerHandler({
       }
       if (!full && (tool === undefined || !readTools.has(tool))) {
         throw new RunnerError("forbidden", "The runner read token only permits guarded reads.");
+      }
+      if (path === "/v1/workspaces/write-ready") {
+        if (!full)
+          throw new RunnerError(
+            "forbidden",
+            "The runner token does not allow write readiness checks.",
+          );
+        await readBody(req);
+        send(res, 200, { ready: tracker.canConfirmRuntimeAbsence() });
+        return;
+      }
+      if (path === PREPARE_BUNDLE || path === CHECKPOINT_BUNDLE) {
+        if (!full)
+          throw new RunnerError("forbidden", "The runner token does not allow preparation.");
+        const issueId = requiredString(req.headers["cow-issue"]);
+        const session = sessionId(req.headers["cow-session"]);
+        const head = requiredString(req.headers["cow-head"]);
+        const checkpoint = path === CHECKPOINT_BUNDLE;
+        const generation = checkpoint ? requiredString(req.headers["cow-generation"]) : undefined;
+        const reference = checkpoint ? requiredString(req.headers["cow-checkpoint"]) : undefined;
+        let branch: string | undefined;
+        if (!checkpoint) {
+          try {
+            branch = decodeURIComponent(requiredString(req.headers["cow-branch"]));
+          } catch {
+            return invalid();
+          }
+        }
+        if (generation !== undefined) validateGeneration(generation);
+        const work = workspaces.worktreePath(issueId);
+        requireNotRemoving(issueId);
+        if (admittedBundles.import >= 2)
+          throw new RunnerError("limit", "The runner already has two Git bundle imports admitted.");
+        admittedBundles.import++;
+        const upload = { removalRequested: false };
+        const pending = pendingUploads.get(issueId) ?? new Set();
+        pending.add(upload);
+        pendingUploads.set(issueId, pending);
+        try {
+          await bundleStorageReady;
+          const result = await workspaces.withBundleStorage((root, git) =>
+            privateBundle(root, async (dir, file) => {
+              await receiveBundle(req, file);
+              return queue(issueId, async () => {
+                if (upload.removalRequested || !tracker.canConfirmRuntimeAbsence())
+                  throw new RunnerError(
+                    "conflict",
+                    "The runner cannot verify workspace process coverage.",
+                  );
+                requireNotRemoving(issueId);
+                if (runningChildren.has(issueId))
+                  throw new RunnerError("conflict", "A workspace command is still running.");
+                await tracker.requireIdleWorkspaceForCancellation(work);
+                if (generation !== undefined && reference !== undefined) {
+                  await importWorkspaceCheckpoint(
+                    workspaces,
+                    { issueId, sessionId: session, generation, head, reference },
+                    dir,
+                    file,
+                    git,
+                  );
+                  return {};
+                }
+                if (branch === undefined) return invalid();
+                return prepareWorkspaceBundle(
+                  workspaces,
+                  { issueId, sessionId: session, branch, head },
+                  dir,
+                  file,
+                  git,
+                );
+              });
+            }),
+          );
+          send(res, 200, result);
+        } finally {
+          pending.delete(upload);
+          if (pending.size === 0) pendingUploads.delete(issueId);
+          admittedBundles.import--;
+        }
+        return;
       }
       if (path === IMPORT_BUNDLE || path === EXPORT_BUNDLE) {
         const input =
@@ -643,7 +777,15 @@ export function createRunnerHandler({
               if (importing) await receiveBundle(req, file);
               return queue(target.issueId, async () => {
                 await requireReady();
-                return workspaceBundle(workspaces, target, dir, file, mode, git);
+                return workspaceBundle(
+                  workspaces,
+                  target,
+                  dir,
+                  file,
+                  mode,
+                  git,
+                  input.selfContained === true,
+                );
               });
             }),
           );

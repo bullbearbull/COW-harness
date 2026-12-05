@@ -1189,3 +1189,41 @@ it.runIf(process.platform === "linux")(
     expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
   },
 );
+
+it.runIf(process.platform === "linux")(
+  "requires operator approval and namespace evidence before recovering incomplete coverage, preserving the old journal",
+  async () => {
+    const { root } = await temp();
+    const directory = path.join(root, ".runner-processes");
+    const file = path.join(directory, "tracked.json");
+    await mkdir(directory, { mode: 0o700 });
+    const previous = JSON.stringify({ version: 1, boot: "old", namespace: "old", entries: [] });
+    await writeFile(file, previous, { mode: 0o600 });
+    const warn = vi.fn();
+    const journal = new TrackedProcessJournal(root, "new-boot", "new-namespace", warn);
+    await journal.restore(() => "gone");
+    const verify = vi.fn(async () => true);
+    expect(journal.canConfirmRuntimeAbsence()).toBe(false);
+    await expect(journal.recoverCoverage(false, verify)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(verify).not.toHaveBeenCalled();
+    verify.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await expect(journal.recoverCoverage(true, verify)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(journal.canConfirmRuntimeAbsence()).toBe(false);
+    expect(await readFile(file, "utf8")).toBe(previous);
+    await journal.recoverCoverage(true, verify);
+    expect(journal.canConfirmRuntimeAbsence()).toBe(true);
+    const archived = (await readdir(directory)).find((name) =>
+      name.startsWith("tracked.unreadable-"),
+    );
+    if (!archived) throw new Error("The original journal was not preserved.");
+    expect(await readFile(path.join(directory, archived), "utf8")).toBe(previous);
+    expect(await readdir(directory)).not.toContain("coverage-recovery.pending");
+    const restored = new TrackedProcessJournal(root, "new-boot", "new-namespace", warn);
+    await restored.restore(() => "gone");
+    expect(restored.canConfirmRuntimeAbsence()).toBe(true);
+  },
+);

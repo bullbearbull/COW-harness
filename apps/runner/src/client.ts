@@ -2,8 +2,10 @@ import {
   BUNDLE_LIMIT,
   BUNDLE_TYPE,
   type BundleTarget,
+  CHECKPOINT_BUNDLE,
   EXPORT_BUNDLE,
   IMPORT_BUNDLE,
+  PREPARE_BUNDLE,
 } from "./bundles.js";
 import type { CommandRule } from "./commands.js";
 import { RunnerError, type RunnerErrorCode } from "./errors.js";
@@ -81,11 +83,13 @@ export interface RunnerToolCall {
   allow?: CommandRule[];
   /** Require proof that a guarded read used this exact detached commit. */
   expectedDetachedHead?: string;
+  generation?: string;
 }
 
 export interface RunnerHealth {
   workspaceGenerations?: boolean;
   sessionOwnership?: boolean;
+  writeWorkspaces?: boolean;
   ok: true;
   readOnlyDetachedHead?: boolean;
 }
@@ -375,8 +379,52 @@ export class RunnerClient {
     );
   }
 
-  exportBundle(target: BundleTarget) {
+  exportBundle(target: BundleTarget & { selfContained?: true }) {
     return this.request<Buffer>(EXPORT_BUNDLE, "write", target, () => false, { download: true });
+  }
+
+  prepareBundle(
+    input: { issueId: string; sessionId: string; branch: string; head: string },
+    upload: Uint8Array,
+  ) {
+    if (upload.byteLength > BUNDLE_LIMIT)
+      throw new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+    return this.request<PreparedWorktree>(PREPARE_BUNDLE, "write", {}, preparedBody, {
+      upload,
+      headers: {
+        "cow-issue": input.issueId,
+        "cow-session": input.sessionId,
+        "cow-branch": encodeURIComponent(input.branch),
+        "cow-head": input.head,
+      },
+    });
+  }
+
+  importCheckpoint(
+    input: SessionGeneration & { head: string; reference: string },
+    upload: Uint8Array,
+  ) {
+    if (upload.byteLength > BUNDLE_LIMIT)
+      throw new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+    return this.request<Record<string, never>>(CHECKPOINT_BUNDLE, "write", {}, emptyBody, {
+      upload,
+      headers: {
+        "cow-issue": input.issueId,
+        "cow-session": input.sessionId,
+        "cow-generation": input.generation,
+        "cow-head": input.head,
+        "cow-checkpoint": input.reference,
+      },
+    });
+  }
+
+  writeHealth() {
+    return this.request<{ ready: boolean }>(
+      "/v1/workspaces/write-ready",
+      "read",
+      {},
+      (body) => record(body) && typeof body.ready === "boolean" && Object.keys(body).length === 1,
+    );
   }
 
   health() {
@@ -390,6 +438,7 @@ export class RunnerClient {
         (body.workspaceGenerations === undefined ||
           typeof body.workspaceGenerations === "boolean") &&
         (body.sessionOwnership === undefined || typeof body.sessionOwnership === "boolean") &&
+        (body.writeWorkspaces === undefined || typeof body.writeWorkspaces === "boolean") &&
         (body.readOnlyDetachedHead === undefined || typeof body.readOnlyDetachedHead === "boolean"),
     );
   }
@@ -436,7 +485,7 @@ export class RunnerClient {
     );
   }
 
-  terminationStatus(scope: SessionGeneration) {
+  terminationStatus(scope: Omit<SessionGeneration, "generation"> & { generation?: string }) {
     return this.request<{ state: IdentityState }>(
       TERMINATION_STATUS,
       "read",
@@ -447,11 +496,11 @@ export class RunnerClient {
     );
   }
 
-  discard(issueId: string) {
+  discard(issueId: string, ownership?: { sessionId: string; generation: string }) {
     return this.request<{ paths: string[] }>(
       "/v1/workspaces/discard",
       "write",
-      { issueId },
+      { issueId, ...ownership },
       (body) => record(body) && Array.isArray(body.paths) && body.paths.every(populated),
     );
   }
@@ -518,11 +567,11 @@ export class RunnerClient {
     return result;
   }
 
-  stopAll(sessionId: string, issueId: string) {
+  stopAll(sessionId: string, issueId: string, generation?: string) {
     return this.request<{ stopped: number }>(
       "/v1/sessions/stop",
       "write",
-      { sessionId, issueId },
+      { sessionId, issueId, generation },
       (body) =>
         record(body) &&
         typeof body.stopped === "number" &&
