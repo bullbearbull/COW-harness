@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 
-/** Run against the stopped upgraded database before restoring a pre-discard backup. */
+/** Run against the stopped upgraded database before restoring an older backup. */
 export function assertPreservedDiscardRollbackReady(databasePath: string): void {
   const db = new Database(databasePath, { readonly: true, fileMustExist: true });
   try {
@@ -20,6 +20,21 @@ export function assertPreservedDiscardRollbackReady(databasePath: string): void 
     if (pending !== undefined) {
       throw new Error("Preserved discard is unresolved. Retry or retire it before rollback.");
     }
+    const pendingReplacements = db
+      .prepare(
+        `SELECT 1 FROM decision
+         WHERE status = 'answered' AND executed_at IS NULL
+           AND json_extract(request, '$.action.type') = 'pr.merge'
+           AND json_extract(execution, '$.outcome') = 'no_effect'
+           AND json_extract(execution, '$.detail.reason') = 'replacement_review_pending'
+         LIMIT 1`,
+      )
+      .get();
+    if (pendingReplacements !== undefined) {
+      throw new Error(
+        "A replacement review is still pending. Resolve or retire it before rollback.",
+      );
+    }
   } finally {
     db.close();
   }
@@ -33,7 +48,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
     console.log("Preserved discard rollback preflight passed.");
   } catch {
     console.error(
-      "Preserved discard rollback preflight failed. Verify the upgraded DB and resolve or retire pending discards before rollback.",
+      "Rollback preflight failed. Verify the upgraded DB and resolve or retire pending discards and replacement reviews before rollback.",
     );
     process.exitCode = 1;
   }

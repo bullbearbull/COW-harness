@@ -22,6 +22,7 @@ import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
+import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
@@ -365,6 +366,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   registerBoardApi(app, engine);
+  registerInboxRoutes(app, engine);
   return app;
 }
 

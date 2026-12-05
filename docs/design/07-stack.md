@@ -32,7 +32,8 @@
 
 - 서버는 시작 시 러너 상태를 짧게 확인하되, 실패해도 API를 시작한다. `/api/health`에서 러너 시작 검사와 웹 제공 상태를 확인한다. 화면의 GET·HEAD 파일 제공 및 SPA 대체 경로는 `/api` 밖에서만 동작한다. 웹 빌드가 없거나 읽을 수 없으면 API만 제공한다.
 - Compose는 `COW_RUNNER_URL=http://runner:8788`과 양쪽에 같은 `COW_RUNNER_READ_TOKEN`을 쓴다. 전체 권한인 `COW_RUNNER_TOKEN`은 기본 구성에서 러너에만 제공한다. 이 평문 HTTP 연결은 격리된 내부 네트워크에서만 허용한다. `COW_REPO_HOST`에 GitHub 또는 읽기 전용 local-git를 선택할 수 있으며 앱별 기본값·필수 여부는 [환경 변수 표](09-environment.md), 배포 절차는 [배포 안내](../../deploy/README.md)에 적었다.
-- 읽기 Worker는 운영자가 사전에 준비한 깨끗한 detached worktree에서 저장소 호스트가 돌려준 정확한 커밋만 읽는다. 원격 clone/fetch/push나 bundle 교환은 러너 HTTP API에 없다. `COW_WORKER_WRITES`는 기본으로 꺼 두며, 값을 `1`로 설정해도 세션 단위 준비 취소·프로세스 확인·번들 기반 마무리를 제공하지 않는 러너에서는 쓰기를 거부한다. local-git는 발행하지 않는다.
+- **러너 API로 지금 되는 것:** 읽기 Worker는 운영자가 준비한 깨끗한 detached worktree에서 저장소 호스트가 지정한 정확한 커밋을 읽는다. 러너에는 Git 번들 반입(`/v1/workspaces/bundle-import`)과 반출(`/v1/workspaces/bundle-export`) 경로가 있다. 두 경로는 전체 권한 러너 토큰과 준비된 작업공간의 세대·소유 세션·쓰기 브랜치·기준/대상 커밋의 일치를 요구한다. 반입은 최대 64 MiB이며, 두 경로 모두 Git 원격에 접근하거나 훅을 실행하지 않는다. 자세한 조건은 [러너 안내](../../apps/runner/README.md)를 참고한다.
+- **운영 서버 쓰기 연결에 남은 것:** 서버 시작 구성은 읽기 작업공간만 연결한다. `COW_WORKER_WRITES`는 기본 꺼짐이며, 현재는 `1`로 설정해도 운영 서버가 쓰기 Worker 시작을 거부한다. 러너의 세션 단위 준비 취소, 종료 확인, 번들 교환을 서버 쓰기 어댑터와 마무리 흐름에 연결하는 작업이 남아 있다. local-git 배포는 발행하지 않는다.
 - `.env`는 저장소에서 제외한다. 서버와 러너의 볼륨은 분리하며, 러너는 서버의 `.env` 파일을 전달받지 않는다. 호스트 루프백 밖으로 서버를 공개할 때는 TLS를 종료하는 프록시를 사용한다.
 
 ## 3. 저장소 구조
@@ -73,7 +74,7 @@ Worker 루프는 엔진 안(`apps/server`)에 둔다. 러너와 함께 쓸 코�
 
 ## 5. 처음 버전의 범위
 
-처음 버전은 일 한 건이 끝까지 도는 것을 목표로 한다.
+처음 버전은 일 한 건이 끝까지 도는 것을 목표로 한다. 아래는 목표 흐름이며, 현재 운영 서버의 쓰기 가능 범위는 2절을 따른다.
 
 1. 사람이 프로젝트 채팅에 요청하면 Coordinator가 스레드를 연다.
 2. Orchestrator가 이슈를 쓰고, 내장 Worker 루프로 worker 역할 하나(모델 하나)를 부른다.
@@ -81,4 +82,4 @@ Worker 루프는 엔진 안(`apps/server`)에 둔다. 러너와 함께 쓸 코�
 4. 사람이 결정 카드에서 병합을 고르면 엔진이 head를 고정해 병합한다.
 5. Coordinator가 결과를 요약한다.
 
-explore 역할은 그다음에, search와 demo tester는 그 뒤에 더한다. 게시판 화면의 칸반, 바깥 에이전트 연결, diff 줄 댓글, 로컬 Coordinator 학습도 그다음이다.
+기본 explore 역할과 게시판 칸반은 이미 제공한다. search와 demo tester 역할, 바깥 에이전트 연결, diff 줄 댓글, 로컬 Coordinator 학습은 후속 범위다.
