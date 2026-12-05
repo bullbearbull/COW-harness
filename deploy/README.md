@@ -80,9 +80,11 @@ A read-only root filesystem and memory/CPU limits are candidates for a
 separate deployment change after runtime testing. Keep the server's
 `/data` writable for SQLite and its sidecar files. Keep
 `/runner-data/workspaces` writable for the runner's workspaces and
-persistent generation records (`.runner-generations` under that root);
-do not put this state on tmpfs. Plan writable `/tmp` tmpfs mounts for both
-services and verify the required scratch paths during a container smoke test.
+persistent generation records (`.runner-generations` under that root).
+When using a runner version with the durable process journal, keep
+`/runner-data/workspaces/.runner-processes/` writable on that same volume.
+Do not put either record directory on tmpfs. Plan writable `/tmp` tmpfs mounts
+for both services and verify scratch paths during a container smoke test.
 These filesystem and resource limits are not enabled by this configuration.
 
 ## Network and repository access
