@@ -1,7 +1,9 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
-import { ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
+import { canonicalJson } from "../src/tools/runner.js";
+import { fails, ok, openThread, type Setup, scriptedModel, setup } from "./helpers.js";
 
 const TOKEN = "owner-token-0123456789abcdef";
 const OTHER_TOKEN = "other-token-0123456789abcdef";
@@ -316,6 +318,15 @@ describe("HTTP API", () => {
           available: true,
           effort: false,
         },
+        ...["test-model", "test-model-small"].map((name) => ({
+          name,
+          provider: "test",
+          modelId: "scripted",
+          adapter: "test",
+          local: false,
+          available: true,
+          effort: false,
+        })),
       ],
     });
     const initial = await get(path);
@@ -549,6 +560,50 @@ describe("HTTP API", () => {
     await s.engine.idle();
   });
 
+  it("replays the lost answer response only for the same decision, request key and choice", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call } = await openThread(s);
+    const ask = () =>
+      ok(s, call, "decision_request", {
+        question: "Pick a name.",
+        options: [
+          { label: "Export", consequence: "Keep the name." },
+          { label: "Save", consequence: "Change the name." },
+        ],
+        recommended: 0,
+      });
+    const card = await ask();
+    const path = `/api/decisions/${card.decisionId}/answer`;
+    const answer = (chosen: number, key: string, url = path) =>
+      app.request(url, {
+        method: "POST",
+        headers: { ...headers(), "Idempotency-Key": key },
+        body: JSON.stringify({ chosen }),
+      });
+    expect((await answer(1, "x".repeat(129))).status).toBe(400);
+    const discarded = await answer(1, "answer-attempt");
+    expect(discarded.status).toBe(201);
+    const saved = await discarded.json();
+    const replayed = await answer(1, "answer-attempt");
+    expect(replayed.status).toBe(201);
+    expect(await replayed.json()).toEqual(saved);
+    expect((await answer(0, "answer-attempt")).status).toBe(409);
+    expect((await answer(1, "different-key")).status).toBe(409);
+    await s.engine.idle();
+    const answers = s.engine.log.list({ types: ["message.decision.answer"] });
+    const processed = s.engine.log.list({ types: ["decision.answer_processed"] });
+    expect(answers).toHaveLength(1);
+    expect(processed).toHaveLength(1);
+    expect(processed[0]?.line.causedBy).toBe(answers[0]?.line.id);
+
+    const separate = await ask();
+    expect(
+      (await answer(0, "answer-attempt", `/api/decisions/${separate.decisionId}/answer`)).status,
+    ).toBe(201);
+    await s.engine.idle();
+  });
+
   it("refuses decision answers before storing them when the Orchestrator model is unavailable", async () => {
     const ready = scriptedModel([]);
     const fakeFetch = vi.fn<typeof fetch>();
@@ -607,6 +662,83 @@ describe("HTTP API", () => {
       expect(s.engine.board.getDecision(cardId)?.chosen).toBe(1);
       expect(s.engine.log.list({ ...query, types: ["message.decision.answer"] })).toHaveLength(1);
     } finally {
+      s.engine.close();
+    }
+  });
+
+  it("keeps denied PR bodies redacted in storage, live SSE, replay, and REST", async () => {
+    const s = setup();
+    const app = api(s);
+    const { call, thread } = await openThread(s);
+    await s.engine.idle();
+    const endpoint = `/api/projects/${s.projectId}/events`;
+    const checkpoint = s.engine.log.list({ projectId: s.projectId }).at(-1);
+    if (checkpoint === undefined) throw new Error("no checkpoint");
+    const request = () =>
+      app.request(endpoint, { headers: { ...headers(), "Last-Event-ID": checkpoint.line.id } });
+
+    const syntheticToken = `ghp${"_"}${"a1B2".repeat(9)}`;
+    const input = {
+      repo: "acme/app",
+      base: "main",
+      head: "coder/fix-export",
+      title: "Fix export",
+      body: `Fixture text ${syntheticToken} ends here.`,
+    };
+    const installationKey = s.engine.database.sqlite
+      .prepare("SELECT key FROM audit_installation WHERE singleton = 1")
+      .pluck()
+      .get();
+    if (!Buffer.isBuffer(installationKey)) throw new Error("missing audit key");
+    const inputHash = createHmac("sha256", installationKey)
+      .update(canonicalJson(input))
+      .digest("hex");
+    const live = sseReader(await request());
+    try {
+      const denial = await fails(s, call, "pr_open", input);
+      expect(denial).toMatchObject({ code: "forbidden", message: expect.stringMatching(/^P6:/) });
+      expect(s.repo.opened).toEqual([]);
+
+      const recent = s.engine.log.list({ projectId: s.projectId, afterSeq: checkpoint.seq });
+      expect(recent.map(({ line }) => line.type)).toEqual([
+        "tool.call",
+        "policy.boundary_checked", // title; a P6 denial short-circuits the body boundary check
+        "tool.result",
+      ]);
+      expect(recent[0]?.line.payload).toMatchObject({
+        input: { ...input, body: "Fixture text <SECRET> ends here." },
+        inputHash,
+      });
+      expect(JSON.stringify(recent)).not.toContain(syntheticToken);
+
+      const rawRows = s.engine.database.sqlite
+        .prepare("SELECT payload FROM event WHERE seq > ? ORDER BY seq")
+        .all(checkpoint.seq);
+      expect(JSON.stringify(rawRows)).not.toContain(syntheticToken);
+      expect(JSON.stringify(rawRows)).toContain(inputHash);
+      expect(JSON.stringify(rawRows)).toContain("<SECRET>");
+
+      const liveEvents = await live.next(recent.length);
+      expect(liveEvents.map((event) => JSON.parse(event.data ?? "{}"))).toEqual(
+        recent.map(({ line }) => line),
+      );
+      const replay = sseReader(await request());
+      try {
+        expect(await replay.next(recent.length)).toEqual(liveEvents);
+      } finally {
+        await replay.close();
+      }
+
+      const rest = await app.request(`/api/threads/${thread.id}`, { headers: headers() });
+      expect(rest.status).toBe(200);
+      expect(await rest.text()).not.toContain(syntheticToken);
+
+      const normal = { ...input, body: "A normal PR body." };
+      await ok(s, call, "pr_open", normal);
+      const latestCall = s.engine.log.list({ types: ["tool.call"], latest: 1 }).at(0)?.line.payload;
+      expect(latestCall).toEqual({ tool: "pr_open", callId: expect.any(String), input: normal });
+    } finally {
+      await live.close();
       s.engine.close();
     }
   });

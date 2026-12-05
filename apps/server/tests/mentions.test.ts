@@ -146,7 +146,12 @@ function reopen(s: ReturnType<typeof fixture>, databasePath: string, workers: Wo
     repo: s.repo,
     clock: s.clock,
     random: counterRandom(),
-    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    models: {
+      coordinator: { model: quiet },
+      orchestrator: { model: quiet },
+      "test-model": { model: quiet },
+      "test-model-small": { model: quiet },
+    },
     defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
   });
   engines.push(engine);
@@ -392,7 +397,8 @@ describe("board posts and Worker mentions", () => {
         one.engine.addWorker(testRole("search"));
         const issue = one.issue();
         const path = `/issues/${issue.id}/comments`;
-        const input = { body: "@worker and @search check the original." };
+        const synthetic = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+        const input = { body: `@worker and @search check the original. Fixture: ${synthetic}` };
         const claim = one.board.claimBoardDispatch.bind(one.board);
         const settle = one.board.settleBoardDispatch.bind(one.board);
         let claimAttempts = 0;
@@ -410,6 +416,17 @@ describe("board posts and Worker mentions", () => {
             throw new Error("Fixture interruption before start evidence was recorded.");
           });
         const before = await json(one.request(path, "POST", input, "recovery"), 201);
+        const receipt = (engine: Engine) =>
+          engine.database.sqlite
+            .prepare("SELECT key, result FROM idempotency WHERE tool LIKE 'api.comment.create:%'")
+            .get() as { key: string; result: string };
+        const pendingReceipt = receipt(one.engine);
+        expect(pendingReceipt.key).toMatch(/^cow-harness:.*:[0-9a-f]{64}$/);
+        expect(pendingReceipt.result).not.toContain(synthetic);
+        expect(JSON.parse(pendingReceipt.result)).toMatchObject({
+          boardPostId: before.comment.id,
+          data: { comment: { id: before.comment.id } },
+        });
         expect(one.workers.started.map(({ role }) => role)).toEqual(["worker"]);
         expect(one.board.listBoardDispatches(before.comment.id).map(({ phase }) => phase)).toEqual([
           "sending",
@@ -442,7 +459,13 @@ describe("board posts and Worker mentions", () => {
         expect(freshWorkers.started.map(({ role, directive }) => ({ role, directive }))).toEqual([
           { role: "search", directive: input.body },
         ]);
+        const recoveredReceipt = receipt(two.engine);
+        expect(recoveredReceipt.key).toBe(pendingReceipt.key);
+        expect(recoveredReceipt.result).not.toContain(synthetic);
+        const saved = JSON.parse(recoveredReceipt.result);
+        expect(saved).not.toHaveProperty("boardPostId");
         const replay = await json(two.request(path, "POST", input, "recovery"), 201);
+        expect(replay).toEqual(saved);
         expect(replay).toMatchObject({
           comment: { id: before.comment.id },
           mentionDispatches: [

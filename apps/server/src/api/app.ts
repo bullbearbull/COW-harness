@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AssignmentTarget,
   type ErrorCode,
+  IdempotencyKey,
   MessageKind,
   ModelAssignmentChange,
   Text,
@@ -220,10 +221,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.post("/api/decisions/:decisionId/answer", async (c) => {
     const body = parse(AnswerBody, await readJson(c.req.raw));
+    const key = c.req.header("Idempotency-Key");
     const envelope = engine.answerDecision(
       c.req.param("decisionId"),
       c.get("personId"),
       body.chosen,
+      parse(IdempotencyKey.optional(), key),
     );
     return c.json({ messageId: envelope.id }, 201);
   });

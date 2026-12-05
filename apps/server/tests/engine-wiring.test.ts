@@ -522,6 +522,15 @@ describe("runner-backed read-only Workspaces", () => {
         },
         meta,
       );
+      first.log.append({
+        projectId: fixture.projectId,
+        threadId: null,
+        actor: { kind: "worker", id: reader.id },
+        trust: "relay",
+        type: "session.read_runtime_owned",
+        payload: { sessionId: pending.id, issueId: issue.id },
+      });
+      const stopRecoveredRead = vi.fn(async () => {});
       const quiet = scriptedModel([]).model;
       const reopen = () =>
         new Engine({
@@ -530,6 +539,7 @@ describe("runner-backed read-only Workspaces", () => {
           defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
           repo: fixture.repo,
           recoverEphemeralReadRuntime: true,
+          stopRecoveredRead,
         });
       const interrupted = { types: ["session.read_runtime_interrupted"] };
       expect(() => {
@@ -542,6 +552,11 @@ describe("runner-backed read-only Workspaces", () => {
       first = undefined;
       second = reopen();
       expect(second.board.getSession(pending.id)?.state).toBe("error");
+      await second.idle();
+      expect(stopRecoveredRead).not.toHaveBeenCalled();
+      expect(
+        second.log.list({ types: ["session.read_runtime_lost", "session.read_stop_pending"] }),
+      ).toEqual([]);
       expect(second.log.list(interrupted)).toMatchObject([
         { line: { payload: { sessionId: pending.id, previousState: "pending" } } },
       ]);
