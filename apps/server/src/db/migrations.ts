@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { migrateAuditReceipts } from "./audit.js";
 
 /**
  * SQL migrations kept in code (07 §1): each entry runs once, in order, and
@@ -438,6 +439,13 @@ CREATE INDEX IF NOT EXISTS event_decision_answer_marker
   WHERE type IN ('decision.answer_started', 'decision.answer_processed');
 `,
   `
+CREATE TABLE IF NOT EXISTS audit_installation (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  key BLOB NOT NULL CHECK (length(key) = 32)
+);
+INSERT OR IGNORE INTO audit_installation(singleton, key) VALUES (1, randomblob(32));
+`,
+  `
 CREATE TABLE agent_wake (
   agent_id TEXT NOT NULL REFERENCES actor(id),
   trigger_id TEXT NOT NULL REFERENCES event(id),
@@ -457,6 +465,8 @@ CREATE TABLE agent_wake_chain (
 );
 `,
 ];
+
+const AUDIT_RECEIPTS_VERSION = 14;
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main
 // shipped its own v7. The published sequence remains main v7 then the old
@@ -550,6 +560,7 @@ export function migrate(sqlite: Database.Database): void {
     const sql = MIGRATIONS[version] ?? "";
     sqlite.transaction(() => {
       sqlite.exec(sql);
+      if (version + 1 === AUDIT_RECEIPTS_VERSION) migrateAuditReceipts(sqlite);
       sqlite.pragma(`user_version = ${version + 1}`);
     })();
   }

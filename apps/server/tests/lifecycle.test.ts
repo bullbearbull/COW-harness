@@ -724,6 +724,7 @@ describe("decision answer outbox", () => {
         DROP TABLE agent_wake_chain;
         DROP INDEX event_wake_tool_call;
         DROP INDEX event_decision_answer_marker;
+        DROP TABLE audit_installation;
         PRAGMA user_version = 11;
       `);
     }

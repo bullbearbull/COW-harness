@@ -25,6 +25,12 @@ COW-harness는 두 방식으로 돈다. 순수 하네스 방식은 세 계층 �
 {"id":"evt_01JF3Q9A0B1C2D3E4F5G6H7J8K","ts":"2026-12-04T06:29:40Z","project":"prj_01JF3Q2A4B5C6D7E8F9G0H1J2K","thread":null,"type":"tool.call","schema":1,"actor":{"kind":"coordinator","id":"act_01JF3Q2C0RD1NAT0R00000000A"},"trust":"relay","payload":{"tool":"thread_open","callId":"call_1","input":{"title":"Fix the export button on Safari","goal":"Export works on Safari 18 and the fix has a test.","citeMessageIds":["evt_01JF3Q7Y6X5W4V3T2S1R0Q9P8N"]}}}
 ```
 
+도구 감사 로그의 입력·출력·오류는 기존 P6 비밀값 가림을 적용한 값만 저장한다. 입력 일부를 가린 `tool.call`에는 DB 내부 설치별 무작위 키로 계산한 HMAC-SHA256(64자리 16진수) `inputHash`를 남긴다. 전체를 생략한 입력은 해시를 남기지 않으며 키는 API·이벤트에 노출하지 않는다. 정상 입력의 이벤트 형식과 재시도용 비교 해시는 바뀌지 않는다.
+
+도구 결과는 감사 기록과 에이전트에 돌아가는 응답에서 모두 가려 비밀값이 후속 모델 호출로 전달되지 않게 한다. 재시도 키가 있는 게시판 쓰기도 첫 응답부터 가린 값을 반환한다.
+
+감사 마이그레이션 v14 이후에는 이전 엔진 바이너리가 해당 DB를 열 수 없으므로, 롤백하려면 업그레이드 전 백업을 복원한다.
+
 ## 2. Coordinator 학습 샘플
 
 Coordinator가 한 번 움직일 때마다 샘플 하나를 만든다. 움직임은 이벤트 하나를 받고 답을 마칠 때까지다. 그 안의 도구 호출과 결과는 샘플 안에 차례로 들어간다.

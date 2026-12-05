@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { redactSecrets } from "@cow-harness/policy";
 import {
   type ActorRef,
   type AnyToolResult,
@@ -11,6 +12,7 @@ import type { Board } from "../board.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "./errors.js";
 import { projectToolAuditInput } from "./project.js";
+import { maskToolInput, maskValue } from "./redact.js";
 
 export type Layer = "coordinator" | "orchestrator";
 export type ToolName = keyof ToolInputs;
@@ -94,6 +96,12 @@ export class ToolRunner {
     signal?: AbortSignal,
   ): Promise<AnyToolResult> {
     signal?.throwIfAborted();
+    const projected = projectToolAuditInput(this.#board, call.projectId, tool, input);
+    const safeInput = maskToolInput(projected);
+    const inputHash =
+      projected === null || canonicalJson(safeInput) === canonicalJson(projected)
+        ? undefined
+        : this.#board.auditInputFingerprint(canonicalJson(input ?? null));
     const recorded = this.#log.append({
       projectId: call.projectId,
       threadId: call.threadId,
@@ -103,7 +111,8 @@ export class ToolRunner {
       payload: {
         tool,
         callId,
-        input: projectToolAuditInput(this.#board, call.projectId, tool, input),
+        input: safeInput,
+        ...(inputHash === undefined ? {} : { inputHash }),
       },
       causedBy: call.triggerEventId,
     });
@@ -158,11 +167,11 @@ export class ToolRunner {
     // Board creates reserve their receipt in the same transaction as the
     // post and Worker reservations, before calling any gateway.
     if (tool === "comment_save" || (tool === "issue_save" && !("id" in input))) {
-      return await handler(input, call);
+      return maskValue(await handler(input, call));
     }
 
     const key = input.idempotencyKey;
-    if (key === undefined) return await handler(input, call);
+    if (key === undefined) return maskValue(await handler(input, call));
 
     // 03 §6. A repeated key returns the first result instead of acting again.
     const { idempotencyKey: _ignored, ...rest } = input;
@@ -172,12 +181,13 @@ export class ToolRunner {
       if (earlier.inputHash !== hash) {
         throw new ToolFailure("conflict", "This idempotency key was used with a different input.");
       }
-      return earlier.result.data;
+      return maskValue(earlier.result.data);
     }
     const save = (data: unknown) => {
       signal?.throwIfAborted();
-      this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: data ?? null });
-      return data;
+      const safe = maskValue(data);
+      this.#board.saveIdempotent(call.agent.id, tool, key, hash, { data: safe ?? null });
+      return safe;
     };
     // A handler that waits on a port cannot hold a transaction open. It runs
     // outside one, so that each of its own transactions still rolls back on
@@ -185,15 +195,33 @@ export class ToolRunner {
     // commits its board writes and the replay record in one transaction, so a
     // crash cannot keep one without the other.
     if (handler instanceof AsyncFunction) return save(await handler(input, call));
-    return this.#log.transaction(() => save(handler(input, call)));
+    const settled = this.#log.transaction(() => {
+      const data = handler(input, call);
+      if (isThenable(data)) return { pending: data } as const;
+      return { saved: save(data) } as const;
+    });
+    // Never enter the receipt transaction while an unmarked async handler
+    // is awaiting a port. Only the synchronous prefix has committed here.
+    return "pending" in settled ? save(await settled.pending) : settled.saved;
   }
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 export function toToolError(error: unknown): ToolError {
-  if (error instanceof ToolFailure) return error.error;
+  if (error instanceof ToolFailure) {
+    return { ...error.error, message: redactSecrets(error.error.message).text };
+  }
   // An engine bug or an unexpected port failure. Keep the details in the
   // server log; the agent only learns that the call failed.
-  console.error("tool call failed", error);
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  console.error("tool call failed", redactSecrets(message).text);
   return { code: "upstream", message: "The engine could not run this tool.", retryable: false };
 }
 
