@@ -11,7 +11,7 @@ import {
   wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
-import type { CredentialMask } from "../redaction.js";
+import { type CredentialMask, maskExactCredentials } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
@@ -227,7 +227,7 @@ export class ModelConnector {
       });
       throw new Error(error);
     }
-    const mask = entry.maskCredential ?? ((text: string) => text);
+    const mask = (text: string) => maskExactCredentials(text, entry.maskCredential);
     const effort = request.role !== "coordinator" && entry.effort === true ? request.effort : null;
     let started = this.#clock.now();
     let snapshot: StoredTurnInput | undefined;
@@ -269,7 +269,7 @@ export class ModelConnector {
                       frequencyPenalty: params.frequencyPenalty,
                       seed: params.seed,
                     },
-                    mask,
+                    entry.maskCredential,
                   );
                   captureFailed = false;
                 } catch {

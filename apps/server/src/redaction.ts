@@ -1,8 +1,6 @@
 import { redactSecrets, scanSecrets } from "@cow-harness/policy";
 import { ActorId, SessionId } from "@cow-harness/protocol";
 
-const identity = (text: string) => text;
-
 const OMITTED_METADATA =
   /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
 const SENSITIVE_KEY =
@@ -54,16 +52,16 @@ function mcpTokenPattern(): RegExp | undefined {
 
 type Range = { start: number; end: number };
 
-/** A legacy text mask, optionally exposing equivalent exact spans without exposing the value. */
-export type CredentialMask = ((text: string) => string) & {
-  ranges?: (text: string) => Range[];
+/** Reports exact credential spans against the unmodified input. */
+export type CredentialMask = {
+  ranges(text: string): Range[];
 };
 
 export function exactCredentialMask(credential: string): CredentialMask {
-  if (credential === "") return identity;
-  return Object.assign((text: string) => text.replaceAll(credential, "<SECRET>"), {
+  return {
     ranges(text: string): Range[] {
       const ranges: Range[] = [];
+      if (credential === "") return ranges;
       for (
         let start = text.indexOf(credential);
         start !== -1;
@@ -73,7 +71,11 @@ export function exactCredentialMask(credential: string): CredentialMask {
       }
       return ranges;
     },
-  });
+  };
+}
+
+export function maskExactCredentials(text: string, mask?: CredentialMask): string {
+  return mask === undefined ? text : maskRanges(text, [...mask.ranges(text)], "<SECRET>");
 }
 
 function matches(text: string, pattern: RegExp | undefined): Range[] {
@@ -101,20 +103,28 @@ function maskRanges(text: string, ranges: Range[], replacement: string): string 
   return output + text.slice(cursor);
 }
 
-function exactRanges(text: string, token: RegExp | undefined, mask: CredentialMask): Range[] {
-  return [...matches(text, token), ...(mask.ranges?.(text) ?? [])];
+function exactRanges(
+  text: string,
+  token: RegExp | undefined,
+  mask: CredentialMask | undefined,
+): Range[] {
+  return [...matches(text, token), ...(mask?.ranges(text) ?? [])];
 }
 
-function credentialRanges(text: string, token: RegExp | undefined, mask: CredentialMask): Range[] {
+function credentialRanges(
+  text: string,
+  token: RegExp | undefined,
+  mask: CredentialMask | undefined,
+): Range[] {
   return [...exactRanges(text, token, mask), ...matches(text, INLINE_AUTH), ...scanSecrets(text)];
 }
 
 function decodedExactRanges(
   path: string,
   token: RegExp | undefined,
-  mask: CredentialMask,
+  mask: CredentialMask | undefined,
 ): Range[] {
-  if ((token === undefined && mask.ranges === undefined) || !path.includes("%")) return [];
+  if ((token === undefined && mask === undefined) || !path.includes("%")) return [];
   const decoded = decodeURIComponent(path);
   const ranges = exactRanges(decoded, token, mask);
   if (ranges.length === 0) return [];
@@ -134,7 +144,7 @@ function decodedExactRanges(
 
 function stripUrlMetadata(
   input: string,
-  mask: CredentialMask,
+  mask: CredentialMask | undefined,
   preserveCleanAddress: boolean,
   mcpToken: RegExp | undefined,
 ): string {
@@ -156,12 +166,9 @@ function stripUrlMetadata(
     let start = 0;
     for (const part of originalPath.split("/")) {
       const decoded = decodeURIComponent(part);
-      // A custom mask can change length; use it only as a whole-segment signal against original offsets.
-      if (
-        credentialRanges(decoded, undefined, identity).length > 0 ||
-        (mask.ranges === undefined && mask(decoded) !== decoded)
-      )
+      if (credentialRanges(decoded, undefined, undefined).length > 0) {
         ranges.push({ start, end: start + part.length });
+      }
       start += part.length + 1;
     }
     url.pathname = maskRanges(originalPath, ranges, "%3CSECRET%3E");
@@ -174,7 +181,7 @@ function stripUrlMetadata(
 
 export function redactText(
   text: string,
-  mask: CredentialMask = identity,
+  mask?: CredentialMask,
   preserveCleanAddress = true,
 ): string {
   const token = mcpTokenPattern();
@@ -187,8 +194,7 @@ export function redactText(
     credentialRanges(transportSafe, token, mask),
     "<SECRET>",
   );
-  // Apply an opaque, potentially length-changing mask only after consuming original coordinates.
-  return redactSecrets(mask.ranges === undefined ? mask(credentialsSafe) : credentialsSafe).text;
+  return redactSecrets(credentialsSafe).text;
 }
 
 /** Snapshots omit adapter transport metadata; other records preserve the field shape. */

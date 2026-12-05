@@ -5,11 +5,11 @@ import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
+import { exactCredentialMask } from "../src/redaction.js";
 import { coordinatorCall, scriptedModel, setup } from "./helpers.js";
 
 const fixtureToken = `ghp_${"a".repeat(36)}`;
-const fixtureCredential = "local-low";
-const identity = (text: string) => text;
+const fixtureCredential = "owner-fixture-password";
 
 describe("recorded model inputs", () => {
   it("redacts before hashing and preserves keys that collide during redaction", () => {
@@ -27,7 +27,7 @@ describe("recorded model inputs", () => {
         `https://fixture.invalid/docs/${[...fixtureToken].map((char) => `%${char.charCodeAt(0).toString(16)}`).join("")}`,
       ],
     };
-    const mask = (text: string) => text.replaceAll(fixtureCredential, "<SECRET>");
+    const mask = exactCredentialMask(fixtureCredential);
     const a = turnInputSnapshot(first, mask);
     const b = turnInputSnapshot(
       {
@@ -62,16 +62,13 @@ describe("recorded model inputs", () => {
       "CredentialX",
     ];
     const input = Object.fromEntries(keys.map((key, i) => [key, { opaque: `tiny-${i}` }]));
-    const result = turnInputSnapshot(
-      {
-        input,
-        messages: [
-          "Cookie: first=one; second=two\r\nAllowed line",
-          "Set-Cookie: a=foo; another=bar; Secure",
-        ],
-      },
-      identity,
-    );
+    const result = turnInputSnapshot({
+      input,
+      messages: [
+        "Cookie: first=one; second=two\r\nAllowed line",
+        "Set-Cookie: a=foo; another=bar; Secure",
+      ],
+    });
     expect(JSON.parse(result.json)).toEqual({
       input: Object.fromEntries(keys.map((key) => [key, "<SECRET>"])),
       messages: ["<SECRET>\r\nAllowed line", "<SECRET>"],
@@ -79,18 +76,15 @@ describe("recorded model inputs", () => {
   });
 
   it("preserves numeric token limit configuration without exempting credentials", () => {
-    const snapshot = turnInputSnapshot(
-      {
-        maxOutputTokens: 512,
-        "MAX-tokens": 1024,
-        maxCompletionTokens: "fake-secret",
-        "api KEY": "synthetic",
-        accessToken: 1234,
-        apiKey: "tiny",
-        "access-token": "tiny",
-      },
-      identity,
-    );
+    const snapshot = turnInputSnapshot({
+      maxOutputTokens: 512,
+      "MAX-tokens": 1024,
+      maxCompletionTokens: "fake-secret",
+      "api KEY": "synthetic",
+      accessToken: 1234,
+      apiKey: "tiny",
+      "access-token": "tiny",
+    });
     const captured = JSON.parse(snapshot.json);
     expect(captured.maxOutputTokens).toBe(512);
     expect(captured["MAX-tokens"]).toBe(1024);
@@ -202,7 +196,7 @@ describe("recorded model inputs", () => {
       `);
       const project = s.engine.board.getProject(s.projectId);
       if (project === undefined) throw new Error("missing fixture project");
-      const snapshot = turnInputSnapshot({ fixture: "saved only with the event" }, identity);
+      const snapshot = turnInputSnapshot({ fixture: "saved only with the event" });
       const event = s.engine.log.appendModelTurn(
         {
           projectId: s.projectId,
@@ -228,9 +222,11 @@ describe("recorded model inputs", () => {
       {
         fixture: {
           model,
-          maskCredential: (text) => {
-            if (text === "capture-failure") throw new Error("private fixture failure");
-            return text;
+          maskCredential: {
+            ranges(text) {
+              if (text === "capture-failure") throw new Error("private fixture failure");
+              return [];
+            },
           },
         },
       },
@@ -324,7 +320,7 @@ describe("recorded model inputs", () => {
         fixture: {
           model,
           effort: true,
-          maskCredential: (text) => text.replaceAll(fixtureCredential, "<SECRET>"),
+          maskCredential: exactCredentialMask(fixtureCredential),
         },
       },
       new ManualClock(0),
@@ -359,7 +355,10 @@ describe("recorded model inputs", () => {
             prepareStep: ({ messages, stepNumber }) => ({
               messages: [
                 ...messages,
-                { role: "user", content: `Prepared step ${stepNumber} ${fixtureCredential}` },
+                {
+                  role: "user",
+                  content: `Prepared step ${stepNumber} ${fixtureCredential}=x remains`,
+                },
               ],
             }),
           }),
@@ -395,7 +394,7 @@ describe("recorded model inputs", () => {
         messages: [
           { content: "System content." },
           {},
-          { content: [{ text: "Prepared step 0 <SECRET>" }] },
+          { content: [{ text: "Prepared step 0 <SECRET> remains" }] },
         ],
         modelName: "fixture",
         effort: "medium",
@@ -404,7 +403,7 @@ describe("recorded model inputs", () => {
       expect(inputs[1]).toContain('"role":"tool"');
       expect(inputs[1]).toContain("Prepared step 1");
       expect(inputs.join()).not.toMatch(
-        /opaque-auth-delivery|omit-transport-secret|never-store|local-low|ghp_/,
+        /opaque-auth-delivery|omit-transport-secret|never-store|owner-fixture-|ghp_/,
       );
     } finally {
       s.engine.close();
@@ -438,7 +437,7 @@ describe("recorded model inputs", () => {
         trust: "relay" as const,
         payload: {},
       };
-      s.engine.log.appendModelTurn(inProject, turnInputSnapshot(snapshot ?? {}, identity));
+      s.engine.log.appendModelTurn(inProject, turnInputSnapshot(snapshot ?? {}));
       s.engine.log.appendModelTurn(inProject, { sha, json: '{"cannot":"replace"}' });
       expect(rowCount()).toEqual({ n: 1 });
       s.engine.postChat(s.projectId, s.ownerId, "Entirely different board state.");

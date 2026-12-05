@@ -3,11 +3,11 @@ import { ManualClock } from "../src/clock.js";
 import { ModelConnector } from "../src/models/connector.js";
 import { modelCatalog } from "../src/models/providers.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
+import { exactCredentialMask } from "../src/redaction.js";
 import { maskToolInput, maskValue } from "../src/tools/redact.js";
 import { scriptedModel } from "./helpers.js";
 
-const snapshot = (input: Record<string, unknown>) =>
-  JSON.parse(turnInputSnapshot(input, (text) => text).json);
+const snapshot = (input: Record<string, unknown>) => JSON.parse(turnInputSnapshot(input).json);
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -63,6 +63,15 @@ describe("shared stored and tool redaction", () => {
       expect(redact(input)).toEqual({ content: "Error: <SECRET>; next" });
   });
 
+  it("masks the full configured provider credential when an inline assignment overlaps its tail", () => {
+    const credential = "owner-fixture-password";
+    const mask = exactCredentialMask(credential);
+    const input = { detail: `detail ${credential}=x remains` };
+    const expected = { detail: "detail <SECRET> remains" };
+    expect(maskValue(input, mask)).toEqual(expected);
+    expect(JSON.parse(turnInputSnapshot(input, mask).json)).toEqual(expected);
+  });
+
   it("unions the configured token with an overlapping synthetic provider key", () => {
     const provider = ["ghp", "a1B2".repeat(12)].join("_");
     const prefix = "fixture-cow-prefix-";
@@ -72,11 +81,8 @@ describe("shared stored and tool redaction", () => {
     expect(maskValue(input)).toEqual(expected);
     expect(snapshot(input)).toEqual(expected);
 
-    const lengthChangingMask = (value: string) =>
-      value.replace("Error:", "Longer description:").replace(provider.slice(0, 15), "<MASKED>");
-    expect(JSON.parse(turnInputSnapshot(input, lengthChangingMask).json)).toEqual({
-      content: "Longer description: <SECRET> remained",
-    });
+    const providerMask = exactCredentialMask(provider);
+    expect(JSON.parse(turnInputSnapshot(input, providerMask).json)).toEqual(expected);
   });
 
   it("unions decoded URL segment credentials with overlapping configured tokens", () => {
