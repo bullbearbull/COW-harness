@@ -716,8 +716,11 @@ describe("decision answer outbox", () => {
       f.engine.board.claimExternal(effectKey("decision", id), "unknown attempt");
     const before = f.model.doGenerateCalls.length;
     if (mode === "legacy") {
-      const version = f.engine.database.sqlite.pragma("user_version", { simple: true }) as number;
-      f.engine.database.sqlite.pragma(`user_version = ${version - 2}`);
+      f.engine.database.sqlite.exec(`
+        DROP INDEX event_decision_answer_marker;
+        DROP TABLE audit_installation;
+        PRAGMA user_version = 11;
+      `);
     }
     close(f.engine);
     const next = new Engine(f.options);

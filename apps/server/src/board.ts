@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
 import {
   ActorKind,
@@ -34,12 +35,14 @@ import { BoardData, defaultTeamId } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { mentionedActors } from "./board/mentions.js";
 import type { Clock } from "./clock.js";
+import { idempotencyDigest } from "./db/audit.js";
 import type { Db } from "./db/open.js";
 import * as t from "./db/schema.js";
 import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
 import { effectKey } from "./repositories/tools.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
+import { maskValue } from "./tools/redact.js";
 
 export class RepositoryChangeConflict extends ToolFailure {
   constructor(readonly pendingRepositoryEffects: number) {
@@ -1568,7 +1571,9 @@ export class Board extends BoardData {
       if (typeof data !== "object" || data === null) continue;
       this.#db
         .update(t.idempotency)
-        .set({ result: build(data as Record<string, unknown>) })
+        .set({
+          result: maskValue(build(data as Record<string, unknown>)) as Record<string, unknown>,
+        })
         .where(
           and(
             eq(t.idempotency.actorId, row.actorId),
@@ -1604,6 +1609,17 @@ export class Board extends BoardData {
     );
   }
 
+  // The key never crosses the database boundary into a result or event.
+  auditInputFingerprint(canonical: string): string {
+    const row = this.#db
+      .select({ key: t.auditInstallation.key })
+      .from(t.auditInstallation)
+      .where(eq(t.auditInstallation.singleton, 1))
+      .get();
+    if (row === undefined) throw new Error("The audit installation key is unavailable.");
+    return createHmac("sha256", row.key).update(canonical).digest("hex");
+  }
+
   // Idempotency (03 §6)
 
   findIdempotent(
@@ -1611,17 +1627,30 @@ export class Board extends BoardData {
     tool: string,
     key: string,
   ): { inputHash: string; result: Record<string, unknown> } | undefined {
-    return this.#db
-      .select({ inputHash: t.idempotency.inputHash, result: t.idempotency.result })
-      .from(t.idempotency)
-      .where(
-        and(
-          eq(t.idempotency.actorId, actorId),
-          eq(t.idempotency.tool, tool),
-          eq(t.idempotency.key, key),
-        ),
-      )
-      .get();
+    const whereKey = (storedKey: string) =>
+      and(
+        eq(t.idempotency.actorId, actorId),
+        eq(t.idempotency.tool, tool),
+        eq(t.idempotency.key, storedKey),
+      );
+    const lookup = (storedKey: string) =>
+      this.#db
+        .select({ inputHash: t.idempotency.inputHash, result: t.idempotency.result })
+        .from(t.idempotency)
+        .where(whereKey(storedKey))
+        .get();
+    const digest = idempotencyDigest(key);
+    // Move old receipts lazily and atomically. No downtime or table-wide
+    // rewrite is needed, and the original input hash and result are kept.
+    return this.#log.transaction(() => {
+      const existing = lookup(digest);
+      if (existing !== undefined) return existing;
+      const legacy = lookup(key);
+      if (legacy === undefined) return undefined;
+      const result = maskValue(legacy.result) as Record<string, unknown>;
+      this.#db.update(t.idempotency).set({ key: digest, result }).where(whereKey(key)).run();
+      return { ...legacy, result };
+    });
   }
 
   saveIdempotent(
@@ -1633,7 +1662,14 @@ export class Board extends BoardData {
   ): void {
     this.#db
       .insert(t.idempotency)
-      .values({ actorId, tool, key, inputHash, result, createdAt: this.#clock.iso() })
+      .values({
+        actorId,
+        tool,
+        key: idempotencyDigest(key),
+        inputHash,
+        result: maskValue(result) as Record<string, unknown>,
+        createdAt: this.#clock.iso(),
+      })
       .run();
   }
 
