@@ -304,6 +304,7 @@ describe("guarded detached checkout reads", () => {
       ok: true,
       readOnlyDetachedHead: true,
       workspaceGenerations: true,
+      sessionOwnership: process.platform === "linux",
     });
     await expect(client.call({ ...call, expectedDetachedHead: head })).resolves.toMatchObject({
       result: { content: "Fixture content.\n" },
@@ -358,6 +359,7 @@ describe("guarded detached checkout reads", () => {
       ok: true,
       readOnlyDetachedHead: true,
       workspaceGenerations: true,
+      sessionOwnership: process.platform === "linux",
     });
     await expect(
       reader.call({ ...base, tool: "git_status", expectedDetachedHead: head }),
@@ -396,6 +398,7 @@ describe("guarded detached checkout reads", () => {
       ok: true,
       readOnlyDetachedHead: true,
       workspaceGenerations: true,
+      sessionOwnership: process.platform === "linux",
     });
   });
 

@@ -12,6 +12,7 @@ export interface TrackedProcess {
   session: string;
   issue: string;
   generation: string | null;
+  registrationPending?: true;
 }
 
 export interface StartIntent {
@@ -35,7 +36,7 @@ function validIntent(value: unknown): value is StartIntent {
 }
 
 export type IdentityState = "live" | "gone" | "unknown";
-type WriteDeadline = { readonly aborted: boolean; check(): void };
+type WriteDeadline = { readonly aborted: boolean; check(): void; publish(): void };
 type Observe = (pid: number, start: string) => IdentityState | Promise<IdentityState>;
 
 class JournalWriteError extends RunnerError {
@@ -52,7 +53,9 @@ function validEntry(value: unknown): value is TrackedProcess {
   if (value === null || typeof value !== "object") return false;
   const row = value as Partial<TrackedProcess>;
   return (
-    Object.keys(row).length === 5 &&
+    (Object.hasOwn(row, "registrationPending")
+      ? Object.keys(row).length === 6 && row.registrationPending === true
+      : Object.keys(row).length === 5) &&
     typeof row.pid === "number" &&
     Number.isSafeInteger(row.pid) &&
     row.pid > 1 &&
@@ -79,12 +82,17 @@ export class TrackedProcessJournal {
   private pendingWrites = 0;
   private writeFailed = false;
   private stalledWrite = false;
+  private restoredCoverage = true;
   private startupCleanup: "idle" | "pending" | "failed" = "idle";
 
   health() {
     const write = this.writeFailed ? "failed" : this.pendingWrites > 0 ? "pending" : "idle";
     const cleanup = this.startupCleanup;
     return write === "idle" && cleanup === "idle" ? undefined : { write, cleanup };
+  }
+
+  canConfirmRuntimeAbsence() {
+    return this.restoredCoverage && !this.stalledWrite;
   }
 
   recoveredIntents(): ReadonlyArray<StartIntent> {
@@ -126,12 +134,13 @@ export class TrackedProcessJournal {
     const { signal } = controller;
     const expiresAt = this.now() + this.writeTimeoutMs;
     let active = false;
+    let published = false;
     this.pendingWrites++;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let expire = () => {};
     const deadline = new Promise<never>((_, reject) => {
       expire = () => {
-        if (signal.aborted) return;
+        if (published || signal.aborted) return;
         const failure = timeout();
         this.writeFailed = true;
         if (active) this.stalledWrite = true;
@@ -148,13 +157,20 @@ export class TrackedProcessJournal {
         if (this.now() >= expiresAt) expire();
         signal.throwIfAborted();
       },
+      publish: () => {
+        check.check();
+        // Once the journal publishes a durable result, no later scheduling
+        // delay can turn that committed result into a rejected registration.
+        published = true;
+        clearTimeout(timer);
+      },
     };
     const drained = this.serial(async () => {
       check.check();
       active = true;
       try {
         const value = await operation(check);
-        check.check();
+        if (!published) check.check();
         return value;
       } catch (error) {
         this.writeFailed = true;
@@ -188,7 +204,30 @@ export class TrackedProcessJournal {
       throw new Error("Unsafe journal directory.");
   }
 
+  private async initializeFreshJournal(): Promise<void> {
+    // Only the exclusive creation of the root proves first use. An existing
+    // empty directory might be an old volume whose journal was lost.
+    await mkdir(path.dirname(this.root), { recursive: true, mode: 0o700 });
+    await mkdir(this.root, { mode: 0o700 });
+    await this.write(async (signal) => {
+      this.restoredCoverage = true;
+      await this.commit(new Map(), new Map(), new Set(), signal);
+    });
+    if (process.platform !== "win32") {
+      const fd = await open(
+        this.root,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      try {
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+    }
+  }
+
   restore(observe: Observe): Promise<TrackedProcess[]> {
+    let missing = false;
     return this.serial(async () => {
       let entries: unknown[];
       let intentions: unknown[];
@@ -225,28 +264,35 @@ export class TrackedProcessJournal {
             namespace?: unknown;
             entries?: unknown;
             intents?: unknown;
+            incompleteCoverage?: unknown;
           };
           if (
             body.version !== 1 ||
             typeof body.boot !== "string" ||
             typeof body.namespace !== "string" ||
             !Array.isArray(body.entries) ||
+            (body.incompleteCoverage !== undefined && body.incompleteCoverage !== true) ||
             (body.intents !== undefined && !Array.isArray(body.intents))
           )
             throw new Error("Invalid journal.");
           if (body.boot !== this.boot || body.namespace !== this.namespace) {
+            this.restoredCoverage = false;
             this.warn(
               "The runner process journal belongs to another boot or PID namespace; its entries were discarded.",
             );
             return [];
           }
+          if (body.incompleteCoverage === true) this.restoredCoverage = false;
           entries = body.entries;
           intentions = body.intents ?? [];
         } finally {
           await file.close();
         }
       } catch (error) {
-        if (errorCode(error) !== "ENOENT") {
+        this.restoredCoverage = false;
+        if (errorCode(error) === "ENOENT") {
+          missing = true;
+        } else {
           this.needsArchive = true;
           this.warn(
             "The runner process journal could not be read; starting with no restored entries.",
@@ -263,6 +309,7 @@ export class TrackedProcessJournal {
           );
         }
       }
+      if (this.needsArchive) this.restoredCoverage = false;
       if (this.intents.size > 0)
         this.warn("The runner fenced workspaces with unresolved command start intents.");
       const owners = new Map<string, string>();
@@ -277,6 +324,7 @@ export class TrackedProcessJournal {
           (owners.has(entry.session) && owners.get(entry.session) !== entry.issue)
         ) {
           this.needsArchive = true;
+          this.restoredCoverage = false;
           this.warn(
             "The runner found a malformed process journal entry; the original file will be preserved.",
           );
@@ -319,6 +367,17 @@ export class TrackedProcessJournal {
         );
       }
       return live;
+    }).then(async (restored) => {
+      if (!missing) return restored;
+      try {
+        await this.initializeFreshJournal();
+      } catch {
+        this.restoredCoverage = false;
+        this.warn(
+          "The runner journal is missing on an unverified root; process absence remains unknown.",
+        );
+      }
+      return restored;
     });
   }
 
@@ -406,8 +465,20 @@ export class TrackedProcessJournal {
           );
         intents.delete(intentId);
       }
-      const next = await this.fit(new Map(this.rows).set(pid, entry), intents, observe, pid);
-      await this.commit(next, intents, new Set([session]), signal);
+      const next = await this.fit(
+        new Map(this.rows).set(pid, entry),
+        intents,
+        observe,
+        pid,
+        intentId === undefined ? undefined : pid,
+      );
+      await this.commit(
+        next,
+        intents,
+        new Set([session]),
+        signal,
+        intentId === undefined ? undefined : pid,
+      );
     }).finally(() => {
       const count = this.pendingAdds.get(session) ?? 1;
       if (count <= 1) this.pendingAdds.delete(session);
@@ -453,8 +524,9 @@ export class TrackedProcessJournal {
     intents: ReadonlyMap<string, StartIntent>,
     observe: Observe,
     exclude?: number,
+    registering?: number,
   ) {
-    if (Buffer.byteLength(this.serialize(rows, intents)) > this.limit) {
+    if (Buffer.byteLength(this.serialize(rows, intents, registering)) > this.limit) {
       for (const [key, row] of rows) {
         if (key !== exclude && (await observe(row.pid, row.start)) === "gone") rows.delete(key);
       }
@@ -465,12 +537,18 @@ export class TrackedProcessJournal {
   private serialize(
     rows: ReadonlyMap<number, TrackedProcess>,
     intents: ReadonlyMap<string, StartIntent>,
+    registering?: number,
   ) {
     return JSON.stringify({
       version: 1,
       boot: this.boot,
       namespace: this.namespace,
-      entries: [...rows.values()],
+      ...(!this.restoredCoverage ? { incompleteCoverage: true } : {}),
+      // The renamed file may survive a crash before directory sync and
+      // acceptance. Such a row restores as a failed-start fence until absent.
+      entries: [...rows.values()].map((row) =>
+        row.pid === registering ? { ...row, registrationPending: true } : row,
+      ),
       ...(intents.size ? { intents: [...intents.values()] } : {}),
     });
   }
@@ -480,12 +558,13 @@ export class TrackedProcessJournal {
     intents: Map<string, StartIntent>,
     affected: ReadonlySet<string>,
     deadline: WriteDeadline,
+    registering?: number,
   ) {
     let temporary: string | undefined;
     let renamed = false;
     try {
       deadline.check();
-      const contents = this.serialize(next, intents);
+      const contents = this.serialize(next, intents, registering);
       if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
       await this.checkDirectory(true);
       deadline.check();
@@ -528,7 +607,7 @@ export class TrackedProcessJournal {
           await directory.close();
         }
       }
-      deadline.check();
+      deadline.publish();
       this.rows = next;
       this.intents = intents;
       this.dirtySessions.clear();
