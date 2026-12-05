@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { type ClientRequest, createServer, request } from "node:http";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -13,6 +13,7 @@ import {
   workspaceBundle,
 } from "../src/bundles.js";
 import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from "../src/index.js";
+import { currentStat, stillRunning } from "../src/processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
 const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false }));
@@ -607,12 +608,18 @@ it("releases both export slots after two clients stop reading their responses", 
   const sessionId = "ses_export";
   const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
   const input = { issueId, sessionId, generation, branch, base: first, head };
+  const deadlines = new Set<() => void>();
   const server = createServer(
     createRunnerHandler({
       workspaces: ws,
       tracker: new ProcessTracker(),
       token,
-      bundleExportWriteTimeoutMs: 1800,
+      scheduleBundleExportDeadline(expire) {
+        deadlines.add(expire);
+        return () => {
+          deadlines.delete(expire);
+        };
+      },
     }),
   ).listen(0, "127.0.0.1");
   const pausedRequests: ClientRequest[] = [];
@@ -653,7 +660,9 @@ it("releases both export slots after two clients stop reading their responses", 
       });
     expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
     await expect(client.exportBundle(input)).rejects.toMatchObject({ error: { code: "limit" } });
-    await vi.waitFor(() => expect(abortedExports).toBe(2), { timeout: 3500 });
+    expect(deadlines.size).toBe(2);
+    for (const expire of deadlines) expire();
+    await vi.waitFor(() => expect(abortedExports).toBe(2));
     const bundle = await client.exportBundle(input);
     expect(bundle.length).toBeGreaterThanOrEqual(bytes.length);
   } finally {
@@ -664,3 +673,125 @@ it("releases both export slots after two clients stop reading their responses", 
     });
   }
 }, 10_000);
+
+it.each([201, 206])("cancels an unexpected successful download response (%i)", async (status) => {
+  const cancel = vi.fn();
+  const fetch = vi.fn(
+    async () =>
+      new Response(new ReadableStream({ cancel }), {
+        status,
+        headers: { "content-type": "application/octet-stream" },
+      }),
+  );
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch,
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "upstream", retryable: true },
+  });
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledWith(
+    expect.stringContaining(EXPORT_BUNDLE),
+    expect.objectContaining({ method: "POST" }),
+  );
+});
+
+it.runIf(process.platform !== "win32")(
+  "keeps diagnostic-heavy verification, header errors, and ref acknowledgments distinct",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-bundle-fixture");
+    const fault = path.join(root, "fixture-list-error");
+    const updateFault = path.join(root, "fixture-ref-ack");
+    const refuseRollback = path.join(root, "fixture-ref-rollback");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle list-heads "*) test ! -f '${fault}' || exit 9 ;;
+  *" bundle verify "*) head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2 ;;
+  *" update-ref --no-deref "*)
+    case " $* " in
+      *" ${first} ${second} "*) test ! -f '${refuseRollback}' || exit 1 ;;
+    esac
+    if test -f '${updateFault}'; then git "$@" || exit $?; exit 1; fi
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    const apply = (data: Buffer) =>
+      privateBundle(root, async (dir, file) => {
+        await writeFile(file, data);
+        return workspaceBundle(ws, input, dir, file, "import", wrapper);
+      });
+    const valid = await readFile(archive);
+    await expect(apply(Buffer.from("not a Git archive\n"))).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await writeFile(fault, "");
+    await expect(apply(valid)).rejects.toMatchObject({ error: { code: "upstream" } });
+    await rm(fault);
+    await writeFile(updateFault, "");
+    await expect(apply(valid)).rejects.toMatchObject({
+      error: { message: expect.stringContaining("were restored") },
+    });
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+    await writeFile(refuseRollback, "");
+    await expect(apply(valid)).resolves.toBeUndefined();
+    expect(await ws.status(issueId, true)).toMatchObject({ head: second, clean: true });
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "waits for the timed-out unpacker's own process group to finish before returning",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-controlled-unpack");
+    const participant = path.join(root, "fixture-unpack-participant");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle unbundle "*)
+    sleep 20 &
+    printf '%s\\n' "$!" > '${participant}'
+    wait
+    exit $?
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    await expect(
+      privateBundle(root, async (dir, file) => {
+        await writeFile(file, await readFile(archive));
+        return workspaceBundle(ws, input, dir, file, "import", wrapper, 500);
+      }),
+    ).rejects.toMatchObject({ error: { code: "timeout" } });
+    const pid = Number((await readFile(participant, "utf8")).trim());
+    const remaining = currentStat(pid);
+    expect(remaining === undefined || !stillRunning(remaining)).toBe(true);
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+  },
+);

@@ -64,6 +64,11 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   const allowPlaintextRunnerTraffic = flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_READ_TOKEN;
+  if (allowPlaintextRunnerTraffic && baseUrl && baseUrl !== "http://runner:8788") {
+    console.warn(
+      "The runner URL is customized while plaintext is allowed. Use HTTPS or set COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0.",
+    );
+  }
   if (!baseUrl) return { client: undefined, probe: undefined, writes };
   try {
     validatedRunnerUrl(baseUrl, allowPrivateNetwork, allowPlaintextRunnerTraffic);
