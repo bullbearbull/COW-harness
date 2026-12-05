@@ -9,6 +9,7 @@ import { projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import {
+  CheckpointMissing,
   type CommitScan,
   type FinalizationGit,
   type Quarantine,
@@ -472,15 +473,20 @@ export class EngineGit implements FinalizationGit {
   async seed(project: string, reference: string, expected: string): Promise<Uint8Array> {
     const name = ref(reference);
     if ((await this.retained(project, name)) !== sha(expected)) {
-      throw new ToolFailure(
-        "conflict",
-        "The recovery checkpoint does not match its approved commit.",
-      );
+      throw new CheckpointMissing();
     }
     const root = await this.#temp();
     try {
       const file = path.join(root, "seed.bundle");
-      await this.#run(this.#vault(project), ["bundle", "create", file, name]);
+      try {
+        await this.#run(this.#vault(project), ["bundle", "create", file, name]);
+      } catch (error) {
+        if ((await this.retained(project, name)) !== expected) throw new CheckpointMissing();
+        throw error;
+      }
+      const result = await this.#run(this.#vault(project), ["bundle", "list-heads", file]);
+      const heads = result?.toString().trim().split("\n");
+      if (heads?.length !== 1 || heads[0] !== `${expected} ${name}`) throw new CheckpointMissing();
       return await readFile(file);
     } finally {
       await rm(root, { recursive: true, force: true });

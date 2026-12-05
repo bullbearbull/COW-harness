@@ -115,6 +115,10 @@ export const agentSession = sqliteTable("agent_session", {
   writes: integer("writes", { mode: "boolean" }).notNull(),
   branch: text("branch"),
   headSha: text("head_sha"),
+  publicationAnchor: text("publication_anchor", { mode: "json" }).$type<{
+    expected: string | null;
+    base: string;
+  }>(),
   /** 04 §4 step 5: when the finalization record that releases the branch was written. */
   finalizedAt: text("finalized_at"),
   result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
@@ -327,6 +331,8 @@ export const memory = sqliteTable("memory", {
 
 /** Durable dispatch claim: an uncertain outside result is never sent again. */
 export const externalEffect = sqliteTable("external_effect", {
+  attempt: text("attempt"),
+  expectedHead: text("expected_head"),
   projectId: text("project_id").references(() => project.id),
   key: text("key").primaryKey(),
   inputHash: text("input_hash").notNull(),
@@ -359,6 +365,9 @@ export const workerFinish = sqliteTable("worker_finish", {
   rejected: integer("rejected", { mode: "boolean" }).notNull(),
   plan: text("plan", { mode: "json" }).$type<Record<string, unknown>>(),
   proposal: text("proposal", { mode: "json" }).$type<Record<string, unknown>>(),
+  publicationRefusal: text("publication_refusal").$type<
+    "repository_mismatch" | "push_outcome_unknown" | "checkpoint_missing"
+  >(),
   consumed: text("consumed", { mode: "json" }).$type<string[]>().notNull(),
   retainOnly: integer("retain_only", { mode: "boolean" }).notNull().default(false),
   checkpointsPending: integer("checkpoints_pending", { mode: "boolean" }).notNull().default(false),

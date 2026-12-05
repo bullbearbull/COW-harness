@@ -19,10 +19,13 @@ import {
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import {
+  CheckpointMissing,
   type FinalizationGit,
   type FinalizationWorkspace,
   type FinishControl,
   type FinishResult,
+  type PublicationRefusal,
+  publicationRefusalMessage,
   type Quarantine,
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
@@ -66,7 +69,9 @@ const Plan = z.strictObject({
   verificationRejected: z.literal("limit").optional(),
   resetSource: z.enum(["candidate", "reset"]).optional(),
   remoteConflict: z.boolean().optional(),
-  publicationRefused: z.literal("repository_mismatch").optional(),
+  publicationRefused: z
+    .enum(["repository_mismatch", "push_outcome_unknown", "checkpoint_missing"])
+    .optional(),
   consumedProof: z.array(z.strictObject({ ref: z.string(), sha: z.string() })).optional(),
 });
 type Plan = z.infer<typeof Plan>;
@@ -76,6 +81,7 @@ const Proposal = z.strictObject({
   candidate: z.string(),
   checkedFiles: z.array(z.string()).optional(),
   rebuild: z.boolean().optional(),
+  preflightConflict: z.literal(true).optional(),
 });
 
 export class WorkerFinalizer {
@@ -277,7 +283,7 @@ export class WorkerFinalizer {
               : {
                   type: "error",
                   body: result.publicationRefused
-                    ? "Publication refused: the push URL does not match the repository host."
+                    ? publicationRefusalMessage(result.publicationRefused)
                     : "Worker finalization recovered after an interrupted engine run.",
                 }),
           });
@@ -326,6 +332,34 @@ export class WorkerFinalizer {
         board.clearUnpushed(issueId, [ref]);
         signal?.throwIfAborted();
       }
+    });
+  }
+
+  async pinPublication(
+    id: string,
+    resumeFrom: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const target = this.#target(id);
+    if (target.row.publicationAnchor !== null) return;
+    const expected = resumeFrom ?? null;
+    const base = expected ?? (await this.#branchHead(target, target.base, signal));
+    if (base === null) throw notFound("The project base branch");
+    signal.throwIfAborted();
+    this.#deps.board.pinSessionPublication(id, { expected, base });
+  }
+
+  #observeRefusal(target: Target, reason: PublicationRefusal, refs: string[] = []): void {
+    this.#deps.log.transaction(() => {
+      const prior = this.#deps.board.getFinish(target.row.id)?.publicationRefusal;
+      // Missing restore evidence never overwrites a different disposition.
+      if (reason !== "checkpoint_missing" || !prior || prior === "checkpoint_missing")
+        this.#deps.board.updateFinish(target.row.id, { publicationRefusal: reason });
+      this.#event(target, "session.publication_refused", {
+        reason,
+        refs: refs.map((ref) => redactSecrets(ref).text),
+      });
+      this.#activity(target, "publication_refused", [publicationRefusalMessage(reason)]);
     });
   }
 
@@ -383,32 +417,40 @@ export class WorkerFinalizer {
       if (prior !== undefined && prior.checkedFiles !== undefined) {
         plan = await this.#recoverProposal(target, prior, control.signal);
       } else {
-        const remote =
-          prior === undefined
-            ? await this.#branchHead(target, target.branch, control.signal)
-            : prior.expected;
-        control.signal?.throwIfAborted();
+        // Never accept a moving branch as the trusted scan base. Legacy
+        // sessions have no lease proof and may only create an absent branch.
+        const anchor = prior ?? target.row.publicationAnchor;
+        const remote = anchor?.expected ?? null;
         const baseSha =
-          prior?.base ?? remote ?? (await this.#branchHead(target, target.base, control.signal));
+          anchor?.base ?? (await this.#branchHead(target, target.base, control.signal));
         if (baseSha === null) throw notFound("The project base branch");
         control.signal?.throwIfAborted();
         // A previous attempt can retain a ref before the board transaction.
         const unpushed = await git.retained(target.project.id, target.unpushed);
         control.signal?.throwIfAborted();
         if (unpushed !== null) {
-          const reset = await git.retained(target.project.id, target.reset);
-          if (reset === null)
-            throw new ToolFailure("upstream", "The trusted workspace reset checkpoint is missing.");
+          const reset = anchor?.base;
+          if (
+            reset === undefined ||
+            (await git.retained(target.project.id, target.reset)) !== reset
+          ) {
+            this.#observeRefusal(target, "checkpoint_missing", [target.reset]);
+            throw new CheckpointMissing();
+          }
           plan = {
-            headSha: start.retainOnly ? null : remote,
+            headSha: null,
             filesChanged: [],
             resetHead: reset,
             unpushedSha: unpushed,
             consume: false,
+            ...(start.publicationRefusal === null ||
+            start.publicationRefusal === "checkpoint_missing"
+              ? {}
+              : { publicationRefused: start.publicationRefusal }),
           };
         } else {
           try {
-            plan = await this.#plan(target, start, remote, baseSha, control);
+            plan = await this.#plan(target, start, remote, baseSha, control, prior);
           } catch (error) {
             if (!(error instanceof VerificationLimit)) throw error;
             control.signal?.throwIfAborted();
@@ -436,6 +478,11 @@ export class WorkerFinalizer {
       board.updateFinish(id, { plan: { ...plan } });
     }
 
+    if (plan.unpushedSha !== null && plan.headSha !== null) {
+      plan = { ...plan, headSha: null, consume: false };
+      board.updateFinish(id, { plan: { ...plan } });
+    }
+
     if (plan.verificationRejected) {
       // Keep the rejected plan durable before cleanup so a restart between
       // cleanup and release does not need to inspect the removed workspace.
@@ -445,16 +492,43 @@ export class WorkerFinalizer {
     if (plan.resetHead !== null) {
       const persistent = board.beginFinish(id, outcome);
       const reset = plan.resetSource === "candidate" ? target.candidate : target.reset;
-      const seed = await git.seed(target.project.id, reset, plan.resetHead);
-      control.signal?.throwIfAborted();
-      await workspace.restore({
-        sessionId: id,
-        issueId: target.issue.id,
-        branch: target.branch,
-        head: plan.resetHead,
-        recreate: persistent.rejected,
-        seed,
-      });
+      if ((await git.retained(target.project.id, reset)) !== plan.resetHead) {
+        // This is a failed restore attempt, not a change to the verified plan.
+        this.#observeRefusal(target, "checkpoint_missing", [reset]);
+        throw new CheckpointMissing();
+      }
+      try {
+        const seed = await git.seed(target.project.id, reset, plan.resetHead);
+        control.signal?.throwIfAborted();
+        await workspace.restore({
+          sessionId: id,
+          issueId: target.issue.id,
+          branch: target.branch,
+          head: plan.resetHead,
+          recreate: persistent.rejected,
+          seed,
+        });
+        control.signal?.throwIfAborted();
+        const restored = await workspace.inspect(id);
+        control.signal?.throwIfAborted();
+        if (
+          restored === null ||
+          restored.branch !== target.branch ||
+          restored.head !== plan.resetHead ||
+          restored.dirtyPaths.length !== 0
+        )
+          throw new CheckpointMissing();
+      } catch (error) {
+        if (error instanceof CheckpointMissing)
+          this.#observeRefusal(target, "checkpoint_missing", [reset]);
+        throw error;
+      }
+      if (
+        board.getFinish(id)?.publicationRefusal === "checkpoint_missing" &&
+        plan.publicationRefused !== "checkpoint_missing"
+      ) {
+        board.updateFinish(id, { publicationRefusal: plan.publicationRefused ?? null });
+      }
     }
     control.signal?.throwIfAborted();
     await this.#quiet(target);
@@ -551,12 +625,35 @@ export class WorkerFinalizer {
       (await git.retained(projectId, target.candidate)) !== prior.candidate ||
       (await git.retained(projectId, target.reset)) !== prior.base
     ) {
-      throw new ToolFailure("conflict", "A checked Git publication checkpoint is missing.");
+      this.#observeRefusal(target, "checkpoint_missing", [target.candidate, target.reset]);
+      throw new CheckpointMissing();
     }
     signal?.throwIfAborted();
+    const repositoryMismatch =
+      this.#deps.board.getFinish(target.row.id)?.publicationRefusal === "repository_mismatch";
+    if (prior.preflightConflict || repositoryMismatch) {
+      await git.retainCheckpoint(projectId, target.candidate, target.unpushed, prior.candidate);
+      this.#deferred(target, repositoryMismatch ? "repository_mismatch" : "push_not_confirmed");
+      return {
+        headSha: null,
+        ...(prior.preflightConflict ? { remoteConflict: true } : {}),
+        ...(repositoryMismatch ? { publicationRefused: "repository_mismatch" as const } : {}),
+        filesChanged: [],
+        resetHead: prior.base,
+        resetSource: "reset",
+        unpushedSha: prior.candidate,
+        consume: false,
+      };
+    }
     const current = await this.#branchHead(target, target.branch, signal);
     signal?.throwIfAborted();
     if (current === prior.candidate) {
+      const priorRefusal = this.#deps.board.getFinish(target.row.id)?.publicationRefusal;
+      if (
+        priorRefusal === "push_outcome_unknown" ||
+        (priorRefusal === "checkpoint_missing" && !prior.rebuild)
+      )
+        this.#deps.board.updateFinish(target.row.id, { publicationRefusal: null });
       return {
         headSha: prior.candidate,
         filesChanged: prior.checkedFiles ?? [],
@@ -566,11 +663,14 @@ export class WorkerFinalizer {
         consume: true,
       };
     }
+    if (current === prior.expected) this.#observeRefusal(target, "push_outcome_unknown");
     await git.retainCheckpoint(projectId, target.candidate, target.unpushed, prior.candidate);
     this.#deferred(target, "push_not_confirmed");
     return {
-      headSha: current === prior.expected ? prior.expected : null,
-      ...(current === prior.expected ? {} : { remoteConflict: true }),
+      headSha: null,
+      ...(current === prior.expected
+        ? { publicationRefused: "push_outcome_unknown" as const }
+        : { remoteConflict: true }),
       filesChanged: [],
       resetHead: prior.base,
       resetSource: "reset",
@@ -636,6 +736,7 @@ export class WorkerFinalizer {
     remote: string | null,
     base: string,
     control: FinishControl,
+    legacyProposal?: z.infer<typeof Proposal>,
   ): Promise<Plan> {
     const { board, workspace, git } = this.#deps;
     const repairs = this.#deps.repairAttempts ?? 2;
@@ -678,13 +779,33 @@ export class WorkerFinalizer {
         }
         this.#paired(target, state.branch);
       }
+      let refused: PublicationRefusal | undefined = progress.publicationRefusal ?? undefined;
+      const requiredRefs = new Set(progress.consumed);
+      const recorded = new Map(
+        board.listUnpushed(target.issue.id).map(({ ref, sha }) => [ref, sha]),
+      );
+      const missing: string[] = [];
+      for (const ref of requiredRefs) {
+        const expected = recorded.get(ref);
+        if (expected === undefined || (await git.retained(target.project.id, ref)) !== expected)
+          missing.push(ref);
+      }
+      if (missing.length > 0) {
+        refused ??= "checkpoint_missing";
+        this.#observeRefusal(target, "checkpoint_missing", missing);
+      } else if (requiredRefs.size > 0 && refused === "checkpoint_missing") {
+        // These exact retained refs are usable again; this was a temporary refusal.
+        this.#deps.board.updateFinish(target.row.id, { publicationRefusal: null });
+        refused = undefined;
+      }
       if (state.head === base && !rejectedPreviously) {
         return {
-          headSha: retainOnly ? null : remote,
+          headSha: retainOnly || refused !== undefined ? null : remote,
           filesChanged: [],
           resetHead: null,
           unpushedSha: null,
           consume: false,
+          ...(refused === undefined ? {} : { publicationRefused: refused }),
         };
       }
       const bundle = await verification(() => workspace.bundle(target.row.id, target.branch));
@@ -741,11 +862,27 @@ export class WorkerFinalizer {
             pushed: boolean;
             headSha: string | null;
             remoteConflict?: true;
+            unconfirmed?: true;
           } = { pushed: false, headSha: retainOnly ? null : remote };
           let recovery: string | null = null;
-          let refused = false;
           if (accepted !== base) {
-            if (!retainOnly) {
+            if (!retainOnly && refused === undefined && legacyProposal !== undefined) {
+              // Old proposals did not persist checked file evidence. Re-scan
+              // only to validate the original candidate, never send a second push.
+              const observed = await this.#branchHead(target, target.branch, control.signal);
+              if (accepted === legacyProposal.candidate && observed === legacyProposal.candidate) {
+                await quarantine.keep(target.candidate, accepted);
+                publication = { pushed: true, headSha: accepted };
+              } else if (observed !== legacyProposal.expected) {
+                this.#event(target, "session.remote_conflict", {
+                  verifiedHead: legacyProposal.expected,
+                });
+                publication = { pushed: false, headSha: null, remoteConflict: true };
+              } else {
+                publication = { pushed: false, headSha: null, unconfirmed: true };
+              }
+              if (!publication.pushed) await quarantine.keep(target.reset, base);
+            } else if (!retainOnly && refused === undefined) {
               try {
                 const repository = this.#publicationRepository(target.repo);
                 quarantine.validatePush(target.project, repository);
@@ -753,39 +890,47 @@ export class WorkerFinalizer {
                 control.signal?.throwIfAborted();
                 await quarantine.keep(target.reset, base);
                 control.signal?.throwIfAborted();
-                board.updateFinish(target.row.id, {
-                  proposal: {
-                    base,
-                    expected: remote,
-                    candidate: accepted,
-                    checkedFiles: changed,
-                    rebuild: rejectedPreviously,
-                  },
-                });
                 publication = await this.#push(
                   target,
                   quarantine,
                   remote,
                   accepted,
                   repository,
+                  (preflightConflict) =>
+                    board.updateFinish(target.row.id, {
+                      proposal: {
+                        base,
+                        expected: remote,
+                        candidate: accepted,
+                        checkedFiles: changed,
+                        rebuild: rejectedPreviously,
+                        ...(preflightConflict ? { preflightConflict: true } : {}),
+                      },
+                    }),
                   control.signal,
                 );
               } catch (error) {
                 if (!(error instanceof RepositoryIdentityMismatch)) throw error;
-                refused = true;
+                refused = "repository_mismatch";
+                this.#observeRefusal(target, refused);
                 publication = { pushed: false, headSha: null };
               }
             }
             control.signal?.throwIfAborted();
+            if (publication.unconfirmed) {
+              refused = "push_outcome_unknown";
+              this.#observeRefusal(target, refused);
+            }
             if (!publication.pushed) {
-              if (retainOnly || refused) await quarantine.keep(target.reset, base);
+              if (retainOnly || (refused !== undefined && refused !== "push_outcome_unknown"))
+                await quarantine.keep(target.reset, base);
               control.signal?.throwIfAborted();
               await quarantine.keep(target.unpushed, accepted);
               control.signal?.throwIfAborted();
               recovery = accepted;
               this.#deferred(
                 target,
-                refused
+                refused === "repository_mismatch"
                   ? "repository_mismatch"
                   : retainOnly
                     ? "model_failed"
@@ -797,12 +942,12 @@ export class WorkerFinalizer {
           }
           const restore = rejectedPreviously || (accepted !== base && !publication.pushed);
           return {
-            headSha: publication.headSha,
+            headSha: refused === undefined ? publication.headSha : null,
             filesChanged: publication.pushed ? changed : [],
             resetHead: restore ? (publication.pushed ? accepted : base) : null,
             ...(restore ? { resetSource: publication.pushed ? "candidate" : "reset" } : {}),
             ...(publication.remoteConflict ? { remoteConflict: true } : {}),
-            ...(refused ? { publicationRefused: "repository_mismatch" } : {}),
+            ...(refused ? { publicationRefused: refused } : {}),
             unpushedSha: recovery,
             consume: publication.pushed,
           };
@@ -861,41 +1006,47 @@ export class WorkerFinalizer {
     expected: string | null,
     sha: string,
     repository: RepositoryIdentity | undefined,
+    persistProposal: (preflightConflict: boolean) => void,
     signal?: AbortSignal,
-  ): Promise<{ pushed: boolean; headSha: string | null; remoteConflict?: true }> {
-    const { attempts = 3, retryDelayMs = 500 } = this.#deps;
-    const classify = (observed: string | null) =>
-      observed === sha
-        ? { pushed: true, headSha: sha }
-        : observed !== expected
-          ? { pushed: false, headSha: null, remoteConflict: true as const }
-          : undefined;
-    for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+  ): Promise<{
+    pushed: boolean;
+    headSha: string | null;
+    remoteConflict?: true;
+    unconfirmed?: true;
+  }> {
+    signal?.throwIfAborted();
+    const actual = await this.#branchHead(target, target.branch, signal);
+    if (actual !== expected) {
       signal?.throwIfAborted();
-      try {
-        const actual = await this.#branchHead(target, target.branch, signal);
-        const before = classify(actual);
-        if (before !== undefined) return before;
-        await untilAborted(
-          quarantine.push(target.project, target.branch, sha, expected, repository),
-          signal,
-        );
-        const after = classify(await this.#branchHead(target, target.branch, signal));
-        if (after !== undefined) return after;
-      } catch (error) {
-        // A lost Git response may have applied the update; observe before retrying.
-        if (error instanceof RepositoryIdentityMismatch) throw error;
-      }
-      signal?.throwIfAborted();
-      if (attempt + 1 < attempts) await delay(retryDelayMs, undefined, { signal });
+      persistProposal(true);
+      this.#event(target, "session.remote_conflict", { verifiedHead: expected });
+      return { pushed: false, headSha: null, remoteConflict: true };
     }
+    // A failed preflight has no external effect. Fence only once the read
+    // succeeds and the dispatch is imminent, never after issuing the push.
+    signal?.throwIfAborted();
+    persistProposal(false);
     try {
-      const last = await this.#branchHead(target, target.branch, signal);
-      return classify(last) ?? { pushed: false, headSha: last };
+      await untilAborted(
+        quarantine.push(target.project, target.branch, sha, expected, repository),
+        signal,
+      );
+    } catch (error) {
+      if (error instanceof RepositoryIdentityMismatch) throw error;
+      // An exception after dispatch is not proof that Git made no mutation.
+    }
+    signal?.throwIfAborted();
+    try {
+      const after = await this.#branchHead(target, target.branch, signal);
+      if (after === sha) return { pushed: true, headSha: sha };
+      if (after !== expected) {
+        this.#event(target, "session.remote_conflict", { verifiedHead: expected });
+        return { pushed: false, headSha: null, remoteConflict: true };
+      }
     } catch {
       signal?.throwIfAborted();
-      return { pushed: false, headSha: null };
     }
+    return { pushed: false, headSha: null, unconfirmed: true };
   }
 
   async #quiet(target: Target): Promise<void> {

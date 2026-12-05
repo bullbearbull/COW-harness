@@ -41,7 +41,7 @@ export interface PullRequestDiff {
   truncated: boolean;
 }
 
-export interface PullRequestStatus {
+export interface PullRequestIdentity {
   number: number;
   url: string;
   state: "open" | "closed" | "merged";
@@ -50,6 +50,9 @@ export interface PullRequestStatus {
   headRepo: string | null;
   baseRef: string;
   headSha: string;
+}
+
+export interface PullRequestStatus extends PullRequestIdentity {
   mergeable: boolean | null;
   checks: { name: string; status: string; conclusion: string | null }[];
   reviews: {
@@ -91,6 +94,10 @@ export interface RepoHost {
     title: string;
     body: string;
   }): Promise<PullRequestOpened>;
+  /** Find only an exact, uniquely matching open pull after a lost create response. */
+  findOpenPullRequest?(
+    input: Parameters<RepoHost["openPullRequest"]>[0],
+  ): Promise<PullRequestOpened | null>;
   pullRequestHead(repo: string, pr: number): Promise<string>;
   /** Read immutable merge evidence without merging or writing. */
   pullRequestMergeResult(repo: string, pr: number): Promise<PullRequestMergeResult | null>;
@@ -103,6 +110,8 @@ export interface RepoHost {
   branchHead(repo: string, branch: string): Promise<string | null>;
   deleteBranch(input: { repo: string; branch: string; sha: string }): Promise<void>;
   compareBranches(repo: string, base: string, head: string): Promise<BranchComparison>;
+  /** Read only the scoped pull identity and state, without checks, reviews or merge work. */
+  pullRequestIdentity(repo: string, pr: number): Promise<PullRequestIdentity>;
   pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus>;
   pullRequestDiff(repo: string, pr: number): Promise<PullRequestDiff>;
 }

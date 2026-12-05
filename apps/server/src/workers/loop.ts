@@ -23,8 +23,10 @@ import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js"
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
 import {
+  CheckpointMissing,
   type FinishControl,
   type FinishResult,
+  publicationRefusalMessage,
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
@@ -41,6 +43,11 @@ import { cancelUnstartedWorker } from "./unstarted.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 export interface SessionFinalizer {
+  pinPublication?(
+    sessionId: string,
+    resumeFrom: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void>;
   finalize(
     sessionId: string,
     outcome: "done" | "canceled" | "error",
@@ -92,6 +99,7 @@ interface TerminalRecord {
   cleanupError?: ToolFailure | undefined;
   finalizerFailure?: string | undefined;
   verified?: FinishResult | undefined;
+  checkpointMissing?: boolean;
 }
 
 interface Deadline {
@@ -387,6 +395,8 @@ export class BuiltinWorkers implements WorkerGateway {
       if (session.canceled !== undefined) controller.abort();
       checkTime();
       if (first) {
+        if (row.writes)
+          await this.#deps.finalizer?.pinPublication?.(row.id, request.resumeFrom, signal);
         this.#event(session, "session.preparing", {});
         session.preparationStarted = true;
         await this.#prepareWorkspace(
@@ -1009,6 +1019,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     let finalized = false;
     let verified: undefined | FinishResult;
+    let checkpointMissing = false;
     if (session.writes && stopped) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
@@ -1041,6 +1052,7 @@ export class BuiltinWorkers implements WorkerGateway {
           );
           finalized = true;
         } catch (error) {
+          checkpointMissing = error instanceof CheckpointMissing;
           if (error === timeout || error instanceof RepairCleanupFailure) {
             stopped = false;
             cleanupError = error instanceof RepairCleanupFailure ? error : timeout;
@@ -1059,6 +1071,7 @@ export class BuiltinWorkers implements WorkerGateway {
       finalized,
       cleanupError,
       finalizerFailure,
+      checkpointMissing,
       verified:
         verified === undefined
           ? undefined
@@ -1163,12 +1176,20 @@ export class BuiltinWorkers implements WorkerGateway {
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
+      } else if (terminal.checkpointMissing) {
+        this.#emit(
+          session,
+          { type: "error", body: publicationRefusalMessage("checkpoint_missing") },
+          "error",
+        );
       } else if (verified?.publicationRefused) {
         this.#emit(
           session,
           {
             type: "error",
-            body: "Publication refused: the push URL does not match the repository host. Checked changes were retained.",
+            body:
+              publicationRefusalMessage(verified.publicationRefused) +
+              (verified.unpushedRef === undefined ? "" : " Checked changes were retained."),
           },
           "error",
         );

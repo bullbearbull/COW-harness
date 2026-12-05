@@ -734,6 +734,13 @@ describe("HTTP API", () => {
       expect(await rest.text()).not.toContain(syntheticToken);
 
       const normal = { ...input, body: "A normal PR body." };
+      const meta = { actor: call.agent, trust: "relay" as const, threadId: thread.id };
+      const issue = s.engine.board.createIssue(
+        { projectId: s.projectId, threadId: thread.id, title: "Publication fixture" },
+        meta,
+      );
+      s.engine.board.updateIssue(issue.id, { branch: normal.head }, meta);
+      s.repo.branches.set(`${normal.repo}:${normal.head}`, "a".repeat(40));
       await ok(s, call, "pr_open", normal);
       const latestCall = s.engine.log.list({ types: ["tool.call"], latest: 1 }).at(0)?.line.payload;
       expect(latestCall).toEqual({ tool: "pr_open", callId: expect.any(String), input: normal });
