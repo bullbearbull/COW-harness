@@ -465,8 +465,8 @@ it("commits the rejection audit for each transactional Orchestrator tool", async
     const audit = engine.log.list({ threadId: thread.id, types: ["thread.work_rejected"] });
     expect(audit).toHaveLength(4);
     expect(audit.map(({ line }) => line.payload)).toEqual(
-      Array.from({ length: 4 }, () => ({
-        operation: "wake",
+      ["wake", "wake", "decision_request", "wake"].map((operation) => ({
+        operation,
         status: "done",
         reason: "thread_closed",
       })),
@@ -636,42 +636,110 @@ it("retains the start fence for boot recovery if terminal persistence remains un
   }
 });
 
-it("retries the queued lookup on a repeated reopen without re-executing a claimed wake", async () => {
+function deferThreadWake(f: Awaited<ReturnType<typeof fixture>>, state: "queued" | "running") {
+  const { engine, thread } = f;
+  const trigger = engine.log.append({
+    projectId: f.projectId,
+    threadId: thread.id,
+    type: "thread.fixture",
+    actor: f.call.agent,
+    trust: "relay",
+    payload: {},
+  });
+  engine.database.db
+    .insert(agentWake)
+    .values({
+      agentId: thread.orchestratorId,
+      triggerId: trigger.id,
+      state,
+      attempts: state === "running" ? 1 : 0,
+      queuedAt: trigger.ts,
+    })
+    .run();
+  return () =>
+    engine.database.db.select().from(agentWake).where(eq(agentWake.triggerId, trigger.id)).get();
+}
+
+function busyLookup(): never {
+  throw new Error("Fixture lookup wrapper", {
+    cause: Object.assign(new Error("Fixture SQLite write lock"), { code: "SQLITE_BUSY" }),
+  });
+}
+
+it("automatically rechecks a reopened or blocked thread without executing claimed wakes", async () => {
   const f = await fixture();
   try {
     const { engine, thread } = f;
-    const enqueue = vi.spyOn(engine.scheduler, "enqueue").mockImplementationOnce(() => undefined);
-    const trigger = engine.messages.post({
-      projectId: f.projectId,
-      threadId: thread.id,
-      from: f.toolCall.agent,
-      to: f.call.agent,
-      kind: "thread.note",
-      body: { text: "Accepted before an old completion." },
-      trust: "relay",
-    });
-    enqueue.mockRestore();
+    const queued = deferThreadWake(f, "queued");
+    const running = deferThreadWake(f, "running");
     engine.board.setThreadStatus(thread.id, "done");
-    const lookup = vi.spyOn(WakeStore.prototype, "queuedForThread").mockImplementationOnce(() => {
-      throw new Error("Fixture transient queued lookup failure");
-    });
+    const lookup = vi
+      .spyOn(WakeStore.prototype, "queuedForThread")
+      .mockImplementationOnce(busyLookup);
     expect(await (await f.lifecycle("reopen")).json()).toMatchObject({
       changed: true,
       status: "working",
     });
-    const wake = () =>
-      engine.database.db.select().from(agentWake).where(eq(agentWake.triggerId, trigger.id)).get();
-    expect(wake()).toMatchObject({ state: "queued", attempts: 0 });
+    expect(queued()).toMatchObject({ state: "queued", attempts: 0 });
+    engine.board.setThreadStatus(thread.id, "blocked");
+    await engine.idle();
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(engine.board.getThread(thread.id)?.status).toBe("blocked");
+    expect(queued()).toMatchObject({ state: "done", attempts: 1 });
+    expect(running()).toMatchObject({ state: "running", attempts: 1 });
     expect(await (await f.lifecycle("reopen")).json()).toMatchObject({
       changed: false,
-      status: "working",
+      status: "blocked",
     });
     await engine.idle();
-    expect(wake()).toMatchObject({ state: "done", attempts: 1 });
-    expect((await f.lifecycle("reopen")).status).toBe(200);
-    await engine.idle();
-    expect(wake()).toMatchObject({ state: "done", attempts: 1 });
+    expect(queued()).toMatchObject({ state: "done", attempts: 1 });
+    expect(running()).toMatchObject({ state: "running", attempts: 1 });
     expect(lookup).toHaveBeenCalledTimes(3);
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it("stops after four lookup retries and permits a later reopen request", async () => {
+  const f = await fixture();
+  try {
+    const queued = deferThreadWake(f, "queued");
+    f.engine.board.setThreadStatus(f.thread.id, "done");
+    const lookup = vi.spyOn(WakeStore.prototype, "queuedForThread").mockImplementation(busyLookup);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await f.lifecycle("reopen")).status).toBe(200);
+    await f.engine.idle();
+    expect(lookup).toHaveBeenCalledTimes(5);
+    expect(queued()).toMatchObject({ state: "queued", attempts: 0 });
+    lookup.mockRestore();
+    f.engine.board.setThreadStatus(f.thread.id, "blocked");
+    expect(await (await f.lifecycle("reopen")).json()).toMatchObject({
+      changed: false,
+      status: "blocked",
+    });
+    await f.engine.idle();
+    expect(queued()).toMatchObject({ state: "done", attempts: 1 });
+    expect(f.engine.board.getThread(f.thread.id)?.status).toBe("blocked");
+  } finally {
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it("drops a lookup retry if the thread has become closed", async () => {
+  const f = await fixture();
+  try {
+    const queued = deferThreadWake(f, "queued");
+    f.engine.board.setThreadStatus(f.thread.id, "done");
+    const lookup = vi
+      .spyOn(WakeStore.prototype, "queuedForThread")
+      .mockImplementationOnce(busyLookup);
+    expect((await f.lifecycle("reopen")).status).toBe(200);
+    f.engine.board.setThreadStatus(f.thread.id, "hidden");
+    await f.engine.idle();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(queued()).toMatchObject({ state: "queued", attempts: 0 });
   } finally {
     await f.engine.close();
     vi.restoreAllMocks();
@@ -776,3 +844,262 @@ it("replays only completed scoped issue receipts on a closed thread, without dis
     vi.restoreAllMocks();
   }
 });
+
+function makeMergeCard(
+  f: Awaited<ReturnType<typeof fixture>>,
+  { pr = 1, choose }: { pr?: number; choose?: number } = {},
+) {
+  const { engine, thread } = f;
+  const card = engine.board.createDecision({
+    id: engine.ids.next("dec"),
+    threadId: thread.id,
+    issueId: null,
+    request: {
+      ...request,
+      options: [{ ...request.options[0], executes: true }, request.options[1]],
+      action: { type: "pr.merge", repo: "acme/app", pr, headSha: "a".repeat(40), method: "squash" },
+    },
+    requestEventId: thread.openEventId,
+  });
+  if (choose !== undefined) engine.board.answerDecision(card.id, choose, f.ownerId, "principal");
+  return card;
+}
+
+function recordHost(
+  f: Awaited<ReturnType<typeof fixture>>,
+  id: string,
+  hostOutcome: unknown,
+  token = principal,
+) {
+  return f.app.request(`/api/decisions/${id}/host-outcome`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ hostOutcome }),
+  });
+}
+
+it.each(["merged", "not_merged"])(
+  "lets only the owner record %s for an unresolved merge, without any host operation",
+  async (outcome) => {
+    const f = await fixture();
+    try {
+      const { engine, thread, call, repo } = f;
+      const card = makeMergeCard(f, { choose: 0 });
+      const key = effectKey("decision", card.id);
+      engine.board.claimExternal(key, "fixture");
+      const merge = vi.spyOn(repo, "mergePullRequest");
+      const read = vi.spyOn(repo, "pullRequestMergeResult");
+      const head = vi.spyOn(repo, "pullRequestHead");
+      expect((await f.lifecycle("complete")).status).toBe(409);
+      expect(await (await f.get(`/api/threads/${thread.id}`)).json()).toMatchObject({
+        decisions: [{ id: card.id, canRecordMergeHostOutcome: true }],
+      });
+      expect((await recordHost(f, card.id, outcome, stranger)).status).toBe(403);
+      expect((await recordHost(f, card.id, "retry")).status).toBe(400);
+      // Orchestrators and Workers have no tool for recording a host result.
+      expect(
+        (
+          await fails(f, call, "record_merge_host_outcome", {
+            decisionId: card.id,
+            hostOutcome: outcome,
+          })
+        ).code,
+      ).toBe("forbidden");
+      const response = await recordHost(f, card.id, outcome);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ hostOutcome: outcome });
+      expect((await recordHost(f, card.id, outcome)).status).toBe(200);
+      expect(
+        (await recordHost(f, card.id, outcome === "merged" ? "not_merged" : "merged")).status,
+      ).toBe(409);
+      expect(engine.board.getExternal(key)?.result).toMatchObject({
+        reason: "merge_host_outcome_recorded",
+        hostOutcome: outcome,
+      });
+      expect(engine.board.getDecision(card.id)).toMatchObject({
+        status: "withdrawn",
+        executedAt: null,
+      });
+      expect(
+        engine.log
+          .list({ threadId: thread.id, types: ["decision.merge_outcome_recorded"] })
+          .map(({ line }) => line),
+      ).toMatchObject([
+        {
+          actor: { kind: "human", id: f.ownerId },
+          trust: "principal",
+          causedBy: card.requestEventId,
+          payload: {
+            decisionId: card.id,
+            hostOutcome: outcome,
+            pr: 1,
+            pinnedHeadSha: "a".repeat(40),
+          },
+        },
+      ]);
+      expect((await fails(f, call, "decision_execute", { decisionId: card.id })).code).toBe(
+        "forbidden",
+      );
+      expect(merge).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(head).not.toHaveBeenCalled();
+      expect((await f.lifecycle("complete")).status).toBe(200);
+      expect((await f.lifecycle("hide")).status).toBe(200);
+    } finally {
+      await f.engine.close();
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it("records legacy uncertain evidence but never replaces a clean answer, refusal, or executed merge", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread, call } = f;
+    const meta = {
+      actor: call.agent,
+      trust: "relay" as const,
+      threadId: thread.id,
+      projectId: f.projectId,
+    };
+    const uncertain = makeMergeCard(f, { choose: 0 });
+    engine.board.recordExecution(uncertain.id, { ok: false, detail: { code: "timeout" } }, meta);
+    expect((await recordHost(f, uncertain.id, "not_merged")).status).toBe(200);
+    const fresh = makeMergeCard(f, { choose: 0 });
+    const open = makeMergeCard(f);
+    const wait = makeMergeCard(f, { choose: 1 });
+    const refused = makeMergeCard(f, { choose: 0 });
+    engine.board.recordExecution(
+      refused.id,
+      {
+        ok: false,
+        outcome: "no_effect",
+        detail: { retryable: true },
+      },
+      meta,
+    );
+    const executed = makeMergeCard(f, { choose: 0 });
+    engine.board.recordExecution(executed.id, { ok: true, detail: {} }, meta);
+    for (const card of [fresh, open, wait, refused, executed])
+      expect((await recordHost(f, card.id, "merged")).status).toBe(409);
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it("rejects a manual record while the host call is still running, then accepts its uncertain result", async () => {
+  const f = await fixture();
+  const release = deferred();
+  try {
+    const { engine, repo, call } = f;
+    const card = makeMergeCard(f, { choose: 0 });
+    repo.heads.set("acme/app#1", "a".repeat(40));
+    const dispatched = deferred();
+    const merge = vi.spyOn(repo, "mergePullRequest").mockImplementation(async () => {
+      dispatched.resolve();
+      await release.promise;
+      throw new Error("Fixture lost response.");
+    });
+    const execute = fails(f, call, "decision_execute", { decisionId: card.id });
+    await dispatched.promise;
+    expect((await recordHost(f, card.id, "not_merged")).status).toBe(409);
+    release.resolve();
+    await execute;
+    expect(engine.board.getDecision(card.id)?.execution?.outcome).toBe("result_unknown");
+    expect((await recordHost(f, card.id, "not_merged")).status).toBe(200);
+    expect(merge).toHaveBeenCalledTimes(1);
+  } finally {
+    release.resolve();
+    await f.engine.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it("blocks on retryable no-effect until the merge succeeds or is withdrawn", async () => {
+  const f = await fixture();
+  try {
+    const { engine, thread, call, repo } = f;
+    const meta = {
+      projectId: f.projectId,
+      threadId: thread.id,
+      actor: call.agent,
+      trust: "relay" as const,
+    };
+    const retry = [
+      makeMergeCard(f, { pr: 1, choose: 0 }),
+      makeMergeCard(f, { pr: 2, choose: 0 }),
+    ] as const;
+    const finished = makeMergeCard(f, { pr: 3, choose: 0 });
+    for (const card of [...retry, finished])
+      engine.board.recordExecution(
+        card.id,
+        {
+          ok: false,
+          outcome: "no_effect",
+          detail: { retryable: card.id !== finished.id },
+        },
+        meta,
+      );
+    const result = await f.lifecycle("complete");
+    expect(result.status).toBe(409);
+    expect(await result.json()).toMatchObject({
+      blockers: retry.map(({ id }) => ({ kind: "merge", id })),
+    });
+    const [succeeds, withdrawn] = retry;
+    repo.heads.set("acme/app#1", "a".repeat(40));
+    await ok(f, call, "decision_execute", { decisionId: succeeds.id });
+    await ok(f, call, "decision_close", {
+      decisionId: withdrawn.id,
+      reason: "No further retry needed.",
+    });
+    expect((await f.lifecycle("complete")).status).toBe(200);
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it.each(["done", "hidden"])(
+  "durably audits fresh keyed and unkeyed decision requests rejected by a %s thread",
+  async (status) => {
+    const f = await fixture();
+    try {
+      const { engine, thread, call } = f;
+      const replay = { ...request, idempotencyKey: "completed" };
+      const made = await ok(f, call, "decision_request", replay);
+      await ok(f, call, "decision_close", {
+        decisionId: made.decisionId,
+        reason: "Fixture cleanup.",
+      });
+      expect((await f.lifecycle("complete")).status).toBe(200);
+      if (status === "hidden") expect((await f.lifecycle("hide")).status).toBe(200);
+      expect(await ok(f, call, "decision_request", replay)).toEqual(made);
+      for (const input of [request, { ...request, idempotencyKey: "fresh" }]) {
+        expect(await fails(f, call, "decision_request", input)).toMatchObject({
+          code: "conflict",
+          retryable: false,
+          message: "Reopen this thread before sending new work.",
+        });
+      }
+      const audits = engine.log.list({ threadId: thread.id, types: ["thread.work_rejected"] });
+      expect(audits).toHaveLength(2);
+      for (const { line } of audits) {
+        expect(line.payload).toEqual({
+          operation: "decision_request",
+          status,
+          reason: "thread_closed",
+        });
+        expect(engine.log.get(line.causedBy ?? "")?.line.payload.tool).toBe("decision_request");
+      }
+      expect(engine.board.listDecisions(thread.id)).toHaveLength(1);
+      expect(
+        engine.board.findIdempotent(call.agent.id, "decision_request", "fresh"),
+      ).toBeUndefined();
+      expect((await f.lifecycle("reopen")).status).toBe(200);
+      expect(
+        await ok(f, call, "decision_request", { ...request, idempotencyKey: "fresh" }),
+      ).toHaveProperty("decisionId");
+    } finally {
+      await f.engine.close();
+    }
+  },
+);

@@ -140,6 +140,30 @@ export class Scheduler {
     this.#tails.set(agentId, next);
   }
 
+  /** Retry only a read of queued wake IDs; actual claims still happen in enqueue. */
+  async retryQueuedLookup(lookup: () => void): Promise<void> {
+    if (this.#closing) return;
+    this.#pending++;
+    try {
+      for (let retry = 0; !this.#closing; retry++) {
+        try {
+          lookup();
+          return;
+        } catch (error) {
+          const delay = WAKE_RETRY_DELAYS_MS[retry];
+          if (delay === undefined || !retryableWakeError(error)) {
+            this.#logError(error);
+            return;
+          }
+          await this.#waitToRetry(this.#cancelClaims, delay);
+        }
+      }
+    } finally {
+      this.#pending--;
+      if (this.#pending === 0) this.#notifyIdle();
+    }
+  }
+
   idle(): Promise<void> {
     if (this.#pending === 0 || this.#lifetime.signal.aborted) return Promise.resolve();
     return new Promise((resolve) => this.#waiters.push(resolve));
@@ -207,6 +231,8 @@ export class Scheduler {
  * alone; a person's message resets the count for the project.
  */
 export class Router {
+  readonly #queuedLookups = new Set<string>();
+
   constructor(
     private readonly board: Board,
     private readonly scheduler: Scheduler,
@@ -281,11 +307,17 @@ export class Router {
           line.payload.action === "reopen" &&
           line.payload.after === "working"))
     ) {
-      const reopened = this.board.getThread(line.thread);
-      if (reopened?.projectId === line.project && reopened.status === "working") {
-        for (const wake of this.store.queuedForThread(line.project, reopened.id))
-          this.scheduler.enqueue(wake.agentId, wake.triggerId);
-      }
+      const threadId = line.thread;
+      if (this.#queuedLookups.has(threadId)) return;
+      this.#queuedLookups.add(threadId);
+      void this.scheduler
+        .retryQueuedLookup(() => {
+          const reopened = this.board.getThread(threadId);
+          if (reopened?.projectId !== line.project || isClosedThread(reopened.status)) return;
+          for (const wake of this.store.queuedForThread(line.project, threadId))
+            this.scheduler.enqueue(wake.agentId, wake.triggerId);
+        })
+        .finally(() => this.#queuedLookups.delete(threadId));
       return;
     }
     if (!line.type.startsWith("message.")) return;

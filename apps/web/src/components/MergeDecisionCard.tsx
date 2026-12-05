@@ -1,4 +1,4 @@
-import { GitSha, PreservedRetirement } from "@cow-harness/protocol";
+import { GitSha, MergeHostOutcome, PreservedRetirement } from "@cow-harness/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
 import type { ApiClient } from "../api/client";
@@ -66,11 +66,13 @@ function MergeDecisionCard(props: Props) {
   const { api, decision } = props;
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement | null>(null);
+  const recorded = hostObservation(decision);
   const unknown = needsConfirmation(decision, api.mergeAnswerState(decision.id));
   return (
     <section className="decision" aria-label="Merge decision">
       <h3>{api.reviewText(decision.request.question)}</h3>
       {!open && unknown && <p role="status">Confirmation needed.</p>}
+      {!open && recorded !== undefined && <p role="status">{observationText(recorded)}</p>}
       {!open && (
         <button ref={opener} type="button" onClick={() => setOpen(true)}>
           Review merge
@@ -89,8 +91,22 @@ function MergeDecisionCard(props: Props) {
   );
 }
 
+function hostObservation(decision: DecisionView): MergeHostOutcome | undefined {
+  const detail = decision.execution?.detail;
+  return detail?.reason === "merge_host_outcome_recorded"
+    ? MergeHostOutcome.safeParse(detail.hostOutcome).data
+    : undefined;
+}
+
+function observationText(outcome: MergeHostOutcome) {
+  return outcome === "merged"
+    ? "Owner checked the host: merged. Recording this did not run a merge."
+    : "Owner checked the host: not merged. Recording this did not run a merge.";
+}
+
 function needsConfirmation(decision: DecisionView, state?: MergeAnswerState): boolean {
   return (
+    decision.canRecordMergeHostOutcome === true ||
     (state?.status === "unconfirmed" && decision.status === "open") ||
     decision.execution?.outcome === "result_unknown" ||
     decision.execution?.detail.reason === "merge_outcome_unknown"
@@ -135,6 +151,7 @@ function MergeReviewPanel({
   const [needsRead, setNeedsRead] = useState(false);
   const [preflightUnknown, setPreflightUnknown] = useState(false);
   const [error, setError] = useState("");
+  const [recorded, setRecorded] = useState<MergeHostOutcome | undefined>();
 
   const options = decision.request.options.map((option, index) => ({ ...option, index }));
   const mergeOptions = options.filter(({ executes }) => executes === true);
@@ -262,6 +279,37 @@ function MergeReviewPanel({
     }
   }
 
+  async function recordHostOutcome(outcome: MergeHostOutcome) {
+    if (
+      pending.current ||
+      stale ||
+      recorded !== undefined ||
+      decision.canRecordMergeHostOutcome !== true
+    )
+      return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    const controller = new AbortController();
+    readController.current = controller;
+    try {
+      const result = await api.recordMergeHostOutcome(decision.id, outcome, controller.signal);
+      if (!controller.signal.aborted) setRecorded(result.hostOutcome);
+    } catch {
+      if (!controller.signal.aborted)
+        setError("The recording could not be confirmed. Refresh the review to check the card.");
+    } finally {
+      pending.current = false;
+      readController.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        reviewRead.reload();
+        onAccepted();
+      }
+    }
+  }
+
+  const observation = hostObservation(decision) ?? recorded;
   const execution = decision.execution;
   return (
     <section
@@ -273,18 +321,33 @@ function MergeReviewPanel({
       <p>Card status: {decision.status}</p>
       {decision.request.reason && <p>{api.reviewText(decision.request.reason)}</p>}
       {busy && <p role="status">Checking the decision…</p>}
-      {unconfirmed && (
+      {observation !== undefined && <p role="status">{observationText(observation)}</p>}
+      {observation === undefined && unconfirmed && (
         <p role="status">Confirmation needed. Refresh the review to check the current card.</p>
       )}
-      {!unconfirmed && (state?.status === "submitted" || decision.status === "answered") && (
-        <p role="status">
-          {execution?.ok
-            ? "Decision completed."
-            : execution
-              ? "The action did not complete."
-              : "Decision received. No merge is confirmed yet."}
-        </p>
+      {observation === undefined && decision.canRecordMergeHostOutcome === true && (
+        <fieldset disabled={busy || stale}>
+          <legend>Record the outcome you verified directly at the host</legend>
+          <p>This closes the approval without running or retrying a merge.</p>
+          <button type="button" onClick={() => void recordHostOutcome("merged")}>
+            Host checked: merged
+          </button>
+          <button type="button" onClick={() => void recordHostOutcome("not_merged")}>
+            Host checked: not merged
+          </button>
+        </fieldset>
       )}
+      {observation === undefined &&
+        !unconfirmed &&
+        (state?.status === "submitted" || decision.status === "answered") && (
+          <p role="status">
+            {execution?.ok
+              ? "Decision completed."
+              : execution
+                ? "The action did not complete."
+                : "Decision received. No merge is confirmed yet."}
+          </p>
+        )}
       {(needsRead || revisionChanged) && (
         <p role="alert">
           Read the review again. The previous diff cannot be used to merge a changed revision.

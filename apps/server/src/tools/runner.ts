@@ -172,6 +172,9 @@ export class ToolRunner {
     const key = input.idempotencyKey;
     if (key === undefined) return maskValue(await handler(input, call));
 
+    const decisionThread =
+      tool === "decision_request" ? requireOwnedThread(this.#board, call) : undefined;
+
     if (tool === "issue_save") {
       // Issue updates can carry old and new tool receipts. Replay after
       // checking both scope and ownership, not after checking thread status.
@@ -190,6 +193,15 @@ export class ToolRunner {
       }
       return maskValue(earlier.result.data);
     }
+    // Rejection must commit independently of the receipt transaction. A
+    // successful keyed creation below still commits its card and receipt together.
+    if (decisionThread !== undefined)
+      this.#board.requireOpenThread(
+        decisionThread,
+        { actor: call.agent, threadId: call.threadId, trust: "relay", causedBy: call.callEventId },
+        "decision_request",
+      );
+
     const save = (data: unknown) => {
       const safe = maskValue(data);
       // Save completed work before propagating cancellation. Recovery fences

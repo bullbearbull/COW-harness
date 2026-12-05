@@ -30,6 +30,7 @@ export {
   type DecisionRequestIssue,
   DecisionRequestShape,
   GuardedAction,
+  MergeHostOutcome,
   MergeMethod,
   PreservedRetirement,
 } from "./decisions.js";
