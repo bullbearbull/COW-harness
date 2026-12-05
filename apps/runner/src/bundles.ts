@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { devNull } from "node:os";
 import path from "node:path";
@@ -87,19 +87,58 @@ export async function receiveBundle(req: IncomingMessage, file: string): Promise
   }
 }
 
+const bundlePrefix = ".runner-bundle-";
+const cleanupWarning = () =>
+  console.warn("The runner could not remove temporary Git bundle storage.");
+
+export async function tidyBundles(root: string): Promise<void> {
+  try {
+    const folders = await readdir(root, { withFileTypes: true });
+    await Promise.all(
+      folders
+        .filter((dir) => dir.isDirectory() && /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(dir.name))
+        .map((dir) =>
+          rm(path.join(root, dir.name), { recursive: true, force: true }).catch(cleanupWarning),
+        ),
+    );
+  } catch (error) {
+    if (
+      typeof error !== "object" ||
+      error === null ||
+      !("code" in error) ||
+      error.code !== "ENOENT"
+    )
+      cleanupWarning();
+  }
+}
+
+export async function verifyBundleWorkspace(
+  workspaces: Workspaces,
+  input: BundleTarget,
+  expected: string,
+) {
+  const { issueId, sessionId, generation, branch, base, head } = input;
+  validateGeneration(generation);
+  validateBranch(branch);
+  validateSha(base);
+  validateSha(head);
+  if (base.length !== head.length || base === head) throw invalid();
+  await workspaces.requireBundleOwner(issueId, generation, sessionId);
+  const state = await workspaces.status(issueId, true);
+  if (state.branch !== branch || state.head !== expected || !state.clean) throw conflict();
+}
+
 export async function privateBundle<T>(
   root: string,
   callback: (dir: string, file: string) => Promise<T>,
 ) {
-  const dir = await mkdtemp(path.join(root, ".runner-bundle-")).catch(() => {
+  const dir = await mkdtemp(path.join(root, bundlePrefix)).catch(() => {
     throw upstream();
   });
   try {
     return await callback(dir, path.join(dir, "transfer.bundle"));
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {
-      throw upstream();
-    });
+    await rm(dir, { recursive: true, force: true }).catch(cleanupWarning);
   }
 }
 
@@ -112,17 +151,8 @@ export async function workspaceBundle(
   program = "git",
 ): Promise<Buffer | undefined> {
   const { issueId, sessionId, generation, branch, base, head } = input;
-  validateGeneration(generation);
-  validateBranch(branch);
-  validateSha(base);
-  validateSha(head);
-  if (base.length !== head.length || base === head) throw invalid();
   const ref = `refs/heads/${branch}`;
-  const verifyWorkspace = async (expected: string) => {
-    await workspaces.requireBundleOwner(issueId, generation, sessionId);
-    const state = await workspaces.status(issueId, true);
-    if (state.branch !== branch || state.head !== expected || !state.clean) throw conflict();
-  };
+  const verifyWorkspace = (expected: string) => verifyBundleWorkspace(workspaces, input, expected);
   await verifyWorkspace(mode === "import" ? base : head);
   const repo = workspaces.repoPath(issueId);
   const worktree = workspaces.worktreePath(issueId);
@@ -174,22 +204,52 @@ export async function workspaceBundle(
   await isolated("merge-base", "--is-ancestor", base, head).catch(() => {
     throw conflict();
   });
+  const gitlinks = await isolated("diff-tree", "-r", "--raw", "-z", "--no-renames", base, head);
+  if (
+    gitlinks
+      .split("\0")
+      .some(
+        (entry, index) => index % 2 === 0 && /^:(?:160000 [0-9]{6}|[0-9]{6} 160000) /u.test(entry),
+      )
+  )
+    throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
   await isolated("update-ref", `refs/cow/bundle/${randomUUID()}`, head);
   await verifyWorkspace(base);
   // Only verified objects enter the real repository; unbundle does not move refs.
   await destination("bundle", "unbundle", file);
   await verifyWorkspace(base);
-  await destination("update-ref", "--no-deref", ref, head, base).catch(() => {
-    throw conflict();
-  });
   const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
+  let advanced = false;
   try {
     await checkout("read-tree", "-m", "-u", base, head);
-  } catch {
-    // Restore the branch only if it still points to our committed update.
-    await destination("update-ref", "--no-deref", ref, base, head).catch(() => {
+    const expectedTree = await destination("rev-parse", `${head}^{tree}`);
+    if (
+      (await checkout("write-tree")) !== expectedTree ||
+      (await checkout("ls-files", "--others", "-z")) !== ""
+    )
       throw upstream();
-    });
-    throw upstream();
+    await checkout("diff-files", "--quiet", "--ignore-submodules=none");
+    await workspaces.requireBundleOwner(issueId, generation, sessionId);
+    await destination("update-ref", "--no-deref", ref, head, base);
+    advanced = true;
+    await verifyWorkspace(head);
+  } catch {
+    try {
+      await workspaces.requireBundleOwner(issueId, generation, sessionId);
+      if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
+      if (advanced) await destination("update-ref", "--no-deref", ref, base, head);
+      if ((await destination("rev-parse", "--verify", ref)) !== base) throw conflict();
+      await checkout("read-tree", "--reset", "-u", base);
+      await verifyWorkspace(base);
+    } catch {
+      throw new RunnerError(
+        "upstream",
+        "Git bundle import could not be rolled back. Workspace cleanup required.",
+      );
+    }
+    throw new RunnerError(
+      "upstream",
+      "Git bundle import failed. The branch, index, and worktree were restored.",
+    );
   }
 }

@@ -261,19 +261,24 @@ export class RunnerClient {
         "The runner connection failed; the request outcome is unknown.",
       );
     }
-    if (timeoutStatuses.has(response.status)) {
+    const cancelResponse = () => {
       try {
         // Initiate cancellation without letting a broken stream delay the timeout.
         void response.body?.cancel().catch(() => {});
       } catch {
-        // Preserve the timeout even if the body cannot be canceled.
+        // Preserve the original failure even if the body cannot be canceled.
       }
+    };
+    if (timeoutStatuses.has(response.status)) {
+      cancelResponse();
       throw timeout();
     }
 
     if (bundle?.download && response.ok) {
-      if (response.headers.get("content-type") !== BUNDLE_TYPE || response.body === null)
+      if (response.headers.get("content-type") !== BUNDLE_TYPE || response.body === null) {
+        cancelResponse();
         throw invalidResponse();
+      }
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let size = 0;

@@ -10,6 +10,8 @@ import {
   IMPORT_BUNDLE,
   privateBundle,
   receiveBundle,
+  tidyBundles,
+  verifyBundleWorkspace,
   workspaceBundle,
 } from "./bundles.js";
 import { type CommandRule, startCommand } from "./commands.js";
@@ -184,6 +186,8 @@ export function createRunnerHandler({
   readToken,
   commandPath,
 }: RunnerHandlerOptions): RequestListener {
+  const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
+  let receivingBundles = 0;
   const expectedToken = digest(token);
   const readDigest = readToken ? digest(readToken) : undefined;
   if (readDigest !== undefined && timingSafeEqual(expectedToken, readDigest)) {
@@ -494,25 +498,36 @@ export function createRunnerHandler({
           head: requiredString(input.head),
         };
         const work = workspaces.worktreePath(target.issueId);
-        const result = await workspaces.withBundleStorage((root, git) =>
-          privateBundle(root, async (dir, file) => {
-            if (path === IMPORT_BUNDLE) await receiveBundle(req, file);
-            return queue(target.issueId, async () => {
-              requireNotRemoving(target.issueId);
-              if (runningChildren.has(target.issueId))
-                throw new RunnerError("conflict", "A workspace command is still running.");
-              await tracker.requireStoppedWorkspaceGroups(work);
-              return workspaceBundle(
-                workspaces,
-                target,
-                dir,
-                file,
-                path === IMPORT_BUNDLE ? "import" : "export",
-                git,
-              );
-            });
-          }),
-        );
+        const importing = path === IMPORT_BUNDLE;
+        if (importing && receivingBundles >= 2)
+          throw new RunnerError("limit", "The runner already has two Git bundle uploads admitted.");
+        if (importing) receivingBundles++;
+        let result: Buffer | undefined;
+        try {
+          result = await queue(target.issueId, async () => {
+            requireNotRemoving(target.issueId);
+            if (runningChildren.has(target.issueId))
+              throw new RunnerError("conflict", "A workspace command is still running.");
+            await tracker.requireStoppedWorkspaceGroups(work);
+            await verifyBundleWorkspace(workspaces, target, importing ? target.base : target.head);
+            await bundleStorageReady;
+            return workspaces.withBundleStorage((root, git) =>
+              privateBundle(root, async (dir, file) => {
+                if (importing) await receiveBundle(req, file);
+                return workspaceBundle(
+                  workspaces,
+                  target,
+                  dir,
+                  file,
+                  importing ? "import" : "export",
+                  git,
+                );
+              }),
+            );
+          });
+        } finally {
+          if (importing) receivingBundles--;
+        }
         if (result === undefined) send(res, 200, { head: target.head });
         else {
           res.writeHead(200, {
