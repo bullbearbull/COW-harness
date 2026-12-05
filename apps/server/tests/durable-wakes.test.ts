@@ -290,18 +290,21 @@ describe("durable routing", () => {
     const { engine: seed, owner, project, start, quiet } = fixture();
     seed.close();
     const engine = start(startedModel);
-    engine.postChat(project.id, owner.id, "Running fixture");
-    engine.postChat(project.id, owner.id, "Waiting fixture");
+    const running = engine.postChat(project.id, owner.id, "Running fixture");
+    const queued = engine.postChat(project.id, owner.id, "Waiting fixture");
+    const wake = (e: Engine, id: string) => rows(e).find(({ triggerId }) => triggerId === id);
     const signal = await entered;
     const idle = engine.idle();
-    expect(rows(engine).map((row) => row.state)).toEqual(["running", "queued"]);
+    expect(wake(engine, running.id)).toMatchObject({ state: "running" });
+    expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
     vi.useFakeTimers();
     const closing = engine.close();
     expect(signal?.aborted).toBe(false);
     expect(() => start()).toThrow("already open by another COW Engine");
     await vi.advanceTimersByTimeAsync(MOVE_SHUTDOWN_MS - 1);
     expect(signal?.aborted).toBe(false);
-    expect(rows(engine).map((row) => row.state)).toEqual(["running", "queued"]);
+    expect(wake(engine, running.id)).toMatchObject({ state: "running" });
+    expect(wake(engine, queued.id)).toMatchObject({ state: "queued" });
     await vi.advanceTimersByTimeAsync(1);
     await closing;
     vi.useRealTimers();
@@ -310,10 +313,8 @@ describe("durable routing", () => {
     const next = start();
     await next.idle();
     expect(quiet.prompts).toHaveLength(2);
-    expect(rows(next)).toMatchObject([
-      { attempts: 2, state: "done" },
-      { attempts: 1, state: "done" },
-    ]);
+    expect(wake(next, running.id)).toMatchObject({ attempts: 2, state: "done" });
+    expect(wake(next, queued.id)).toMatchObject({ attempts: 1, state: "done" });
   });
 
   it("does not replay a tool-bearing move that exceeded the shutdown deadline", async () => {
@@ -389,6 +390,118 @@ describe("durable routing", () => {
     });
     await next.idle();
     expect(quiet.prompts).toHaveLength(2);
+  });
+
+  it.each([false, true])(
+    "retries a transient claim without running a wake taken by another attempt (taken=%s)",
+    async (taken) => {
+      vi.useFakeTimers();
+      const busy = Object.assign(new Error("fixture lock contention"), { code: "SQLITE_BUSY" });
+      const start = vi.fn<(agentId: string, triggerId: string) => number | undefined>();
+      start.mockImplementationOnce(() => {
+        throw new Error("fixture wrapped query", { cause: busy });
+      });
+      start.mockReturnValueOnce(taken ? undefined : 1);
+      const finish = vi.fn();
+      const run = vi.fn(async () => {});
+      const scheduler = new Scheduler(run, { start, finish });
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(run).not.toHaveBeenCalled();
+      scheduler.enqueue("fixture-agent", "fixture-trigger");
+      await vi.runAllTimersAsync();
+      await scheduler.idle();
+      expect(start.mock.calls).toEqual([
+        ["fixture-agent", "fixture-trigger"],
+        ["fixture-agent", "fixture-trigger"],
+      ]);
+      if (taken) {
+        expect(run).not.toHaveBeenCalled();
+        expect(finish).not.toHaveBeenCalled();
+      } else {
+        expect(run).toHaveBeenCalledExactlyOnceWith(
+          "fixture-agent",
+          "fixture-trigger",
+          expect.any(AbortSignal),
+        );
+        expect(finish).toHaveBeenCalledExactlyOnceWith(
+          "fixture-agent",
+          "fixture-trigger",
+          1,
+          "done",
+        );
+      }
+    },
+  );
+
+  it.each([
+    ["SQLITE_LOCKED", 5],
+    ["SQLITE_CORRUPT", 1],
+  ] as const)("bounds or avoids claim retries for %s", async (code, attempts) => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const start = vi.fn(() => {
+      throw Object.assign(new Error("fixture SQLite failure"), { code });
+    });
+    const finish = vi.fn();
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, { start, finish });
+    scheduler.enqueue("fixture-agent", "fixture-trigger");
+    await vi.runAllTimersAsync();
+    await scheduler.idle();
+    expect(start).toHaveBeenCalledTimes(attempts);
+    expect(run).not.toHaveBeenCalled();
+    expect(finish).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("stops claim retries immediately on close, before a later attempt can touch SQLite", async () => {
+    vi.useFakeTimers();
+    const start = vi.fn(() => {
+      throw Object.assign(new Error("fixture lock contention"), { code: "SQLITE_BUSY" });
+    });
+    const finish = vi.fn();
+    const run = vi.fn(async () => {});
+    const scheduler = new Scheduler(run, { start, finish });
+    scheduler.enqueue("fixture-agent", "fixture-trigger");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledOnce();
+    await scheduler.close();
+    await vi.runAllTimersAsync();
+    expect(start).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("warns for a chain-limited wake only once its trigger commits, not for normal non-routing", async () => {
+    const { engine, owner, project } = fixture(0);
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {
+      expect(engine.database.sqlite.inTransaction).toBe(false);
+    });
+    const relay = (target: { kind: "coordinator" | "human"; id: string }) =>
+      engine.messages.post({
+        projectId: project.id,
+        from: { kind: "system", id: engine.system.id },
+        to: target,
+        kind: "chat.message",
+        trust: "relay",
+        body: { text: "Relay fixture" },
+      });
+    const coordinator = { kind: "coordinator" as const, id: project.coordinatorId };
+    const rollBack = engine.log.subscribeBeforeCommit(() => {
+      expect(log).not.toHaveBeenCalled();
+      throw new Error("fixture rollback");
+    });
+    expect(() => relay(coordinator)).toThrow("fixture rollback");
+    rollBack();
+    relay({ kind: "human", id: owner.id });
+    expect(log).not.toHaveBeenCalled();
+    const limited = relay(coordinator);
+    expect(engine.log.get(limited.id)).toBeDefined();
+    expect(log).toHaveBeenCalledExactlyOnceWith(
+      `agent chain limit reached in ${project.id}; ${limited.id} wakes nobody`,
+    );
+    expect(rows(engine)).toEqual([]);
   });
 
   it("keeps a failed move terminal instead of replaying it", async () => {

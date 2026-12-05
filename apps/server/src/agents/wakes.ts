@@ -18,7 +18,7 @@ export class WakeStore {
   ) {}
 
   /** Called inside the EventLog transaction that creates the trigger event. */
-  prepare(agentId: string, { line }: StoredEvent, maxChain: number): void {
+  prepare(agentId: string, { line }: StoredEvent, maxChain: number): "chain_limit" | undefined {
     if (this.db.select().from(agentWake).where(key(agentId, line.id)).get() !== undefined) return;
     const projectKey = line.project;
     const old = this.db
@@ -32,12 +32,13 @@ export class WakeStore {
       .values({ projectId: projectKey, count })
       .onConflictDoUpdate({ target: agentWakeChain.projectId, set: { count } })
       .run();
-    if (count > maxChain) return;
+    if (count > maxChain) return "chain_limit";
     this.db
       .insert(agentWake)
       .values({ agentId, triggerId: line.id, state: "queued", attempts: 0, queuedAt: line.ts })
       .onConflictDoNothing()
       .run();
+    return undefined;
   }
 
   resetChain(projectId: string): void {

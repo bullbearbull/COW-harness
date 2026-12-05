@@ -5,6 +5,22 @@ import { describeError } from "../models/connector.js";
 import type { WakeStore } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
+const CLAIM_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
+
+// Drizzle may wrap the SQLite error. Walk a bounded chain and retry only
+// contention, not corruption, bad queries or other non-transient failures.
+function retryableClaimError(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 5; depth++) {
+    if (
+      "code" in cause &&
+      typeof cause.code === "string" &&
+      /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(cause.code)
+    )
+      return true;
+    cause = "cause" in cause ? cause.cause : undefined;
+  }
+  return false;
+}
 
 export type MoveRunner = (
   agentId: string,
@@ -26,12 +42,13 @@ export class Scheduler {
   #closing = false;
   #drain: Promise<void> | undefined;
   readonly #stopRunning = new Set<() => void>();
+  readonly #cancelClaims = new Set<() => void>();
   #pending = 0;
   #waiters: (() => void)[] = [];
 
   constructor(
     run: MoveRunner,
-    private readonly store?: WakeStore,
+    private readonly store?: Pick<WakeStore, "start" | "finish">,
   ) {
     this.#run = run;
   }
@@ -49,8 +66,22 @@ export class Scheduler {
       .then(async () => {
         if (this.#closing) return;
         const store = persisted ? this.store : undefined;
-        const attempts = store?.start(agentId, triggerEventId);
-        if (store !== undefined && attempts === undefined) return;
+        let attempts: number | undefined;
+        if (store !== undefined) {
+          for (let retry = 0; ; retry++) {
+            if (this.#closing) return;
+            try {
+              // Retrying the same queued-only claim is safe if another attempt wins.
+              attempts = store.start(agentId, triggerEventId);
+              break;
+            } catch (error) {
+              const delay = CLAIM_RETRY_DELAYS_MS[retry];
+              if (delay === undefined || !retryableClaimError(error)) throw error;
+              await this.#waitToReclaim(delay);
+            }
+          }
+          if (attempts === undefined) return;
+        }
         let state: "done" | "failed" = "done";
         let complete!: () => void;
         const settled = new Promise<void>((resolve) => {
@@ -99,6 +130,7 @@ export class Scheduler {
   close(other?: Promise<void>): Promise<void> | undefined {
     if (this.#closing) return this.#drain;
     this.#closing = true;
+    for (const cancel of this.#cancelClaims) cancel();
     const stop = () => {
       this.#lifetime.abort();
       for (const release of this.#stopRunning) release();
@@ -118,6 +150,18 @@ export class Scheduler {
       stop();
     });
     return this.#drain;
+  }
+
+  #waitToReclaim(delay: number): Promise<void> {
+    return new Promise((resolve) => {
+      const resume = () => {
+        clearTimeout(timer);
+        this.#cancelClaims.delete(resume);
+        resolve();
+      };
+      const timer = setTimeout(resume, delay);
+      this.#cancelClaims.add(resume);
+    });
   }
 
   #notifyIdle(): void {
@@ -148,7 +192,8 @@ export class Router {
   ) {}
 
   attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
-    const prepare = log.subscribeBeforeCommit((stored) => {
+    const chainLimited = new WeakSet<StoredEvent>();
+    const prepareWake = log.subscribeBeforeCommit((stored) => {
       if (!stored.line.type.startsWith("message.")) return;
       const target = this.#target(stored.line.payload as MessageEnvelope);
       if (target === undefined) return;
@@ -158,8 +203,21 @@ export class Router {
         if (stored.line.trust === "principal") this.store.resetChain(stored.line.project);
         return;
       }
-      this.store.prepare(target, stored, this.maxAgentChain);
+      if (this.store.prepare(target, stored, this.maxAgentChain) === "chain_limit")
+        chainLimited.add(stored);
     });
+    // A rolled-back event never reaches this listener; its marker is weak so
+    // the aborted transaction also cannot leave diagnostics buffered in memory.
+    const diagnoseLimit = log.subscribe((stored) => {
+      if (chainLimited.delete(stored)) {
+        const { project, id } = stored.line;
+        console.warn(`agent chain limit reached in ${project}; ${id} wakes nobody`);
+      }
+    });
+    const prepare = () => {
+      prepareWake();
+      diagnoseLimit();
+    };
     const dispatch = log.subscribe((stored) => this.route(stored));
     try {
       for (const wake of this.store.recover(log, systemActorId)) {
