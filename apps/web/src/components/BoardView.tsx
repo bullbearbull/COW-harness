@@ -19,7 +19,7 @@ interface BoardFilters {
   label: string;
 }
 
-export function BoardView(props: BoardProps) {
+export function BoardView(props: BoardProps & { onThread: (id: string) => void }) {
   const [surface, setSurface] = useState<Surface>({ view: "issues" });
   const [filters, setFilters] = useState<BoardFilters>({ team: "", label: "" });
   const [layout, setLayout] = useState<"kanban" | "list">("kanban");
@@ -55,7 +55,7 @@ export function BoardView(props: BoardProps) {
       {surface.view === "inbox" && (
         <Inbox
           {...props}
-          onMention={(id, commentId) =>
+          onIssue={(id, commentId) =>
             setSurface({
               view: "issue",
               id,
@@ -276,8 +276,12 @@ function IssueList({ issues, onIssue }: { issues: BoardIssue[]; onIssue: (id: st
 function Inbox({
   api,
   revisionFor,
-  onMention,
-}: BoardProps & { onMention: (issueId: string, commentId: string | null) => void }) {
+  onIssue,
+  onThread,
+}: BoardProps & {
+  onIssue: (issueId: string, commentId: string | null) => void;
+  onThread: (id: string) => void;
+}) {
   const load = useCallback(
     (cursor: string | undefined, signal: AbortSignal) => api.listInbox(cursor, signal),
     [api],
@@ -287,30 +291,48 @@ function Inbox({
   return (
     <section aria-label="Inbox">
       <h2>Inbox</h2>
-      <section aria-label="Mentions">
-        <h3>Mentions</h3>
-        <BoardReadStatus read={inbox} label="mentions" />
-        {inbox.data?.rows.length === 0 && <p>No mentions.</p>}
-        <ul className="board-issues">
-          {inbox.data?.rows.map((mention) => (
-            <li key={mention.id}>
-              <button type="button" onClick={() => onMention(mention.issueId, mention.commentId)}>
-                {mention.commentId === null ? "Open mentioned issue" : "Open mentioned comment"}
-              </button>{" "}
-              <time dateTime={mention.createdAt}>{mention.createdAt}</time>
+      <BoardReadStatus read={inbox} label="inbox items" />
+      {inbox.data?.rows.length === 0 && <p>No inbox items.</p>}
+      <ul className="board-issues">
+        {inbox.data?.rows.map((entry) => {
+          const { issue, threadId } = entry;
+          return (
+            <li key={`${entry.kind}:${entry.id}`}>
+              <strong>
+                {entry.kind === "mention"
+                  ? "Mention"
+                  : entry.kind === "decision"
+                    ? "Pending decision"
+                    : "Blocked session"}
+              </strong>
+              <p>{issue === null ? "No linked issue" : `${issue.key} ${issue.title}`}</p>
+              {entry.kind === "decision" && <p>{entry.threadTitle}</p>}
+              {entry.kind === "blocked_session" && <p>{entry.reason}</p>}
+              <time dateTime={entry.createdAt}>{entry.createdAt}</time>{" "}
+              {issue !== null && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onIssue(issue.id, entry.kind === "mention" ? entry.commentId : null)
+                  }
+                >
+                  {entry.kind !== "mention"
+                    ? "Open issue"
+                    : entry.commentId === null
+                      ? "Open mentioned issue"
+                      : "Open mentioned comment"}
+                </button>
+              )}{" "}
+              {threadId !== null && (
+                <button type="button" onClick={() => onThread(threadId)}>
+                  Open thread
+                </button>
+              )}
             </li>
-          ))}
-        </ul>
-        <LoadMore read={inbox} label="mentions" />
-      </section>
-      <section aria-label="Pending decisions">
-        <h3>Pending decisions</h3>
-        <p>Pending decisions are not available from the API.</p>
-      </section>
-      <section aria-label="Blocked sessions">
-        <h3>Blocked sessions</h3>
-        <p>Blocked sessions are not available from the API.</p>
-      </section>
+          );
+        })}
+      </ul>
+      <LoadMore read={inbox} label="inbox items" />
     </section>
   );
 }

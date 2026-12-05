@@ -105,6 +105,17 @@ export interface PreservedRef {
   decision: { id: string; status: "open" | "answered" } | null;
 }
 
+export type InboxEntry = {
+  id: string;
+  createdAt: string;
+  issue: { id: string; key: string; title: string } | null;
+  threadId: string | null;
+} & (
+  | { kind: "mention"; commentId: string | null }
+  | { kind: "decision"; threadTitle: string }
+  | { kind: "blocked_session"; reason: string }
+);
+
 export interface BoardMention {
   id: string;
   issueId: string;
@@ -238,11 +249,12 @@ export class BoardClient extends ApiClient {
   }
 
   listInbox(cursor?: string, signal?: AbortSignal) {
-    return this.page<BoardMention, string, "mentions">(
+    return this.page<InboxEntry, string, "items">(
       `${projectPath(this.connection)}/inbox`,
-      "mentions",
+      "items",
       cursor,
       signal,
+      new URLSearchParams({ view: "all" }),
     );
   }
 
