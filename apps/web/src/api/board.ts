@@ -108,7 +108,7 @@ export interface PreservedRef {
 export type InboxEntry = {
   id: string;
   createdAt: string;
-  issue: { id: string; key: string; title: string } | null;
+  issue: { id: string; key: string | null; title: string | null } | null;
   threadId: string | null;
 } & (
   | { kind: "mention"; commentId: string | null }
@@ -248,14 +248,28 @@ export class BoardClient extends ApiClient {
     return this.page<BoardLink, string, "links">(`${issuePath(id)}/links`, "links", cursor, signal);
   }
 
-  listInbox(cursor?: string, signal?: AbortSignal) {
-    return this.page<InboxEntry, string, "items">(
-      `${projectPath(this.connection)}/inbox`,
-      "items",
-      cursor,
-      signal,
-      new URLSearchParams({ view: "all" }),
-    );
+  async listInbox(cursor?: string, signal?: AbortSignal): Promise<BoardPage<InboxEntry, string>> {
+    const query = new URLSearchParams({ view: "all" });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    const { items, mentions, nextCursor } = await this.request<{
+      items?: InboxEntry[];
+      mentions?: BoardMention[];
+      nextCursor: string | null;
+    }>(`${projectPath(this.connection)}/inbox?${query}`, undefined, signal);
+    const rows =
+      items ??
+      mentions?.map(
+        (mention): InboxEntry => ({
+          id: mention.id,
+          kind: "mention",
+          createdAt: mention.createdAt,
+          issue: { id: mention.issueId, key: null, title: null },
+          threadId: null,
+          commentId: mention.commentId,
+        }),
+      ) ??
+      [];
+    return { rows, nextCursor };
   }
 
   private async page<Row, C extends Cursor, Key extends string>(

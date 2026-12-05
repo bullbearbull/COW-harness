@@ -389,6 +389,7 @@ describe("board HTTP API", () => {
     const issue = s.issue();
     const comment = s.board.addComment({ issueId: issue.id, body: "Investigate" }, s.meta);
     const [mention] = s.board.recordMentions(issue.id, comment.id, [s.ownerId], s.meta);
+    s.clock.advance(1_000);
     const session = s.newSession(issue.id, comment.id);
     const card = requestCard(s.projectId, "Thread only", null);
     const other = s.issue({ projectId: s.secondProject.id });
@@ -400,6 +401,7 @@ describe("board HTTP API", () => {
       state: "active" | "awaitingInput" | "stale",
       projectId = s.projectId,
     ) => s.board.setSessionState(id, state, { ...s.meta, projectId });
+    s.clock.advance(1_000);
     s.board.addActivity({
       sessionId: session.id,
       authorId: s.workerId,
@@ -436,13 +438,25 @@ describe("board HTTP API", () => {
     expect(JSON.stringify(initial)).not.toContain(outsideCard.id);
     expect((await s.request(path, "GET", undefined, s.visitorToken)).status).toBe(403);
     const first = await (await checked(s.request, `${path}&limit=1`)).json();
+    expect(first.items).toMatchObject([{ kind: "blocked_session", id: session.id }]);
+    expect(typeof first.nextCursor).toBe("string");
+    move(session.id, "active");
     const next = await (
       await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`)
     ).json();
-    expect(first.items[0].id).not.toBe(next.items[0].id);
-
+    expect(next.items).toMatchObject([{ kind: "decision", id: card.id }]);
+    expect(typeof next.nextCursor).toBe("string");
     s.board.answerDecision(card.id, 0, s.ownerId, "principal");
-    move(session.id, "active");
+    const last = await (
+      await checked(s.request, `${path}&limit=1&cursor=${encodeURIComponent(next.nextCursor)}`)
+    ).json();
+    expect(last.items).toMatchObject([{ kind: "mention", id: mention?.id }]);
+    expect(last.nextCursor).toBeNull();
+    const malformed = Buffer.from(JSON.stringify([card.createdAt, "mention", card.id])).toString(
+      "base64url",
+    );
+    await checked(s.request, `${path}&cursor=not-an-inbox-cursor`, "GET", 400);
+    await checked(s.request, `${path}&cursor=${malformed}`, "GET", 400);
     expect((await (await checked(s.request, path)).json()).items).toMatchObject([
       { kind: "mention" },
     ]);

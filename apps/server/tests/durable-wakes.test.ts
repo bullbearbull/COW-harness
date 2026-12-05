@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MOVE_SHUTDOWN_MS, Router, Scheduler } from "../src/agents/scheduler.js";
 import { WakeStore } from "../src/agents/wakes.js";
 import { ManualClock } from "../src/clock.js";
-import { migrate } from "../src/db/migrations.js";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
 import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
@@ -64,7 +64,7 @@ function fixture(maxAgentChain?: number) {
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
 describe("durable routing", () => {
-  it("migrates main v17 to wakes v18 without changing publication receipts, audit or model input", () => {
+  it("migrates main v17 through durable wakes without changing publication receipts, audit or model input", () => {
     const { engine } = fixture();
     const { sqlite } = engine.database;
     const auditKey = () => sqlite.prepare("SELECT key FROM audit_installation").pluck().get();
@@ -94,7 +94,7 @@ describe("durable routing", () => {
       PRAGMA user_version = 17;
     `);
     migrate(sqlite);
-    expect(sqlite.pragma("user_version", { simple: true })).toBe(18);
+    expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     expect(rows(engine)).toEqual([]);
     expect(auditKey()).toEqual(originalKey);
     expect(

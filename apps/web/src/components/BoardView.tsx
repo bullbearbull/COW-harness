@@ -305,7 +305,13 @@ function Inbox({
                     ? "Pending decision"
                     : "Blocked session"}
               </strong>
-              <p>{issue === null ? "No linked issue" : `${issue.key} ${issue.title}`}</p>
+              <p>
+                {issue === null
+                  ? "No linked issue"
+                  : issue.key === null
+                    ? "Mentioned issue"
+                    : `${issue.key} ${issue.title}`}
+              </p>
               {entry.kind === "decision" && <p>{entry.threadTitle}</p>}
               {entry.kind === "blocked_session" && <p>{entry.reason}</p>}
               <time dateTime={entry.createdAt}>{entry.createdAt}</time>{" "}
