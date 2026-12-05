@@ -1,5 +1,7 @@
 // Worker process execution and workspace management.
 
+export type { BundleTarget } from "./bundles.js";
+
 export {
   RunnerClient,
   type RunnerClientOptions,

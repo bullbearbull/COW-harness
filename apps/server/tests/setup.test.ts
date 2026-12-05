@@ -53,6 +53,39 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+describe("project discovery API", () => {
+  it("returns only the authenticated owner's minimal summaries, without creating a project", async () => {
+    const s = fixture();
+    const stranger = s.engine.addPerson({ handle: "stranger", displayName: "Stranger" });
+    const privateProject = s.engine.createProject({
+      key: "PRIVATE",
+      name: "Other title",
+      ownerId: stranger.id,
+    });
+    const extra = s.engine.createProject({ key: "EXTRA", name: "Extra", ownerId: s.ownerId });
+    const first = s.engine.board.getProject(s.projectId);
+    const path = "/api/projects";
+    expect((await s.app.request(path)).status).toBe(401);
+    expect((await s.app.request(path, request("wrong-token"))).status).toBe(401);
+    const res = await s.app.request(path, request());
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const response = await res.json();
+    expect(response).toEqual({
+      projects: expect.arrayContaining([
+        { id: s.projectId, key: first?.key, name: first?.name },
+        { id: extra.id, key: extra.key, name: extra.name },
+      ]),
+    });
+    expect(response.projects).toHaveLength(2);
+    expect(JSON.stringify(response)).not.toContain(privateProject.id);
+    expect(await (await s.app.request(path, request(OTHER_TOKEN))).json()).toEqual({
+      projects: [],
+    });
+    expect((await s.app.request(path, { ...request(), method: "POST" })).status).toBe(404);
+  });
+});
+
 describe("first-run API", () => {
   it("requires a token and checks ownership before either reading status or saving fields", async () => {
     const probe = vi.fn(async () => "a".repeat(40));

@@ -1,0 +1,369 @@
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage } from "node:http";
+import { devNull } from "node:os";
+import path from "node:path";
+import { RunnerError } from "./errors.js";
+import { validateGeneration } from "./generation.js";
+import { validateBranch, validateSha, type Workspaces } from "./workspaces.js";
+
+export const BUNDLE_LIMIT = 64 * 1024 * 1024;
+export const IMPORT_BUNDLE = "/v1/workspaces/bundle-import";
+export const EXPORT_BUNDLE = "/v1/workspaces/bundle-export";
+export const BUNDLE_TYPE = "application/octet-stream";
+
+export type BundleTarget = {
+  issueId: string;
+  sessionId: string;
+  generation: string;
+  branch: string;
+  base: string;
+  head: string;
+};
+
+const invalid = () => new RunnerError("invalid_input", "The Git bundle is invalid.");
+const conflict = () =>
+  new RunnerError("conflict", "The Git bundle does not match the prepared workspace.");
+const limit = () => new RunnerError("limit", "The Git bundle exceeds 64 MiB.");
+const upstream = () => new RunnerError("upstream", "The Git bundle operation did not complete.");
+
+const GIT_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 30_000;
+const gitArgs = (...args: string[]) => [
+  "-c",
+  `core.hooksPath=${devNull}`,
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "protocol.allow=never",
+  "-c",
+  "core.useReplaceRefs=false",
+  "--no-replace-objects",
+  ...args,
+];
+const gitEnv = (home: string) => ({
+  PATH: process.env.PATH ?? "",
+  LANG: "C",
+  HOME: home,
+  GIT_CONFIG_GLOBAL: devNull,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_ALLOW_PROTOCOL: "",
+  GIT_NO_LAZY_FETCH: "1",
+});
+
+function git(cwd: string, home: string, program: string, ...args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      program,
+      gitArgs(...args),
+      {
+        cwd,
+        env: gitEnv(home),
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: 64 * 1024,
+        encoding: "utf8",
+      },
+      (error, output) => (error ? reject(upstream()) : resolve(output.trim())),
+    );
+  });
+}
+
+/** Consume bounded output incrementally. Wait for pipe/child close before temp cleanup. */
+async function streamGit(
+  cwd: string,
+  home: string,
+  program: string,
+  args: string[],
+  consume: (chunk: Buffer) => void | Promise<void>,
+) {
+  const child = spawn(program, gitArgs(...args), {
+    cwd,
+    env: gitEnv(home),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  child.on("error", () => {});
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    child.stdout.destroy();
+    child.kill("SIGKILL");
+  }, GIT_TIMEOUT_MS);
+  try {
+    for await (const chunk of child.stdout) await consume(chunk);
+    if ((await closed) !== 0 || expired) throw upstream();
+  } catch (error) {
+    child.kill("SIGKILL");
+    await closed;
+    throw error instanceof RunnerError ? error : upstream();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scanRecords(delimiter: number, inspect: (prefix: string, index: number) => void) {
+  let index = 0;
+  let prefix = "";
+  return (chunk: Buffer) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const boundary = chunk.indexOf(delimiter, offset);
+      const end = boundary < 0 ? chunk.length : boundary;
+      // Only fixed-size metadata prefixes are needed; file names can be arbitrary bytes.
+      prefix += chunk.toString("latin1", offset, Math.min(end, offset + 16 - prefix.length));
+      if (boundary < 0) break;
+      inspect(prefix, index++);
+      prefix = "";
+      offset = boundary + 1;
+    }
+  };
+}
+
+export async function receiveBundle(req: IncomingMessage, file: string): Promise<void> {
+  if (req.headers["content-type"] !== BUNDLE_TYPE) throw invalid();
+  const header = req.headers["content-length"];
+  if (header !== undefined && Number(header) > BUNDLE_LIMIT) throw limit();
+  const fd = await open(file, "wx", 0o600).catch(() => {
+    throw upstream();
+  });
+  const expired = new AbortController();
+  const timeout = new RunnerError("timeout", "Git bundle upload timed out.");
+  const expire = setTimeout(() => expired.abort(timeout), UPLOAD_TIMEOUT_MS);
+  const iterator = req.iterator({ destroyOnReturn: false });
+  const nextChunk = () =>
+    new Promise<IteratorResult<Buffer>>((resolve, reject) => {
+      if (expired.signal.aborted) {
+        reject(timeout);
+        return;
+      }
+      const stop = () => reject(timeout);
+      expired.signal.addEventListener("abort", stop, { once: true });
+      void iterator.next().then(
+        (next) => {
+          expired.signal.removeEventListener("abort", stop);
+          resolve(next);
+        },
+        (error) => {
+          expired.signal.removeEventListener("abort", stop);
+          reject(error);
+        },
+      );
+    });
+  try {
+    let size = 0;
+    while (true) {
+      const { done, value: chunk } = await nextChunk();
+      if (done) break;
+      const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += value.length;
+      if (size > BUNDLE_LIMIT) throw limit();
+      await fd.writeFile(value).catch(() => {
+        throw upstream();
+      });
+    }
+    if (!req.complete || size === 0 || (header !== undefined && Number(header) !== size))
+      throw invalid();
+  } catch (error) {
+    if (error instanceof RunnerError) throw error;
+    throw invalid();
+  } finally {
+    clearTimeout(expire);
+    void iterator.return?.().catch(() => {});
+    await fd.close().catch(() => {
+      throw upstream();
+    });
+  }
+}
+
+const bundlePrefix = ".runner-bundle-";
+const cleanupWarning = () =>
+  console.warn("The runner could not remove temporary Git bundle storage.");
+
+export async function tidyBundles(root: string): Promise<void> {
+  try {
+    const folders = await readdir(root, { withFileTypes: true });
+    await Promise.all(
+      folders
+        .filter((dir) => dir.isDirectory() && /^\.runner-bundle-[A-Za-z0-9]{6}$/u.test(dir.name))
+        .map((dir) =>
+          rm(path.join(root, dir.name), { recursive: true, force: true }).catch(cleanupWarning),
+        ),
+    );
+  } catch (error) {
+    if (
+      typeof error !== "object" ||
+      error === null ||
+      !("code" in error) ||
+      error.code !== "ENOENT"
+    )
+      cleanupWarning();
+  }
+}
+
+export async function verifyBundleWorkspace(
+  workspaces: Workspaces,
+  input: BundleTarget,
+  expected: string,
+) {
+  const { issueId, sessionId, generation, branch, base, head } = input;
+  validateGeneration(generation);
+  validateBranch(branch);
+  validateSha(base);
+  validateSha(head);
+  if (base.length !== head.length || base === head) throw invalid();
+  await workspaces.requireBundleOwner(issueId, generation, sessionId);
+  const state = await workspaces.status(issueId, true);
+  if (state.branch !== branch || state.head !== expected || !state.clean) throw conflict();
+}
+
+export async function privateBundle<T>(
+  root: string,
+  callback: (dir: string, file: string) => Promise<T>,
+) {
+  const dir = await mkdtemp(path.join(root, bundlePrefix)).catch(() => {
+    throw upstream();
+  });
+  try {
+    return await callback(dir, path.join(dir, "transfer.bundle"));
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(cleanupWarning);
+  }
+}
+
+export async function workspaceBundle(
+  workspaces: Workspaces,
+  input: BundleTarget,
+  dir: string,
+  file: string,
+  mode: "import" | "export",
+  program = "git",
+): Promise<Buffer | undefined> {
+  const { issueId, sessionId, generation, branch, base, head } = input;
+  const ref = `refs/heads/${branch}`;
+  const verifyWorkspace = (expected: string) => verifyBundleWorkspace(workspaces, input, expected);
+  await verifyWorkspace(mode === "import" ? base : head);
+  const repo = workspaces.repoPath(issueId);
+  const worktree = workspaces.worktreePath(issueId);
+  const destination = (...args: string[]) => git(repo, dir, program, ...args);
+  const format = await destination("rev-parse", "--show-object-format");
+  if (format !== (base.length === 40 ? "sha1" : "sha256")) throw conflict();
+  if ((await destination("cat-file", "-t", base)) !== "commit") throw conflict();
+
+  const verifyHeads = async (run: typeof destination) => {
+    if ((await run("bundle", "list-heads", file)) !== `${head} ${ref}`) throw conflict();
+  };
+  if (mode === "export") {
+    await destination("merge-base", "--is-ancestor", base, head).catch(() => {
+      throw conflict();
+    });
+    const output = await open(file, "wx", 0o600);
+    try {
+      let size = 0;
+      await streamGit(
+        repo,
+        dir,
+        program,
+        ["bundle", "create", "-", ref, `^${base}`],
+        async (chunk) => {
+          size += chunk.length;
+          if (size > BUNDLE_LIMIT) throw limit();
+          await output.writeFile(chunk);
+        },
+      );
+    } finally {
+      await output.close();
+    }
+    await verifyHeads(destination);
+    await verifyWorkspace(head);
+    return readFile(file);
+  }
+
+  const quarantine = path.join(dir, "quarantine");
+  await git(
+    dir,
+    dir,
+    program,
+    "init",
+    "--bare",
+    "--template=",
+    `--object-format=${format}`,
+    quarantine,
+  );
+  const objects = path.join(repo, "objects");
+  if (/[\r\n]/u.test(objects)) throw upstream();
+  await writeFile(path.join(quarantine, "objects", "info", "alternates"), `${objects}\n`, {
+    mode: 0o600,
+  });
+  const isolated = (...args: string[]) => git(quarantine, dir, program, ...args);
+  await verifyHeads(isolated);
+  await isolated("bundle", "verify", file).catch(() => {
+    throw invalid();
+  });
+  await isolated("bundle", "unbundle", file).catch(() => {
+    throw invalid();
+  });
+  if ((await isolated("cat-file", "-t", head)) !== "commit") throw conflict();
+  await isolated("merge-base", "--is-ancestor", base, head).catch(() => {
+    throw conflict();
+  });
+  await streamGit(
+    quarantine,
+    dir,
+    program,
+    ["rev-list", "--objects", "--no-object-names", "--missing=print", head],
+    scanRecords(10, (entry) => {
+      if (entry.startsWith("?")) throw invalid();
+    }),
+  ).catch(() => {
+    throw invalid();
+  });
+  await streamGit(
+    quarantine,
+    dir,
+    program,
+    ["diff-tree", "-r", "--raw", "-z", "--no-renames", base, head],
+    scanRecords(0, (entry, index) => {
+      if (index % 2 === 0 && /^:(?:160000 [0-9]{6}|[0-9]{6} 160000) /u.test(entry))
+        throw new RunnerError("conflict", "A Git bundle may not change a workspace submodule.");
+    }),
+  );
+  await verifyWorkspace(base);
+  // Only verified objects enter the real repository; unbundle does not move refs.
+  await destination("bundle", "unbundle", file);
+  await verifyWorkspace(base);
+  const checkout = (...args: string[]) => git(worktree, dir, program, ...args);
+  let advanced = false;
+  try {
+    await checkout("read-tree", "-m", "-u", base, head);
+    const expectedTree = await destination("rev-parse", `${head}^{tree}`);
+    if (
+      (await checkout("write-tree")) !== expectedTree ||
+      (await checkout("ls-files", "--others", "-z")) !== ""
+    )
+      throw upstream();
+    await checkout("diff-files", "--quiet", "--ignore-submodules=none");
+    await workspaces.requireBundleOwner(issueId, generation, sessionId);
+    await destination("update-ref", "--no-deref", ref, head, base);
+    advanced = true;
+    await verifyWorkspace(head);
+  } catch {
+    try {
+      await workspaces.requireBundleOwner(issueId, generation, sessionId);
+      if ((await checkout("symbolic-ref", "HEAD")) !== ref) throw conflict();
+      if (advanced) await destination("update-ref", "--no-deref", ref, base, head);
+      if ((await destination("rev-parse", "--verify", ref)) !== base) throw conflict();
+      await checkout("read-tree", "--reset", "-u", base);
+      await verifyWorkspace(base);
+    } catch {
+      throw new RunnerError(
+        "upstream",
+        "Git bundle import could not be rolled back. Workspace cleanup required.",
+      );
+    }
+    throw new RunnerError(
+      "upstream",
+      "Git bundle import failed. The branch, index, and worktree were restored.",
+    );
+  }
+}

@@ -166,10 +166,18 @@ describe("runner startup wiring", () => {
     expect(() => configureRunner({ ...runnerEnv, COW_RUNNER_URL: "http://runner:8788" })).toThrow(
       "COW_RUNNER_ALLOW_PRIVATE_NETWORK",
     );
+    expect(() =>
+      configureRunner({
+        ...runnerEnv,
+        COW_RUNNER_URL: "http://runner:8788",
+        COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+      }),
+    ).toThrow("COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
     expect(
       configureRunner({
         ...runnerEnv,
         COW_RUNNER_URL: "http://runner:8788",
+        COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
         COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
       }).client,
     ).toBeDefined();
@@ -219,6 +227,7 @@ describe("runner startup wiring", () => {
   it("rejects non-private plaintext startup even if the read token is absent", () => {
     const absent = {
       COW_RUNNER_URL: "http://public.example.invalid",
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
       COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
     };
     expect(() => configureRunner(absent)).toThrow(/Use HTTPS/u);

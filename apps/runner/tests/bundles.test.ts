@@ -1,0 +1,666 @@
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { type ClientRequest, createServer, request } from "node:http";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import {
+  BUNDLE_LIMIT,
+  EXPORT_BUNDLE,
+  IMPORT_BUNDLE,
+  privateBundle,
+  tidyBundles,
+  workspaceBundle,
+} from "../src/bundles.js";
+import { createRunnerHandler, ProcessTracker, RunnerClient, Workspaces } from "../src/index.js";
+import { git, makeFixture, temp } from "./fixture.js";
+
+const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false }));
+vi.mock("node:fs/promises", async (original) => {
+  const actual = await original<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const fd = await actual.open(...args);
+      if (failedCleanup.uploadWrite && args[1] === "wx") {
+        fd.writeFile = async () => {
+          throw Object.assign(new Error("ENOSPC: fixture internal storage path"), {
+            code: "ENOSPC",
+          });
+        };
+      }
+      return fd;
+    },
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      if (args[0] === failedCleanup.path) throw new Error("Synthetic temporary cleanup failure");
+      return actual.rm(...args);
+    },
+  };
+});
+
+it("preserves success when temp cleanup fails and removes the remainder on restart", async () => {
+  const { root } = await temp();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  let folder = "";
+  try {
+    await expect(
+      privateBundle(root, async (directory) => {
+        failedCleanup.path = directory;
+        folder = path.basename(directory);
+        return "completed";
+      }),
+    ).resolves.toBe("completed");
+    expect(warn).toHaveBeenCalledOnce();
+    expect(await readdir(root)).toContain(folder);
+    failedCleanup.path = "";
+    await tidyBundles(root);
+    expect(await readdir(root)).not.toContain(folder);
+  } finally {
+    failedCleanup.path = "";
+    warn.mockRestore();
+  }
+});
+
+it("transfers only a validated Git branch across the authenticated generation boundary", async () => {
+  const fixture = await makeFixture();
+  const { ws, issueId, branch, repo, first, second } = fixture;
+  const sessionId = "ses_bundle";
+  const token = "fixture-bundle-token";
+  const server = createServer(
+    createRunnerHandler({ workspaces: ws, tracker: new ProcessTracker(), token }),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing listener.");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const client = new RunnerClient({ baseUrl, token });
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  const bundle = path.join(root, "fixture.bundle");
+  const additional = path.join(root, "additional.bundle");
+  try {
+    const source = await client.prepare({ issueId, sessionId, branch, start: second });
+    const exported = await client.exportBundle({
+      issueId,
+      sessionId,
+      generation: source.generation,
+      branch,
+      base: first,
+      head: second,
+    });
+    await writeFile(bundle, exported);
+    expect(git(origin, "bundle", "list-heads", bundle)).toBe(`${second} refs/heads/${branch}`);
+    git(origin, "branch", "extra", first);
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", additional, "extra", branch);
+    const receiverId = "iss_bundleReceiver";
+    const receiverRepo = (await client.ensureRepo(receiverId, "sha1")).path;
+    git(origin, "push", "--quiet", receiverRepo, `${first}:refs/heads/main`);
+    expect(() => git(receiverRepo, "cat-file", "-e", second)).toThrow();
+    const receiver = await client.prepare({ issueId: receiverId, sessionId, branch, start: first });
+    const input = {
+      issueId: receiverId,
+      sessionId,
+      generation: receiver.generation,
+      branch,
+      base: first,
+      head: second,
+    };
+    await expect(
+      client.importBundle({ ...input, sessionId: "ses_wrong" }, exported),
+    ).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await expect(
+      client.importBundle({ ...input, head: "1".repeat(40) }, exported),
+    ).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    failedCleanup.uploadWrite = true;
+    try {
+      await expect(client.importBundle(input, exported)).rejects.toMatchObject({
+        error: { code: "upstream", message: "The Git bundle operation did not complete." },
+      });
+      expect(await client.status(receiverId)).toMatchObject({ head: first, clean: true });
+    } finally {
+      failedCleanup.uploadWrite = false;
+    }
+    await expect(client.importBundle(input, await readFile(additional))).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    await expect(
+      client.importBundle(input, exported.subarray(0, exported.length - 20)),
+    ).rejects.toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    git(origin, "checkout", "--orphan", "unrelated");
+    git(origin, "commit", "--allow-empty", "-m", "Unrelated fixture history");
+    const unrelatedHead = git(origin, "rev-parse", "HEAD");
+    git(origin, "branch", "-f", branch, unrelatedHead);
+    git(origin, "bundle", "create", additional, branch);
+    await expect(
+      client.importBundle({ ...input, head: unrelatedHead }, await readFile(additional)),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/octet-stream",
+      "cow-issue": receiverId,
+      "cow-session": sessionId,
+      "cow-generation": receiver.generation,
+      "cow-base": first,
+      "cow-head": second,
+      "cow-branch": encodeURIComponent(branch),
+    };
+    const endpoint = `${baseUrl}${IMPORT_BUNDLE}`;
+    const denied = await new Promise((resolve, reject) => {
+      const req = request(
+        endpoint,
+        {
+          method: "POST",
+          headers: { ...headers, "cow-session": "ses_wrong", "content-length": exported.length },
+        },
+        (res) => {
+          res.resume();
+          req.destroy();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.flushHeaders();
+    });
+    expect(denied).toBe(409);
+    expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual([]);
+    const status = await new Promise((resolve, reject) => {
+      const req = request(
+        endpoint,
+        {
+          method: "POST",
+          headers: { ...headers, "content-length": BUNDLE_LIMIT + 1 },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(status).toBe(413);
+
+    const interrupted = request(endpoint, {
+      method: "POST",
+      headers: { ...headers, "content-length": exported.length },
+    });
+    interrupted.on("error", () => {});
+    const closed = new Promise<void>((resolve) => interrupted.on("close", resolve));
+    interrupted.write(exported.subarray(0, 20));
+    await vi.waitFor(async () => {
+      expect((await readdir(root)).some((name) => name.startsWith(".runner-bundle-"))).toBe(true);
+    });
+    const otherId = "iss_bundleOther";
+    const otherRepo = (await client.ensureRepo(otherId, "sha1")).path;
+    git(origin, "push", "--quiet", otherRepo, `${first}:refs/heads/main`);
+    const other = await client.prepare({ issueId: otherId, sessionId, branch, start: first });
+    const completedAfterRemoval = new Promise<number | undefined>((resolve, reject) => {
+      interrupted.on("response", (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      interrupted.on("error", reject);
+    });
+    const secondUpload = request(endpoint, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "cow-issue": otherId,
+        "cow-generation": other.generation,
+        "content-length": exported.length,
+      },
+    });
+    secondUpload.on("error", () => {});
+    try {
+      secondUpload.write(exported.subarray(0, 20));
+      await vi.waitFor(async () => {
+        expect(
+          (await readdir(root)).filter((name) => name.startsWith(".runner-bundle-")),
+        ).toHaveLength(2);
+      });
+      const third = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: new Uint8Array(exported),
+      });
+      expect(third.status).toBe(413);
+    } finally {
+      secondUpload.destroy();
+    }
+    expect(await client.status(receiverId)).toMatchObject({ head: first, clean: true });
+    await client.remove(receiverId, receiver.generation, sessionId);
+    interrupted.end(exported.subarray(20));
+    expect([404, 409]).toContain(await completedAfterRemoval);
+    await closed;
+    await client.ensureRepo(receiverId, "sha1");
+    git(origin, "push", "--quiet", receiverRepo, `${first}:refs/heads/main`);
+    const preparedAgain = await client.prepare({
+      issueId: receiverId,
+      sessionId,
+      branch,
+      start: first,
+    });
+    input.generation = preparedAgain.generation;
+    await vi.waitFor(async () => {
+      expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual(
+        [],
+      );
+    });
+    expect(await client.status(receiverId)).toMatchObject({ head: first, clean: true });
+    expect(await client.importBundle(input, exported)).toEqual({ head: second });
+    expect(await client.status(receiverId)).toMatchObject({ head: second, clean: true });
+    expect(git(receiverRepo, "cat-file", "-t", second)).toBe("commit");
+    expect(await readFile(path.join(receiver.path, "tracked.txt"), "utf8")).toBe(
+      "Second revision\n",
+    );
+    expect((await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"))).toEqual([]);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+});
+
+it("cancels an invalid successful download body", async () => {
+  const cancel = vi.fn();
+  const body = new ReadableStream({ cancel });
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async () => new Response(body, { headers: { "content-type": "text/html" } }),
+  });
+  await expect(
+    client.exportBundle({
+      issueId: "iss_fixture",
+      sessionId: "ses_fixture",
+      generation: "fixture",
+      branch: "cow/fixture",
+      base: "1".repeat(40),
+      head: "2".repeat(40),
+    }),
+  ).rejects.toMatchObject({ error: { code: "upstream" } });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it.runIf(process.platform !== "win32")(
+  "verifies materialization before moving the ref, and distinguishes verified rollback from needed cleanup",
+  async () => {
+    const { issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const origin = path.join(root, "origin");
+    const wrapper = path.join(root, "git-fixture");
+    const bundle = path.join(root, "fixture.bundle");
+    const rollbackFailure = path.join(root, "fail-rollback");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" read-tree -m -u "*) git "$@" && exit 1; exit $? ;;
+  *" read-tree --reset -u "*) if test -f '${rollbackFailure}'; then exit 1; fi ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", bundle, branch, `^${first}`);
+    const ws = new Workspaces({ root, git: wrapper });
+    const sessionId = "ses_bundle";
+    const { generation, path: work } = await ws.prepareBranch({
+      issueId,
+      sessionId,
+      branch,
+      start: first,
+    });
+    const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    const apply = () =>
+      privateBundle(root, async (dir, file) => {
+        await writeFile(file, await readFile(bundle));
+        return workspaceBundle(ws, input, dir, file, "import", wrapper);
+      });
+    await expect(apply()).rejects.toMatchObject({
+      error: { message: expect.stringContaining("were restored") },
+    });
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
+    expect(await readFile(path.join(work, "tracked.txt"), "utf8")).toBe("First revision\n");
+    await writeFile(rollbackFailure, "");
+    await expect(apply()).rejects.toMatchObject({
+      error: { message: expect.stringContaining("Workspace cleanup required") },
+    });
+    expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: false });
+  },
+);
+
+it("refuses to move an initialized submodule's gitlink before touching the parent checkout", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  const child = path.join(root, "module");
+  await mkdir(child);
+  git(child, "init", "-q", "--initial-branch=main");
+  git(child, "config", "user.name", "Fixture Worker");
+  git(child, "config", "user.email", "fixture@example.invalid");
+  git(child, "commit", "--allow-empty", "-m", "Module first");
+  const old = git(child, "rev-parse", "HEAD");
+  git(child, "commit", "--allow-empty", "-m", "Module second");
+  const newer = git(child, "rev-parse", "HEAD");
+  git(origin, "checkout", "-B", branch, first);
+  await writeFile(
+    path.join(origin, ".gitmodules"),
+    '[submodule "sub"]\n\tpath = sub\n\turl = ./module\n',
+  );
+  git(origin, "add", ".gitmodules");
+  git(origin, "update-index", "--add", "--cacheinfo", `160000,${old},sub`);
+  git(origin, "commit", "-m", "Parent first");
+  const base = git(origin, "rev-parse", "HEAD");
+  git(origin, "update-index", "--cacheinfo", `160000,${newer},sub`);
+  git(origin, "commit", "-m", "Parent second");
+  const head = git(origin, "rev-parse", "HEAD");
+  git(origin, "push", "--quiet", repo, `${base}:refs/heads/moduleBase`);
+  const sessionId = "ses_bundle";
+  const { generation, path: work } = await ws.prepareBranch({
+    issueId,
+    sessionId,
+    branch,
+    start: base,
+  });
+  git(work, "clone", "--quiet", child, "sub");
+  git(path.join(work, "sub"), "checkout", "--quiet", "--detach", old);
+  expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
+  await expect(
+    privateBundle(root, async (dir, file) => {
+      git(origin, "bundle", "create", file, branch, `^${base}`);
+      return workspaceBundle(
+        ws,
+        { issueId, sessionId, generation, branch, base, head },
+        dir,
+        file,
+        "import",
+      );
+    }),
+  ).rejects.toMatchObject({
+    error: { code: "conflict", message: expect.stringContaining("submodule") },
+  });
+  expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
+  expect(git(path.join(work, "sub"), "rev-parse", "HEAD")).toBe(old);
+});
+
+it.runIf(process.platform !== "win32")(
+  "rejects a missing reachable object before importing an otherwise normal incremental bundle",
+  async () => {
+    const { issueId, branch, repo, second } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const origin = path.join(root, "origin");
+    const wrapper = path.join(root, "git-fixture-connectivity");
+    const missing = path.join(root, "fixture-missing");
+    const base = second;
+    git(origin, "checkout", "-B", branch, base);
+    const change = path.join(origin, "incremental.txt");
+    await writeFile(change, "Incremental revision\n");
+    git(origin, "add", "incremental.txt");
+    git(origin, "commit", "-m", "Intermediate fixture change");
+    const intermediateBlob = git(origin, "rev-parse", "HEAD:incremental.txt");
+    await writeFile(change, "Final revision\n");
+    git(origin, "commit", "-am", "Final fixture change");
+    const head = git(origin, "rev-parse", "HEAD");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" rev-list --objects --no-object-names --missing=print "*)
+    if test -f '${missing}'; then
+      printf '%s\\n' '?${intermediateBlob}'
+      exit 0
+    fi ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const ws = new Workspaces({ root, git: wrapper });
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
+    await privateBundle(root, async (dir, file) => {
+      git(origin, "bundle", "create", file, branch, `^${base}`);
+      const input = { issueId, sessionId, generation, branch, base, head };
+      await writeFile(missing, "");
+      await expect(workspaceBundle(ws, input, dir, file, "import", wrapper)).rejects.toMatchObject({
+        error: { code: "invalid_input" },
+      });
+      expect(() => git(repo, "cat-file", "-e", head)).toThrow();
+      expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
+    });
+    const noFault = new Workspaces({ root });
+    await privateBundle(root, async (dir, file) => {
+      git(origin, "bundle", "create", file, branch, `^${base}`);
+      const input = { issueId, sessionId, generation, branch, base, head };
+      await workspaceBundle(noFault, input, dir, file, "import");
+    });
+    expect(git(repo, "cat-file", "-t", intermediateBlob)).toBe("blob");
+    expect(await ws.status(issueId, true)).toMatchObject({ head, clean: true });
+  },
+);
+
+it("imports 3000 small files without buffering the entire Git diff", async () => {
+  const { ws, issueId, branch, repo, first: base } = await makeFixture();
+  const root = path.dirname(path.dirname(path.dirname(repo)));
+  const origin = path.join(root, "origin");
+  git(origin, "checkout", "-B", branch, base);
+  for (let start = 0; start < 3000; start += 100) {
+    await Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        writeFile(path.join(origin, `fixture-${start + i}.txt`), "Small fixture\n"),
+      ),
+    );
+  }
+  git(origin, "add", ".");
+  git(origin, "commit", "-m", "Add sample files");
+  const head = git(origin, "rev-parse", "HEAD");
+  const sessionId = "ses_bundle";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
+  await privateBundle(root, async (dir, file) => {
+    git(origin, "bundle", "create", file, branch, `^${base}`);
+    await workspaceBundle(
+      ws,
+      { issueId, sessionId, generation, branch, base, head },
+      dir,
+      file,
+      "import",
+    );
+  });
+  expect(await ws.status(issueId, true)).toMatchObject({ head, clean: true });
+}, 20_000);
+
+it.runIf(process.platform === "linux")(
+  "stops Git when the export crosses its streaming size limit, then removes temporary storage",
+  async () => {
+    const { repo, issueId, branch, first: base, second: head } = await makeFixture();
+    const root = path.dirname(path.dirname(path.dirname(repo)));
+    const wrapper = path.join(root, "git-fixture-export");
+    const completed = path.join(root, "export-completed");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle create - "*)
+    head -c ${BUNDLE_LIMIT * 4} /dev/zero && touch '${completed}'
+    exit $? ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    const ws = new Workspaces({ root, git: wrapper });
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
+    await expect(
+      privateBundle(root, (dir, file) =>
+        workspaceBundle(
+          ws,
+          { issueId, sessionId, generation, branch, base, head },
+          dir,
+          file,
+          "export",
+          wrapper,
+        ),
+      ),
+    ).rejects.toMatchObject({ error: { code: "limit" } });
+    const remaining = await readdir(root);
+    expect(remaining).not.toContain(path.basename(completed));
+    expect(remaining.filter((name) => name.startsWith(".runner-bundle-"))).toEqual([]);
+  },
+  15_000,
+);
+
+it("uses one head value for bundle upload and response confirmation", async () => {
+  const head = "2".repeat(40);
+  const target = {
+    issueId: "iss_bundle",
+    sessionId: "ses_bundle",
+    generation: "fixture",
+    branch: "cow/fixture",
+    base: "1".repeat(40),
+    head,
+  };
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async (_url, init) => {
+      expect(new Headers(init?.headers).get("cow-head")).toBe(head);
+      target.head = "3".repeat(40);
+      return Response.json({ head });
+    },
+  });
+  await expect(client.importBundle(target, new Uint8Array([1]))).resolves.toEqual({ head });
+});
+
+const downloadFixture = {
+  issueId: "iss_fixture",
+  sessionId: "ses_fixture",
+  generation: "fixture",
+  branch: "cow/fixture",
+  base: "1".repeat(40),
+  head: "2".repeat(40),
+};
+
+it("preserves typed errors for bounded unsuccessful bundle downloads", async () => {
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async () =>
+      Response.json(
+        { error: { code: "conflict", message: "Fixture conflict", retryable: false } },
+        { status: 409 },
+      ),
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "conflict", message: "Fixture conflict" },
+  });
+});
+
+it("cancels an unsuccessful download body once it exceeds the binary response limit", async () => {
+  const cancel = vi.fn();
+  const chunk = new Uint8Array(1024 * 1024);
+  let produced = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      produced++;
+      controller.enqueue(chunk);
+    },
+    cancel,
+  });
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1",
+    token: "fixture-bundle-token",
+    fetch: async () => new Response(body, { status: 502 }),
+  });
+  await expect(client.exportBundle(downloadFixture)).rejects.toMatchObject({
+    error: { code: "limit" },
+  });
+  expect(produced).toBeGreaterThan(BUNDLE_LIMIT / chunk.length);
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("releases both export slots after two clients stop reading their responses", async () => {
+  const { ws, issueId, branch, repo, first } = await makeFixture();
+  const origin = path.resolve(repo, "../../../origin");
+  // This ordinary binary file results in a response too large to buffer in a
+  // loopback socket whose client has paused reading.
+  const bytes = randomBytes(8 * 1024 * 1024);
+  await writeFile(path.join(origin, "fixture.bin"), bytes);
+  git(origin, "add", "fixture.bin");
+  git(origin, "commit", "-m", "Add binary export fixture");
+  const head = git(origin, "rev-parse", "HEAD");
+  git(origin, "push", "--quiet", repo, "HEAD:refs/heads/main");
+
+  const token = "fixture-bundle-token";
+  const sessionId = "ses_export";
+  const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
+  const input = { issueId, sessionId, generation, branch, base: first, head };
+  const server = createServer(
+    createRunnerHandler({
+      workspaces: ws,
+      tracker: new ProcessTracker(),
+      token,
+      bundleExportWriteTimeoutMs: 1800,
+    }),
+  ).listen(0, "127.0.0.1");
+  const pausedRequests: ClientRequest[] = [];
+  let abortedExports = 0;
+  server.on("request", (req, res) => {
+    if (req.url === EXPORT_BUNDLE) {
+      res.once("close", () => {
+        if (res.statusCode === 200 && !res.writableFinished) abortedExports++;
+      });
+    }
+  });
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener.");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const client = new RunnerClient({ baseUrl, token });
+    const pauseDownload = () =>
+      new Promise<number | undefined>((resolve, reject) => {
+        const req = request(
+          baseUrl + EXPORT_BUNDLE,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+          },
+          (res) => {
+            res.on("error", () => {});
+            res.pause();
+            resolve(res.statusCode);
+          },
+        );
+        pausedRequests.push(req);
+        req.on("error", reject);
+        req.end(JSON.stringify(input));
+      });
+    expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
+    await expect(client.exportBundle(input)).rejects.toMatchObject({ error: { code: "limit" } });
+    await vi.waitFor(() => expect(abortedExports).toBe(2), { timeout: 3500 });
+    const bundle = await client.exportBundle(input);
+    expect(bundle.length).toBeGreaterThanOrEqual(bytes.length);
+  } finally {
+    for (const req of pausedRequests) req.destroy();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
+}, 10_000);
