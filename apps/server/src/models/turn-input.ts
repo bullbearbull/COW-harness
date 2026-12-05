@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
-import { omitSnapshotMetadata, redactText, sensitiveField } from "../redaction.js";
+import {
+  type CredentialMask,
+  omitSnapshotMetadata,
+  redactText,
+  sensitiveField,
+} from "../redaction.js";
 import { canonicalJson } from "../tools/runner.js";
 
 /** Capture only JSON-safe content and remove credentials before sorting or hashing. */
-function redact(value: unknown, mask: (text: string) => string, stack: Set<object>): unknown {
+function redact(value: unknown, mask: CredentialMask, stack: Set<object>): unknown {
   if (typeof value === "string") return redactText(value, mask, false);
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (value === undefined) return undefined;
@@ -38,7 +43,7 @@ export type StoredTurnInput = { sha: string; json: string };
 
 export function turnInputSnapshot(
   adapterInput: Record<string, unknown>,
-  maskCredential: (text: string) => string,
+  maskCredential: CredentialMask,
 ): StoredTurnInput {
   const json = canonicalJson(redact(adapterInput, maskCredential, new Set()));
   return { sha: createHash("sha256").update(json).digest("hex"), json };

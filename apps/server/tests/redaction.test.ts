@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ManualClock } from "../src/clock.js";
+import { ModelConnector } from "../src/models/connector.js";
+import { modelCatalog } from "../src/models/providers.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
-import { maskValue } from "../src/tools/redact.js";
+import { maskToolInput, maskValue } from "../src/tools/redact.js";
+import { scriptedModel } from "./helpers.js";
 
 const snapshot = (input: Record<string, unknown>) =>
   JSON.parse(turnInputSnapshot(input, (text) => text).json);
@@ -106,6 +110,60 @@ describe("shared stored and tool redaction", () => {
     for (const redact of [maskValue, snapshot])
       expect(redact(input)).toEqual({ content: "Error: <SECRET><SECRET>" });
   });
+
+  it.each([false, true])(
+    "protects the full configured provider key on tool and snapshot surfaces (MCP enabled: %s)",
+    async (mcpEnabled) => {
+      vi.stubEnv("COW_MCP", mcpEnabled ? "1" : "0");
+      vi.stubEnv("COW_MCP_READ_TOKEN", mcpEnabled ? "fixture-cow-mcp-read-token" : undefined);
+      const provider = ["ghp", "a".repeat(36)].join("_") + "-tail-owner-fixture-secret";
+      const modelName = "provider-fixture";
+      const entry = modelCatalog(
+        { [modelName]: { provider: "anthropic", model: "fixture" } },
+        { env: { ANTHROPIC_API_KEY: provider } },
+      )[modelName];
+      if (entry?.maskCredential === undefined) throw new Error("Missing fixture mask.");
+      const mask = entry.maskCredential;
+      const mixed = `%67${provider.slice(1).replaceAll("-", "%2D")}`;
+      const input = {
+        note: `detail ${provider} remains`,
+        locations: [
+          `https://fixture.invalid/keep/${provider}/tail?inside=hidden`,
+          `https://fixture.invalid/keep/${mixed}/tail?inside=hidden`,
+        ],
+      };
+      const expected = {
+        note: "detail <SECRET> remains",
+        locations: Array(2).fill("https://fixture.invalid/keep/%3CSECRET%3E/tail"),
+      };
+      expect(maskValue(input, mask)).toEqual(expected);
+      expect(maskToolInput(input, mask)).toEqual(expected);
+      expect(JSON.parse(turnInputSnapshot(input, mask).json)).toEqual(expected);
+
+      const connector = new ModelConnector(
+        { [modelName]: { ...entry, model: scriptedModel([{ text: "Fixture reply" }]).model } },
+        new ManualClock(0),
+      );
+      const captured: string[] = [];
+      await connector.run({
+        role: "coordinator",
+        model: modelName,
+        effort: null,
+        system: input.note,
+        prompt: input.locations.join("\n"),
+        tools: {},
+        maxSteps: 1,
+        captureInput: true,
+        record: (_record, snapshot) => {
+          if (snapshot !== undefined) captured.push(snapshot.json);
+        },
+      });
+      expect(captured).toHaveLength(1);
+      expect(captured[0]).toContain(expected.note);
+      expect(captured[0]).toContain(expected.locations[0]);
+      expect(captured[0]).not.toContain("owner-fixture-secret");
+    },
+  );
 
   it.each([
     ["authorization", "Bearer toy-auth", ["toy-auth"]],
