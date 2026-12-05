@@ -192,10 +192,10 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     const repository = setupRepository(engine.requireMember(projectId, personId));
     if (repository === null) throw notFound("The setup repository");
     const { repo } = repository;
-    const key = repo.toLowerCase();
-    const reading = await protectionFor(repo, key);
+    const normalizedRepo = repo.toLowerCase();
+    const reading = await protectionFor(repo, `${projectId}:${normalizedRepo}`);
     const updated = setupRepository(engine.requireMember(projectId, personId));
-    if (updated?.repo.toLowerCase() !== key) throw notFound("The setup repository");
+    if (updated?.repo.toLowerCase() !== normalizedRepo) throw notFound("The setup repository");
     return c.json({ repo, ...reading });
   });
 

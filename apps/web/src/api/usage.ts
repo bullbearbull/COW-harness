@@ -77,7 +77,7 @@ export type UsageErrorSource = keyof typeof USAGE_ERROR_SOURCES;
 
 export interface UsageError {
   ts: string;
-  source: UsageErrorSource;
+  source?: UsageErrorSource; // Pre-filter servers returned model errors without a source.
   model: string | null;
   provider: string | null;
   code: string;

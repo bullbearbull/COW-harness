@@ -7,7 +7,7 @@ import { notFound, ToolFailure } from "../tools/errors.js";
 import { readProjectMemory } from "../tools/project.js";
 import { maskValue } from "../tools/redact.js";
 import type { ApiEnv } from "./app.js";
-import { pageRows } from "./pagination.js";
+import { pageLimit } from "./pagination.js";
 
 function requireProjectMemory(engine: Engine, projectId: string, personId: string) {
   try {
@@ -33,13 +33,30 @@ export function registerMemoryRoutes(app: Hono<ApiEnv>, engine: Engine) {
   app.get("/api/projects/:projectId/memory", (c) => {
     c.header("Cache-Control", "no-store");
     const project = requireProjectMemory(engine, c.req.param("projectId"), c.get("personId"));
-    const subjects = engine.board.listMemorySubjects(project.id).filter(addressableSubject);
-    const page = pageRows(
-      subjects,
-      { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
-      (subject) => subject,
-    );
-    return c.json({ subjects: page.rows, nextCursor: page.nextCursor });
+    const limit = pageLimit(c.req.query("limit"));
+    let after = c.req.query("cursor");
+    if (
+      after !== undefined &&
+      (!addressableSubject(after) || !engine.board.hasMemorySubject(project.id, after))
+    )
+      throw new ToolFailure("invalid_input", "The cursor is not in this list.");
+
+    const subjects: string[] = [];
+    while (subjects.length <= limit) {
+      // One extra accepted subject is evidence of a next page. Advancing
+      // through the last raw row lets rejected legacy rows never stall a scan.
+      const chunk = engine.board.listMemorySubjects(project.id, { after, limit: limit + 1 });
+      for (const subject of chunk) {
+        if (addressableSubject(subject)) subjects.push(subject);
+        if (subjects.length > limit) break;
+      }
+      after = chunk.at(-1);
+      if (after === undefined || chunk.length < limit + 1) break;
+    }
+    return c.json({
+      subjects: subjects.slice(0, limit),
+      nextCursor: subjects.length > limit ? subjects[limit - 1] : null,
+    });
   });
 
   app.get("/api/projects/:projectId/memory/:subject", (c) => {

@@ -1,5 +1,5 @@
 import { AliasTable } from "@cow-harness/protocol";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
 import { ok, openThread, setup } from "./helpers.js";
@@ -100,6 +100,44 @@ it("lists and reads memory only within the authenticated person's project", asyn
     expect(blocked.status).toBe(404);
   }
   expect(f.engine.board.readMemory(f.projectId, "shared-name")?.content).toBe("Owner fixture.");
+});
+
+it("fills keyset pages despite inaccessible subjects and reads bounded chunks", async () => {
+  const f = fixture();
+  const subjects = Array.from({ length: 48 }, (_, i) => `topic-${String(i).padStart(3, "0")}`);
+  for (const [i, subject] of subjects.entries()) {
+    f.engine.board.writeMemory(f.projectId, subject, "Visible fixture.", f.meta);
+    if (i % 2 === 0)
+      f.engine.board.writeMemory(f.projectId, `${subject}_legacy`, "Hidden fixture.", f.meta);
+  }
+  f.engine.board.writeMemory(f.projectId, "zz_legacy", "Hidden tail.", f.meta);
+  const list = vi.spyOn(f.engine.board, "listMemorySubjects");
+  let cursor: string | null = null;
+  for (let page = 0; page < 8; page++) {
+    list.mockClear();
+    const query = new URLSearchParams({ limit: "6" });
+    if (cursor !== null) query.set("cursor", cursor);
+    const response = await f.get(`${f.path()}?${query}`);
+    const data = (await response.json()) as { subjects: string[]; nextCursor: string | null };
+    expect(response.status).toBe(200);
+    expect(data.subjects).toEqual(subjects.slice(page * 6, page * 6 + 6));
+    expect(data.nextCursor).toBe(page === 7 ? null : subjects[page * 6 + 5]);
+    expect(list.mock.calls.length).toBeGreaterThan(0);
+    expect(
+      list.mock.calls.every(
+        ([projectId, chunk]) => projectId === f.projectId && chunk?.limit === 7,
+      ),
+    ).toBe(true);
+    const rows = list.mock.results.flatMap((result) =>
+      result.type === "return" ? result.value : [],
+    );
+    expect(rows.length).toBeLessThanOrEqual(14);
+    const previous = cursor;
+    if (previous !== null) expect(rows.every((row) => row > previous)).toBe(true);
+    cursor = data.nextCursor;
+  }
+  expect((await f.get(`${f.path()}?cursor=missing-subject`)).status).toBe(400);
+  expect((await f.get(`${f.path()}?cursor=zz_legacy`)).status).toBe(400);
 });
 
 it("paginates sorted memory subjects without overlap or unbounded response pages", async () => {
