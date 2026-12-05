@@ -88,6 +88,7 @@ export interface BoardLink {
   id: string;
   refreshable?: boolean;
   checkedAt?: string;
+  completionBlocked?: "issue_status_changed";
   kind: "pull_request" | "url";
   url: string;
   relation: "closes" | "contributes" | "links";

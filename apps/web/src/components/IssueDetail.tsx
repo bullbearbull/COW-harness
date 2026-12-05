@@ -332,6 +332,9 @@ function StoredLink({ link }: { link: BoardLink }) {
           )}
         </p>
       )}
+      {link.completionBlocked === "issue_status_changed" && (
+        <p>Automatic issue completion was blocked because the issue status changed.</p>
+      )}
     </li>
   );
 }
