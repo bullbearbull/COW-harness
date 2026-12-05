@@ -1,4 +1,6 @@
 import {
+  type DiffLineAnchor,
+  type DiffLineComment,
   type MergeHostOutcome,
   type ModelAssignmentChange,
   ThreadBlocker,
@@ -7,6 +9,7 @@ import {
 import { normalizeApiAddress } from "./address";
 import {
   type MergeAnswerState,
+  type MergeLineCommentPage,
   type MergeReview,
   newMergeAnswerKey,
   reviewDisplayText,
@@ -167,6 +170,33 @@ export class ApiClient {
       `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,
       undefined,
       signal,
+    );
+  }
+
+  getMergeLineComments(
+    decisionId: string,
+    before: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<MergeLineCommentPage> {
+    const query = before === undefined ? "" : `?before=${encodeURIComponent(before)}`;
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review/comments${query}`,
+      undefined,
+      signal,
+    );
+  }
+
+  postMergeLineComment(
+    decisionId: string,
+    input: DiffLineAnchor & { body: string },
+    key: string,
+  ): Promise<{ comment: DiffLineComment }> {
+    return this.request(
+      `/api/decisions/${encodeURIComponent(decisionId)}/merge-review/comments`,
+      input,
+      undefined,
+      "POST",
+      key,
     );
   }
 

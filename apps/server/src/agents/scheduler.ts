@@ -1,6 +1,7 @@
 import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
+import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
 import type { WakeStore } from "./wakes.js";
 
@@ -243,8 +244,12 @@ export class Router {
   attach(log: EventLog, systemActorId: string): { prepare: () => void; dispatch: () => void } {
     const chainLimited = new WeakSet<StoredEvent>();
     const prepareWake = log.subscribeBeforeCommit((stored) => {
-      if (!stored.line.type.startsWith("message.")) return;
-      const target = this.#target(stored.line.payload as MessageEnvelope);
+      const { line } = stored;
+      if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
+      const target =
+        line.type === DIFF_COMMENT_CREATED
+          ? this.#diffCommentTarget(line)
+          : this.#target(line.payload as MessageEnvelope);
       if (target === undefined) return;
       const thread =
         stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
@@ -320,7 +325,7 @@ export class Router {
         .finally(() => this.#queuedLookups.delete(threadId));
       return;
     }
-    if (!line.type.startsWith("message.")) return;
+    if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
     const thread = line.thread === null ? undefined : this.board.getThread(line.thread);
     if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {
@@ -331,6 +336,18 @@ export class Router {
     for (const wake of this.store.forTrigger(line.id)) {
       this.scheduler.enqueue(wake.agentId, wake.triggerId);
     }
+  }
+
+  #diffCommentTarget(line: StoredEvent["line"]): string | undefined {
+    if (line.thread === null || line.actor.kind !== "human" || line.trust !== "principal")
+      return undefined;
+    const thread = this.board.getThread(line.thread);
+    if (thread?.projectId !== line.project || ["failed", "stopped"].includes(thread.status))
+      return undefined;
+    // Completed and hidden threads reach the shared rejection audit in prepareWake.
+    return this.board.getProject(line.project)?.ownerId === line.actor.id
+      ? thread.orchestratorId
+      : undefined;
   }
 
   #target(envelope: MessageEnvelope): string | undefined {

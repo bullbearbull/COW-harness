@@ -323,6 +323,12 @@ export const PrStatusInput = z.strictObject({
 });
 export type PrStatusInput = z.infer<typeof PrStatusInput>;
 
+export const DecisionDiffCommentsInput = z.strictObject({
+  decisionId: DecisionId,
+  before: EventId.optional(),
+});
+export type DecisionDiffCommentsInput = z.infer<typeof DecisionDiffCommentsInput>;
+
 export const DecisionExecuteInput = z.strictObject({
   decisionId: DecisionId,
 });
@@ -362,6 +368,7 @@ export const OrchestratorToolName = z.enum([
   "pr_link_issue",
   "pr_status",
   "decision_execute",
+  "decision_diff_comments",
   "memory_read",
   "memory_write",
 ]);
@@ -404,6 +411,7 @@ export const ToolInputs = z.strictObject({
   pr_link_issue: PrLinkIssueInput,
   pr_status: PrStatusInput,
   decision_execute: DecisionExecuteInput,
+  decision_diff_comments: DecisionDiffCommentsInput,
 });
 export type ToolInputs = z.infer<typeof ToolInputs>;
 
