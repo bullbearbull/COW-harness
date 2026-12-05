@@ -59,16 +59,17 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             }
           />
           <IssueLinks api={api} revision={revisionFor(`links:${id}`)} id={id} />
-          <section aria-label="Decisions in this issue’s thread">
-            <h3>Decisions in this issue’s thread</h3>
+          <section aria-label="Decisions for this issue">
+            <h3>Decisions for this issue</h3>
             {issue.threadId === null ? (
               <p>This issue is not in a thread.</p>
             ) : (
-              <ThreadDecisions
+              <IssueDecisions
                 key={issue.threadId}
                 api={api}
                 revision={revisionFor(`decisions:${issue.threadId}`)}
-                id={issue.threadId}
+                threadId={issue.threadId}
+                issueId={issue.id}
               />
             )}
           </section>
@@ -295,19 +296,33 @@ function StoredLink({ link }: { link: BoardLink }) {
   );
 }
 
-function ThreadDecisions({ api, revision, id }: IssueProps) {
-  const load = useCallback((signal: AbortSignal) => api.getThread(id, signal), [api, id]);
+function IssueDecisions({
+  api,
+  revision,
+  threadId,
+  issueId,
+}: {
+  api: BoardClient;
+  revision: number;
+  threadId: string;
+  issueId: string;
+}) {
+  const load = useCallback(
+    (signal: AbortSignal) => api.getThread(threadId, signal),
+    [api, threadId],
+  );
   const thread = useBoardRead(load, revision);
+  const decisions = thread.data?.decisions.filter((decision) => decision.issueId === issueId);
   return (
     <>
       <BoardReadStatus read={thread} label="decisions" />
-      {thread.data?.decisions.length === 0 && <p>No decisions in this thread.</p>}
-      {thread.data?.decisions.map((decision) => (
+      {decisions?.length === 0 && <p>No decisions for this issue.</p>}
+      {decisions?.map((decision) => (
         <WorkspaceDecisionCard
           key={decision.id}
           api={api}
           decision={decision}
-          threadId={id}
+          threadId={threadId}
           revision={revision}
           stale={thread.error !== undefined}
           onAccepted={thread.reload}

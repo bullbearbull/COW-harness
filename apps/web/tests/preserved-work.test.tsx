@@ -79,6 +79,7 @@ it.each([
   (patch, text) => {
     const baseDecision: DecisionView = {
       id: "decision",
+      issueId: "issue",
       status: "open",
       requestMessageId: "message",
       chosen: null,

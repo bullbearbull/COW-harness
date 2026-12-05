@@ -17,6 +17,7 @@ export interface ThreadView {
 
 export interface DecisionView {
   id: string;
+  issueId: string | null;
   status: "open" | "answered" | "withdrawn";
   request: DecisionRequest;
   requestMessageId: string;

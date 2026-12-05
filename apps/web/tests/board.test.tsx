@@ -50,6 +50,7 @@ const teams: BoardTeam[] = [
 ];
 const DECISION: DecisionView = {
   id: CARD,
+  issueId: issue.id,
   status: "open",
   request: {
     question: "Which outline should we use?",
@@ -138,6 +139,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     { ...firstComment, id: "comment-final", body: "A third comment." },
   ];
   let decision = { ...DECISION };
+  let siblingDecisions: DecisionView[] = [];
   let failOutcomeReply = false;
   let review: MergeReview = {
     decisionId: CARD,
@@ -268,7 +270,10 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       return more ? withPage("issues", [second]) : withPage("issues", [currentIssue], issueCursor);
     }
     if (path === `/api/issues/${issue.id}`) return Response.json({ issue: currentIssue });
-    if (path === `/api/issues/${second.id}`) return Response.json({ issue: second });
+    if (path === `/api/issues/${second.id}`)
+      return Response.json({
+        issue: siblingDecisions.length === 0 ? second : { ...second, threadId: THREAD },
+      });
     if (path === `/api/issues/${issue.id}/comments`) {
       if (init?.method === "POST") {
         const { body } = JSON.parse(String(init.body)) as { body: string };
@@ -369,6 +374,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     if (path === `/api/threads/${THREAD}`) {
       if (init?.cache === "no-store" && failFreshDecision)
         return new Response(null, { status: 503 });
+      const decisions = [decision, ...siblingDecisions];
       return Response.json({
         thread: {
           id: THREAD,
@@ -379,8 +385,21 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
           createdAt: TS,
           updatedAt: TS,
         },
-        decisions: [decision],
-        messages: [],
+        decisions,
+        messages:
+          siblingDecisions.length === 0
+            ? []
+            : decisions.map((card) => ({
+                id: card.requestMessageId,
+                ts: TS,
+                projectId: PROJECT,
+                threadId: THREAD,
+                from: { kind: "orchestrator", id: ACTOR },
+                to: { kind: "human", id: ACTOR },
+                kind: "decision.request",
+                trust: "relay",
+                body: card.request,
+              })),
       } satisfies ThreadDetail);
     }
     if (path === `/api/decisions/${CARD}/merge-review/comments`) {
@@ -618,6 +637,24 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     updateReview(patch: Partial<MergeReview>) {
       review = { ...review, ...patch };
     },
+    configureSharedThreadDecisions() {
+      const other = (
+        id: string,
+        issueId: string | null,
+        event: number,
+        question: string,
+      ): DecisionView => ({
+        ...DECISION,
+        id,
+        issueId,
+        requestMessageId: eventId(event),
+        request: { ...DECISION.request, question },
+      });
+      siblingDecisions = [
+        other("sibling-decision", second.id, 7, "Decision for issue B?"),
+        other("thread-decision", null, 8, "Decision for the whole thread?"),
+      ];
+    },
     configureMergeDecision(uncertain = false, loseOutcomeReply = false) {
       failOutcomeReply = loseOutcomeReply;
       decision = {
@@ -783,6 +820,34 @@ describe("web project board", () => {
     expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
   });
 
+  it("shows only this issue's cards in issue detail and all cards in the shared thread", async () => {
+    const server = fakeBoardServer();
+    server.configureSharedThreadDecisions();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    const scope = await screen.findByRole("region", { name: "Decisions for this issue" });
+    expect(
+      await within(scope).findByRole("heading", { name: DECISION.request.question }),
+    ).toBeTruthy();
+    expect(within(scope).queryByRole("heading", { name: "Decision for issue B?" })).toBeNull();
+    expect(
+      within(scope).queryByRole("heading", { name: "Decision for the whole thread?" }),
+    ).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Inbox" }));
+    const waiting = (await screen.findByText("Pending decision")).closest("li");
+    if (waiting === null) throw new Error("Missing fixture inbox card.");
+    await user.click(within(waiting).getByRole("button", { name: "Open thread" }));
+    const thread = await screen.findByRole("region", { name: "Draft thread" });
+    for (const question of [
+      DECISION.request.question,
+      "Decision for issue B?",
+      "Decision for the whole thread?",
+    ]) {
+      expect(within(thread).getByRole("heading", { name: question })).toBeTruthy();
+    }
+  });
+
   it("lists statuses in Kanban order, loads cursor pages, and can use a list view", async () => {
     const server = fakeBoardServer();
     const user = await openBoard(server);
@@ -927,7 +992,7 @@ describe("web project board", () => {
       expect.objectContaining({ method: "POST", body: '{"body":"Ready to review."}' }),
     );
 
-    const decisions = screen.getByRole("region", { name: "Decisions in this issue’s thread" });
+    const decisions = screen.getByRole("region", { name: "Decisions for this issue" });
     await user.click(
       await within(decisions).findByRole("button", { name: "Choose Brief outline" }),
     );
