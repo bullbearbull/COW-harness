@@ -1,0 +1,178 @@
+import { AliasTable } from "@cow-harness/protocol";
+import { afterEach, expect, it } from "vitest";
+import { createApi } from "../src/api/app.js";
+import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
+import { ok, openThread, setup } from "./helpers.js";
+
+const fixtureOwnerToken = "fixture-owner-credential";
+const fixtureOtherToken = "fixture-other-credential";
+const engines: ReturnType<typeof setup>["engine"][] = [];
+
+function fixture() {
+  const f = setup();
+  engines.push(f.engine);
+  const other = f.engine.addPerson({ handle: "other-person", displayName: "Other person" });
+  const otherProject = f.engine.createProject({
+    key: "OTHER",
+    name: "Other project",
+    ownerId: other.id,
+    settings: { repo: "acme/other" },
+  });
+  const app = createApi(f.engine, {
+    tokens: [
+      { token: fixtureOwnerToken, personId: f.ownerId },
+      { token: fixtureOtherToken, personId: other.id },
+    ],
+  });
+  const path = (projectId = f.projectId) => `/api/projects/${projectId}/memory`;
+  const get = (url: string, token = fixtureOwnerToken) =>
+    app.request(url, { headers: { authorization: `Bearer ${token}` } });
+  const meta = {
+    actor: { kind: "system", id: f.engine.system.id },
+    trust: "relay",
+    threadId: null,
+  } as const;
+  return { ...f, app, get, path, meta, otherProject };
+}
+
+afterEach(async () => {
+  for (const engine of engines.splice(0)) await engine.close();
+});
+
+it("lists and reads memory only within the authenticated person's project", async () => {
+  const f = fixture();
+  f.engine.board.writeMemory(f.projectId, "shared-name", "Owner fixture.", f.meta);
+  f.engine.board.writeMemory(
+    f.otherProject.id,
+    "shared-name",
+    "Different project fixture.",
+    f.meta,
+  );
+  f.engine.board.writeMemory(f.otherProject.id, "foreign-only", "Not visible here.", f.meta);
+  const legacyId = f.engine.ids.next("act");
+  f.engine.board.writeMemory(f.projectId, legacyId, "Inaccessible legacy title.", f.meta);
+  // This fixture title is masked by the exact configured MCP redactor.
+  const matcher = "mcp-fixture-shared-credential";
+  const previousMatcher = process.env.COW_MCP_READ_TOKEN;
+  process.env.COW_MCP_READ_TOKEN = matcher;
+  f.engine.board.writeMemory(f.projectId, matcher, "Old fixture data.", f.meta);
+  let listed: Response;
+  try {
+    listed = await f.get(f.path());
+  } finally {
+    if (previousMatcher === undefined) delete process.env.COW_MCP_READ_TOKEN;
+    else process.env.COW_MCP_READ_TOKEN = previousMatcher;
+  }
+  expect(listed.status).toBe(200);
+  expect(listed.headers.get("Cache-Control")).toBe("no-store");
+  expect(await listed.json()).toEqual({ subjects: ["shared-name"], nextCursor: null });
+  const detail = await f.get(`${f.path()}/shared-name`);
+  expect(detail.headers.get("Cache-Control")).toBe("no-store");
+  expect(await detail.json()).toEqual({
+    memory: { subject: "shared-name", content: "Owner fixture." },
+  });
+  const foreign = await f.get(`${f.path(f.otherProject.id)}/shared-name`, fixtureOtherToken);
+  expect(await foreign.json()).toEqual({
+    memory: { subject: "shared-name", content: "Different project fixture." },
+  });
+
+  const denied = await Promise.all([
+    f.get(f.path(), fixtureOtherToken),
+    f.get(`${f.path()}/shared-name`, fixtureOtherToken),
+    f.get(f.path(f.otherProject.id)),
+    f.get(`${f.path(f.otherProject.id)}/shared-name`),
+    f.get(f.path(f.engine.ids.next("prj"))),
+    f.get(`${f.path()}/foreign-only`),
+    f.get(`${f.path()}/absent-subject`),
+    f.get(`${f.path()}/${legacyId}`),
+  ]);
+  const outcomes = await Promise.all(
+    denied.map(async (response) => [response.status, await response.json()]),
+  );
+  expect(outcomes).toEqual(Array(denied.length).fill(outcomes[0]));
+  expect(outcomes[0]).toMatchObject([404, { error: { code: "not_found" } }]);
+
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    const blocked = await f.app.request(`${f.path()}/shared-name`, {
+      method,
+      headers: { authorization: `Bearer ${fixtureOwnerToken}` },
+    });
+    expect(blocked.status).toBe(404);
+  }
+  expect(f.engine.board.readMemory(f.projectId, "shared-name")?.content).toBe("Owner fixture.");
+});
+
+it("paginates sorted memory subjects without overlap or unbounded response pages", async () => {
+  const f = fixture();
+  const subjects = Array.from(
+    { length: 205 },
+    (_, index) => `topic-${String(index).padStart(3, "0")}`,
+  );
+  for (const subject of [...subjects].reverse())
+    f.engine.board.writeMemory(f.projectId, subject, "Fixture.", f.meta);
+  const getPage = async (query: URLSearchParams) =>
+    (await (await f.get(`${f.path()}?${query}`)).json()) as {
+      subjects: string[];
+      nextCursor: string | null;
+    };
+  const first = await getPage(new URLSearchParams({ limit: "900" }));
+  expect(first.subjects).toEqual(subjects.slice(0, 200));
+  expect(first.nextCursor).toBe(subjects[199]);
+  const second = await getPage(new URLSearchParams({ cursor: String(first.nextCursor) }));
+  expect(second).toEqual({ subjects: subjects.slice(200), nextCursor: null });
+});
+
+it("matches the model memory_read projection, masking, verified aliases and decision provenance", async () => {
+  const f = fixture();
+  const { call, thread } = await openThread(f);
+  const privacyFixture = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
+  const decide = async () => {
+    const request = await ok(f, call, "decision_request", {
+      question: `Confirm ${privacyFixture}?`,
+      options: [
+        { label: "Continue", consequence: "Use the proposal." },
+        { label: "Wait", consequence: "Stop." },
+      ],
+      recommended: 0,
+    });
+    const id = String(request.decisionId);
+    f.engine.answerDecision(id, f.ownerId, 0);
+    return id;
+  };
+  const compare = async (subject: string) => {
+    const result = await ok(f, call, "memory_read", { subject });
+    const aliases = new AliasTable();
+    const modeled = aliases.aliasDeep(
+      aliasDecisionMemoryResult(
+        f.engine.board,
+        f.engine.log,
+        f.projectId,
+        { data: result },
+        aliases,
+      ),
+    );
+    const response = await f.get(`${f.path()}/${subject}`);
+    expect(response.status).toBe(200);
+    const raw = (await response.json()) as { memory: { content: string } };
+    expect({ data: raw.memory }).toEqual(modeled);
+    expect(raw.memory.content).not.toContain(privacyFixture);
+    return raw.memory;
+  };
+
+  const firstId = await decide();
+  const ordinary = await compare("decisions");
+  expect(ordinary.content).toContain("<SECRET>");
+  expect(ordinary.content).not.toContain(thread.id);
+  expect(ordinary.content).not.toContain(f.ownerId);
+  expect(ordinary.content).not.toContain(firstId);
+  expect(JSON.parse(ordinary.content)).toMatchObject({ decisionId: "d_1", threadId: "t_1" });
+
+  // A policy-invalid historical page is preserved, so the next answer rolls over.
+  f.engine.board.writeMemory(f.projectId, "decisions", `Legacy note ${privacyFixture}`, f.meta);
+  const secondId = await decide();
+  const next = await compare("decisions-2");
+  expect(next.content).not.toContain(secondId);
+  expect(JSON.parse(next.content)).toMatchObject({ decisionId: "d_1", threadId: "t_1" });
+  const legacy = await compare("decisions");
+  expect(legacy).toMatchObject({ decisionMemoryProvenance: { source: "unknown" } });
+});

@@ -1,0 +1,108 @@
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { App } from "../src/App";
+import { COMPLETE_SETUP, PROJECT } from "./fixtures";
+
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+});
+
+it("opens project memory, loads more subjects, and shows decision content as read-only text", async () => {
+  sessionStorage.setItem(
+    "cow.connection",
+    JSON.stringify({ baseUrl: "", token: "fixture", projectId: PROJECT }),
+  );
+  const projectMemory = `/api/projects/${PROJECT}/memory`;
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === "/api/setup/status") return Response.json(COMPLETE_SETUP);
+    if (url.pathname.endsWith("/threads")) return Response.json({ threads: [] });
+    if (url.pathname.endsWith("/events"))
+      return new Response(new ReadableStream(), {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    if (url.pathname.startsWith(projectMemory)) {
+      expect(init?.method).toBe("GET");
+      expect(init?.cache).toBe("no-store");
+    }
+    if (url.pathname === projectMemory)
+      return Response.json(
+        url.searchParams.has("cursor")
+          ? { subjects: ["decisions-2"], nextCursor: null }
+          : { subjects: ["decisions"], nextCursor: "decisions" },
+      );
+    if (url.pathname === `${projectMemory}/decisions-2`)
+      return Response.json({
+        memory: {
+          subject: "decisions-2",
+          content: "Fixture <SECRET>\n<not-markup>",
+          decisionMemoryProvenance: { source: "unknown" },
+        },
+      });
+    return new Response(null, { status: 404 });
+  });
+  const user = userEvent.setup();
+  const rendered = render(<App fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("button", { name: "Memory" }));
+  const memory = await screen.findByRole("region", { name: "Project memory" });
+  expect(await within(memory).findByRole("button", { name: "decisions" })).toBeTruthy();
+  await user.click(within(memory).getByRole("button", { name: "Load more memory subjects" }));
+  await user.click(await within(memory).findByRole("button", { name: "decisions-2" }));
+  const detail = within(memory).getByRole("region", { name: "Memory detail" });
+  expect(await within(detail).findByText(/Fixture <SECRET>/)).toBeTruthy();
+  expect(within(detail).getByText(/not-markup/).tagName).toBe("PRE");
+  expect(rendered.container.querySelector("not-markup")).toBeNull();
+  expect(within(detail).getByRole("note")).toBeTruthy();
+  expect(within(detail).queryByRole("textbox")).toBeNull();
+  expect(within(detail).queryByRole("button", { name: /edit|save|delete/i })).toBeNull();
+});
+
+it("does not carry a selected subject or its text into a reconnected project and token", async () => {
+  const otherProject = "prj_01JF3Q2A4B5C6D7E8F9G0H1J2M";
+  sessionStorage.setItem(
+    "cow.connection",
+    JSON.stringify({ baseUrl: "", token: "fixture-a", projectId: PROJECT }),
+  );
+  const projectMemory = (id: string) => `/api/projects/${id}/memory`;
+  const requests: Array<{ path: string; token: string | null }> = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === "/api/setup/status") return Response.json(COMPLETE_SETUP);
+    if (url.pathname.endsWith("/threads")) return Response.json({ threads: [] });
+    if (url.pathname.endsWith("/events"))
+      return new Response(new ReadableStream(), {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    requests.push({ path: url.pathname, token: new Headers(init?.headers).get("Authorization") });
+    if ([projectMemory(PROJECT), projectMemory(otherProject)].includes(url.pathname))
+      return Response.json({ subjects: ["shared-subject"], nextCursor: null });
+    if (url.pathname === `${projectMemory(PROJECT)}/shared-subject`)
+      return Response.json({
+        memory: { subject: "shared-subject", content: "First project fixture text." },
+      });
+    return new Response(null, { status: 404 });
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("button", { name: "Memory" }));
+  await user.click(await screen.findByRole("button", { name: "shared-subject" }));
+  expect(await screen.findByText("First project fixture text.")).toBeTruthy();
+
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(screen.queryByText("First project fixture text.")).toBeNull();
+  await user.type(screen.getByLabelText("API token"), "fixture-b");
+  await user.type(screen.getByLabelText("Project ID"), otherProject);
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  await user.click(await screen.findByRole("button", { name: "Memory" }));
+  expect(
+    (await screen.findByRole("button", { name: "shared-subject" })).getAttribute("aria-pressed"),
+  ).toBe("false");
+  expect(screen.queryByRole("region", { name: "Memory detail" })).toBeNull();
+  expect(screen.queryByText("First project fixture text.")).toBeNull();
+  expect(requests).toContainEqual({ path: projectMemory(otherProject), token: "Bearer fixture-b" });
+  expect(
+    requests.some(({ path }) => path === `${projectMemory(otherProject)}/shared-subject`),
+  ).toBe(false);
+});

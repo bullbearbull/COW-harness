@@ -203,6 +203,8 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 | `POST /api/projects/:projectId/documents` | 201 | `document` |
 | `GET /api/documents/:documentId` | 200 | `document` |
 | `PATCH /api/documents/:documentId` | 200 | `document` |
+| `GET /api/projects/:projectId/memory` | 200 | `subjects`, `nextCursor` |
+| `GET /api/projects/:projectId/memory/:subject` | 200 | `memory` |
 | `GET /api/issues/:issueId/mentions` | 200 | `mentions`, `nextCursor` |
 | `GET /api/projects/:projectId/inbox` | 200 | `mentions`, `nextCursor`; `view=all`이면 통합 `items`, `nextCursor` |
 
@@ -240,6 +242,11 @@ Worker가 시작 또는 후속 지시를 거부해도 이미 기록한 이슈는
 게이트웨이 전송 가능 여부를 각 예약에 따로 기록한다. 전송 직전 표시가 남은 채 서버가 중단되면 결과를 확인할 수 없으므로 같은 세션 시작이나 프롬프트를 다시 보내지 않는다. 서버 시작과 같은 키 재시도는 전송 표시가 없는 예약만 이어서 처리하며, 다른 세션의 최종화나 실행 슬롯을 기다리던 예약은 사유를 남기고 안전하게 해제할 수 있다. 런타임이 없는 세션에는 후속 프롬프트를 전달한 것으로 기록하지 않는다.
 
 새 스키마로 연 SQLite DB는 이전 엔진이 열 수 없다. 이전 버전으로 되돌릴 때는 업그레이드 전 백업을 복원해야 하며, 전환 뒤 발생한 변경이 백업에 없을 수 있다.
+
+프로젝트의 Memory 화면은 읽기 전용이다. 목록의 `limit`과 `cursor`로 주제를
+페이지 단위로 조회한다. 상세 응답의 `memory`에는 에이전트의 `memory_read`와
+같은 가림을 적용한 `subject`, `content`, 필요한 경우 `decisionMemoryProvenance`가
+포함된다. 비멤버와 없는 프로젝트·주제에는 같은 404를 반환한다.
 
 ### 병합 결정 검토
 

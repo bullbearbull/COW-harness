@@ -17,6 +17,7 @@ import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { BoardView } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
+import { MemoryView } from "./components/MemoryView";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
@@ -32,6 +33,7 @@ const MODEL_SETTINGS_FRAGMENT = "#model-settings";
 export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   const [{ connection, error, mode, memoryNotice }, setConnection] = useState(restoreConnection);
   const currentMode = useRef(mode);
+  const [connectionEpoch, setConnectionEpoch] = useState(0);
 
   function selectMode(next: TokenStorageMode) {
     currentMode.current = next;
@@ -42,6 +44,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   function connect(value: Connection) {
     const chosen = currentMode.current;
     persistConnection(value, chosen);
+    setConnectionEpoch((epoch) => epoch + 1);
     setConnection({ connection: value, mode: chosen });
   }
 
@@ -51,7 +54,12 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   }
 
   return connection ? (
-    <ConnectedWorkspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
+    <ConnectedWorkspace
+      key={connectionEpoch}
+      connection={connection}
+      fetchImpl={fetchImpl}
+      onDisconnect={disconnect}
+    />
   ) : (
     <ConnectForm
       onConnect={connect}
@@ -116,6 +124,7 @@ function Workspace({
   const chatReady = readChatReady(setup);
   const [usage, setUsage] = useState<ReadonlyMap<string, ModelUsage>>(() => new Map());
   const [streamRevision, setStreamRevision] = useState(0);
+  const [memoryRevision, setMemoryRevision] = useState(0);
   const [boardRevisions, setBoardRevisions] = useState<Partial<Record<BoardScope, number>>>({});
   const [threadRevisions, setThreadRevisions] = useState<Record<string, number>>({});
   const [chat, setChat] = useState<ChatMessage[]>([]);
@@ -178,6 +187,8 @@ function Workspace({
             return revised;
           });
         }
+        if (line.project === connection.projectId && line.type === "memory.updated")
+          setMemoryRevision((revision) => revision + 1);
         if (line.type === "model.assignment") assignments.schedule();
         if (line.type === "model.turn" && acceptTurn(line.id)) {
           setUsage((previous) => addTurn(previous, line.payload));
@@ -294,6 +305,13 @@ function Workspace({
           >
             Board
           </button>
+          <button
+            type="button"
+            aria-pressed={!showModels && selected === "memory"}
+            onClick={() => selectWorkspaceView("memory")}
+          >
+            Memory
+          </button>
           <button type="button" aria-pressed={showModels} onClick={() => setShowModels(true)}>
             Models
           </button>
@@ -338,6 +356,8 @@ function Workspace({
               onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
             />
+          ) : selected === "memory" ? (
+            <MemoryView api={api} revision={memoryRevision + streamRevision} />
           ) : (
             <ThreadPanel
               key={selected}

@@ -26,6 +26,7 @@ import { registerBoardApi } from "./board.js";
 import { registerInboxRoutes } from "./inbox.js";
 import { parse, readJson } from "./input.js";
 import { type McpOptions, registerMcp } from "./mcp.js";
+import { registerMemoryRoutes } from "./memory.js";
 import { registerMergeLineCommentRoutes } from "./merge-line-comments.js";
 import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
@@ -441,6 +442,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   registerBoardApi(app, engine);
   registerInboxRoutes(app, engine);
+  registerMemoryRoutes(app, engine);
   return app;
 }
 
