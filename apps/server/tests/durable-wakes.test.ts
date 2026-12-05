@@ -9,7 +9,7 @@ import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
-import { counterRandom, FakeRepo, scriptedModel, setup } from "./helpers.js";
+import { counterRandom, FakeRepo, scriptedModel, setup, testRole } from "./helpers.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -63,7 +63,107 @@ function fixture(maxAgentChain?: number) {
 
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
+function unresponsiveScope(engine: Engine, projectId: string) {
+  const { board } = engine;
+  const orchestrator = board.createActor({
+    kind: "orchestrator",
+    handle: "fixture-orchestrator",
+    displayName: "Fixture orchestrator",
+  });
+  const thread = board.createThread({
+    projectId,
+    title: "Fixture thread",
+    goal: "Fixture goal",
+    orchestratorId: orchestrator.id,
+    openEventId: engine.ids.next("evt"),
+  });
+  const meta = {
+    actor: { kind: "orchestrator", id: orchestrator.id } as const,
+    trust: "relay" as const,
+    threadId: thread.id,
+  };
+  const issue = board.createIssue(
+    {
+      projectId,
+      threadId: thread.id,
+      title: "Fixture issue",
+      description: "Fixture description",
+      statusId: "in_progress",
+      spec: { allowedPaths: [] },
+    },
+    meta,
+  );
+  const workerRole = testRole("explore");
+  const worker = engine.addWorker(workerRole);
+  const session = board.createSession(
+    {
+      issueId: issue.id,
+      workerId: worker.id,
+      roleId: workerRole.id,
+      model: "fixture",
+      effort: null,
+      trigger: "worker_call",
+      directiveCommentId: null,
+      writes: false,
+      branch: null,
+      state: "pending",
+    },
+    meta,
+  );
+  const notice = {
+    projectId,
+    threadId: thread.id,
+    actor: { kind: "worker", id: worker.id } as const,
+    trust: "relay" as const,
+    type: "session.unresponsive",
+    payload: { sessionId: session.id, issueId: issue.id, reason: "first_activity_timeout" },
+  };
+  return { orchestrator, thread, notice };
+}
+
 describe("durable routing", () => {
+  it("recovers one queued unresponsive wake and ignores repeat notices after restart", async () => {
+    const { engine, project, start, quiet } = fixture();
+    const { orchestrator, notice } = unresponsiveScope(engine, project.id);
+    const enqueue = vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+    const first = engine.log.append({
+      ...notice,
+      payload: {
+        ...notice.payload,
+        directive: "fixture-never-render-this",
+        output: "fixture-never-render-that",
+      },
+    });
+    expect(rows(engine)).toMatchObject([
+      { agentId: orchestrator.id, triggerId: first.id, state: "queued" },
+    ]);
+    enqueue.mockRestore();
+    await engine.close();
+    const recovered = start();
+    recovered.log.append(notice);
+    await recovered.idle();
+    expect(rows(recovered)).toMatchObject([
+      { agentId: orchestrator.id, triggerId: first.id, state: "done", attempts: 1 },
+    ]);
+    expect(quiet.prompts).toHaveLength(1);
+    expect(quiet.prompts[0]).toContain("first_activity_timeout");
+    expect(quiet.prompts[0]).not.toContain("fixture-never-render");
+  });
+
+  it("uses the closed-thread fence for a Worker unresponsive notice", async () => {
+    const { engine, project, quiet } = fixture();
+    const { thread, notice } = unresponsiveScope(engine, project.id);
+    engine.board.setThreadStatus(thread.id, "done");
+    const first = engine.log.append(notice);
+    await engine.idle();
+    expect(rows(engine)).toEqual([]);
+    expect(quiet.prompts).toEqual([]);
+    expect(engine.board.getThread(thread.id)?.status).toBe("done");
+    expect(
+      engine.log.list({ types: ["thread.work_rejected"], causedBy: first.id })[0]?.line.payload,
+    ).toMatchObject({ operation: "wake", reason: "thread_closed" });
+  });
+
   it("migrates main v17 through durable wakes without changing publication receipts, audit or model input", () => {
     const { engine } = fixture();
     const { sqlite } = engine.database;

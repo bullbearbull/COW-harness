@@ -3,7 +3,7 @@ import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
-import { knownWakeTrigger, type WakeStore } from "./wakes.js";
+import { knownWakeTrigger, type WakeStore, WORKER_UNRESPONSIVE } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
@@ -249,7 +249,9 @@ export class Router {
       const target =
         line.type === DIFF_COMMENT_CREATED
           ? this.#diffCommentTarget(line)
-          : this.#target(line.payload as MessageEnvelope);
+          : line.type === WORKER_UNRESPONSIVE
+            ? this.#workerUnresponsiveTarget(stored, log)
+            : this.#target(line.payload as MessageEnvelope);
       if (target === undefined) return;
       const thread =
         stored.line.thread === null ? undefined : this.board.getThread(stored.line.thread);
@@ -336,6 +338,45 @@ export class Router {
     for (const wake of this.store.forTrigger(line.id)) {
       this.scheduler.enqueue(wake.agentId, wake.triggerId);
     }
+  }
+
+  #workerUnresponsiveTarget({ line, seq }: StoredEvent, log: EventLog): string | undefined {
+    const { sessionId, issueId } = line.payload;
+    if (
+      line.thread === null ||
+      line.actor.kind !== "worker" ||
+      line.trust !== "relay" ||
+      typeof sessionId !== "string" ||
+      typeof issueId !== "string"
+    )
+      return undefined;
+    const session = this.board.getSession(sessionId);
+    const issue = this.board.getIssue(issueId);
+    const thread = this.board.getThread(line.thread);
+    if (
+      session === undefined ||
+      session.workerId !== line.actor.id ||
+      session.issueId !== issueId ||
+      issue?.projectId !== line.project ||
+      issue.threadId !== line.thread ||
+      thread?.projectId !== line.project
+    )
+      return undefined;
+    const [creation] = log.list({
+      projectId: line.project,
+      threadId: line.thread,
+      types: ["session.created"],
+      sessionId,
+      issueId,
+      beforeSeq: seq,
+      limit: 1,
+    });
+    if (
+      creation?.line.actor.kind !== "orchestrator" ||
+      creation.line.actor.id !== thread.orchestratorId
+    )
+      return undefined;
+    return thread.orchestratorId;
   }
 
   #diffCommentTarget(line: StoredEvent["line"]): string | undefined {

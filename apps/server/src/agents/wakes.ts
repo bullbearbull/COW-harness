@@ -8,9 +8,12 @@ import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 
 export type Wake = typeof agentWake.$inferSelect;
 
+export const WORKER_UNRESPONSIVE = "session.unresponsive";
+
 const WAKE_TRIGGERS = new Set<string>([
   ...MessageKind.options.map((kind) => `message.${kind}`),
   DIFF_COMMENT_CREATED,
+  WORKER_UNRESPONSIVE,
 ]);
 export function knownWakeTrigger(type: string): boolean {
   return WAKE_TRIGGERS.has(type);
@@ -31,6 +34,22 @@ export class WakeStore {
   /** Called inside the EventLog transaction that creates the trigger event. */
   prepare(agentId: string, { line }: StoredEvent, maxChain: number): "chain_limit" | undefined {
     if (this.db.select().from(agentWake).where(key(agentId, line.id)).get() !== undefined) return;
+    if (line.type === WORKER_UNRESPONSIVE && typeof line.payload.sessionId === "string") {
+      const existing = this.db
+        .select({ id: agentWake.triggerId })
+        .from(agentWake)
+        .innerJoin(event, eq(event.id, agentWake.triggerId))
+        .where(
+          and(
+            eq(agentWake.agentId, agentId),
+            eq(event.projectId, line.project),
+            eq(event.type, WORKER_UNRESPONSIVE),
+            sql`json_extract(${event.payload}, '$.sessionId') = ${line.payload.sessionId}`,
+          ),
+        )
+        .get();
+      if (existing !== undefined) return;
+    }
     const projectKey = line.project;
     const old = this.db
       .select()
