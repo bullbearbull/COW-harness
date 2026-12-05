@@ -43,12 +43,12 @@ export async function markBundleUnpack(
   };
 }
 
-async function readStorage(root: string, propagateReadErrors = false) {
+async function readStorage(root: string, mode: "sweep" | "strict" | "diagnostic" = "sweep") {
   const entries = await readdir(root, { withFileTypes: true }).catch((error: unknown) => {
-    if (errorCode(error) === "ENOENT") return [];
+    if (mode !== "diagnostic" && errorCode(error) === "ENOENT") return [];
     throw error;
   });
-  return Promise.all(
+  const candidates = await Promise.all(
     entries
       .filter((entry) => entry.isDirectory() && isPrivateBundleDirectory(entry.name))
       .map(async ({ name }) => {
@@ -67,17 +67,31 @@ async function readStorage(root: string, propagateReadErrors = false) {
           }
           return { dir, legacy: isLegacy, identity, markers };
         } catch (error) {
-          if (propagateReadErrors) throw error;
+          if (mode === "diagnostic" && errorCode(error) === "ENOENT") {
+            // An already-listed child may disappear while the startup sweep runs.
+            try {
+              await lstat(dir);
+            } catch (checkError) {
+              if (errorCode(checkError) === "ENOENT") return undefined;
+              throw checkError;
+            }
+          }
+          if (mode !== "sweep") throw error;
           return unreadable;
         }
       }),
   );
+  return candidates.filter((item) => item !== undefined);
 }
 
 /** No destination pack cleanup can be reconstructed after restart. */
-export async function canRecoverBundleCoverage(root: string, uncertain: boolean) {
+export async function canRecoverBundleCoverage(
+  root: string,
+  uncertain: boolean,
+  mode: "strict" | "diagnostic" = "strict",
+) {
   // Recovery distinguishes an unreadable store from a known cleanup blocker.
-  return !(await readStorage(root, true)).some(
+  return !(await readStorage(root, mode)).some(
     (item) =>
       item.markers === undefined ||
       (uncertain && item.legacy) ||

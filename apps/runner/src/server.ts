@@ -839,6 +839,15 @@ export function createRunnerHandler({
           if (upload.removalRequested)
             throw new RunnerError("conflict", "Workspace removal was requested during upload.");
           requireNotRemoving(issueId);
+          // An uncovered runner must refuse bundle preparation even when
+          // bundle storage startup has not finished reading the filesystem.
+          await tracker.ready.catch(() => {});
+          if (!checkpoint) tracker.requireWorkspaceAdmission(work);
+          if (!tracker.canConfirmRuntimeAbsence())
+            throw new RunnerError(
+              "conflict",
+              "The runner cannot verify workspace process coverage.",
+            );
           await bundleStorageReady;
           const result = await workspaces.withBundleStorage((root, git) =>
             privateBundle(root, async (dir, file) => {
@@ -971,7 +980,7 @@ export function createRunnerHandler({
               pending.add(upload);
               pendingUploads.set(target.issueId, pending);
             });
-          }
+          } else await requireBundleProcessCoverage();
           await bundleStorageReady;
           const result = await workspaces.withBundleStorage((root, git) =>
             privateBundle(root, async (dir, file) => {

@@ -6,6 +6,8 @@ import { join } from "node:path";
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 4 * 1024;
 
+class InvalidEvidence extends Error {}
+
 async function readEvidence(file, limit) {
   let fd;
   try {
@@ -16,7 +18,7 @@ async function readEvidence(file, limit) {
   }
   try {
     const before = await fd.stat({ bigint: true });
-    if (!before.isFile() || before.size > BigInt(limit)) throw new Error("Unverifiable journal.");
+    if (!before.isFile() || before.size > BigInt(limit)) throw new InvalidEvidence();
     const buffer = Buffer.alloc(Number(before.size) + 1);
     let offset = 0;
     while (offset < buffer.length) {
@@ -40,7 +42,13 @@ async function validReceipt(receipt, journal) {
     [receipt.stat, journal.stat].some((file) => file.nlink !== 1n || (file.mode & 0o077n) !== 0n)
   )
     return false;
-  const record = JSON.parse(receipt.bytes.toString("utf8"));
+  let record;
+  try {
+    record = JSON.parse(receipt.bytes.toString("utf8"));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return false;
+  }
   if (
     record === null ||
     typeof record !== "object" ||
@@ -147,8 +155,9 @@ async function canRollBack(root) {
       journalEvidence = await readEvidence(join(directory, "tracked.json"), MAX_BYTES);
       valid = receipt !== undefined && (await validReceipt(receipt, journalEvidence));
     } catch (error) {
-      if (["EACCES", "EPERM", "EIO", "EROFS"].includes(error.code))
-        throw new Error("recovery_storage_check_required");
+      // Rejected bytes/shape differ from a failed storage operation. Do not
+      // infer invalid evidence from errno (EMFILE, EIO, or other I/O errors).
+      if (!(error instanceof InvalidEvidence)) throw new Error("recovery_storage_check_required");
     }
     if (valid && journalEvidence.stat.uid !== BigInt(directoryInfo.uid))
       throw new Error("recovery_storage_check_required");
