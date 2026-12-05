@@ -158,3 +158,20 @@ it("can retire without write ports and then shows the inert recovery listing", a
   expect(retire).toHaveBeenCalledExactlyOnceWith("issue", "decision");
   expect(execute).not.toHaveBeenCalled();
 });
+
+it("explains that publication was disabled for the retained session", async () => {
+  const api = new BoardClient({ baseUrl: "", token: "fixture", projectId: "p" });
+  vi.spyOn(api, "listPreservedRefs").mockResolvedValue([
+    {
+      issueId: "issue",
+      ref,
+      sha,
+      branch: null,
+      reason: "publication_disabled",
+      canDiscard: false,
+      decision: null,
+    },
+  ]);
+  render(<PreservedWork api={api} id="issue" revision={0} />);
+  expect(await screen.findByText("Publication is disabled for this session.")).toBeDefined();
+});

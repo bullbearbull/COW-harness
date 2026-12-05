@@ -518,3 +518,31 @@ it("audits an authorized checkpoint upload even when the runner acknowledgment i
     f.client.importCheckpoint.mock.invocationCallOrder[0] ?? 0,
   );
 });
+
+it("accepts only authenticated absence after an acknowledged preparation", async () => {
+  const f = adapterFixture();
+  await f.prepare();
+  f.client.status.mockRejectedValue(new RunnerError("not_found", "Fixture status is missing."));
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  f.client.preparationStatus.mockResolvedValue({ state: "absent" });
+  f.client.terminationStatus.mockResolvedValueOnce({ state: "unknown" });
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  await expect(f.adapter.inspect(f.session.id)).resolves.toBeNull();
+  await expect(f.adapter.discardPreparation(f.session.id)).resolves.toBeUndefined();
+});
+
+it("never turns a lost preparation response into absence", async () => {
+  const f = adapterFixture();
+  f.client.prepareBundle.mockRejectedValueOnce(new RunnerError("upstream", "Fixture reply lost."));
+  await expect(f.prepare()).rejects.toMatchObject({ error: { code: "upstream" } });
+  f.client.status.mockRejectedValue(new RunnerError("not_found", "Fixture status is missing."));
+  f.client.preparationStatus.mockResolvedValue({ state: "absent" });
+  await expect(f.adapter.inspect(f.session.id)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(f.client.preparationStatus).not.toHaveBeenCalled();
+});

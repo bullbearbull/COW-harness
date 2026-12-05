@@ -29,7 +29,15 @@ afterEach(async () => {
   for (const dir of directories.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
+async function fixture({
+  threadless = false,
+  hasProof = true,
+  recoverableGit = false,
+}: {
+  threadless?: boolean;
+  hasProof?: boolean;
+  recoverableGit?: boolean;
+} = {}) {
   const refs = new Map<string, string>();
   let present = true;
   const noOperation = async () => {};
@@ -43,6 +51,19 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
   const retained = vi.fn<FinalizationGit["retained"]>(
     async (_project, ref) => refs.get(ref) ?? null,
   );
+  const receipts = new Map<string, string>();
+  const dropExpectedWithReceipt = vi.fn<NonNullable<FinalizationGit["dropExpectedWithReceipt"]>>(
+    async (_project, ref, sha, receipt, verifyOnly) => {
+      if (verifyOnly) {
+        if (refs.has(ref) || receipts.get(receipt) !== sha)
+          throw new ToolFailure("conflict", "No exact deletion proof.");
+      } else {
+        if (refs.get(ref) !== sha) throw new ToolFailure("conflict", "The Git ref moved.");
+        refs.delete(ref);
+        receipts.set(receipt, sha);
+      }
+    },
+  );
   const git: FinalizationGit = {
     inspect: async () => {
       throw new Error("not used");
@@ -51,6 +72,14 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     retained,
     drop,
     dropExpected,
+    ...(recoverableGit
+      ? {
+          dropExpectedWithReceipt,
+          clearDeletionReceipt: async (_project: string, key: string) => {
+            receipts.delete(key);
+          },
+        }
+      : {}),
     isAncestor: async () => false,
     retainCheckpoint: noOperation,
   };
@@ -66,7 +95,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     stopAll: async () => ({ stopped: 0 }),
     inspect: async () => (present ? { branch: BRANCH, head: COMMIT, dirtyPaths: [] } : null),
     running,
-    preparationAbsent,
+    ...(hasProof ? { preparationAbsent } : {}),
     discard: async () => [],
     bundle: async () => new Uint8Array(),
     restore: noOperation,
@@ -182,6 +211,8 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     restart,
     drop,
     dropExpected,
+    dropExpectedWithReceipt,
+    receipts,
     discardPreparation,
     preparationAbsent,
   };
@@ -339,9 +370,21 @@ it("uses Git's atomic old SHA check on the exact local ref", async () => {
     error: { code: "conflict" },
   });
   expect(await git.retained(project, ref)).toBe(actual);
-  await git.dropExpected(project, ref, actual);
+  const receipt = "fixture-approval";
+  await expect(
+    git.dropExpectedWithReceipt(project, ref, actual, receipt, true),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
+  await git.dropExpectedWithReceipt(project, ref, actual, receipt, false);
   expect(await git.retained(project, ref)).toBeNull();
   expect(await git.retained(project, unrelated)).toBe(actual);
+  await git.dropExpectedWithReceipt(project, ref, actual, receipt, true);
+  await expect(
+    git.dropExpectedWithReceipt(project, ref, actual, "different", true),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
+  await git.clearDeletionReceipt(project, receipt, actual);
+  await expect(
+    git.dropExpectedWithReceipt(project, ref, actual, receipt, true),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
 });
 
 it("unblocks a thread when its last card is answered without creating an agent turn", async () => {
@@ -755,3 +798,30 @@ it.each(["done", "hidden"] as const)(
     expect(board.listDecisions(thread.id)).toHaveLength(1);
   },
 );
+
+it("does not offer discard without authenticated preparation proof support", async () => {
+  const f = await fixture({ hasProof: false });
+  expect((await (await f.request()).json()).refs).toMatchObject([{ canDiscard: false }]);
+  expect((await f.request("/decisions", { ref: f.ref, sha: COMMIT })).status).toBe(502);
+  expect(f.dropExpected).not.toHaveBeenCalled();
+  expect(f.refs.get(f.ref)).toBe(COMMIT);
+});
+
+it("resumes a deletion only with the matching Git receipt after an interrupted response", async () => {
+  const f = await fixture({ recoverableGit: true });
+  const card = await f.open();
+  expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+  const receive = f.dropExpectedWithReceipt.getMockImplementation();
+  f.dropExpectedWithReceipt.mockImplementationOnce(async (...args) => {
+    await receive?.(...args);
+    throw new ToolFailure("upstream", "Lost Git response after the exact deletion.");
+  });
+  expect((await f.request(`${card}/execute`, {})).status).toBe(502);
+  expect(f.refs.has(f.ref)).toBe(false);
+  expect(f.receipts.size).toBe(1);
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+  f.restart();
+  expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
+  expect(f.dropExpectedWithReceipt.mock.calls.map((args) => args[4])).toEqual([false, true]);
+  expect(f.receipts.size).toBe(0);
+});

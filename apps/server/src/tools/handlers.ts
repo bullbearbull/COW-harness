@@ -107,6 +107,7 @@ export interface HandlerDeps {
   workers: WorkerGateway;
   resumeWorker?: WorkerResume | undefined;
   dispatchCanSend?: () => boolean;
+  dispatchPaused?: boolean;
   dispatchBootId?: string;
   workerReady?: ((issueId: string) => Promise<void>) | undefined;
   legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent | undefined;
@@ -1017,6 +1018,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
     },
 
     worker_prompt: async (input, call) => {
+      if (deps.dispatchPaused)
+        throw new ToolFailure("forbidden", "Worker dispatch is paused for operator recovery.");
       const initial = ownSession(input.sessionId, call);
       await deps.workerReady?.(initial.issueId);
       const session = ownSession(input.sessionId, call);

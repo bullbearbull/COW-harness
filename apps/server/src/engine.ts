@@ -92,6 +92,8 @@ export interface EngineOptions {
   legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent;
   /** Single engine deployment: retire borrowed read sessions from its previous process. */
   recoverEphemeralReadRuntime?: boolean;
+  /** Hold both new Worker dispatch and queued dispatch during operator recovery. */
+  pauseWorkerDispatch?: boolean;
   /** Only for deployment adapters that cannot safely prepare writable workspaces. */
   readOnlyWorkers?: {
     workspace(board: Board): WorkerWorkspace;
@@ -147,7 +149,9 @@ export class Engine {
   readonly #decisionMemoryNameDetector: NameDetector | undefined;
   readonly preservedRefs: PreservedRefs;
   readonly #dispatchBootId = randomUUID();
-  readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
+  readonly #dispatchPaused: boolean;
+  readonly #dispatchCanSend = () =>
+    !this.#dispatchPaused && this.#dispatchRecovered && !this.#dispatchClosed;
   #dispatchRecovery: Promise<void> | undefined;
   #dispatchRecovered = false;
   #dispatchReservationsScanned = false;
@@ -162,6 +166,7 @@ export class Engine {
 
   constructor(options: EngineOptions) {
     this.#repo = options.repo;
+    this.#dispatchPaused = options.pauseWorkerDispatch === true;
     this.#decisionMemoryNameDetector = options.decisionMemoryNameDetector;
     this.clock = options.clock ?? systemClock;
     const clock = this.clock;
@@ -350,6 +355,7 @@ export class Engine {
           modelAvailable: (name) => this.connector.isAvailable(name),
           legacyWriteWorkspaceAbsent,
           dispatchCanSend: this.#dispatchCanSend,
+          dispatchPaused: this.#dispatchPaused,
           dispatchBootId: this.#dispatchBootId,
           workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
           repo: options.repo,
@@ -540,12 +546,13 @@ export class Engine {
       resumeWorker: this.#resumeWorker,
       dispatchBootId: this.#dispatchBootId,
       dispatchCanSend: this.#dispatchCanSend,
+      dispatchPaused: this.#dispatchPaused,
       dispatchRecoverySignal: this.#dispatchRecoveryAbort.signal,
     };
   }
 
   async recoverBoardDispatches(): Promise<void> {
-    if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
+    if (this.#dispatchPaused || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
     if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {
       clearTimeout(this.#dispatchRecoveryTimer);
       this.#dispatchRecoveryTimer = undefined;
@@ -589,7 +596,7 @@ export class Engine {
   }
 
   #requestDrain(): void {
-    if (this.#dispatchClosed) return;
+    if (this.#dispatchPaused || this.#dispatchClosed) return;
     this.#drainRequested = true;
     if (!this.#dispatchRecovered || this.#workers.isReady?.() === false || this.#drain) return;
     this.#drain = Promise.resolve()
@@ -630,6 +637,7 @@ export class Engine {
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
         dispatchCanSend: this.#dispatchCanSend,
+        dispatchPaused: this.#dispatchPaused,
       },
       project,
       issue,
@@ -661,6 +669,7 @@ export class Engine {
         workers: this.#workers,
         resumeWorker: this.#resumeWorker,
         dispatchCanSend: this.#dispatchCanSend,
+        dispatchPaused: this.#dispatchPaused,
       },
       project,
       issue,

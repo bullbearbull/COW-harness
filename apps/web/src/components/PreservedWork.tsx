@@ -8,6 +8,7 @@ const labels: Record<PreservedRef["reason"], string> = {
   push_not_confirmed: "The push was not confirmed.",
   model_failed: "The Worker failed after making checked changes.",
   repository_mismatch: "The repository did not match the configured connection.",
+  publication_disabled: "Publication is disabled for this session.",
   retained_without_publication: "Retained locally without confirmed publication.",
 };
 

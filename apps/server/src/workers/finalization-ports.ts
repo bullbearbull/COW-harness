@@ -89,6 +89,16 @@ export interface FinalizationGit {
   drop(projectId: string, ref: string): Promise<void>;
   /** Compare and delete one local ref atomically; never delete a moved ref. */
   dropExpected?(projectId: string, ref: string, sha: string): Promise<void>;
+  /** Delete the exact local ref and leave a Git-side receipt in the same transaction. */
+  dropExpectedWithReceipt?(
+    projectId: string,
+    ref: string,
+    sha: string,
+    receipt: string,
+    verifyOnly: boolean,
+  ): Promise<void>;
+  /** Release the Git receipt only after durable server acknowledgment. */
+  clearDeletionReceipt?(projectId: string, receipt: string, sha: string): Promise<void>;
   isAncestor(projectId: string, ancestor: string, descendant: string): Promise<boolean>;
   retainCheckpoint(projectId: string, source: string, target: string, sha: string): Promise<void>;
   purge?(sessionId: string): Promise<void>;

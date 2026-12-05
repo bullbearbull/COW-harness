@@ -234,11 +234,14 @@ incompatible database readable.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
    effects without operator confirmation. If preserved-work discards or pending
    replacement reviews need attention, restart only the upgraded API with
-   dispatch still paused. Keep the existing runner credential for scoped cleanup,
-   set `COW_WORKER_WRITES=0` so queued write Workers cannot start, and block new
-   Worker requests. Using that upgraded API, retry or retire every outstanding
-   discard and resolve pending replacement reviews so superseded approvals are
-   withdrawn. Do not let an older finalizer process the affected workspace or
+   `COW_PAUSE_WORKER_DISPATCH=1` set in its environment **before** starting it.
+   This holds existing reservations (including startup recovery) and rejects
+   new Worker calls while keeping the cleanup API available. Keep the existing
+   runner credential for scoped cleanup and set `COW_WORKER_WRITES=0` to deny
+   new write Worker starts. The write switch alone does not pause dispatch.
+   Keep dispatch paused through cleanup. Using that upgraded API, retry or
+   retire every outstanding discard and resolve pending replacement reviews
+   so superseded approvals are withdrawn. Do not let an older finalizer process the affected workspace or
    ref. Stop the upgraded server again, then run this read-only gate using the
    **upgraded image**, before
    restoring the database or starting any older engine:

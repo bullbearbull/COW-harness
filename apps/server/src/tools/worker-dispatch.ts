@@ -66,6 +66,7 @@ export interface WorkerCallDeps {
   dispatchBootId?: string;
   dispatchRecoverySignal?: AbortSignal;
   dispatchCanSend?: () => boolean;
+  dispatchPaused?: boolean;
 }
 
 class DelegateDispatchFailure extends Error {
@@ -164,6 +165,8 @@ export function prepareWorkerCall(
   directiveCommentId: string | null = null,
   persistQueuedDelegate = false,
 ) {
+  if (deps.dispatchPaused)
+    throw new ToolFailure("forbidden", "Worker dispatch is paused for operator recovery.");
   const { log, board, ids } = deps;
   const persistQueued = (
     sessionId: string,

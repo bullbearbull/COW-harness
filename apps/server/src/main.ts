@@ -34,6 +34,7 @@ import { unconnectedWorkspace } from "./workers/workspace.js";
  */
 const Env = z.object({
   COW_DATABASE: z.string().min(1).default("data/cow.db"),
+  COW_PAUSE_WORKER_DISPATCH: z.enum(["0", "1"]).default("0"),
   COW_MCP: z.string().optional(),
   COW_PORT: z.coerce.number().int().positive().default(8787),
   /**
@@ -111,6 +112,7 @@ const engine = new Engine({
   },
   repo,
   recoverEphemeralReadRuntime: true,
+  pauseWorkerDispatch: env.COW_PAUSE_WORKER_DISPATCH === "1",
   ...(writeClient !== undefined && writeGit !== undefined && checkoutSource !== undefined
     ? {
         finalization: {
@@ -244,6 +246,8 @@ const server = serve(
     console.log(
       `engine listening on ${info.address}:${info.port}, project ${project.key} (${project.id})`,
     );
+    if (env.COW_PAUSE_WORKER_DISPATCH === "1")
+      console.warn("Worker dispatch is paused for operator recovery.");
     // Recovery owns the dispatch admission fence and retry/backoff; neither
     // recovery nor the health probe should block the API from listening.
     void engine.recoverBoardDispatches().catch(() => {

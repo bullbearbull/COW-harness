@@ -117,7 +117,8 @@ export class PreservedRefs {
           owner &&
           (!closed || decision !== undefined) &&
           (discard === "none" || discard === "pending") &&
-          this.ports?.git.dropExpected !== undefined,
+          this.ports?.git.dropExpected !== undefined &&
+          this.ports.workspace.preparationAbsent !== undefined,
         ...(discard === "retired" ? { retired: true as const } : {}),
         ...(retired?.success ? { retirement: retired.data } : {}),
         decision: decision === undefined ? null : { id: decision.id, status: decision.status },
@@ -277,8 +278,13 @@ export class PreservedRefs {
       const reconcile = live === null && previous !== undefined;
       const workspaceRemoved = previous?.result?.phase === "workspace_removed";
       const gitDeleted = workspaceRemoved || previous?.result?.phase === "git_deleted";
+      const receipt = effectKey("preserved-git-receipt", key, hash);
+      if (reconcile && !gitDeleted) {
+        if (ports.git.dropExpectedWithReceipt === undefined)
+          throw conflict("The preserved Git ref moved or is no longer present.");
+        await ports.git.dropExpectedWithReceipt(projectId, action.ref, action.sha, receipt, true);
+      }
       if (
-        (reconcile && !gitDeleted) ||
         (!reconcile && live !== action.sha) ||
         (recorded === undefined && !reconcile) ||
         (gitDeleted && live !== null)
@@ -312,7 +318,15 @@ export class PreservedRefs {
         projectRepo(this.#requireOwner(issue, personId), action.repo);
         this.board.claimExternal(key, hash);
         try {
-          await ports.dropExpected(projectId, action.ref, action.sha);
+          if (ports.git.dropExpectedWithReceipt !== undefined)
+            await ports.git.dropExpectedWithReceipt(
+              projectId,
+              action.ref,
+              action.sha,
+              receipt,
+              false,
+            );
+          else await ports.dropExpected(projectId, action.ref, action.sha);
         } catch (error) {
           if (
             previous === undefined &&
@@ -329,6 +343,7 @@ export class PreservedRefs {
       // not need to wait for a newly started write session.
       if (!workspaceRemoved) {
         this.board.finishExternal(key, { phase: "git_deleted" });
+        await ports.git.clearDeletionReceipt?.(projectId, receipt, action.sha);
         if ((await checkWorkspace()) !== null) {
           guardWrites();
           await ports.workspace.discardPreparation(session.id);
@@ -466,7 +481,7 @@ export class PreservedRefs {
 
   #requirePorts() {
     const ports = this.ports;
-    if (ports?.git.dropExpected === undefined)
+    if (ports?.git.dropExpected === undefined || ports.workspace.preparationAbsent === undefined)
       throw new ToolFailure("upstream", "Preserved work cleanup is not connected.");
     return { ...ports, dropExpected: ports.git.dropExpected.bind(ports.git) };
   }

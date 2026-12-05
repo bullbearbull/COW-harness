@@ -99,6 +99,7 @@ export interface PreservedRef {
     | "push_not_confirmed"
     | "model_failed"
     | "repository_mismatch"
+    | "publication_disabled"
     | "retained_without_publication";
   canDiscard: boolean;
   retired?: true;

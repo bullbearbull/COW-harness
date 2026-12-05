@@ -241,21 +241,22 @@ export class WorkerFinalizer {
       try {
         signal.throwIfAborted();
         if (workspace.recoverInterruptedPreparation !== undefined) {
-          confirmedAbsent = await untilAborted(
-            workspace.recoverInterruptedPreparation(session.id),
-            signal,
-          );
+          confirmedAbsent =
+            (await untilAborted(workspace.recoverInterruptedPreparation(session.id), signal)) ===
+            true;
         }
         if (
           !confirmedAbsent &&
           (await untilAborted(workspace.inspect(session.id), signal)) === null
         ) {
           signal.throwIfAborted();
-          confirmedAbsent = (await untilAborted(workspace.running(session.id), signal)) === 0;
-          if (confirmedAbsent && workspace.preparationAbsent !== undefined)
-            confirmedAbsent = await untilAborted(workspace.preparationAbsent(session.id), signal);
+          confirmedAbsent =
+            (await untilAborted(workspace.running(session.id), signal)) === 0 &&
+            (workspace.preparationAbsent === undefined ||
+              (await untilAborted(workspace.preparationAbsent(session.id), signal)) === true);
         }
       } catch {
+        confirmedAbsent = false;
         // Missing is proof only when both authenticated runner checks succeed.
         signal.throwIfAborted();
       }

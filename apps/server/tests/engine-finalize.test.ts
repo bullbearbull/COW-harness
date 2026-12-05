@@ -876,6 +876,35 @@ describe("Worker finalization", () => {
     expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
   });
 
+  it("keeps a missing workspace locked until supported preparation proof succeeds", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("Missing fixture session.");
+    f.workspace.missing = true;
+    const proof = vi
+      .fn<NonNullable<FinalizationWorkspace["preparationAbsent"]>>()
+      .mockRejectedValueOnce(new Error("The runner proof was unavailable."))
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    Object.assign(f.workspace, { preparationAbsent: proof });
+    f.engine.board.beginFinish(f.session, "canceled");
+    f.engine.log.append({
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker", id: row.workerId },
+      trust: "relay",
+      payload: { sessionId: row.id },
+    });
+    for (const _attempt of [0, 1]) {
+      await f.finalizer.recover();
+      expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    }
+    await f.finalizer.recover();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
+    expect(proof).toHaveBeenCalledTimes(3);
+  });
+
   it("recovers the branch lease from a persisted late discard without another inspection", async () => {
     const f = await fixture();
     const row = f.engine.board.getSession(f.session);
