@@ -31,6 +31,7 @@ export async function openPublicationPull({
   input,
   projectId,
   issueId,
+  legacyRepo,
 }: {
   board: Board;
   log: EventLog;
@@ -38,7 +39,8 @@ export async function openPublicationPull({
   call: ToolCall;
   input: PrOpenInput;
   projectId: string;
-  issueId: string | null;
+  issueId: string;
+  legacyRepo?: string;
 }): Promise<PullRequestOpened> {
   const { repo, head, base, title, body, idempotencyKey } = input;
   const payload = { repo, head, base, title, body };
@@ -77,6 +79,14 @@ export async function openPublicationPull({
     if (existingReceipt.inputHash !== retryHash) throw changed();
     const saved = Opened.safeParse(existingReceipt.result);
     if (saved.success) return saved.data;
+  } else if (idempotencyKey !== undefined) {
+    const legacy = board.findIdempotent(call.agent.id, "pr_open", idempotencyKey);
+    if (legacy !== undefined) {
+      if (legacy.inputHash !== hash({ ...payload, repo: legacyRepo ?? repo })) throw changed();
+      const saved = Opened.safeParse(legacy.result.data);
+      if (!saved.success) throw uncertain();
+      return saved.data;
+    }
   }
   const checkOwnership = () => {
     const thread = call.threadId === null ? undefined : board.getThread(call.threadId);
@@ -84,8 +94,10 @@ export async function openPublicationPull({
     if (
       thread?.projectId !== projectId ||
       thread.orchestratorId !== call.agent.id ||
-      (issue?.id ?? null) !== issueId ||
-      (issue !== undefined && (issue.projectId !== projectId || issue.threadId !== thread.id))
+      issue?.id !== issueId ||
+      issue.branch !== head ||
+      issue.projectId !== projectId ||
+      issue.threadId !== thread.id
     )
       throw new ToolFailure(
         "forbidden",
@@ -226,7 +238,8 @@ export async function openPublicationPull({
   } catch (error) {
     if (error instanceof PullOpenNoEffectError) {
       log.transaction(() => {
-        if (board.getExternal(key)?.attempt === record.attempt) {
+        const pending = board.getExternal(key);
+        if (pending?.attempt === record.attempt && pending.result === null) {
           board.releaseExternal(key);
           if (idempotencyKey !== undefined)
             board.updateIdempotent(receiptScope, "pr_open", idempotencyKey, retryHash, {});

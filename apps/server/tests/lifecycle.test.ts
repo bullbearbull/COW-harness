@@ -724,6 +724,7 @@ describe("decision answer outbox", () => {
         ALTER TABLE external_effect DROP COLUMN attempt;
         ALTER TABLE worker_finish DROP COLUMN publication_refusal;
         ALTER TABLE external_effect DROP COLUMN expected_head;
+        DROP TABLE audit_installation;
         PRAGMA user_version = 11;
       `);
     }

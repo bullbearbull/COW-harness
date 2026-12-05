@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { migrateAuditReceipts } from "./audit.js";
 
 /**
  * SQL migrations kept in code (07 §1): each entry runs once, in order, and
@@ -438,12 +439,21 @@ CREATE INDEX IF NOT EXISTS event_decision_answer_marker
   WHERE type IN ('decision.answer_started', 'decision.answer_processed');
 `,
   `
+CREATE TABLE IF NOT EXISTS audit_installation (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  key BLOB NOT NULL CHECK (length(key) = 32)
+);
+INSERT OR IGNORE INTO audit_installation(singleton, key) VALUES (1, randomblob(32));
+`,
+  `
 ALTER TABLE agent_session ADD COLUMN publication_anchor TEXT;
 ALTER TABLE external_effect ADD COLUMN attempt TEXT;
 ALTER TABLE worker_finish ADD COLUMN publication_refusal TEXT;
 `,
   `ALTER TABLE external_effect ADD COLUMN expected_head TEXT;`,
 ];
+
+const AUDIT_RECEIPTS_VERSION = 14;
 
 // The unmerged mentions branch briefly used versions 7 and 8 before main
 // shipped its own v7. The published sequence remains main v7 then the old
@@ -521,29 +531,42 @@ function recoverPreMergeLifecycle(sqlite: Database.Database, version: number): n
   })();
 }
 
-// PR3 deployed its three publication fields at v8 and its pinned-effect
-// field at v9 on a branch with no mentions migrations. Preserve those fields
-// and install main's intervening schema before advancing the version.
+// Unmerged PR3 used v8/v9 before mentions and v14/v15 afterward.
+// Install the missing main schema and audit migration without recreating its
+// publication fields or replaying an already completed lifecycle migration.
 function recoverPreMergePublication(sqlite: Database.Database, version: number): number {
-  if (version !== 8 && version !== 9) return version;
+  if (![8, 9, 14, 15].includes(version)) return version;
   const hasColumn = (table: string, column: string) =>
     (sqlite.pragma(`table_info(${table})`) as { name: string }[]).some(
       ({ name }) => name === column,
     );
+  const hasTable = (name: string) =>
+    sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+    undefined;
+  const beforeMentions = version === 8 || version === 9;
+  const hadExpected = version === 9 || version === 15;
   if (
     !hasColumn("external_effect", "project_id") ||
     !hasColumn("agent_session", "publication_anchor") ||
     !hasColumn("external_effect", "attempt") ||
     !hasColumn("worker_finish", "publication_refusal") ||
-    hasColumn("agent_session", "last_activity_at") ||
-    (version === 9) !== hasColumn("external_effect", "expected_head")
+    hadExpected !== hasColumn("external_effect", "expected_head") ||
+    beforeMentions === hasColumn("agent_session", "last_activity_at") ||
+    hasTable("audit_installation") ||
+    (!beforeMentions &&
+      (!hasColumn("board_dispatch", "sending_boot_id") ||
+        !(sqlite.pragma("index_list(event)") as { name: string }[]).some(
+          ({ name }) => name === "event_decision_answer_marker",
+        )))
   )
     return version;
   return sqlite.transaction(() => {
-    for (const sql of MIGRATIONS.slice(7, 13)) sqlite.exec(sql);
-    // v14 (old branch v8) is already present; the normal loop applies v15
-    // only when the branch had not yet reached its own v9.
-    const integrated = version === 9 ? 15 : 14;
+    if (beforeMentions) for (const sql of MIGRATIONS.slice(7, 13)) sqlite.exec(sql);
+    const audit = MIGRATIONS[AUDIT_RECEIPTS_VERSION - 1];
+    if (audit === undefined) throw new Error("Missing relocated audit migration.");
+    sqlite.exec(audit);
+    migrateAuditReceipts(sqlite);
+    const integrated = hadExpected ? 16 : 15;
     sqlite.pragma(`user_version = ${integrated}`);
     return integrated;
   })();
@@ -568,6 +591,7 @@ export function migrate(sqlite: Database.Database): void {
     const sql = MIGRATIONS[version] ?? "";
     sqlite.transaction(() => {
       sqlite.exec(sql);
+      if (version + 1 === AUDIT_RECEIPTS_VERSION) migrateAuditReceipts(sqlite);
       sqlite.pragma(`user_version = ${version + 1}`);
     })();
   }

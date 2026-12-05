@@ -53,7 +53,6 @@ import {
   effectKey,
   hostCall,
   issuePaths,
-  maskValue,
   projectRepo,
   safeHostError,
   updateLinkedIssue,
@@ -68,6 +67,7 @@ import { preparePostMentions, runBoardPost } from "./board-post.js";
 import { notFound, ToolFailure } from "./errors.js";
 import { checkOutbound } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
+import { maskValue } from "./redact.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
 import {
   assertStoredWorkerModel,
@@ -1047,7 +1047,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       checkOutbound(board, log, row, input.title, "pr_title", meta(call));
       checkOutbound(board, log, row, input.body, "pr_body", meta(call));
       const issue = board.issueOfBranch(input.head);
-      if (issue !== undefined && (issue.projectId !== row.id || issue.threadId !== call.threadId)) {
+      if (
+        issue?.branch !== input.head ||
+        issue.projectId !== row.id ||
+        issue.threadId !== call.threadId
+      ) {
         throw new ToolFailure("forbidden", "The branch is not paired to an issue in this thread.");
       }
       return openPublicationPull({
@@ -1057,7 +1061,8 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         call,
         input: { ...input, repo },
         projectId: row.id,
-        issueId: issue?.id ?? null,
+        issueId: issue.id,
+        legacyRepo: input.repo,
       });
     },
 

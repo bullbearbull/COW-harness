@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
+import { migrateAuditReceipts } from "../src/db/audit.js";
 import {
   BuiltinWorkers,
   type Engine,
@@ -12,7 +14,9 @@ import {
   type FinalizationWorkspace,
   WorkerFinalizer,
 } from "../src/engine.js";
+import { openPublicationPull } from "../src/repositories/publication.js";
 import { ToolFailure } from "../src/tools/errors.js";
+import { canonicalJson } from "../src/tools/runner.js";
 import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-dispatch.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
 import {
@@ -1662,6 +1666,135 @@ describe("repository tools", () => {
     f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
     return f;
   }
+  async function pairedPublicationFixture() {
+    const f = setup();
+    databases.push(f.engine);
+    const { call } = await openThread(f);
+    const meta = { actor: call.agent, trust: "relay" as const, threadId: call.threadId };
+    const row = f.engine.board.createIssue(
+      { projectId: f.projectId, threadId: call.threadId, title: "Publication fixture" },
+      meta,
+    );
+    f.engine.board.updateIssue(row.id, { branch: BRANCH }, meta);
+    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    return { ...f, call, issueId: row.id };
+  }
+  it("denies a head not currently paired to an issue in the calling thread", async () => {
+    const f = await publicationFixture();
+    const other = await openThread(f, "Prepare another issue.");
+    const foreign = await ok(f, other.call, "issue_save", { title: "Other issue" });
+    f.engine.board.updateIssue(
+      String(foreign.id),
+      { branch: "cow/other-issue" },
+      {
+        actor: other.call.agent,
+        trust: "relay",
+        threadId: other.call.threadId,
+      },
+    );
+    const read = vi.spyOn(f.repo, "branchHead");
+    const find = f.engine.board.issueOfBranch.bind(f.engine.board);
+    const old = f.engine.board.getIssue(f.issueId);
+    const historical = vi
+      .spyOn(f.engine.board, "issueOfBranch")
+      .mockImplementation((branch) => (branch === "cow/historical" ? old : find(branch)));
+    try {
+      for (const head of ["cow/other-issue", "cow/unpaired", "cow/historical"]) {
+        expect(
+          await fails(f, f.call, "pr_open", {
+            repo: REPO,
+            head,
+            base: "main",
+            title: "Publish",
+            body: "Fixture.",
+          }),
+        ).toMatchObject({ code: "forbidden" });
+      }
+      expect(f.repo.opened).toEqual([]);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      historical.mockRestore();
+    }
+  });
+
+  it("replays or rejects an actor-scoped legacy receipt after digest migration, without another create", async () => {
+    const f = await publicationFixture();
+    const payload = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const original = await ok(f, f.call, "pr_open", payload);
+    const status = await f.repo.pullRequestIdentity(REPO, Number(original.number));
+    const read = vi
+      .spyOn(f.repo, "pullRequestIdentity")
+      .mockResolvedValue({ ...status, state: "closed" });
+    const db = f.engine.database.sqlite;
+    const legacy = db.prepare(
+      "INSERT INTO idempotency(actor_id, tool, key, input_hash, result, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const hash = createHash("sha256").update(canonicalJson(payload)).digest("hex");
+    legacy.run(
+      f.call.agent.id,
+      "pr_open",
+      "fixture-legacy",
+      hash,
+      JSON.stringify({ data: original }),
+      "2000-01-01T00:00:00Z",
+    );
+    legacy.run(f.call.agent.id, "pr_open", "fixture-ambiguous", hash, "{}", "2000-01-01T00:00:00Z");
+    db.transaction(() => migrateAuditReceipts(db))();
+    expect(
+      db.prepare("SELECT count(*) FROM idempotency WHERE key = 'fixture-legacy'").pluck().get(),
+    ).toBe(0);
+    expect(
+      await ok(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-legacy" }),
+    ).toEqual(original);
+    expect(
+      await fails(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-ambiguous" }),
+    ).toMatchObject({ code: "conflict" });
+    expect(read).not.toHaveBeenCalled();
+    expect(f.repo.opened).toHaveLength(1);
+  });
+
+  it("keeps a concurrently reconciled PR receipt when the original gets a no-effect reply", async () => {
+    const f = await publicationFixture();
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Publish",
+      body: "Fixture.",
+      idempotencyKey: "fixture-concurrent",
+    };
+    const openedSignal = deferred<void>();
+    const unblock = deferred<void>();
+    const open = f.repo.openPullRequest.bind(f.repo);
+    let found: Awaited<ReturnType<typeof open>> | null = null;
+    const create = vi.spyOn(f.repo, "openPullRequest").mockImplementationOnce(async (request) => {
+      found = await open(request);
+      openedSignal.resolve();
+      await unblock.promise;
+      throw new PullOpenNoEffectError("upstream", "Fixture no-effect reply.", true);
+    });
+    Object.assign(f.repo, { findOpenPullRequest: async () => found });
+    const invoke = () =>
+      openPublicationPull({
+        board: f.engine.board,
+        log: f.engine.log,
+        host: f.repo,
+        input,
+        projectId: f.projectId,
+        issueId: f.issueId,
+        call: { ...f.call, callEventId: f.engine.ids.next("evt") },
+      });
+    const original = invoke();
+    const rejected = expect(original).rejects.toMatchObject({ error: { code: "upstream" } });
+    await openedSignal.promise;
+    const replay = await invoke();
+    unblock.resolve();
+    await rejected;
+    expect(await invoke()).toEqual(replay);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses other repos and never retries an uncertain PR creation by changing the retry key", async () => {
     const f = await publicationFixture();
     const input = {
@@ -1757,9 +1890,8 @@ describe("repository tools", () => {
     { repo: "acme/replacement", baseBranch: "main" },
     { repo: REPO, baseBranch: "replacement" },
   ])("rejects a PR reservation if the project changes during the head read", async (next) => {
-    const f = setup();
-    databases.push(f.engine);
-    const { call } = await openThread(f);
+    const f = await pairedPublicationFixture();
+    const { call } = f;
     const started = deferred<void>();
     const complete = deferred<string>();
     const read = vi.spyOn(f.repo, "branchHead").mockImplementationOnce(() => {
@@ -1813,10 +1945,8 @@ describe("repository tools", () => {
   });
 
   it("settles a directly created PR at a moved head without preventing later replacements", async () => {
-    const f = setup();
-    databases.push(f.engine);
-    const { call } = await openThread(f);
-    f.repo.branches.set(`${REPO}:${BRANCH}`, CLEAN);
+    const f = await pairedPublicationFixture();
+    const { call } = f;
     const input = {
       repo: REPO,
       head: BRANCH,

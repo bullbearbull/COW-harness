@@ -74,6 +74,22 @@ describe("06 §1 event log line", () => {
     expect(result.data.thread).toBeNull();
   });
 
+  it("accepts an optional audit digest only in SHA-256 hex form", () => {
+    const event = eventLine();
+    for (const [inputHash, success] of [
+      ["0".repeat(64), true],
+      ["0".repeat(63), false],
+      ["z".repeat(64), false],
+    ] as const) {
+      expect(
+        EventLogLine.safeParse({
+          ...event,
+          payload: { ...(event.payload as Record<string, unknown>), inputHash },
+        }).success,
+      ).toBe(success);
+    }
+  });
+
   it("rejects a missing or non-integer schema version", () => {
     const { schema: _schema, ...withoutSchema } = eventLine();
     expect(EventLogLine.safeParse(withoutSchema).success).toBe(false);

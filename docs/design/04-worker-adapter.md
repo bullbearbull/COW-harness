@@ -268,3 +268,5 @@ interface ManualConfig {
 - 사람이 중간에 있으므로 첫 응답 감시 시간을 길게 잡는다(설정으로 정한다).
 
 Verification-limit rejection deliberately discards unverified artifacts after recording the rejection; it does not publish or retain a ref that could not be safely verified.
+
+The initial publication checks the issue branch ref only; a move of the configured base between verification and the first issue-branch push is not fenced.

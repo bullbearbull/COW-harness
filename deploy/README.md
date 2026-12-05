@@ -147,5 +147,11 @@ readable by an older server.
 3. Take a separate consistent backup of the stopped upgraded database and record
    its matching image. Keep it as a recovery point if the rollback fails.
 4. Restore the pre-upgrade database backup and matching server image. Do not
-   point the previous version at the migrated database. Verify the restored
-   state and repository links before resuming Workers.
+   point the previous version at the migrated database.
+5. Before starting the older engine, compare decisions and settled effects in
+   the separately saved upgraded database with the restored database and the
+   actual PR merges, branch pushes, and channel messages. A settled decision
+   missing from the restored database may otherwise be sent again. Record each
+   verified disposition in the restored database using the supported recovery
+   procedure, or verify that no such decisions are missing, before enabling
+   the older engine or resuming Workers.

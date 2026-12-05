@@ -7,6 +7,7 @@ import type {
 } from "@cow-harness/protocol";
 import { sql } from "drizzle-orm";
 import {
+  blob,
   index,
   integer,
   primaryKey,
@@ -141,6 +142,11 @@ export const decision = sqliteTable("decision", {
   executedAt: text("executed_at"),
   execution: text("execution", { mode: "json" }).$type<Record<string, unknown>>(),
   createdAt: text("created_at").notNull(),
+});
+
+export const auditInstallation = sqliteTable("audit_installation", {
+  singleton: integer("singleton").primaryKey(),
+  key: blob("key", { mode: "buffer" }).notNull(),
 });
 
 export const idempotency = sqliteTable(

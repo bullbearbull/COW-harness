@@ -50,18 +50,29 @@ describe("merging the mentions migration history after main", () => {
     }
   });
 
-  it.each([8, 9])(
+  it.each([8, 9, 14, 15])(
     "integrates an unmerged publication v%s DB while preserving the effect receipt",
     (version) => {
       const db = new Database(":memory:");
       try {
-        db.exec(MIGRATIONS.slice(0, 7).join("\n"));
-        db.exec(MIGRATIONS[13] ?? "");
-        if (version === 9) db.exec(MIGRATIONS[14] ?? "");
+        const hasExpected = version === 9 || version === 15;
+        db.exec(MIGRATIONS.slice(0, version < 10 ? 7 : 13).join("\n"));
+        db.exec(MIGRATIONS[14] ?? "");
+        if (hasExpected) db.exec(MIGRATIONS[15] ?? "");
+        db.prepare(
+          "INSERT INTO idempotency(actor_id, tool, key, input_hash, result, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          "actor-fixture",
+          "pr_open",
+          "raw-key-fixture",
+          "digest-fixture",
+          "{}",
+          "2000-01-01T00:00:00Z",
+        );
         db.prepare(
           "INSERT INTO external_effect (key, input_hash, created_at, attempt) VALUES (?, ?, ?, ?)",
         ).run("publication-fixture", "input-fixture", "2000-01-01T00:00:00Z", "attempt-fixture");
-        if (version === 9)
+        if (hasExpected)
           db.prepare(
             "UPDATE external_effect SET expected_head = ? WHERE key = 'publication-fixture'",
           ).run("head-fixture");
@@ -77,8 +88,12 @@ describe("merging the mentions migration history after main", () => {
             .get(),
         ).toEqual({
           attempt: "attempt-fixture",
-          expected_head: version === 9 ? "head-fixture" : null,
+          expected_head: hasExpected ? "head-fixture" : null,
         });
+        expect(db.prepare("SELECT key FROM idempotency").pluck().get()).toMatch(
+          /sha256-utf16le-hex:[a-f0-9]{64}$/u,
+        );
+        expect(db.prepare("SELECT length(key) FROM audit_installation").pluck().get()).toBe(32);
         expect(db.prepare("SELECT sending_boot_id FROM board_dispatch").all()).toEqual([]);
         const names = db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
