@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AssignmentTarget,
+  Effort,
   type ErrorCode,
   IdempotencyKey,
   MessageKind,
@@ -54,7 +55,14 @@ const TextBody = z.strictObject({ text: z.string().min(1).max(20_000) });
 const AnswerBody = z.strictObject({ chosen: z.number().int().nonnegative() });
 const AssignmentChangeBody = z.strictObject({
   change: ModelAssignmentChange,
-  confirm: z.array(AssignmentTarget).optional(),
+  confirm: z
+    .array(
+      z.strictObject({
+        target: AssignmentTarget,
+        from: z.strictObject({ model: Text, effort: Effort.nullable() }),
+      }),
+    )
+    .optional(),
 });
 const ModelGroupBody = z.strictObject({
   name: Text.max(100),
@@ -182,7 +190,12 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
   app.post("/api/projects/:projectId/model-groups", async (c) => {
     const body = parse(ModelGroupBody, await readJson(c.req.raw));
-    const group = engine.createModelGroup(c.req.param("projectId"), c.get("personId"), body);
+    const group = engine.createModelGroup(
+      c.req.param("projectId"),
+      c.get("personId"),
+      body,
+      parse(IdempotencyKey.optional(), c.req.header("Idempotency-Key")),
+    );
     return c.json({ group }, 201);
   });
 

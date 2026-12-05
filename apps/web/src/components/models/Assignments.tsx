@@ -221,7 +221,7 @@ export function BulkAssignments({
     try {
       await api.changeAssignments(
         preview.change,
-        preview.changes.map(({ target }) => target),
+        preview.changes.map(({ target, from }) => ({ target, from })),
       );
       await reload();
     } catch (failure) {
@@ -355,7 +355,7 @@ function ReplaceModel({
 
   async function submit(confirm: boolean) {
     if (!valid || busy || (confirm && !preview?.length)) return;
-    const targets = confirm ? preview?.map(({ target }) => target) : undefined;
+    const targets = confirm ? preview?.map(({ target, from }) => ({ target, from })) : undefined;
     setBusy(true);
     setPreview(null);
     setError("");

@@ -372,10 +372,21 @@ describe("HTTP API", () => {
     expect(await (await get(path)).json()).toMatchObject({
       assignments: preview.changes.map(({ target, from }) => ({ target, ...from })),
     });
-    expect(await change({ change: replacement, confirm: ["worker"] }, 409)).toMatchObject({
+    const confirm = preview.changes.map(({ target, from }) => ({ target, from }));
+    expect(await change({ change: replacement, confirm: confirm.slice(0, 1) }, 409)).toMatchObject({
       error: { code: "conflict" },
     });
-    expect(await change({ change: replacement, confirm: targets })).toEqual({
+    const drift = { scope: "one", target: "worker", effort: "low" };
+    await change({ change: drift });
+    const before = await (await get(path)).json();
+    const eventCount = s.engine.log.list({ types: ["model.assignment"] }).length;
+    expect(await change({ change: replacement, confirm }, 409)).toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await (await get(path)).json()).toEqual(before);
+    expect(s.engine.log.list({ types: ["model.assignment"] })).toHaveLength(eventCount);
+    await change({ change: { ...drift, effort: "high" } });
+    expect(await change({ change: replacement, confirm })).toEqual({
       ...preview,
       applied: true,
     });
@@ -433,6 +444,47 @@ describe("HTTP API", () => {
     expect(await (await app.request(path, { headers: headers() })).json()).toEqual({
       groups: [{ id: "workers", name: "All Workers", targets: ["worker"], builtIn: true }],
     });
+  });
+
+  it("scopes group create replay and normalized names to the authenticated project", async () => {
+    const s = setup();
+    const app = api(s);
+    const path = `/api/projects/${s.projectId}/model-groups`;
+    const write = (name: string, key?: string, url = path, method = "POST") =>
+      app.request(url, {
+        method,
+        headers: { ...headers(), ...(key === undefined ? {} : { "Idempotency-Key": key }) },
+        body: JSON.stringify({ name, targets: ["worker"] }),
+      });
+    const created = await write(" Planning ", "create-one");
+    expect(created.status).toBe(201);
+    const first = (await created.json()) as { group: { id: string } };
+    expect(first.group).toMatchObject({ name: "Planning" });
+    const retry = await write("Planning", "create-one");
+    expect(retry.status).toBe(201);
+    expect(await retry.json()).toEqual(first);
+    expect((await write("New name", "create-one")).status).toBe(409);
+    for (const name of ["pLaNNING ", " all workers "]) {
+      const duplicate = await write(name);
+      expect(duplicate.status).toBe(409);
+      expect(await duplicate.json()).toMatchObject({
+        error: { code: "conflict", message: expect.stringContaining("already exists") },
+      });
+    }
+    const other = (await (await write("Different")).json()) as { group: { id: string } };
+    expect((await write(" planning ", undefined, `${path}/${other.group.id}`, "PUT")).status).toBe(
+      409,
+    );
+    expect((await write("PLANNING", undefined, `${path}/${first.group.id}`, "PUT")).status).toBe(
+      200,
+    );
+    expect(await (await write("Planning", "create-one")).json()).toEqual(first);
+    const otherProject = s.engine.createProject({ ownerId: s.ownerId, key: "NEW", name: "New" });
+    expect(
+      (await write("Planning", "create-one", `/api/projects/${otherProject.id}/model-groups`))
+        .status,
+    ).toBe(201);
+    expect(s.engine.assignments.groups(s.projectId)).toHaveLength(3);
   });
 
   it("stores provider balance preferences without requiring credentials", async () => {
