@@ -211,6 +211,7 @@ export function createRunnerHandler({
   const queues = new Map<string, Promise<unknown>>();
   const removing = new Set<string>();
   const pendingUploads = new Map<string, Set<{ removalRequested: boolean }>>();
+  const pendingTools = new Map<string, Set<{ removed: boolean }>>();
   const runningChildren = new Map<string, number>();
 
   function trackCommand(issueId: string, closed: Promise<void>) {
@@ -236,7 +237,36 @@ export function createRunnerHandler({
     });
   }
 
+  function invalidatePendingTools(issueId: string) {
+    for (const pending of pendingTools.get(issueId) ?? []) pending.removed = true;
+  }
+
   async function callTool(tool: RunnerTool, issueId: string, data: Fields) {
+    const admission = { removed: false };
+    const pending = pendingTools.get(issueId) ?? new Set();
+    pending.add(admission);
+    pendingTools.set(issueId, pending);
+    try {
+      return await runTool(tool, issueId, data, () => {
+        if (admission.removed) {
+          throw new RunnerError(
+            "conflict",
+            "The workspace was removed after this tool was admitted.",
+          );
+        }
+      });
+    } finally {
+      pending.delete(admission);
+      if (pending.size === 0) pendingTools.delete(issueId);
+    }
+  }
+
+  async function runTool(
+    tool: RunnerTool,
+    issueId: string,
+    data: Fields,
+    checkAdmission: () => void,
+  ) {
     const session = sessionId(data.sessionId);
     const input = fields(data.input);
     const expected = optionalString(data.expectedDetachedHead);
@@ -251,6 +281,7 @@ export function createRunnerHandler({
       // Serialize admission and spawn, but let removal stop a running command
       // without holding the issue queue until natural exit.
       const { completion } = await queue(issueId, async () => {
+        checkAdmission();
         requireNotRemoving(issueId);
         const worktree = await workspaces.requireWorktree(
           issueId,
@@ -343,9 +374,11 @@ export function createRunnerHandler({
           );
       }
     };
-    // Admitted file and Git operations finish before removal can enter this queue.
+    // Operations queued before removal drain; admissions queued behind a
+    // confirmed removal cannot silently switch to a newly prepared worktree.
     const queued = (checkTime?: () => number) =>
       queue(issueId, async () => {
+        checkAdmission();
         checkTime?.();
         if (expected !== undefined) {
           if (runningChildren.has(issueId)) {
@@ -422,6 +455,7 @@ export function createRunnerHandler({
             throw new RunnerError("conflict", "The preparation's commands may still be running.");
           }
           await tracker.requireIdleWorkspaceForCancellation(work);
+          invalidatePendingTools(issueId);
           await workspaces.remove(issueId, generation, session);
           // Deliberately NOT a receipt of absence. Use PREPARATION_STATUS for evidence.
           return {};
@@ -473,6 +507,7 @@ export function createRunnerHandler({
             removalSession,
           );
           if (generation !== undefined) markRemoval();
+          invalidatePendingTools(issueId);
           const { skippedOutsideWorkspace } = await tracker.stopWorkspace(workspace);
           const outcome = await workspaces.remove(issueId, generation, removalSession);
           return {

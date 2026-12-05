@@ -204,7 +204,30 @@ export class TrackedProcessJournal {
       throw new Error("Unsafe journal directory.");
   }
 
+  private async initializeFreshJournal(): Promise<void> {
+    // Only the exclusive creation of the root proves first use. An existing
+    // empty directory might be an old volume whose journal was lost.
+    await mkdir(path.dirname(this.root), { recursive: true, mode: 0o700 });
+    await mkdir(this.root, { mode: 0o700 });
+    await this.write(async (signal) => {
+      this.restoredCoverage = true;
+      await this.commit(new Map(), new Map(), new Set(), signal);
+    });
+    if (process.platform !== "win32") {
+      const fd = await open(
+        this.root,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      try {
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+    }
+  }
+
   restore(observe: Observe): Promise<TrackedProcess[]> {
+    let missing = false;
     return this.serial(async () => {
       let entries: unknown[];
       let intentions: unknown[];
@@ -266,8 +289,10 @@ export class TrackedProcessJournal {
           await file.close();
         }
       } catch (error) {
-        if (errorCode(error) !== "ENOENT") {
-          this.restoredCoverage = false;
+        this.restoredCoverage = false;
+        if (errorCode(error) === "ENOENT") {
+          missing = true;
+        } else {
           this.needsArchive = true;
           this.warn(
             "The runner process journal could not be read; starting with no restored entries.",
@@ -342,6 +367,17 @@ export class TrackedProcessJournal {
         );
       }
       return live;
+    }).then(async (restored) => {
+      if (!missing) return restored;
+      try {
+        await this.initializeFreshJournal();
+      } catch {
+        this.restoredCoverage = false;
+        this.warn(
+          "The runner journal is missing on an unverified root; process absence remains unknown.",
+        );
+      }
+      return restored;
     });
   }
 

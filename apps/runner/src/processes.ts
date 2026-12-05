@@ -907,18 +907,19 @@ export class ProcessTracker {
       if (unknown) return "unknown";
       // Existing session discovery additionally detects processes owned by
       // the session but outside the original tracked process group.
-      const remaining = await this.find(
-        session,
-        worktree,
-        undefined,
-        {
-          cleaning: undefined,
-          confirmed: new Map(),
-          unresolvedCwd: new Map(),
-        },
-        true,
-      );
-      return remaining.pids.length === 0 ? "gone" : "unknown";
+      // Catch children that appeared after the first snapshot. A potentially
+      // owned process that disappears during either scan is itself uncertain.
+      for (let scan = 0; scan < 2; scan += 1) {
+        const remaining = await this.find(
+          session,
+          worktree,
+          undefined,
+          { cleaning: undefined, confirmed: new Map(), unresolvedCwd: new Map() },
+          true,
+        );
+        if (remaining.pids.length > 0) return "unknown";
+      }
+      return "gone";
     } catch {
       return "unknown";
     }
@@ -1179,13 +1180,19 @@ export class ProcessTracker {
       if (candidateGroups.has(item.pgrp)) {
         groups.add(item.pgrp);
       } else {
-        const marker: { session?: string; workspace?: string } =
+        const marker =
           sessionCleanup === undefined
             ? await processMarkers(item.pid)
-            : await this.inspection.readEnvironment(item.pid).then(parseMarkers, () => ({}));
+            : await this.inspection.readEnvironment(item.pid).then(parseMarkers, () => undefined);
+        if (strictAbsence && marker === undefined) {
+          // A readable outside cwd cannot exclude an escaped child whose
+          // inherited ownership marker was not readable.
+          await this.recheckSessionIdentity(item.pid, item.start);
+          throw verificationError();
+        }
         // Only unmarked children may be matched by their isolated worktree.
         if (
-          !(await matchesSessionOrCwd(sessionId, marker.session, () =>
+          !(await matchesSessionOrCwd(sessionId, marker?.session, () =>
             sessionCleanup === undefined
               ? cwdInside(item.pid, resolved)
               : this.sessionCwdInside(
@@ -1211,7 +1218,10 @@ export class ProcessTracker {
         sessionCleanup === undefined && this.recovered.get(item.pid) !== item.start
           ? currentStat(item.pid)
           : await this.recheckSessionIdentity(item.pid, item.start);
-      if (current?.start !== item.start || !stillRunning(current)) continue;
+      if (current?.start !== item.start || !stillRunning(current)) {
+        if (strictAbsence) throw verificationError();
+        continue;
+      }
       if (sessionCleanup !== undefined && otherGroups.has(current.pgrp)) throw verificationError();
       sessionCleanup?.unresolvedCwd.delete(item.pid);
       pids.push(item.pid);
@@ -1252,7 +1262,7 @@ export class ProcessTracker {
       unresolved.set(item.pid, item.start);
       if ((await this.recheckSessionIdentity(item.pid, item.start)) === undefined) {
         unresolved.delete(item.pid);
-        return false;
+        if (!strictAbsence) return false;
       }
       throw verificationError();
     };
@@ -1278,7 +1288,8 @@ export class ProcessTracker {
         observed.outsideByPath !== true
       )
         return uncertain();
-      if (strictAbsence) await this.recheckSessionIdentity(item.pid, item.start);
+      if (strictAbsence && (await this.recheckSessionIdentity(item.pid, item.start)) === undefined)
+        throw verificationError();
       unresolved.delete(item.pid);
       return false;
     }

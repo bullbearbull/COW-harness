@@ -112,7 +112,9 @@ The server keeps its default network for provider access and publishes only
 `127.0.0.1:8080`. The runner joins only the internal `runner-link` network and
 runs as a non-root user. The server and runner have separate volumes. The
 runner's `COW_RUNNER_ROOT=/runner-data/workspaces` is a writable subdirectory
-of its named volume. The runner receives no provider credentials or repository
+of its named volume. For a fresh deployment, mount a writable parent and let
+the runner create that subdirectory and its journal. A pre-existing root with
+no journal cannot establish process absence. The runner receives no provider credentials or repository
 tokens; the full and read-only runner tokens are its only secrets.
 
 The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read

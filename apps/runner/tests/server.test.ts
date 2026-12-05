@@ -1852,7 +1852,7 @@ it("returns a typed search timeout while the workspace read is still pending", a
 it.runIf(process.platform === "linux")(
   "rejects a different preparation owner and recovers cancellation evidence after a lost response and restart",
   async () => {
-    const { root } = await temp();
+    const { root } = await temp({ freshRoot: true });
     const token = randomToken();
     const start = async () => {
       const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
@@ -1873,16 +1873,18 @@ it.runIf(process.platform === "linux")(
     }
     await expect(first.client.preparationStatus(scope)).resolves.toEqual({ state: "present" });
     await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
+    let cancelStatus: number | undefined;
     const dropResponse: typeof fetch = async (input, init) => {
       const response = await fetch(input, init);
+      cancelStatus = response.status;
       await response.body?.cancel();
-      if (!response.ok) throw new Error("The fixture request failed before losing its response.");
       throw new Error("Fixture lost the successful response.");
     };
     const disconnected = new RunnerClient({ baseUrl: first.baseUrl, token, fetch: dropResponse });
     await expect(disconnected.cancelPreparation(scope)).rejects.toMatchObject({
       error: { code: "upstream" },
     });
+    expect(cancelStatus).toBe(200);
     await expect(first.client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
     await close(first.server);
     const restarted = await start();
@@ -1896,7 +1898,7 @@ it.runIf(process.platform === "linux")(
 it.runIf(process.platform === "linux")(
   "confirms termination separately from a lost stop reply, including after restart",
   async () => {
-    const { root } = await temp();
+    const { root } = await temp({ freshRoot: true });
     const token = randomToken();
     const start = async () => {
       const server = startRunner({
@@ -1928,12 +1930,13 @@ it.runIf(process.platform === "linux")(
       await expect(first.client.cancelPreparation(scope)).rejects.toMatchObject({
         error: { code: "conflict" },
       });
+      let stopStatus: number | undefined;
       const disconnected = new RunnerClient({
         baseUrl: first.baseUrl,
         token,
         fetch: async (input, init) => {
           const response = await fetch(input, init);
-          expect(response.ok).toBe(true);
+          stopStatus = response.status;
           await response.body?.cancel();
           throw new Error("Fixture lost the successful stop response.");
         },
@@ -1941,6 +1944,7 @@ it.runIf(process.platform === "linux")(
       await expect(disconnected.stopAll(sessionId, issueId)).rejects.toMatchObject({
         error: { code: "upstream" },
       });
+      expect(stopStatus).toBe(200);
       await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
     } finally {
       await first.client.stopAll(sessionId, issueId).catch(() => {});
@@ -1955,7 +1959,7 @@ it.runIf(process.platform === "linux")(
 it.runIf(process.platform === "linux")(
   "cancels only the owner of a pending generation with no worktree",
   async () => {
-    const { root } = await temp();
+    const { root } = await temp({ freshRoot: true });
     const token = randomToken();
     const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
     const client = new RunnerClient({ baseUrl: await opened(server), token });
@@ -2006,4 +2010,102 @@ it("retries the exact orphaned preparation marker without removing a new workspa
     head: first.start,
     clean: true,
   });
+});
+
+it.runIf(process.platform === "linux")(
+  "proves absence on a newly created root but not after losing the journal on a used root",
+  async () => {
+    const { root } = await temp({ freshRoot: true });
+    const token = randomToken();
+    const boot = async () => {
+      const server = startRunner({ root, token, host: "127.0.0.1", port: 0 });
+      const client = new RunnerClient({ baseUrl: await opened(server), token });
+      return { root, server, client };
+    };
+    const initial = await boot();
+    const prepared = await prepare(initial);
+    const scope = { issueId, sessionId, generation: prepared.generation };
+    const journal = path.join(root, ".runner-processes", "tracked.json");
+    await expect(initial.client.terminationStatus(scope)).resolves.toEqual({ state: "gone" });
+    expect(JSON.parse(await readFile(journal, "utf8")).entries).toEqual([]);
+    await close(initial.server);
+
+    await rm(journal);
+    const lostFile = await boot();
+    await expect(lostFile.client.terminationStatus(scope)).resolves.toEqual({ state: "unknown" });
+    await close(lostFile.server);
+
+    await rm(path.dirname(journal), { recursive: true });
+    const lostDirectory = await boot();
+    await expect(lostDirectory.client.terminationStatus(scope)).resolves.toEqual({
+      state: "unknown",
+    });
+    await expect(lostDirectory.client.status(issueId)).resolves.toMatchObject({
+      generation: scope.generation,
+    });
+  },
+);
+
+it("rejects queued workspace tools after an authorized removal and replacement", async () => {
+  const fixture = await setup();
+  const { client, root, tracker, workspaces } = fixture;
+  const initial = await prepare(fixture);
+  const entered = latch();
+  const release = latch();
+  const originalCheck = workspaces.workspaceForRemoval.bind(workspaces);
+  vi.spyOn(workspaces, "workspaceForRemoval").mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return originalCheck(...args);
+  });
+  vi.spyOn(tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+  const originalRemove = workspaces.remove.bind(workspaces);
+  vi.spyOn(workspaces, "remove").mockImplementationOnce(async (...args) => {
+    const outcome = await originalRemove(...args);
+    const repo = await workspaces.ensureRepo(issueId, "sha1");
+    git(path.join(root, "source"), "push", "--quiet", repo, "HEAD:refs/heads/main");
+    return outcome;
+  });
+  const removal = settle(client.remove(issueId, initial.generation, sessionId));
+  await entered.promise;
+  const dispatch = vi.spyOn(workspaces, "worktreePath");
+  try {
+    const next = settle(
+      client.prepare({
+        issueId,
+        sessionId: "ses_Replacement",
+        branch,
+        start: initial.start,
+      }),
+    );
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    const oldTool = settle(
+      client.call({
+        issueId,
+        sessionId,
+        tool: "write_file",
+        input: { path: "fixture-note.txt", content: "Old workspace write." },
+      }),
+    );
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    release.resolve();
+    expect(await removal).toMatchObject({ status: "fulfilled" });
+    expect(await next).toMatchObject({ status: "fulfilled" });
+    expect(await oldTool).toMatchObject({
+      status: "rejected",
+      reason: {
+        error: {
+          code: "conflict",
+          message: expect.stringContaining("after this tool was admitted"),
+        },
+      },
+    });
+    await expect(client.status(issueId)).resolves.toMatchObject({
+      clean: true,
+      changed: [],
+      sessionId: "ses_Replacement",
+    });
+  } finally {
+    release.resolve();
+  }
 });

@@ -84,8 +84,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-async function fixture() {
-  const { root } = await temp();
+async function fixture(fresh = false) {
+  const { root } = await temp({ freshRoot: fresh });
   const session = "ses_fixture";
   const generation = "87654321-4321-4321-8765-876543218765";
   const warn = vi.fn();
@@ -100,6 +100,7 @@ async function fixture() {
       now,
     );
   const workspace = open().workspace("iss_fixture");
+  if (fresh) await open().restore(() => "gone");
   await mkdir(workspace, { recursive: true });
   let live: LinuxProcess | undefined = {
     pid: 1297023,
@@ -116,14 +117,26 @@ async function fixture() {
   let unmarkedOutside = false;
   let verifyMarker = false;
   let cwdUnreadable = false;
+  let envUnreadable = false;
+  let afterEnvironment: (() => void) | undefined;
+  let afterSnapshot: (() => void) | undefined;
   const inspection = {
-    table: async () =>
-      new Map(
+    table: async () => {
+      const table = new Map(
         [live, survivingMember, secondLeader].flatMap((item) =>
           item ? [[item.pid, item] as const] : [],
         ),
-      ),
+      );
+      const hook = afterSnapshot;
+      afterSnapshot = undefined;
+      hook?.();
+      return table;
+    },
     readEnvironment: async () => {
+      const hook = afterEnvironment;
+      afterEnvironment = undefined;
+      hook?.();
+      if (envUnreadable) throw Object.assign(new Error("fixture"), { code: "EACCES" });
       if (unmarkedOutside) return "";
       if (verifyMarker) return `COW_SESSION=${session}\0COW_WORKSPACE=${workspace}\0`;
       if (exitOnMarker) {
@@ -179,10 +192,17 @@ async function fixture() {
       unmarkedOutside = outside;
       survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
     },
-    leaveIndependentProcess(outside: boolean, unreadable: boolean) {
+    leaveIndependentProcess(outside: boolean, unreadable: boolean, unreadableEnv = false) {
       unmarkedOutside = outside;
       cwdUnreadable = unreadable;
+      envUnreadable = unreadableEnv;
       secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
+    },
+    afterEnvironment(hook: () => void) {
+      afterEnvironment = hook;
+    },
+    afterSnapshot(hook: () => void) {
+      afterSnapshot = hook;
     },
     keepSecondGroup() {
       secondLeader = { pid: 1297025, ppid: 1, pgrp: 1297025, state: "S", start: "4002" };
@@ -1103,7 +1123,7 @@ it.runIf(process.platform === "linux")(
 it.runIf(process.platform === "linux")(
   "does not certify termination with an unobservable candidate outside its tracked process group",
   async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     const generation = "87654321-4321-4321-8765-876543218765";
     const tracker = f.tracker();
     await f.register(tracker);
@@ -1117,5 +1137,55 @@ it.runIf(process.platform === "linux")(
       "gone",
     );
     expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "requires readable ownership evidence and a second observation to certify termination",
+  async () => {
+    const f = await fixture(true);
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const tracker = f.tracker();
+    await f.register(tracker);
+    f.vanished();
+    f.leaveIndependentProcess(true, false, true);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+
+    f.leaveIndependentProcess(true, false);
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "gone",
+    );
+
+    f.leaveIndependentProcess(false, false);
+    f.markVerified();
+    f.afterEnvironment(() => f.vanished());
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+
+    f.afterSnapshot(() => f.leaveIndependentProcess(false, false));
+    await expect(tracker.terminationState(f.session, f.workspace, generation)).resolves.toBe(
+      "unknown",
+    );
+  },
+);
+
+it.runIf(process.platform === "linux")(
+  "does not establish journal coverage from a pre-existing empty root or later writes",
+  async () => {
+    const { root } = await temp({ freshRoot: true });
+    await mkdir(root, { mode: 0o700 });
+    const open = () => new TrackedProcessJournal(root, "fixture", "fixture", vi.fn());
+    const journal = open();
+    await journal.restore(() => "gone");
+    expect(journal.canConfirmRuntimeAbsence()).toBe(false);
+    const workspace = journal.workspace("iss_fixture");
+    const intent = await journal.begin("ses_fixture", workspace, null, () => "gone");
+    await journal.cancelIntent(intent);
+    const restarted = open();
+    await restarted.restore(() => "gone");
+    expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
   },
 );
