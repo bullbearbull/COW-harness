@@ -168,6 +168,17 @@ export async function startCommand(
     const launched = await withWorkspaceDirectory(cwd.root, cwd.physical, false, async (bound) => {
       checkAdmission();
       ctx.tracker.bindWorkspace(ctx.sessionId, ctx.worktree);
+      const intent = await ctx.tracker.beginCommand(
+        ctx.sessionId,
+        ctx.worktree,
+        ctx.generation ?? null,
+      );
+      try {
+        checkAdmission();
+      } catch (error) {
+        await ctx.tracker.cancelCommandStart(intent);
+        throw error;
+      }
       const started = launch(
         ctx,
         options,
@@ -177,6 +188,7 @@ export async function startCommand(
         cwd.root,
         timeout,
         maxOutputBytes,
+        intent,
         onChildClose,
       );
       // The descriptor closes before awaiting storage; neither early
@@ -209,6 +221,7 @@ function launch(
   root: string,
   timeout: number,
   maxOutputBytes: number,
+  intent: string | undefined,
   onChildClose?: (closed: Promise<void>) => void,
 ) {
   const out = new Tail(maxOutputBytes);
@@ -279,7 +292,7 @@ function launch(
     };
 
     if (child.pid !== undefined) {
-      const registration = ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation);
+      const registration = ctx.tracker.track(ctx.sessionId, child.pid, ctx.generation, intent);
       if (registration !== undefined) {
         child.once("close", (code, signal) => {
           if (code !== null || signal !== null) {
@@ -290,7 +303,11 @@ function launch(
             });
           }
         });
-        registered = registration.saved.catch((error: unknown) => {
+        registered = registration.saved.catch(() => {
+          const error = new RunnerError(
+            "upstream",
+            "Command execution outcome is unknown after runner registration failed. Do not retry automatically.",
+          );
           settled = true;
           clear();
           void signalGroup("SIGKILL").finally(() => {
@@ -301,6 +318,8 @@ function launch(
           throw error;
         });
       }
+    } else {
+      registered = ctx.tracker.cancelCommandStart(intent);
     }
 
     // Linux launches through the verified directory descriptor. This check

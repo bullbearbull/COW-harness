@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants, readFileSync, statSync } from "node:fs";
-import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import { isGeneration } from "./generation.js";
@@ -11,6 +11,27 @@ export interface TrackedProcess {
   session: string;
   issue: string;
   generation: string | null;
+}
+
+export interface StartIntent {
+  id: string;
+  session: string;
+  issue: string;
+  generation: string | null;
+}
+
+function validIntent(value: unknown): value is StartIntent {
+  if (value === null || typeof value !== "object") return false;
+  const item = value as Partial<StartIntent>;
+  return (
+    Object.keys(item).length === 4 &&
+    isGeneration(item.id) &&
+    typeof item.session === "string" &&
+    SESSION.test(item.session) &&
+    typeof item.issue === "string" &&
+    ISSUE.test(item.issue) &&
+    (item.generation === null || isGeneration(item.generation))
+  );
 }
 
 export type IdentityState = "live" | "gone" | "unknown";
@@ -46,7 +67,13 @@ export class TrackedProcessJournal {
   private rows = new Map<number, TrackedProcess>();
   private tail: Promise<unknown> = Promise.resolve();
   private needsArchive = false;
-  private dirty = false;
+  private readonly dirtySessions = new Set<string>();
+  private readonly pendingAdds = new Map<string, number>();
+  private intents = new Map<string, StartIntent>();
+
+  recoveredIntents(): ReadonlyArray<StartIntent> {
+    return [...this.intents.values()];
+  }
 
   constructor(
     root: string,
@@ -81,7 +108,7 @@ export class TrackedProcessJournal {
     const uid = process.geteuid?.();
     if (
       !directory.isDirectory() ||
-      (directory.mode & 0o077) !== 0 ||
+      (uid !== undefined && (directory.mode & 0o077) !== 0) ||
       (uid !== undefined && directory.uid !== uid)
     )
       throw new Error("Unsafe journal directory.");
@@ -90,6 +117,7 @@ export class TrackedProcessJournal {
   restore(observe: Observe): Promise<TrackedProcess[]> {
     return this.serial(async () => {
       let entries: unknown[];
+      let intentions: unknown[];
       try {
         await this.checkDirectory(false);
         const file = await open(
@@ -102,7 +130,7 @@ export class TrackedProcessJournal {
           if (
             !info.isFile() ||
             info.size > this.limit ||
-            (info.mode & 0o077) !== 0 ||
+            (uid !== undefined && (info.mode & 0o077) !== 0) ||
             (uid !== undefined && info.uid !== uid)
           )
             throw new Error("Unsafe journal file.");
@@ -122,12 +150,14 @@ export class TrackedProcessJournal {
             boot?: unknown;
             namespace?: unknown;
             entries?: unknown;
+            intents?: unknown;
           };
           if (
             body.version !== 1 ||
             typeof body.boot !== "string" ||
             typeof body.namespace !== "string" ||
-            !Array.isArray(body.entries)
+            !Array.isArray(body.entries) ||
+            (body.intents !== undefined && !Array.isArray(body.intents))
           )
             throw new Error("Invalid journal.");
           if (body.boot !== this.boot || body.namespace !== this.namespace) {
@@ -137,6 +167,7 @@ export class TrackedProcessJournal {
             return [];
           }
           entries = body.entries;
+          intentions = body.intents ?? [];
         } finally {
           await file.close();
         }
@@ -149,6 +180,17 @@ export class TrackedProcessJournal {
         }
         return [];
       }
+      for (const value of intentions) {
+        if (validIntent(value) && !this.intents.has(value.id)) this.intents.set(value.id, value);
+        else {
+          this.needsArchive = true;
+          this.warn(
+            "A malformed runner start intent was found; the original file will be preserved.",
+          );
+        }
+      }
+      if (this.intents.size > 0)
+        this.warn("The runner fenced workspaces with unresolved command start intents.");
       const owners = new Map<string, string>();
       const keep = new Map<number, TrackedProcess>();
       const live: TrackedProcess[] = [];
@@ -184,12 +226,45 @@ export class TrackedProcessJournal {
       if (discarded) {
         this.warn("The runner discarded stale process journal entries.");
         try {
-          await this.commit(keep);
+          await this.commit(
+            keep,
+            this.intents,
+            new Set([...this.rows.values()].map((row) => row.session)),
+          );
         } catch {
           this.warn("The runner could not rewrite its pruned process journal.");
         }
       }
       return live;
+    });
+  }
+
+  begin(
+    session: string,
+    workspace: string,
+    generation: string | null,
+    observe: Observe,
+  ): Promise<string> {
+    return this.serial(async () => {
+      const issue = path.relative(this.root, workspace).split(path.sep)[1];
+      const entry = { id: randomUUID(), session, issue, generation };
+      if (!validIntent(entry) || workspace !== this.workspace(entry.issue))
+        throw new RunnerError("upstream", "The runner could not scope the process journal intent.");
+      const intents = new Map(this.intents).set(entry.id, entry);
+      const rows = await this.fit(new Map(this.rows), intents, observe);
+      await this.commit(rows, intents, new Set([session]));
+      return entry.id;
+    });
+  }
+
+  cancelIntent(id: string | undefined): Promise<void> {
+    if (id === undefined) return Promise.resolve();
+    return this.serial(async () => {
+      const intent = this.intents.get(id);
+      if (intent === undefined) return;
+      const intents = new Map(this.intents);
+      intents.delete(id);
+      await this.commit(this.rows, intents, new Set([intent.session]));
     });
   }
 
@@ -200,54 +275,109 @@ export class TrackedProcessJournal {
     start: string,
     generation: string | null,
     observe: Observe,
+    intentId?: string,
   ): Promise<void> {
+    this.pendingAdds.set(session, (this.pendingAdds.get(session) ?? 0) + 1);
     return this.serial(async () => {
       const issue = path.relative(this.root, workspace).split(path.sep)[1];
       const entry = { pid, start, session, issue, generation };
       if (!validEntry(entry) || workspace !== this.workspace(entry.issue))
         throw new RunnerError("upstream", "The runner could not scope the process journal entry.");
-      const next = new Map(this.rows);
-      next.set(pid, entry);
-      if (Buffer.byteLength(this.serialize(next)) > this.limit) {
-        for (const [key, row] of next) {
-          if (key !== pid && (await observe(row.pid, row.start)) === "gone") next.delete(key);
-        }
+      const intents = new Map(this.intents);
+      if (intentId !== undefined) {
+        const intent = intents.get(intentId);
+        if (
+          intent?.session !== session ||
+          intent.issue !== issue ||
+          intent.generation !== generation
+        )
+          throw new RunnerError(
+            "upstream",
+            "The runner could not verify the command start intent.",
+          );
+        intents.delete(intentId);
       }
-      await this.commit(next);
+      const next = await this.fit(new Map(this.rows).set(pid, entry), intents, observe, pid);
+      await this.commit(next, intents, new Set([session]));
+    }).finally(() => {
+      const count = this.pendingAdds.get(session) ?? 1;
+      if (count <= 1) this.pendingAdds.delete(session);
+      else this.pendingAdds.set(session, count - 1);
     });
   }
 
-  remove(session: string, closed?: { pid: number; start: string }): Promise<void> {
+  remove(
+    session: string,
+    closed?: { pid: number; start: string },
+    observe?: Observe,
+  ): Promise<void> {
+    const matches = (row: TrackedProcess) =>
+      row.session === session &&
+      (closed === undefined || (row.pid === closed.pid && row.start === closed.start));
+    if (
+      !this.pendingAdds.has(session) &&
+      !this.dirtySessions.has(session) &&
+      ![...this.rows.values()].some(matches)
+    )
+      return Promise.resolve();
     return this.serial(async () => {
       const next = new Map(this.rows);
       for (const [pid, row] of next) {
-        if (
-          row.session === session &&
-          (closed === undefined || (row.pid === closed.pid && row.start === closed.start))
-        )
-          next.delete(pid);
+        if (!matches(row)) continue;
+        if (observe !== undefined && (await observe(pid, row.start)) !== "gone") {
+          if (closed === undefined)
+            throw new RunnerError(
+              "upstream",
+              "A tracked process group is still running or could not be verified.",
+            );
+          continue;
+        }
+        next.delete(pid);
       }
-      if (next.size !== this.rows.size || this.dirty) await this.commit(next);
+      if (next.size !== this.rows.size || this.dirtySessions.has(session))
+        await this.commit(next, this.intents, new Set([session]));
     });
   }
 
-  private serialize(rows: ReadonlyMap<number, TrackedProcess>) {
+  private async fit(
+    rows: Map<number, TrackedProcess>,
+    intents: ReadonlyMap<string, StartIntent>,
+    observe: Observe,
+    exclude?: number,
+  ) {
+    if (Buffer.byteLength(this.serialize(rows, intents)) > this.limit) {
+      for (const [key, row] of rows) {
+        if (key !== exclude && (await observe(row.pid, row.start)) === "gone") rows.delete(key);
+      }
+    }
+    return rows;
+  }
+
+  private serialize(
+    rows: ReadonlyMap<number, TrackedProcess>,
+    intents: ReadonlyMap<string, StartIntent>,
+  ) {
     return JSON.stringify({
       version: 1,
       boot: this.boot,
       namespace: this.namespace,
       entries: [...rows.values()],
+      ...(intents.size ? { intents: [...intents.values()] } : {}),
     });
   }
 
-  private async commit(next: Map<number, TrackedProcess>) {
+  private async commit(
+    next: Map<number, TrackedProcess>,
+    intents: Map<string, StartIntent>,
+    affected: ReadonlySet<string>,
+  ) {
     let temporary: string | undefined;
     try {
-      const contents = this.serialize(next);
+      const contents = this.serialize(next, intents);
       if (Buffer.byteLength(contents) > this.limit) throw new Error("Runner journal is full.");
       await this.checkDirectory(true);
       if (this.needsArchive) {
-        await rename(
+        await link(
           this.file,
           path.join(this.directory, `tracked.unreadable-${randomUUID()}.json`),
         ).catch((error: unknown) => {
@@ -269,21 +399,24 @@ export class TrackedProcessJournal {
       }
       await rename(temporary, this.file);
       temporary = undefined;
-      const directory = await open(
-        this.directory,
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-      );
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
+      if (process.platform !== "win32") {
+        const directory = await open(
+          this.directory,
+          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+        );
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
       }
       this.rows = next;
-      this.dirty = false;
+      this.intents = intents;
+      this.dirtySessions.clear();
     } catch {
       // Keep prior rows until a complete commit. If rename succeeded but
       // directory sync failed, the next write must reconcile the disk.
-      this.dirty = true;
+      for (const session of affected) this.dirtySessions.add(session);
       throw new RunnerError("upstream", "The runner could not persist its process journal.");
     } finally {
       if (temporary !== undefined) {

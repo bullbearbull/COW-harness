@@ -1769,7 +1769,13 @@ it("returns a typed search timeout while the workspace read is still pending", a
       `${f.baseUrl}/v1/tools/search_code`,
       f.token,
       {},
-      Buffer.from(JSON.stringify({ issueId, sessionId, input: { query } })),
+      Buffer.from(
+        JSON.stringify({
+          issueId,
+          sessionId,
+          input: { query, timeoutMs: 60_000, maxResults: 100_000, maxOutputBytes: 1024 * 1024 },
+        }),
+      ),
     );
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {

@@ -20,11 +20,13 @@ async function fixture() {
     state: "S",
     start: "4001",
   };
+  let survivingMember: LinuxProcess | undefined;
   const deliver = vi.fn(() => false);
   let unknown = false;
   let exitOnMarker = false;
   const inspection = {
-    table: async () => (live === undefined ? new Map() : new Map([[live.pid, live]])),
+    table: async () =>
+      new Map([live, survivingMember].flatMap((item) => (item ? [[item.pid, item] as const] : []))),
     readEnvironment: async () => {
       if (exitOnMarker) {
         live = undefined;
@@ -37,17 +39,18 @@ async function fixture() {
       identity: await stat(workspace, { bigint: true }),
     }),
     readUid: async () => process.geteuid?.() ?? 1000,
-    readIdentity: async () => {
+    readIdentity: async (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
-      if (!live) throw Object.assign(new Error("fixture"), { code: "ENOENT" });
-      return live;
+      const item = [live, survivingMember].find((candidate) => candidate?.pid === pid);
+      if (!item) throw Object.assign(new Error("fixture"), { code: "ENOENT" });
+      return item;
     },
   };
   const operations = {
     signal: deliver,
-    readIdentity: () => {
+    readIdentity: (pid: number) => {
       if (unknown) throw Object.assign(new Error("fixture"), { code: "EACCES" });
-      return live;
+      return [live, survivingMember].find((candidate) => candidate?.pid === pid);
     },
   };
   const journal = path.join(root, ".runner-processes", "tracked.json");
@@ -64,6 +67,10 @@ async function fixture() {
   return {
     journal,
     open,
+    snapshot: inspection.table,
+    leaveMember() {
+      survivingMember = { pid: 1297024, ppid: 1, pgrp: 1297023, state: "S", start: "8812" };
+    },
     session,
     warn,
     workspace,
@@ -81,6 +88,7 @@ async function fixture() {
     },
     vanished() {
       live = undefined;
+      survivingMember = undefined;
     },
   };
 }
@@ -158,29 +166,34 @@ it("starts empty with a safe warning when the journal is corrupt", async () => {
 
 it("preserves and archives unreadable contents before writing the replacement journal", async () => {
   const f = await fixture();
-  await f.register();
   const unreadable = "{ incomplete JSON\n";
-  await writeFile(f.journal, unreadable);
-  await f.register();
   const dir = path.dirname(f.journal);
+  await mkdir(dir, { mode: 0o700 });
+  await writeFile(f.journal, unreadable, { mode: 0o600 });
+  const journal = f.open();
+  await journal.restore(() => "unknown");
+  await journal.record(f.session, f.workspace, 1297023, "4001", null, () => "unknown");
   const preserved = (await readdir(dir)).find((name) => name.startsWith("tracked.unreadable-"));
   expect(preserved).toBeDefined();
   expect(await readFile(path.join(dir, preserved ?? ""), "utf8")).toBe(unreadable);
   expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toHaveLength(1);
 });
 
-it("retains unknown identities across restart without allowing them to authorize signals", async () => {
-  const f = await fixture();
-  await f.register();
-  f.markUnknown();
-  const restarted = f.tracker();
-  await restarted.ready;
-  expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toHaveLength(1);
-  await expect(restarted.requireStoppedWorkspaceGroups(f.workspace)).rejects.toMatchObject({
-    error: { code: "conflict" },
-  });
-  expect(f.deliver).not.toHaveBeenCalled();
-});
+it.runIf(process.platform === "linux")(
+  "retains unknown identities across restart without allowing them to authorize signals",
+  async () => {
+    const f = await fixture();
+    await f.register();
+    f.markUnknown();
+    const restarted = f.tracker();
+    await restarted.ready;
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toHaveLength(1);
+    await expect(restarted.requireStoppedWorkspaceGroups(f.workspace)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);
 
 it.runIf(process.platform === "linux")(
   "accepts recovered identities that exited during marker verification",
@@ -197,12 +210,16 @@ it.runIf(process.platform === "linux")(
   },
 );
 
-it("removes only the matching durable row on confirmed close", async () => {
-  const f = await fixture();
-  const child = await f.register();
-  await child.closed();
-  expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
-});
+it.runIf(process.platform === "linux")(
+  "removes only the matching durable row on confirmed close",
+  async () => {
+    const f = await fixture();
+    const child = await f.register();
+    f.vanished();
+    await child.closed();
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+  },
+);
 
 it("retries a failed removal and never keeps an uncommitted registration", async () => {
   const f = await fixture();
@@ -243,3 +260,107 @@ it("tries confirmed stale pruning before capacity rejection but keeps unknown id
   );
   expect(saved.entries.map((row: { pid: number }) => row.pid)).toEqual([1297025]);
 });
+
+it.runIf(process.platform === "linux")(
+  "keeps a surviving group fenced after its leader closes and across restart",
+  async () => {
+    const f = await fixture();
+    const child = await f.register();
+    f.vanished();
+    f.leaveMember();
+    await child.closed();
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toHaveLength(1);
+    const restart = f.tracker();
+    await restart.ready;
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toHaveLength(1);
+    await expect(
+      restart.requireStoppedWorkspaceGroups(f.workspace, f.snapshot, () => true),
+    ).rejects.toMatchObject({ error: { code: "conflict" } });
+    expect(f.deliver).not.toHaveBeenCalled();
+    f.vanished();
+    await expect(
+      restart.requireStoppedWorkspaceGroups(f.workspace, f.snapshot, () => false),
+    ).resolves.toBeUndefined();
+    const again = f.tracker();
+    await again.ready;
+    expect(JSON.parse(await readFile(f.journal, "utf8")).entries).toEqual([]);
+  },
+);
+
+it("does not queue an unrelated no-op removal behind journal activity", async () => {
+  const { root } = await temp();
+  const journal = new TrackedProcessJournal(root, "fixture-boot", "fixture-ns", vi.fn(), 220);
+  const workspace = journal.workspace("iss_fixture");
+  await journal.record("ses_first", workspace, 1297023, "123", null, () => "live");
+  const latch = () => {
+    let resolve = () => {};
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  };
+  const entered = latch();
+  const release = latch();
+  let observed = false;
+  const registration = journal.record("ses_next", workspace, 1297024, "124", null, async () => {
+    observed = true;
+    entered.resolve();
+    await release.promise;
+    return "gone" as const;
+  });
+  await Promise.race([entered.promise, registration]);
+  try {
+    expect(observed).toBe(true);
+    await expect(
+      Promise.race([
+        journal.remove("ses_unrelated").then(() => "done"),
+        new Promise((resolve) => setImmediate(() => resolve("blocked"))),
+      ]),
+    ).resolves.toBe("done");
+  } finally {
+    release.resolve();
+    await registration;
+  }
+});
+
+it("persists start intent before launch and the next runner fences only the unresolved workspace", async () => {
+  const f = await fixture();
+  const journal = f.open();
+  const intent = await journal.begin(f.session, f.workspace, null, () => "unknown");
+  expect(JSON.parse(await readFile(f.journal, "utf8")).intents).toHaveLength(1);
+  const restarted = f.tracker();
+  await restarted.ready;
+  await expect(
+    restarted.requireStoppedWorkspaceGroups(
+      f.workspace,
+      async () => new Map(),
+      () => false,
+    ),
+  ).rejects.toMatchObject({ error: { code: "conflict" } });
+  expect(() => restarted.commandAdmission(f.session, f.workspace)).toThrow(
+    /operator reconciliation/,
+  );
+  expect(() =>
+    restarted.commandAdmission("ses_other", journal.workspace("iss_other")),
+  ).not.toThrow();
+  expect(f.deliver).not.toHaveBeenCalled();
+  await journal.record(f.session, f.workspace, 1297023, "4001", null, () => "live", intent);
+  const done = JSON.parse(await readFile(f.journal, "utf8"));
+  expect(done.intents).toBeUndefined();
+  expect(done.entries).toHaveLength(1);
+});
+
+it.runIf(process.platform === "linux")(
+  "fails a recovered alive query if an omitted identity remains unreadable",
+  async () => {
+    const f = await fixture();
+    await f.register();
+    const restart = f.tracker();
+    await restart.ready;
+    f.markUnknown();
+    await expect(restart.alive(f.session, f.workspace)).rejects.toMatchObject({
+      error: { code: "upstream" },
+    });
+    expect(f.deliver).not.toHaveBeenCalled();
+  },
+);

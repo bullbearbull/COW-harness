@@ -456,9 +456,14 @@ function foreignWorkspaceGroup() {
 interface ProcessOperations {
   readIdentity(pid: number): LinuxProcess | undefined;
   signal(pid: number, value: NodeJS.Signals): boolean;
+  groupExists?(group: number): boolean;
 }
 
-const processOperations: ProcessOperations = { readIdentity: verifiedCurrentStat, signal };
+const processOperations: ProcessOperations = {
+  readIdentity: verifiedCurrentStat,
+  signal,
+  groupExists: (group) => signal(-group, 0),
+};
 
 /** Resolve the physical spelling even when the worktree and some parents are gone. */
 async function physicalPathForMissing(worktree: string): Promise<string> {
@@ -528,6 +533,7 @@ export class ProcessTracker {
   private readonly admissions = new Map<string, Admission>();
   private readonly workspaceAdmissions = new Map<string, WorkspaceAdmission>();
   private readonly recovered = new Map<number, string>();
+  private readonly fencedWorkspaces = new Set<string>();
 
   readonly ready: Promise<void>;
   private restored = false;
@@ -542,7 +548,7 @@ export class ProcessTracker {
       journal === undefined
         ? Promise.resolve()
         : journal
-            .restore((pid, start) => this.observe(pid, start))
+            .restore((pid, start) => this.observeGroup(pid, start))
             .then((rows) => {
               for (const row of rows) {
                 const groups =
@@ -552,19 +558,65 @@ export class ProcessTracker {
                 this.workspaceOwners.set(row.session, journal.workspace(row.issue));
                 this.recovered.set(row.pid, row.start);
               }
+              for (const intent of journal.recoveredIntents())
+                this.fencedWorkspaces.add(journal.workspace(intent.issue));
               this.restored = true;
             });
   }
 
-  private async observe(pid: number, start: string): Promise<IdentityState> {
+  private async observeGroup(pid: number, start?: string): Promise<IdentityState> {
     if (pid === process.pid || pid === process.ppid || pid <= 1) return "unknown";
     try {
-      const current = await this.inspection.readIdentity(pid);
-      if (current === undefined) return "unknown";
-      return sameLiveIdentity(current, start) ? "live" : "gone";
-    } catch (error) {
-      return hasExited(error) ? "gone" : "unknown";
+      let current: LinuxProcess | undefined;
+      try {
+        current = await this.inspection.readIdentity(pid);
+        if (current === undefined) return "unknown";
+      } catch (error) {
+        if (!hasExited(error)) return "unknown";
+      }
+      if (current !== undefined) {
+        if (start !== undefined && sameLiveIdentity(current, start)) return "live";
+        if (start !== undefined && current.start !== start && current.pgrp === pid) return "gone";
+      }
+      // ESRCH from signal zero proves the original group is gone. A
+      // missing/reused leader alone does not prove its group is empty.
+      const exists = this.operations.groupExists;
+      if (exists !== undefined) {
+        if (!exists(pid)) return "gone";
+        return "unknown";
+      }
+      // Injected inspection ports can prove a synthetic group empty.
+      const table = await this.inspection.table();
+      return [...table.values()].some((item) => item.pgrp === pid && stillRunning(item))
+        ? "live"
+        : "gone";
+    } catch {
+      return "unknown";
     }
+  }
+
+  private requireNoStartFence(worktree: string) {
+    if (this.fencedWorkspaces.has(workspaceKey(worktree)))
+      throw new RunnerError(
+        "conflict",
+        "A previous command start could not be verified. Workspace operations require operator reconciliation.",
+      );
+  }
+
+  async requireReconciledWorkspace(worktree: string) {
+    if (!this.restored) await this.ready;
+    this.requireNoStartFence(worktree);
+  }
+
+  beginCommand(session: string, worktree: string, generation: string | null) {
+    this.requireNoStartFence(worktree);
+    return this.journal?.begin(session, workspaceKey(worktree), generation, (pid, start) =>
+      this.observeGroup(pid, start),
+    );
+  }
+
+  async cancelCommandStart(intent: string | undefined) {
+    await this.journal?.cancelIntent(intent);
   }
 
   static durable(root: string) {
@@ -588,6 +640,7 @@ export class ProcessTracker {
   }
 
   requireWorkspaceAdmission(worktree: string): void {
+    this.requireNoStartFence(worktree);
     if (this.workspaceAdmissions.get(workspaceKey(worktree))?.closed) {
       throw new RunnerError("conflict", "The workspace is stopping its commands.");
     }
@@ -599,6 +652,7 @@ export class ProcessTracker {
     const admission = this.admissions.get(sessionId) ?? newAdmission();
     this.admissions.set(sessionId, admission);
     const owner = worktree ?? this.workspaceOwners.get(sessionId);
+    if (owner !== undefined) this.requireNoStartFence(owner);
     const workspace = owner === undefined ? undefined : this.workspaceAdmission(owner);
     const check = () => {
       if (workspace?.closed) {
@@ -636,7 +690,7 @@ export class ProcessTracker {
     this.workspaceOwners.set(sessionId, workspace);
   }
 
-  track(sessionId: string, pgid: number, generation: string | null = null) {
+  track(sessionId: string, pgid: number, generation: string | null = null, intent?: string) {
     checkSessionId(sessionId);
     if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) {
       throw new RunnerError("invalid_input", "The session process group is invalid.");
@@ -657,20 +711,36 @@ export class ProcessTracker {
     const owner = this.workspaceOwners.get(sessionId);
     const journal = this.journal;
     if (journal === undefined || owner === undefined) return undefined;
-    if (unknown) return { saved: Promise.reject(verificationError()), closed: async () => {} };
-    if (start === undefined) return undefined; // Confirmed quick exit.
+    const observe = (pid: number, ticks: string) => this.observeGroup(pid, ticks);
+    if (unknown || start === undefined) {
+      return {
+        saved: (async () => {
+          if (unknown || (await this.observeGroup(pgid)) !== "gone") throw verificationError();
+          await journal.cancelIntent(intent);
+        })(),
+        closed: async () => {
+          if ((await this.observeGroup(pgid)) === "gone") await journal.cancelIntent(intent);
+        },
+      };
+    }
     const identity = { pid: pgid, start };
+    const saved = journal.record(sessionId, owner, pgid, start, generation, observe, intent);
     return {
-      saved: journal.record(sessionId, owner, pgid, start, generation, (pid, ticks) =>
-        this.observe(pid, ticks),
-      ),
-      // A registered child's close does not erase live group tracking.
-      closed: () => journal.remove(sessionId, identity),
+      saved,
+      closed: async () => {
+        try {
+          await saved;
+          await journal.remove(sessionId, identity, observe);
+        } catch (error) {
+          if ((await observe(pgid, identity.start)) === "gone") await journal.cancelIntent(intent);
+          throw error;
+        }
+      },
     };
   }
 
   private async forgetTracked(sessionId: string) {
-    await this.journal?.remove(sessionId);
+    await this.journal?.remove(sessionId, undefined, (pid, start) => this.observeGroup(pid, start));
     for (const pid of this.tracked.get(sessionId)?.keys() ?? []) this.recovered.delete(pid);
     this.tracked.delete(sessionId);
   }
@@ -683,6 +753,7 @@ export class ProcessTracker {
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
     if (!this.restored) await this.ready;
+    this.requireNoStartFence(worktree);
     const workspace = workspaceKey(worktree);
     const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {
@@ -737,6 +808,17 @@ export class ProcessTracker {
       if ([...groups.keys()].some((group) => groupExists(group))) throw conflict();
     } catch {
       throw conflict();
+    }
+    if (this.journal !== undefined) {
+      for (const [session, tracked] of this.tracked) {
+        if (this.workspaceOwners.get(session) !== workspace) continue;
+        for (const [pid, start] of tracked) {
+          if (start === undefined) continue;
+          await this.journal.remove(session, { pid, start }, (group, ticks) =>
+            this.observeGroup(group, ticks),
+          );
+        }
+      }
     }
   }
 
@@ -829,6 +911,18 @@ export class ProcessTracker {
       workspaceWide || sessionCleanup !== undefined
         ? await this.inspection.table()
         : await processTable();
+    if (!workspaceWide && sessionCleanup === undefined) {
+      for (const [pid, start] of tracked) {
+        if (
+          start === undefined ||
+          this.recovered.get(pid) !== start ||
+          table.get(pid)?.start === start
+        )
+          continue;
+        const current = await this.recheckSessionIdentity(pid, start);
+        if (current !== undefined) table.set(pid, current);
+      }
+    }
     const protect = protectedPids(table);
     if (workspaceWide) {
       // An absent worktree still has a known path and may have live deleted cwds.
@@ -929,7 +1023,7 @@ export class ProcessTracker {
       }
       // Do not select a different process that reused this PID during the scan.
       const current =
-        sessionCleanup === undefined
+        sessionCleanup === undefined && this.recovered.get(item.pid) !== item.start
           ? currentStat(item.pid)
           : await this.recheckSessionIdentity(item.pid, item.start);
       if (current?.start !== item.start || !stillRunning(current)) continue;
@@ -1115,7 +1209,11 @@ export class ProcessTracker {
       const knownHere = restoredHere || confirmed.get(item.pid) === item.start;
       const foreign = foreignGroups.get(item.pgrp) ?? this.isForeignGroup(workspace, item.pgrp);
       foreignGroups.set(item.pgrp, foreign);
-      if (foreign && (recordedGroup || knownHere)) throw foreignWorkspaceGroup();
+      if (foreign && (recordedGroup || knownHere)) {
+        if (knownHere && (await this.recheckSessionIdentity(item.pid, item.start)) === undefined)
+          continue;
+        throw foreignWorkspaceGroup();
+      }
 
       let matchedCwd = false;
       let uidFallback = false;
@@ -1203,7 +1301,10 @@ export class ProcessTracker {
         // tracked ancestry. A recorded group can justify marker verification;
         // ancestry-only candidates are reported, not inspected or signaled.
         if (observed && !matchedCwd && !recordedGroup) {
-          if (knownHere) throw verificationError();
+          if (knownHere) {
+            if ((await this.recheckSessionIdentity(item.pid, item.start)) === undefined) continue;
+            throw verificationError();
+          }
           if (pending) {
             if (observed.identity === undefined && observed.outsideByPath !== true)
               throw verificationError();
@@ -1281,6 +1382,7 @@ export class ProcessTracker {
 
   async alive(sessionId: string, worktree: string): Promise<number[]> {
     if (!this.restored) await this.ready;
+    this.requireNoStartFence(worktree);
     return (await this.find(sessionId, worktree)).pids;
   }
 
@@ -1290,6 +1392,7 @@ export class ProcessTracker {
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
     if (!this.restored) await this.ready;
+    this.requireNoStartFence(worktree);
     checkSessionId(sessionId);
     const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
@@ -1334,6 +1437,7 @@ export class ProcessTracker {
   async stopWorkspace(worktree: string): Promise<{ skippedOutsideWorkspace: number }> {
     if (process.platform !== "linux") throw unsupportedWorkspace();
     if (!this.restored) await this.ready;
+    this.requireNoStartFence(worktree);
     const workspace = workspaceKey(worktree);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;

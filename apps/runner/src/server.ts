@@ -247,6 +247,8 @@ export function createRunnerHandler({
     }
     const perform = async (checkTime?: () => number) => {
       checkTime?.();
+      await tracker.requireReconciledWorkspace(workspaces.worktreePath(issueId));
+      checkTime?.();
       const work = await workspaces.requireWorktree(issueId, "The workspace is not prepared.");
       checkTime?.();
       switch (tool) {
@@ -348,13 +350,17 @@ export function createRunnerHandler({
       case "/v1/repos/ensure": {
         const format = data.objectFormat;
         if (format !== "sha1" && format !== "sha256") return invalid();
-        return queue(issueId, async () => ({ path: await workspaces.ensureRepo(issueId, format) }));
+        return queue(issueId, async () => {
+          await tracker.requireReconciledWorkspace(work);
+          return { path: await workspaces.ensureRepo(issueId, format) };
+        });
       }
       case GUARDED_PREPARE: {
         const branch = requiredString(data.branch);
         const start = requiredString(data.start);
         const session = sessionId(data.sessionId);
-        return queue(issueId, () => {
+        return queue(issueId, async () => {
+          await tracker.requireReconciledWorkspace(work);
           tracker.requireWorkspaceAdmission(work);
           return workspaces.prepareBranch({ issueId, sessionId: session, branch, start });
         });
@@ -362,10 +368,14 @@ export function createRunnerHandler({
       case "/v1/workspaces/status":
         return queue(issueId, () => workspaces.statusWithGeneration(issueId));
       case "/v1/workspaces/discard":
-        return queue(issueId, async () => ({ paths: await workspaces.discardChanges(issueId) }));
+        return queue(issueId, async () => {
+          await tracker.requireReconciledWorkspace(work);
+          return { paths: await workspaces.discardChanges(issueId) };
+        });
       case "/v1/workspaces/reset": {
         const sha = requiredString(data.sha);
         return queue(issueId, async () => {
+          await tracker.requireReconciledWorkspace(work);
           await workspaces.resetBranch(issueId, sha);
           return {};
         });
