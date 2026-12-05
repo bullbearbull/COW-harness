@@ -232,10 +232,24 @@ describe("credential origin binding", () => {
     };
     const catalog = () => modelCatalog({ test: config }, { env, fetch });
     expect(catalog).toThrow(CredentialOriginError);
-    expect(catalog).toThrow(/entry for UNUSED_MODEL_KEY.*arrays of HTTP/);
+    expect(catalog).toThrow(/property #1.*arrays of HTTP/);
+    expect(catalog).not.toThrow(/UNUSED_MODEL_KEY/);
     expect(catalog).not.toThrow(new RegExp(TEST_KEY));
     expect(catalog).not.toThrow(/fixture.example.test/);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("omits an uppercase secret-shaped property name even though it matches variable grammar", () => {
+    const syntheticSecret = "SYNTHETIC_KEY_C0FFEE96837BA123";
+    const env = {
+      COW_PROVIDER_KEY_ORIGINS: JSON.stringify({
+        VALID_KEY: [],
+        [syntheticSecret]: false,
+      }),
+    };
+    const catalog = () => modelCatalog({}, { env });
+    expect(catalog).toThrow(/property #2 \(expected an array\)/);
+    expect(catalog).not.toThrow(new RegExp(syntheticSecret));
   });
 
   it("identifies malformed variable names by entry number rather than repeating them", () => {
