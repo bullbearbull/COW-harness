@@ -367,7 +367,7 @@ describe("durable routing", () => {
     { type: "session.stale", reason: "activity_stale" },
     { type: "session.run_limit", reason: "run_limit_exceeded" },
   ] as const)(
-    "uses the original $type only once when an owner-started issue is later linked",
+    "keeps an owner-started threadless $type journal-only even after a decision link and restart",
     async ({ type, reason }) => {
       const { engine, owner, project, quiet, start } = fixture();
       const { thread, notice } = unresponsiveScope(engine, project.id, true, owner.id);
@@ -390,30 +390,72 @@ describe("durable routing", () => {
       const restarted = start();
       const issue = restarted.board.getIssue(notice.payload.issueId);
       if (!issue) throw new Error("Missing fixture issue.");
-      const paused = vi.spyOn(restarted.scheduler, "enqueue").mockImplementation(() => {});
-      restarted.log.transaction(() => {
-        restarted.board.linkIssueDecisionThread(issue, thread, {
-          actor: { kind: "human", id: owner.id },
-          trust: "principal",
-          threadId: thread.id,
-        });
+      restarted.board.linkIssueDecisionThread(issue, thread, {
+        actor: { kind: "human", id: owner.id },
+        trust: "principal",
+        threadId: thread.id,
       });
-      expect(rows(restarted)).toMatchObject([
-        { agentId: thread.orchestratorId, triggerId: recorded.id, state: "queued", attempts: 0 },
-      ]);
-      paused.mockRestore();
+      await restarted.idle();
+      expect(restarted.board.getIssue(issue.id)?.threadId).toBe(thread.id);
+      expect(rows(restarted)).toEqual([]);
       await restarted.close();
       const next = start();
       await next.idle();
-      expect(rows(next)).toMatchObject([
-        { agentId: thread.orchestratorId, triggerId: recorded.id, state: "done", attempts: 1 },
-      ]);
-      expect(next.log.list({ types: [type], issueId: issue.id })).toHaveLength(1);
-      expect(quiet.prompts).toHaveLength(1);
-      expect(quiet.prompts[0]).toContain(reason);
-      expect(quiet.prompts[0]).not.toContain("fixture-hidden");
+      expect(rows(next)).toEqual([]);
+      expect(
+        next.log.list({ types: [type], issueId: issue.id }).map(({ line }) => line.id),
+      ).toEqual([recorded.id]);
+      expect(quiet.prompts).toEqual([]);
     },
   );
+
+  it.each([
+    { type: "session.stale", reason: "activity_stale" },
+    { type: "session.run_limit", reason: "run_limit_exceeded" },
+  ] as const)("wakes the linked thread once for owner-started $type", async ({ type, reason }) => {
+    const { engine, owner, project, quiet, start } = fixture();
+    const { thread, notice } = unresponsiveScope(engine, project.id, false, owner.id);
+    const input = {
+      ...notice,
+      type,
+      payload: { ...notice.payload, reason, directive: "fixture-hidden-directive" },
+    };
+    const stray = engine.log.append({ ...input, threadId: null });
+    const recorded = engine.log.append(input);
+    engine.log.append(input);
+    await engine.idle();
+    expect(rows(engine)).toMatchObject([
+      { agentId: thread.orchestratorId, triggerId: recorded.id, state: "done", attempts: 1 },
+    ]);
+    expect(engine.log.get(stray.id)).toBeDefined();
+    await engine.close();
+    const next = start();
+    await next.idle();
+    expect(rows(next)).toMatchObject([{ triggerId: recorded.id, state: "done", attempts: 1 }]);
+    expect(quiet.prompts).toHaveLength(1);
+    expect(quiet.prompts[0]).toContain(reason);
+    expect(quiet.prompts[0]).not.toContain("fixture-hidden");
+  });
+
+  it("blocks completion for the intended orchestrator's queued threadless wake", () => {
+    const { engine, owner, project } = fixture();
+    const { thread, notice } = unresponsiveScope(engine, project.id, true);
+    vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+    const recorded = engine.log.append({
+      ...notice,
+      type: "session.run_limit",
+      payload: { ...notice.payload, reason: "run_limit_exceeded" },
+    });
+    const meta = {
+      threadId: thread.id,
+      actor: { kind: "human", id: owner.id } as const,
+      trust: "principal" as const,
+    };
+    expect(engine.board.changeThreadLifecycle(thread.id, "complete", meta)).toMatchObject({
+      accepted: false,
+      blockers: [{ kind: "wake", id: recorded.id }],
+    });
+  });
 
   it("recovers one queued unresponsive wake and ignores repeat notices after restart", async () => {
     const { engine, project, start, quiet } = fixture();

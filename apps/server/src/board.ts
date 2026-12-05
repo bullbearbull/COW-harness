@@ -613,7 +613,10 @@ export class Board extends BoardData {
       .where(
         and(
           eq(t.event.projectId, thread.projectId),
-          eq(t.event.threadId, thread.id),
+          or(
+            eq(t.event.threadId, thread.id),
+            and(isNull(t.event.threadId), eq(t.agentWake.agentId, thread.orchestratorId)),
+          ),
           inArray(t.agentWake.state, ["queued", "running"]),
         ),
       )
