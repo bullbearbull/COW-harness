@@ -249,10 +249,15 @@ incompatible database readable.
    effects without operator confirmation. If preserved-work discards or pending
    replacement reviews need attention, restart only the upgraded API with
    `COW_PAUSE_WORKER_DISPATCH=1` set in its environment **before** starting it.
-   This holds existing reservations (including startup recovery) and rejects
-   new Worker calls while keeping the cleanup API available. Keep the existing
-   runner credential for scoped cleanup and set `COW_WORKER_WRITES=0` to deny
-   new write Worker starts. The write switch alone does not pause dispatch.
+   This blocks new dispatch while keeping the cleanup API available. Known
+   unsent Board dispatch reservations stay queued and can resume when dispatch
+   is enabled. A direct `worker_call` that reserved only its session and stopped
+   before sending is instead marked as an unstarted error during startup,
+   even while paused. Reissue that call after resuming only if non-delivery
+   is confirmed. Never automatically resend an ambiguous transmission. Keep
+   the existing runner credential for scoped cleanup and set
+   `COW_WORKER_WRITES=0` to deny new write Worker starts. The write switch alone
+   does not pause dispatch.
    Keep dispatch paused through cleanup. Using that upgraded API, retry or
    retire every outstanding discard and resolve pending replacement reviews
    so superseded approvals are withdrawn. Do not let an older finalizer process the affected workspace or
