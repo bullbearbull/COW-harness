@@ -248,7 +248,8 @@ const server = serve(
       console.error("The engine could not resume Worker dispatch recovery.");
     });
     void writeRunner.check().then((state) => {
-      if (state !== "disabled" && state !== "ready") console.warn(writeRunnerReason[state]);
+      if (state === "disabled" || state === "ready") console.log(writeRunnerReason[state]);
+      else console.warn(writeRunnerReason[state]);
     });
     void runnerHealth.check().then((runner) => {
       if (runner.status === "unavailable") {

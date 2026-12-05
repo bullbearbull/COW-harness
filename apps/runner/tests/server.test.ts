@@ -1980,8 +1980,8 @@ it.runIf(process.platform === "linux")(
   },
 );
 
-it("retries the exact orphaned preparation marker without removing a new workspace", async () => {
-  const { client, root, workspaces } = await setup();
+it("retries only the exact orphaned marker with independent termination evidence", async () => {
+  const { client, root, tracker, workspaces } = await setup();
   const first = await prepare({ client, root });
   const scope = { issueId, sessionId, generation: first.generation };
   const directory = path.dirname(workspaces.worktreePath(issueId));
@@ -1996,6 +1996,12 @@ it("retries the exact orphaned preparation marker without removing a new workspa
     error: { code: "conflict" },
   });
   expect(await readFile(marker)).toEqual(original);
+  const termination = vi.spyOn(tracker, "terminationState").mockResolvedValue("unknown");
+  await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
+    error: { code: "conflict" },
+  });
+  expect(await readFile(marker)).toEqual(original);
+  termination.mockResolvedValue("gone");
   await expect(client.cancelPreparation(scope)).resolves.toEqual({});
   await expect(client.preparationStatus(scope)).resolves.toEqual({ state: "absent" });
 

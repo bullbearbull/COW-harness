@@ -161,7 +161,6 @@ it.runIf(process.platform === "linux")(
       const issue = engine.board.createIssue(
         { projectId: project.id, title: "Write sample document", threadId: call.threadId },
         {
-          projectId: project.id,
           threadId: call.threadId,
           actor: call.agent,
           trust: "principal",

@@ -198,8 +198,7 @@ readable by an older server.
    attention, restart only the upgraded API with dispatch still paused.
    Set `COW_WORKER_WRITES=0` so queued write Workers cannot start; keep the
    already configured runner credential for scoped cleanup, and block new
-   Worker requests while the owner retries or
-   retire every outstanding discard there. Do not let an older finalizer
+   Worker requests while the owner retries or retires every outstanding discard there. Do not let an older finalizer
    process the affected workspace or ref. Stop the upgraded server again,
    then run this read-only gate using the **upgraded image**, before
    restoring the database or starting any older engine:
