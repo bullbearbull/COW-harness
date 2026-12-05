@@ -719,6 +719,7 @@ describe("decision answer outbox", () => {
       f.engine.database.sqlite.exec(`
         DROP INDEX event_decision_answer_marker;
         DROP TABLE model_turn_input;
+        DROP TABLE audit_installation;
         PRAGMA user_version = 11;
       `);
     }

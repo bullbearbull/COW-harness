@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { generateText, jsonSchema, tool } from "ai";
 import { describe, expect, it } from "vitest";
 import { ManualClock } from "../src/clock.js";
+import { migrate } from "../src/db/migrations.js";
 import { ModelConnector, type ModelRecord } from "../src/models/connector.js";
 import { turnInputSnapshot } from "../src/models/turn-input.js";
 import { coordinatorCall, scriptedModel, setup } from "./helpers.js";
@@ -75,6 +76,47 @@ describe("recorded model inputs", () => {
       input: Object.fromEntries(keys.map((key) => [key, "<SECRET>"])),
       messages: ["<SECRET>\r\nAllowed line", "<SECRET>"],
     });
+  });
+
+  it("preserves numeric token limit configuration without exempting credentials", () => {
+    const snapshot = turnInputSnapshot(
+      {
+        maxOutputTokens: 512,
+        "MAX-tokens": 1024,
+        maxCompletionTokens: "fake-secret",
+        "api KEY": "synthetic",
+        accessToken: 1234,
+        apiKey: "tiny",
+        "access-token": "tiny",
+      },
+      identity,
+    );
+    const captured = JSON.parse(snapshot.json);
+    expect(captured.maxOutputTokens).toBe(512);
+    expect(captured["MAX-tokens"]).toBe(1024);
+    expect(captured.maxCompletionTokens).toBe("<SECRET>");
+    expect(captured["api KEY"]).toBe("<SECRET>");
+    expect(captured.accessToken).toBeUndefined();
+    expect(captured.apiKey).toBeUndefined();
+    expect(captured["access-token"]).toBeUndefined();
+  });
+
+  it("adds snapshots in v15 without replacing an existing v14 audit installation", () => {
+    const s = setup();
+    try {
+      const { sqlite } = s.engine.database;
+      const auditKey = () =>
+        sqlite.prepare("SELECT key FROM audit_installation WHERE singleton = 1").pluck().get();
+      const before = auditKey();
+      expect(before).toBeInstanceOf(Buffer);
+      sqlite.exec("DROP TABLE model_turn_input; PRAGMA user_version = 14;");
+      migrate(sqlite);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(15);
+      expect(sqlite.prepare("SELECT sha, json FROM model_turn_input").all()).toEqual([]);
+      expect(auditKey()).toEqual(before);
+    } finally {
+      s.engine.close();
+    }
   });
 
   it("records no orphan on save failure, warns, and leaves the model call intact", async () => {

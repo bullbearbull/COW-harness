@@ -6,6 +6,13 @@ const OMITTED_METADATA =
   /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
 const SENSITIVE_KEY =
   /token|auth|secret|password|passwd|cookie|session|credential|apikey|accesskey|privatekey|bearer/i;
+// Only these exact configuration names are exempt, and only for numeric values.
+const TOKEN_LIMIT_KEYS = new Set([
+  "maxcompletiontokens",
+  "maxinputtokens",
+  "maxoutputtokens",
+  "maxtokens",
+]);
 // Preserve the established handling for quoted cookies (including JSON
 // fields), but remove an unquoted cookie header through the end of its line.
 const COOKIE_HEADER =
@@ -65,11 +72,11 @@ function redact(value: unknown, mask: (text: string) => string, stack: Set<objec
       const sanitized = redactText(key);
       let unique = sanitized;
       for (let ordinal = 2; result.has(unique); ordinal++) unique = `${sanitized}~${ordinal}`;
-      const sensitive = SENSITIVE_KEY.test(key.replace(/[^a-z0-9]/gi, ""));
-      result.set(
-        unique,
-        sensitive ? "<SECRET>" : redact((value as Record<string, unknown>)[key], mask, stack),
-      );
+      const field = (value as Record<string, unknown>)[key];
+      const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const numericLimit = TOKEN_LIMIT_KEYS.has(normalized) && typeof field === "number";
+      const sensitive = SENSITIVE_KEY.test(normalized) && !numericLimit;
+      result.set(unique, sensitive ? "<SECRET>" : redact(field, mask, stack));
     }
     return Object.fromEntries(result);
   } finally {

@@ -52,17 +52,6 @@ export async function hostCall<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-export function maskValue(value: string): string;
-export function maskValue(value: unknown): unknown;
-export function maskValue(value: unknown): unknown {
-  if (typeof value === "string") return redactSecrets(value).text;
-  if (Array.isArray(value)) return value.map(maskValue);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, value]) => [key, maskValue(value)]));
-  }
-  return value;
-}
-
 export function effectKey(scope: string, ...parts: string[]): string {
   return `${scope}:${createHash("sha256").update(canonicalJson(parts)).digest("hex")}`;
 }

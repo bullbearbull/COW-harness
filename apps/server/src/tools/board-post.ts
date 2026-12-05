@@ -4,6 +4,7 @@ import { mentionedActors } from "../board/mentions.js";
 import type { ChangeMeta, IssueRow, ProjectRow } from "../board.js";
 import { boardDispatchOutcome, finalizedPostResult, runPostDispatches } from "./board-dispatch.js";
 import { ToolFailure } from "./errors.js";
+import { maskValue } from "./redact.js";
 import { canonicalJson } from "./runner.js";
 import {
   type DispatchOutcome,
@@ -86,7 +87,8 @@ export async function runBoardPost<T extends Record<string, unknown>>(
       const saved = board.findIdempotent(actorId, scope, key)?.result;
       if (saved !== undefined && !Object.hasOwn(saved, "boardPostId")) return saved as T;
     }
-    const final = finalizedPostResult(deps, rows, provisional, key !== undefined);
+    const result = finalizedPostResult(deps, rows, provisional, key !== undefined);
+    const final = key === undefined ? result : (maskValue(result) as T);
     if (key !== undefined && rows.every((row) => row.phase === "settled")) {
       board.finalizeBoardPostReceipt(postId, () => final);
     }
