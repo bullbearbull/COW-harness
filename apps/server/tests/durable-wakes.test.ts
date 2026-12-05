@@ -9,6 +9,7 @@ import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { agentWake } from "../src/db/schema.js";
 import { Engine } from "../src/engine.js";
+import { recordWorkerWatchdog } from "../src/workers/watchdog.js";
 import { counterRandom, FakeRepo, scriptedModel, setup, testRole } from "./helpers.js";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -63,7 +64,7 @@ function fixture(maxAgentChain?: number) {
 
 const rows = (engine: Engine) => engine.database.db.select().from(agentWake).all();
 
-function unresponsiveScope(engine: Engine, projectId: string) {
+function unresponsiveScope(engine: Engine, projectId: string, unthreaded = false) {
   const { board } = engine;
   const orchestrator = board.createActor({
     kind: "orchestrator",
@@ -80,12 +81,12 @@ function unresponsiveScope(engine: Engine, projectId: string) {
   const meta = {
     actor: { kind: "orchestrator", id: orchestrator.id } as const,
     trust: "relay" as const,
-    threadId: thread.id,
+    threadId: unthreaded ? null : thread.id,
   };
   const issue = board.createIssue(
     {
       projectId,
-      threadId: thread.id,
+      threadId: unthreaded ? null : thread.id,
       title: "Fixture issue",
       description: "Fixture description",
       statusId: "in_progress",
@@ -112,7 +113,7 @@ function unresponsiveScope(engine: Engine, projectId: string) {
   );
   const notice = {
     projectId,
-    threadId: thread.id,
+    threadId: unthreaded ? null : thread.id,
     actor: { kind: "worker", id: worker.id } as const,
     trust: "relay" as const,
     type: "session.unresponsive",
@@ -283,6 +284,28 @@ describe("durable routing", () => {
       expect(quiet.prompts).toHaveLength(1);
     },
   );
+
+  it("does not repeat a Worker watchdog reason when the issue acquires a thread", () => {
+    const { engine, project } = fixture();
+    const { thread, notice } = unresponsiveScope(engine, project.id, true);
+    const { sessionId, issueId } = notice.payload;
+    const row = engine.board.getSession(sessionId);
+    const issue = engine.board.getIssue(issueId);
+    if (!row || !issue) throw new Error("Missing fixture scope.");
+    recordWorkerWatchdog(engine.log, row, issue, "session.stale");
+    engine.board.linkIssueDecisionThread(issue, thread, {
+      actor: { kind: "system", id: engine.system.id },
+      trust: "relay",
+      threadId: thread.id,
+    });
+    const linked = engine.board.getIssue(issueId);
+    if (!linked) throw new Error("Missing linked fixture issue.");
+    expect(linked.threadId).toBe(thread.id);
+    recordWorkerWatchdog(engine.log, row, linked, "session.stale");
+    const notices = engine.log.list({ types: ["session.stale"], sessionId, issueId });
+    expect(notices.map(({ line }) => line.thread)).toEqual([null]);
+    expect(rows(engine)).toEqual([]);
+  });
 
   it("recovers one queued unresponsive wake and ignores repeat notices after restart", async () => {
     const { engine, project, start, quiet } = fixture();

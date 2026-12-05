@@ -917,6 +917,30 @@ describe("BuiltinWorkers", () => {
     expect(f.activities().filter((activity) => activity.type === "response")).toHaveLength(0);
   });
 
+  it.each([true, false])(
+    "keeps cancellation while recording a limit only if it expired first (%s)",
+    async (deadlineFirst) => {
+      vi.useFakeTimers();
+      const blocked = gate();
+      const model = deferredModel(blocked.waiting);
+      const f = fixture(model, {
+        spec: { limits: { ...testRole("worker").limits, maxRunMinutes: 1 } },
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(model.doGenerateCalls).toHaveLength(1);
+      // Advance only the clock, so cancellation reaches the engine before
+      // the deadline timer callback has had a chance to run.
+      f.clock.advance(deadlineFirst ? 60_000 : 59_999);
+      await f.workers.cancel(f.row.id, "Synthetic cancellation.");
+      expect(f.state()).toBe("canceled");
+      expect(f.matching("session.run_limit")).toHaveLength(deadlineFirst ? 1 : 0);
+      blocked.open();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.matching("session.run_limit")).toHaveLength(deadlineFirst ? 1 : 0);
+    },
+  );
+
   it("injects a prompt into the next model request exactly once and rejects prompts after completion", async () => {
     const { model, prompts } = scriptedModel([
       { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
@@ -1350,6 +1374,54 @@ describe("BuiltinWorkers", () => {
     blocker.open();
     await vi.advanceTimersByTimeAsync(0);
     expect(f.state()).toBe("complete");
+  });
+
+  it("records one unresponsive notice across the original run and a slow correction", async () => {
+    vi.useFakeTimers();
+    const first = gate();
+    const second = gate();
+    const scripted = scriptedModel([{ text: DONE }, { text: DONE }]).model;
+    let requests = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        await (++requests === 1 ? first.waiting : second.waiting);
+        return scripted.doGenerate(options);
+      },
+    });
+    const f = fixture(model, {
+      firstActivityMs: 10_000,
+      spec: { limits: { ...testRole("worker").limits, maxRunMinutes: 1 } },
+      finalizer: {
+        finalize: async (_id, _outcome, control) => {
+          if (!control?.repair) throw new Error("Expected a fixture correction.");
+          await expect(control.repair("Synthetic correction.")).rejects.toMatchObject({
+            error: { code: "timeout" },
+          });
+          return { branch: WRITER_BRANCH, headSha: "e".repeat(40), filesChanged: ["checked.txt"] };
+        },
+      },
+    });
+    await f.start();
+    f.clock.advance(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests).toBe(1);
+    expect(f.matching("session.unresponsive")).toHaveLength(1);
+    first.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toBe(2);
+    f.clock.advance(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(f.matching("session.unresponsive")).toHaveLength(1);
+    f.clock.advance(40_000);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(f.state()).toBe("complete");
+    expect(f.matching("session.run_limit").map(({ payload }) => payload)).toEqual([
+      { sessionId: f.row.id, issueId: f.issue.id, reason: "run_limit_exceeded" },
+    ]);
+    second.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.matching("session.unresponsive")).toHaveLength(1);
+    expect(f.matching("session.run_limit")).toHaveLength(1);
   });
 
   it("isolates a timer audit failure and still completes the Worker", async () => {
@@ -1954,6 +2026,7 @@ describe("BuiltinWorkers", () => {
     await f.start();
     await f.until("complete");
     expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.matching("session.run_limit")).toHaveLength(1);
     expect(f.activities().at(-1)).toMatchObject({
       type: "response",
       body: { headSha: "e".repeat(40) },

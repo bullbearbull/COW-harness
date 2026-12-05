@@ -7,7 +7,6 @@ function recorded(log: EventLog, session: SessionRow, issue: IssueRow, type: Wor
   return (
     log.list({
       projectId: issue.projectId,
-      ...(issue.threadId === null ? {} : { threadId: issue.threadId }),
       types: [type],
       sessionId: session.id,
       issueId: issue.id,
