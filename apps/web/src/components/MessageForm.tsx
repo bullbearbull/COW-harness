@@ -6,13 +6,20 @@ interface Props {
   onSend: (text: string, submissionKey: string) => Promise<unknown>;
   useSubmissionKey?: boolean;
   disabled?: boolean;
+  allowUnconfirmedRetry?: boolean;
 }
 
 export function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : "The request could not be completed.";
 }
 
-export function MessageForm({ label, onSend, useSubmissionKey = false, disabled = false }: Props) {
+export function MessageForm({
+  label,
+  onSend,
+  useSubmissionKey = false,
+  disabled = false,
+  allowUnconfirmedRetry = false,
+}: Props) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -20,9 +27,16 @@ export function MessageForm({ label, onSend, useSubmissionKey = false, disabled 
   const active = useRef(false);
   const attempt = useRef<{ text: string; key: string } | undefined>(undefined);
 
+  const retryAvailable = allowUnconfirmedRetry && useSubmissionKey && outcomeUnknown;
+
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (disabled || active.current || !text.trim()) return;
+    if (
+      active.current ||
+      !text.trim() ||
+      (disabled && !(retryAvailable && attempt.current?.text === text))
+    )
+      return;
     active.current = true;
     setSending(true);
     setError("");
@@ -70,7 +84,7 @@ export function MessageForm({ label, onSend, useSubmissionKey = false, disabled 
           }}
         />
       </label>
-      <button type="submit" disabled={disabled || sending || !text.trim()}>
+      <button type="submit" disabled={sending || !text.trim() || (disabled && !retryAvailable)}>
         {outcomeUnknown ? "Send again" : "Send"}
       </button>
       {outcomeUnknown && (
