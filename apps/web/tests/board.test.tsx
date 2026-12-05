@@ -11,9 +11,11 @@ import type {
   BoardSession,
   BoardTeam,
 } from "../src/api/board";
+import { ApiClient } from "../src/api/client";
 import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
+import { ReviewDiff } from "../src/components/ReviewDiff";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
 const issue: BoardIssue = {
@@ -157,6 +159,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     truncated: true,
   };
   const lineComments: DiffLineComment[] = [];
+  let hostMergeObserved = false;
   let linePageSize = Infinity;
   let reviewUnavailable = false;
   const submittedLineComments: unknown[] = [];
@@ -396,15 +399,16 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       const start = Math.max(0, end - linePageSize);
       const page = lineComments.slice(start, end);
       return Response.json({
-        liveReview: reviewUnavailable ? "unavailable" : "available",
-        baseSha: reviewUnavailable ? null : review.baseSha,
-        headSha: reviewUnavailable ? null : review.currentHeadSha,
+        liveReview: before !== null ? "skipped" : reviewUnavailable ? "unavailable" : "available",
+        baseSha: before !== null || reviewUnavailable ? null : review.baseSha,
+        headSha: before !== null || reviewUnavailable ? null : review.currentHeadSha,
         nextCursor: start > 0 ? page[0]?.id : null,
         comments: page.map((comment) => ({
           ...comment,
-          previousRevision: reviewUnavailable
-            ? null
-            : comment.baseSha !== review.baseSha || comment.headSha !== review.currentHeadSha,
+          previousRevision:
+            before !== null || reviewUnavailable
+              ? null
+              : comment.baseSha !== review.baseSha || comment.headSha !== review.currentHeadSha,
         })),
       });
     }
@@ -425,12 +429,28 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       decision = {
         ...decision,
         canRecordMergeHostOutcome: false,
+        canRecheckMergeHostOutcome: hostOutcome === "not_merged",
         status: "withdrawn",
         execution: { ok: false, detail: { reason: "merge_host_outcome_recorded", hostOutcome } },
       };
       review = { ...review, reconciliationRequired: false, mergeable: false };
       if (failOutcomeReply) throw new TypeError("Response lost.");
       return Response.json({ hostOutcome });
+    }
+    if (path === `/api/decisions/${CARD}/host-outcome/recheck` && init?.method === "POST") {
+      if (!decision.canRecheckMergeHostOutcome) return new Response(null, { status: 403 });
+      if (!hostMergeObserved) return Response.json({ hostOutcome: "not_merged", corrected: false });
+      decision = {
+        ...decision,
+        status: "answered",
+        executedAt: TS,
+        canRecheckMergeHostOutcome: false,
+        execution: {
+          ok: true,
+          detail: { reason: "merge_host_outcome_corrected", hostOutcome: "merged" },
+        },
+      };
+      return Response.json({ hostOutcome: "merged", corrected: true });
     }
     if (path === `/api/decisions/${CARD}/answer` && init?.method === "POST") {
       if (holdAnswer !== undefined) await holdAnswer;
@@ -545,6 +565,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     },
     markReviewUnavailable() {
       reviewUnavailable = true;
+    },
+    confirmLateHostMerge() {
+      hostMergeObserved = true;
     },
     externalLineComment(body: string) {
       lineComments.push({
@@ -1220,6 +1243,43 @@ describe("merge review from an issue", () => {
     return { user, panel };
   }
 
+  it("reloads review comments for the first and next concrete revision but not undefined to undefined", async () => {
+    const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token: "fixture" });
+    const comments = vi.spyOn(api, "getMergeLineComments").mockResolvedValue({
+      liveReview: "unavailable",
+      headSha: null,
+      baseSha: null,
+      nextCursor: null,
+      comments: [],
+    });
+    const initial = { api, decisionId: CARD, revision: 0, stale: false };
+    const { rerender } = render(<ReviewDiff {...initial} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      rerender(<ReviewDiff {...initial} />);
+    });
+    expect(comments).toHaveBeenCalledTimes(1);
+
+    const review: MergeReview = {
+      decisionId: CARD,
+      pinnedHeadSha: approvedHead,
+      currentHeadSha: approvedHead,
+      baseSha: baseHead,
+      headChanged: false,
+      mergeable: null,
+      checks: [],
+      files: [],
+      truncated: false,
+    };
+    rerender(<ReviewDiff {...initial} review={review} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(2));
+    rerender(<ReviewDiff {...initial} review={{ ...review, currentHeadSha: "f".repeat(40) }} />);
+    await waitFor(() => expect(comments).toHaveBeenCalledTimes(3));
+    expect(comments.mock.calls.every(([id, before]) => id === CARD && before === undefined)).toBe(
+      true,
+    );
+  });
+
   it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {
     const server = fakeBoardServer();
     server.updateReview({
@@ -1309,6 +1369,82 @@ describe("merge review from an issue", () => {
         .map((row) => row.textContent),
     ).toEqual(["Old one", "Old two", "First one", "First two", "Newest note"]);
     expect(within(panel).queryByText("Unloaded note")).toBeNull();
+  });
+
+  it("reopens exhausted pagination at a disjoint first page and fills the gap without duplicates", async () => {
+    const server = fakeBoardServer();
+    server.pageLineComments(2);
+    server.updateReview({
+      files: [
+        {
+          path: "notes.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+          patchTruncated: false,
+        },
+      ],
+    });
+    server.externalLineComment("Oldest already loaded");
+    server.externalLineComment("Already loaded one");
+    server.externalLineComment("Already loaded two");
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByText(/notes.txt/));
+    await within(panel).findByText("Already loaded one");
+    await user.click(within(panel).getByRole("button", { name: "Load older comments" }));
+    await within(panel).findByText("Oldest already loaded");
+    expect(within(panel).queryByRole("button", { name: "Load older comments" })).toBeNull();
+    await act(async () => {
+      for (const note of ["Gap note", "New one", "New two"]) server.externalLineComment(note);
+      server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+    });
+    await within(panel).findByText("New two");
+    expect(within(panel).queryByText("Gap note")).toBeNull();
+    await user.click(await within(panel).findByRole("button", { name: "Load older comments" }));
+    await within(panel).findByText("Gap note");
+    const rows = within(
+      within(panel).getByRole("list", { name: "Comments on new line 21" }),
+    ).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      "Oldest already loaded",
+      "Already loaded one",
+      "Already loaded two",
+      "Gap note",
+      "New one",
+      "New two",
+    ]);
+  });
+
+  it("classifies a skipped older page against the first page's revision", async () => {
+    const server = fakeBoardServer();
+    server.pageLineComments(1);
+    server.externalLineComment("Old revision note");
+    server.updateReview({
+      currentHeadSha: "c".repeat(40),
+      headChanged: true,
+      mergeable: false,
+      files: [
+        {
+          path: "notes.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+          patchTruncated: false,
+        },
+      ],
+    });
+    server.externalLineComment("Present revision note");
+    const { user, panel } = await openReview(server);
+    await user.click(within(panel).getByText(/notes.txt/));
+    await within(panel).findByText("Present revision note");
+    await user.click(within(panel).getByRole("button", { name: "Load older comments" }));
+    const older = await within(panel).findByRole("region", {
+      name: "Comments on previous revisions",
+    });
+    expect(within(older).getByText("Old revision note")).toBeTruthy();
+    expect(within(older).queryByText("Present revision note")).toBeNull();
   });
 
   it("shows archived line comments even if the initial live review fails", async () => {
@@ -1570,6 +1706,23 @@ describe("merge review from an issue", () => {
       expect(within(panel).queryByRole("button", { name: /Host checked:/ })).toBeNull();
     },
   );
+
+  it("shows no change or verified correction from host recheck without resending an approval", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server, true);
+    await user.click(button(panel, "Host checked: not merged"));
+    const recheck = await within(panel).findByRole("button", { name: "Recheck host outcome" });
+    await user.click(recheck);
+    expect(await within(panel).findByText(/The record is unchanged/)).toBeTruthy();
+    server.confirmLateHostMerge();
+    await user.click(recheck);
+    expect(
+      await within(panel).findByText(/Host confirmed the approved revision was merged/),
+    ).toBeTruthy();
+    expect(within(panel).queryByRole("button", { name: "Recheck host outcome" })).toBeNull();
+    expect(button(panel, "Merge").disabled).toBe(true);
+    expect(answerRequests(server)).toHaveLength(0);
+  });
 
   it("closes only the panel and sends the nonexecuting choice for Wait", async () => {
     const server = fakeBoardServer();

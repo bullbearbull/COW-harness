@@ -656,9 +656,64 @@ describe("revision-pinned diff line comments", () => {
       expect((await s.get(s.commentsPath.replace(s.decisionId, "missing"))).status).toBe(404);
       expect(s.diff.mock.calls.length).toBe(hostCalls);
       s.diff.mockRejectedValueOnce(new ToolFailure("forbidden", "Review host access was denied."));
-      expect((await s.get(s.commentsPath)).status).toBe(403);
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        liveReview: "unavailable",
+      });
       s.diff.mockRejectedValueOnce(new ToolFailure("not_found", "Review was not found."));
-      expect((await s.get(s.commentsPath)).status).toBe(404);
+      const archived = await s.get(s.commentsPath);
+      expect(archived.status).toBe(200);
+      expect(await archived.json()).toMatchObject({
+        liveReview: "unavailable",
+        comments: [{ previousRevision: null }],
+      });
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("reads saved comments after switching repositories on a completed thread", async () => {
+    const s = await lineFixture();
+    try {
+      const { comment } = await (await s.post()).json();
+      await s.engine.idle();
+      await s.closeCard();
+      expect((await s.lifecycle("complete")).status).toBe(200);
+      s.engine.board.setProjectRepository(s.projectId, {
+        repo: "acme/replacement",
+        baseBranch: "main",
+        baseHead: base,
+      });
+      const hostCalls = s.diff.mock.calls.length;
+      const archived = await s.get(s.commentsPath);
+      expect(archived.status).toBe(200);
+      expect(await archived.json()).toMatchObject({
+        liveReview: "unavailable",
+        comments: [{ ...comment, previousRevision: null }],
+      });
+      expect(s.diff).toHaveBeenCalledTimes(hostCalls);
+    } finally {
+      await s.engine.close();
+    }
+  });
+
+  it("does not read the live host for an older review comment page", async () => {
+    const s = await lineFixture();
+    try {
+      const { comment } = await (await s.post({ body: "Original fixture" })).json();
+      const { comment: anchor } = await (await s.post({ body: "Cursor fixture" })).json();
+      const reads = s.diff.mock.calls.length;
+      const review = vi.spyOn(s.engine, "mergeReview");
+      const response = await s.get(`${s.commentsPath}?before=${anchor.id}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        liveReview: "skipped",
+        baseSha: null,
+        headSha: null,
+        nextCursor: null,
+        comments: [{ ...comment, previousRevision: null }],
+      });
+      expect(review).not.toHaveBeenCalled();
+      expect(s.diff).toHaveBeenCalledTimes(reads);
     } finally {
       await s.engine.close();
     }

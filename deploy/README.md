@@ -40,6 +40,22 @@ that token inaccessible to scripts running on the same origin. An in-memory
 token would avoid persistence at the cost of entering it again after reload;
 that option is not implemented. Disconnect to clear the saved connection.
 
+## Read-only MCP
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `COW_MCP` | Off | Set to `1` for the authenticated `POST /mcp` board read endpoint. |
+
+Use the same bearer token as the REST API. MCP supports only revision
+2026-07-28; legacy clients that use `initialize` are not supported.
+Clients that send an `Origin` header must be same-origin on the local HTTP
+listener. Native clients may omit `Origin`, but still need a bearer token.
+Keep the listener private and terminate TLS for remote access. The server
+rate-limits tool calls to 120 per authenticated person per process per minute;
+a `429` response includes `Retry-After`. This counter is separate from the
+MCP protocol: there are no sessions, and every request authenticates and
+validates its metadata independently.
+
 ## Subscription plan cautions
 
 Subscription presets are unavailable by default. A subscription or tool

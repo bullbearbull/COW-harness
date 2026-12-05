@@ -1663,6 +1663,7 @@ describe("board posts and Worker mentions", () => {
     ]);
     expect(gateway).toHaveBeenCalledWith(expect.any(String), "@worker follow-up", {
       requireRuntime: true,
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
     });
   });
 

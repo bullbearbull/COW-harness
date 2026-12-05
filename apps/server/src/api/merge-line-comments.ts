@@ -47,21 +47,18 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
     const personId = c.get("personId");
     scope(decisionId, personId);
     const before = parse(EventId.optional(), c.req.query("before"));
-    const review = await engine.mergeReview(decisionId, personId).catch((error: unknown) => {
-      if (
-        error instanceof ToolFailure &&
-        (error.error.code === "forbidden" || error.error.code === "not_found")
-      )
-        throw error;
-      // Store-backed discussion does not depend on the host diff being readable.
-      return null;
-    });
+    const review =
+      before === undefined
+        ? await engine.mergeReview(decisionId, personId).catch(() => null)
+        : null;
+    // Membership and the decision itself can change while the host is being read.
+    // Host errors are only converted after passing the independently checked scope.
     const thread = scope(decisionId, personId);
     const page = listDiffComments(engine.log, thread, decisionId, before);
     c.header("Cache-Control", "no-store");
     return c.json({
       ...page,
-      liveReview: review === null ? "unavailable" : "available",
+      liveReview: before !== undefined ? "skipped" : review === null ? "unavailable" : "available",
       baseSha: review?.baseSha ?? null,
       headSha: review?.currentHeadSha ?? null,
       comments: page.comments.map((comment) => ({

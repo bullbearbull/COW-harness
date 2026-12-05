@@ -296,6 +296,7 @@ describe("board HTTP API", () => {
         "issue.updated",
         "session.created",
         "activity.created",
+        "session.call_identity",
         "issue.updated",
       ],
       {
@@ -317,6 +318,16 @@ describe("board HTTP API", () => {
       statusId: "in_progress",
     });
     expect(issue).not.toHaveProperty("branchWorkerId");
+    const identity = s.engine.log.list({
+      projectId: s.projectId,
+      issueId: issue.id,
+      types: ["session.call_identity"],
+    })[0];
+    expect(identity?.line.payload).toEqual({
+      issueId: issue.id,
+      sessionId: expect.any(String),
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    });
     const path = `/issues/${issue.id}`;
     expect(await (await checked(s.request, path)).json()).toEqual({ issue });
     const patch = await written(s, path, "PATCH", 200, "issue.updated", {
@@ -765,6 +776,7 @@ describe("board HTTP API", () => {
     ]);
     expect(prompt).toHaveBeenCalledWith(session.id, "Use the updated issue body.", {
       requireRuntime: true,
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
     });
     expect(s.board.listSessions(issue.id)).toHaveLength(1);
 
@@ -879,8 +891,8 @@ describe("board HTTP API", () => {
     const repeated = await checked(s.request, path, "PATCH", 200, input);
     expect(await repeated.json()).not.toHaveProperty("dispatch");
     expect(prompt.mock.calls).toEqual([
-      [session.id, input.description, { requireRuntime: true }],
-      [session.id, input.description, { requireRuntime: true }],
+      [session.id, input.description, expect.objectContaining({ requireRuntime: true })],
+      [session.id, input.description, expect.objectContaining({ requireRuntime: true })],
     ]);
     expect(s.workers.started).toHaveLength(1);
     expect(s.board.listSessions(before.id)).toHaveLength(1);

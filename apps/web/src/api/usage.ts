@@ -80,6 +80,19 @@ export interface UsageErrorPage extends UsagePeriod {
   nextCursor: string | null;
 }
 
+export interface RoleBudgetView {
+  role: string;
+  unit: "usd" | "tokens";
+  allowance: number | null;
+  alertBelow: number | null;
+  cycleStart: string | null;
+  used: number | null;
+  unknownCalls: number;
+  remaining: number | null;
+  status: "ok" | "below" | "unknown" | "invalid_schedule";
+  truncated: boolean;
+}
+
 export interface SessionModelUsage {
   id: string;
   ts: string;

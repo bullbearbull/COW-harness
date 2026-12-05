@@ -73,7 +73,9 @@ function MergeDecisionCard(props: Props) {
     <section className="decision" aria-label="Merge decision">
       <h3>{api.reviewText(decision.request.question)}</h3>
       {!open && unknown && <p role="status">Confirmation needed.</p>}
-      {!open && recorded !== undefined && <p role="status">{observationText(recorded)}</p>}
+      {!open && recorded !== undefined && (
+        <p role="status">{observationText(recorded, isHostCorrection(decision))}</p>
+      )}
       {!open && (
         <button ref={opener} type="button" onClick={() => setOpen(true)}>
           Review merge
@@ -94,12 +96,17 @@ function MergeDecisionCard(props: Props) {
 
 function hostObservation(decision: DecisionView): MergeHostOutcome | undefined {
   const detail = decision.execution?.detail;
-  return detail?.reason === "merge_host_outcome_recorded"
-    ? MergeHostOutcome.safeParse(detail.hostOutcome).data
+  return detail?.reason === "merge_host_outcome_recorded" || isHostCorrection(decision)
+    ? MergeHostOutcome.safeParse(detail?.hostOutcome).data
     : undefined;
 }
 
-function observationText(outcome: MergeHostOutcome) {
+function isHostCorrection(decision: DecisionView) {
+  return decision.execution?.detail.reason === "merge_host_outcome_corrected";
+}
+
+function observationText(outcome: MergeHostOutcome, corrected = false) {
+  if (corrected) return "Host confirmed the approved revision was merged. No merge was run here.";
   return outcome === "merged"
     ? "Owner checked the host: merged. Recording this did not run a merge."
     : "Owner checked the host: not merged. Recording this did not run a merge.";
@@ -153,6 +160,7 @@ function MergeReviewPanel({
   const [preflightUnknown, setPreflightUnknown] = useState(false);
   const [error, setError] = useState("");
   const [recorded, setRecorded] = useState<MergeHostOutcome | undefined>();
+  const [hostRecheck, setHostRecheck] = useState<"corrected" | "unchanged">();
 
   const options = decision.request.options.map((option, index) => ({ ...option, index }));
   const mergeOptions = options.filter(({ executes }) => executes === true);
@@ -310,7 +318,31 @@ function MergeReviewPanel({
     }
   }
 
-  const observation = hostObservation(decision) ?? recorded;
+  async function recheckHostOutcome() {
+    if (pending.current || stale || decision.canRecheckMergeHostOutcome !== true) return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    setHostRecheck(undefined);
+    const controller = new AbortController();
+    readController.current = controller;
+    try {
+      const result = await api.recheckMergeHostOutcome(decision.id, controller.signal);
+      if (!controller.signal.aborted) setHostRecheck(result.corrected ? "corrected" : "unchanged");
+    } catch {
+      if (!controller.signal.aborted) setError("The host recheck could not be confirmed.");
+    } finally {
+      pending.current = false;
+      readController.current = null;
+      if (!controller.signal.aborted) {
+        setBusy(false);
+        onAccepted();
+      }
+    }
+  }
+
+  const corrected = hostRecheck === "corrected" || isHostCorrection(decision);
+  const observation = corrected ? "merged" : (hostObservation(decision) ?? recorded);
   const execution = decision.execution;
   return (
     <section
@@ -322,7 +354,17 @@ function MergeReviewPanel({
       <p>Card status: {decision.status}</p>
       {decision.request.reason && <p>{api.reviewText(decision.request.reason)}</p>}
       {busy && <p role="status">Checking the decision…</p>}
-      {observation !== undefined && <p role="status">{observationText(observation)}</p>}
+      {observation !== undefined && <p role="status">{observationText(observation, corrected)}</p>}
+      {observation === "not_merged" && decision.canRecheckMergeHostOutcome === true && (
+        <button type="button" disabled={busy || stale} onClick={() => void recheckHostOutcome()}>
+          Recheck host outcome
+        </button>
+      )}
+      {hostRecheck === "unchanged" && observation === "not_merged" && (
+        <p role="status">
+          The host did not confirm this revision was merged. The record is unchanged.
+        </p>
+      )}
       {observation === undefined && unconfirmed && (
         <p role="status">Confirmation needed. Refresh the review to check the current card.</p>
       )}

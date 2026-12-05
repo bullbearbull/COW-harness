@@ -29,7 +29,7 @@ import type {
 } from "./models";
 import type { RepositorySettings, SetupStatus } from "./setup";
 import type { ThreadDetail, ThreadView } from "./types";
-import type { UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
+import type { RoleBudgetView, UsageErrorPage, UsageHistory, UsagePeriod } from "./usage";
 
 export interface Connection {
   baseUrl: string;
@@ -165,6 +165,15 @@ export class ApiClient {
     );
   }
 
+  recheckMergeHostOutcome(decisionId: string, signal?: AbortSignal) {
+    return this.request<{ hostOutcome: MergeHostOutcome; corrected: boolean }>(
+      `/api/decisions/${encodeURIComponent(decisionId)}/host-outcome/recheck`,
+      undefined,
+      signal,
+      "POST",
+    );
+  }
+
   getMergeReview(decisionId: string, signal?: AbortSignal): Promise<MergeReview> {
     return this.request(
       `/api/decisions/${encodeURIComponent(decisionId)}/merge-review`,
@@ -279,6 +288,15 @@ export class ApiClient {
   /** Merge evidence may contain source code or untrusted provider text. */
   reviewText(value: string): string {
     return reviewDisplayText(value, this.connection.token);
+  }
+
+  async roleBudgets(signal?: AbortSignal): Promise<RoleBudgetView[]> {
+    const data = await this.request<{ budgets: RoleBudgetView[] }>(
+      this.projectEndpoint("/role-budgets"),
+      undefined,
+      signal,
+    );
+    return data.budgets;
   }
 
   usageHistory(period: UsagePeriod, signal?: AbortSignal): Promise<UsageHistory> {

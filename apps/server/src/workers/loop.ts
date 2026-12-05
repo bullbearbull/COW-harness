@@ -35,6 +35,7 @@ import {
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
+import { recordCallIdentity, workerToolObservation } from "./repeated-failures.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -113,6 +114,11 @@ interface Deadline {
   clear: () => void;
 }
 
+interface QueuedPrompt {
+  message: ModelMessage;
+  fingerprint?: string;
+}
+
 interface Runtime {
   request: WorkerStart;
   row: SessionRow;
@@ -130,7 +136,9 @@ interface Runtime {
   lateFinalization?: Promise<void>;
   spec?: RoleSpec;
   history: ModelMessage[];
-  prompts: ModelMessage[];
+  prompts: QueuedPrompt[];
+  repairPrompt?: QueuedPrompt;
+  activeFingerprint: string | null;
   denied: Map<string, WorkerToolFailure>;
   actions: Map<string, Action>;
   toolTail: Promise<void>;
@@ -160,7 +168,7 @@ export class BuiltinWorkers implements WorkerGateway {
   readonly durableStartEvents = true;
   readonly #deps: WorkerDeps;
   readonly #runs = new Map<string, Runtime>();
-  readonly #waitingPrompts = new Map<string, ModelMessage[]>();
+  readonly #waitingPrompts = new Map<string, QueuedPrompt[]>();
   readonly #shutdown = new AbortController();
 
   constructor(deps: WorkerDeps) {
@@ -194,6 +202,7 @@ export class BuiltinWorkers implements WorkerGateway {
       startedAt: this.#deps.clock.now(),
       history: [],
       prompts: this.#waitingPrompts.get(row.id) ?? [],
+      activeFingerprint: request.fingerprint ?? null,
       denied: new Map(),
       actions: new Map(),
       toolTail: Promise.resolve(),
@@ -217,7 +226,7 @@ export class BuiltinWorkers implements WorkerGateway {
   async prompt(
     sessionId: string,
     text: string,
-    options?: { requireRuntime?: boolean },
+    options?: { requireRuntime?: boolean; fingerprint?: string },
   ): Promise<void> {
     if (this.#shutdown.signal.aborted) throw new WorkerPromptRejected("conflict");
     const { board } = this.#deps;
@@ -235,7 +244,10 @@ export class BuiltinWorkers implements WorkerGateway {
     if (text.trim().length === 0) {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
-    const pending: ModelMessage = { role: "user", content: text };
+    const pending: QueuedPrompt = {
+      message: { role: "user", content: text },
+      ...(options?.fingerprint === undefined ? {} : { fingerprint: options.fingerprint }),
+    };
     if (session === undefined) {
       if (options?.requireRuntime === true) throw new WorkerPromptRejected("conflict");
       // A session waiting for a slot can receive prompts before start() is called.
@@ -735,6 +747,7 @@ export class BuiltinWorkers implements WorkerGateway {
               payload: {
                 role: request.role,
                 refs: { sessionId: row.id, issueId: issue.id },
+                callFingerprint: session.activeFingerprint,
                 ...payload,
               },
             },
@@ -753,8 +766,35 @@ export class BuiltinWorkers implements WorkerGateway {
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
               if (remaining === 0) session.acceptingPrompts = false;
+              const pending = session.prompts.splice(0);
+              const submitted = pending.filter((entry) => entry !== session.repairPrompt);
+              if (submitted.length > 0) {
+                // Use the directive(s) consumed by this request, never a later
+                // queued submission. A mixed batch cannot prove one identity.
+                const fingerprints = new Set(
+                  submitted.map(({ fingerprint }) => fingerprint ?? null),
+                );
+                session.activeFingerprint =
+                  fingerprints.size === 1 ? (submitted[0]?.fingerprint ?? null) : null;
+                try {
+                  this.#deps.log.savepoint(() =>
+                    recordCallIdentity(
+                      this.#deps.log,
+                      this.#meta(session),
+                      issue.id,
+                      row.id,
+                      session.activeFingerprint,
+                    ),
+                  );
+                } catch {
+                  // This optional observation cannot interrupt a Worker request.
+                }
+              }
               lastRequest = this.#rewriteDenied(
-                [...(stepNumber === 0 ? conversation : messages), ...session.prompts.splice(0)],
+                [
+                  ...(stepNumber === 0 ? conversation : messages),
+                  ...pending.map(({ message }) => message),
+                ],
                 session.denied,
               );
               return { messages: lastRequest, ...(correcting ? { activeTools: [] } : {}) };
@@ -869,6 +909,7 @@ export class BuiltinWorkers implements WorkerGateway {
     checkTime: () => void,
   ): Promise<unknown> {
     this.#firstActivity(session);
+    const fingerprint = session.activeFingerprint;
     const call = session.toolTail.then(async () => {
       let result: unknown;
       try {
@@ -885,6 +926,16 @@ export class BuiltinWorkers implements WorkerGateway {
       } catch (error) {
         result = toolFailure(error);
       }
+      workerToolObservation(
+        this.#deps.log,
+        this.#meta(session),
+        session.issue.id,
+        session.row.id,
+        name,
+        raw,
+        result,
+        fingerprint,
+      );
       session.actions.set(callId, {
         type: "action",
         action: name,
@@ -934,7 +985,7 @@ export class BuiltinWorkers implements WorkerGateway {
       signal.throwIfAborted();
     };
     session.repairing = true;
-    const prompt: ModelMessage = { role: "user", content: instruction };
+    const prompt: QueuedPrompt = { message: { role: "user", content: instruction } };
     let failure: { cause: unknown } | undefined;
     let recordFailure: { cause: unknown } | undefined;
     let retainOnly = false;
@@ -943,6 +994,7 @@ export class BuiltinWorkers implements WorkerGateway {
       // failed write of the correction disposition cannot authorize publication.
       board.beginFinish(session.row.id, "done");
       board.updateFinish(session.row.id, { retainOnly: true });
+      session.repairPrompt = prompt;
       session.prompts.push(prompt);
       this.#emit(session, { type: "prompt", body: instruction });
       const result = await this.#generate(
@@ -968,6 +1020,7 @@ export class BuiltinWorkers implements WorkerGateway {
       }
     } finally {
       removePrompt(session.prompts, prompt);
+      delete session.repairPrompt;
       session.repairing = false;
       stopTimer();
       this.#firstActivity(session);
@@ -1311,7 +1364,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 }
 
-function removePrompt(queue: ModelMessage[], prompt: ModelMessage): void {
+function removePrompt(queue: QueuedPrompt[], prompt: QueuedPrompt): void {
   const index = queue.indexOf(prompt);
   if (index !== -1) queue.splice(index, 1);
 }

@@ -15,6 +15,7 @@ export type Effort = z.infer<typeof Effort>;
 /** 04 §1 `limits.budget`. */
 export const RoleBudget = z.strictObject({
   unit: z.enum(["usd", "tokens"]),
+  allowance: z.number().nonnegative().optional(), // optional allowance per cycle
   resetCron: Text.optional(), // set when the allowance resets on a schedule
   alertBelow: z.number().nonnegative().optional(), // warn below this remainder
 });

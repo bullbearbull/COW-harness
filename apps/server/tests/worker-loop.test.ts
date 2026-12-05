@@ -938,6 +938,34 @@ describe("BuiltinWorkers", () => {
     await expect(refusal).rejects.toMatchObject({ error: { code: "conflict" } });
   });
 
+  it("attributes the running result to the active directive, not a prompt queued during its tool call", async () => {
+    const { model } = scriptedModel([
+      { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+      { text: DONE },
+    ]);
+    const f = fixture(model, { spec: { tools: ["read_file"] } });
+    const entered = gate();
+    const release = gate();
+    f.workspace.run = async () => {
+      entered.open();
+      await release.waiting;
+      throw new Error("Synthetic workspace failure.");
+    };
+    f.request.fingerprint = "a".repeat(64);
+    await f.start();
+    await entered.waiting;
+    await f.workers.prompt(f.row.id, "Follow-up fixture.", { fingerprint: "b".repeat(64) });
+    release.open();
+    await f.until("complete");
+    expect(
+      f.matching("session.tool_failure_observed").map(({ payload }) => payload.fingerprint),
+    ).toEqual(["a".repeat(64)]);
+    expect(f.matching("model.turn").map(({ payload }) => payload.callFingerprint)).toEqual([
+      "a".repeat(64),
+      "b".repeat(64),
+    ]);
+  });
+
   it("rejects a durable board prompt without a live runtime instead of buffering it", async () => {
     const { model, prompts } = scriptedModel([{ text: DONE }]);
     const f = fixture(model);

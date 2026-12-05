@@ -1,6 +1,7 @@
 import { AliasTable, isClosedThread, toolDefinitions } from "@cow-harness/protocol";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { Board } from "../board.js";
+import { aliasDecisionMemoryResult } from "../decision-memory.js";
 import type { AppendInput, EventLog } from "../events/log.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import type { ModelConnector } from "../models/connector.js";
@@ -90,7 +91,11 @@ export async function runMove(
           toolCallId,
           signal,
         );
-        return aliases.aliasDeep(result);
+        const view =
+          definition.name === "memory_read"
+            ? aliasDecisionMemoryResult(deps.board, deps.log, projectId, result, aliases)
+            : result;
+        return aliases.aliasDeep(view);
       },
     });
   }

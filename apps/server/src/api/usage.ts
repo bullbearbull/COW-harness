@@ -5,13 +5,15 @@ import { z } from "zod";
 import { event } from "../db/schema.js";
 import type { Engine } from "../engine.js";
 import type { ModelErrorKind } from "../models/connector.js";
+import { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { ApiEnv } from "./app.js";
 import { parse } from "./input.js";
 import { sessionUsageCursors } from "./usage-session-cursor.js";
 
-export const PROJECT_USAGE_ROW_LIMIT = 2_048;
+export { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
+
 const SESSION_SCAN_FACTOR = 4;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PERIOD = z.iso

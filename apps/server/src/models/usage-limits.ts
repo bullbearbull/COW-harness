@@ -1,0 +1,1 @@
+export const PROJECT_USAGE_ROW_LIMIT = 2_048;
