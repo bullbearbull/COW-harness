@@ -398,35 +398,26 @@ export class Router {
       limit: 1,
     });
     const started = creation?.line;
-    if (started?.payload.workerId !== session.workerId) return undefined;
-
-    if (started.actor.kind === "orchestrator" && started.trust === "relay") {
-      const thread =
-        started.thread === null
-          ? this.board.threadOfOrchestrator(started.actor.id)
-          : this.board.getThread(started.thread);
-      if (
-        thread?.projectId !== line.project ||
-        thread.orchestratorId !== started.actor.id ||
-        (line.thread !== null && line.thread !== thread.id) ||
-        (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
-      )
-        return undefined;
-      return thread;
-    }
-    // No caller thread: use the explicitly linked same-project thread only
-    // when an owner-created stale/run-limit notice already names that thread.
-    // Threadless owner notices are stored but not replayed on issue linking.
+    // Only the originating Orchestrator can receive a Worker notice. An
+    // issue association (including a decision-only thread) assigns no caller.
     if (
-      line.thread === null ||
-      (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT) ||
-      started.actor.kind !== "human" ||
-      started.trust !== "principal" ||
-      started.actor.id !== this.board.getProject(line.project)?.ownerId
+      started?.payload.workerId !== session.workerId ||
+      started.actor.kind !== "orchestrator" ||
+      started.trust !== "relay"
     )
       return undefined;
-    const thread = this.board.getThread(line.thread);
-    return thread?.projectId === line.project ? thread : undefined;
+    const thread =
+      started.thread === null
+        ? this.board.threadOfOrchestrator(started.actor.id)
+        : this.board.getThread(started.thread);
+    if (
+      thread?.projectId !== line.project ||
+      thread.orchestratorId !== started.actor.id ||
+      (line.thread !== null && line.thread !== thread.id) ||
+      (line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
+    )
+      return undefined;
+    return thread;
   }
 
   #diffCommentTarget(line: StoredEvent["line"]): string | undefined {

@@ -412,30 +412,66 @@ describe("durable routing", () => {
   it.each([
     { type: "session.stale", reason: "activity_stale" },
     { type: "session.run_limit", reason: "run_limit_exceeded" },
-  ] as const)("wakes the linked thread once for owner-started $type", async ({ type, reason }) => {
-    const { engine, owner, project, quiet, start } = fixture();
-    const { thread, notice } = unresponsiveScope(engine, project.id, false, owner.id);
-    const input = {
-      ...notice,
-      type,
-      payload: { ...notice.payload, reason, directive: "fixture-hidden-directive" },
-    };
-    const stray = engine.log.append({ ...input, threadId: null });
-    const recorded = engine.log.append(input);
-    engine.log.append(input);
-    await engine.idle();
-    expect(rows(engine)).toMatchObject([
-      { agentId: thread.orchestratorId, triggerId: recorded.id, state: "done", attempts: 1 },
-    ]);
-    expect(engine.log.get(stray.id)).toBeDefined();
-    await engine.close();
-    const next = start();
-    await next.idle();
-    expect(rows(next)).toMatchObject([{ triggerId: recorded.id, state: "done", attempts: 1 }]);
-    expect(quiet.prompts).toHaveLength(1);
-    expect(quiet.prompts[0]).toContain(reason);
-    expect(quiet.prompts[0]).not.toContain("fixture-hidden");
-  });
+  ] as const)(
+    "keeps owner-started $type journal-only on an ordinary linked thread",
+    async ({ type, reason }) => {
+      const { engine, owner, project, quiet, start } = fixture();
+      const { thread, notice } = unresponsiveScope(engine, project.id, false, owner.id);
+      const { sessionId, issueId } = notice.payload;
+      const session = engine.board.getSession(sessionId);
+      const issue = engine.board.getIssue(issueId);
+      if (!session || !issue) throw new Error("Missing fixture issue or session.");
+      recordWorkerWatchdog(engine.log, session, issue, type);
+      recordWorkerWatchdog(engine.log, session, issue, type);
+      await engine.idle();
+      expect(rows(engine)).toEqual([]);
+      expect(quiet.prompts).toEqual([]);
+      await engine.close();
+      const next = start();
+      await next.idle();
+      expect(next.log.list({ types: [type], issueId, sessionId })).toMatchObject([
+        { line: { thread: thread.id, payload: { reason } } },
+      ]);
+      expect(rows(next)).toEqual([]);
+      expect(quiet.prompts).toEqual([]);
+    },
+  );
+
+  it.each([
+    { type: "session.stale", reason: "activity_stale" },
+    { type: "session.run_limit", reason: "run_limit_exceeded" },
+  ] as const)(
+    "does not wake a decision-only thread for $type first recorded after linking",
+    async ({ type, reason }) => {
+      const { engine, owner, project, quiet, start } = fixture();
+      const { thread, notice } = unresponsiveScope(engine, project.id, true, owner.id);
+      const { sessionId, issueId } = notice.payload;
+      const session = engine.board.getSession(sessionId);
+      const issue = engine.board.getIssue(issueId);
+      if (!session || !issue) throw new Error("Missing fixture issue or session.");
+      engine.board.linkIssueDecisionThread(issue, thread, {
+        actor: { kind: "human", id: owner.id },
+        trust: "principal",
+        threadId: thread.id,
+      });
+      const linked = engine.board.getIssue(issueId);
+      if (!linked) throw new Error("Missing linked fixture issue.");
+      expect(linked.threadId).toBe(thread.id);
+      expect(engine.log.list({ types: [type], issueId, sessionId })).toEqual([]);
+      recordWorkerWatchdog(engine.log, session, linked, type);
+      await engine.idle();
+      expect(rows(engine)).toEqual([]);
+      expect(quiet.prompts).toEqual([]);
+      await engine.close();
+      const next = start();
+      await next.idle();
+      expect(next.log.list({ types: [type], issueId, sessionId })).toMatchObject([
+        { line: { thread: thread.id, payload: { reason } } },
+      ]);
+      expect(rows(next)).toEqual([]);
+      expect(quiet.prompts).toEqual([]);
+    },
+  );
 
   it("blocks completion for the intended orchestrator's queued threadless wake", () => {
     const { engine, owner, project } = fixture();
