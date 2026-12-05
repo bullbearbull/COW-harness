@@ -1067,7 +1067,7 @@ it("warns about customized plaintext runner configuration without logging its co
     configureRunner({ ...enabled, COW_RUNNER_URL: "http://custom-runner:8788" });
     expect(warn).toHaveBeenCalledOnce();
     expect(warn.mock.calls[0]?.[0]).toMatch(
-      /Use HTTPS or set COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0/u,
+      /Switch the runner URL to HTTPS before setting COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0/u,
     );
     expect(warn.mock.calls[0]?.[0]).not.toMatch(/custom-runner|fixture-token/u);
   } finally {

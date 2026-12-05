@@ -32,28 +32,56 @@ const upstream = () => new RunnerError("upstream", "The Git bundle operation did
 const GIT_TIMEOUT_MS = 30_000;
 const unbundleTimeout = () => new RunnerError("timeout", "Git bundle unpacking timed out.");
 
+const UNBUNDLE_STOP_TIMEOUT_MS = 5_000;
+export type BundleUnpackOptions = {
+  timeoutMs?: number;
+  stopTimeoutMs?: number;
+  fenceUnverifiedGroup?: (pid: number) => void;
+};
+
+class UnverifiedUnbundle extends RunnerError {
+  constructor() {
+    super("upstream", "Git bundle import result is unknown. Workspace cleanup required.");
+  }
+}
+
 /** A killed orphan can remain as a zombie until the host reaps it. */
-async function waitForUnbundleGroup(pid: number): Promise<void> {
-  for (;;) {
+async function waitForUnbundleGroup(pid: number, signal: AbortSignal): Promise<boolean> {
+  while (!signal.aborted) {
     try {
       process.kill(-pid, 0);
     } catch (error) {
-      if (errorCode(error) === "ESRCH") return;
+      if (errorCode(error) === "ESRCH") return true;
     }
     if (process.platform === "linux") {
       try {
         const table = await readLinuxProcessTable(
           () => readdir("/proc"),
-          (member) => readFile(`/proc/${member}/stat`, "utf8"),
+          (member) => {
+            signal.throwIfAborted();
+            return readFile(`/proc/${member}/stat`, "utf8");
+          },
           true,
         );
         if (![...table.values()].some((member) => member.pgrp === pid && stillRunning(member)))
-          return;
+          return true;
       } catch {
         // An unreadable snapshot is not evidence of termination.
       }
     }
-    await delay(10);
+    await delay(10, undefined, { signal }).catch(() => {});
+  }
+  return false;
+}
+
+async function temporaryPacks(directory: string) {
+  try {
+    return (await readdir(directory, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && /^tmp_pack_[A-Za-z0-9]{6}$/u.test(entry.name))
+      .map((entry) => entry.name);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return [];
+    throw upstream();
   }
 }
 
@@ -67,9 +95,15 @@ async function gitBundleNoOutput(
     isolatedGroup = false,
     timeoutMs = GIT_TIMEOUT_MS,
     rejectInput = false,
-  }: { isolatedGroup?: boolean; timeoutMs?: number; rejectInput?: boolean } = {},
+    stopTimeoutMs = UNBUNDLE_STOP_TIMEOUT_MS,
+    fenceUnverifiedGroup,
+  }: BundleUnpackOptions & { isolatedGroup?: boolean; rejectInput?: boolean } = {},
 ): Promise<void> {
   const detached = isolatedGroup && process.platform !== "win32";
+  const packs = path.join(cwd, "objects", "pack");
+  // The caller holds the issue queue and admits only a stopped workspace.
+  // Quarantine has its own pack directory, isolated from other imports.
+  const before = isolatedGroup ? new Set(await temporaryPacks(packs)) : undefined;
   const child = spawn(program, gitArgs(...args), {
     cwd,
     env: gitEnv(home),
@@ -81,24 +115,48 @@ async function gitBundleNoOutput(
     failedToStart = true;
   });
   const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
-  let expired = false;
-  const timer = setTimeout(() => {
-    expired = true;
-    if (detached && child.pid !== undefined) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
+  const deadline = new AbortController();
+  try {
+    const expired = Symbol("expired");
+    const code = await Promise.race([
+      closed,
+      delay(timeoutMs, expired, { signal: deadline.signal }),
+    ]);
+    if (code === expired) {
+      const pid = child.pid;
+      if (detached && pid !== undefined) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else child.kill("SIGKILL");
+
+      const stop = new AbortController();
+      const confirmed = await Promise.race([
+        closed.then(() =>
+          detached && pid !== undefined ? waitForUnbundleGroup(pid, stop.signal) : true,
+        ),
+        delay(stopTimeoutMs, false, { signal: stop.signal }),
+      ]).finally(() => stop.abort());
+      if (isolatedGroup && !confirmed) {
+        if (pid !== undefined) fenceUnverifiedGroup?.(pid);
+        throw new UnverifiedUnbundle();
       }
-    } else child.kill("SIGKILL");
-  }, timeoutMs);
-  const code = await closed.finally(() => clearTimeout(timer));
-  if (expired) {
-    if (detached && child.pid !== undefined) await waitForUnbundleGroup(child.pid);
-    throw isolatedGroup ? unbundleTimeout() : upstream();
+      if (before !== undefined) {
+        await (async () => {
+          for (const name of await temporaryPacks(packs)) {
+            if (!before.has(name)) await rm(path.join(packs, name), { force: true });
+          }
+        })().catch(cleanupWarning);
+      }
+      throw isolatedGroup ? unbundleTimeout() : upstream();
+    }
+    if (failedToStart || code === null) throw upstream();
+    if (code !== 0) throw rejectInput ? invalid() : upstream();
+  } finally {
+    deadline.abort();
   }
-  if (failedToStart || code === null) throw upstream();
-  if (code !== 0) throw rejectInput ? invalid() : upstream();
 }
 
 const UPLOAD_TIMEOUT_MS = 30_000;
@@ -314,10 +372,14 @@ export async function privateBundle<T>(
   const dir = await mkdtemp(path.join(root, bundlePrefix)).catch(() => {
     throw upstream();
   });
+  let verified = true;
   try {
     return await callback(dir, path.join(dir, "transfer.bundle"));
+  } catch (error) {
+    if (error instanceof UnverifiedUnbundle) verified = false;
+    throw error;
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(cleanupWarning);
+    if (verified) await rm(dir, { recursive: true, force: true }).catch(cleanupWarning);
   }
 }
 
@@ -328,7 +390,7 @@ export async function workspaceBundle(
   file: string,
   mode: "import" | "export",
   program = "git",
-  unbundleTimeoutMs = GIT_TIMEOUT_MS,
+  unbundleOptions: BundleUnpackOptions = {},
 ): Promise<Buffer | undefined> {
   const { issueId, sessionId, generation, branch, base, head } = input;
   const ref = `refs/heads/${branch}`;
@@ -396,7 +458,7 @@ export async function workspaceBundle(
   });
   await gitBundleNoOutput(quarantine, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
-    timeoutMs: unbundleTimeoutMs,
+    ...unbundleOptions,
     rejectInput: true,
   });
   if ((await isolated("cat-file", "-t", head)) !== "commit") throw conflict();
@@ -428,7 +490,7 @@ export async function workspaceBundle(
   // Only verified objects enter the real repository; unbundle does not move refs.
   await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
     isolatedGroup: true,
-    timeoutMs: unbundleTimeoutMs,
+    ...unbundleOptions,
   });
   await verifyWorkspace(base);
   const checkout = (...args: string[]) => git(worktree, dir, program, ...args);

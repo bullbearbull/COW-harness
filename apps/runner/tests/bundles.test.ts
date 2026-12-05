@@ -19,10 +19,10 @@ import {
   RunnerError,
   Workspaces,
 } from "../src/index.js";
-import { currentStat, stillRunning } from "../src/processes.js";
+import { readLinuxProcessTable, stillRunning } from "../src/processes.js";
 import { git, makeFixture, temp } from "./fixture.js";
 
-const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false }));
+const failedCleanup = vi.hoisted(() => ({ path: "", uploadWrite: false, procUnavailable: false }));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
@@ -38,6 +38,11 @@ vi.mock("node:fs/promises", async (original) => {
       }
       return fd;
     },
+    readdir: ((...args: Parameters<typeof actual.readdir>) => {
+      if (failedCleanup.procUnavailable && args[0] === "/proc")
+        throw Object.assign(new Error("Fixture process table unavailable"), { code: "EIO" });
+      return actual.readdir(...args);
+    }) as typeof actual.readdir,
     rm: async (...args: Parameters<typeof actual.rm>) => {
       if (args[0] === failedCleanup.path) throw new Error("Synthetic temporary cleanup failure");
       return actual.rm(...args);
@@ -761,7 +766,7 @@ exec git "$@"
 );
 
 it.runIf(process.platform === "linux")(
-  "waits for the timed-out unpacker's own process group to finish before returning",
+  "verifies timed-out unpackers stop and removes only this import's unfinished pack",
   async () => {
     const { ws, issueId, branch, repo, first, second } = await makeFixture();
     const root = path.resolve(repo, "../../..");
@@ -769,15 +774,21 @@ it.runIf(process.platform === "linux")(
     const archive = path.join(root, "fixture.bundle");
     const wrapper = path.join(root, "git-controlled-unpack");
     const participant = path.join(root, "fixture-unpack-participant");
+    const packDirectory = path.join(repo, "objects", "pack");
+    await mkdir(packDirectory, { recursive: true });
+    await writeFile(path.join(packDirectory, "tmp_pack_keep12"), "");
     await writeFile(
       wrapper,
       `#!/bin/sh
 case " $* " in
   *" bundle unbundle "*)
-    sleep 20 &
-    printf '%s\\n' "$!" > '${participant}'
-    wait
-    exit $?
+    if test "$PWD" = '${repo}'; then
+      touch objects/pack/tmp_pack_new123
+      sleep 20 &
+      printf '%s\\n' "$!" > '${participant}'
+      wait
+      exit $?
+    fi
     ;;
 esac
 exec git "$@"
@@ -789,17 +800,123 @@ exec git "$@"
     const sessionId = "ses_bundle";
     const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
     const input = { issueId, sessionId, generation, branch, base: first, head: second };
+    git(repo, "repack", "-a");
+    const original = (await readdir(packDirectory)).sort();
+    expect(original).toContain("tmp_pack_keep12");
+    expect(original.some((name) => name.endsWith(".pack"))).toBe(true);
     await expect(
       privateBundle(root, async (dir, file) => {
         await writeFile(file, await readFile(archive));
-        return workspaceBundle(ws, input, dir, file, "import", wrapper, 500);
+        return workspaceBundle(ws, input, dir, file, "import", wrapper, { timeoutMs: 700 });
       }),
     ).rejects.toMatchObject({ error: { code: "timeout" } });
     const pid = Number((await readFile(participant, "utf8")).trim());
-    const remaining = currentStat(pid);
+    expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+    const table = await readLinuxProcessTable(
+      async () => [String(pid)],
+      (member) => readFile(`/proc/${member}/stat`, "utf8"),
+      true,
+    );
+    const remaining = table.get(pid);
     expect(remaining === undefined || !stillRunning(remaining)).toBe(true);
+    expect((await readdir(packDirectory)).sort()).toEqual(original);
     expect(await ws.status(issueId, true)).toMatchObject({ head: first, clean: true });
   },
+);
+
+it.runIf(process.platform === "linux")(
+  "releases a bounded unknown import but fences its workspace until verification",
+  async () => {
+    const { ws, issueId, branch, repo, first, second } = await makeFixture();
+    const root = path.resolve(repo, "../../..");
+    const origin = path.join(root, "origin");
+    const archive = path.join(root, "fixture.bundle");
+    const wrapper = path.join(root, "git-unverified-unpack");
+    await writeFile(
+      wrapper,
+      `#!/bin/sh
+case " $* " in
+  *" bundle unbundle "*)
+    mkdir -p objects/pack
+    touch objects/pack/tmp_pack_new123
+    sleep 20
+    exit $?
+    ;;
+esac
+exec git "$@"
+`,
+      { mode: 0o700 },
+    );
+    git(origin, "branch", branch, second);
+    git(origin, "bundle", "create", archive, branch, `^${first}`);
+    const sessionId = "ses_bundle";
+    const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: first });
+    const configureGit = vi
+      .spyOn(ws, "withBundleStorage")
+      .mockImplementation((use) => use(root, wrapper));
+    const tracker = new ProcessTracker();
+    const token = "fixture-short-unpack-token";
+    const server = createServer(
+      createRunnerHandler({
+        workspaces: ws,
+        tracker,
+        token,
+        bundleUnpackDeadlines: { timeoutMs: 650, stopTimeoutMs: 100 },
+      }),
+    );
+    const realKill = process.kill.bind(process);
+    let timedOutGroup: number | undefined;
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid < 0 && signal === "SIGKILL") {
+        timedOutGroup = pid;
+        failedCleanup.procUnavailable = true;
+      }
+      if (pid === timedOutGroup && signal === 0) {
+        if (failedCleanup.procUnavailable) return true;
+        throw Object.assign(new Error("Fixture group positively confirmed absent"), {
+          code: "ESRCH",
+        });
+      }
+      return realKill(pid, signal);
+    });
+    server.listen(0, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing listener.");
+      const client = new RunnerClient({ baseUrl: `http://127.0.0.1:${address.port}`, token });
+      const bytes = await readFile(archive);
+      const input = { issueId, sessionId, generation, branch, base: first, head: second };
+      await expect(client.importBundle(input, bytes)).rejects.toMatchObject({
+        error: { code: "upstream", message: expect.stringContaining("result is unknown") },
+      });
+      const dirs = (await readdir(root)).filter((name) => name.startsWith(".runner-bundle-"));
+      expect(dirs).toHaveLength(1);
+      await expect(
+        readFile(path.join(root, dirs[0] ?? "", "quarantine/objects/pack/tmp_pack_new123")),
+      ).resolves.toEqual(Buffer.alloc(0));
+      await expect(client.importBundle(input, bytes)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      await expect(client.reset(issueId, first)).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      expect(
+        tracker.beginCommand.bind(tracker, sessionId, ws.worktreePath(issueId), generation),
+      ).toThrow("could not be verified");
+      failedCleanup.procUnavailable = false;
+      await expect(client.reset(issueId, first)).resolves.toBeDefined();
+    } finally {
+      kill.mockRestore();
+      failedCleanup.procUnavailable = false;
+      configureGit.mockRestore();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  },
+  7_500,
 );
 
 it("preserves the admitted owner's bundle across a rejected stale removal", async () => {

@@ -44,6 +44,7 @@ export interface RunnerHandlerOptions {
   token: string;
   readToken?: string;
   commandPath?: string;
+  bundleUnpackDeadlines?: { timeoutMs?: number; stopTimeoutMs?: number };
   scheduleBundleExportDeadline?: (expire: () => void) => () => void;
 }
 
@@ -204,6 +205,7 @@ export function createRunnerHandler({
   readToken,
   commandPath,
   scheduleBundleExportDeadline = scheduleExportDeadline,
+  bundleUnpackDeadlines,
 }: RunnerHandlerOptions): RequestListener {
   const bundleStorageReady = workspaces.withBundleStorage((root) => tidyBundles(root));
   const admittedBundles = { import: 0, export: 0 };
@@ -647,7 +649,11 @@ export function createRunnerHandler({
               if (importing) await receiveBundle(req, file);
               return queue(target.issueId, async () => {
                 await requireReady();
-                return workspaceBundle(workspaces, target, dir, file, mode, git);
+                return workspaceBundle(workspaces, target, dir, file, mode, git, {
+                  ...bundleUnpackDeadlines,
+                  fenceUnverifiedGroup: (pid) =>
+                    tracker.fenceUnverifiedBundleGroup(work, target.sessionId, pid),
+                });
               });
             }),
           );
