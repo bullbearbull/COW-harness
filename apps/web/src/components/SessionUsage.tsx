@@ -14,8 +14,42 @@ function cost(value: number | null): string {
     : `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
 }
 
+const READ_DEADLINE_MS = 15_000;
+
+class UsageReadTimeout extends Error {
+  constructor() {
+    super("Session usage took too long to load.");
+  }
+}
+
 function message(failure: unknown) {
-  return failure instanceof ApiError ? failure.message : "Session usage could not be loaded.";
+  return failure instanceof ApiError || failure instanceof UsageReadTimeout
+    ? failure.message
+    : "Session usage could not be loaded.";
+}
+
+/** Settle even when the client ignores abort, and fence the abandoned request. */
+async function withReadDeadline<T>(parent: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
+  parent.throwIfAborted();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([parent, controller.signal]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const expire = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const failure = new UsageReadTimeout();
+        reject(failure);
+        controller.abort(failure);
+      }, READ_DEADLINE_MS);
+      onAbort = () => reject(parent.reason);
+      parent.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([run(signal), expire]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort !== undefined) parent.removeEventListener("abort", onAbort);
+  }
 }
 
 type Page = BoardPage<SessionModelUsage, string>;
@@ -26,8 +60,8 @@ interface UsageRead {
   pending: boolean;
   trailing: boolean;
   visiblePages: number;
-  refresh: () => void;
-  settle: () => void;
+  refresh: (preserveError?: boolean) => void;
+  settle: (timedOut?: boolean) => void;
 }
 
 // Like the activity pager, start refreshes at page one and follow only fresh
@@ -70,7 +104,7 @@ export function SessionUsage({
       pending: false,
       trailing: false,
       visiblePages: 1,
-      refresh() {
+      refresh(preserveError = false) {
         if (abort.signal.aborted) return;
         if (read.pending) {
           read.trailing = true;
@@ -78,24 +112,29 @@ export function SessionUsage({
         }
         read.pending = true;
         setLoading(true);
-        setError(undefined);
-        void readWindow(api, id, read.visiblePages, abort.signal)
-          .then(
-            (result) => {
-              if (!abort.signal.aborted) setPage(result);
-            },
-            (failure: unknown) => {
-              if (!abort.signal.aborted) setError(message(failure));
-            },
-          )
-          .finally(read.settle);
+        if (!preserveError) setError(undefined);
+        void withReadDeadline(abort.signal, (signal) =>
+          readWindow(api, id, read.visiblePages, signal),
+        ).then(
+          (result) => {
+            if (!abort.signal.aborted) {
+              setPage(result);
+              setError(undefined);
+            }
+            read.settle();
+          },
+          (failure: unknown) => {
+            if (!abort.signal.aborted) setError(message(failure));
+            read.settle(failure instanceof UsageReadTimeout);
+          },
+        );
       },
-      settle() {
+      settle(timedOut = false) {
         if (abort.signal.aborted) return;
         read.pending = false;
         if (read.trailing) {
           read.trailing = false;
-          read.refresh();
+          read.refresh(timedOut);
         } else setLoading(false);
       },
     };
@@ -114,22 +153,27 @@ export function SessionUsage({
     if (read === null || read.abort.signal.aborted || read.pending || page?.nextCursor == null)
       return;
     const { signal } = read.abort;
+    const cursor = page.nextCursor;
+    let timedOut = false;
     read.pending = true;
     setLoading(true);
     setError(undefined);
     try {
-      const next = await api.listSessionUsage(id, page.nextCursor, signal);
+      const next = await withReadDeadline(signal, (ticket) =>
+        api.listSessionUsage(id, cursor, ticket),
+      );
       if (!signal.aborted) {
-        if (next.nextCursor === page.nextCursor)
+        if (next.nextCursor === cursor)
           throw new Error("The server repeated a session usage cursor.");
         read.visiblePages++;
         const rows = new Map([...page.rows, ...next.rows].map((row) => [row.id, row]));
         setPage({ rows: [...rows.values()], nextCursor: next.nextCursor });
       }
     } catch (failure) {
+      timedOut = failure instanceof UsageReadTimeout;
       if (!signal.aborted) setError(message(failure));
     } finally {
-      read.settle();
+      read.settle(timedOut);
     }
   }
   const read = { data: page, loading, error, reload: () => lifecycle.current?.refresh(), more };
