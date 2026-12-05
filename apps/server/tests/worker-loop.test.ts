@@ -966,6 +966,131 @@ describe("BuiltinWorkers", () => {
     ]);
   });
 
+  it.each([
+    "none",
+    "session.prompt_rejected",
+    "activity.created",
+    "lookup_once",
+    "lookup_persistent",
+  ] as const)(
+    "refuses the queued directive and forwards the allowed directive once (failing write: %s)",
+    async (fault) => {
+      const { model, prompts } = scriptedModel([
+        { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+        { text: DONE },
+      ]);
+      const f = fixture(model, { spec: { tools: ["read_file"] } });
+      const entered = gate();
+      const release = gate();
+      f.workspace.run = async () => {
+        entered.open();
+        await release.waiting;
+        return { text: "fixture" };
+      };
+      await f.start();
+      await entered.waiting;
+      const rejected = "a".repeat(64);
+      const allowed = "b".repeat(64);
+      const scope = {
+        projectId: f.issue.projectId,
+        threadId: f.issue.threadId,
+        actor: { kind: "orchestrator" as const, id: f.orchestrator.id },
+        trust: "relay" as const,
+      };
+      const ids = { sessionId: f.row.id, issueId: f.issue.id };
+      const attempt = f.engine.log.append({
+        ...scope,
+        type: "session.prompt_attempted",
+        payload: { ...ids, source: "delegate" },
+      });
+      await f.workers.prompt(f.row.id, "blocked queued directive", {
+        fingerprint: rejected,
+        attemptId: attempt.id,
+      });
+      await f.workers.prompt(f.row.id, "allowed queued directive", { fingerprint: allowed });
+      expect(JSON.stringify(f.activities())).not.toContain("blocked queued directive");
+      expect(JSON.stringify(f.activities())).not.toContain("allowed queued directive");
+      for (let i = 0; i < 3; i++)
+        f.engine.log.append({
+          ...scope,
+          type: "session.failure_sample",
+          payload: { ...ids, fingerprint: rejected, key: "model:provider" },
+        });
+      const append = f.engine.log.append.bind(f.engine.log);
+      let failed = 0;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(f.engine.log, "append").mockImplementation((input) => {
+        if (
+          input.type === fault &&
+          failed === 0 &&
+          (fault !== "activity.created" || input.payload.type === "error")
+        ) {
+          failed++;
+          throw new Error("private synthetic refusal persistence detail");
+        }
+        return append(input);
+      });
+      const list = f.engine.log.list.bind(f.engine.log);
+      let lookups = 0;
+      if (fault === "lookup_once" || fault === "lookup_persistent") {
+        vi.spyOn(f.engine.log, "list").mockImplementation((query) => {
+          if (
+            query?.issueId === f.issue.id &&
+            query.types?.includes("session.failure_sample") &&
+            query.types.includes("session.failure_clear")
+          ) {
+            lookups++;
+            if (fault === "lookup_persistent" || lookups === 2)
+              throw new Error("Private fixture lookup failure");
+          }
+          return list(query);
+        });
+      }
+      release.open();
+      if (fault === "lookup_persistent") {
+        await f.until("error");
+        expect(lookups).toBe(3);
+        expect(JSON.stringify(prompts)).not.toContain("queued directive");
+        expect(f.matching("session.prompt_refused")).toEqual([]);
+        return;
+      }
+      await f.until("complete");
+      expect(JSON.stringify(prompts).split("allowed queued directive")).toHaveLength(2);
+      expect(JSON.stringify(prompts)).not.toContain("blocked queued directive");
+      expect(f.matching("model.turn").at(-1)?.payload.callFingerprint).toBe(allowed);
+      expect(JSON.stringify(f.activities()).split("allowed queued directive")).toHaveLength(2);
+      expect(JSON.stringify(f.activities())).not.toContain("blocked queued directive");
+      expect(f.matching("session.prompt_refused")).toMatchObject([
+        {
+          causedBy: attempt.id,
+          payload: { ...ids, reason: "repeated_failure" },
+        },
+      ]);
+      if (fault === "lookup_once") expect(lookups).toBeGreaterThanOrEqual(4);
+      if (fault === "session.prompt_rejected" || fault === "activity.created") {
+        expect(failed).toBe(1);
+        expect(f.matching("session.prompt_rejected")).toEqual([]);
+        expect(warn).toHaveBeenCalledWith(
+          "The Worker could not record a queued directive refusal.",
+        );
+        expect(JSON.stringify(warn.mock.calls)).not.toContain("private synthetic");
+        return;
+      }
+      expect(f.matching("session.prompt_rejected")).toMatchObject([
+        {
+          causedBy: attempt.id,
+          payload: { ...ids, code: "conflict", reason: "repeated_failure" },
+        },
+      ]);
+      expect(f.activities()).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          body: expect.stringContaining("repeatedly failed"),
+        }),
+      );
+    },
+  );
+
   it("rejects a durable board prompt without a live runtime instead of buffering it", async () => {
     const { model, prompts } = scriptedModel([{ text: DONE }]);
     const f = fixture(model);

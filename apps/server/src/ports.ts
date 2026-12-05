@@ -67,7 +67,7 @@ export interface WorkerGateway {
   prompt(
     sessionId: string,
     text: string,
-    options?: { requireRuntime?: boolean; fingerprint?: string },
+    options?: { requireRuntime?: boolean; fingerprint?: string; attemptId?: string },
   ): Promise<void>;
   cancel?(sessionId: string, reason: string): Promise<void>;
   checks?(input: {

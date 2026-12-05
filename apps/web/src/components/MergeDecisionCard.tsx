@@ -154,9 +154,11 @@ function MergeReviewPanel({
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
   const displayedReview = useRef(approvalReview);
+  const currentComments = useRef(comments);
   useLayoutEffect(() => {
     displayedReview.current = approvalReview;
-  }, [approvalReview]);
+    currentComments.current = comments;
+  });
   const pending = useRef(false);
   const readController = useRef<AbortController | null>(null);
   useEffect(() => () => readController.current?.abort(), []);
@@ -237,6 +239,17 @@ function MergeReviewPanel({
           fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
         ) {
           setNeedsRead(true);
+          return;
+        }
+        // The comments hook keeps the last page for display but marks it pending
+        // from revision invalidation through any queued or in-flight refresh.
+        const latest = currentComments.current;
+        if (
+          latest.loading ||
+          latest.error !== undefined ||
+          visibleReview(fresh, latest.data) === undefined
+        ) {
+          setError("The diff comments could not be verified. No answer was sent.");
           return;
         }
       }

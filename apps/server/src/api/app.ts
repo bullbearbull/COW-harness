@@ -45,6 +45,8 @@ export interface ApiOptions {
   serviceHealth?: () => { runner: RunnerHealth; web: WebUiHealth };
   setup?: SetupOptions;
   mcp?: McpOptions;
+  /** This bearer identity is never part of the general REST token list. */
+  mcpReadToken?: ApiToken;
 }
 
 const STATUS: Record<ErrorCode, 400 | 403 | 404 | 409 | 429 | 502 | 504> = {
@@ -89,7 +91,9 @@ function auditErrorMessage(message: string): string {
   return maskValue(message);
 }
 
-export type ApiEnv = { Variables: { personId: string } };
+export type ApiEnv = {
+  Variables: { personId: string; authTokenId: string; mcpReadOnly: boolean };
+};
 
 /**
  * 05 §6. The HTTP API for people: project chat, threads and their cards,
@@ -98,7 +102,16 @@ export type ApiEnv = { Variables: { personId: string } };
  * routes need a person's bearer token and run as `principal` (02 §4).
  */
 export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
-  const tokens = new Map(options.tokens.map((entry) => [digest(entry.token), entry.personId]));
+  const tokens = options.tokens.map((entry) => ({
+    hash: digest(entry.token),
+    personId: entry.personId,
+  }));
+  const readToken = options.mcpReadToken;
+  if (readToken !== undefined) validateMcpReadToken(readToken.token);
+  const readHash = readToken === undefined ? undefined : digest(readToken.token);
+  if (readHash !== undefined && tokens.some(({ hash }) => knownDigest(hash, readHash))) {
+    throw new Error("COW_MCP_READ_TOKEN must differ from the owner token.");
+  }
   const keepAliveMs = options.keepAliveMs ?? 15_000;
   const app = new Hono<ApiEnv>();
 
@@ -125,30 +138,49 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     for (const [name, value] of Object.entries(browserSecurityHeaders)) c.header(name, value);
   });
 
+  const unauthorized = (c: Parameters<MiddlewareHandler<ApiEnv>>[0]) =>
+    c.json(
+      { error: { code: "forbidden", message: "A valid token is required.", retryable: false } },
+      401,
+    );
+
+  // Keep public and non-API routes public to ordinary anonymous clients, but
+  // explicitly reject use of a configured scoped bearer outside enabled MCP.
+  app.use("*", async (c, next) => {
+    if (
+      options.mcp !== undefined &&
+      readHash !== undefined &&
+      c.req.path !== "/mcp" &&
+      knownDigest(readHash, bearerDigest(c.req.raw))
+    )
+      return unauthorized(c);
+    await next();
+  });
   app.get("/api/health", (c) => c.json({ ok: true, ...options.serviceHealth?.() }, 200));
 
-  const authenticate: MiddlewareHandler<ApiEnv> = async (c, next) => {
-    const header = c.req.header("Authorization") ?? "";
-    const match = /^Bearer (\S+)$/.exec(header);
-    const presented = match?.[1] === undefined ? undefined : digest(match[1]);
-    let personId: string | undefined;
-    if (presented !== undefined) {
-      for (const [known, id] of tokens) {
-        if (timingSafeEqual(Buffer.from(known, "hex"), Buffer.from(presented, "hex")))
-          personId = id;
+  const authenticate =
+    (allowReadToken: boolean): MiddlewareHandler<ApiEnv> =>
+    async (c, next) => {
+      const presented = bearerDigest(c.req.raw);
+      let personId: string | undefined;
+      let scoped = false;
+      if (presented !== undefined) {
+        for (const { hash, personId: id } of tokens) {
+          if (knownDigest(hash, presented)) personId = id;
+        }
+        if (allowReadToken && readHash !== undefined && knownDigest(readHash, presented)) {
+          scoped = true;
+          personId = readToken?.personId;
+        }
       }
-    }
-    if (personId === undefined) {
-      return c.json(
-        { error: { code: "forbidden", message: "A valid token is required.", retryable: false } },
-        401,
-      );
-    }
-    c.set("personId", personId);
-    await next();
-  };
-  app.use("/api/*", authenticate);
-  if (options.mcp !== undefined) registerMcp(app, engine, authenticate, options.mcp);
+      if (personId === undefined || presented === undefined) return unauthorized(c);
+      c.set("personId", personId);
+      c.set("authTokenId", presented);
+      c.set("mcpReadOnly", scoped);
+      await next();
+    };
+  app.use("/api/*", authenticate(false));
+  if (options.mcp !== undefined) registerMcp(app, engine, authenticate(true), options.mcp);
 
   registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
@@ -414,6 +446,39 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
 
 function digest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
+}
+
+function bearerDigest(request: Request): string | undefined {
+  const match = /^Bearer (\S+)$/.exec(request.headers.get("Authorization") ?? "");
+  return match?.[1] === undefined ? undefined : digest(match[1]);
+}
+
+function knownDigest(known: string, presented: string | undefined): boolean {
+  return (
+    presented !== undefined &&
+    timingSafeEqual(Buffer.from(known, "hex"), Buffer.from(presented, "hex"))
+  );
+}
+
+export function sameApiToken(left: string, right: string): boolean {
+  return knownDigest(digest(left), digest(right));
+}
+
+export function validateMcpReadToken(token: string): void {
+  if (token.length < 24 || token.length > 4096 || /[^A-Za-z0-9._~-]/u.test(token))
+    throw new Error(
+      "COW_MCP_READ_TOKEN must be 24–4096 URL-safe characters (letters, digits, '.', '_', '~', '-').",
+    );
+}
+
+/** Route scoped bearer requests through API guards only when MCP is enabled. */
+export function scopedMcpBearer(
+  token: string | undefined,
+  enabled: boolean,
+): (request: Request) => boolean {
+  if (!enabled || token === undefined) return () => false;
+  const hash = digest(token);
+  return (request) => knownDigest(hash, bearerDigest(request));
 }
 
 function decisionView(

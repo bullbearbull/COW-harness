@@ -3,21 +3,26 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createApi } from "../src/api/app.js";
+import { createApi, scopedMcpBearer } from "../src/api/app.js";
+import { isReservedServerSecretEnv } from "../src/settings.js";
+import { maskValue } from "../src/tools/redact.js";
 import { withWebUi } from "../src/web-static.js";
 import { setup } from "./helpers.js";
 
 const version = "2026-07-28";
 const versionKey = "io.modelcontextprotocol/protocolVersion";
 const origin = "http://127.0.0.1:8787";
+const readToken = "zzfake_zzfake_zzfake_zzfake_zzfake";
+const readAuth = { Authorization: `Bearer ${readToken}` };
 const engines: ReturnType<typeof setup>["engine"][] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const engine of engines.splice(0)) await engine.close();
 });
 
-function fixture(enabled = true) {
+function fixture(enabled = true, configured = false) {
   const state = setup();
   const { engine, ownerId, projectId } = state;
   engines.push(engine);
@@ -26,6 +31,7 @@ function fixture(enabled = true) {
   const other = engine.createProject({ key: "OTHER", name: "Fixture", ownerId: outsider.id });
   const api = createApi(engine, {
     tokens: [{ token: owner, personId: ownerId }],
+    ...(configured ? { mcpReadToken: { token: readToken, personId: ownerId } } : {}),
     ...(enabled ? { mcp: { listenerPort: 8787 } } : {}),
   });
   const auth = { Authorization: `Bearer ${owner}` };
@@ -268,7 +274,7 @@ it("does not serve the SPA instead of built MCP routes", async () => {
   }
 });
 
-it("bounds tool calls per principal without creating an MCP session", async () => {
+it("bounds tool calls per authenticated token without creating an MCP session", async () => {
   const f = fixture();
   const time = vi.spyOn(performance, "now").mockReturnValue(1000);
   const call = () => f.invoke("board_list_issues", { projectId: f.projectId });
@@ -280,4 +286,141 @@ it("bounds tool calls per principal without creating an MCP session", async () =
   expect((await f.call("ping")).status).toBe(200);
   time.mockReturnValue(60_000);
   expect((await call()).status).toBe(200);
+});
+
+it("allows only enabled MCP discovery and read tools with the owner's actual membership", async () => {
+  const f = fixture(true, true);
+  const row = f.issue();
+  for (const method of ["server/discover", "tools/list"]) {
+    expect((await f.call(method, {}, readAuth)).status).toBe(200);
+  }
+  for (const name of ["board_list_issues", "board_get_issue", "board_list_comments"]) {
+    const argumentsFor = (projectId: string) => ({
+      projectId,
+      ...(name === "board_list_issues" ? {} : { issueId: row.id }),
+    });
+    const read = (projectId: string) =>
+      f.call("tools/call", { name, arguments: argumentsFor(projectId) }, readAuth);
+    const response = await read(f.projectId);
+    expect(response.status).toBe(200);
+    expect((await response.json()).result.isError).toBeUndefined();
+    const remoteProject = await read(f.other.id);
+    const missingProject = await read("fixture-missing");
+    expect(await remoteProject.text()).toBe(await missingProject.text());
+  }
+  expect((await f.call("ping", {}, readAuth)).status).toBe(401);
+  expect((await f.call("ping")).status).toBe(200);
+  expect((await fixture(false, true).call("server/discover", {}, readAuth)).status).toBe(404);
+  expect((await fixture(false, true).call("server/discover")).status).toBe(404);
+});
+
+it("rejects a read bearer for REST reads and writes, SSE, health, and the served UI", async () => {
+  const f = fixture(true, true);
+  const dist = await mkdtemp(join(tmpdir(), "cow-read-bearer-web-"));
+  try {
+    await writeFile(join(dist, "index.html"), "<html>Fixture dashboard</html>");
+    const serveWeb = await withWebUi(f.api.fetch, dist);
+    const isScoped = scopedMcpBearer(readToken, true);
+    const fetch = (request: Request) =>
+      isScoped(request) ? f.api.fetch(request) : serveWeb(request);
+    for (const path of [
+      "/",
+      "/api/health",
+      "/api/projects",
+      `/api/projects/${f.projectId}/events`,
+      `/api/projects/${f.projectId}/issues`,
+    ]) {
+      const response = await fetch(
+        new Request(`${origin}${path}`, { headers: { ...readAuth, Accept: "text/event-stream" } }),
+      );
+      expect(response.status, path).toBe(401);
+      expect(await response.text()).not.toContain(readToken);
+    }
+    const response = await fetch(
+      new Request(`${origin}/api/projects/${f.projectId}/issues`, {
+        method: "POST",
+        headers: { ...readAuth, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Must not be written" }),
+      }),
+    );
+    expect(response.status).toBe(401);
+    expect(f.engine.board.listIssues(f.projectId)).toHaveLength(0);
+    expect((await fetch(new Request(`${origin}/`))).status).toBe(200);
+    expect((await f.rest("/health")).status).toBe(200);
+  } finally {
+    await rm(dist, { recursive: true, force: true });
+  }
+});
+
+it("treats a configured disabled MCP bearer like an unknown bearer on API and UI paths", async () => {
+  const f = fixture(false, true);
+  const dist = await mkdtemp(join(tmpdir(), "cow-disabled-bearer-web-"));
+  try {
+    await writeFile(join(dist, "index.html"), "<html>Fixture dashboard</html>");
+    const web = await withWebUi(f.api.fetch, dist);
+    const isScoped = scopedMcpBearer(readToken, false);
+    const request = (path: string, token: string) =>
+      new Request(`${origin}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    const fetch = (req: Request) => (isScoped(req) ? f.api.fetch(req) : web(req));
+    for (const [path, status] of [
+      ["/", 200],
+      ["/api/health", 200],
+      ["/api/projects", 401],
+      ["/mcp", 404],
+    ] as const) {
+      const configured = request(path, readToken);
+      expect(isScoped(configured)).toBe(false);
+      const known = await fetch(configured);
+      const unknown = await fetch(request(path, "fixture-unrecognized-token"));
+      expect(known.status, path).toBe(status);
+      expect(known.status, path).toBe(unknown.status);
+      expect(await known.text(), path).toBe(await unknown.text());
+    }
+  } finally {
+    await rm(dist, { recursive: true, force: true });
+  }
+});
+
+it("uses an independent bounded rate window for each credential", async () => {
+  const f = fixture(true, true);
+  const time = vi.spyOn(performance, "now").mockReturnValue(1000);
+  const call = (headers = readAuth) =>
+    f.call(
+      "tools/call",
+      { name: "board_list_issues", arguments: { projectId: f.projectId } },
+      headers,
+    );
+  for (let count = 0; count < 120; count++) expect((await call()).status).toBe(200);
+  expect((await call()).status).toBe(429);
+  expect((await call(f.auth)).status).toBe(200);
+  time.mockReturnValue(60_000);
+  expect((await call()).status).toBe(200);
+});
+
+it("treats the configured value and environment as secret in audit redaction", async () => {
+  const f = fixture(true, true);
+  vi.stubEnv("COW_MCP_READ_TOKEN", readToken);
+  expect(isReservedServerSecretEnv("cow_mcp_read_token")).toBe(true);
+  expect(maskValue({ COW_MCP_READ_TOKEN: readToken, detail: `Failure: ${readToken}` })).toEqual({
+    COW_MCP_READ_TOKEN: "<SECRET>",
+    detail: "Failure: <SECRET>",
+  });
+  await f.call("server/discover", {}, readAuth);
+  f.engine.log.append({
+    projectId: f.projectId,
+    threadId: null,
+    actor: { kind: "system", id: f.engine.system.id },
+    trust: "relay",
+    type: "tool.result",
+    payload: {
+      callId: "fixture",
+      result: {
+        ok: false,
+        error: { code: "forbidden", message: `Failure: ${readToken}`, retryable: false },
+      },
+    },
+  });
+  const snapshot = JSON.stringify(f.engine.log.list({ projectId: f.projectId }));
+  expect(snapshot).not.toContain(readToken);
+  expect(snapshot).toContain("Failure: <SECRET>");
 });

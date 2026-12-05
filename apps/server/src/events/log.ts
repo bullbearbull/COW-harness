@@ -38,6 +38,8 @@ export interface EventQuery {
   projectId?: string;
   threadId?: string;
   types?: string[];
+  /** Only events attributed to this exact cause. */
+  causedBy?: string;
   /** Only events with a matching top-level session identifier. */
   sessionId?: string;
   /** Only events with a matching top-level issue identifier. */
@@ -263,6 +265,7 @@ export class EventLog {
     if (query.projectId !== undefined) conditions.push(eq(event.projectId, query.projectId));
     if (query.threadId !== undefined) conditions.push(eq(event.threadId, query.threadId));
     if (query.types !== undefined) conditions.push(inArray(event.type, query.types));
+    if (query.causedBy !== undefined) conditions.push(eq(event.causedBy, query.causedBy));
     if (
       query.types !== undefined &&
       query.types.length > 0 &&

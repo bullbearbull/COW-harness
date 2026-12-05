@@ -5,6 +5,12 @@ import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
 import { roleSpec } from "../settings.js";
 import {
+  assertWorkerCallNotRepeated,
+  callFingerprint,
+  REPEATED_WORKER_FAILURE_MESSAGE,
+} from "../workers/repeated-failures.js";
+import { ToolFailure } from "./errors.js";
+import {
   resolveStartResume,
   sendBoardWorkerCall,
   unconfirmedDispatch,
@@ -98,6 +104,20 @@ function fallbackPost(
       };
 }
 
+/** Optional evidence may be unavailable without preventing durable settlement. */
+function safelyStoredRefusal(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+): DispatchOutcome | undefined {
+  try {
+    return deps.log.savepoint(() => storedRefusal(deps, row, post));
+  } catch {
+    console.warn("The engine could not read the Worker refusal evidence.");
+    return undefined;
+  }
+}
+
 function finish(
   deps: WorkerCallDeps,
   row: BoardDispatchRow,
@@ -120,14 +140,37 @@ function finish(
       ? { status: "started", sessionId: row.sessionId }
       : proposed;
     if (!board.settleBoardDispatch(row.id, phase, outcome)) return;
-    if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
-      // This request was never sent: release only its own pending lease.
-      if (board.getSession(row.sessionId)?.state === "pending") {
+    const confirmedStartRefusal =
+      phase === "sending" &&
+      row.recipe.kind === "start" &&
+      outcome.status === "failed" &&
+      (reason === "confirmed_refusal" ||
+        (row.source === "delegate" && safelyStoredRefusal(deps, row, post) !== undefined));
+    if (
+      row.recipe.kind === "start" &&
+      outcome.status === "failed" &&
+      (phase === "reserved" || confirmedStartRefusal) &&
+      board.getSession(row.sessionId)?.state === "pending"
+    ) {
+      // Never free the lease of an uncertain send; release only this reserved or refused start.
+      if (confirmedStartRefusal && row.source === "delegate") {
+        board.setSessionState(
+          row.sessionId,
+          "error",
+          { ...meta, causedBy: row.postEventId },
+          { confirmedStartRefusal: true },
+        );
+      } else {
         board.setSessionState(row.sessionId, "error", meta);
-        if (post.session.writes) board.finalizeSession(row.sessionId, meta);
       }
+      if (post.session.writes) board.finalizeSession(row.sessionId, meta);
+    }
+    if (phase === "reserved" && row.recipe.kind === "start" && outcome.status === "failed") {
       log.append({ ...meta, type: "session.start_released", payload: { ...ids, reason } });
-      if (row.source === "delegate" && reason === "resume_lookup_failed") {
+      if (
+        row.source === "delegate" &&
+        (reason === "resume_lookup_failed" || reason === "repeated_failure")
+      ) {
         log.append({ ...meta, type: "session.start_rejected", payload: ids });
       }
     } else if (
@@ -138,6 +181,43 @@ function finish(
         ...meta,
         type: row.recipe.kind === "start" ? "session.start_unknown" : "session.prompt_unknown",
         payload: { ...ids, ...(reason === undefined ? {} : { reason }) },
+      });
+    }
+    if (confirmedStartRefusal && row.source === "delegate") {
+      const recordRetry = () => {
+        const scope = {
+          projectId: issue.projectId,
+          issueId: issue.id,
+          sessionId: row.sessionId,
+          causedBy: row.postEventId,
+        };
+        if (log.list({ ...scope, types: ["session.start_rejected"], latest: 1 }).length === 0) {
+          log.append({
+            ...meta,
+            causedBy: row.postEventId,
+            type: "session.start_rejected",
+            payload: ids,
+          });
+        }
+      };
+      // Independent refusal evidence remains even if the optional marker fails.
+      try {
+        log.savepoint(recordRetry);
+      } catch {
+        console.warn("The engine could not record the Worker start refusal.");
+      }
+    }
+    if (
+      phase === "reserved" &&
+      row.recipe.kind === "prompt" &&
+      row.source === "delegate" &&
+      reason === "repeated_failure"
+    ) {
+      log.append({
+        ...meta,
+        type: "session.prompt_rejected",
+        payload: ids,
+        causedBy: row.recipe.attemptId,
       });
     }
     if (reason === "start_unknown" || reason === "start_failed") {
@@ -400,7 +480,8 @@ async function processReserved(
   }
   // This compare-and-set is durable before invoking the port. A restart may
   // see it after the call reached the gateway but before a reply was saved.
-  if (!(await claim(deps, row, mode))) return;
+  const preflight = await claim(deps, row, mode);
+  if (!preflight) return;
   const outcome = await sendBoardWorkerCall(
     deps,
     row.sessionId,
@@ -410,11 +491,16 @@ async function processReserved(
     post.meta,
     row.source,
     resume,
+    preflight,
   );
   finish(deps, row, "sending", outcome, post);
 }
 
-async function claim(deps: WorkerCallDeps, row: BoardDispatchRow, mode: Mode): Promise<boolean> {
+async function claim(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  mode: Mode,
+): Promise<false | { fingerprint: string | undefined }> {
   const delay =
     deps.dispatchRetryDelay ??
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -428,11 +514,46 @@ async function claim(deps: WorkerCallDeps, row: BoardDispatchRow, mode: Mode): P
         )
           return false;
         const latest = originalPost(deps, row);
-        return (
-          latest !== undefined &&
-          unavailable(deps, row, latest, mode) === undefined &&
-          board.claimBoardDispatch(row.id, deps.dispatchBootId)
+        if (
+          latest?.directive == null ||
+          board.getBoardDispatch(row.id)?.phase !== "reserved" ||
+          unavailable(deps, row, latest, mode) !== undefined
+        )
+          return false;
+        const fingerprint = callFingerprint(
+          log,
+          latest.issue.projectId,
+          latest.issue.id,
+          latest.session.roleId,
+          latest.session.model,
+          latest.session.effort,
+          latest.directive,
         );
+        try {
+          assertWorkerCallNotRepeated(log, latest.issue.projectId, latest.issue.id, fingerprint);
+        } catch (error) {
+          if (!(error instanceof ToolFailure) || error.message !== REPEATED_WORKER_FAILURE_MESSAGE)
+            throw error;
+          // Reject and settle in the same transaction while definitively
+          // unsent. A failed commit must never leave a sending receipt.
+          finish(
+            deps,
+            row,
+            "reserved",
+            {
+              status: "failed",
+              sessionId: row.sessionId,
+              error: {
+                code: "conflict",
+                message: REPEATED_WORKER_FAILURE_MESSAGE,
+              },
+            },
+            latest,
+            "repeated_failure",
+          );
+          return false;
+        }
+        return board.claimBoardDispatch(row.id, deps.dispatchBootId) ? { fingerprint } : false;
       });
     } catch (error) {
       // A throwing adapter is not proof of rollback. If the barrier exists,
@@ -462,6 +583,59 @@ export async function runPostDispatches(
   return deps.board.listBoardDispatches(postId);
 }
 
+function storedRefusal(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+): DispatchOutcome | undefined {
+  const start = row.recipe.kind === "start";
+  const scope = {
+    projectId: post.issue.projectId,
+    issueId: post.issue.id,
+    sessionId: row.sessionId,
+    causedBy: row.recipe.kind === "start" ? row.postEventId : row.recipe.attemptId,
+  };
+  const refused =
+    deps.log.list({
+      ...scope,
+      types: start
+        ? ["session.start_refused", "session.start_rejected"]
+        : row.source === "mention"
+          ? ["session.prompt_refused", "session.prompt_rejected"]
+          : ["session.prompt_rejected"],
+      latest: 1,
+    }).length > 0 ||
+    (!start &&
+      row.source === "delegate" &&
+      deps.log
+        .list({ ...scope, types: ["session.prompt_refused"] })
+        .some(
+          ({ line }) =>
+            line.actor.kind === "worker" &&
+            line.actor.id === post.session.workerId &&
+            line.payload.reason === "repeated_failure",
+        )) ||
+    (start &&
+      deps.log.list({ ...scope, types: ["session.updated"] }).some(({ line }) => {
+        const state = line.payload.state;
+        return (
+          line.payload.confirmedStartRefusal === true &&
+          typeof state === "object" &&
+          state !== null &&
+          "to" in state &&
+          state.to === "error"
+        );
+      }));
+  if (!refused) return undefined;
+  return start
+    ? workerStartNotSent(row.sessionId, undefined)
+    : {
+        status: "failed",
+        sessionId: row.sessionId,
+        error: { code: "conflict", message: "The Worker did not accept the prompt." },
+      };
+}
+
 /** Reconcile inherited uncertain sends before opening the delivery barrier. */
 export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): Promise<boolean> {
   const { board } = deps;
@@ -481,13 +655,14 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
         if (row.recipe.kind === "start" && post.session.startObserved) {
           finish(deps, row, "sending", { status: "started", sessionId: row.sessionId }, post);
         } else {
+          const refused = safelyStoredRefusal(deps, row, post);
           finish(
             deps,
             row,
             "sending",
-            unconfirmedDispatch(row.sessionId),
+            refused ?? unconfirmedDispatch(row.sessionId),
             post,
-            "interrupted_send",
+            refused === undefined ? "interrupted_send" : "confirmed_refusal",
           );
         }
       } catch {

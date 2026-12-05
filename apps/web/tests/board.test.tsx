@@ -1,5 +1,5 @@
 import { type DiffLineComment, EventLogLine } from "@cow-harness/protocol";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -15,6 +15,7 @@ import { ApiClient } from "../src/api/client";
 import type { MergeReview } from "../src/api/merge-review";
 import type { SetupStatus } from "../src/api/setup";
 import type { DecisionView, ThreadDetail } from "../src/api/types";
+import { WorkspaceDecisionCard } from "../src/components/MergeDecisionCard";
 import { ReviewDiff, useReviewLineComments } from "../src/components/ReviewDiff";
 import { CARD, COMPLETE_SETUP, eventId, PROJECT, streamEntry, THREAD, TS } from "./fixtures";
 
@@ -164,6 +165,9 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
   let reviewUnavailable = false;
   let commentsHead: string | undefined;
   let commentsBase: string | undefined;
+  let holdComments: Promise<void> | undefined;
+  let commentsFailure = false;
+  let commentsUnavailable = false;
   const nextReviews: Partial<MergeReview>[] = [];
   const submittedLineComments: unknown[] = [];
   let appendComment = false;
@@ -396,21 +400,26 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         lineComments.push(comment);
         return Response.json({ comment }, { status: 201 });
       }
+      const held = holdComments;
+      holdComments = undefined;
+      if (held !== undefined) await held;
+      if (commentsFailure)
+        return Response.json({ message: "internal /private/path fixture" }, { status: 502 });
       const before = query.get("before");
+      const unavailable = reviewUnavailable || commentsUnavailable;
       const end =
         before === null ? lineComments.length : lineComments.findIndex(({ id }) => id === before);
       const start = Math.max(0, end - linePageSize);
       const page = lineComments.slice(start, end);
       return Response.json({
-        liveReview: before !== null ? "skipped" : reviewUnavailable ? "unavailable" : "available",
-        baseSha: before !== null || reviewUnavailable ? null : (commentsBase ?? review.baseSha),
-        headSha:
-          before !== null || reviewUnavailable ? null : (commentsHead ?? review.currentHeadSha),
+        liveReview: before !== null ? "skipped" : unavailable ? "unavailable" : "available",
+        baseSha: before !== null || unavailable ? null : (commentsBase ?? review.baseSha),
+        headSha: before !== null || unavailable ? null : (commentsHead ?? review.currentHeadSha),
         nextCursor: start > 0 ? page[0]?.id : null,
         comments: page.map((comment) => ({
           ...comment,
           previousRevision:
-            before !== null || reviewUnavailable
+            before !== null || unavailable
               ? null
               : comment.baseSha !== (commentsBase ?? review.baseSha) ||
                 comment.headSha !== (commentsHead ?? review.currentHeadSha),
@@ -558,6 +567,15 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     },
     holdNextReview(reviewResult: Promise<void>) {
       holdReview = reviewResult;
+    },
+    holdNextComments(commentsResult: Promise<void>) {
+      holdComments = commentsResult;
+    },
+    failComments(fail = true) {
+      commentsFailure = fail;
+    },
+    markCommentsUnavailable() {
+      commentsUnavailable = true;
     },
     failRecoveryRead() {
       failFreshDecision = true;
@@ -1454,6 +1472,156 @@ describe("merge review from an issue", () => {
       held.resolve();
     }
     expect(await within(panel).findByText(/Read the review again/)).toBeTruthy();
+    expect(answerRequests(server)).toEqual([]);
+  });
+
+  it("blocks approval before a scheduled revision refresh starts and permits retry when ready", async () => {
+    const server = fakeBoardServer();
+    server.configureMergeDecision();
+    const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token }, server.fetchImpl);
+    const decision: DecisionView = {
+      ...DECISION,
+      request: {
+        ...DECISION.request,
+        options: [
+          { label: "Merge", consequence: "Approve this pinned revision.", executes: true },
+          { label: "Wait", consequence: "Do not merge now." },
+        ],
+        action: {
+          type: "pr.merge",
+          repo: "owner/example",
+          pr: 1,
+          headSha: approvedHead,
+          method: "squash",
+        },
+      },
+    };
+    const card = (revision: number) => (
+      <WorkspaceDecisionCard
+        api={api}
+        decision={decision}
+        threadId={THREAD}
+        onAccepted={() => {}}
+        stale={false}
+        revision={revision}
+      />
+    );
+    const { rerender } = render(card(0));
+    fireEvent.click(screen.getByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    await within(panel).findByRole("heading", { name: "Changed files" });
+    const merge = button(panel, "Merge");
+    expect(merge.disabled).toBe(false);
+    const preflight = deferred();
+    const nextComments = deferred();
+    const commentReads = () =>
+      server.requests().filter((path) => path === `/api/decisions/${CARD}/merge-review/comments`)
+        .length;
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      server.holdNextReview(preflight.promise);
+      fireEvent.click(merge);
+      server.holdNextComments(nextComments.promise);
+      rerender(card(1));
+      expect(commentReads()).toBe(1);
+      await act(async () => preflight.resolve());
+
+      // Still in the coalescing window: no new read has actually started yet.
+      expect(commentReads()).toBe(1);
+      expect(answerRequests(server)).toEqual([]);
+      expect(merge.disabled).toBe(true);
+      expect(
+        within(panel).getByText("The diff comments could not be verified. No answer was sent."),
+      ).toBeTruthy();
+
+      await act(async () => vi.runOnlyPendingTimersAsync());
+      expect(commentReads()).toBe(2);
+      expect(merge.disabled).toBe(true);
+      await act(async () => nextComments.resolve());
+      expect(merge.disabled).toBe(false);
+
+      await act(async () => fireEvent.click(merge));
+      expect(answerRequests(server)).toHaveLength(1);
+    } finally {
+      preflight.resolve();
+      nextComments.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["loading", "failed", "ready"] as const)(
+    "only sends in-flight approval when refreshed comments are ready (%s)",
+    async (commentState) => {
+      const server = fakeBoardServer();
+      server.externalLineComment("Previously displayed comment.");
+      const { user, panel } = await openReview(server);
+      await user.click(await within(panel).findByText(/notes.txt/));
+      await within(panel).findByText(/Previously displayed comment/);
+
+      const preflight = deferred();
+      const comments = deferred();
+      const commentsPath = `/api/decisions/${CARD}/merge-review/comments`;
+      server.holdNextReview(preflight.promise);
+      try {
+        await user.click(button(panel, "Merge"));
+        server.holdNextComments(comments.promise);
+        if (commentState !== "ready") server.setCommentsBase("d".repeat(40));
+        else server.externalLineComment("Newly loaded comment.");
+        if (commentState === "failed") server.failComments();
+
+        await act(async () => {
+          server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+        });
+        await waitFor(() =>
+          expect(server.requests().filter((path) => path === commentsPath)).toHaveLength(2),
+        );
+        if (commentState !== "loading") comments.resolve();
+        if (commentState === "failed")
+          await within(panel).findByText(/Diff comments could not be loaded/);
+        if (commentState === "ready") await within(panel).findByText(/Newly loaded comment/);
+        expect(within(panel).getByText(/Previously displayed comment/)).toBeTruthy();
+
+        preflight.resolve();
+        if (commentState === "ready") {
+          await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+        } else {
+          await within(panel).findByText(
+            "The diff comments could not be verified. No answer was sent.",
+          );
+          expect(answerRequests(server)).toEqual([]);
+        }
+      } finally {
+        preflight.resolve();
+        comments.resolve();
+      }
+    },
+  );
+
+  it("explains a comment-only failure and can retry without sending approval", async () => {
+    const server = fakeBoardServer();
+    server.failComments();
+    const { user, panel } = await openReview(server);
+    await within(panel).findByText(/Diff comments could not be loaded. Merge is unavailable/);
+    expect(panel.textContent).not.toContain("/private/path");
+    expect(button(panel, "Merge").disabled).toBe(true);
+    await user.click(button(panel, "Merge"));
+    expect(answerRequests(server)).toEqual([]);
+    server.failComments(false);
+
+    await user.click(button(panel, "Retry comments"));
+    await within(panel).findByRole("heading", { name: "Changed files" });
+    await waitFor(() => expect(button(panel, "Merge").disabled).toBe(false));
+    expect(answerRequests(server)).toEqual([]);
+  });
+
+  it("explains why Merge is disabled when there is no live revision or saved comment", async () => {
+    const server = fakeBoardServer();
+    server.markCommentsUnavailable();
+    const { user, panel } = await openReview(server);
+    await within(panel).findByText("The current review revision could not be verified.");
+    expect(button(panel, "Merge").disabled).toBe(true);
+    await user.click(button(panel, "Merge"));
     expect(answerRequests(server)).toEqual([]);
   });
 

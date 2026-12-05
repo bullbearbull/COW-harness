@@ -12,7 +12,7 @@ const SERVER_INFO_META = "io.modelcontextprotocol/serverInfo";
 const serverInfo = { name: "cow-harness", version: "0.0.0" };
 const maxBody = 1024 * 1024;
 // Small in-process read budget per authenticated person. The map is bounded by
-// the configured token principals, not by any identifier provided in the body.
+// the configured bearer credentials, not by any identifier provided in the body.
 const toolCallsPerMinute = 120;
 
 export interface McpOptions {
@@ -258,6 +258,17 @@ export function registerMcp(
         supported: [VERSION],
         requested: version,
       });
+    if (
+      c.get("mcpReadOnly") &&
+      method !== "server/discover" &&
+      method !== "tools/list" &&
+      method !== "tools/call"
+    ) {
+      return c.json(
+        { error: { code: "forbidden", message: "A valid token is required.", retryable: false } },
+        401,
+      );
+    }
     if (method === "server/discover" || method === "ping") {
       if (!EmptyParams.safeParse(params).success) return rpcError(c, id, -32602, "Invalid params");
       return result(
@@ -278,9 +289,10 @@ export function registerMcp(
       const entry = tools.find(({ definition }) => definition.name === call.data.name);
       if (!entry) return rpcError(c, id, -32602, "Unknown tool");
       const personId = c.get("personId");
+      const tokenId = c.get("authTokenId");
       const now = performance.now();
       const minute = Math.floor(now / 60_000);
-      const window = windows.get(personId);
+      const window = windows.get(tokenId);
       if (window?.minute === minute) {
         if (window.calls >= toolCallsPerMinute) {
           c.header("Retry-After", String(60 - Math.floor((now % 60_000) / 1000)));
@@ -288,7 +300,7 @@ export function registerMcp(
         }
         window.calls++;
       } else {
-        windows.set(personId, { minute, calls: 1 });
+        windows.set(tokenId, { minute, calls: 1 });
       }
       try {
         return result(c, id, entry.run(engine, personId, call.data.arguments ?? {}));

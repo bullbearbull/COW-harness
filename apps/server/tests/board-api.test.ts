@@ -3,7 +3,7 @@ import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta, NewIssue } from "../src/board.js";
-import { unconnectedWorkers } from "../src/ports.js";
+import { unconnectedWorkers, type WorkerGateway } from "../src/ports.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { setup } from "./helpers.js";
 
@@ -777,6 +777,12 @@ describe("board HTTP API", () => {
     expect(prompt).toHaveBeenCalledWith(session.id, "Use the updated issue body.", {
       requireRuntime: true,
       fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      attemptId: s.engine.log.list({
+        projectId: s.projectId,
+        types: ["session.prompt_attempted"],
+        sessionId: session.id,
+        latest: 1,
+      })[0]?.line.id,
     });
     expect(s.board.listSessions(issue.id)).toHaveLength(1);
 
@@ -901,6 +907,52 @@ describe("board HTTP API", () => {
     ]);
   });
 
+  it.each(["current format", "legacy format"] as const)(
+    "does not retry unchanged delegation after a %s mention refusal",
+    async (format) => {
+      const s = fixture();
+      const issue = s.issue({ description: "Fixture delegated directive." });
+      const path = `/issues/${issue.id}`;
+      const patch = { delegateId: s.workerId };
+      await checked(s.request, path, "PATCH", 200, patch);
+      const session = s.board.listSessions(issue.id)[0];
+      if (session === undefined) throw new Error("Missing fixture session");
+      const prompt = vi
+        .spyOn(s.workers, "prompt")
+        .mockImplementationOnce(unconnectedWorkers.prompt);
+      if (format === "legacy format") {
+        const append = s.engine.log.append.bind(s.engine.log);
+        vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+          if (event.type === "session.prompt_attempted" && event.payload.source === "mention") {
+            const { source: _source, ...payload } = event.payload;
+            return append({ ...event, payload });
+          }
+          return append(
+            event.type === "session.prompt_refused"
+              ? { ...event, type: "session.prompt_rejected" }
+              : event,
+          );
+        });
+      }
+      const response = await checked(s.request, `${path}/comments`, "POST", 201, {
+        body: "@worker fixture mention",
+      });
+      expect(await response.json()).toMatchObject({
+        mentionDispatches: [{ status: "failed", sessionId: session.id }],
+      });
+      expect(
+        s.engine.log.list({
+          types: [
+            format === "legacy format" ? "session.prompt_rejected" : "session.prompt_refused",
+          ],
+        }),
+      ).toHaveLength(1);
+      const repeated = await checked(s.request, path, "PATCH", 200, patch);
+      expect(await repeated.json()).not.toHaveProperty("dispatch");
+      expect(prompt).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["unknown", "not recorded"] as const)(
     "does not retry a follow-up whose refusal is %s",
     async (mode) => {
@@ -946,6 +998,53 @@ describe("board HTTP API", () => {
       expect(s.board.listSessions(before.id)).toHaveLength(1);
     },
   );
+
+  it("retries the same delegate PATCH only after exact queued refusal evidence survives its audit failure", async () => {
+    const s = fixture();
+    const issue = s.issue({ description: "Initial directive." });
+    const path = `/issues/${issue.id}`;
+    await checked(s.request, path, "PATCH", 200, { delegateId: s.workerId });
+    await checked(s.request, path, "PATCH", 200, { delegateId: null });
+    const patch = { delegateId: s.workerId, description: "Follow-up directive." };
+    const gateway: WorkerGateway = s.workers;
+    const prompt = vi.spyOn(gateway, "prompt");
+    const accepted = await (await checked(s.request, path, "PATCH", 200, patch)).json();
+    expect(accepted).toMatchObject({ dispatch: { status: "prompted" } });
+    const sessionId = accepted.dispatch.sessionId;
+    const attempt = prompt.mock.calls[0]?.[2]?.attemptId;
+    if (typeof attempt !== "string") throw new Error("Missing delegate attempt");
+    const proof = {
+      projectId: s.projectId,
+      threadId: issue.threadId,
+      trust: "relay" as const,
+      type: "session.prompt_refused",
+      causedBy: attempt,
+      payload: { issueId: issue.id, sessionId, reason: "repeated_failure" },
+    };
+    s.engine.log.append({ ...proof, actor: { kind: "human", id: s.ownerId } });
+    const unproven = await (await checked(s.request, path, "PATCH", 200, patch)).json();
+    expect(unproven).not.toHaveProperty("dispatch");
+    expect(prompt).toHaveBeenCalledOnce();
+    s.engine.log.append({ ...proof, actor: { kind: "worker", id: s.workerId } });
+    // The normal rejection audit/activity were not saved; the separate
+    // exact Worker proof is enough to make a new, authored retry.
+    expect(s.engine.log.list({ types: ["session.prompt_rejected"] })).toEqual([]);
+    const retried = await (await checked(s.request, path, "PATCH", 200, patch)).json();
+    expect(retried).toMatchObject({ dispatch: { status: "prompted", sessionId } });
+    expect(prompt).toHaveBeenCalledTimes(2);
+    const nextAttempt = prompt.mock.calls[1]?.[2]?.attemptId;
+    expect(nextAttempt).toEqual(expect.any(String));
+    expect(nextAttempt).not.toBe(attempt);
+    expect(
+      s.engine.log.list({
+        projectId: s.projectId,
+        issueId: issue.id,
+        sessionId,
+        types: ["session.prompt_attempted"],
+        latest: 1,
+      })[0]?.line.id,
+    ).toBe(nextAttempt);
+  });
 
   it.each(["", "   "] as const)(
     "rejects a blank existing-session follow-up before committing (%j)",
@@ -1129,10 +1228,10 @@ describe("board HTTP API", () => {
     const retry = await checked(s.request, `/issues/${issue.id}`, "PATCH", 200, {
       delegateId: s.workerId,
     });
-    expect(await retry.json()).not.toHaveProperty("dispatch");
-    expect(gateway).toHaveBeenCalledOnce();
+    expect(await retry.json()).toMatchObject({ dispatch: { status: "started" } });
+    expect(gateway).toHaveBeenCalledTimes(2);
     expect(s.board.listIssues(s.projectId)).toHaveLength(1);
-    expect(s.board.listSessions(issue.id)).toHaveLength(1);
+    expect(s.board.listSessions(issue.id)).toHaveLength(2);
   });
 
   it("persists an empty initial directive before dispatch and does not retry an in-flight start", async () => {

@@ -8,6 +8,7 @@ export const REPEATED_WORKER_FAILURES = 3;
 const IDENTITY = "session.call_identity";
 const SAMPLE = "session.failure_sample";
 const CLEAR = "session.failure_clear";
+const NOTICE = "session.failure_notice";
 const TOOL = "session.tool_failure_observed";
 const MODEL_ERRORS = new Set([
   "auth",
@@ -19,7 +20,7 @@ const MODEL_ERRORS = new Set([
   "plan_preset_disabled",
   "other",
 ]);
-const BLOCKED =
+export const REPEATED_WORKER_FAILURE_MESSAGE =
   "The same Worker call has repeatedly failed. Defer the task or choose a different allowed model.";
 type ProjectMeta = ChangeMeta & { projectId: string };
 
@@ -84,7 +85,8 @@ export function assertWorkerCallNotRepeated(
     types: [SAMPLE, CLEAR],
     latest: REPEATED_WORKER_FAILURES,
   });
-  if (identical(recent, fingerprint)) throw new ToolFailure("conflict", BLOCKED);
+  if (identical(recent, fingerprint))
+    throw new ToolFailure("conflict", REPEATED_WORKER_FAILURE_MESSAGE);
 }
 
 export function workerToolObservation(
@@ -137,6 +139,60 @@ export function workerToolObservation(
   } catch {
     // An observation cannot change the result of a tool that already ran.
   }
+}
+
+/** Before notice receipts existed, the note named the threshold sample's
+ * source event. Preserve that delivery without treating an absent note as sent. */
+function previousNotice(
+  log: EventLog,
+  scope: { projectId: string; issueId: string; threadId: string },
+  latest: StoredEvent[],
+  fingerprint: string,
+  key: string | undefined,
+  systemId: string,
+): string | undefined {
+  const earliest = [...latest];
+  let before = earliest[0]?.seq;
+  while (before !== undefined) {
+    const page = log
+      .list({
+        projectId: scope.projectId,
+        issueId: scope.issueId,
+        types: [SAMPLE, CLEAR],
+        beforeSeq: before,
+        latest: 128,
+      })
+      .reverse();
+    for (const sample of page) {
+      if (
+        sample.line.type !== SAMPLE ||
+        sample.line.payload.fingerprint !== fingerprint ||
+        sample.line.payload.key !== key
+      ) {
+        before = undefined;
+        break;
+      }
+      earliest.unshift(sample);
+      earliest.pop();
+      before = sample.seq;
+    }
+    if (page.length < 128) break;
+  }
+  const cause = earliest[REPEATED_WORKER_FAILURES - 1]?.line.causedBy;
+  if (cause === undefined) return undefined;
+  return log
+    .list({
+      projectId: scope.projectId,
+      threadId: scope.threadId,
+      types: ["message.thread.note"],
+      causedBy: cause,
+    })
+    .find(
+      ({ line }) =>
+        line.actor.kind === "system" &&
+        line.actor.id === systemId &&
+        field(line.payload.body, "text") === REPEATED_WORKER_FAILURE_MESSAGE,
+    )?.line.id;
 }
 
 export function attachRepeatedFailureMonitoring({
@@ -252,32 +308,80 @@ export function attachRepeatedFailureMonitoring({
           log.append({ ...meta, type: CLEAR, payload: { issueId, sessionId } });
           return;
         }
-        log.append({ ...meta, type: SAMPLE, payload: { issueId, sessionId, fingerprint, key } });
-        if (identical(previous, fingerprint)) return;
-        if (
-          !identical(
-            [...previous, { line: { type: SAMPLE, payload: { fingerprint, key } } }],
+        const last = previous.at(-1)?.line;
+        const lastStreak = last?.payload.streak;
+        const sameStreak =
+          last?.type === SAMPLE &&
+          last.payload.fingerprint === fingerprint &&
+          last.payload.key === key;
+        const streak = sameStreak && typeof lastStreak === "string" ? lastStreak : line.id;
+        const inheritedNotice = sameStreak ? last?.payload.legacyNoticeId : undefined;
+        const legacyNotice =
+          typeof inheritedNotice === "string"
+            ? inheritedNotice
+            : lastStreak === undefined &&
+                sameStreak &&
+                issue.threadId !== null &&
+                identical(previous, fingerprint)
+              ? previousNotice(
+                  log,
+                  { projectId: line.project, issueId, threadId: issue.threadId },
+                  previous,
+                  fingerprint,
+                  key,
+                  systemId,
+                )
+              : undefined;
+        // Record the old delivery with the evidence, not the receipt. A
+        // failed receipt write must not forget that the legacy note exists.
+        const sample = log.append({
+          ...meta,
+          type: SAMPLE,
+          payload: {
+            issueId,
+            sessionId,
             fingerprint,
-          )
-        )
-          return;
+            key,
+            streak,
+            ...(legacyNotice === undefined ? {} : { legacyNoticeId: legacyNotice }),
+          },
+        });
+        if (!identical([...previous, { line: sample }], fingerprint)) return;
         if (issue.threadId === null) return;
-        return { from, threadId: issue.threadId };
+        return { from, threadId: issue.threadId, issueId, sessionId, streak, legacyNotice };
       });
       if (alert === undefined) return;
       // Failed notices must not roll back the already recorded evidence.
       log.savepoint(() => {
         const thread = board.getThread(alert.threadId);
         if (thread?.projectId !== line.project) return;
-        messages.post({
+        const lastNotice = log.list({
+          projectId: line.project,
+          issueId: alert.issueId,
+          types: [NOTICE],
+          latest: 1,
+        })[0]?.line;
+        if (lastNotice?.payload.streak === alert.streak) return;
+        const noteId =
+          alert.legacyNotice ??
+          messages.post({
+            projectId: line.project,
+            threadId: alert.threadId,
+            trust: "relay",
+            from: alert.from,
+            to: { kind: "orchestrator", id: thread.orchestratorId },
+            kind: "thread.note",
+            body: { text: REPEATED_WORKER_FAILURE_MESSAGE },
+            causedBy: line.id,
+          }).id;
+        log.append({
           projectId: line.project,
           threadId: alert.threadId,
+          actor: alert.from,
           trust: "relay",
-          from: alert.from,
-          to: { kind: "orchestrator", id: thread.orchestratorId },
-          kind: "thread.note",
-          body: { text: BLOCKED },
-          causedBy: line.id,
+          type: NOTICE,
+          causedBy: noteId,
+          payload: { issueId: alert.issueId, sessionId: alert.sessionId, streak: alert.streak },
         });
       });
     } catch {

@@ -10,7 +10,9 @@ import { isReservedServerSecretEnv } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import type { WriteRunnerStatus } from "../workers/runner-workspace.js";
 
-export type SetupEnv = { Variables: { personId: string } };
+import type { ApiEnv } from "./app.js";
+
+export type SetupEnv = ApiEnv;
 
 export interface SetupOptions {
   /** Only safe metadata exposed by the configured providers. */

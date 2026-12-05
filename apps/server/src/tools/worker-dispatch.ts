@@ -306,7 +306,11 @@ export function prepareWorkerCall(
           : undefined;
       // This reservation commits before dispatch so concurrent identical
       // PATCHes cannot both spend the same rejected attempt.
-      const event = log.append({ ...promptMeta, type: "session.prompt_attempted", payload });
+      const event = log.append({
+        ...promptMeta,
+        type: "session.prompt_attempted",
+        payload: { ...payload, source },
+      });
       const waiting =
         deps.dispatchCanSend?.() === false ||
         board.hasPendingQueuedWorkerPrompt(plan.sessionId) ||
@@ -339,6 +343,7 @@ export function prepareWorkerCall(
           }
           await deps.workers.prompt(plan.sessionId, input.directive, {
             requireRuntime: true,
+            ...(source === "delegate" ? { attemptId: attempt.id } : {}),
             ...(fingerprint === undefined ? {} : { fingerprint }),
           });
         } catch (error) {
@@ -498,6 +503,7 @@ async function sendWorkerStart(
   meta: ChangeMeta & { projectId: string },
   source: "worker_call" | "delegate" | "mention",
   lookup?: { project: ProjectRow; issue: IssueRow },
+  preflight?: { fingerprint: string | undefined },
 ): Promise<void> {
   const { board, log, workers } = deps;
   const { sessionId, issueId } = request;
@@ -508,15 +514,18 @@ async function sendWorkerStart(
         ? undefined
         : resolveStartResume(deps, request, lookup.project, lookup.issue);
     const resume = pendingResume === undefined ? undefined : await pendingResume;
-    const fingerprint = callFingerprint(
-      log,
-      meta.projectId,
-      issueId,
-      request.role,
-      request.model,
-      request.effort,
-      request.directive,
-    );
+    const fingerprint =
+      preflight !== undefined
+        ? preflight.fingerprint
+        : callFingerprint(
+            log,
+            meta.projectId,
+            issueId,
+            request.role,
+            request.model,
+            request.effort,
+            request.directive,
+          );
     assertWorkerCallNotRepeated(log, meta.projectId, issueId, fingerprint);
     if (source === "worker_call") {
       if (board.getSession(sessionId)?.state !== "pending")
@@ -540,8 +549,21 @@ async function sendWorkerStart(
     try {
       if (rejected) {
         log.transaction(() => {
-          board.setSessionState(sessionId, "error", meta);
+          board.setSessionState(
+            sessionId,
+            "error",
+            meta,
+            preflight === undefined ? undefined : { confirmedStartRefusal: true },
+          );
           if (request.branch !== null) board.finalizeSession(sessionId, meta);
+          if (preflight !== undefined) {
+            try {
+              log.savepoint(() => log.append({ ...meta, type: "session.start_refused", payload }));
+            } catch {
+              // The causal state event remains available to startup recovery.
+              console.warn("The engine could not record the Worker start refusal.");
+            }
+          }
         });
         if (source === "delegate") log.append({ ...meta, type: "session.start_rejected", payload });
       } else if (lookup !== undefined) {
@@ -595,48 +617,53 @@ export async function sendBoardWorkerCall(
   meta: ChangeMeta & { projectId: string },
   source: "delegate" | "mention",
   resume?: Awaited<ReturnType<WorkerResume>>,
+  preflight?: { fingerprint: string | undefined },
 ): Promise<DispatchOutcome> {
   try {
     if (recipe.kind === "start") {
-      await sendWorkerStart(deps, { ...recipe.request, ...resume, directive }, meta, source);
+      await sendWorkerStart(
+        deps,
+        { ...recipe.request, ...resume, directive },
+        meta,
+        source,
+        undefined,
+        preflight,
+      );
       return { status: "started", sessionId };
     }
     const stored = deps.board.getSession(sessionId);
     if (stored === undefined) return workerStartNotSent(sessionId, notFound("The session"));
-    const fingerprint = callFingerprint(
-      deps.log,
-      meta.projectId,
-      issueId,
-      stored.roleId,
-      stored.model,
-      stored.effort,
-      directive,
-    );
+    const fingerprint =
+      preflight !== undefined
+        ? preflight.fingerprint
+        : callFingerprint(
+            deps.log,
+            meta.projectId,
+            issueId,
+            stored.roleId,
+            stored.model,
+            stored.effort,
+            directive,
+          );
     try {
-      assertWorkerCallNotRepeated(deps.log, meta.projectId, issueId, fingerprint);
-    } catch {
-      if (source === "delegate")
-        deps.log.append({
-          ...meta,
-          type: "session.prompt_rejected",
-          payload: { issueId, sessionId },
-          causedBy: recipe.attemptId,
-        });
-      return new DelegateDispatchFailure(sessionId, "prompt", new WorkerPromptRejected("conflict"))
-        .outcome;
-    }
-    try {
+      try {
+        assertWorkerCallNotRepeated(deps.log, meta.projectId, issueId, fingerprint);
+      } catch (error) {
+        if (!(error instanceof ToolFailure)) throw error;
+        throw new WorkerPromptRejected("conflict");
+      }
       await deps.workers.prompt(sessionId, directive, {
         requireRuntime: true,
+        attemptId: recipe.attemptId,
         ...(fingerprint === undefined ? {} : { fingerprint }),
       });
     } catch (error) {
       const rejected = error instanceof WorkerPromptRejected;
-      if (rejected && source === "delegate") {
+      if (rejected && (source === "delegate" || preflight !== undefined)) {
         try {
           deps.log.append({
             ...meta,
-            type: "session.prompt_rejected",
+            type: source === "delegate" ? "session.prompt_rejected" : "session.prompt_refused",
             payload: { issueId, sessionId },
             causedBy: recipe.attemptId,
           });

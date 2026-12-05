@@ -45,13 +45,17 @@ that option is not implemented. Disconnect to clear the saved connection.
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `COW_MCP` | Off | Set to `1` for the authenticated `POST /mcp` board read endpoint. |
+| `COW_MCP_READ_TOKEN` | Unset | Optional secret, 24–4096 URL-safe characters (letters, digits, `-_.~`), no whitespace, distinct from `COW_OWNER_TOKEN`; recognized only when MCP is enabled. |
 
-Use the same bearer token as the REST API. MCP supports only revision
+Give MCP clients the read-only token, not the owner token. The read token only
+works for discovery and the board read tools on enabled MCP, with the owner's
+project scope. It cannot use REST, SSE, or the UI. The owner token remains
+compatible with MCP. MCP supports only revision
 2026-07-28; legacy clients that use `initialize` are not supported.
 Clients that send an `Origin` header must be same-origin on the local HTTP
 listener. Native clients may omit `Origin`, but still need a bearer token.
 Keep the listener private and terminate TLS for remote access. The server
-rate-limits tool calls to 120 per authenticated person per process per minute;
+rate-limits tool calls to 120 per authenticated token per process per minute;
 a `429` response includes `Retry-After`. This counter is separate from the
 MCP protocol: there are no sessions, and every request authenticates and
 validates its metadata independently.
@@ -227,9 +231,12 @@ runner before backing up workspace files.
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
-readable by an older server. Once the database reaches schema v21, an older
-binary requires restoring a pre-upgrade backup. Restoring that backup loses
-database writes made after it was taken.
+readable by an older server. The budget and Worker-failure upgrade brings the
+database to schema v22. A server that supports only v21 (or earlier) refuses to
+open it. Stop the upgraded server, then restore the consistent pre-upgrade SQLite
+backup and the matching server image before restarting. Do not downgrade the
+schema in place or point the old image at the upgraded database. Restoring the
+backup loses database writes made after it was taken.
 
 For a code-only rollback that retains a schema-compatible database, restore the
 pre-upgrade database if you need to remove the seeded Explore role and can

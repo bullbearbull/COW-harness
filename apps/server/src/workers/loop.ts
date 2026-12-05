@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   type Activity,
   ActorKind,
@@ -35,7 +36,12 @@ import {
   RepairCleanupFailure,
 } from "./finalization-ports.js";
 import { brief, inputSummary, mask, toolFailure, type WorkerToolFailure } from "./records.js";
-import { recordCallIdentity, workerToolObservation } from "./repeated-failures.js";
+import {
+  assertWorkerCallNotRepeated,
+  REPEATED_WORKER_FAILURE_MESSAGE,
+  recordCallIdentity,
+  workerToolObservation,
+} from "./repeated-failures.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -117,6 +123,8 @@ interface Deadline {
 interface QueuedPrompt {
   message: ModelMessage;
   fingerprint?: string;
+  attemptId?: string;
+  deferredActivity?: string;
 }
 
 interface Runtime {
@@ -161,6 +169,7 @@ const CLEANUP_MS = 5_000;
 const CLEANUP_RETRY_MS = 100;
 const FINALIZATION_MS = 120_000;
 const TERMINAL_ATTEMPTS = 3;
+const QUEUED_GATE_ATTEMPTS = 3;
 const TERMINAL_RETRY_MS = 100;
 const TIMER_MAX_MS = 2_147_483_647;
 
@@ -226,7 +235,7 @@ export class BuiltinWorkers implements WorkerGateway {
   async prompt(
     sessionId: string,
     text: string,
-    options?: { requireRuntime?: boolean; fingerprint?: string },
+    options?: { requireRuntime?: boolean; fingerprint?: string; attemptId?: string },
   ): Promise<void> {
     if (this.#shutdown.signal.aborted) throw new WorkerPromptRejected("conflict");
     const { board } = this.#deps;
@@ -244,9 +253,28 @@ export class BuiltinWorkers implements WorkerGateway {
     if (text.trim().length === 0) {
       throw new ToolFailure("invalid_input", "A Worker prompt must not be blank.");
     }
+    const body = mask(text, Number.MAX_SAFE_INTEGER);
     const pending: QueuedPrompt = {
       message: { role: "user", content: text },
-      ...(options?.fingerprint === undefined ? {} : { fingerprint: options.fingerprint }),
+      ...(options?.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+      ...(options?.fingerprint === undefined
+        ? {}
+        : { fingerprint: options.fingerprint, deferredActivity: body }),
+    };
+    const record = (
+      scope: Pick<Runtime, "row" | "issue" | "projectId" | "callerId">,
+      state?: SessionState,
+    ) => {
+      if (pending.deferredActivity === undefined) {
+        this.#emit(scope, { type: "prompt", body }, state);
+        return;
+      }
+      // Preserve admission/state evidence without logging the directive
+      // before the repeated-failure gate decides it can reach the model.
+      this.#deps.log.transaction(() => {
+        this.#event(scope, "session.prompt_buffered", {}, pending.attemptId);
+        if (state !== undefined) board.setSessionState(row.id, state, this.#meta(scope));
+      });
     };
     if (session === undefined) {
       if (options?.requireRuntime === true) throw new WorkerPromptRejected("conflict");
@@ -259,10 +287,12 @@ export class BuiltinWorkers implements WorkerGateway {
       waiting.push(pending);
       this.#waitingPrompts.set(row.id, waiting);
       try {
-        this.#emit(
-          { row, issue, projectId: issue.projectId, callerId: this.#caller(board, row, issue) },
-          { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
-        );
+        record({
+          row,
+          issue,
+          projectId: issue.projectId,
+          callerId: this.#caller(board, row, issue),
+        });
       } catch (error) {
         removePrompt(waiting, pending);
         if (waiting.length === 0 && this.#waitingPrompts.get(row.id) === waiting) {
@@ -274,11 +304,7 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     session.prompts.push(pending);
     try {
-      this.#emit(
-        session,
-        { type: "prompt", body: mask(text, Number.MAX_SAFE_INTEGER) },
-        row.state === "pending" ? undefined : "active",
-      );
+      record(session, row.state === "pending" ? undefined : "active");
     } catch (error) {
       removePrompt(session.prompts, pending);
       throw error;
@@ -777,14 +803,92 @@ export class BuiltinWorkers implements WorkerGateway {
           generateText({
             ...options,
             abortSignal: signal,
-            prepareStep: ({ messages, stepNumber }) => {
+            prepareStep: async ({ messages, stepNumber }) => {
               checkTime();
               if (remaining === 0) throw stepLimit();
               remaining--;
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
               if (remaining === 0) session.acceptingPrompts = false;
-              const pending = session.prompts.splice(0);
+              const queued = session.prompts.slice();
+              let allowed: boolean[] | undefined;
+              for (let attempt = 0; allowed === undefined; attempt++) {
+                try {
+                  // A transient lookup cannot consume prompts or write
+                  // partial refusal effects. Recheck the whole same batch.
+                  allowed = queued.map((entry) => {
+                    if (entry === session.repairPrompt) return true;
+                    try {
+                      assertWorkerCallNotRepeated(
+                        this.#deps.log,
+                        projectId,
+                        issue.id,
+                        entry.fingerprint,
+                      );
+                      return true;
+                    } catch (error) {
+                      if (
+                        error instanceof ToolFailure &&
+                        error.message === REPEATED_WORKER_FAILURE_MESSAGE
+                      )
+                        return false;
+                      throw error;
+                    }
+                  });
+                } catch {
+                  if (attempt + 1 >= QUEUED_GATE_ATTEMPTS)
+                    throw new ToolFailure(
+                      "upstream",
+                      "The Worker could not verify queued directives.",
+                    );
+                  await delay(10, undefined, { signal });
+                  checkTime();
+                }
+              }
+              // New arrivals, if any, stay queued for the next request.
+              session.prompts.splice(0, queued.length);
+              const pending = queued.filter((entry, index) => {
+                if (allowed[index]) {
+                  if (entry.deferredActivity !== undefined) {
+                    try {
+                      this.#emit(session, { type: "prompt", body: entry.deferredActivity });
+                    } catch {
+                      console.warn("The Worker could not record an accepted queued directive.");
+                    }
+                  }
+                  return true;
+                }
+                if (entry.attemptId !== undefined) {
+                  // Persist mechanically scoped delegate retry evidence
+                  // independently of the optional denial audit and UI note.
+                  try {
+                    this.#deps.log.savepoint(() => {
+                      this.#event(
+                        session,
+                        "session.prompt_refused",
+                        { reason: "repeated_failure" },
+                        entry.attemptId,
+                      );
+                    });
+                  } catch {
+                    console.warn("The Worker could not record the queued directive outcome.");
+                  }
+                }
+                try {
+                  this.#deps.log.savepoint(() => {
+                    this.#event(
+                      session,
+                      "session.prompt_rejected",
+                      { reason: "repeated_failure", code: "conflict" },
+                      entry.attemptId,
+                    );
+                    this.#emit(session, { type: "error", body: REPEATED_WORKER_FAILURE_MESSAGE });
+                  });
+                } catch {
+                  console.warn("The Worker could not record a queued directive refusal.");
+                }
+                return false;
+              });
               const submitted = pending.filter((entry) => entry !== session.repairPrompt);
               if (submitted.length > 0) {
                 // Use the directive(s) consumed by this request, never a later
@@ -1349,10 +1453,16 @@ export class BuiltinWorkers implements WorkerGateway {
     };
   }
 
-  #event(session: Runtime, type: string, data: Record<string, unknown>): void {
+  #event(
+    session: Pick<Runtime, "row" | "issue" | "projectId">,
+    type: string,
+    data: Record<string, unknown>,
+    causedBy?: string,
+  ): void {
     this.#deps.log.append({
       ...this.#meta(session),
       type,
+      causedBy,
       payload: { sessionId: session.row.id, issueId: session.issue.id, ...data },
     });
   }

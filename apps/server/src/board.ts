@@ -1136,34 +1136,124 @@ export class Board extends BoardData {
       sql`json_extract(${t.event.payload}, '$.sessionId') = ${latest.id}`,
     );
     if (latest.trigger === "delegate" && latest.state === "error") {
-      return (
-        this.#db
-          .select({ id: t.event.id })
-          .from(t.event)
-          .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
-          .get() !== undefined
-      );
+      const canonical = this.#db
+        .select({ id: t.event.id })
+        .from(t.event)
+        .where(and(eventScope, eq(t.event.type, "session.start_rejected")))
+        .get();
+      if (canonical !== undefined) return true;
+      const refusal = this.#db
+        .select({ id: t.event.id, postEventId: t.boardDispatch.postEventId })
+        .from(t.event)
+        .innerJoin(
+          t.boardDispatch,
+          and(
+            eq(t.boardDispatch.sessionId, latest.id),
+            eq(t.boardDispatch.source, "delegate"),
+            eq(t.boardDispatch.postEventId, t.event.causedBy),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'`,
+          ),
+        )
+        .where(
+          and(
+            eventScope,
+            eq(t.event.type, "session.updated"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_type(${t.event.payload}, '$.confirmedStartRefusal') = 'true'`,
+            sql`json_extract(${t.event.payload}, '$.state.to') = 'error'`,
+          ),
+        )
+        .get();
+      const proven = refusal === undefined ? undefined : this.#log.get(refusal.id)?.line;
+      if (proven === undefined || refusal === undefined) return false;
+      try {
+        this.#log.savepoint(() => {
+          this.#log.append({
+            projectId: issue.projectId,
+            threadId: proven.thread,
+            actor: proven.actor,
+            trust: proven.trust,
+            type: "session.start_rejected",
+            causedBy: refusal.postEventId,
+            payload: { sessionId: latest.id, issueId: issue.id },
+          });
+        });
+      } catch {
+        console.warn("The engine could not backfill a confirmed Worker start refusal.");
+      }
+      return true;
     }
     const state = SessionState.safeParse(latest.state);
     if (!state.success || !isOpenSession(state.data)) return false;
 
     const attempt = this.#db
-      .select({ id: t.event.id })
+      .select({
+        id: t.event.id,
+        source: sql<string | null>`json_extract(${t.event.payload}, '$.source')`,
+      })
       .from(t.event)
       .where(and(eventScope, eq(t.event.type, "session.prompt_attempted")))
       .orderBy(desc(t.event.seq))
       .get();
-    // A late refusal for an older attempt must not reopen a retry after a newer attempt.
+    // A mention must not reopen a delegate retry, including receipts written
+    // by versions that did not put the source on the attempt event.
+    if (!attempt || (attempt.source !== null && attempt.source !== "delegate")) return false;
+    if (
+      attempt.source === null &&
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, latest.id),
+            eq(t.boardDispatch.source, "mention"),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.attemptId') = ${attempt.id}`,
+          ),
+        )
+        .get() !== undefined
+    )
+      return false;
+    // A late refusal may correct an unknown receipt, but not while the
+    // exact attempt is still being settled. A receipt alone is not proof.
+    const pendingBuffer = this.#db
+      .select({ id: t.boardDispatch.id })
+      .from(t.boardDispatch)
+      .where(
+        and(
+          eq(t.boardDispatch.sessionId, latest.id),
+          eq(t.boardDispatch.source, "delegate"),
+          sql`json_extract(${t.boardDispatch.recipe}, '$.kind') = 'prompt'`,
+          sql`json_extract(${t.boardDispatch.recipe}, '$.attemptId') = ${attempt.id}`,
+          ne(t.boardDispatch.phase, "settled"),
+        ),
+      )
+      .get();
+    if (pendingBuffer !== undefined) return false;
+    const exactAttempt = and(
+      eventScope,
+      eq(t.event.causedBy, attempt.id),
+      sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+    );
+    const rejected = this.#db
+      .select({ id: t.event.id })
+      .from(t.event)
+      .where(and(exactAttempt, eq(t.event.type, "session.prompt_rejected")))
+      .get();
+    if (rejected !== undefined) return true;
+    // Independent Worker proof can survive a failed optional rejection audit.
+    // Require the explicit delegate source, not a mention or a legacy attempt.
+    if (attempt.source !== "delegate") return false;
     return (
-      attempt !== undefined &&
       this.#db
         .select({ id: t.event.id })
         .from(t.event)
         .where(
           and(
-            eventScope,
-            eq(t.event.type, "session.prompt_rejected"),
-            eq(t.event.causedBy, attempt.id),
+            exactAttempt,
+            eq(t.event.type, "session.prompt_refused"),
+            eq(t.event.actorKind, "worker"),
+            eq(t.event.actorId, workerId),
+            sql`json_extract(${t.event.payload}, '$.reason') = 'repeated_failure'`,
           ),
         )
         .get() !== undefined
@@ -1180,7 +1270,12 @@ export class Board extends BoardData {
       .all();
   }
 
-  setSessionState(id: string, state: SessionState, meta: ChangeMeta & { projectId: string }) {
+  setSessionState(
+    id: string,
+    state: SessionState,
+    meta: ChangeMeta & { projectId: string },
+    detail?: { confirmedStartRefusal: true },
+  ) {
     this.#log.transaction(() => {
       const before = this.getSession(id);
       if (before === undefined) throw new Error("session disappeared");
@@ -1199,6 +1294,9 @@ export class Board extends BoardData {
         sessionId: id,
         issueId: before.issueId,
         state: { from: before.state, to: state },
+        ...(state === "error" && detail?.confirmedStartRefusal === true
+          ? { confirmedStartRefusal: true }
+          : {}),
       });
     });
   }
