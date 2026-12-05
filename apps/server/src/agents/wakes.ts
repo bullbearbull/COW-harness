@@ -1,5 +1,5 @@
 import { MessageKind } from "@cow-harness/protocol";
-import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
 import { agentWake, agentWakeChain, event, thread } from "../db/schema.js";
@@ -16,7 +16,6 @@ export const WORKER_FAILED = "session.worker_failed";
 export const WORKER_QUESTION = "session.worker_question";
 
 const results = [WORKER_COMPLETED, WORKER_FAILED, WORKER_QUESTION] as const;
-const overlappingWatchdogs = [WORKER_STALE, WORKER_RUN_LIMIT] as const;
 
 export function isWorkerResultWake(type: string): boolean {
   return results.some((entry) => entry === type);
@@ -86,14 +85,9 @@ export class WakeStore {
           and(
             eq(agentWake.agentId, agentId),
             eq(event.projectId, line.project),
-            or(
-              // Legacy watchdog notices are at most once per session and type.
-              eq(event.type, line.type),
-              // Only an unstarted result turn can cover an incoming watchdog.
-              overlappingWatchdogs.some((type) => type === line.type)
-                ? and(eq(agentWake.state, "queued"), inArray(event.type, [...results]))
-                : undefined,
-            ),
+            // Keep a watchdog's reason in its own turn, but do not enqueue
+            // the same watchdog type twice for a session.
+            eq(event.type, line.type),
             sql`json_extract(${event.payload}, '$.sessionId') = ${line.payload.sessionId}`,
           ),
         )

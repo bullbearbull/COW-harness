@@ -42,6 +42,8 @@ export interface EventQuery {
   causedBy?: string;
   /** Only events with a matching top-level session identifier. */
   sessionId?: string;
+  /** Only activity.created records for this session, including nested Board activities. */
+  activitySessionId?: string;
   /** Only events with a matching top-level issue identifier. */
   issueId?: string;
   /** Only events for a matching top-level decision identifier. */
@@ -279,6 +281,16 @@ export class EventLog {
     }
     if (query.sessionId !== undefined)
       conditions.push(sql`json_extract(${event.payload}, '$.sessionId') = ${query.sessionId}`);
+    if (query.activitySessionId !== undefined) {
+      const id = query.activitySessionId;
+      conditions.push(
+        eq(event.type, "activity.created"),
+        sql`(
+          json_extract(${event.payload}, '$.sessionId') = ${id} OR
+          json_extract(${event.payload}, '$.activity.sessionId') = ${id}
+        )`,
+      );
+    }
     if (query.issueId !== undefined)
       conditions.push(sql`json_extract(${event.payload}, '$.issueId') = ${query.issueId}`);
     if (query.decisionId !== undefined)
