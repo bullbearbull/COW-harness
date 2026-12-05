@@ -67,10 +67,19 @@ export interface UsageHistory extends UsagePeriod {
   truncated: boolean;
 }
 
+export const USAGE_ERROR_SOURCES = {
+  model: "Model provider",
+  worker_tool: "Worker tool",
+  repository_host: "Repository host",
+  board_engine: "Board / engine",
+} as const;
+export type UsageErrorSource = keyof typeof USAGE_ERROR_SOURCES;
+
 export interface UsageError {
   ts: string;
-  model: string;
-  provider: string;
+  source: UsageErrorSource;
+  model: string | null;
+  provider: string | null;
   code: string;
   message: string;
 }

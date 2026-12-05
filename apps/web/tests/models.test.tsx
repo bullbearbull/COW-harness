@@ -411,7 +411,7 @@ describe("models", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(usageReads()).toEqual([]);
     await user.click(trigger);
-    expect(await screen.findByText("No model errors in this period.")).toBeTruthy();
+    expect(await screen.findByText("No usage errors for this selection.")).toBeTruthy();
     expect(usageReads()).toEqual([
       expect.stringContaining(`${API}/usage?`),
       expect.stringContaining(`${API}/usage/errors?`),
