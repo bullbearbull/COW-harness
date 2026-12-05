@@ -530,12 +530,14 @@ export class ProcessTracker {
   private readonly recovered = new Map<number, string>();
 
   readonly ready: Promise<void>;
+  private restored = false;
 
   constructor(
     private readonly inspection: WorkspaceInspection = workspaceInspection,
     private readonly operations: ProcessOperations = processOperations,
     private readonly journal?: TrackedProcessJournal,
   ) {
+    this.restored = journal === undefined;
     this.ready =
       journal === undefined
         ? Promise.resolve()
@@ -679,7 +681,7 @@ export class ProcessTracker {
     snapshot: () => Promise<Map<number, LinuxProcess>> = () => processTable(true),
     groupExists: (group: number) => boolean = (group) => signal(-group, 0),
   ): Promise<void> {
-    await this.ready;
+    if (!this.restored) await this.ready;
     const workspace = workspaceKey(worktree);
     const groups = new Map<number, Set<string | undefined>>();
     for (const [session, tracked] of this.tracked) {
@@ -1277,7 +1279,7 @@ export class ProcessTracker {
   }
 
   async alive(sessionId: string, worktree: string): Promise<number[]> {
-    await this.ready;
+    if (!this.restored) await this.ready;
     return (await this.find(sessionId, worktree)).pids;
   }
 
@@ -1286,7 +1288,7 @@ export class ProcessTracker {
     worktree: string,
     options: { graceMs?: number } = {},
   ): Promise<{ stopped: number }> {
-    await this.ready;
+    if (!this.restored) await this.ready;
     checkSessionId(sessionId);
     const workspace = workspaceKey(worktree);
     const owner = this.workspaceOwners.get(sessionId);
@@ -1330,7 +1332,7 @@ export class ProcessTracker {
   /** Stop and verify all commands for a workspace before its queued removal. */
   async stopWorkspace(worktree: string): Promise<{ skippedOutsideWorkspace: number }> {
     if (process.platform !== "linux") throw unsupportedWorkspace();
-    await this.ready;
+    if (!this.restored) await this.ready;
     const workspace = workspaceKey(worktree);
     const admission = this.workspaceAdmission(workspace);
     admission.closed = true;
