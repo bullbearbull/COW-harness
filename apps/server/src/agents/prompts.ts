@@ -52,7 +52,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   thread_status:
     "Complete, hide a completed thread, or reopen a thread. A rejected transition lists unfinished work; do not bypass it.",
   chat_reply: "Reply to the person in the project chat.",
-  memory_read: "Read project memory.",
+  memory_read:
+    "Read project memory. A decisionMemoryProvenance notice marks content that is not verified as an automatic decision record.",
   memory_write: "Write a project memory document.",
   board_query: "Read the board.",
   thread_reply: "Reply to the person in this thread.",
