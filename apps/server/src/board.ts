@@ -336,14 +336,20 @@ export class Board extends BoardData {
       )
       .get();
     if (session !== undefined) return true;
-    return (
-      this.#db
-        .select({ ref: t.issueUnpushed.ref })
-        .from(t.issueUnpushed)
-        .innerJoin(t.issue, eq(t.issue.id, t.issueUnpushed.issueId))
-        .where(eq(t.issue.projectId, projectId))
-        .get() !== undefined
-    );
+    return this.#db
+      .select({
+        issueId: t.issueUnpushed.issueId,
+        ref: t.issueUnpushed.ref,
+        sha: t.issueUnpushed.sha,
+      })
+      .from(t.issueUnpushed)
+      .innerJoin(t.issue, eq(t.issue.id, t.issueUnpushed.issueId))
+      .where(eq(t.issue.projectId, projectId))
+      .all()
+      .some(
+        ({ issueId, ref, sha }) =>
+          this.preservedDiscardState(projectId, issueId, ref, sha) !== "retired",
+      );
   }
 
   listProjects(): ProjectRow[] {
@@ -1298,9 +1304,75 @@ export class Board extends BoardData {
     this.#db.insert(t.issueUnpushed).values({ issueId, ref, sha }).onConflictDoNothing().run();
   }
 
-  hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
+  preservedDiscardState(projectId: string, issueId: string, ref: string, sha: string) {
     const key = effectKey("preserved-ref-discard", projectId, issueId, ref, sha);
-    return this.getExternal(key)?.result === null;
+    const receipt = this.getExternal(key);
+    if (
+      receipt?.result === null ||
+      receipt?.result?.phase === "git_deleted" ||
+      receipt?.result?.phase === "workspace_removed"
+    )
+      return "pending";
+    if (receipt?.result?.discarded === true) return "discarded";
+    if (receipt?.result?.retired === true) return "retired";
+    return "none";
+  }
+
+  /** A decision must not be issued after automatic cleanup admitted a deletion. */
+  assertPreservedDiscardRequestAvailable(issueId: string): void {
+    this.#assertNotCleaning(issueId);
+  }
+
+  /** The owner may keep an exact ref even after closing the issue. */
+  protectsPreservedRefFromClosedCleanup(issue: IssueRow, ref: string, sha: string): boolean {
+    if (this.preservedDiscardState(issue.projectId, issue.id, ref, sha) !== "none") return true;
+    if (issue.threadId === null) return false;
+    const owner = this.getProject(issue.projectId)?.ownerId;
+    return this.listDecisions(issue.threadId).some((card) => {
+      if (
+        card.issueId !== issue.id ||
+        (card.status !== "open" &&
+          !(
+            card.status === "answered" &&
+            card.chosen === 0 &&
+            card.answerTrust === "principal" &&
+            card.answeredBy === owner
+          ))
+      )
+        return false;
+      const request = DecisionRequestShape.safeParse(card.request);
+      const action = request.success ? request.data.action : undefined;
+      return (
+        action?.type === "preserved_ref.discard" &&
+        action.issueId === issue.id &&
+        action.ref === ref &&
+        action.sha === sha
+      );
+    });
+  }
+
+  hasPendingPreservedDiscard(projectId: string, issueId: string, ref: string, sha: string) {
+    return this.preservedDiscardState(projectId, issueId, ref, sha) === "pending";
+  }
+
+  listWorkerCheckpoints(issue: Pick<IssueRow, "id" | "projectId">) {
+    return this.listUnpushed(issue.id).filter(
+      ({ ref, sha }) => this.preservedDiscardState(issue.projectId, issue.id, ref, sha) === "none",
+    );
+  }
+
+  linkIssueDecisionThread(issue: IssueRow, thread: ThreadRow, meta: ChangeMeta): void {
+    if (thread.projectId !== issue.projectId) throw new Error("Decision thread project mismatch.");
+    const linked = this.#db
+      .update(t.issue)
+      .set({ threadId: thread.id, updatedAt: this.#clock.iso() })
+      .where(and(eq(t.issue.id, issue.id), isNull(t.issue.threadId)))
+      .run();
+    if (linked.changes !== 1) throw new ToolFailure("conflict", "The issue already has a thread.");
+    this.#event("issue.updated", issue.projectId, meta, {
+      issueId: issue.id,
+      changes: { threadId: { from: null, to: thread.id } },
+    });
   }
 
   clearUnpushed(issueId: string, refs: string[], cleanup?: ChangeMeta & { projectId: string }) {
@@ -1314,7 +1386,8 @@ export class Board extends BoardData {
       if (cleanup === undefined || removed.length === 0) return;
       const cards = cleanup.threadId === null ? [] : this.listDecisions(cleanup.threadId);
       for (const { ref, sha } of removed) {
-        if (this.hasPendingPreservedDiscard(cleanup.projectId, issueId, ref, sha)) {
+        const discard = this.preservedDiscardState(cleanup.projectId, issueId, ref, sha);
+        if (discard === "pending" || discard === "retired") {
           // Keep the local listing and the owner's retry anchor until its receipt settles.
           this.recordUnpushed(issueId, ref, sha);
           continue;

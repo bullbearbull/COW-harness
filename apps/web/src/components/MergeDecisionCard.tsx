@@ -1,10 +1,11 @@
-import { GitSha } from "@cow-harness/protocol";
+import { GitSha, PreservedRetirement } from "@cow-harness/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBoardRead } from "../api/board-read";
 import type { ApiClient } from "../api/client";
 import type { MergeAnswerState, MergeReview } from "../api/merge-review";
 import type { DecisionView } from "../api/types";
 import { DecisionCard } from "./DecisionCard";
+import { PreservedRetirementDetails } from "./PreservedRetirementDetails";
 
 interface Props {
   api: ApiClient;
@@ -18,13 +19,23 @@ interface Props {
 export function WorkspaceDecisionCard(props: Props) {
   const { api, decision, stale, onAccepted } = props;
   if (decision.request.action?.type === "pr.merge") return <MergeDecisionCard {...props} />;
-  if (decision.request.action?.type === "preserved_ref.discard")
+  if (decision.request.action?.type === "preserved_ref.discard") {
+    const detail = decision.execution?.detail;
+    const retirement =
+      detail?.reason === "preserved_discard_retired"
+        ? PreservedRetirement.safeParse({
+            lastConfirmedStage: detail.lastConfirmedStage,
+            remainingCleanup: detail.remainingCleanup,
+          })
+        : undefined;
     return (
       <section className="decision" aria-label="Preserved work decision">
         <h3>{decision.request.question}</h3>
         <p>{preservedDecisionStatus(decision)}</p>
+        {retirement?.success && <PreservedRetirementDetails retirement={retirement.data} />}
       </section>
     );
+  }
   return (
     <DecisionCard
       decision={decision}
@@ -38,6 +49,8 @@ export function WorkspaceDecisionCard(props: Props) {
 function preservedDecisionStatus(decision: DecisionView): string {
   if (decision.execution?.detail.reason === "preserved_ref_already_cleared")
     return "The preserved work was already cleared; no discard was performed.";
+  if (decision.execution?.detail.reason === "preserved_discard_retired")
+    return "The discard was retired without deleting anything further.";
   if (decision.execution?.ok === true) return "The local copy was discarded.";
   if (decision.status === "open")
     return "Review this decision in the issue’s preserved work section.";

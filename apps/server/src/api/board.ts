@@ -318,6 +318,13 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     );
   });
 
+  app.post("/api/issues/:issueId/preserved-refs/decisions/:decisionId/retire", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    return c.json(
+      await engine.preservedRefs.retire(issue, c.get("personId"), c.req.param("decisionId")),
+    );
+  });
+
   app.patch("/api/issues/:issueId", async (c) => {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     const input = await body(c, IssuePatchInput);
