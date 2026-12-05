@@ -1,4 +1,4 @@
-import { IssueSpec, type ThreadId } from "@cow-harness/protocol";
+import { GitSha, IssueSpec, type ThreadId } from "@cow-harness/protocol";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ChangeMeta, IssueRow } from "../board.js";
@@ -285,6 +285,37 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
   app.get("/api/issues/:issueId", (c) => {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
     return c.json({ issue: issueView(issue, project.key) });
+  });
+
+  app.get("/api/issues/:issueId/preserved-refs", (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    c.header("Cache-Control", "no-store");
+    return c.json({ refs: engine.preservedRefs.list(issue, c.get("personId")) });
+  });
+
+  app.post("/api/issues/:issueId/preserved-refs/decisions", async (c) => {
+    const input = await body(c, z.strictObject({ ref: ID, sha: GitSha }));
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const decisionId = engine.preservedRefs.request(issue, c.get("personId"), input.ref, input.sha);
+    return c.json({ decisionId }, 201);
+  });
+
+  app.post("/api/issues/:issueId/preserved-refs/decisions/:decisionId/answer", async (c) => {
+    const { chosen } = await body(
+      c,
+      z.strictObject({ chosen: z.union([z.literal(0), z.literal(1)]) }),
+    );
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    const decisionId = c.req.param("decisionId");
+    engine.preservedRefs.choose(issue, c.get("personId"), decisionId, chosen);
+    return c.json({ decisionId });
+  });
+
+  app.post("/api/issues/:issueId/preserved-refs/decisions/:decisionId/execute", async (c) => {
+    const { issue } = issueFor(engine, c, c.req.param("issueId"));
+    return c.json(
+      await engine.preservedRefs.execute(issue, c.get("personId"), c.req.param("decisionId")),
+    );
   });
 
   app.patch("/api/issues/:issueId", async (c) => {

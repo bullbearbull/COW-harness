@@ -66,6 +66,8 @@ export interface FinalizationGit {
   retained(projectId: string, ref: string): Promise<string | null>;
   seed(projectId: string, ref: string, sha: string): Promise<Uint8Array>;
   drop(projectId: string, ref: string): Promise<void>;
+  /** Compare and delete one local ref atomically; never delete a moved ref. */
+  dropExpected?(projectId: string, ref: string, sha: string): Promise<void>;
   isAncestor(projectId: string, ancestor: string, descendant: string): Promise<boolean>;
   retainCheckpoint(projectId: string, source: string, target: string, sha: string): Promise<void>;
   purge?(sessionId: string): Promise<void>;

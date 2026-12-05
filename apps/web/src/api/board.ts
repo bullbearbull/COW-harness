@@ -89,6 +89,20 @@ export interface BoardLink {
   externalState: Record<string, unknown> | null;
 }
 
+export interface PreservedRef {
+  issueId: string;
+  ref: string;
+  sha: string;
+  branch: string | null;
+  reason:
+    | "push_not_confirmed"
+    | "model_failed"
+    | "repository_mismatch"
+    | "retained_without_publication";
+  canDiscard: boolean;
+  decision: { id: string; status: "open" | "answered" } | null;
+}
+
 export interface BoardMention {
   id: string;
   issueId: string;
@@ -141,6 +155,36 @@ export class BoardClient extends ApiClient {
   async getIssue(id: string, signal?: AbortSignal) {
     const result = await this.request<BoardIssueResponse>(issuePath(id), undefined, signal);
     return result.issue;
+  }
+
+  async listPreservedRefs(id: string, signal?: AbortSignal) {
+    const result = await this.request<{ refs: PreservedRef[] }>(
+      `${issuePath(id)}/preserved-refs`,
+      undefined,
+      signal,
+    );
+    return result.refs;
+  }
+
+  requestPreservedRefDiscard(id: string, ref: string, sha: string) {
+    return this.request<{ decisionId: string }>(`${issuePath(id)}/preserved-refs/decisions`, {
+      ref,
+      sha,
+    });
+  }
+
+  answerPreservedRefDiscard(id: string, decisionId: string, chosen: 0 | 1) {
+    return this.request<{ decisionId: string }>(
+      `${issuePath(id)}/preserved-refs/decisions/${encodeURIComponent(decisionId)}/answer`,
+      { chosen },
+    );
+  }
+
+  executePreservedRefDiscard(id: string, decisionId: string) {
+    return this.request<{ discarded: true }>(
+      `${issuePath(id)}/preserved-refs/decisions/${encodeURIComponent(decisionId)}/execute`,
+      {},
+    );
   }
 
   listComments(id: string, cursor?: string, signal?: AbortSignal) {

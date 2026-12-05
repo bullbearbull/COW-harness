@@ -59,6 +59,7 @@ import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
+import { PreservedRefs } from "./workers/preserved-refs.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
 import {
   type LegacyWriteWorkspaceAbsent,
@@ -132,6 +133,7 @@ export class Engine {
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
+  readonly preservedRefs: PreservedRefs;
   readonly #dispatchBootId = randomUUID();
   readonly #dispatchCanSend = () => this.#dispatchRecovered && !this.#dispatchClosed;
   #dispatchRecovery: Promise<void> | undefined;
@@ -180,8 +182,24 @@ export class Engine {
         this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
         this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
       const finalization = options.finalization;
-      const finish =
+      const git =
         finalization === undefined
+          ? undefined
+          : "inspect" in finalization.git
+            ? finalization.git
+            : new EngineGit(finalization.git);
+      this.preservedRefs = new PreservedRefs(
+        this.board,
+        this.log,
+        this.ids,
+        this.messages,
+        this.system.id,
+        finalization === undefined || git === undefined
+          ? undefined
+          : { git, workspace: finalization.workspace },
+      );
+      const finish =
+        finalization === undefined || git === undefined
           ? undefined
           : new WorkerFinalizer({
               board: this.board,
@@ -191,8 +209,7 @@ export class Engine {
               messages: this.messages,
               workspace: finalization.workspace,
               systemActorId: this.system.id,
-              git:
-                "inspect" in finalization.git ? finalization.git : new EngineGit(finalization.git),
+              git,
             });
       if (options.recoverEphemeralReadRuntime)
         recoverEphemeralReads(this.board, this.log, this.system.id);
@@ -730,6 +747,11 @@ export class Engine {
       const card = this.board.getDecision(decisionId);
       if (card === undefined) throw notFound(`Decision ${decisionId}`);
       const thread = this.threadFor(card.threadId, personId);
+      if (decisionRecord(card).action?.type === "preserved_ref.discard")
+        throw new ToolFailure(
+          "forbidden",
+          "Answer this local decision from the issue’s preserved work controls.",
+        );
       const scope = `decision.answer:${card.id}`;
       const hash = createHash("sha256").update(String(chosen)).digest("hex");
       if (idempotencyKey !== undefined) {

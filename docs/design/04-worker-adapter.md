@@ -270,3 +270,6 @@ interface ManualConfig {
 Verification-limit rejection deliberately discards unverified artifacts after recording the rejection; it does not publish or retain a ref that could not be safely verified.
 
 The initial publication checks the issue branch ref only; a move of the configured base between verification and the first issue-branch push is not fenced.
+
+Preserved work is listed on its issue. A project owner may discard the exact local commit through a decision card; the workspace must belong to its finalized session and the Git deletion compares the pinned SHA. No remote branch is affected.
+An interrupted discard retries from the durable decision receipt. If the recorded commit or workspace changes, cleanup is refused rather than targeting a replacement.
