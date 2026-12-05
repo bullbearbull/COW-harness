@@ -61,6 +61,7 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import { assertWorkerCallNotRepeated, callFingerprint } from "../workers/repeated-failures.js";
 import {
   cancelUnstartedWorker,
   isReadStopPending,
@@ -1031,7 +1032,21 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         throw new ToolFailure("conflict", "The Worker session is closed.");
       }
       assertStoredWorkerModel(session, deps.modelAvailable);
-      await deps.workers.prompt(session.id, input.text);
+      const fingerprint = callFingerprint(
+        log,
+        call.projectId,
+        session.issueId,
+        session.roleId,
+        session.model,
+        session.effort,
+        input.text,
+      );
+      assertWorkerCallNotRepeated(log, call.projectId, session.issueId, fingerprint);
+      await deps.workers.prompt(
+        session.id,
+        input.text,
+        fingerprint === undefined ? undefined : { fingerprint },
+      );
       return { sessionId: session.id };
     },
 

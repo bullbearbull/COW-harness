@@ -20,6 +20,7 @@ import { browserSecurityHeaders } from "../security-headers.js";
 import { ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
+import { listRoleBudgets } from "../workers/budgets.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { registerInboxRoutes } from "./inbox.js";
@@ -152,6 +153,14 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
   registerUsageRoutes(app, engine);
+
+  app.get("/api/projects/:projectId/role-budgets", (c) => {
+    const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
+    c.header("Cache-Control", "no-store");
+    return c.json({
+      budgets: listRoleBudgets(engine.database.db, engine.board, engine.clock, project.id),
+    });
+  });
 
   app.post("/api/projects/:projectId/chat", async (c) => {
     const body = parse(TextBody, await readJson(c.req.raw));

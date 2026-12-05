@@ -1735,6 +1735,7 @@ describe("worker_call", () => {
     });
     expect(prompt).toHaveBeenCalledWith(expect.any(String), "Second directive", {
       requireRuntime: true,
+      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
     });
   });
 
