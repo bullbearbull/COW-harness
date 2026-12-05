@@ -51,6 +51,13 @@ const JOURNAL_LIMIT = 4 * 1024 * 1024;
 const HANDOFF_LIMIT = 4 * 1024;
 const sha256 = (contents: Buffer) => createHash("sha256").update(contents).digest("hex");
 const ISSUE = /^iss_[0-9A-Za-z]{1,64}$/u;
+const RECOVERY_GUIDANCE = {
+  offline_recovery_required:
+    "Repeat the documented offline runner recovery, then start the current runner normally with init.",
+  recovery_storage_check_required:
+    "Resolve process journal storage errors first, then repeat the documented offline recovery if the receipt is gone.",
+} as const;
+type RecoveryGuidance = keyof typeof RECOVERY_GUIDANCE;
 
 function validEntry(value: unknown): value is TrackedProcess {
   if (value === null || typeof value !== "object") return false;
@@ -90,11 +97,22 @@ export class TrackedProcessJournal {
   private restoredCoverage = true;
   private recoveryBlocked = false;
   private startupCleanup: "idle" | "pending" | "failed" = "idle";
+  private incompleteEmptyJournal = false;
+  private recoveryGuidance: RecoveryGuidance | undefined;
+
+  private adviseRecovery(code: RecoveryGuidance) {
+    if (this.recoveryGuidance === code) return;
+    this.recoveryGuidance = code;
+    this.warn(`Roll-forward recovery (${code}): ${RECOVERY_GUIDANCE[code]}`);
+  }
 
   health() {
     const write = this.writeFailed ? "failed" : this.pendingWrites > 0 ? "pending" : "idle";
     const cleanup = this.startupCleanup;
-    return write === "idle" && cleanup === "idle" ? undefined : { write, cleanup };
+    const recovery = this.recoveryGuidance;
+    return write === "idle" && cleanup === "idle" && recovery === undefined
+      ? undefined
+      : { write, cleanup, ...(recovery === undefined ? {} : { recovery }) };
   }
 
   canConfirmRuntimeAbsence() {
@@ -237,6 +255,7 @@ export class TrackedProcessJournal {
   restore(observe: Observe): Promise<TrackedProcess[]> {
     let missing = false;
     return this.serial(async () => {
+      this.incompleteEmptyJournal = false;
       let entries: unknown[];
       let intentions: unknown[];
       try {
@@ -294,6 +313,10 @@ export class TrackedProcessJournal {
             (body.intents !== undefined && !Array.isArray(body.intents))
           )
             throw new Error("Invalid journal.");
+          this.incompleteEmptyJournal =
+            body.incompleteCoverage === true &&
+            body.entries.length === 0 &&
+            (body.intents === undefined || body.intents.length === 0);
           if (body.boot !== this.boot || body.namespace !== this.namespace) {
             this.restoredCoverage = false;
             this.warn(
@@ -510,6 +533,8 @@ export class TrackedProcessJournal {
   /** Only the next normal, initialized runner may bind a verified empty journal. */
   async consumeRecoveryHandoff() {
     if (this.canConfirmRuntimeAbsence() || this.recoveryBlocked) return;
+    let claimed = false;
+    let storagePhase = false;
     try {
       // Ordinary unverified startup with no handoff is not a failed write.
       await lstat(this.recoveryHandoff);
@@ -560,17 +585,32 @@ export class TrackedProcessJournal {
         deadline.check();
         // Only one process can remove the source path. The durable unlink
         // precedes the journal binding, so an interrupted claim cannot be replayed.
+        storagePhase = true;
         await unlink(this.recoveryHandoff);
+        claimed = true;
         await this.syncJournalDirectory();
+        storagePhase = false;
         await verifyJournal();
         deadline.check();
+        storagePhase = true;
         await this.commit(new Map(), new Map(), new Set(), deadline, undefined, true);
         this.restoredCoverage = true;
+        this.recoveryGuidance = undefined;
       });
     } catch (error) {
       this.restoredCoverage = false;
-      if (errorCode(error) !== "ENOENT")
+      const code = errorCode(error);
+      if (
+        (storagePhase && code !== "ENOENT") ||
+        (this.incompleteEmptyJournal &&
+          ["EACCES", "EPERM", "EIO", "EROFS"].some((storageCode) => storageCode === code))
+      ) {
+        this.adviseRecovery("recovery_storage_check_required");
+      } else if (claimed || this.incompleteEmptyJournal) {
+        this.adviseRecovery("offline_recovery_required");
+      } else if (code !== "ENOENT") {
         this.warn("Runner recovery handoff could not be verified.");
+      }
     }
   }
 
@@ -623,6 +663,7 @@ export class TrackedProcessJournal {
       removedMarker = true;
       await this.syncJournalDirectory();
       this.recoveryBlocked = false;
+      this.recoveryGuidance = undefined;
     } catch (error) {
       this.restoredCoverage = false;
       // Never remove the prior receipt on a pre-publication failure. Once

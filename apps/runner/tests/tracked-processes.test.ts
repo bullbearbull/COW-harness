@@ -1507,12 +1507,58 @@ it("durable claim followed by interrupted binding cannot be used after restart",
   );
   const check = spawnSync(process.execPath, [script, f.root], { encoding: "utf8" });
   expect(check.status).toBe(1);
-  expect(check.stderr).toContain("starting the current runner normally (with init)");
+  expect(check.stderr).toContain("offline_recovery_required");
+  expect(check.stderr).toContain("Repeat the documented offline runner recovery");
+  expect(check.stderr).not.toContain("Complete recovery by starting");
   expect(check.stderr).not.toContain(f.root);
-  const restarted = f.journal("next-normal");
-  await restarted.restore(() => "gone");
-  await restarted.consumeRecoveryHandoff();
-  expect(restarted.canConfirmRuntimeAbsence()).toBe(false);
+  expect(current.health()).toMatchObject({ recovery: "recovery_storage_check_required" });
+  const warn = vi.fn();
+  const restarted = new TrackedProcessJournal(f.root, "fixture-same-boot", "next-normal", warn);
+  const tracker = new ProcessTracker(undefined, undefined, restarted, true);
+  await tracker.ready;
+  expect(tracker.canConfirmRuntimeAbsence()).toBe(false);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("offline_recovery_required"));
+  const token = "synthetic-recovery-token";
+  const server = createServer(
+    createRunnerHandler({
+      token,
+      workspaces: new Workspaces({ root: f.root }),
+      tracker,
+      runtimePid: 2,
+    }),
+  ).listen(0, "127.0.0.1");
+  try {
+    if (!server.listening) await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener.");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const response = await fetch(`${origin}/v1/health`);
+    const health = await response.json();
+    expect(response.status).toBe(200);
+    expect(health).toMatchObject({ processJournal: { recovery: "offline_recovery_required" } });
+    expect(health).not.toHaveProperty("writeWorkspaces");
+    expect(JSON.stringify(health)).not.toContain(f.root);
+    expect(JSON.stringify(health)).not.toContain("fixture-same-boot");
+    const client = new RunnerClient({ baseUrl: origin, token });
+    await expect(
+      client.prepareBundle(
+        {
+          issueId: "iss_fixture",
+          sessionId: "ses_fixture",
+          branch: "cow/fixture",
+          head: "a".repeat(40),
+        },
+        Buffer.from("fixture"),
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "conflict", message: "The runner cannot verify workspace process coverage." },
+    });
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  }
 });
 
 it.runIf(process.platform === "linux")(
