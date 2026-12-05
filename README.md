@@ -17,12 +17,48 @@ Coordinator, Orchestrator, Worker 세 계층으로 된 에이전트 하네스입
 
 ## Notice
 
-- This repository is public for transparency only. It is pre-release and under active design.
+- This repository is public for transparency only. It is pre-release and under active development.
 - No license is granted, and all rights are reserved (see [LICENSE](LICENSE)). Apart from viewing and forking on GitHub as allowed by the GitHub Terms of Service, you may not use, copy, modify, or distribute any part of it.
 - It has not been security-reviewed. Do not run it against real repositories, credentials, or personal data.
 - It is provided "as is", without warranty of any kind.
 - External contributions (issues, pull requests) are not accepted at this time.
 - A license will be chosen for the first public release.
+
+## 로컬 시작 (Docker 없이)
+
+아래는 저작자 승인 범위에서 합성 데이터로 실행하는 로컬 개발용 예시입니다. Node.js 24 이상과 pnpm 12.14.0, 그리고 루프백 주소에서 실행 중인 로컬 모델 서버를 사용합니다. 실제 저장소나 공급자 키는 연결하지 마세요.
+
+저장소 루트에서 의존성을 설치하고 웹 UI를 빌드합니다.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter @cow-harness/web build
+```
+
+첫 터미널에서 Runner를 시작합니다. 예시 토큰은 로컬 테스트 전용입니다.
+
+```sh
+COW_RUNNER_ROOT="$(mktemp -d)" \
+COW_RUNNER_TOKEN=example-local-runner-control \
+COW_RUNNER_READ_TOKEN=example-local-runner-read \
+pnpm --filter @cow-harness/server exec node --import tsx ../runner/src/main.ts
+```
+
+두 번째 터미널에서 서버를 시작합니다. 예시는 Ollama가 기본 포트에서 실행 중인 경우입니다. `YOUR_LOCAL_MODEL`을 로컬에 설치한 모델 이름으로 바꾸세요. 모델 API 키는 필요하지 않습니다.
+
+```sh
+COW_OWNER_TOKEN=example-local-owner-token \
+COW_DATABASE=:memory: \
+COW_MODELS='{"local":{"adapter":"ollama","modelId":"YOUR_LOCAL_MODEL"}}' \
+COW_COORDINATOR_MODEL=local \
+COW_RUNNER_URL=http://127.0.0.1:8788 \
+COW_RUNNER_READ_TOKEN=example-local-runner-read \
+pnpm --filter @cow-harness/server start
+```
+
+브라우저에서 <http://127.0.0.1:8787>을 열고 API 주소는 비워 둡니다. API 토큰에 위 `COW_OWNER_TOKEN` 값을 입력한 뒤 **Find projects**를 누릅니다. 접근 가능한 프로젝트가 하나면 ID가 자동으로 입력됩니다. 여러 개면 목록에서 고르고, 목록을 불러올 수 없다면 서버 시작 로그의 프로젝트 ID를 직접 입력합니다. **Connect**를 누르면 Setup 또는 작업 화면으로 넘어갑니다.
+
+이 예시는 서버를 다시 시작하면 데이터가 사라집니다. Runner 연결만으로 Worker 역할이 생성되거나 저장소 쓰기가 켜지지는 않습니다. 나머지 환경 변수는 [환경 변수 표](docs/design/09-environment.md)를 참고하세요.
 
 ## 운영 설정
 

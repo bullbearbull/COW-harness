@@ -27,6 +27,12 @@ export interface Connection {
   projectId: string;
 }
 
+export interface ProjectSummary {
+  id: string;
+  key: string;
+  name: string;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -58,6 +64,18 @@ export class ApiClient {
     protected readonly connection: Connection,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {}
+
+  async listProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+    const result = await this.request<{ projects: ProjectSummary[] }>(
+      "/api/projects",
+      undefined,
+      signal,
+      "GET",
+      undefined,
+      "no-store",
+    );
+    return result.projects;
+  }
 
   setupStatus(signal?: AbortSignal): Promise<SetupStatus> {
     return this.request(

@@ -22,6 +22,7 @@ import type { WebUiHealth } from "../web-static.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
 import { parse, readJson } from "./input.js";
+import { registerProjectRoutes } from "./projects.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
 
 /** A person's API token. Agents do not use the HTTP API. */
@@ -130,6 +131,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     await next();
   });
 
+  registerProjectRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
 
   app.post("/api/projects/:projectId/chat", async (c) => {

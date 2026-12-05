@@ -350,6 +350,15 @@ export class Board extends BoardData {
     return this.#db.select().from(t.project).orderBy(asc(t.project.createdAt)).all();
   }
 
+  listOwnedProjectSummaries(ownerId: string): Pick<ProjectRow, "id" | "key" | "name">[] {
+    return this.#db
+      .select({ id: t.project.id, key: t.project.key, name: t.project.name })
+      .from(t.project)
+      .where(eq(t.project.ownerId, ownerId))
+      .orderBy(asc(t.project.createdAt), asc(t.project.id))
+      .all();
+  }
+
   getStatus(projectId: string, statusId: string): StatusRow | undefined {
     return this.#db
       .select()

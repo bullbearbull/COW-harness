@@ -81,7 +81,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch }) {
   return connection ? (
     <ConnectedWorkspace connection={connection} fetchImpl={fetchImpl} onDisconnect={disconnect} />
   ) : (
-    <ConnectForm onConnect={connect} initialError={error} />
+    <ConnectForm onConnect={connect} initialError={error} fetchImpl={fetchImpl} />
   );
 }
 

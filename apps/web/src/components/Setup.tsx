@@ -363,9 +363,10 @@ function AssignmentStep({
       <p>Choose a registered model for the Coordinator, Orchestrator and Worker.</p>
       {!workerRoleConfigured && (
         <p>
-          Worker role configuration required. Register the role in the server integration using{" "}
-          <code>Engine.addWorker</code>, then return to assign it a model. This screen cannot create
-          roles.
+          The default Worker role is not configured. The native server does not enroll it at
+          startup. If you operate a custom server integration, register an approved role there using{" "}
+          <code>Engine.addWorker</code>, then return here to assign its model. You can continue
+          configuring the Coordinator and Orchestrator without a Worker.
         </p>
       )}
       <Assignments
