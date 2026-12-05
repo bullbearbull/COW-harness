@@ -86,6 +86,7 @@ export type BoardActivity = Activity;
 export interface BoardLink {
   id: string;
   refreshable?: boolean;
+  checkedAt?: string;
   kind: "pull_request" | "url";
   url: string;
   relation: "closes" | "contributes" | "links";

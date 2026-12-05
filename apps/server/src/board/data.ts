@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   Activity,
   ActorKind,
@@ -907,7 +908,7 @@ export abstract class BoardData {
       this.notify(
         issue.projectId,
         "link.removed",
-        { issueId: issue.id, linkId },
+        { issueId: issue.id, linkId, urlHash: createHash("sha256").update(row.url).digest("hex") },
         this.byIssue(issue, meta),
       );
     });
