@@ -1,0 +1,102 @@
+import { redactSecrets } from "@cow-harness/policy";
+import { ActorId, SessionId } from "@cow-harness/protocol";
+
+const identity = (text: string) => text;
+
+const OMITTED_METADATA =
+  /^(?:headers?|(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|providerOptions|providerMetadata|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|credentials?|password|passwd|private[-_]?key)$/i;
+const SENSITIVE_KEY =
+  /token|auth|secret|password|passwd|cookie|session|credential|apikey|accesskey|privatekey|bearer/i;
+// Only these exact configuration names are exempt, and only for numeric values.
+const TOKEN_LIMIT_KEYS = new Set([
+  "maxcompletiontokens",
+  "maxinputtokens",
+  "maxoutputtokens",
+  "maxtokens",
+]);
+// Preserve the established handling for quoted cookies (including JSON
+// fields), but remove an unquoted cookie header through the end of its line.
+const COOKIE_HEADER =
+  /\b(?:set[-_ ]?)?cookie["']?[ \t]*:[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^"'\r\n][^\r\n]*)/gi;
+const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
+const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
+const INLINE_AUTH =
+  /\b(?:authorization|proxy[-_ ]?authorization|cookies?|set[-_ ]?cookie|api[-_ ]?key|access[-_ ]?(?:token|key)|refresh[-_ ]?token|client[-_ ]?secret|private[-_ ]?key|password|passwd|credentials?)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic)\s+[^\s<>"'`]+|[^\s,;]+)|\b(?:bearer|basic)\s+[^\s<>"'`]+/gi;
+
+function stripUrlMetadata(
+  input: string,
+  mask: (text: string) => string,
+  preserveCleanAddress: boolean,
+): string {
+  try {
+    const url = new URL(input);
+    const hasMetadata = Boolean(url.username || url.password || url.search || url.hash);
+    const originalPath = url.pathname;
+    // Query, fragments and userinfo may contain credentials of any shape.
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    url.pathname = url.pathname
+      .split("/")
+      .map((part) => {
+        const decoded = decodeURIComponent(part);
+        return redactSecrets(mask(decoded)).text === decoded ? part : "<SECRET>";
+      })
+      .join("/");
+    return preserveCleanAddress && !hasMetadata && url.pathname === originalPath ? input : url.href;
+  } catch {
+    // Do not retain a URL-like token when its credential boundary is unclear.
+    return "<URL>";
+  }
+}
+
+export function redactText(
+  text: string,
+  mask: (text: string) => string = identity,
+  preserveCleanAddress = true,
+): string {
+  const transportSafe = text
+    .replace(COOKIE_HEADER, "<SECRET>")
+    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress))
+    .replace(DATA_URL, "<DATA>")
+    .replace(INLINE_AUTH, "<SECRET>");
+  return redactSecrets(mask(transportSafe)).text;
+}
+
+/** Snapshots omit adapter transport metadata; other records preserve the field shape. */
+export function omitSnapshotMetadata(key: string): boolean {
+  return OMITTED_METADATA.test(key);
+}
+
+/** The same field classifier is applied before masking strings and nested values. */
+export function sensitiveField(
+  key: string,
+  value: unknown,
+  surface: "snapshot" | "audit",
+): boolean {
+  // Persisted tool records may contain this collision placeholder as a key.
+  // Its value is still recursively scanned; don't turn old non-secret values into placeholders.
+  if (surface === "audit" && /^<SECRET>(?:#[2-9][0-9]*|#1[0-9]+)?$/.test(key)) return false;
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (TOKEN_LIMIT_KEYS.has(normalized) && typeof value === "number") return false;
+  // The tool protocol needs its own typed session reference (not an authentication token).
+  // A snapshot still masks it, and arbitrary values under this key are always masked.
+  if (surface === "audit" && key === "sessionId" && SessionId.safeParse(value).success)
+    return false;
+  if (surface === "audit" && key === "authorId" && ActorId.safeParse(value).success) return false;
+  if (
+    surface === "audit" &&
+    key === "sessions" &&
+    Array.isArray(value) &&
+    value.every(
+      (entry: unknown) =>
+        entry !== null &&
+        typeof entry === "object" &&
+        "id" in entry &&
+        SessionId.safeParse(entry.id).success,
+    )
+  )
+    return false;
+  return key === "idempotencyKey" || OMITTED_METADATA.test(key) || SENSITIVE_KEY.test(normalized);
+}
