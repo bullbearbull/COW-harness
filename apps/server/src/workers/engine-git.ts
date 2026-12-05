@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -480,7 +480,66 @@ export class EngineGit implements FinalizationGit {
     return result === null ? null : sha(result.toString().trim());
   }
 
-  async seed(project: string, reference: string, expected: string): Promise<Uint8Array> {
+  /** Build a self-contained seed from an exact trusted branch, without publishing. */
+  async checkoutSeed(input: {
+    branch: string;
+    head: string;
+    source: string | URL;
+    credential?: { origin: string; username: string; token: string };
+  }): Promise<Uint8Array> {
+    const expected = sha(input.head);
+    const branch = branchRef(input.branch);
+    const root = await this.#temp();
+    const repository = path.join(root, "objects.git");
+    const output = path.join(root, "checkout.bundle");
+    try {
+      const isLocal = typeof input.source === "string";
+      if (
+        isLocal
+          ? !path.isAbsolute(input.source as string)
+          : (input.source as URL).protocol !== "https:"
+      )
+        throw new RepositoryIdentityMismatch();
+      await this.#init(repository, expected);
+      await this.#run(
+        repository,
+        [
+          "fetch",
+          "--no-tags",
+          "--no-recurse-submodules",
+          "--no-write-fetch-head",
+          "--no-auto-maintenance",
+          "--",
+          String(input.source),
+          `${branch}:refs/cow/seed`,
+        ],
+        { ...(isLocal ? { file: true } : { remote: true }), credential: input.credential },
+      );
+      const actual = await this.#run(repository, [
+        "rev-parse",
+        "--verify",
+        "refs/cow/seed^{commit}",
+      ]);
+      if (actual?.toString().trim() !== expected)
+        throw new ToolFailure(
+          "conflict",
+          "The seed branch moved before the Worker checkout was prepared.",
+        );
+      await this.#run(repository, ["bundle", "create", output, "refs/cow/seed"]);
+      if ((await stat(output)).size > MAX_BUNDLE)
+        throw new ToolFailure("limit", "The workspace seed exceeds the bundle limit.");
+      return await readFile(output);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  async seed(
+    project: string,
+    reference: string,
+    expected: string,
+    alias?: string,
+  ): Promise<Uint8Array> {
     const name = ref(reference);
     if ((await this.retained(project, name)) !== sha(expected)) {
       throw new CheckpointMissing();
@@ -497,7 +556,26 @@ export class EngineGit implements FinalizationGit {
       const result = await this.#run(this.#vault(project), ["bundle", "list-heads", file]);
       const heads = result?.toString().trim().split("\n");
       if (heads?.length !== 1 || heads[0] !== `${expected} ${name}`) throw new CheckpointMissing();
-      return await readFile(file);
+      if ((await stat(file)).size > MAX_BUNDLE)
+        throw new ToolFailure("limit", "The workspace seed exceeds the bundle limit.");
+      const bundle = await readFile(file);
+      if (alias === undefined) return bundle;
+      if (!/^refs\/cow\/checkpoint\/ses_[0-9A-Za-z]{26}\/(?:[0-9]|[12][0-9]|3[01])$/u.test(alias))
+        throw new ToolFailure("invalid_input", "The checkpoint alias is invalid.");
+      // A full seed has one header ref and no prerequisites. Only rename that
+      // verified ASCII header line; the independently verified pack is unchanged.
+      const end = bundle.indexOf("\n\n");
+      const start = bundle.lastIndexOf(10, end - 1) + 1;
+      if (end < 0 || bundle.toString("ascii", start, end) !== `${expected} ${name}`)
+        throw new CheckpointMissing();
+      const aliased = Buffer.concat([
+        bundle.subarray(0, start),
+        Buffer.from(`${expected} ${alias}`),
+        bundle.subarray(end),
+      ]);
+      if (aliased.length > MAX_BUNDLE)
+        throw new ToolFailure("limit", "The workspace seed exceeds the bundle limit.");
+      return aliased;
     } finally {
       await rm(root, { recursive: true, force: true });
     }

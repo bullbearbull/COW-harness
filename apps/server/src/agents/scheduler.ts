@@ -3,7 +3,7 @@ import type { Board } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import { DIFF_COMMENT_CREATED } from "../merge-line-comments.js";
 import { describeError } from "../models/connector.js";
-import type { WakeStore } from "./wakes.js";
+import { knownWakeTrigger, type WakeStore } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
@@ -245,7 +245,7 @@ export class Router {
     const chainLimited = new WeakSet<StoredEvent>();
     const prepareWake = log.subscribeBeforeCommit((stored) => {
       const { line } = stored;
-      if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
+      if (!knownWakeTrigger(line.type)) return;
       const target =
         line.type === DIFF_COMMENT_CREATED
           ? this.#diffCommentTarget(line)
@@ -325,7 +325,7 @@ export class Router {
         .finally(() => this.#queuedLookups.delete(threadId));
       return;
     }
-    if (!line.type.startsWith("message.") && line.type !== DIFF_COMMENT_CREATED) return;
+    if (!knownWakeTrigger(line.type)) return;
     const thread = line.thread === null ? undefined : this.board.getThread(line.thread);
     if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {

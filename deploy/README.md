@@ -40,6 +40,22 @@ that token inaccessible to scripts running on the same origin. An in-memory
 token would avoid persistence at the cost of entering it again after reload;
 that option is not implemented. Disconnect to clear the saved connection.
 
+## Read-only MCP
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `COW_MCP` | Off | Set to `1` for the authenticated `POST /mcp` board read endpoint. |
+
+Use the same bearer token as the REST API. MCP supports only revision
+2026-07-28; legacy clients that use `initialize` are not supported.
+Clients that send an `Origin` header must be same-origin on the local HTTP
+listener. Native clients may omit `Origin`, but still need a bearer token.
+Keep the listener private and terminate TLS for remote access. The server
+rate-limits tool calls to 120 per authenticated person per process per minute;
+a `429` response includes `Retry-After`. This counter is separate from the
+MCP protocol: there are no sessions, and every request authenticates and
+validates its metadata independently.
+
 ## Subscription plan cautions
 
 Subscription presets are unavailable by default. A subscription or tool
@@ -130,8 +146,8 @@ the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
 `http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
 `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
 Outside Compose, plaintext defaults to off. Configure the runner URL and
-read token together to enable guarded reads. The server never reads or
-uses the full token, regardless of the write setting. A URL without a read
+read token together to enable guarded reads. The default Compose server
+is not given the full runner token. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
 Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
 Keep both ports off public interfaces unless a corresponding access design
@@ -169,9 +185,16 @@ does not use the runner's full-token bundle routes.
 On server restart, the engine closes only sessions recorded as belonging to its
 ephemeral read runtime. Older or unverified reservations are left untouched.
 `COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
-The server refuses write sessions regardless of that flag until it supports
-cancelable preparation, exact session ownership, independent process
-verification, and archive-based finalization. The flag does not change credential selection.
+An explicitly approved deployment can opt in by supplying the already
+configured full runner credential to the server, with a verified checkout
+source and a runner that supports cancelable preparation, exact session
+ownership, independent process verification, and bundle finalization.
+Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
+server's existing full runner credential needed for recovery and cleanup.
+Verified results are retained on the server without host publication.
+Write Workers currently require the complete Git history to fit within a
+64 MiB self-contained bundle. If the export exceeds that limit, the exact
+head stays locked in the runner for operator review.
 
 Prefer prebuilt or offline inputs. If outbound access is approved, use a
 separate, restricted egress network or proxy in a deployment override rather
@@ -203,17 +226,21 @@ row prevents reseeding and new dispatch when booting a version that seeds
 Explore. Do not use this procedure to cancel active sessions or to make an
 incompatible database readable.
 
-1. Stop the upgraded server and pause Worker dispatch. Stop and reconcile
+1. Pause Worker dispatch and stop the upgraded server. Stop and reconcile
    runner-owned processes and workspaces created after the backup; the restored
    database cannot know about them.
 2. Reconcile unresolved decision effects and changes since the backup with their
    actual outside outcomes, including PRs, branch pushes, and channel messages.
    Restoring SQLite does not reverse those effects. Do not replay uncertain
-   effects without operator confirmation. Use the upgraded server to retry or
-   retire every outstanding preserved-work discard and resolve pending replacement
-   reviews so their superseded approvals are withdrawn. Do not let an older
-   finalizer process the affected workspace or ref. With the upgraded server
-   stopped, run this read-only gate using the **upgraded image**, before
+   effects without operator confirmation. If preserved-work discards or pending
+   replacement reviews need attention, restart only the upgraded API with
+   dispatch still paused. Keep the existing runner credential for scoped cleanup,
+   set `COW_WORKER_WRITES=0` so queued write Workers cannot start, and block new
+   Worker requests. Using that upgraded API, retry or retire every outstanding
+   discard and resolve pending replacement reviews so superseded approvals are
+   withdrawn. Do not let an older finalizer process the affected workspace or
+   ref. Stop the upgraded server again, then run this read-only gate using the
+   **upgraded image**, before
    restoring the database or starting any older engine:
 
    ```sh

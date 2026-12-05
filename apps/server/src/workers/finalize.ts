@@ -24,6 +24,7 @@ import {
   type FinalizationWorkspace,
   type FinishControl,
   type FinishResult,
+  PreservationLimit,
   type PublicationRefusal,
   publicationRefusalMessage,
   type Quarantine,
@@ -39,6 +40,7 @@ export interface FinalizerOptions {
   repo: RepoHost;
   workspace: FinalizationWorkspace;
   lifetime?: AbortSignal;
+  publicationEnabled?: boolean;
   git: FinalizationGit;
   systemActorId: string;
   messages?: Messages;
@@ -68,6 +70,7 @@ const Plan = z.strictObject({
   unpushedSha: z.string().nullable(),
   consume: z.boolean(),
   verificationRejected: z.literal("limit").optional(),
+  preservationBlockedHead: z.string().optional(),
   resetSource: z.enum(["candidate", "reset"]).optional(),
   remoteConflict: z.boolean().optional(),
   publicationRefused: z
@@ -231,14 +234,26 @@ export class WorkerFinalizer {
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
+    if (Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined) return;
     let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
       const { workspace } = this.#deps;
       try {
         signal.throwIfAborted();
-        if ((await untilAborted(workspace.inspect(session.id), signal)) === null) {
+        if (workspace.recoverInterruptedPreparation !== undefined) {
+          confirmedAbsent = await untilAborted(
+            workspace.recoverInterruptedPreparation(session.id),
+            signal,
+          );
+        }
+        if (
+          !confirmedAbsent &&
+          (await untilAborted(workspace.inspect(session.id), signal)) === null
+        ) {
           signal.throwIfAborted();
           confirmedAbsent = (await untilAborted(workspace.running(session.id), signal)) === 0;
+          if (confirmedAbsent && workspace.preparationAbsent !== undefined)
+            confirmedAbsent = await untilAborted(workspace.preparationAbsent(session.id), signal);
         }
       } catch {
         // Missing is proof only when both authenticated runner checks succeed.
@@ -437,6 +452,8 @@ export class WorkerFinalizer {
         ...(plan.success && plan.data.unpushedSha !== null ? { unpushedRef: target.unpushed } : {}),
       };
     }
+    if (Plan.safeParse(start.plan).data?.preservationBlockedHead !== undefined)
+      throw new PreservationLimit();
     if (control.preparationDiscarded || control.preparationNotStarted) {
       // The prepare never became model-visible. The confirmed discard is the
       // cleanup barrier; there is no session worktree to inspect or push.
@@ -770,16 +787,18 @@ export class WorkerFinalizer {
 
   #deferred(
     target: Target,
-    reason: "push_not_confirmed" | "model_failed" | "repository_mismatch",
+    reason: "push_not_confirmed" | "model_failed" | "repository_mismatch" | "publication_disabled",
   ): void {
     this.#event(target, "session.push_deferred", { ref: target.unpushed, reason });
     this.#activity(target, "push_deferred", [
       target.unpushed,
       reason === "model_failed"
         ? "The model reported failure; checked work was retained without a push."
-        : reason === "repository_mismatch"
-          ? "Publication refused: the push URL does not match the repository host."
-          : "The host did not confirm the push.",
+        : reason === "publication_disabled"
+          ? "Publication is disabled; checked work was retained without a push."
+          : reason === "repository_mismatch"
+            ? "Publication refused: the push URL does not match the repository host."
+            : "The host did not confirm the push.",
     ]);
   }
 
@@ -870,7 +889,32 @@ export class WorkerFinalizer {
           ...(refused === undefined ? {} : { publicationRefused: refused }),
         };
       }
-      const bundle = await verification(() => workspace.bundle(target.row.id, target.branch));
+      const bundle = await verification(async () => {
+        try {
+          return await workspace.bundle(target.row.id, target.branch);
+        } catch (error) {
+          if (!(error instanceof PreservationLimit)) throw error;
+          this.#deps.log.transaction(() => {
+            this.#deps.board.updateFinish(target.row.id, {
+              plan: {
+                headSha: null,
+                filesChanged: [],
+                resetHead: null,
+                unpushedSha: null,
+                consume: false,
+                preservationBlockedHead: state.head,
+              },
+            });
+            this.#event(target, "session.preservation_blocked", {
+              head: state.head,
+              reason: "full_bundle_limit",
+              operatorRequired: true,
+            });
+            this.#activity(target, "preservation_blocked", [error.error.message]);
+          });
+          throw error;
+        }
+      });
       control.signal?.throwIfAborted();
       const quarantine = await verification(() =>
         git.inspect({
@@ -944,7 +988,11 @@ export class WorkerFinalizer {
                 publication = { pushed: false, headSha: null, unconfirmed: true };
               }
               if (!publication.pushed) await quarantine.keep(target.reset, base);
-            } else if (!retainOnly && refused === undefined) {
+            } else if (
+              !retainOnly &&
+              refused === undefined &&
+              this.#deps.publicationEnabled !== false
+            ) {
               try {
                 const repository = this.#publicationRepository(target.repo);
                 quarantine.validatePush(target.project, repository);
@@ -984,7 +1032,11 @@ export class WorkerFinalizer {
               this.#observeRefusal(target, refused);
             }
             if (!publication.pushed) {
-              if (retainOnly || (refused !== undefined && refused !== "push_outcome_unknown"))
+              if (
+                retainOnly ||
+                this.#deps.publicationEnabled === false ||
+                (refused !== undefined && refused !== "push_outcome_unknown")
+              )
                 await quarantine.keep(target.reset, base);
               control.signal?.throwIfAborted();
               await quarantine.keep(target.unpushed, accepted);
@@ -996,7 +1048,9 @@ export class WorkerFinalizer {
                   ? "repository_mismatch"
                   : retainOnly
                     ? "model_failed"
-                    : "push_not_confirmed",
+                    : this.#deps.publicationEnabled === false
+                      ? "publication_disabled"
+                      : "push_not_confirmed",
               );
             }
           } else if (rejectedPreviously) {
@@ -1238,7 +1292,8 @@ export class WorkerFinalizer {
       messages !== undefined &&
       ((thread !== undefined && (action === "commit_rejected" || action === "push_deferred")) ||
         action === "recovery_retained" ||
-        action === "verification_rejected")
+        action === "verification_rejected" ||
+        action === "preservation_blocked")
     ) {
       const recipients = [
         ...(thread === undefined
@@ -1266,6 +1321,7 @@ async function verification<T>(check: () => Promise<T>): Promise<T> {
   try {
     return await check();
   } catch (error) {
+    if (error instanceof PreservationLimit) throw error;
     if (error instanceof ToolFailure && error.error.code === "limit") {
       throw new VerificationLimit(error.error.message);
     }

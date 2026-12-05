@@ -1,7 +1,7 @@
 import { GitSha, IssueSpec, type ThreadId } from "@cow-harness/protocol";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import type { ChangeMeta, IssueRow } from "../board.js";
+import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
@@ -165,12 +165,40 @@ function keyed<T extends { id: string }>(c: Context<ApiEnv>, rows: readonly T[])
   return paginate(c, rows, (row) => row.id);
 }
 
+type BoardPage = { cursor?: string; limit?: string };
+
+function rawPage(c: Context<ApiEnv>) {
+  return { limit: c.req.query("limit"), cursor: c.req.query("cursor") };
+}
+
 function storedPage(c: Context<ApiEnv>) {
-  const cursor = c.req.query("cursor");
+  return parseStoredPage(rawPage(c));
+}
+
+function parseStoredPage(page: BoardPage) {
   return {
-    limit: pageLimit(c.req.query("limit")),
-    ...(cursor === undefined ? {} : { cursor: parse(ID, cursor) }),
+    limit: pageLimit(page.limit),
+    ...(page.cursor === undefined ? {} : { cursor: parse(ID, page.cursor) }),
   };
+}
+
+export function readBoardIssues(
+  board: Board,
+  project: Pick<ProjectRow, "id" | "key">,
+  page: BoardPage,
+  filter: IssueFilter,
+) {
+  const { rows, nextCursor } = pageIssues(board, project.id, page, filter);
+  return { issues: rows.map((row) => issueView(row, project.key)), nextCursor };
+}
+
+export function readBoardIssue(issue: IssueRow, project: Pick<ProjectRow, "key">) {
+  return { issue: issueView(issue, project.key) };
+}
+
+export function readBoardComments(board: Board, issue: IssueRow, page: BoardPage) {
+  const { rows: comments, nextCursor } = board.pageComments(issue.id, parseStoredPage(page));
+  return { comments, nextCursor };
 }
 
 export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
@@ -211,20 +239,16 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/projects/:projectId/issues", (c) => {
     const project = member(engine, c, c.req.param("projectId"));
-    const { rows, nextCursor } = pageIssues(
-      board,
-      project.id,
-      { cursor: c.req.query("cursor"), limit: c.req.query("limit") },
-      {
+    return c.json(
+      readBoardIssues(board, project, rawPage(c), {
         teamId: c.req.query("teamId"),
         statusIds: queryList(c.req.queries("statusIds")),
         labelIds: queryList(c.req.queries("labelIds")),
         assigneeId: c.req.query("assigneeId"),
         delegateId: c.req.query("delegateId"),
         text: c.req.query("text"),
-      },
+      }),
     );
-    return c.json({ issues: rows.map((row) => issueView(row, project.key)), nextCursor });
   });
 
   app.post("/api/projects/:projectId/issues", async (c) => {
@@ -286,7 +310,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/issues/:issueId", (c) => {
     const { issue, project } = issueFor(engine, c, c.req.param("issueId"));
-    return c.json({ issue: issueView(issue, project.key) });
+    return c.json(readBoardIssue(issue, project));
   });
 
   app.get("/api/issues/:issueId/preserved-refs", (c) => {
@@ -403,8 +427,7 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
 
   app.get("/api/issues/:issueId/comments", (c) => {
     const { issue } = issueFor(engine, c, c.req.param("issueId"));
-    const { rows: comments, nextCursor } = board.pageComments(issue.id, storedPage(c));
-    return c.json({ comments, nextCursor });
+    return c.json(readBoardComments(board, issue, rawPage(c)));
   });
 
   app.post("/api/issues/:issueId/comments", async (c) => {

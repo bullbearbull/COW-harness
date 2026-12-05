@@ -222,20 +222,27 @@ it("allows Board without a Worker role and links the advisory to Models settings
   expect(server.fetchImpl.mock.calls.some(([, request]) => request?.method === "POST")).toBe(false);
 });
 
-it("still gates the workspace when a Coordinator model is unavailable", async () => {
-  const server = fake({
-    ...COMPLETE_SETUP,
-    workerRoleConfigured: false,
-    workerAssignmentReady: false,
-    steps: { ...COMPLETE_SETUP.steps, assignments: false },
-    nextStep: "assignments",
-  });
-  render(<App fetchImpl={server.fetchImpl} />);
-  expect(await screen.findByText(/The default Worker role is not configured/)).toBeTruthy();
-  expect(screen.getByText("Engine.addWorker")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
-  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
-});
+it.each([undefined, "ready"] as const)(
+  "keeps the missing Worker advisory separate from runner readiness (%s)",
+  async (workerWrites) => {
+    const server = fake({
+      ...COMPLETE_SETUP,
+      workerRoleConfigured: false,
+      workerAssignmentReady: false,
+      steps: { ...COMPLETE_SETUP.steps, assignments: false },
+      nextStep: "assignments",
+      ...(workerWrites === undefined
+        ? {}
+        : { workerWrites: { state: workerWrites, detail: "Runner fixture is ready." } }),
+    });
+    render(<App fetchImpl={server.fetchImpl} />);
+    expect(await screen.findByText(/The default Worker role is not configured/)).toBeTruthy();
+    expect(screen.getByText("Engine.addWorker")).toBeTruthy();
+    if (workerWrites) expect(screen.getByText("Runner fixture is ready.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next" }).disabled).toBe(true);
+  },
+);
 
 it("opens the existing workspace without the wizard when setup is complete", async () => {
   const server = fake(COMPLETE_SETUP);

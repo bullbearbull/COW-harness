@@ -12,6 +12,87 @@ import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 type Environment = Readonly<Record<string, string | undefined>>;
 const HEALTH_MS = 2_000;
 const READ_MS = 10_000;
+export type WriteRunnerStatus =
+  | "disabled"
+  | "not_configured"
+  | "missing_runner_credential"
+  | "missing_checkout_source"
+  | "checking"
+  | "runner_capabilities_missing"
+  | "runner_unavailable"
+  | "ready";
+export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
+  disabled: "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+  not_configured: "Worker writes cannot start: no runner address is configured.",
+  missing_runner_credential:
+    "Worker writes cannot start: the existing full runner credential is not configured.",
+  missing_checkout_source:
+    "Worker writes cannot start: the trusted checkout source is not configured.",
+  checking: "Worker writes cannot start: runner capability verification is pending.",
+  runner_capabilities_missing:
+    "Worker writes cannot start: the runner does not advertise verified preparation, process coverage, and bundle support.",
+  runner_unavailable: "Worker writes cannot start: the runner did not confirm its capabilities.",
+  ready: "Worker writes are available. Work is retained without publication.",
+};
+
+export function configureWriteRunner(
+  env: Environment,
+  sourceAvailable: boolean,
+  fetch?: typeof globalThis.fetch,
+) {
+  const enabled = flag(env, "COW_WORKER_WRITES");
+  const baseUrl = env.COW_RUNNER_URL;
+  const token = env.COW_RUNNER_TOKEN;
+  const validCredential =
+    token !== undefined && /^[!-~]{24,}$/u.test(token) && token !== env.COW_RUNNER_READ_TOKEN;
+  const setup = !baseUrl
+    ? "not_configured"
+    : !validCredential
+      ? "missing_runner_credential"
+      : !sourceAvailable
+        ? "missing_checkout_source"
+        : "checking";
+  let state: WriteRunnerStatus = enabled ? setup : "disabled";
+  // Keep the adapter for recovery and cleanup when new writes are disabled,
+  // but never connect to an unconfigured host or substitute the read token.
+  const options =
+    baseUrl && validCredential && sourceAvailable
+      ? {
+          baseUrl,
+          token,
+          allowPrivateNetwork: flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK"),
+          allowPlaintextRunnerTraffic: flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC"),
+          fetch,
+        }
+      : undefined;
+  const client = options && new RunnerClient(options);
+  const health = options && new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
+  return {
+    client,
+    status: () => state,
+    canStart: () => state === "ready",
+    requireStart: (writes: boolean) => {
+      if (writes && state !== "ready") throw new ToolFailure("forbidden", writeRunnerReason[state]);
+    },
+    check: async () => {
+      if (!enabled || health === undefined) return state;
+      try {
+        const result = await health.health();
+        state =
+          result.workspaceGenerations === true &&
+          result.sessionOwnership === true &&
+          result.writeWorkspaces === true &&
+          (await health.writeHealth()).ready
+            ? "ready"
+            : "runner_capabilities_missing";
+      } catch {
+        state = "runner_unavailable";
+      }
+      return state;
+    },
+  };
+}
+
 const READ_TOOLS = new Set<WorkerToolName>([
   "read_file",
   "list_dir",

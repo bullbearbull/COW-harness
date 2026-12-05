@@ -24,6 +24,7 @@ export interface DecisionView {
   answeredAt: string | null;
   executedAt: string | null;
   canRecordMergeHostOutcome?: boolean;
+  canRecheckMergeHostOutcome?: boolean;
   execution: {
     ok: boolean;
     outcome?: "no_effect" | "result_unknown";

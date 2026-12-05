@@ -17,6 +17,12 @@ async function canRollBack(root) {
     if (error.code === "ENOENT") return true;
     throw error;
   }
+  try {
+    await lstat(join(directory, "coverage-recovery.pending"));
+    return false;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
   let file;
   try {
     file = await open(

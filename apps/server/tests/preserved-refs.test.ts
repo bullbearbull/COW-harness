@@ -57,13 +57,16 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
   const discardPreparation = vi.fn(async () => {
     present = false;
   });
+  const running = vi.fn(async () => 0);
+  const preparationAbsent = vi.fn(async () => !present);
   const workspace: FinalizationWorkspace = {
     prepare: async () => ({ head: COMMIT }),
     discardPreparation,
     call: async () => ({}),
     stopAll: async () => ({ stopped: 0 }),
     inspect: async () => (present ? { branch: BRANCH, head: COMMIT, dirtyPaths: [] } : null),
-    running: async () => 0,
+    running,
+    preparationAbsent,
     discard: async () => [],
     bundle: async () => new Uint8Array(),
     restore: noOperation,
@@ -165,6 +168,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     meta,
     databasePath,
     retained,
+    running,
     removeFixtureWorkspace: () => {
       present = false;
     },
@@ -179,6 +183,7 @@ async function fixture({ threadless = false }: { threadless?: boolean } = {}) {
     drop,
     dropExpected,
     discardPreparation,
+    preparationAbsent,
   };
 }
 
@@ -231,7 +236,7 @@ it("refuses direct execution and leaves a moved ref and its workspace intact", a
   expect(f.engine.board.listUnpushed(f.issue.id)).toHaveLength(1);
 });
 
-it("reconciles an interruption after the local ref was deleted without removing anything again", async () => {
+it("does not delete the workspace when a restart cannot prove the exact ref deletion", async () => {
   const f = await fixture();
   const card = await f.open();
   expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
@@ -243,14 +248,14 @@ it("reconciles an interruption after the local ref was deleted without removing 
   expect(f.engine.board.listUnpushed(f.issue.id)).toHaveLength(1);
   const restarted = f.restart();
   await restarted.idle();
-  expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
+  expect((await f.request(`${card}/execute`, {})).status).toBe(409);
   expect(f.dropExpected).toHaveBeenCalledTimes(1);
-  expect(f.discardPreparation).toHaveBeenCalledTimes(1);
-  expect(restarted.board.listUnpushed(f.issue.id)).toHaveLength(0);
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+  expect(restarted.board.listUnpushed(f.issue.id)).toHaveLength(1);
 });
 
 it.each(["worker cleanup", "missing listing"] as const)(
-  "keeps a claimed owner discard for retry after %s",
+  "keeps an unconfirmed owner discard unresolved after %s",
   async (caseName) => {
     const f = await fixture();
     const card = await f.open();
@@ -276,8 +281,9 @@ it.each(["worker cleanup", "missing listing"] as const)(
       board.setProjectRepository(f.projectId, { repo: "acme/app", baseBranch: "new-base" }),
     ).toThrow(/repository decisions or effect claims/);
     if (caseName === "missing listing") board.clearUnpushed(f.issue.id, [f.ref]);
-    expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
-    expect(board.getDecision(id)).toMatchObject({ status: "answered", execution: { ok: true } });
+    expect((await f.request(`${card}/execute`, {})).status).toBe(409);
+    expect(board.getDecision(id)).toMatchObject({ status: "answered", execution: null });
+    expect(f.discardPreparation).not.toHaveBeenCalled();
     expect(f.drop).not.toHaveBeenCalled();
     expect(f.dropExpected).toHaveBeenCalledTimes(1);
     expect(
@@ -285,7 +291,7 @@ it.each(["worker cleanup", "missing listing"] as const)(
     ).toHaveLength(0);
     expect(
       f.engine.log.list({ projectId: f.projectId, types: ["decision.executed"] }),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   },
 );
 
@@ -508,9 +514,41 @@ it("permits only DB-only retries during a write session, even across a lost clea
   expect((await f.request(`${card}/execute`, {})).status).toBe(409);
   expect(f.discardPreparation).toHaveBeenCalledTimes(1);
   f.removeFixtureWorkspace();
+  f.running.mockResolvedValueOnce(1);
+  expect((await f.request(`${card}/execute`, {})).status).toBe(409);
+  expect(() => assertPreservedDiscardRollbackReady(f.databasePath)).toThrow(/unresolved/);
   expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
   expect(f.dropExpected).toHaveBeenCalledTimes(1);
   expect(f.discardPreparation).toHaveBeenCalledTimes(1);
+});
+
+it("does not record workspace_removed on a missing worktree without runner generation proof", async () => {
+  const f = await fixture();
+  const card = await f.open();
+  expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+  f.removeFixtureWorkspace();
+  f.preparationAbsent.mockResolvedValueOnce(false);
+  expect((await f.request(`${card}/execute`, {})).status).toBe(409);
+  expect(() => assertPreservedDiscardRollbackReady(f.databasePath)).toThrow(/unresolved/);
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+  expect(f.preparationAbsent).toHaveBeenCalledExactlyOnceWith(f.session.id);
+  expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
+  expect(f.dropExpected).toHaveBeenCalledOnce();
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+});
+
+it("preserves the workspace when an absent Git ref has only a pending claim", async () => {
+  const f = await fixture();
+  const card = await f.open();
+  expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
+  f.dropExpected.mockRejectedValueOnce(
+    new ToolFailure("upstream", "Fixture operation did not settle."),
+  );
+  expect((await f.request(`${card}/execute`, {})).status).toBe(502);
+  f.refs.delete(f.ref);
+  expect((await f.request(`${card}/execute`, {})).status).toBe(409);
+  expect(f.discardPreparation).not.toHaveBeenCalled();
+  expect(f.dropExpected).toHaveBeenCalledOnce();
 });
 
 it("makes no workspace mutation when the ref moves at the Git CAS", async () => {

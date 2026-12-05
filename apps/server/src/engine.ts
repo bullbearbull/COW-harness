@@ -14,6 +14,7 @@ import {
   type ActorRow,
   Board,
   type ChangeMeta,
+  ENGINE_SYSTEM_HANDLE,
   type IssueRow,
   type ProjectRow,
   type ThreadRow,
@@ -23,7 +24,7 @@ import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { appendDecisionMemory } from "./decision-memory.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
-import { mergeNeedsReconciliation, reviewChecks } from "./merge-review.js";
+import { mergeNeedsReconciliation, observedMerge, reviewChecks } from "./merge-review.js";
 import { Messages } from "./messages.js";
 import {
   type AssignmentConfirmation,
@@ -95,7 +96,9 @@ export interface EngineOptions {
     requireStart(writes: boolean): void;
   };
   finalization?: {
-    workspace: FinalizationWorkspace;
+    workspace: FinalizationWorkspace | ((board: Board) => FinalizationWorkspace);
+    requireStart?(writes: boolean): void;
+    publicationEnabled?: boolean;
     git: FinalizationGit | EngineGitOptions;
   };
   repo: RepoHost;
@@ -109,7 +112,6 @@ export interface EngineOptions {
   decisionMemoryNameDetector?: NameDetector;
 }
 
-const SYSTEM_HANDLE = "engine";
 const DISPATCH_RECOVERY_RETRY_MIN_MS = 100;
 const DISPATCH_RECOVERY_RETRY_MAX_MS = 5000;
 
@@ -191,8 +193,12 @@ export class Engine {
         console.warn(`Stored ${target} model ${name} is not registered; using the default.`);
       }
       this.system =
-        this.board.listActors("system").find((actor) => actor.handle === SYSTEM_HANDLE) ??
-        this.board.createActor({ kind: "system", handle: SYSTEM_HANDLE, displayName: "Engine" });
+        this.board.listActors("system").find((actor) => actor.handle === ENGINE_SYSTEM_HANDLE) ??
+        this.board.createActor({
+          kind: "system",
+          handle: ENGINE_SYSTEM_HANDLE,
+          displayName: "Engine",
+        });
       const finalization = options.finalization;
       const git =
         finalization === undefined
@@ -204,7 +210,12 @@ export class Engine {
       const writableWorkspace =
         finalization === undefined
           ? undefined
-          : fenceFinalizationWorkspace(finalization.workspace, lifetime);
+          : fenceFinalizationWorkspace(
+              typeof finalization.workspace === "function"
+                ? finalization.workspace(this.board)
+                : finalization.workspace,
+              lifetime,
+            );
       this.preservedRefs = new PreservedRefs(
         this.board,
         this.log,
@@ -226,6 +237,7 @@ export class Engine {
               messages: this.messages,
               workspace: writableWorkspace,
               lifetime,
+              publicationEnabled: finalization?.publicationEnabled,
               systemActorId: this.system.id,
               git,
             });
@@ -271,21 +283,37 @@ export class Engine {
             });
       const workers: WorkerGateway =
         options.workers ??
-        (readOnly !== undefined && builtin !== undefined && finalization === undefined
+        (builtin !== undefined && finalization?.requireStart !== undefined
           ? {
               ephemeralReadRuntime: true,
               durableStartEvents: true,
               cancel: (sessionId, reason) => builtin.cancel(sessionId, reason),
-              requireStart: (writes) => readOnly.requireStart(writes),
+              requireStart: (writes) => finalization.requireStart?.(writes),
               start: async (request) => {
-                const session = this.board.getSession(request.sessionId);
-                if (request.branch !== null || session?.writes !== false)
+                try {
+                  finalization.requireStart?.(request.branch !== null);
+                } catch {
                   throw new WorkerStartRejected();
+                }
                 return builtin.start(request);
               },
               prompt: (sessionId, text, options) => builtin.prompt(sessionId, text, options),
             }
-          : (builtin ?? unconnectedWorkers));
+          : readOnly !== undefined && builtin !== undefined && finalization === undefined
+            ? {
+                ephemeralReadRuntime: true,
+                durableStartEvents: true,
+                cancel: (sessionId, reason) => builtin.cancel(sessionId, reason),
+                requireStart: (writes) => readOnly.requireStart(writes),
+                start: async (request) => {
+                  const session = this.board.getSession(request.sessionId);
+                  if (request.branch !== null || session?.writes !== false)
+                    throw new WorkerStartRejected();
+                  return builtin.start(request);
+                },
+                prompt: (sessionId, text, options) => builtin.prompt(sessionId, text, options),
+              }
+            : (builtin ?? unconnectedWorkers));
       this.#workers = workers;
       this.#builtin = options.workers === undefined ? builtin : undefined;
       // A fresh database has nothing for a startup scan to reconcile. Any
@@ -787,6 +815,21 @@ export class Engine {
       files: diff.files,
       truncated: diff.truncated,
     };
+  }
+
+  /** Re-read host evidence without retrying the retired write. */
+  async recheckMergeHostOutcome(decisionId: string, personId: string) {
+    const before = this.board.mergeHostRecheckTarget(decisionId, personId);
+    if (before.alreadyCorrected) return { hostOutcome: "merged", corrected: true } as const;
+    const evidence = await observedMerge(this.#repo, before.action);
+    const after = this.board.mergeHostRecheckTarget(decisionId, personId);
+    if (after.alreadyCorrected) return { hostOutcome: "merged", corrected: true } as const;
+    if (after.priorRecordId !== before.priorRecordId)
+      throw new ToolFailure("conflict", "The recorded host outcome has changed.");
+    if (evidence.kind !== "same_revision")
+      return { hostOutcome: "not_merged", corrected: false } as const;
+    this.board.correctMergeHostOutcome(decisionId, personId, before.priorRecordId, evidence);
+    return { hostOutcome: "merged", corrected: true } as const;
   }
 
   /** 03 §4, 02 P1. A card takes one answer, from the person, through this path only. */
