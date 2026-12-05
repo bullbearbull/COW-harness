@@ -310,31 +310,44 @@ export function attachRepeatedFailureMonitoring({
         }
         const last = previous.at(-1)?.line;
         const lastStreak = last?.payload.streak;
-        const streak =
+        const sameStreak =
           last?.type === SAMPLE &&
           last.payload.fingerprint === fingerprint &&
-          last.payload.key === key &&
-          typeof lastStreak === "string"
-            ? lastStreak
-            : line.id;
+          last.payload.key === key;
+        const streak = sameStreak && typeof lastStreak === "string" ? lastStreak : line.id;
+        const inheritedNotice = sameStreak ? last?.payload.legacyNoticeId : undefined;
+        const legacyNotice =
+          typeof inheritedNotice === "string"
+            ? inheritedNotice
+            : lastStreak === undefined &&
+                sameStreak &&
+                issue.threadId !== null &&
+                identical(previous, fingerprint)
+              ? previousNotice(
+                  log,
+                  { projectId: line.project, issueId, threadId: issue.threadId },
+                  previous,
+                  fingerprint,
+                  key,
+                  systemId,
+                )
+              : undefined;
+        // Record the old delivery with the evidence, not the receipt. A
+        // failed receipt write must not forget that the legacy note exists.
         const sample = log.append({
           ...meta,
           type: SAMPLE,
-          payload: { issueId, sessionId, fingerprint, key, streak },
+          payload: {
+            issueId,
+            sessionId,
+            fingerprint,
+            key,
+            streak,
+            ...(legacyNotice === undefined ? {} : { legacyNoticeId: legacyNotice }),
+          },
         });
         if (!identical([...previous, { line: sample }], fingerprint)) return;
         if (issue.threadId === null) return;
-        const legacyNotice =
-          lastStreak === undefined && last?.payload.key === key && identical(previous, fingerprint)
-            ? previousNotice(
-                log,
-                { projectId: line.project, issueId, threadId: issue.threadId },
-                previous,
-                fingerprint,
-                key,
-                systemId,
-              )
-            : undefined;
         return { from, threadId: issue.threadId, issueId, sessionId, streak, legacyNotice };
       });
       if (alert === undefined) return;

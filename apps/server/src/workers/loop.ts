@@ -792,20 +792,26 @@ export class BuiltinWorkers implements WorkerGateway {
                   // The caller already received a queue acknowledgement.
                   // Record the same conflict as a direct refusal, without
                   // relaying the directive or counting another failure sample.
-                  this.#deps.log.savepoint(() => {
-                    this.#deps.log.append({
-                      ...this.#meta(session),
-                      type: "session.prompt_rejected",
-                      causedBy: entry.attemptId,
-                      payload: {
-                        issueId: issue.id,
-                        sessionId: row.id,
-                        reason: "repeated_failure",
-                        code: error.error.code,
-                      },
+                  try {
+                    this.#deps.log.savepoint(() => {
+                      this.#deps.log.append({
+                        ...this.#meta(session),
+                        type: "session.prompt_rejected",
+                        causedBy: entry.attemptId,
+                        payload: {
+                          issueId: issue.id,
+                          sessionId: row.id,
+                          reason: "repeated_failure",
+                          code: error.error.code,
+                        },
+                      });
+                      this.#emit(session, { type: "error", body: REPEATED_WORKER_FAILURE_MESSAGE });
                     });
-                    this.#emit(session, { type: "error", body: REPEATED_WORKER_FAILURE_MESSAGE });
-                  });
+                  } catch {
+                    // A rejected directive stays rejected, even if its audit
+                    // savepoint fails. Do not drop the rest of this batch.
+                    console.warn("The Worker could not record a queued directive refusal.");
+                  }
                   return false;
                 }
               });

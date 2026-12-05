@@ -531,17 +531,33 @@ function storedRefusal(
   post: NonNullable<ReturnType<typeof originalPost>>,
 ): DispatchOutcome | undefined {
   const start = row.recipe.kind === "start";
+  const scope = {
+    projectId: post.issue.projectId,
+    issueId: post.issue.id,
+    sessionId: row.sessionId,
+    causedBy: row.recipe.kind === "start" ? row.postEventId : row.recipe.attemptId,
+  };
   const refused =
     deps.log.list({
-      projectId: post.issue.projectId,
-      issueId: post.issue.id,
-      sessionId: row.sessionId,
+      ...scope,
       types: start
         ? ["session.start_refused", "session.start_rejected"]
-        : ["session.prompt_rejected"],
-      causedBy: row.recipe.kind === "start" ? row.postEventId : row.recipe.attemptId,
+        : row.source === "mention"
+          ? ["session.prompt_refused", "session.prompt_rejected"]
+          : ["session.prompt_rejected"],
       latest: 1,
-    }).length > 0;
+    }).length > 0 ||
+    (start &&
+      deps.log.list({ ...scope, types: ["session.updated"] }).some(({ line }) => {
+        const state = line.payload.state;
+        return (
+          line.payload.confirmedStartRefusal === true &&
+          typeof state === "object" &&
+          state !== null &&
+          "to" in state &&
+          state.to === "error"
+        );
+      }));
   if (!refused) return undefined;
   return start
     ? workerStartNotSent(row.sessionId, undefined)

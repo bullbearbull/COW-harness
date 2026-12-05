@@ -1140,14 +1140,34 @@ export class Board extends BoardData {
     if (!state.success || !isOpenSession(state.data)) return false;
 
     const attempt = this.#db
-      .select({ id: t.event.id })
+      .select({
+        id: t.event.id,
+        source: sql<string | null>`json_extract(${t.event.payload}, '$.source')`,
+      })
       .from(t.event)
       .where(and(eventScope, eq(t.event.type, "session.prompt_attempted")))
       .orderBy(desc(t.event.seq))
       .get();
+    // A mention must not reopen a delegate retry, including receipts written
+    // by versions that did not put the source on the attempt event.
+    if (!attempt || (attempt.source !== null && attempt.source !== "delegate")) return false;
+    if (
+      attempt.source === null &&
+      this.#db
+        .select({ id: t.boardDispatch.id })
+        .from(t.boardDispatch)
+        .where(
+          and(
+            eq(t.boardDispatch.sessionId, latest.id),
+            eq(t.boardDispatch.source, "mention"),
+            sql`json_extract(${t.boardDispatch.recipe}, '$.attemptId') = ${attempt.id}`,
+          ),
+        )
+        .get() !== undefined
+    )
+      return false;
     // A late refusal for an older attempt must not reopen a retry after a newer attempt.
     return (
-      attempt !== undefined &&
       this.#db
         .select({ id: t.event.id })
         .from(t.event)
@@ -1172,7 +1192,12 @@ export class Board extends BoardData {
       .all();
   }
 
-  setSessionState(id: string, state: SessionState, meta: ChangeMeta & { projectId: string }) {
+  setSessionState(
+    id: string,
+    state: SessionState,
+    meta: ChangeMeta & { projectId: string },
+    detail?: { confirmedStartRefusal: true },
+  ) {
     this.#log.transaction(() => {
       const before = this.getSession(id);
       if (before === undefined) throw new Error("session disappeared");
@@ -1191,6 +1216,9 @@ export class Board extends BoardData {
         sessionId: id,
         issueId: before.issueId,
         state: { from: before.state, to: state },
+        ...(state === "error" && detail?.confirmedStartRefusal === true
+          ? { confirmedStartRefusal: true }
+          : {}),
       });
     });
   }

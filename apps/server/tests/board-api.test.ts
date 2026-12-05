@@ -907,6 +907,52 @@ describe("board HTTP API", () => {
     ]);
   });
 
+  it.each(["current format", "legacy format"] as const)(
+    "does not retry unchanged delegation after a %s mention refusal",
+    async (format) => {
+      const s = fixture();
+      const issue = s.issue({ description: "Fixture delegated directive." });
+      const path = `/issues/${issue.id}`;
+      const patch = { delegateId: s.workerId };
+      await checked(s.request, path, "PATCH", 200, patch);
+      const session = s.board.listSessions(issue.id)[0];
+      if (session === undefined) throw new Error("Missing fixture session");
+      const prompt = vi
+        .spyOn(s.workers, "prompt")
+        .mockImplementationOnce(unconnectedWorkers.prompt);
+      if (format === "legacy format") {
+        const append = s.engine.log.append.bind(s.engine.log);
+        vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+          if (event.type === "session.prompt_attempted" && event.payload.source === "mention") {
+            const { source: _source, ...payload } = event.payload;
+            return append({ ...event, payload });
+          }
+          return append(
+            event.type === "session.prompt_refused"
+              ? { ...event, type: "session.prompt_rejected" }
+              : event,
+          );
+        });
+      }
+      const response = await checked(s.request, `${path}/comments`, "POST", 201, {
+        body: "@worker fixture mention",
+      });
+      expect(await response.json()).toMatchObject({
+        mentionDispatches: [{ status: "failed", sessionId: session.id }],
+      });
+      expect(
+        s.engine.log.list({
+          types: [
+            format === "legacy format" ? "session.prompt_rejected" : "session.prompt_refused",
+          ],
+        }),
+      ).toHaveLength(1);
+      const repeated = await checked(s.request, path, "PATCH", 200, patch);
+      expect(await repeated.json()).not.toHaveProperty("dispatch");
+      expect(prompt).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each(["unknown", "not recorded"] as const)(
     "does not retry a follow-up whose refusal is %s",
     async (mode) => {

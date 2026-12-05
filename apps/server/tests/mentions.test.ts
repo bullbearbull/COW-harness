@@ -1340,6 +1340,92 @@ describe("board posts and Worker mentions", () => {
     expect(s.workers.started).toEqual([]);
   });
 
+  it.each(["start", "prompt"] as const)(
+    "refuses a claimed %s when the third matching failure arrives during claim",
+    async (kind) => {
+      const dir = mkdtempSync(join(tmpdir(), "cow-board-claim-recheck-"));
+      const databasePath = join(dir, "board.sqlite");
+      const s = fixture(setup({ databasePath }));
+      try {
+        const issue = s.issue();
+        const path = `/issues/${issue.id}/comments`;
+        if (kind === "prompt")
+          await json(s.request(path, "POST", { body: "@worker fixture first" }), 201);
+        const start = vi.spyOn(s.workers, "start");
+        const prompt = vi.spyOn(s.workers, "prompt");
+        const directive = "@worker fixture latest";
+        const reserve = s.board.reserveBoardDispatch.bind(s.board);
+        const claim = s.board.claimBoardDispatch.bind(s.board);
+        const settle = s.board.settleBoardDispatch.bind(s.board);
+        let sample: { issueId: string; sessionId: string; fingerprint: string; key: string };
+        const recordSample = () =>
+          s.engine.log.append({
+            ...s.meta,
+            projectId: s.projectId,
+            type: "session.failure_sample",
+            payload: sample,
+          });
+        vi.spyOn(s.board, "reserveBoardDispatch").mockImplementationOnce((input) => {
+          const row = reserve(input);
+          const session = s.board.getSession(row.sessionId);
+          if (row.recipe.kind !== kind || session === undefined)
+            throw new Error("Missing exact fixture dispatch");
+          const fingerprint = callFingerprint(
+            s.engine.log,
+            s.projectId,
+            issue.id,
+            session.roleId,
+            session.model,
+            session.effort,
+            directive,
+          );
+          if (fingerprint === undefined) throw new Error("Missing fixture fingerprint");
+          sample = {
+            issueId: issue.id,
+            sessionId: row.sessionId,
+            fingerprint,
+            key: "model:provider",
+          };
+          recordSample();
+          recordSample();
+          return row;
+        });
+        vi.spyOn(s.board, "claimBoardDispatch").mockImplementationOnce((id, bootId) => {
+          const claimed = claim(id, bootId);
+          if (claimed) recordSample();
+          return claimed;
+        });
+        vi.spyOn(s.board, "settleBoardDispatch").mockImplementation((id, phase, outcome) => {
+          if (phase === "sending")
+            throw new Error("Fixture interruption before receipt settlement");
+          return settle(id, phase, outcome);
+        });
+        vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const result = await json(s.request(path, "POST", { body: directive }), 201);
+        expect(start).not.toHaveBeenCalled();
+        expect(prompt).not.toHaveBeenCalled();
+        expect(s.board.listBoardDispatches(result.comment.id)).toMatchObject([
+          { phase: "sending" },
+        ]);
+        expect(
+          s.engine.log.list({
+            types: [kind === "start" ? "session.start_refused" : "session.prompt_refused"],
+          }),
+        ).toHaveLength(1);
+        const workers = new FakeWorkers();
+        const engine = reopen(s, databasePath, workers);
+        await engine.recoverBoardDispatches();
+        expect(engine.board.listBoardDispatches(result.comment.id)).toMatchObject([
+          { phase: "settled", outcome: { status: "failed" } },
+        ]);
+        expect(workers.started).toHaveLength(0);
+        expect(workers.prompted).toHaveLength(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("recovers a repeated-failure refusal as unsent and never resends an ambiguous transmission", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cow-board-repeated-recovery-"));
     const databasePath = join(dir, "board.sqlite");
@@ -1380,6 +1466,12 @@ describe("board posts and Worker mentions", () => {
         return start(request);
       });
       vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const append = s.engine.log.append.bind(s.engine.log);
+      vi.spyOn(s.engine.log, "append").mockImplementation((event) => {
+        if (event.type === "session.start_refused") throw new Error("Private synthetic detail");
+        return append(event);
+      });
       const settle = s.board.settleBoardDispatch.bind(s.board);
       // This interruption leaves the other request durably in flight.
       // The queued repetition has not entered the send phase.
@@ -1400,6 +1492,15 @@ describe("board posts and Worker mentions", () => {
         201,
       );
       expect(send).toHaveBeenCalledTimes(2);
+      expect(s.board.listSessions(refusedIssue.id)[0]).toMatchObject({
+        state: "error",
+        writes: true,
+        branch: expect.any(String),
+        finalizedAt: expect.any(String),
+      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "The engine could not record the Worker start refusal.",
+      );
       expect(s.board.listBoardDispatches(refused.comment.id)).toMatchObject([{ phase: "sending" }]);
       expect(s.board.listBoardDispatches(ambiguous.comment.id)).toMatchObject([
         { phase: "sending" },
