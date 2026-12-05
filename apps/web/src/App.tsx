@@ -374,6 +374,53 @@ function Workspace({
   );
 }
 
+type ThreadTimeline = {
+  detail: ThreadDetail;
+  hasHistory: boolean;
+  pending?: {
+    controller: AbortController;
+    bridge: MessageEnvelope[];
+  };
+};
+
+function appendThreadMessages(older: MessageEnvelope[], newer: MessageEnvelope[]) {
+  const known = new Set(older.map(({ id }) => id));
+  return [...older, ...newer.filter(({ id }) => !known.has(id))];
+}
+
+function mergeThreadHead(previous: ThreadTimeline | null, next: ThreadDetail): ThreadTimeline {
+  const known = new Set(previous?.detail.messages.map(({ id }) => id));
+  if (previous === null || !next.messages.some(({ id }) => known.has(id))) {
+    // Disjoint heads cannot be stitched without missing messages. The new head
+    // and its own cursor let the user read the gap normally, newest first.
+    return { detail: next, hasHistory: false };
+  }
+
+  const pending =
+    previous.pending === undefined
+      ? {}
+      : {
+          pending: {
+            ...previous.pending,
+            bridge: appendThreadMessages(previous.pending.bridge, next.messages),
+          },
+        };
+  if (!previous.hasHistory) return { detail: next, hasHistory: false, ...pending };
+
+  const { nextCursor: _newHeadCursor, ...head } = next;
+  return {
+    detail: {
+      ...head,
+      messages: appendThreadMessages(previous.detail.messages, next.messages),
+      ...(previous.detail.nextCursor === undefined
+        ? {}
+        : { nextCursor: previous.detail.nextCursor }),
+    },
+    hasHistory: true,
+    ...pending,
+  };
+}
+
 function ThreadPanel({
   api,
   id,
@@ -387,8 +434,13 @@ function ThreadPanel({
   streamRevision: number;
   chatDisabled: boolean;
 }) {
-  const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const [timeline, setTimeline] = useState<ThreadTimeline | null>(null);
+  const detail = timeline?.detail ?? null;
   const [error, setError] = useState("");
+  const [olderError, setOlderError] = useState<{ cursor: string; error: string }>();
+  const [recording, setRecording] = useState(0);
+  const recordingNow = useRef(0);
+  const olderRequest = useRef<{ controller: AbortController; cursor: string } | null>(null);
   const latest = useRef(0);
   const queue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
   const previousRevision = useRef(revision);
@@ -401,7 +453,7 @@ function ThreadPanel({
       try {
         const next = await api.getThread(id, controller.signal);
         if (!controller.signal.aborted && version === latest.current) {
-          setDetail(next);
+          setTimeline((previous) => mergeThreadHead(previous, next));
           setError("");
         }
       } catch (failure) {
@@ -413,6 +465,8 @@ function ThreadPanel({
     current.refresh();
     return () => {
       controller.abort();
+      olderRequest.current?.controller.abort();
+      olderRequest.current = null;
       latest.current += 1;
       current.dispose();
       queue.current = null;
@@ -430,6 +484,69 @@ function ThreadPanel({
     previousStreamRevision.current = streamRevision;
     queue.current?.refresh();
   }, [streamRevision]);
+
+  function recordHostOutcomePending(pending: boolean) {
+    recordingNow.current += pending ? 1 : -1;
+    setRecording(recordingNow.current);
+    if (pending) {
+      // A click in the opposite order must not allow a late history response
+      // to move the card while the outcome request is active either.
+      olderRequest.current?.controller.abort();
+      olderRequest.current = null;
+      setTimeline((current) => {
+        if (current?.pending === undefined) return current;
+        const { pending: _cancelled, ...thread } = current;
+        return thread;
+      });
+    }
+  }
+
+  async function loadOlder() {
+    const cursor = detail?.nextCursor;
+    if (cursor === undefined || recordingNow.current > 0 || olderRequest.current?.cursor === cursor)
+      return;
+    olderRequest.current?.controller.abort();
+    const controller = new AbortController();
+    olderRequest.current = { controller, cursor };
+    setOlderError(undefined);
+    setTimeline((current) =>
+      current?.detail.nextCursor === cursor
+        ? { ...current, pending: { controller, bridge: current.detail.messages } }
+        : current,
+    );
+    try {
+      const page = await api.getOlderThreadMessages(id, cursor, controller.signal);
+      if (controller.signal.aborted) return;
+      setTimeline((current) => {
+        if (current?.pending?.controller !== controller || controller.signal.aborted)
+          return current;
+        const { nextCursor: _usedCursor, ...head } = current.detail;
+        const known = new Set(current.pending.bridge.map(({ id }) => id));
+        return {
+          detail: {
+            ...head,
+            messages: [
+              ...page.messages.filter(({ id }) => !known.has(id)),
+              ...current.pending.bridge,
+            ],
+            ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+          },
+          hasHistory: true,
+        };
+      });
+    } catch (failure) {
+      if (!controller.signal.aborted) setOlderError({ cursor, error: errorMessage(failure) });
+    } finally {
+      if (olderRequest.current?.controller === controller) olderRequest.current = null;
+      if (!controller.signal.aborted) {
+        setTimeline((current) => {
+          if (current?.pending?.controller !== controller) return current;
+          const { pending: _settled, ...thread } = current;
+          return thread;
+        });
+      }
+    }
+  }
 
   return (
     <>
@@ -452,6 +569,15 @@ function ThreadPanel({
           chatDisabled={chatDisabled}
           revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
+          onHostOutcomeRecording={recordHostOutcomePending}
+          olderMessages={{
+            load: () => void loadOlder(),
+            disabled: recording > 0 || timeline?.pending !== undefined,
+            error:
+              olderError !== undefined && olderError.cursor === detail.nextCursor
+                ? olderError.error
+                : "",
+          }}
         />
       ) : (
         !error && <p>Loading thread…</p>

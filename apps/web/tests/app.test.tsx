@@ -411,27 +411,35 @@ describe("minimal web client", () => {
       requestMessageId: eventId(9),
     };
     let recorded = false;
+    const recording = deferredResponse();
+    const olderPage = deferredResponse();
+    const historyCursor = eventId(1);
     const threadResponse = async () =>
-      Response.json({
-        thread,
-        messages: [
-          ...messages.slice(0, 1),
-          {
-            ...envelope,
-            id: visible.requestMessageId,
-            kind: "decision.request",
-            body: visible.request,
-          },
-        ],
-        decisions: [...(recorded ? [] : [older]), visible, unrelated],
-      } satisfies ThreadDetail);
+      Response.json(
+        {
+          thread,
+          messages: [
+            ...messages.slice(0, 1),
+            {
+              ...envelope,
+              id: visible.requestMessageId,
+              kind: "decision.request",
+              body: visible.request,
+            },
+          ],
+          decisions: [...(recorded ? [] : [older]), visible, unrelated],
+        } satisfies ThreadDetail,
+        { headers: { "X-Cow-Thread-Older-Cursor": historyCursor } },
+      );
     const threadPath = `/api/threads/${THREAD}`;
     const recordPath = `/api/decisions/${CARD}/host-outcome`;
     server.reply(threadPath, threadResponse);
     server.reply(threadPath, threadResponse);
+    server.reply(`${threadPath}?cursor=${historyCursor}`, () => olderPage.pending);
     server.reply(recordPath, async () => {
+      const response = await recording.pending;
       recorded = true;
-      return Response.json({ hostOutcome: "not_merged" });
+      return response;
     });
     sessionStorage.setItem("cow.connection", JSON.stringify(connection));
     render(<App fetchImpl={server.fetchImpl} />);
@@ -443,7 +451,33 @@ describe("minimal web client", () => {
     expect(screen.getAllByRole("heading", { name: visible.request.question })).toHaveLength(1);
     expect(screen.queryByRole("heading", { name: unrelated.request.question })).toBeNull();
     await user.click(within(region).getByRole("button", { name: "Review merge" }));
+    const historyButton = screen.getByRole("button", { name: "이전 메시지 보기" });
+    expect((historyButton as HTMLButtonElement).disabled).toBe(false);
+    await user.click(historyButton);
     await user.click(within(region).getByRole("button", { name: "Host checked: not merged" }));
+    expect((historyButton as HTMLButtonElement).disabled).toBe(true);
+    await user.click(historyButton);
+    expect(count(server, `${threadPath}?cursor=${historyCursor}`)).toBe(1);
+    expect(
+      server.fetchImpl.mock.calls.find(
+        ([path]) => path === `${threadPath}?cursor=${historyCursor}`,
+      )?.[1]?.signal?.aborted,
+    ).toBe(true);
+    await act(async () =>
+      olderPage.release(
+        Response.json({
+          messages: [
+            {
+              ...envelope,
+              id: older.requestMessageId,
+              kind: "decision.request",
+              body: older.request,
+            },
+          ],
+        }),
+      ),
+    );
+    expect(within(region).getByRole("heading", { name: older.request.question })).toBeTruthy();
     expect(server.fetchImpl).toHaveBeenCalledWith(
       recordPath,
       expect.objectContaining({
@@ -451,11 +485,15 @@ describe("minimal web client", () => {
         body: '{"hostOutcome":"not_merged"}',
       }),
     );
+    await act(async () => recording.release(Response.json({ hostOutcome: "not_merged" })));
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Earlier merge decisions needing confirmation" }),
       ).toBeNull(),
     );
+    expect(
+      (screen.getByRole("button", { name: "이전 메시지 보기" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 
   it("coalesces thread events into one list and detail refresh, and sends thread messages", async () => {
@@ -818,4 +856,144 @@ it("shows Korean Orchestrator setup guidance and retains a refused thread draft 
     JSON.stringify({ text: "Thread draft to keep" }),
     JSON.stringify({ text: "Thread draft to keep" }),
   ]);
+});
+
+it("prepends older messages and retains them and the history anchor through a rolling SSE head", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const item = (n: number): MessageEnvelope => ({
+    ...envelope,
+    id: eventId(n),
+    kind: "thread.note",
+    body: { text: `History note ${n}` },
+  });
+  const cursor = eventId(4);
+  const initialPath = `${THREAD_PATH}?cursor=${cursor}`;
+  const initial = deferredResponse();
+  server.reply(THREAD_PATH, async () =>
+    Response.json(
+      { ...detail(), messages: [item(4), item(5)] },
+      { headers: { "X-Cow-Thread-Older-Cursor": cursor } },
+    ),
+  );
+  server.reply(initialPath, () => initial.pending);
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const label = "이전 메시지 보기";
+  await user.click(screen.getByRole("button", { name: label }));
+  expect((screen.getByRole("button", { name: label }) as HTMLButtonElement).disabled).toBe(true);
+  expect(count(server, initialPath)).toBe(1);
+
+  server.reply(THREAD_PATH, async () =>
+    Response.json(
+      { ...detail(), messages: [item(5), item(6)] },
+      { headers: { "X-Cow-Thread-Older-Cursor": eventId(5) } },
+    ),
+  );
+  await act(async () => server.note(6, "History note 6"));
+  await screen.findByText("History note 6");
+  const nextCursor = eventId(2);
+  await act(async () =>
+    initial.release(Response.json({ messages: [item(2), item(3)], nextCursor })),
+  );
+  expect(
+    within(screen.getByRole("region", { name: thread.title }))
+      .getAllByText(/^History note /)
+      .map((row) => row.textContent),
+  ).toEqual([
+    "History note 2",
+    "History note 3",
+    "History note 4",
+    "History note 5",
+    "History note 6",
+  ]);
+
+  const finalPath = `${THREAD_PATH}?cursor=${nextCursor}`;
+  server.reply(finalPath, async () => Response.json({ messages: [item(1)] }));
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("History note 1");
+  expect(count(server, finalPath)).toBe(1);
+  expect(screen.queryByRole("button", { name: label })).toBeNull();
+  expect(
+    within(screen.getByRole("region", { name: thread.title }))
+      .getAllByText(/^History note /)
+      .map((row) => row.textContent),
+  ).toEqual(Array.from({ length: 6 }, (_, i) => `History note ${i + 1}`));
+});
+
+function rollingThreadNote(n: number): MessageEnvelope {
+  return {
+    ...envelope,
+    id: `evt_${String(n).padStart(26, "0")}`,
+    kind: "thread.note",
+    body: { text: `Rolling note ${n}` },
+  };
+}
+
+function rollingThreadNotes(first: number, last: number) {
+  return Array.from({ length: last - first + 1 }, (_, i) => rollingThreadNote(first + i));
+}
+
+function rollingThreadPage(first: number, last: number) {
+  const page = rollingThreadNotes(first, last);
+  return Response.json(
+    { ...detail(), messages: page },
+    { headers: { "X-Cow-Thread-Older-Cursor": rollingThreadNote(first).id } },
+  );
+}
+
+function visibleRollingNotes() {
+  return screen.getAllByText(/^Rolling note /u).map((row) => row.textContent);
+}
+
+it("replaces disjoint history after more than 100 arrivals and pages from the new cursor", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const oldPath = `${THREAD_PATH}?cursor=${rollingThreadNote(101).id}`;
+  server.reply(THREAD_PATH, async () => rollingThreadPage(101, 200));
+  server.reply(oldPath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const label = "이전 메시지 보기";
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("Rolling note 1");
+  expect(visibleRollingNotes()).toHaveLength(200);
+
+  server.reply(THREAD_PATH, async () => rollingThreadPage(302, 401));
+  await act(async () => server.note(7, "A disjoint head is now available."));
+  await screen.findByText("Rolling note 401");
+  expect(visibleRollingNotes()).toEqual(
+    rollingThreadNotes(302, 401).map((_item, i) => `Rolling note ${302 + i}`),
+  );
+
+  const newPath = `${THREAD_PATH}?cursor=${rollingThreadNote(302).id}`;
+  server.reply(newPath, async () =>
+    Response.json({
+      messages: rollingThreadNotes(202, 301),
+      nextCursor: rollingThreadNote(202).id,
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: label }));
+  await screen.findByText("Rolling note 202");
+  expect(count(server, oldPath)).toBe(1);
+  expect(count(server, newPath)).toBe(1);
+  expect(visibleRollingNotes()).toEqual(
+    rollingThreadNotes(202, 401).map((_item, i) => `Rolling note ${202 + i}`),
+  );
+});
+
+it("keeps only the latest 100 messages after refreshing without a successful history load", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  server.reply(THREAD_PATH, async () => rollingThreadPage(3, 102));
+  render(<App fetchImpl={server.fetchImpl} />);
+  await selectThread();
+  expect(visibleRollingNotes()).toHaveLength(100);
+
+  server.reply(THREAD_PATH, async () => rollingThreadPage(4, 103));
+  await act(async () => server.note(8, "The rolling head advances."));
+  await screen.findByText("Rolling note 103");
+  expect(visibleRollingNotes()).toEqual(
+    rollingThreadNotes(4, 103).map((_item, i) => `Rolling note ${4 + i}`),
+  );
 });

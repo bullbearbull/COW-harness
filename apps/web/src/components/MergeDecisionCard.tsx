@@ -15,6 +15,7 @@ interface Props {
   onAccepted: () => void;
   stale: boolean;
   revision: number;
+  onHostOutcomeRecording?: ((pending: boolean) => void) | undefined;
 }
 
 export function WorkspaceDecisionCard(props: Props) {
@@ -144,6 +145,7 @@ function MergeReviewPanel({
   revision,
   onAccepted,
   onClose,
+  onHostOutcomeRecording,
 }: Props & { onClose: () => void }) {
   const load = useCallback(
     (signal: AbortSignal) => api.getMergeReview(decision.id, signal),
@@ -323,6 +325,7 @@ function MergeReviewPanel({
     )
       return;
     pending.current = true;
+    onHostOutcomeRecording?.(true);
     setBusy(true);
     setError("");
     const controller = new AbortController();
@@ -336,6 +339,7 @@ function MergeReviewPanel({
     } finally {
       pending.current = false;
       readController.current = null;
+      onHostOutcomeRecording?.(false);
       if (!controller.signal.aborted) {
         setBusy(false);
         reviewRead.reload();

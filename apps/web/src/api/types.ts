@@ -34,8 +34,12 @@ export interface DecisionView {
   } | null;
 }
 
-export interface ThreadDetail {
+export interface ThreadMessagePage {
+  messages: MessageEnvelope[];
+  nextCursor?: string;
+}
+
+export interface ThreadDetail extends ThreadMessagePage {
   thread: ThreadView;
   decisions: DecisionView[];
-  messages: MessageEnvelope[];
 }

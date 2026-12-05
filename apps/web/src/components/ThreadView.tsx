@@ -14,6 +14,8 @@ interface Props {
   stale: boolean;
   revision: number;
   chatDisabled: boolean;
+  olderMessages?: { load: () => void; disabled: boolean; error: string };
+  onHostOutcomeRecording?: ((pending: boolean) => void) | undefined;
 }
 
 const CHECKLIST_MARK = { done: "✓", doing: "✱", todo: "○" };
@@ -42,7 +44,16 @@ function messageText(message: MessageEnvelope): string {
   }
 }
 
-export function ThreadView({ detail, api, reload, stale, revision, chatDisabled }: Props) {
+export function ThreadView({
+  detail,
+  api,
+  reload,
+  stale,
+  revision,
+  chatDisabled,
+  olderMessages,
+  onHostOutcomeRecording,
+}: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
   const requestIds = new Set(
@@ -89,9 +100,18 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
               revision={revision}
               stale={stale}
               onAccepted={reload}
+              onHostOutcomeRecording={onHostOutcomeRecording}
             />
           ))}
         </section>
+      )}
+      {detail.nextCursor !== undefined && olderMessages !== undefined && (
+        <>
+          <button type="button" disabled={olderMessages.disabled} onClick={olderMessages.load}>
+            이전 메시지 보기
+          </button>
+          {olderMessages.error !== "" && <p role="alert">{olderMessages.error}</p>}
+        </>
       )}
       <ol className="messages">
         {messages.map((message) => {
@@ -108,6 +128,7 @@ export function ThreadView({ detail, api, reload, stale, revision, chatDisabled 
                   revision={revision}
                   stale={stale}
                   onAccepted={reload}
+                  onHostOutcomeRecording={onHostOutcomeRecording}
                 />
               ) : (
                 <>

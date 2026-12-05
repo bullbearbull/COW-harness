@@ -28,7 +28,7 @@ import type {
   ProviderAccount,
 } from "./models";
 import type { RepositoryProtection, RepositorySettings, SetupStatus } from "./setup";
-import type { ThreadDetail, ThreadView } from "./types";
+import type { ThreadDetail, ThreadMessagePage, ThreadView } from "./types";
 import type {
   RoleBudgetView,
   UsageErrorPage,
@@ -133,14 +133,36 @@ export class ApiClient {
     return result.threads;
   }
 
-  getThread(threadId: string, signal?: AbortSignal, cache?: RequestCache): Promise<ThreadDetail> {
-    return this.request(
+  async getThread(
+    threadId: string,
+    signal?: AbortSignal,
+    cache?: RequestCache,
+  ): Promise<ThreadDetail> {
+    let nextCursor: string | undefined;
+    const detail = await this.request<ThreadDetail>(
       `/api/threads/${encodeURIComponent(threadId)}`,
       undefined,
       signal,
       "GET",
       undefined,
       cache,
+      (headers) => {
+        const cursor = headers.get("X-Cow-Thread-Older-Cursor");
+        if (cursor !== null) nextCursor = decodeURIComponent(cursor);
+      },
+    );
+    return nextCursor === undefined ? detail : { ...detail, nextCursor };
+  }
+
+  getOlderThreadMessages(
+    threadId: string,
+    cursor: string,
+    signal?: AbortSignal,
+  ): Promise<ThreadMessagePage> {
+    return this.request(
+      `/api/threads/${encodeURIComponent(threadId)}?cursor=${encodeURIComponent(cursor)}`,
+      undefined,
+      signal,
     );
   }
 
@@ -424,6 +446,7 @@ export class ApiClient {
     method = body === undefined ? "GET" : "POST",
     idempotencyKey?: string,
     cache?: RequestCache,
+    succeeded?: (headers: Headers) => void,
   ): Promise<T> {
     const url = apiUrl(this.connection, path);
     const headers = new Headers({ Authorization: `Bearer ${this.connection.token}` });
@@ -438,6 +461,7 @@ export class ApiClient {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.ok) {
+      succeeded?.(response.headers);
       return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
     }
 

@@ -17,7 +17,7 @@ import type { DecisionRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { browserSecurityHeaders } from "../security-headers.js";
-import { ToolFailure } from "../tools/errors.js";
+import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
 import { listRoleBudgets } from "../workers/budgets.js";
@@ -82,6 +82,7 @@ const ModelGroupBody = z.strictObject({
 });
 const ProviderAccountBody = z.strictObject({ balanceSource: z.enum(["provider_api", "counted"]) });
 const PAGE = 500;
+const THREAD_PAGE = 100;
 // Keep synchronous secret detection on short error messages only.
 const MAX_HTTP_ERROR_BYTES = 2 * 1024;
 const OMITTED_HTTP_ERROR = "Error details were omitted.";
@@ -292,8 +293,54 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   app.get("/api/threads/:threadId", (c) => {
-    const thread = engine.threadFor(c.req.param("threadId"), c.get("personId"));
-    const messages = engine.log.list({ threadId: thread.id, types: MESSAGE_TYPES, latest: 100 });
+    const requestedId = c.req.param("threadId");
+    const cursors = c.req.queries("cursor");
+    const personId = c.get("personId");
+    const thread =
+      cursors === undefined
+        ? engine.threadFor(requestedId, personId)
+        : engine.board.getThread(requestedId);
+    // Preserve legacy item-read errors; paginated history never distinguishes
+    // an inaccessible thread from a missing one, even with a malformed cursor.
+    if (
+      thread === undefined ||
+      (cursors !== undefined && engine.board.getProject(thread.projectId)?.ownerId !== personId)
+    )
+      throw notFound("Thread");
+
+    let beforeSeq: number | undefined;
+    if (cursors !== undefined) {
+      const value = cursors[0];
+      const cursor =
+        cursors.length === 1 && value && value.length <= 2048 ? engine.log.get(value) : undefined;
+      // Only a message event in this exact thread and project can bound history.
+      if (
+        cursor === undefined ||
+        cursor.line.thread !== thread.id ||
+        cursor.line.project !== thread.projectId ||
+        !MESSAGE_TYPES.includes(cursor.line.type)
+      )
+        throw new ToolFailure("invalid_input", "The cursor is not a message of this thread.");
+      beforeSeq = cursor.seq;
+    }
+
+    const page = engine.log.list({
+      projectId: thread.projectId,
+      threadId: thread.id,
+      types: MESSAGE_TYPES,
+      ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      latest: THREAD_PAGE + 1,
+    });
+    const shown = page.slice(-THREAD_PAGE);
+    const messages = shown.map(({ line }) => line.payload);
+    const nextCursor = page.length > THREAD_PAGE ? shown[0]?.line.id : undefined;
+    if (cursors !== undefined) {
+      return c.json({ messages, ...(nextCursor === undefined ? {} : { nextCursor }) });
+    }
+    // Legacy consumers keep the exact same JSON shape.
+    if (nextCursor !== undefined) {
+      c.header("X-Cow-Thread-Older-Cursor", encodeURIComponent(nextCursor));
+    }
     return c.json({
       thread: threadView(thread),
       decisions: engine.board
@@ -305,7 +352,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
             engine.board.canRecheckMergeHostOutcome(card, c.get("personId")),
           ),
         ),
-      messages: messages.map(({ line }) => line.payload),
+      messages,
     });
   });
 
