@@ -328,7 +328,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
   }
 
   return {
-    ...createProjectHandlers(board, messages, log),
+    ...createProjectHandlers(board, messages, log, deps.systemActorId),
 
     // Coordinator (03 §5)
 

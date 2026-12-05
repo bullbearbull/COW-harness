@@ -945,10 +945,15 @@ describe("BuiltinWorkers", () => {
       expect(notices).toHaveLength(overdue ? 1 : 0);
       const failed = f.matching("session.worker_failed");
       expect(failed).toHaveLength(1);
-      // Overlapping queued watchdog and outcome use a single wake.
-      expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject([
-        { agentId: f.orchestrator.id, triggerId: (overdue ? notices : failed)[0]?.id, attempts: 1 },
-      ]);
+      // The result has its own wake when the watchdog was recorded first.
+      expect(f.engine.database.db.select().from(agentWake).all()).toMatchObject(
+        [...notices, ...failed].map(({ id }) => ({
+          agentId: f.orchestrator.id,
+          triggerId: id,
+          state: "done",
+          attempts: 1,
+        })),
+      );
     },
   );
 

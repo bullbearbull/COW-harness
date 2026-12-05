@@ -22,6 +22,15 @@ export function isWorkerResultWake(type: string): boolean {
   return results.some((entry) => entry === type);
 }
 
+export function workerResultThreadEligible(
+  status: string,
+  openerType: string | undefined,
+): boolean {
+  return (
+    status !== "failed" && status !== "stopped" && openerType !== "issue.decision_thread_opened"
+  );
+}
+
 const workerWakeReasons = {
   [WORKER_UNRESPONSIVE]: "first_activity_timeout",
   [WORKER_STALE]: "activity_stale",
@@ -64,7 +73,11 @@ export class WakeStore {
   /** Called inside the EventLog transaction that creates the trigger event. */
   prepare(agentId: string, { line }: StoredEvent, maxChain: number): "chain_limit" | undefined {
     if (this.db.select().from(agentWake).where(key(agentId, line.id)).get() !== undefined) return;
-    if (isWorkerWake(line.type) && typeof line.payload.sessionId === "string") {
+    if (
+      isWorkerWake(line.type) &&
+      !isWorkerResultWake(line.type) &&
+      typeof line.payload.sessionId === "string"
+    ) {
       const existing = this.db
         .select({ id: agentWake.triggerId })
         .from(agentWake)
@@ -75,17 +88,11 @@ export class WakeStore {
             eq(event.projectId, line.project),
             or(
               // Legacy watchdog notices are at most once per session and type.
-              isWorkerResultWake(line.type) ? undefined : eq(event.type, line.type),
-              // A queued watchdog can read the eventual outcome. If it has already
-              // started, give the newly recorded outcome its own serialized turn.
-              isWorkerResultWake(line.type)
-                ? and(eq(agentWake.state, "queued"), inArray(event.type, [...overlappingWatchdogs]))
-                : overlappingWatchdogs.some((type) => type === line.type)
-                  ? and(
-                      inArray(agentWake.state, ["queued", "running"]),
-                      inArray(event.type, [...results]),
-                    )
-                  : undefined,
+              eq(event.type, line.type),
+              // Only an unstarted result turn can cover an incoming watchdog.
+              overlappingWatchdogs.some((type) => type === line.type)
+                ? and(eq(agentWake.state, "queued"), inArray(event.type, [...results]))
+                : undefined,
             ),
             sql`json_extract(${event.payload}, '$.sessionId') = ${line.payload.sessionId}`,
           ),
@@ -171,6 +178,82 @@ export class WakeStore {
         this.#warnUnknown(this.completion.log, this.completion.systemActorId, pending, trigger);
       return undefined;
     }
+    const completion = this.completion;
+    if (isWorkerResultWake(trigger.triggerType) && completion !== undefined) {
+      return completion.log.transaction(() => {
+        if (!this.#workerResultCanStart(agentId, trigger)) {
+          this.#rejectWorkerResult(
+            completion.log,
+            completion.systemActorId,
+            agentId,
+            triggerId,
+            trigger,
+            "queued",
+          );
+          return undefined;
+        }
+        return this.#claim(agentId, triggerId);
+      });
+    }
+    return this.#claim(agentId, triggerId);
+  }
+
+  #workerResultCanStart(
+    agentId: string,
+    trigger: { projectId: string; threadId: string | null },
+  ): boolean {
+    const target = this.db
+      .select({ status: thread.status, openEventId: thread.openEventId })
+      .from(thread)
+      .where(
+        and(
+          eq(thread.projectId, trigger.projectId),
+          eq(thread.orchestratorId, agentId),
+          trigger.threadId === null ? undefined : eq(thread.id, trigger.threadId),
+        ),
+      )
+      .get();
+    if (target === undefined) return false;
+    const opener = this.db
+      .select({ type: event.type })
+      .from(event)
+      .where(eq(event.id, target.openEventId))
+      .get();
+    return workerResultThreadEligible(target.status, opener?.type);
+  }
+
+  #rejectWorkerResult(
+    log: EventLog,
+    systemActorId: string,
+    agentId: string,
+    triggerId: string,
+    trigger: { projectId: string; threadId: string | null },
+    state: "queued" | "running",
+  ): void {
+    const rejected = this.db
+      .update(agentWake)
+      .set({ state: "failed", finishedAt: this.clock.iso() })
+      .where(and(key(agentId, triggerId), eq(agentWake.state, state)))
+      .returning({ attempts: agentWake.attempts })
+      .get();
+    if (rejected === undefined) return;
+    log.append({
+      projectId: trigger.projectId,
+      threadId: trigger.threadId,
+      actor: { kind: "system", id: systemActorId },
+      trust: "relay",
+      type: "agent.wake_completed",
+      causedBy: triggerId,
+      payload: {
+        agentId,
+        attempts: rejected.attempts,
+        state: "failed",
+        reason: "worker_result_thread_ineligible",
+      },
+    });
+  }
+
+  #claim(agentId: string, triggerId: string): number | undefined {
     return this.db
       .update(agentWake)
       .set({
@@ -283,9 +366,24 @@ export class WakeStore {
         .all();
       const ready: Wake[] = [];
       for (const { wake, projectId, threadId, triggerSeq, triggerType } of pending) {
+        const scope = { projectId, threadId, triggerType };
+        const rejectIneligibleWorkerResult = () => {
+          if (!isWorkerResultWake(triggerType) || this.#workerResultCanStart(wake.agentId, scope))
+            return false;
+          this.#rejectWorkerResult(
+            log,
+            systemActorId,
+            wake.agentId,
+            wake.triggerId,
+            scope,
+            wake.state === "queued" ? "queued" : "running",
+          );
+          return true;
+        };
         if (wake.state === "queued") {
+          if (rejectIneligibleWorkerResult()) continue;
           if (knownWakeTrigger(triggerType)) ready.push(wake);
-          else this.#warnUnknown(log, systemActorId, wake, { projectId, threadId, triggerType });
+          else this.#warnUnknown(log, systemActorId, wake, scope);
           continue;
         }
         const sameTrigger = and(
@@ -313,6 +411,7 @@ export class WakeStore {
           this.finish(wake.agentId, wake.triggerId, wake.attempts, completed);
           continue;
         }
+        if (rejectIneligibleWorkerResult()) continue;
         // The old runtime may have completed a now-unknown trigger. An
         // exact durable completion settles it without restoring execution.
         if (!knownWakeTrigger(triggerType)) {

@@ -220,3 +220,62 @@ describe("restricted Worker result reads through board_query", () => {
     }
   });
 });
+
+it.each(["complete", "error"] as const)(
+  "reads a recovered %s from the exact system actor while keeping masking and scope",
+  async (status) => {
+    const { s, board, issue, worker, call, start, filter } = await fixture();
+    const session = start();
+    const sibling = await openThread(s, "Other Orchestrator");
+    const other = s.engine.createProject({ key: "OTH", name: "Other project", ownerId: s.ownerId });
+    const wrong = board.createActor({
+      kind: "system",
+      handle: "other-system",
+      displayName: "Other system",
+    });
+    const system = s.engine.system.id;
+    const secret = "fixture-mcp-credential-recovery-read-cow134";
+    vi.stubEnv("COW_MCP_READ_TOKEN", secret);
+    const text = `Recovered fixture ${secret} ${"한".repeat(1200)}`;
+    // Match the flat activity.created event written by WorkerFinalizer recovery.
+    const append = (
+      message: string,
+      actorId = system,
+      authorId = system,
+      projectId = s.projectId,
+      sessionId = session.id,
+    ) =>
+      s.engine.log.append({
+        projectId,
+        threadId: projectId === s.projectId ? sibling.thread.id : null,
+        actor: { kind: "system", id: actorId },
+        trust: "relay",
+        type: "activity.created",
+        payload: {
+          id: s.engine.ids.next("acv"),
+          sessionId,
+          authorId,
+          ...(status === "complete"
+            ? { type: "response", body: { status: "done", summary: message, risks: ["not shown"] } }
+            : { type: "error", body: message }),
+        },
+      });
+    append(text);
+    append("Wrong event actor", wrong.id);
+    append("Wrong activity author", system, wrong.id);
+    append("Wrong project", system, system, other.id);
+    append("Wrong session", system, system, s.projectId, s.engine.ids.next("ses"));
+    board.setSessionState(session.id, status, worker);
+    const result = await ok(s, call, "board_query", filter(session.id, issue.id));
+    expect(result).toEqual({
+      status,
+      summary: expect.stringMatching(/^Recovered fixture <SECRET> 한+$/u),
+      questions: [],
+      trust: "external",
+    });
+    expect(Buffer.byteLength(String(result.summary))).toBeLessThanOrEqual(2048);
+    expect(await fails(s, sibling.call, "board_query", filter(session.id, issue.id))).toMatchObject(
+      { code: "not_found" },
+    );
+  },
+);

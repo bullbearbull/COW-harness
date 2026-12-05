@@ -13,6 +13,7 @@ import {
   WORKER_QUESTION,
   WORKER_RUN_LIMIT,
   WORKER_STALE,
+  workerResultThreadEligible,
   workerWakeReason,
 } from "./wakes.js";
 
@@ -446,9 +447,7 @@ export class Router {
       thread.orchestratorId !== started.actor.id ||
       (line.thread !== null && line.thread !== thread.id) ||
       (isWorkerResultWake(line.type)
-        ? thread.status === "failed" ||
-          thread.status === "stopped" ||
-          log.get(thread.openEventId)?.line.type === "issue.decision_thread_opened"
+        ? !workerResultThreadEligible(thread.status, log.get(thread.openEventId)?.line.type)
         : line.type !== WORKER_STALE && line.type !== WORKER_RUN_LIMIT && line.thread === null)
     )
       return undefined;

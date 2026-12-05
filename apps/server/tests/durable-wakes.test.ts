@@ -1423,7 +1423,7 @@ it.each([
 );
 
 it.each([false, true])(
-  "coalesces a queued stale watchdog and completion in either order (%s)",
+  "coalesces a stale watchdog only into an already queued result (result first=%s)",
   async (outcomeFirst) => {
     const { engine, project, quiet, start } = fixture();
     const { notice } = unresponsiveScope(engine, project.id);
@@ -1439,19 +1439,24 @@ it.each([false, true])(
       type: "session.stale",
       payload: { sessionId, issueId, reason: "activity_stale" },
     };
-    const [first] = engine.log.transaction(() => {
+    const records = engine.log.transaction(() => {
       engine.board.setSessionState(sessionId, "complete", notice);
       return (outcomeFirst ? [completion, stale] : [stale, completion]).map((record) =>
         engine.log.append(record),
       );
     });
-    expect(rows(engine)).toMatchObject([{ triggerId: first?.id, state: "queued" }]);
+    const expected = (outcomeFirst ? records.slice(0, 1) : records).map(({ id }) => ({
+      triggerId: id,
+    }));
+    expect(rows(engine)).toMatchObject(expected.map((wake) => ({ ...wake, state: "queued" })));
     paused.mockRestore();
     await engine.close();
     const next = start();
     await next.idle();
-    expect(quiet.prompts).toHaveLength(1);
-    expect(rows(next)).toMatchObject([{ triggerId: first?.id, state: "done", attempts: 1 }]);
+    expect(quiet.prompts).toHaveLength(expected.length);
+    expect(rows(next)).toMatchObject(
+      expected.map((wake) => ({ ...wake, state: "done", attempts: 1 })),
+    );
   },
 );
 
@@ -1543,5 +1548,142 @@ it.each([false, true])(
     expect(next.log.get(saved.id)).toBeDefined();
     expect(rows(next)).toEqual([]);
     expect(quiet.prompts).toEqual([]);
+  },
+);
+
+it.each(
+  (["stopped", "failed"] as const).flatMap((status) =>
+    (["live", "restart-queued", "restart-running"] as const).map((mode) => ({ status, mode })),
+  ),
+)(
+  "completes a result wake without a model turn if the thread becomes $status ($mode)",
+  async ({ status, mode }) => {
+    const { engine, project, quiet, start, clock } = fixture();
+    const { thread, orchestrator, notice } = unresponsiveScope(engine, project.id);
+    const { sessionId, issueId } = notice.payload;
+    const enqueue = vi.spyOn(engine.scheduler, "enqueue").mockImplementation(() => {});
+    const outcome = engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, "complete", notice);
+      return engine.log.append({
+        ...notice,
+        type: "session.worker_completed",
+        payload: { sessionId, issueId, reason: "worker_completed" },
+      });
+    });
+    expect(rows(engine)).toMatchObject([{ triggerId: outcome.id, state: "queued" }]);
+    enqueue.mockRestore();
+    if (mode === "restart-running") {
+      const store = new WakeStore(engine.database.db, clock);
+      expect(store.start(orchestrator.id, outcome.id)).toBe(1);
+    }
+    engine.board.setThreadStatus(thread.id, status);
+    let observed = engine;
+    if (mode === "live") {
+      engine.scheduler.enqueue(orchestrator.id, outcome.id);
+    } else {
+      await engine.close();
+      observed = start();
+    }
+    await observed.idle();
+    const attempts = mode === "restart-running" ? 1 : 0;
+    const assertRejected = (checked: Engine) => {
+      expect(quiet.prompts).toEqual([]);
+      expect(rows(checked)).toMatchObject([{ triggerId: outcome.id, state: "failed", attempts }]);
+      expect(checked.log.list({ types: ["agent.wake_completed"] }).map(({ line }) => line)).toEqual(
+        [
+          expect.objectContaining({
+            causedBy: outcome.id,
+            payload: {
+              agentId: orchestrator.id,
+              attempts,
+              state: "failed",
+              reason: "worker_result_thread_ineligible",
+            },
+          }),
+        ],
+      );
+    };
+    assertRejected(observed);
+    await observed.close();
+    const again = start();
+    await again.idle();
+    assertRejected(again);
+  },
+);
+
+it.each(
+  (["session.stale", "session.run_limit"] as const).flatMap((type) =>
+    [false, true].map((restart) => ({ type, restart })),
+  ),
+)(
+  "retains $type during a running result and runs it once (restart=$restart)",
+  async ({ type, restart }) => {
+    const { engine: seed, project, start, quiet } = fixture();
+    await seed.close();
+    let enter!: () => void;
+    const running = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        if (quiet.prompts.length === 0) {
+          enter();
+          await hold;
+        }
+        return quiet.model.doGenerate(options);
+      },
+    });
+    const engine = start(model);
+    const { notice } = unresponsiveScope(engine, project.id);
+    const { sessionId, issueId } = notice.payload;
+    const result = engine.log.transaction(() => {
+      engine.board.setSessionState(sessionId, "complete", notice);
+      return engine.log.append({
+        ...notice,
+        type: "session.worker_completed",
+        payload: { sessionId, issueId, reason: "worker_completed" },
+      });
+    });
+    await running;
+    const reason = type === "session.stale" ? "activity_stale" : "run_limit_exceeded";
+    const watchdog = engine.log.append({
+      ...notice,
+      type,
+      payload: { sessionId, issueId, reason },
+    });
+    const repeat = engine.log.append({ ...notice, type, payload: { sessionId, issueId, reason } });
+    try {
+      expect(rows(engine)).toMatchObject([
+        { triggerId: result.id, state: "running", attempts: 1 },
+        { triggerId: watchdog.id, state: "queued", attempts: 0 },
+      ]);
+      expect(rows(engine).map(({ triggerId }) => triggerId)).not.toContain(repeat.id);
+      expect(quiet.prompts).toEqual([]);
+    } finally {
+      if (restart) {
+        const closing = engine.close();
+        release();
+        await closing;
+      } else {
+        release();
+      }
+    }
+    const observed = restart ? start() : engine;
+    await observed.idle();
+    expect(quiet.prompts).toHaveLength(2);
+    expect(quiet.prompts[0]).toContain("worker_completed");
+    expect(quiet.prompts[1]).toContain(reason);
+    expect(rows(observed)).toMatchObject([
+      { triggerId: result.id, state: "done", attempts: 1 },
+      { triggerId: watchdog.id, state: "done", attempts: 1 },
+    ]);
+    await observed.close();
+    const again = start();
+    await again.idle();
+    expect(quiet.prompts).toHaveLength(2);
   },
 );

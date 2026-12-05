@@ -63,6 +63,7 @@ function resultExcerpt(value: string, maxBytes: number): string {
 function readWorkerResult(
   board: Board,
   log: EventLog,
+  systemActorId: string,
   project: ProjectRow,
   call: ToolCall,
   issueReference: string,
@@ -140,15 +141,25 @@ function readWorkerResult(
       afterSeq: origin.seq,
       latest: RESULT_ACTIVITY_LIMIT,
     })
-    .findLast(
-      ({ line }) =>
+    .findLast(({ line }) => {
+      if (line.payload.sessionId !== session.id || line.payload.type !== kind) return false;
+      // Finalizer recovery logs these terminal activities as system/relay,
+      // potentially against the issue's current thread, not the session origin.
+      if (line.actor.kind === "system")
+        return (
+          kind !== "elicitation" &&
+          line.actor.id === systemActorId &&
+          line.payload.authorId === systemActorId &&
+          line.trust === "relay"
+        );
+      return (
         (line.thread === null || line.thread === thread.id) &&
         line.actor.kind === "worker" &&
         line.actor.id === session.workerId &&
         line.payload.authorId === session.workerId &&
-        line.payload.type === kind &&
-        line.trust === (kind === "response" ? "external" : "relay"),
-    )?.line.payload;
+        line.trust === (kind === "response" ? "external" : "relay")
+      );
+    })?.line.payload;
   const body = activity?.body;
   // Legacy elicitation stored only one display string. Its line breaks do
   // not reliably delimit individual questions or a separate summary.
@@ -279,13 +290,22 @@ export function createProjectHandlers(
   board: Board,
   messages: Messages,
   log: EventLog,
+  systemActorId: string,
 ): ToolHandlers {
   return {
     board_query: ({ filter }, call) => {
       if (filter.kind === "issue" && filter.sessionId !== undefined) {
         const project = board.getProject(call.projectId);
         if (project === undefined) throw notFound("The session result");
-        return readWorkerResult(board, log, project, call, filter.issue, filter.sessionId);
+        return readWorkerResult(
+          board,
+          log,
+          systemActorId,
+          project,
+          call,
+          filter.issue,
+          filter.sessionId,
+        );
       }
       const project = requireProject(board, call.projectId);
       const teams = board.listTeams(project.id);
