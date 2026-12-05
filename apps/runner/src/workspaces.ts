@@ -486,6 +486,13 @@ export class Workspaces {
       throw new RunnerError("invalid_input", "The Git object format is invalid.");
     }
     const repo = this.repoPath(issueId);
+    const stored = await this.readGeneration(issueId);
+    if (
+      stored?.record.prepareComplete === false &&
+      (!(await this.checkedIssue(issueId)) ||
+        !(await this.matchesGenerationDirectory(issueId, stored)))
+    )
+      throw new RunnerError("conflict", "The previous workspace preparation must be reconciled.");
     await this.checkedIssue(issueId, true);
     const home = this.homePath(issueId);
     if (!(await exists(home))) await mkdir(home, { mode: 0o700 });
@@ -804,14 +811,22 @@ export class Workspaces {
 
   private async syncPreparationSealDirectory(target: string) {
     if (process.platform === "win32") return;
-    const directory = await open(
-      path.dirname(target),
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    );
     try {
-      await directory.sync();
-    } finally {
-      await directory.close();
+      for (const name of [path.dirname(target), this.root]) {
+        const directory = await open(
+          name,
+          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+        );
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
+      }
+      // The runner root contains the generation-directory entry. Every
+      // acknowledgement, including retries, must sync that parent as well.
+    } catch {
+      throw new RunnerError("upstream", "The preparation seal could not be saved.");
     }
   }
 

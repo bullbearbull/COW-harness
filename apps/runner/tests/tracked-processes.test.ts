@@ -12,7 +12,7 @@ import { type LinuxProcess, ProcessTracker } from "../src/processes.js";
 import { TrackedProcessJournal } from "../src/tracked-processes.js";
 import { git, temp } from "./fixture.js";
 
-const failHandoff = vi.hoisted(() => ({ bind: false, publish: false }));
+const failHandoff = vi.hoisted(() => ({ bind: false, publish: false, clear: false }));
 const failDirectorySync = vi.hoisted(() => ({ remaining: 0 }));
 const pauseDirectorySync = vi.hoisted(() => ({
   wait: undefined as (() => Promise<void>) | undefined,
@@ -48,6 +48,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      await actual.unlink(...args);
+      if (failHandoff.clear && path.basename(String(args[0])) === "coverage-recovery.pending")
+        failDirectorySync.remaining = 1;
+    },
     rename: async (...args: Parameters<typeof actual.rename>) => {
       const dest = path.basename(String(args[1]));
       if (failHandoff.bind && dest === "tracked.json")
@@ -1667,3 +1672,63 @@ it.runIf(process.platform === "linux")(
     expect(await readdir(f.root)).toContain(path.basename(fresh));
   },
 );
+
+it("persists the lock on repeated bad recovery and preserves the prior receipt until replacement", async () => {
+  const f = await handoffFixture();
+  const pending = path.join(path.dirname(f.handoff), "coverage-recovery.pending");
+  await f.prepare();
+  const oldReceipt = await readFile(f.handoff, "utf8");
+  const oldJournal = await readFile(f.file, "utf8");
+  const retry = f.journal("replacement-recovery");
+  await retry.restore(() => "gone");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(retry.recoverCoverage(true, async () => false, true)).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    expect(await readFile(f.handoff, "utf8")).toBe(oldReceipt);
+    expect(await readFile(f.file, "utf8")).toBe(oldJournal);
+    expect(await readFile(pending, "utf8")).toBe("");
+    const normal = f.journal("normal-start");
+    await normal.restore(() => "gone");
+    await normal.consumeRecoveryHandoff();
+    expect(normal.canConfirmRuntimeAbsence()).toBe(false);
+  }
+  failHandoff.publish = true;
+  try {
+    await expect(retry.recoverCoverage(true, async () => true, true)).rejects.toThrow(
+      "Fixture interruption before handoff publication.",
+    );
+    expect(await readFile(f.handoff, "utf8")).toBe(oldReceipt);
+    expect(await readFile(pending, "utf8")).toBe("");
+  } finally {
+    failHandoff.publish = false;
+  }
+  await retry.recoverCoverage(true, async () => true, true);
+  expect(await readFile(f.handoff, "utf8")).not.toBe(oldReceipt);
+  await expect(readFile(pending)).rejects.toMatchObject({ code: "ENOENT" });
+  const normal = f.journal("normal-start");
+  await normal.restore(() => "gone");
+  await normal.consumeRecoveryHandoff();
+  expect(normal.canConfirmRuntimeAbsence()).toBe(true);
+  await expect(readFile(f.handoff)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("keeps the pending fence after an interrupted durable removal", async () => {
+  const f = await handoffFixture();
+  const pending = path.join(path.dirname(f.handoff), "coverage-recovery.pending");
+  failHandoff.clear = true;
+  try {
+    await expect(f.prepare()).rejects.toThrow("Fixture directory sync failed.");
+  } finally {
+    failHandoff.clear = false;
+    failDirectorySync.remaining = 0;
+  }
+  expect(await readFile(pending, "utf8")).toBe("");
+  expect(JSON.parse(await readFile(f.handoff, "utf8"))).toMatchObject({ version: 1 });
+  for (const namespace of ["normal-start", "one-shot-namespace"]) {
+    const normal = f.journal(namespace);
+    await normal.restore(() => "gone");
+    await normal.consumeRecoveryHandoff();
+    expect(normal.canConfirmRuntimeAbsence()).toBe(false);
+  }
+});

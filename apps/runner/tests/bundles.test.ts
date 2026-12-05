@@ -67,6 +67,13 @@ vi.mock("node:fs/promises", async (original) => {
   };
 });
 
+/** These endpoint cases exercise their own gates after coverage was established. */
+function coveredBundleTracker() {
+  const tracker = new ProcessTracker();
+  vi.spyOn(tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  return tracker;
+}
+
 it("preserves success when temp cleanup fails and removes the remainder on restart", async () => {
   const { root } = await temp();
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -173,8 +180,9 @@ it("transfers only a validated Git branch across the authenticated generation bo
   const { ws, issueId, branch, repo, first, second } = fixture;
   const sessionId = "ses_bundle";
   const token = "fixture-bundle-token";
+  const tracker = coveredBundleTracker();
   const server = createServer(
-    createRunnerHandler({ workspaces: ws, tracker: new ProcessTracker(), token, runtimePid: 2 }),
+    createRunnerHandler({ workspaces: ws, tracker, token, runtimePid: 2 }),
   );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -718,7 +726,7 @@ it("releases both export slots after two clients stop reading their responses", 
   const server = createServer(
     createRunnerHandler({
       workspaces: ws,
-      tracker: new ProcessTracker(),
+      tracker: coveredBundleTracker(),
       token,
       scheduleBundleExportDeadline(expire) {
         deadlines.add(expire);
@@ -947,7 +955,7 @@ exec git "$@"
     const configureGit = vi
       .spyOn(ws, "withBundleStorage")
       .mockImplementation((use) => use(root, wrapper));
-    const tracker = new ProcessTracker();
+    const tracker = coveredBundleTracker();
     const token = "fixture-short-unpack-token";
     const server = createServer(
       createRunnerHandler({
@@ -1078,7 +1086,7 @@ it("preserves the admitted owner's bundle across a rejected stale removal", asyn
   const origin = path.join(root, "origin");
   const sessionId = "ses_bundle";
   const token = "fixture-admission-token";
-  const tracker = new ProcessTracker();
+  const tracker = coveredBundleTracker();
   const server = createServer(createRunnerHandler({ workspaces: ws, tracker, token }));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

@@ -262,6 +262,12 @@ export function createRunnerHandler({
       throw new RunnerError("conflict", "The preparation session was already retired.");
   }
 
+  async function requireBundleProcessCoverage() {
+    await tracker.ready.catch(() => {});
+    if (!tracker.canConfirmRuntimeAbsence())
+      throw new RunnerError("absence_unverified", "The runner cannot verify process coverage.");
+  }
+
   function trackCommand(issueId: string, closed: Promise<void>) {
     runningChildren.set(issueId, (runningChildren.get(issueId) ?? 0) + 1);
     void closed.then(() => {
@@ -819,7 +825,6 @@ export function createRunnerHandler({
         if (generation !== undefined) validateGeneration(generation);
         const work = workspaces.worktreePath(issueId);
         requireNotRemoving(issueId);
-        if (!checkpoint) await requireUnsealedPreparation(issueId, session);
         if (admittedBundles.import >= 2)
           throw new RunnerError("limit", "The runner already has two Git bundle imports admitted.");
         admittedBundles.import++;
@@ -828,6 +833,10 @@ export function createRunnerHandler({
         pending.add(upload);
         pendingUploads.set(issueId, pending);
         try {
+          if (!checkpoint) await requireUnsealedPreparation(issueId, session);
+          if (upload.removalRequested)
+            throw new RunnerError("conflict", "Workspace removal was requested during upload.");
+          requireNotRemoving(issueId);
           await bundleStorageReady;
           const result = await workspaces.withBundleStorage((root, git) =>
             privateBundle(root, async (dir, file) => {
@@ -890,6 +899,7 @@ export function createRunnerHandler({
         return;
       }
       if (path === IMPORT_BUNDLE || path === EXPORT_BUNDLE) {
+        await requireBundleProcessCoverage();
         const input =
           path === IMPORT_BUNDLE
             ? {
@@ -935,6 +945,7 @@ export function createRunnerHandler({
           requireNotRemoving(target.issueId);
         };
         const requireReady = async () => {
+          await requireBundleProcessCoverage();
           requireNoRemoval();
           if (runningChildren.has(target.issueId))
             throw new RunnerError("conflict", "A workspace command is still running.");

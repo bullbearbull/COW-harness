@@ -936,7 +936,7 @@ export async function useWorkspaceCheckpoint(
   };
   await verifySource();
   const current = await workspaces.status(issueId, true);
-  if (current.head !== base && current.head !== head) throw conflict();
+  if (mode === "apply" && current.head !== base && current.head !== head) throw conflict();
   await verifyBundleWorkspace(workspaces, input, current.head);
   if (mode === "inspect") {
     const summary = await destination(
@@ -1175,15 +1175,25 @@ export async function importWorkspaceCheckpoint(
   if (existingRef === `${head} ${reference}`) return;
   if (existingRef !== "") throw conflict();
   const release = await reserveCheckoutVolume(repo, await checkpointPackFootprint(quarantine));
+  let retained = false;
   try {
     await gitBundleNoOutput(repo, dir, program, ["bundle", "unbundle", file], {
       isolatedGroup: true,
       ...unbundleOptions,
       destinationUnpack: true,
+      fenceUnverifiedGroup(pid, intent, cleanup) {
+        retained = true;
+        // The process tracker invokes cleanup only after confirming the group
+        // is absent. Until then admission on this device must count its bytes.
+        unbundleOptions.fenceUnverifiedGroup?.(pid, intent, async () => {
+          await cleanup();
+          release();
+        });
+      },
     });
     await workspaces.requireBundleOwner(issueId, generation, sessionId);
     await destination("update-ref", "--no-deref", reference, head, "0".repeat(head.length));
   } finally {
-    release();
+    if (!retained) release();
   }
 }

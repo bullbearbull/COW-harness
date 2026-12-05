@@ -248,7 +248,10 @@ export class TrackedProcessJournal {
             throw error;
           },
         );
-        if (this.recoveryBlocked) this.restoredCoverage = false;
+        if (this.recoveryBlocked) {
+          this.restoredCoverage = false;
+          return [];
+        }
         const file = await open(
           this.file,
           constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -451,6 +454,21 @@ export class TrackedProcessJournal {
     );
   }
 
+  private async persistRecoveryMarker() {
+    const marker = await open(this.recoveryMarker, "wx", 0o600).catch((error: unknown) => {
+      if (errorCode(error) === "EEXIST") return undefined;
+      throw error;
+    });
+    if (marker !== undefined) {
+      try {
+        await marker.sync();
+      } finally {
+        await marker.close();
+      }
+    }
+    await this.syncJournalDirectory();
+  }
+
   private async checkedHandoffDirectory() {
     const root = await lstat(this.root);
     if (!root.isDirectory()) throw new Error("Unsafe coverage root.");
@@ -471,7 +489,6 @@ export class TrackedProcessJournal {
       identity: journal.identity,
     });
     const staged = path.join(this.directory, `${randomUUID()}.handoff.tmp`);
-    let moved = false;
     try {
       const fd = await open(staged, "wx", 0o600);
       try {
@@ -481,10 +498,9 @@ export class TrackedProcessJournal {
         await fd.close();
       }
       await rename(staged, this.recoveryHandoff);
-      moved = true;
       await this.syncJournalDirectory();
     } catch (error) {
-      await rm(moved ? this.recoveryHandoff : staged, { force: true }).catch(() => {});
+      await rm(staged, { force: true }).catch(() => {});
       await this.syncJournalDirectory().catch(() => {});
       throw error;
     }
@@ -558,17 +574,8 @@ export class TrackedProcessJournal {
     verifyEmptyNamespace: () => Promise<boolean>,
     publishHandoff = false,
   ) {
-    if (publishHandoff && confirmed) {
-      await this.checkDirectory(true);
-      await this.checkedHandoffDirectory();
-      await rm(this.recoveryHandoff, { force: true });
-      await this.syncJournalDirectory();
-    }
-    if (
-      !confirmed ||
-      (this.canConfirmRuntimeAbsence() && this.intents.size === 0) ||
-      !(await verifyEmptyNamespace())
-    )
+    const alreadyVerified = this.canConfirmRuntimeAbsence() && this.intents.size === 0;
+    if (!confirmed || alreadyVerified)
       throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
     const uncertainStorage = !this.canConfirmRuntimeAbsence() || this.intents.size > 0;
     const requireBundleRecoverySafe = async () => {
@@ -578,22 +585,14 @@ export class TrackedProcessJournal {
           "Unresolved bundle storage requires offline reconciliation before runner recovery.",
         );
     };
-    await requireBundleRecoverySafe();
     this.recoveryBlocked = true;
     try {
       await this.checkDirectory(true);
-      const marker = await open(this.recoveryMarker, "wx", 0o600).catch((error: unknown) => {
-        if (errorCode(error) === "EEXIST") return undefined;
-        throw error;
-      });
-      if (marker !== undefined) {
-        try {
-          await marker.sync();
-        } finally {
-          await marker.close();
-        }
-      }
-      await this.syncJournalDirectory();
+      await this.checkedHandoffDirectory();
+      await this.persistRecoveryMarker();
+      if (!(await verifyEmptyNamespace()))
+        throw new RunnerError("conflict", "Runner process coverage recovery was not verified.");
+      await requireBundleRecoverySafe();
       await this.write(async (deadline) => {
         if (!(await verifyEmptyNamespace()))
           throw new RunnerError("conflict", "Process coverage recovery lost verification.");
@@ -602,9 +601,16 @@ export class TrackedProcessJournal {
         this.restoredCoverage = true;
         await this.commit(new Map(), new Map(), new Set(this.dirtySessions), deadline);
       });
-      await rm(this.recoveryMarker);
-      await this.syncJournalDirectory();
       if (publishHandoff) await this.publishRecoveryHandoff();
+      await unlink(this.recoveryMarker);
+      try {
+        await this.syncJournalDirectory();
+      } catch (error) {
+        // A failed completion must not intentionally leave a consumable
+        // receipt. Re-latch the pending fence if the filesystem permits.
+        await this.persistRecoveryMarker().catch(() => {});
+        throw error;
+      }
       this.recoveryBlocked = false;
     } catch (error) {
       this.restoredCoverage = false;

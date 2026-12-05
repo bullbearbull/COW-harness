@@ -48,3 +48,16 @@ it("passes the stopped-runner preflight only for a readable legacy-compatible jo
   await writeFile(journal, "{ malformed");
   expect(inspect().status).toBe(1);
 });
+
+it("requires normal initialized startup to consume a handoff before rollback", async () => {
+  const { root } = await temp();
+  const dir = path.join(root, ".runner-processes");
+  await mkdir(dir, { mode: 0o700 });
+  const handoff = path.join(dir, "coverage-recovery.handoff");
+  await writeFile(handoff, "synthetic receipt");
+  const result = spawnSync(process.execPath, [script, root], { encoding: "utf8" });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("starting the current runner normally (with init)");
+  expect(result.stderr).not.toContain(root);
+  expect(await readFile(handoff, "utf8")).toBe("synthetic receipt");
+});

@@ -15,7 +15,8 @@ import {
   Workspaces,
 } from "../src/index.js";
 import { currentStat, type LinuxProcess, stillRunning } from "../src/processes.js";
-import { git, temp } from "./fixture.js";
+import { TrackedProcessJournal } from "../src/tracked-processes.js";
+import { git, makeFixture, temp } from "./fixture.js";
 
 const servers = new Set<Server>();
 
@@ -2013,9 +2014,6 @@ it.runIf(process.platform === "linux")(
     await close(first.server);
 
     const second = await restart();
-    await expect(second.client.sealInterruptedPreparation(scope)).resolves.toEqual({
-      state: "sealed",
-    });
     const head = "a".repeat(40);
     await expect(
       second.client.prepareBundle({ ...scope, branch, head }, Buffer.from("fixture")),
@@ -2024,6 +2022,9 @@ it.runIf(process.platform === "linux")(
     });
     await expect(second.client.prepare({ ...scope, branch, start: head })).rejects.toMatchObject({
       error: { code: "conflict", message: expect.stringContaining("already retired") },
+    });
+    await expect(second.client.sealInterruptedPreparation(scope)).resolves.toEqual({
+      state: "sealed",
     });
     await expect(second.client.inspectInterruptedPreparation(scope)).resolves.toEqual({
       state: "absent",
@@ -2291,5 +2292,124 @@ it("rejects queued workspace tools after an authorized removal and replacement",
     });
   } finally {
     release.resolve();
+  }
+});
+
+it("refuses ordinary bundles without coverage and permits them after consuming a valid handoff", async () => {
+  const { ws, repo, issueId, branch, first, second } = await makeFixture();
+  const root = path.resolve(repo, "../../..");
+  const journalDir = path.join(root, ".runner-processes");
+  const handoff = path.join(journalDir, "coverage-recovery.handoff");
+  await mkdir(journalDir, { mode: 0o700 });
+  await writeFile(
+    path.join(journalDir, "tracked.json"),
+    JSON.stringify({
+      version: 1,
+      boot: "fixture-boot",
+      namespace: "old-runtime",
+      entries: [],
+      incompleteCoverage: true,
+    }),
+    { mode: 0o600 },
+  );
+  const journal = (namespace: string) => new TrackedProcessJournal(root, "fixture-boot", namespace);
+  const token = randomToken();
+  const activeSession = "ses_coverageFixture";
+  const prepared = await ws.prepareBranch({
+    issueId,
+    sessionId: activeSession,
+    branch,
+    start: second,
+  });
+  const exporter = {
+    issueId,
+    sessionId: activeSession,
+    generation: prepared.generation,
+    branch,
+    base: first,
+    head: second,
+  };
+  const otherId = "iss_bundleCoverageReceiver";
+  const receiverRepo = await ws.ensureRepo(otherId, "sha1");
+  git(repo, "push", "--quiet", receiverRepo, `${first}:refs/heads/main`);
+  const receiver = await ws.prepareBranch({
+    issueId: otherId,
+    sessionId: activeSession,
+    branch,
+    start: first,
+  });
+  const importer = { ...exporter, issueId: otherId, generation: receiver.generation };
+  const launch = async () => {
+    const tracker = new ProcessTracker(undefined, undefined, journal("normal-runtime"), true);
+    const server = createServer(
+      createRunnerHandler({ workspaces: ws, tracker, token, runtimePid: 2 }),
+    );
+    const client = new RunnerClient({
+      baseUrl: await opened(server.listen(0, "127.0.0.1")),
+      token,
+    });
+    return { client, server, tracker };
+  };
+
+  const blocked = await launch();
+  await expect(blocked.client.health()).resolves.toMatchObject({ ok: true });
+  const expected = {
+    error: {
+      code: "absence_unverified",
+      message: "The runner cannot verify process coverage.",
+    },
+  };
+  await expect(blocked.client.exportBundle(exporter)).rejects.toMatchObject(expected);
+  await expect(blocked.client.importBundle(importer, Buffer.from("fixture"))).rejects.toMatchObject(
+    expected,
+  );
+  expect(blocked.tracker.canConfirmRuntimeAbsence()).toBe(false);
+  expect(await ws.status(otherId)).toMatchObject({ head: first, clean: true });
+  await close(blocked.server);
+
+  const offline = journal("recovery-runtime");
+  await offline.restore(() => "gone");
+  await offline.recoverCoverage(true, async () => true, true);
+  await expect(readFile(handoff)).resolves.toBeInstanceOf(Buffer);
+  const recovered = await launch();
+  const bytes = await recovered.client.exportBundle(exporter);
+  expect(recovered.tracker.canConfirmRuntimeAbsence()).toBe(true);
+  await expect(readFile(handoff)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(recovered.client.importBundle(importer, bytes)).resolves.toEqual({ head: second });
+  await expect(ws.status(otherId)).resolves.toMatchObject({ head: second, clean: true });
+});
+
+it("registers a prepare upload before awaiting its first seal check", async () => {
+  const f = await setup();
+  const entered = latch();
+  const resume = latch();
+  vi.spyOn(f.tracker, "canConfirmRuntimeAbsence").mockReturnValue(true);
+  const check = vi.spyOn(f.workspaces, "isPreparationSealed").mockImplementationOnce(async () => {
+    entered.resolve();
+    await resume.promise;
+    return false;
+  });
+  vi.spyOn(f.tracker, "stopWorkspace").mockResolvedValue({ skippedOutsideWorkspace: 0 });
+  const prepare = vi.spyOn(f.workspaces, "beginBundlePreparation");
+  const upload = settle(
+    f.client.prepareBundle(
+      { issueId, sessionId, branch, head: "a".repeat(40) },
+      Buffer.from("fixture"),
+    ),
+  );
+  try {
+    await entered.promise;
+    await f.client.remove(issueId);
+    resume.resolve();
+    expect(await upload).toMatchObject({
+      status: "rejected",
+      reason: {
+        error: { code: "conflict", message: "Workspace removal was requested during upload." },
+      },
+    });
+    expect(check).toHaveBeenCalledOnce();
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    resume.resolve();
   }
 });
