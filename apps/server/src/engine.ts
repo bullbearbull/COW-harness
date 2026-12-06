@@ -564,6 +564,15 @@ export class Engine {
     };
   }
 
+  /** Snapshot for public health; does not probe the runner or start recovery. */
+  get workerDispatchState(): "paused" | "waiting_runner" | "recovering" | "ready" | "closed" {
+    if (this.#dispatchClosed) return "closed";
+    if (this.#dispatchPaused) return "paused";
+    if (this.#workers.isReady?.() === false) return "waiting_runner";
+    // A failed scan leaves its flag false while the existing retry timer waits.
+    return this.#dispatchRecovered && this.#dispatchReservationsScanned ? "ready" : "recovering";
+  }
+
   async recoverBoardDispatches(): Promise<void> {
     if (this.#dispatchPaused || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
     if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {

@@ -251,7 +251,11 @@ const app = createApi(engine, {
       ? {}
       : { branchHead: repo.branchHead, defaultBranchProtection: repo.defaultBranchProtection }),
   },
-  serviceHealth: () => ({ runner: runnerHealth.current(), web: webHealth }),
+  serviceHealth: () => ({
+    runner: runnerHealth.current(),
+    web: webHealth,
+    workerDispatch: engine.workerDispatchState,
+  }),
 });
 const web = await withWebUi(app.fetch, fileURLToPath(new URL("../../web/dist/", import.meta.url)), {
   onStatus(health) {
