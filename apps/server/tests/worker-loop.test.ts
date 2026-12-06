@@ -1,6 +1,7 @@
 import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
@@ -10,6 +11,7 @@ import {
   WorkerPromptRejected,
   type WorkerStart,
 } from "../src/ports.js";
+import { type CredentialMask, exactCredentialMask, redactText } from "../src/redaction.js";
 import { readWorkerResult } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
@@ -70,6 +72,7 @@ class FakeWorkspace implements WorkerWorkspace {
 
 interface FixtureOptions {
   role?: RoleId;
+  maskCredential?: CredentialMask;
   spec?: Partial<RoleSpec>;
   workerCommands?: { program: string; argsPrefix?: string[] }[];
   firstActivityMs?: number;
@@ -97,7 +100,11 @@ function fixture(model: Model, options: FixtureOptions = {}) {
     databasePath: ":memory:",
     models: {
       quiet: { model: scriptedModel([]).model },
-      [modelName]: { model, effort: true },
+      [modelName]: {
+        model,
+        effort: true,
+        ...(options.maskCredential === undefined ? {} : { maskCredential: options.maskCredential }),
+      },
     },
     defaults: { coordinator: "quiet", orchestrator: "quiet" },
     workers: unconnectedWorkers,
@@ -208,6 +215,8 @@ function fixture(model: Model, options: FixtureOptions = {}) {
   return {
     engine,
     clock,
+    owner,
+    project,
     row,
     request,
     workspace,
@@ -252,6 +261,93 @@ function deferredModel(waiting: Promise<void>) {
 }
 
 describe("BuiltinWorkers", () => {
+  it("applies model output redaction before persisting and exposing a Worker result", async () => {
+    const credential = "registered-fixture-credential";
+    const cookie = "fixture-cookie-value";
+    const username = "fixture-username";
+    const password = "fixture-url-password";
+    const maskCredential = exactCredentialMask(credential);
+    const summary = `Checked ${credential}`;
+    const command = `check ${credential}`;
+    const note = `Cookie: session=${cookie}`;
+    const risk = `See https://${username}:${password}@example.test/path`;
+    const text = JSON.stringify({
+      status: "done",
+      summary,
+      checks: [{ command, exitCode: 0, note }],
+      risks: [risk],
+    });
+    const git = { branch: WRITER_BRANCH, headSha: "f".repeat(40), filesChanged: ["checked.txt"] };
+    const f = fixture(scriptedModel([{ text }]).model, {
+      maskCredential,
+      finalizer: { finalize: async () => git },
+    });
+    await f.start();
+    await f.until("complete");
+    const response = f
+      .matching("activity.created")
+      .find((event) => event.payload.type === "response");
+    if (response === undefined) throw new Error("Missing Worker result event.");
+    const clean = (value: string) => redactText(value, maskCredential);
+    const expected = {
+      status: "done",
+      summary: clean(summary),
+      checks: [{ command: clean(command), exitCode: 0, note: clean(note) }],
+      risks: [clean(risk)],
+      ...git,
+    };
+    expect(response.payload.body).toEqual(expected);
+    const stored = f.engine.database.sqlite
+      .prepare("SELECT body FROM agent_activity WHERE id = ?")
+      .pluck()
+      .get(response.payload.id);
+    expect(stored).toBeTypeOf("string");
+    expect(JSON.parse(String(stored))).toEqual(expected);
+    expect(
+      f.matching("model.turn").find((event) => event.actor.kind === "worker")?.payload.text,
+    ).toBe(clean(text));
+
+    const token = "fixture-api-token";
+    const app = createApi(f.engine, { tokens: [{ token, personId: f.owner.id }] });
+    const headers = { Authorization: `Bearer ${token}` };
+    const rest = await app.request(`/api/sessions/${f.row.id}/activities`, { headers });
+    expect(rest.status).toBe(200);
+    const restText = await rest.text();
+    expect(JSON.parse(restText).activities).toContainEqual(
+      expect.objectContaining({ id: response.payload.id, body: expected }),
+    );
+
+    const preceding = f.engine.log.list({ projectId: f.project.id });
+    const previous = preceding[preceding.findIndex(({ line }) => line.id === response.id) - 1];
+    if (previous === undefined) throw new Error("Missing SSE resume event.");
+    const sse = await app.request(`/api/projects/${f.project.id}/events`, {
+      headers: { ...headers, "Last-Event-ID": previous.line.id },
+    });
+    expect(sse.status).toBe(200);
+    if (sse.body === null) throw new Error("Missing SSE response.");
+    const reader = sse.body.getReader();
+    let wire = "";
+    try {
+      const decoder = new TextDecoder();
+      while (!wire.includes("\n\n")) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error("SSE ended before the Worker response.");
+        wire += decoder.decode(chunk.value, { stream: true });
+      }
+      const data = wire.split("\n").find((line) => line.startsWith("data: "));
+      expect(JSON.parse(data?.slice(6) ?? "{}")).toMatchObject({
+        id: response.id,
+        type: "activity.created",
+        payload: { body: expected },
+      });
+      for (const value of [credential, cookie, username, password]) {
+        expect([stored, JSON.stringify(response), restText, wire].join("\n")).not.toContain(value);
+      }
+    } finally {
+      await reader.cancel();
+    }
+  });
+
   it("starts in the background, forwards tools by order, and sets active on its first activity", async () => {
     const unblock = gate();
     const reached = gate();

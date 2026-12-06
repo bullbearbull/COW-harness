@@ -190,6 +190,12 @@ export class ModelConnector {
     });
   }
 
+  /** Apply model-turn text redaction to other persisted output from this model. */
+  redactOutputText(name: string, text: string): string {
+    const entry = this.has(name) ? this.#entries[name] : undefined;
+    return redactText(text, entry?.maskCredential);
+  }
+
   supportsEffort(name: string): boolean {
     return this.has(name) && this.#entries[name]?.effort === true;
   }

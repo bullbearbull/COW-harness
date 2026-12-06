@@ -81,7 +81,7 @@ interface WorkerDeps {
   log: EventLog;
   ids: IdGenerator;
   clock: Clock;
-  connector: Pick<ModelConnector, "run">;
+  connector: Pick<ModelConnector, "run"> & Partial<Pick<ModelConnector, "redactOutputText">>;
   workspace: WorkerWorkspace;
   legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
@@ -983,7 +983,14 @@ export class BuiltinWorkers implements WorkerGateway {
           `The model did not finish its Worker response: ${step.finishReason}.`,
         );
       }
-      const result = readWorkerResult(step.text, spec.writesBranch);
+      const redactOutputText = connector.redactOutputText?.bind(connector);
+      const result = readWorkerResult(
+        step.text,
+        spec.writesBranch,
+        redactOutputText === undefined
+          ? undefined
+          : (text) => redactOutputText(request.model, text),
+      );
       if (result !== undefined && session.prompts.length === 0) {
         if (result.status !== "needs_input") session.acceptingPrompts = false;
         return result;
