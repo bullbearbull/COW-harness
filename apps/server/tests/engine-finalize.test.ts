@@ -2466,6 +2466,44 @@ describe("repository tools", () => {
     expect(JSON.stringify(events)).not.toContain(hostError.message);
   });
 
+  it("preserves the host error when recording a failed verification audit also fails", async () => {
+    const f = await publicationFixture();
+    const { log } = f.engine;
+    const prior = log.list({ types: ["policy.boundary_checked"] }).length;
+    const hostError = { code: "upstream", message: "Synthetic host failure.", retryable: true };
+    const compare = vi.spyOn(f.repo, "compareBranches").mockRejectedValue({
+      error: hostError,
+      rawResponse: LEAK,
+    });
+    const append = log.append.bind(log);
+    const write = vi.spyOn(log, "append").mockImplementation((entry) => {
+      if (entry.type === "policy.boundary_checked") throw new Error(LEAK);
+      return append(entry);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        await fails(f, f.call, "repo_branch_verify", {
+          repo: REPO,
+          branch: BRANCH,
+          base: "main",
+          allowedPaths: ["**"],
+        }),
+      ).toEqual(hostError);
+      expect(compare).toHaveBeenCalledOnce();
+      expect(
+        write.mock.calls.filter(([entry]) => entry.type === "policy.boundary_checked"),
+      ).toHaveLength(1);
+      expect(log.list({ types: ["policy.boundary_checked"] })).toHaveLength(prior);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "Could not record the boundary audit after repository branch verification failed.",
+      );
+    } finally {
+      warn.mockRestore();
+      write.mockRestore();
+    }
+  });
+
   it("does not audit remote verification inputs rejected before the host read", async () => {
     const f = await publicationFixture();
     const prior = f.engine.log.list({ types: ["policy.boundary_checked"] }).length;

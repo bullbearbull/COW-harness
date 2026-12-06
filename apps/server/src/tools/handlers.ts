@@ -1140,7 +1140,13 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       const compared = await hostCall(() =>
         deps.repo.compareBranches(repo, input.base, input.branch),
       ).catch((error: unknown) => {
-        audit(false);
+        try {
+          audit(false);
+        } catch {
+          console.warn(
+            "Could not record the boundary audit after repository branch verification failed.",
+          );
+        }
         throw error;
       });
       const spec = issuePaths(issue);
