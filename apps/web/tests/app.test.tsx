@@ -66,7 +66,8 @@ const messages: MessageEnvelope[] = [
   { ...envelope, id: eventId(2), kind: "decision.request", body: card.request },
 ];
 
-function fakeServer(status: DecisionView["status"] = "open") {
+function fakeServer(status: DecisionView["status"] = "open", demandDrivenStream = false) {
+  let streamDrained: (() => void) | undefined;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   const history = [...messages];
   let threadCurrent = thread;
@@ -92,11 +93,19 @@ function fakeServer(status: DecisionView["status"] = "open") {
     if (path.startsWith("/api/setup/status?")) return Response.json(COMPLETE_SETUP);
     if (path.endsWith("/events")) {
       return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
+        new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              stream = controller;
+            },
+            pull() {
+              const drained = streamDrained;
+              streamDrained = undefined;
+              drained?.();
+            },
           },
-        }),
+          { highWaterMark: demandDrivenStream ? 0 : 1 },
+        ),
       );
     }
     if (path.endsWith("/threads"))
@@ -152,6 +161,12 @@ function fakeServer(status: DecisionView["status"] = "open") {
       pending.push(handler);
       overrides.set(path, pending);
     },
+    // With no prefetch, the next pull follows parsing the entire emitted burst.
+    afterStreamEvents: (emit: () => void) =>
+      new Promise<void>((resolve) => {
+        streamDrained = resolve;
+        emit();
+      }),
     closeStream: () => stream?.close(),
     assignmentChanged: () => {
       const line = { ...chatEvent(6, ""), type: "model.assignment", payload: {} };
@@ -623,7 +638,7 @@ it.each(["http://api.example.test", "https://api.example.test"])(
 
 it("serializes list and detail reads, displays the finished read, and runs one trailing refresh", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
-  const server = fakeServer();
+  const server = fakeServer("open", true);
   const firstList = deferredResponse();
   const lastList = deferredResponse();
   const firstDetail = deferredResponse();
@@ -635,34 +650,36 @@ it("serializes list and detail reads, displays the finished read, and runs one t
   render(<App fetchImpl={server.fetchImpl} />);
   const user = userEvent.setup();
   await screen.findByRole("heading", { name: "Project chat" });
-  await act(async () => {
-    server.note(3, "List event one");
-    server.note(4, "List event two");
-  });
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 310));
-  });
+  await screen.findByText("Event stream: open");
+  await waitFor(() => expect(count(server, THREAD_LIST_PATH)).toBe(1));
+  await act(() =>
+    server.afterStreamEvents(() => {
+      server.note(3, "List event one");
+      server.note(4, "List event two");
+    }),
+  );
   expect(count(server, THREAD_LIST_PATH)).toBe(1);
   await act(async () => firstList.release(Response.json({ threads: [thread] })));
-  expect(count(server, THREAD_LIST_PATH)).toBe(2);
+  await waitFor(() => expect(count(server, THREAD_LIST_PATH)).toBe(2));
   await user.click(await screen.findByRole("button", { name: /Review notes/ }));
   expect(count(server, THREAD_PATH)).toBe(1);
-  await act(async () => {
-    server.note(5, "Detail event one");
-    server.note(6, "Detail event two");
-  });
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 310));
-  });
+  await act(() =>
+    server.afterStreamEvents(() => {
+      server.note(5, "Detail event one");
+      server.note(6, "Detail event two");
+    }),
+  );
   expect(count(server, THREAD_PATH)).toBe(1);
   expect(count(server, THREAD_LIST_PATH)).toBe(2);
   await act(async () => firstDetail.release(Response.json(detail("First read"))));
-  expect(count(server, THREAD_PATH)).toBe(2);
+  await waitFor(() => expect(count(server, THREAD_PATH)).toBe(2));
   expect(screen.getByRole("heading", { name: "First read" })).toBeTruthy();
   await act(async () => lastDetail.release(Response.json(detail("Trailing read"))));
   expect(screen.getByRole("heading", { name: "Trailing read" })).toBeTruthy();
   expect(count(server, THREAD_PATH)).toBe(2);
   await act(async () => lastList.release(Response.json({ threads: [] })));
+  // The second event burst also dirtied the list while its first trailing read was pending.
+  await waitFor(() => expect(count(server, THREAD_LIST_PATH)).toBe(3));
 });
 
 it("ignores a thread response after leaving that view", async () => {

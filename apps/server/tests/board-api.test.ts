@@ -620,7 +620,8 @@ describe("board HTTP API", () => {
       openEventId: s.engine.ids.next("evt"),
     });
     const expected: { createdAt: string; kind: string; id: string }[] = [];
-    for (let i = 0; i < 212; i++) {
+    // After the first 7 merged rows there must still be at least 32 per source.
+    for (let i = 0; i < 40; i++) {
       // Groups share a timestamp across kinds and IDs; exercise all tiebreakers.
       if (i % 4 === 0) s.clock.advance(1_000);
       const comment = s.board.addComment({ issueId: issue.id, body: "Review this entry." }, s.meta);
@@ -720,10 +721,12 @@ describe("board HTTP API", () => {
       cursor = page.nextCursor;
       expect(rows.length).toBeLessThanOrEqual(expected.length);
     }
+    expect(cursors.size).toBeGreaterThan(1);
     expect(rows.map(({ createdAt, kind, id }) => ({ createdAt, kind, id }))).toEqual(expected);
     expect(new Set(rows.map(({ id }) => id)).size).toBe(expected.length);
     for (const source of [mentions, decisions, sessions]) {
       expect(source).toHaveBeenCalledTimes(cursors.size + 1);
+      expect(source.mock.results[1]?.value).toHaveLength(32);
       for (const result of source.mock.results) expect(result.value.length).toBeLessThanOrEqual(32);
     }
   });
