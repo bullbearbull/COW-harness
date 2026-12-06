@@ -1,37 +1,90 @@
-import { useState } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
+import { ApiError } from "../api/client";
 import type { DecisionView } from "../api/types";
 import { errorMessage } from "./MessageForm";
 
+type AnswerAttempt =
+  | { index: number; key: string; state: "sending" | "unconfirmed" }
+  | { index: number; key: string; state: "rejected"; error: string }
+  | { index: number; state: "accepted" };
+
+// A card can remount when its message page loads. Retain attempts only in this client.
+const attempts = new WeakMap<object, Map<string, AnswerAttempt>>();
+const observers = new WeakMap<object, Set<() => void>>();
+
+function setAttempt(scope: object, id: string, next: AnswerAttempt) {
+  let cards = attempts.get(scope);
+  if (!cards) {
+    cards = new Map();
+    attempts.set(scope, cards);
+  }
+  cards.set(id, next);
+  for (const changed of observers.get(scope) ?? []) changed();
+}
+
 interface Props {
   decision: DecisionView;
-  onChoose: (index: number) => Promise<unknown>;
+  attemptScope?: object;
+  onChoose: (index: number, key: string) => Promise<unknown>;
   onAccepted: () => void;
   stale: boolean;
 }
 
-export function DecisionCard({ decision, onChoose, onAccepted, stale }: Props) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [accepted, setAccepted] = useState<number | null>(null);
-  const { request, status, chosen, execution } = decision;
-
-  const open = status === "open" && accepted === null;
-  const answered = status === "answered" || (status === "open" && accepted !== null);
-  const choice = status === "answered" ? chosen : accepted;
+export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, stale }: Props) {
+  const localScope = useRef({});
+  const scope = attemptScope ?? localScope.current;
+  const { id, request, status, chosen, execution } = decision;
+  const readAttempt = useCallback(() => attempts.get(scope)?.get(id), [scope, id]);
+  const subscribe = useCallback(
+    (changed: () => void) => {
+      let listeners = observers.get(scope);
+      if (!listeners) {
+        listeners = new Set();
+        observers.set(scope, listeners);
+      }
+      listeners.add(changed);
+      return () => {
+        listeners.delete(changed);
+      };
+    },
+    [scope],
+  );
+  const attempt = useSyncExternalStore(subscribe, readAttempt, readAttempt);
+  const pendingChoice = attempt?.state === "unconfirmed" ? attempt.index : undefined;
+  const open = status === "open" && attempt?.state !== "accepted";
+  const answered = status === "answered" || (status === "open" && attempt?.state === "accepted");
+  const choice = status === "answered" ? chosen : attempt?.index;
 
   async function choose(index: number) {
-    if (busy || stale || !open) return;
-    setBusy(true);
-    setError("");
-    try {
-      await onChoose(index);
-      setAccepted(index);
-    } catch (failure) {
-      setError(errorMessage(failure));
+    const previous = readAttempt();
+    if (
+      stale ||
+      status !== "open" ||
+      previous?.state === "sending" ||
+      previous?.state === "accepted" ||
+      (previous?.state === "unconfirmed" && previous.index !== index)
+    )
       return;
-    } finally {
-      setBusy(false);
+    const key = previous?.index === index ? previous.key : globalThis.crypto.randomUUID();
+    setAttempt(scope, id, { key, index, state: "sending" });
+    try {
+      await onChoose(index, key);
+    } catch (failure) {
+      const rejected =
+        failure instanceof ApiError &&
+        failure.status >= 400 &&
+        failure.status < 500 &&
+        failure.status !== 408;
+      setAttempt(
+        scope,
+        id,
+        rejected
+          ? { key, index, state: "rejected", error: errorMessage(failure) }
+          : { key, index, state: "unconfirmed" },
+      );
+      return;
     }
+    setAttempt(scope, id, { index, state: "accepted" });
     onAccepted();
   }
 
@@ -52,11 +105,15 @@ export function DecisionCard({ decision, onChoose, onAccepted, stale }: Props) {
             {open && (
               <button
                 type="button"
-                aria-label={`Choose ${option.label}`}
-                disabled={busy || stale}
+                aria-label={`${pendingChoice === index ? "Retry" : "Choose"} ${option.label}`}
+                disabled={
+                  stale ||
+                  attempt?.state === "sending" ||
+                  (pendingChoice !== undefined && pendingChoice !== index)
+                }
                 onClick={() => void choose(index)}
               >
-                Choose
+                {pendingChoice === index ? "Retry" : "Choose"}
               </button>
             )}
           </li>
@@ -76,7 +133,10 @@ export function DecisionCard({ decision, onChoose, onAccepted, stale }: Props) {
             : "Unknown error."}
         </p>
       )}
-      {error && <p role="alert">{error}</p>}
+      {open && pendingChoice !== undefined && (
+        <p role="alert">The answer could not be confirmed. Retry the same choice.</p>
+      )}
+      {open && attempt?.state === "rejected" && <p role="alert">{attempt.error}</p>}
     </section>
   );
 }
