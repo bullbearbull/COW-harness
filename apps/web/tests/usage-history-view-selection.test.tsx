@@ -1,14 +1,18 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api/client";
 import { ModelsPanel } from "../src/components/models/ModelsPanel";
+import { UsageHistory, type UsageHistorySelection } from "../src/components/models/UsageHistory";
 
 const DAY_MS = 86_400_000;
 const usage = new Map();
 const show = "Show usage history";
 const hide = "Hide usage history";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 function fixture(projectId: string) {
   const reads: URL[] = [];
@@ -43,7 +47,7 @@ function fixture(projectId: string) {
   };
   const api = new ApiClient({ baseUrl: "", token: "fixture", projectId }, fetchImpl);
   const panel = () => <ModelsPanel api={api} revision={0} usage={usage} />;
-  return { panel, reads };
+  return { api, panel, reads };
 }
 
 function click(name: string) {
@@ -123,4 +127,62 @@ it("starts with default reads when the project changes or the panel is remounted
   await waitFor(() => expect(first.reads).toHaveLength(before + 2));
   expect(first.reads.slice(before).map(periodLength)).toEqual([7 * DAY_MS, 7 * DAY_MS]);
   expect(first.reads.slice(before).every((url) => !url.searchParams.has("source"))).toBe(true);
+});
+
+it("captures the default dates on first open and reuses them after time advances", async () => {
+  const shownAt = Date.parse("2026-07-08T12:34:56Z");
+  const now = vi.spyOn(Date, "now").mockReturnValue(shownAt - DAY_MS);
+  const f = fixture("project-alpha");
+  render(f.panel());
+  expect(f.reads).toHaveLength(0);
+
+  now.mockReturnValue(shownAt);
+  click(show);
+  await waitFor(() => expect(f.reads).toHaveLength(2));
+  expect(f.reads.map(periodLength)).toEqual([7 * DAY_MS, 7 * DAY_MS]);
+  expect(f.reads.map((url) => url.searchParams.get("to"))).toEqual(
+    Array(2).fill("2026-07-08T12:34:56.000Z"),
+  );
+
+  click(hide);
+  now.mockReturnValue(shownAt + DAY_MS);
+  click(show);
+  await waitFor(() => expect(f.reads).toHaveLength(4));
+  expect(f.reads.slice(2).map((url) => url.href)).toEqual(
+    f.reads.slice(0, 2).map((url) => url.href),
+  );
+});
+
+it("preserves custom drafts through equivalent dates but syncs changed controlled dates", async () => {
+  const { api } = fixture("project-alpha");
+  const change = vi.fn();
+  const initial: UsageHistorySelection = {
+    preset: "custom",
+    period: { from: "2026-07-01T10:30:00.000Z", to: "2026-07-02T15:00:00.000Z" },
+    source: undefined,
+  };
+  const view = (selection: UsageHistorySelection) => (
+    <UsageHistory api={api} selection={selection} onSelectionChange={change} />
+  );
+  const pane = render(view(initial));
+  setLabel("From (UTC)", "2026-07-01T11:45");
+  const filtered: UsageHistorySelection = {
+    ...initial,
+    source: "repository_host",
+    period: { ...initial.period },
+  };
+  pane.rerender(view(filtered));
+  expect(screen.getByLabelText<HTMLInputElement>("From (UTC)").value).toBe("2026-07-01T11:45");
+  expect(screen.getByLabelText<HTMLInputElement>("To (UTC)").value).toBe("2026-07-02T15:00");
+
+  const next: UsageHistorySelection = {
+    ...filtered,
+    period: { from: "2026-07-03T08:15:00.000Z", to: "2026-07-04T09:00:00.000Z" },
+  };
+  pane.rerender(view(next));
+  expect(screen.getByLabelText<HTMLInputElement>("From (UTC)").value).toBe("2026-07-03T08:15");
+  expect(screen.getByLabelText<HTMLInputElement>("To (UTC)").value).toBe("2026-07-04T09:00");
+  click("Apply period");
+  expect(change).toHaveBeenCalledExactlyOnceWith(next);
+  await screen.findByText("No usage errors for this selection.");
 });
