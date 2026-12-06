@@ -243,6 +243,24 @@ export class BoardClient extends ApiClient {
     return result.issue;
   }
 
+  listIssueLabels(id: string, cursor?: string, signal?: AbortSignal) {
+    return this.page<BoardLabel, string, "labels">(
+      `${issuePath(id)}/labels`,
+      "labels",
+      cursor,
+      signal,
+    );
+  }
+
+  setIssueLabels(id: string, labelIds: readonly string[], signal?: AbortSignal) {
+    return this.request<{ labels: BoardLabel[] }>(
+      `${issuePath(id)}/labels`,
+      { labelIds },
+      signal,
+      "PUT",
+    );
+  }
+
   async editIssue(
     id: string,
     input: Partial<Pick<BoardIssue, "title" | "description">>,
