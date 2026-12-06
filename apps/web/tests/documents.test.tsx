@@ -311,7 +311,7 @@ it.each([false, true])(
   },
 );
 
-async function reopenStaleDocument(retryStatus = 200) {
+async function reopenStaleDocument(retryStatus = 200, loseSecondPatch = false) {
   let stored = first;
   let reads = 0;
   const patches: unknown[] = [];
@@ -323,7 +323,8 @@ async function reopenStaleDocument(retryStatus = 200) {
       const patch = JSON.parse(String(options.body));
       patches.push(patch);
       stored = { ...stored, ...patch };
-      if (patches.length === 1) throw new Error("Synthetic lost response");
+      if (patches.length === 1 || (loseSecondPatch && patches.length === 2))
+        throw new Error("Synthetic lost response");
       return Response.json({ document: stored });
     }
     reads++;
@@ -343,7 +344,13 @@ async function reopenStaleDocument(retryStatus = 200) {
   await user.click(screen.getByRole("button", { name: "Edit document" }));
   expect(screen.getByText("최신 내용을 확인하지 못했어요.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Retry document" })).toBeTruthy();
-  return { user, patches };
+  return {
+    user,
+    patches,
+    changeRemotely: (fields: Partial<typeof stored>) => {
+      stored = { ...stored, ...fields };
+    },
+  };
 }
 
 it("keeps the stale warning in a new edit and writes only the touched title even at its cached value", async () => {
@@ -381,5 +388,61 @@ it("drops the cached detail and edit on a retry that denies access", async () =>
   expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
   expect(screen.queryByRole("article", { name: "Document detail" })).toBeNull();
   expect(screen.queryByText(first.body)).toBeNull();
+  expect(patches).toEqual([{ title: "Unconfirmed title" }]);
+});
+
+it.each([true, false])(
+  "reconciles unconfirmed writes with the successful detail retry (matches: %s)",
+  async (latestMatches) => {
+    const { user, patches, changeRemotely } = await reopenStaleDocument(200, true);
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Desired title" } });
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Desired body" } });
+    await user.click(screen.getByRole("button", { name: "Save document" }));
+    expect(await screen.findByText("The request could not be completed.")).toBeTruthy();
+    const attempted = { title: "Desired title", body: "Desired body" };
+    expect(patches).toEqual([{ title: "Unconfirmed title" }, attempted]);
+
+    if (!latestMatches) changeRemotely({ title: "Another title" });
+    await user.click(screen.getByRole("button", { name: "Retry document" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Retry document" })).toBeNull(),
+    );
+    expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Desired title");
+    expect((screen.getByLabelText("Body") as HTMLTextAreaElement).value).toBe("Desired body");
+    expect(patches).toEqual([{ title: "Unconfirmed title" }, attempted]);
+
+    await user.click(screen.getByRole("button", { name: "Save document" }));
+    expect(await screen.findByRole("heading", { name: "Desired title" })).toBeTruthy();
+    expect(patches).toEqual(
+      latestMatches
+        ? [{ title: "Unconfirmed title" }, attempted]
+        : [{ title: "Unconfirmed title" }, attempted, { title: "Desired title" }],
+    );
+  },
+);
+
+it("clears a stale warning after a successful PATCH and uses normal comparisons on the next edit", async () => {
+  const { user, patches } = await reopenStaleDocument();
+  fireEvent.change(screen.getByLabelText("Body"), { target: { value: "New body" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(await screen.findByRole("heading", { name: "Unconfirmed title" })).toBeTruthy();
+  expect(screen.queryByText("최신 내용을 확인하지 못했어요.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry document" })).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "Edit document" }));
+  const title = screen.getByLabelText("Title");
+  fireEvent.change(title, { target: { value: "Temporary title" } });
+  fireEvent.change(title, { target: { value: "Unconfirmed title" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(patches).toEqual([{ title: "Unconfirmed title" }, { body: "New body" }]);
+});
+
+it("keeps the stale warning when Save closes the edit without a PATCH", async () => {
+  const { user, patches } = await reopenStaleDocument();
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(screen.getByText("최신 내용을 확인하지 못했어요.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Retry document" })).toBeTruthy();
   expect(patches).toEqual([{ title: "Unconfirmed title" }]);
 });

@@ -106,6 +106,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     try {
       const result = await api.getDocument(id, controller.signal);
       if (controller.signal.aborted) return;
+      uncertainFields.current.clear();
       storeDocument(result);
       setDetailFailure(null);
       if (keepDraft) {
@@ -200,6 +201,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
         if (mounted.current) {
           uncertainFields.current.clear();
           storeDocument(saved);
+          setDetailFailure(null);
         }
       }
       if (mounted.current) setForm(null);
