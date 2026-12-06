@@ -76,16 +76,16 @@ async function fixture(format: "sha1" | "sha256" = "sha1") {
       body: "Details",
     });
   const workGit = (...args: string[]) => git(work, ...args);
-  const wrapper = async (branch: string, sha: string) => {
-    const path = join(directory, "merge-git.mjs");
-    const source = `#!/usr/bin/env node
-import { execFileSync, spawnSync } from "node:child_process";
-const args = process.argv.slice(2);
-if (args[2] === "commit-tree") {
-  execFileSync("git", [...args.slice(0, 2), "update-ref", ${JSON.stringify(`refs/heads/${branch}`)}, ${JSON.stringify(sha)}]);
-}
-const result = spawnSync("git", args, { stdio: "inherit" });
-process.exit(result.status ?? 1);
+  const moveRefOnCommit = async (branch: "cow/change" | "main", sha: string) => {
+    const path = join(directory, "merge-git.sh");
+    // Keep the real ref update at the commit-tree boundary. All other work
+    // goes straight to Git without starting a Node process for each call.
+    const source = `#!/bin/sh
+set -e
+if [ "$3" = "commit-tree" ]; then
+  git "$1" "$2" update-ref "refs/heads/${branch}" "${sha}"
+fi
+exec git "$@"
 `;
     await writeFile(path, source, { mode: 0o700 });
     return path;
@@ -106,7 +106,7 @@ process.exit(result.status ?? 1);
     push,
     bareGit,
     workGit,
-    wrapper,
+    moveRefOnCommit,
   };
 }
 
@@ -664,7 +664,7 @@ describe("local git repo host", () => {
       const advance = await f.commit("Advance branch");
       await f.push("cow/pending");
       const branch = moving === "head" ? "cow/change" : "main";
-      const adapter = f.reopen(await f.wrapper(branch, advance));
+      const adapter = f.reopen(await f.moveRefOnCommit(branch, advance));
       await expect(
         adapter.mergePullRequest({
           repo: REPO,
