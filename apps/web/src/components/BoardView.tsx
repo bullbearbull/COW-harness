@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardClient, BoardIssue, BoardTeam, Cursor } from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages } from "../api/board-read";
@@ -21,12 +21,50 @@ interface BoardFilters {
   label: string;
 }
 
+interface BoardViewState {
+  surface: Surface;
+  filters: BoardFilters;
+  layout: "kanban" | "list";
+}
+
+const defaultBoardView: BoardViewState = {
+  surface: { view: "issues" },
+  filters: { team: "", label: "" },
+  layout: "kanban",
+};
+
+export function useBoardViewState(api: BoardClient) {
+  const [saved, setSaved] = useState({ api, view: defaultBoardView });
+  // Reset before a rendered board can send previous-project issue or filter IDs.
+  if (saved.api !== api) setSaved({ api, view: defaultBoardView });
+  return {
+    view: saved.api === api ? saved.view : defaultBoardView,
+    update: (
+      change:
+        | Partial<BoardViewState>
+        | ((view: BoardViewState) => Partial<BoardViewState> | undefined),
+    ) =>
+      setSaved((current) => {
+        if (current.api !== api) return current;
+        const patch = typeof change === "function" ? change(current.view) : change;
+        return patch === undefined ? current : { api, view: { ...current.view, ...patch } };
+      }),
+  };
+}
+
 export function BoardView(
-  props: BoardProps & { onThread: (id: string) => void; setupReady: boolean },
+  props: BoardProps & {
+    onThread: (id: string) => void;
+    setupReady: boolean;
+    viewState?: ReturnType<typeof useBoardViewState>;
+  },
 ) {
-  const [surface, setSurface] = useState<Surface>({ view: "issues" });
-  const [filters, setFilters] = useState<BoardFilters>({ team: "", label: "" });
-  const [layout, setLayout] = useState<"kanban" | "list">("kanban");
+  const local = useBoardViewState(props.api);
+  const { view, update } = props.viewState ?? local;
+  const { surface, filters, layout } = view;
+  const setSurface = (surface: Surface) => update({ surface });
+  const setFilters = (filters: BoardFilters) => update({ filters });
+  const setLayout = (layout: BoardViewState["layout"]) => update({ layout });
   return (
     <section aria-label="Project board">
       <fieldset className="board-actions">
@@ -51,6 +89,13 @@ export function BoardView(
           {...props}
           filters={filters}
           setFilters={setFilters}
+          replaceFiltersIfCurrent={(expected, filters) =>
+            update((current) =>
+              current.filters.team === expected.team && current.filters.label === expected.label
+                ? { filters }
+                : undefined,
+            )
+          }
           layout={layout}
           setLayout={setLayout}
           onIssue={(id) => setSurface({ view: "issue", id, source: "issues" })}
@@ -85,6 +130,7 @@ interface IssuesProps extends BoardProps {
   setupReady: boolean;
   filters: BoardFilters;
   setFilters: (filters: BoardFilters) => void;
+  replaceFiltersIfCurrent: (expected: BoardFilters, next: BoardFilters) => void;
   layout: "kanban" | "list";
   setLayout: (layout: "kanban" | "list") => void;
   onIssue: (id: string) => void;
@@ -96,6 +142,7 @@ function IssueBoard({
   setupReady,
   filters,
   setFilters,
+  replaceFiltersIfCurrent,
   layout,
   setLayout,
   onIssue,
@@ -106,6 +153,17 @@ function IssueBoard({
   );
   const teams = useBoardPages(loadTeams, revisionFor("teams"), { all: true });
   const selectedTeam = teams.data?.rows.find(({ id }) => id === filters.team);
+  useEffect(() => {
+    if (filters.team && teams.data && !teams.loading && !teams.error && !selectedTeam)
+      setFilters(defaultBoardView.filters);
+  }, [filters.team, selectedTeam, setFilters, teams.data, teams.error, teams.loading]);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [created, setCreated] = useState<{ issue: BoardIssue | null; revision: number }>();
   const confirmedInList = useCallback((id: string) => {
     setCreated((current) => (current?.issue?.id === id ? { ...current, issue: null } : current));
@@ -130,9 +188,14 @@ function IssueBoard({
         selectedTeamId={filters.team}
         disabledReason={disabledReason}
         onCreated={(issue) => {
+          // The creation form retains this callback from the render that submitted the request.
+          if (!mounted.current) return;
           setCreated((last) => ({ issue, revision: (last?.revision ?? 0) + 1 }));
           if (filters.label !== "" || (filters.team !== "" && filters.team !== issue.teamId)) {
-            setFilters({ team: filters.team === "" ? "" : (issue.teamId ?? ""), label: "" });
+            replaceFiltersIfCurrent(filters, {
+              team: filters.team === "" ? "" : (issue.teamId ?? ""),
+              label: "",
+            });
           }
         }}
       />
@@ -214,6 +277,16 @@ function LabelFilter({
     [api, teamId],
   );
   const labels = useBoardPages(load, revisionFor(`labels:${teamId}`), { all: true });
+  useEffect(() => {
+    if (
+      value &&
+      labels.data &&
+      !labels.loading &&
+      !labels.error &&
+      !labels.data.rows.some(({ id }) => id === value)
+    )
+      onChange("");
+  }, [labels.data, labels.error, labels.loading, onChange, value]);
   return (
     <>
       <label>

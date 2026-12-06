@@ -2129,7 +2129,7 @@ describe("merge review from an issue", () => {
       await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
       await user.click(screen.getByRole("button", { name: "Project chat" }));
       await user.click(screen.getByRole("button", { name: "Board" }));
-      await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+      expect(await screen.findByRole("heading", { name: /Write the first draft/ })).toBeTruthy();
       await user.click(await screen.findByRole("button", { name: "Review merge" }));
       const reopened = screen.getByRole("region", { name: "Merge review" });
       await within(reopened).findByText("Test suite: passed");
