@@ -187,8 +187,9 @@ function Workspace({
       fetchImpl,
       onStatus: (state, detail) => {
         setStatus({ state, detail });
-        if (state === "connecting" || state === "closed")
-          setUsagePartial(state === "closed" && replayStarted);
+        // Reopening transport does not prove the usage replay has finished.
+        // The stream has no end-of-backlog marker; a full reload starts a new count.
+        if (state === "closed" && replayStarted) setUsagePartial(true);
         if (state !== "open") return;
         if (opened) {
           list.refresh();
