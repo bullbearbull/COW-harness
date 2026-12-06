@@ -257,3 +257,56 @@ it("resends an unconfirmed field even after its draft returns to the old value",
   expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
   expect(patches).toHaveLength(2);
 });
+
+it.each([false, true])(
+  "drops unconfirmed fields on cancel even if rereading fails (%s)",
+  async (refreshFails) => {
+    let stored = first;
+    let reads = 0;
+    const patches: unknown[] = [];
+    const user = setup(async (input, options) => {
+      const path = new URL(String(input), window.location.origin).pathname;
+      if (path === projectPath) return Response.json({ documents: [stored], nextCursor: null });
+      if (path !== "/api/documents/first") throw new Error("Unexpected document path");
+      if (options?.method === "PATCH") {
+        const patch = JSON.parse(String(options.body));
+        patches.push(patch);
+        stored = { ...stored, ...patch };
+        if (patches.length === 1) throw new Error("Synthetic lost response");
+        return Response.json({ document: stored });
+      }
+      reads++;
+      if (reads === 2 && refreshFails) return failure(503, "Could not refresh the document.");
+      return Response.json({ document: stored });
+    });
+    await user.click(await screen.findByRole("button", { name: first.title }));
+    await user.click(await screen.findByRole("button", { name: "Edit document" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Unconfirmed title" } });
+    await user.click(screen.getByRole("button", { name: "Save document" }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    stored = { ...stored, title: "Changed by someone else" };
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const baselineTitle = refreshFails ? first.title : stored.title;
+    expect(await screen.findByRole("heading", { name: baselineTitle })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("Loading document…")).toBeNull());
+    expect(reads).toBe(2);
+    if (refreshFails) {
+      expect(screen.getByRole("alert").textContent).toBe("Could not refresh the document.");
+    } else {
+      expect(
+        within(screen.getByRole("list", { name: "Documents list" })).getByRole("button", {
+          name: baselineTitle,
+        }),
+      ).toBeTruthy();
+    }
+
+    await user.click(screen.getByRole("button", { name: "Edit document" }));
+    expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe(baselineTitle);
+    fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Only change the body" } });
+    await user.click(screen.getByRole("button", { name: "Save document" }));
+    await screen.findByRole("heading", { name: "Changed by someone else" });
+    expect(patches).toEqual([{ title: "Unconfirmed title" }, { body: "Only change the body" }]);
+    expect(stored.title).toBe("Changed by someone else");
+  },
+);
