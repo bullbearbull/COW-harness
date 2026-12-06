@@ -1,5 +1,6 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { BoardClient } from "../src/api/board";
@@ -195,4 +196,39 @@ it("does not carry a selected subject or its text into a reconnected project and
   expect(
     requests.some(({ path }) => path === `${projectMemory(otherProject)}/shared-subject`),
   ).toBe(false);
+});
+
+function MemoryConnectionRace({
+  api,
+  onSwitch,
+}: {
+  api: BoardClient;
+  onSwitch?: (() => void) | undefined;
+}) {
+  useLayoutEffect(() => {
+    if (!onSwitch) return;
+    screen.getByRole("button", { name: "Load more memory subjects" }).click();
+    onSwitch();
+  }, [onSwitch]);
+  return <MemoryView api={api} revision={1} />;
+}
+
+it("does not append using the former connection's cursor before the new read starts", async () => {
+  const first = new BoardClient({ baseUrl: "", token: "fixture-a", projectId: PROJECT });
+  const second = new BoardClient({ baseUrl: "", token: "fixture-b", projectId: PROJECT });
+  const listFirst = vi
+    .spyOn(first, "listMemory")
+    .mockResolvedValue({ rows: [{ id: "old-topic" }], nextCursor: "old-cursor" });
+  const listSecond = vi
+    .spyOn(second, "listMemory")
+    .mockResolvedValue({ rows: [{ id: "fresh-topic" }], nextCursor: null });
+  const clickBeforeRead = vi.fn();
+  const { rerender } = render(<MemoryConnectionRace api={first} />);
+  await screen.findByRole("button", { name: "old-topic" });
+  rerender(<MemoryConnectionRace api={second} onSwitch={clickBeforeRead} />);
+  await screen.findByRole("button", { name: "fresh-topic" });
+  expect(clickBeforeRead).toHaveBeenCalledOnce();
+  expect(listFirst.mock.calls.map(([cursor]) => cursor)).toEqual([undefined]);
+  expect(listSecond.mock.calls.map(([cursor]) => cursor)).toEqual([undefined]);
+  expect(screen.queryByRole("button", { name: "old-topic" })).toBeNull();
 });

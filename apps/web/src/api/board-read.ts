@@ -145,6 +145,7 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
             pages: pending.pages + 1,
             cursors,
             loadedRevision,
+            loader: loadPage,
           };
         } finally {
           if (append.current === pending) append.current = undefined;
@@ -161,7 +162,7 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
       signal.throwIfAborted();
       // Seeking a comment can also expand the visible window before the user presses Load more.
       minimum.current = Math.max(minimum.current, page.pages);
-      return { ...page, loadedRevision };
+      return { ...page, loadedRevision, loader: loadPage };
     },
     [all, loadPage, seek, restartOnInvalidCursor],
   );
@@ -172,9 +173,14 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
       if (read.loading || !read.data || read.data.nextCursor === null) return;
       if (appendOnMore) {
         // A pending revision refresh must still start from the first page.
-        if (append.current || read.data.loadedRevision !== currentRevision.current) return;
+        if (
+          append.current ||
+          read.data.loadedRevision !== currentRevision.current ||
+          read.data.loader !== loadPage
+        )
+          return;
         append.current = {
-          loader: loadPage,
+          loader: read.data.loader,
           revision: read.data.loadedRevision,
           rows: read.data.rows,
           pages: read.data.pages,
