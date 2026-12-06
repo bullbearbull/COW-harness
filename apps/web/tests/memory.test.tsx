@@ -1,7 +1,10 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { BoardClient } from "../src/api/board";
+import { MemoryView } from "../src/components/MemoryView";
 import { COMPLETE_SETUP, PROJECT } from "./fixtures";
 
 afterEach(() => {
@@ -91,8 +94,60 @@ it("can continue an empty memory page without looping automatically", async () =
   expect(within(memory).queryByText("No memory subjects yet.")).toBeNull();
   await user.click(more);
   expect(await within(memory).findByRole("button", { name: "visible-topic" })).toBeTruthy();
-  expect(requests).toEqual([null, null, "m1.opaque-fixture"]);
+  expect(requests).toEqual([null, "m1.opaque-fixture"]);
   expect(within(memory).queryByRole("button", { name: "Load more memory subjects" })).toBeNull();
+});
+
+it("adds just the next two pages, then replays the visible window on a revision change", async () => {
+  const api = new BoardClient({ baseUrl: "", token: "fixture", projectId: PROJECT });
+  let fresh = false;
+  const list = vi.spyOn(api, "listMemory").mockImplementation(async (cursor) => {
+    const prefix = fresh ? "fresh" : "old";
+    if (cursor === undefined) {
+      return { rows: [{ id: `${prefix}-alpha` }], nextCursor: `${prefix}-one` };
+    }
+    if (cursor === `${prefix}-one`) {
+      return {
+        rows: [{ id: `${prefix}-alpha` }, { id: `${prefix}-beta` }],
+        nextCursor: `${prefix}-two`,
+      };
+    }
+    expect(cursor).toBe(`${prefix}-two`);
+    return { rows: [{ id: `${prefix}-beta` }, { id: `${prefix}-gamma` }], nextCursor: null };
+  });
+  const requests = () => list.mock.calls.map(([cursor]) => cursor);
+  const user = userEvent.setup();
+  const { rerender } = render(<MemoryView api={api} revision={1} />);
+  const memory = within(screen.getByRole("region", { name: "Project memory" }));
+  const more = () => memory.getByRole("button", { name: "Load more memory subjects" });
+  await memory.findByRole("button", { name: "old-alpha" });
+  await user.click(more());
+  await memory.findByRole("button", { name: "old-beta" });
+  await user.click(more());
+  await memory.findByRole("button", { name: "old-gamma" });
+  expect(requests()).toEqual([undefined, "old-one", "old-two"]);
+  expect(memory.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    "old-alpha",
+    "old-beta",
+    "old-gamma",
+  ]);
+
+  fresh = true;
+  rerender(<MemoryView api={api} revision={2} />);
+  await memory.findByRole("button", { name: "fresh-gamma" });
+  expect(requests()).toEqual([
+    undefined,
+    "old-one",
+    "old-two",
+    undefined,
+    "fresh-one",
+    "fresh-two",
+  ]);
+  expect(memory.getAllByRole("button").map((button) => button.textContent)).toEqual([
+    "fresh-alpha",
+    "fresh-beta",
+    "fresh-gamma",
+  ]);
 });
 
 it("does not carry a selected subject or its text into a reconnected project and token", async () => {
@@ -141,4 +196,39 @@ it("does not carry a selected subject or its text into a reconnected project and
   expect(
     requests.some(({ path }) => path === `${projectMemory(otherProject)}/shared-subject`),
   ).toBe(false);
+});
+
+function MemoryConnectionRace({
+  api,
+  onSwitch,
+}: {
+  api: BoardClient;
+  onSwitch?: (() => void) | undefined;
+}) {
+  useLayoutEffect(() => {
+    if (!onSwitch) return;
+    screen.getByRole("button", { name: "Load more memory subjects" }).click();
+    onSwitch();
+  }, [onSwitch]);
+  return <MemoryView api={api} revision={1} />;
+}
+
+it("does not append using the former connection's cursor before the new read starts", async () => {
+  const first = new BoardClient({ baseUrl: "", token: "fixture-a", projectId: PROJECT });
+  const second = new BoardClient({ baseUrl: "", token: "fixture-b", projectId: PROJECT });
+  const listFirst = vi
+    .spyOn(first, "listMemory")
+    .mockResolvedValue({ rows: [{ id: "old-topic" }], nextCursor: "old-cursor" });
+  const listSecond = vi
+    .spyOn(second, "listMemory")
+    .mockResolvedValue({ rows: [{ id: "fresh-topic" }], nextCursor: null });
+  const clickBeforeRead = vi.fn();
+  const { rerender } = render(<MemoryConnectionRace api={first} />);
+  await screen.findByRole("button", { name: "old-topic" });
+  rerender(<MemoryConnectionRace api={second} onSwitch={clickBeforeRead} />);
+  await screen.findByRole("button", { name: "fresh-topic" });
+  expect(clickBeforeRead).toHaveBeenCalledOnce();
+  expect(listFirst.mock.calls.map(([cursor]) => cursor)).toEqual([undefined]);
+  expect(listSecond.mock.calls.map(([cursor]) => cursor)).toEqual([undefined]);
+  expect(screen.queryByRole("button", { name: "old-topic" })).toBeNull();
 });
