@@ -475,3 +475,49 @@ it.each([false, true])(
     if (!editAgain) expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
   },
 );
+
+it.each([false, true])(
+  "preserves only the changed fields after timeout and a remote edit (title changed: %s)",
+  async (keepTitleChange) => {
+    const f = issueFixture();
+    const view = f.mount();
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    const { title, description, save } = draft();
+    if (!keepTitleChange) {
+      fireEvent.change(title, { target: { value: "Original title" } });
+    }
+    const expected = keepTitleChange
+      ? { title: "Draft title", description: "Draft body" }
+      : { description: "Draft body" };
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([expected]);
+
+    await advance(30_000);
+    expect(f.reads()).toBe(2);
+    expect(screen.getByRole("heading", { name: "APP-1: Original title" })).toBeTruthy();
+    f.changeRemotely({ title: "Remote title" });
+    view.rerender(f.view(1));
+    await advance(300);
+    expect(screen.getByRole("heading", { name: "APP-1: Remote title" })).toBeTruthy();
+    expect(title.value).toBe(keepTitleChange ? "Draft title" : "Original title");
+    expect(description.value).toBe("Draft body");
+    expect(f.writes).toHaveLength(1);
+
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([expected, expected]);
+  },
+);
+
+it("does not save after all draft fields return to their opening values", async () => {
+  const f = issueFixture();
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const { title, description, save } = draft();
+  fireEvent.change(title, { target: { value: "Original title" } });
+  fireEvent.change(description, { target: { value: "Original body" } });
+  fireEvent.click(save);
+  expect(f.writes).toEqual([]);
+  expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+});
