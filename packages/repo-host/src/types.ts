@@ -54,6 +54,13 @@ export interface PullRequestIdentity {
 
 export interface PullRequestStatus extends PullRequestIdentity {
   mergeable: boolean | null;
+  /** Omitted when all review evidence was read. A true entry means that source is incomplete. */
+  partial?: {
+    checkRuns: boolean;
+    combinedStatuses: boolean;
+    reviews: boolean;
+    reviewComments: boolean;
+  };
   checks: { name: string; status: string; conclusion: string | null }[];
   reviews: {
     author: string;

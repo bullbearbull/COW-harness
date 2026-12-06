@@ -653,10 +653,126 @@ describe("GitHub repo host", () => {
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       `${ROOT}/pulls/5`,
       `${ROOT}/commits/${HEAD}/check-runs?per_page=100`,
-      `${ROOT}/commits/${HEAD}/status`,
+      `${ROOT}/commits/${HEAD}/status?per_page=100`,
       `${ROOT}/pulls/5/reviews?per_page=100`,
       `${ROOT}/pulls/5/comments?per_page=100`,
     ]);
+  });
+
+  describe("bounded pull review evidence", () => {
+    function pagedHost(pages: Record<string, Response>) {
+      const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+        const url = String(input);
+        if (url === `${ROOT}/pulls/5`) {
+          return json({
+            number: 5,
+            html_url: "https://host.invalid/pr",
+            state: "open",
+            head: { ref: "cow/change", sha: HEAD, repo: { full_name: REPO } },
+            base: { ref: "main" },
+            mergeable: true,
+          });
+        }
+        const response = pages[url];
+        if (!response) throw new Error("Unexpected fixture request.");
+        return response;
+      });
+      return { fetch, adapter: new GitHubRepoHost({ token: TOKEN, fetch }) };
+    }
+
+    const runs = `${ROOT}/commits/${HEAD}/check-runs?per_page=100`;
+    const combined = `${ROOT}/commits/${HEAD}/status?per_page=100`;
+    const reviews = `${ROOT}/pulls/5/reviews?per_page=100`;
+    const comments = `${ROOT}/pulls/5/comments?per_page=100`;
+    const hints = { headers: { link: '<https://unrelated.invalid/ignored>; rel="next"' } };
+    const second = (url: string) => `${url}&page=2`;
+    const check = (name: string) => ({ name, status: "completed", conclusion: "success" });
+
+    it("collects all evidence pages using locally derived authenticated GET paths only", async () => {
+      const { adapter, fetch } = pagedHost({
+        [runs]: json({ total_count: 2, check_runs: [check("lint")] }, hints),
+        [second(runs)]: json({ total_count: 2, check_runs: [check("types")] }),
+        [combined]: json({ total_count: 2, statuses: [{ context: "legacy", state: "pending" }] }),
+        [second(combined)]: json({
+          total_count: 2,
+          statuses: [{ context: "build", state: "success" }],
+        }),
+        [reviews]: json([{ state: "COMMENTED" }], hints),
+        [second(reviews)]: json([{ state: "APPROVED" }]),
+        [comments]: json([{ path: "first.ts", line: 1 }], hints),
+        [second(comments)]: json([{ path: "second.ts", line: 2 }]),
+      });
+
+      const status = await adapter.pullRequestStatus(REPO, 5);
+      expect(status.checks.map(({ name }) => name)).toEqual(["lint", "types", "legacy", "build"]);
+      expect(status.reviews.map(({ state }) => state)).toEqual(["COMMENTED", "APPROVED"]);
+      expect(status.reviewComments.map(({ path }) => path)).toEqual(["first.ts", "second.ts"]);
+      expect(status).not.toHaveProperty("partial");
+      expect(status.mergeable).toBe(true);
+      expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual(
+        [
+          `${ROOT}/pulls/5`,
+          runs,
+          combined,
+          reviews,
+          comments,
+          ...[runs, combined, reviews, comments].map(second),
+        ].sort(),
+      );
+      for (const [, init] of fetch.mock.calls) {
+        expect(init).toMatchObject({
+          method: "GET",
+          redirect: "error",
+          headers: { Authorization: AUTH },
+        });
+      }
+    });
+
+    it("reports the page cap and later source failure while retaining previously read evidence", async () => {
+      const pages = {
+        [runs]: json({ check_runs: [check("run-1")] }, hints),
+        [combined]: json({ statuses: [] }),
+        [reviews]: json([{ state: "COMMENTED" }], hints),
+        [second(reviews)]: new Response(null, { status: 503 }),
+        [comments]: json([]),
+      };
+      for (let page = 2; page <= 5; page++) {
+        pages[`${runs}&page=${page}`] = json({ check_runs: [check(`run-${page}`)] }, hints);
+      }
+      const { adapter, fetch } = pagedHost(pages);
+      const status = await adapter.pullRequestStatus(REPO, 5);
+      expect(status.checks.map(({ name }) => name)).toEqual([
+        "run-1",
+        "run-2",
+        "run-3",
+        "run-4",
+        "run-5",
+      ]);
+      expect(status.reviews.map(({ state }) => state)).toEqual(["COMMENTED"]);
+      expect(status.partial).toEqual({
+        checkRuns: true,
+        combinedStatuses: false,
+        reviews: true,
+        reviewComments: false,
+      });
+      expect(status.mergeable).toBe(true);
+      expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual(
+        [`${ROOT}/pulls/5`, ...Object.keys(pages)].sort(),
+      );
+    });
+
+    it("preserves a typed first-page failure", async () => {
+      const { adapter, fetch } = pagedHost({
+        [runs]: json({ check_runs: [] }),
+        [combined]: json({ statuses: [] }),
+        [reviews]: new Response(null, { status: 404 }),
+        [comments]: json([]),
+      });
+      await expect(adapter.pullRequestStatus(REPO, 5)).rejects.toMatchObject({
+        error: { code: "not_found", message: "GitHub resource was not found." },
+      });
+      expect(fetch).toHaveBeenCalledTimes(5);
+    });
   });
 
   it.each([false, true])("reads immutable merge evidence only (merged=%s)", async (merged) => {
