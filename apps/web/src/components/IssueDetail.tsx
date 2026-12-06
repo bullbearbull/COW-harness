@@ -601,6 +601,7 @@ function IssueSessions({
                 limit.
               </p>
             )}
+            {session.selectionReason && <SelectionReason reason={session.selectionReason} />}
             <SessionActivity
               api={api}
               revision={revisionFor(`activities:${session.id}`)}
@@ -612,6 +613,25 @@ function IssueSessions({
       </ol>
       <LoadMore read={sessions} label="sessions" />
     </section>
+  );
+}
+
+function SelectionReason({ reason }: { reason: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const characters = Array.from(reason);
+  const isLong = characters.length > 120;
+  return (
+    <div>
+      <p className="board-content">
+        <strong>고른 이유:</strong>{" "}
+        <span>{isLong && !expanded ? `${characters.slice(0, 120).join("")}…` : reason}</span>
+      </p>
+      {isLong && (
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "고른 이유 접기" : "고른 이유 더 보기"}
+        </button>
+      )}
+    </div>
   );
 }
 
