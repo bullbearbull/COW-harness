@@ -852,7 +852,9 @@ describe("web project board", () => {
     const user = userEvent.setup();
     render(<App fetchImpl={server.fetchImpl} />);
     expect(await screen.findByRole("heading", { name: "First-run setup" })).toBeTruthy();
-    expect(screen.getByText("FIXTURE_KEY")).toBeTruthy();
+    // The first-run shell renders while the setup GET is still pending.
+    const providers = await screen.findByRole("region", { name: "Model providers" });
+    expect(within(providers).getByText("FIXTURE_KEY", { selector: "code" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Models" })).toBeNull();
     expect(server.requests()).toEqual([`/api/setup/status?projectId=${PROJECT}`]);
