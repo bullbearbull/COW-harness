@@ -28,17 +28,17 @@ erDiagram
 | 표 | 주요 열 | 설명 |
 | --- | --- | --- |
 | `project` | `id`, `name`, `settings` | 맨 위 단위. 저장소 하나와 Coordinator 하나를 가진다. `settings`에 저장소 주소, 브랜치 이름 틀(기본 `cow/<slug>`), 허용하는 병합 방식(기본 squash), 경계 검사 규칙, 확인 명령 묶음을 둔다 |
-| `team` | `id`, `project_id`, `key`, `name` | `key`는 이슈 번호 앞자리(예: `APP`). 상태 목록과 태그는 팀이 가진다 |
+| `team` | `id`, `project_id`, `key`, `name` | `key`는 팀의 짧은 식별자다. 상태 목록과 태그는 팀이 가진다 |
 | `actor` | `id`, `kind`, `handle`, `display_name`, `role_spec`, `disabled` | 사람, Coordinator, Orchestrator, Worker. Worker는 역할 하나이고 `role_spec`에 04의 `RoleSpec`을 둔다. `handle`은 `@` 뒤에 쓰는 이름이다(Worker는 역할 id) |
 | `status` | `id`, `team_id`, `name`, `type`, `position` | `type`은 `backlog`, `unstarted`, `started`, `review`, `completed`, `canceled` 중 하나 |
 | `label` | `id`, `team_id`, `name`, `color` | 태그 |
 | `issue_label` | `issue_id`, `label_id` | 이슈와 태그를 잇는다 |
-| `issue` | `id`, `team_id`, `number`, `title`, `description`, `status_id`, `priority`, `assignee_id`, `delegate_id`, `parent_id`, `thread_id`, `spec`, `created_by` | 이슈는 팀에 꼭 속하고, `number`는 팀 안에서 매긴다. `assignee`는 책임지는 사람, `delegate`는 일하는 Worker. `thread_id`는 이 이슈를 만든 스레드 |
+| `issue` | `id`, `team_id`, `number`, `title`, `description`, `status_id`, `priority`, `assignee_id`, `delegate_id`, `parent_id`, `thread_id`, `spec`, `created_by` | 이슈는 팀에 속하고, `number`는 프로젝트 안에서 매긴다. 표시 키는 프로젝트 키와 번호를 잇는다(예: `APP-12`). `assignee`는 책임지는 사람, `delegate`는 일하는 Worker. `thread_id`는 이 이슈를 만든 스레드 |
 | `issue_relation` | `issue_id`, `related_id`, `type` | `blocks`, `related`, `duplicate` |
 | `comment` | `id`, `issue_id`, `parent_id`, `author_id`, `body`, `edited_at` | 답글은 `parent_id`로 잇는다 |
 | `mention` | `id`, `issue_id`, `comment_id`, `actor_id`, `session_id` | 이슈 본문이나 댓글에서 찾은 `@이름`. 본문이면 `comment_id`가 비어 있다. Worker를 부른 경우 만들어진 세션을 가리킨다 |
 | `agent_session` | `id`, `issue_id`, `role_id`, `model`, `effort`, `trigger`, `directive_comment_id`, `state`, `plan`, `external_urls`, `branch`, `head_sha`, `result`, `usage` | 2절. `model`과 `effort`는 세션에 실제로 쓴 값이다 |
-| `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 활동은 고쳐 쓰지 않는다. 도구 활동의 빈 결과만 완료할 때 한 번 채운다(2절) |
+| `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 현재 Worker 도구 활동은 결과를 담아 생성하고 `activity.created`에도 결과를 실어 보낸다(2절) |
 | `link` | `id`, `issue_id`, `kind`, `url`, `relation`, `external_state` | PR이면 `relation`은 `closes`, `contributes`, `links` 중 하나. `external_state`에 PR 상태와 head |
 | `document` | `id`, `project_id`, `title`, `body` | 계획, 개요 같은 문서 |
 | `thread` | `id`, `project_id`, `title`, `status`, `hidden`, `orchestrator_id` | 02의 스레드 상태. 저장된 `done`과 숨김 표시를 합쳐 API의 `hidden` 상태로 보여 준다 |
@@ -48,6 +48,8 @@ erDiagram
 | `model_group` | `id`, `project_id`, `name`, `targets` | 사람이 정한 대상 묶음. 기본 묶음은 "Worker 전체"다. 기본 묶음은 id `workers`이고, 그때 등록된 역할 전부를 담으며, 고치거나 지울 수 없다. |
 | `provider_account` | `id`, `project_id`, `provider`, `balance_source`, `last_balance`, `checked_at` | 모델 공급자 계정. `balance_source`는 `provider_api`(공급자 조회 API) 또는 `counted`(COW-harness가 센 사용량)다. 사용량과 비용은 이벤트 기록(`model.turn`)에서 모은다. 키는 여기에 두지 않는다(07의 2절) |
 | `event` | `id`, `project_id`, `thread_id`, `ts`, `type`, `schema_version`, `actor`, `trust`, `payload`, `caused_by` | 고칠 수 없는 이벤트 기록. `schema_version`은 기록할 때의 `packages/protocol` 스키마 버전. 06 |
+
+이슈를 만들 때 프로젝트의 다음 번호를 한 번 올린다. 팀을 기준으로 다시 번호를 매기지 않으며, 이 설명을 바로잡아도 기존 번호와 이슈 링크는 바뀌지 않는다.
 
 Router는 깨우기 대상과 프로젝트별 연쇄 한도를 판정해 트리거 이벤트와 같은 트랜잭션에
 `agent_wake` 행을 저장한다. 행은 에이전트·트리거 쌍으로 중복을 막고 시도 수와
@@ -104,13 +106,13 @@ interface IssueSpec {
 | 활동 | 누가 | 내용 |
 | --- | --- | --- |
 | `thought` | Worker | 생각이나 진행 메모. 임시로 보낼 수 있다 |
-| `action` | Worker | 도구 실행. `action`(무엇), `parameter`(대상), 끝나면 `result`. 임시로 보낼 수 있다 |
+| `action` | Worker | 도구 실행. `action`(무엇), `parameter`(대상), 실행 결과인 `result`를 담는다 |
 | `elicitation` | Worker | 질문이나 확인 요청. Orchestrator가 먼저 받고, 사람이 정할 일이면 결정 카드로 올린다 |
 | `response` | Worker | 끝난 결과. 본문에 `WorkerResult` |
 | `error` | Worker, 엔진 | 실패 |
 | `prompt` | 사람, Orchestrator | 세션에 더한 말. Worker는 만들 수 없다 |
 
-활동 내용은 고쳐 쓰지 않는다. 도구 활동이 끝날 때 아직 비어 있는 결과만 한 번 채우고, 완료 이벤트는 기존 기록을 바꾸지 않고 덧붙인다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다. 그래서 엔진은 세션을 열 때 지시 원문(4절의 `<directive>`)을 첫 `prompt` 활동으로 남기고, 그 뒤로는 댓글이나 이슈 본문이 아니라 이 활동에서 지시를 읽는다.
+현재 Worker 실행 경로는 도구 실행 결과를 포함해 활동을 만들고, 같은 결과를 `activity.created`에도 남긴다. 데이터 계층의 `completeAction`은 아직 비어 있는 결과를 한 번 채우고 `session.action_completed`를 기록하지만, 현재 제품 실행 경로에서는 호출하지 않는다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다. 그래서 엔진은 세션을 열 때 지시 원문(4절의 `<directive>`)을 첫 `prompt` 활동으로 남기고, 그 뒤로는 댓글이나 이슈 본문이 아니라 이 활동에서 지시를 읽는다.
 
 ## 3. @호출 규칙
 

@@ -238,8 +238,22 @@ backup and the matching server image before restarting. Do not downgrade the
 schema in place or point the old image at the upgraded database. Restoring the
 backup loses database writes made after it was taken.
 
-On a code-only rollback, wakes whose triggers the older server does not recognize (`session.unresponsive`, `session.stale`, or `session.run_limit`) remain queued without executing if they were queued. Interrupted running wakes without a trusted terminal receipt fail with `unsupported_trigger_interrupted`.
-Before rolling back, confirm no queued wakes target closed threads, including message wakes without a thread ID, or postpone the rollback. The older server can attempt and mark such wakes done, so reopening those threads will not restore them.
+After rolling back, reload any browser tabs that were already open before
+retrying a write. An older server may ignore the `Idempotency-Key` header, so
+retrying from a stale tab can duplicate a chat message, a decision answer, or
+a board write. Check the existing result before retrying.
+
+During a code-only rollback, an older server may not recognize Worker result
+or question wakes for the Orchestrator (`session.worker_completed`,
+`session.worker_failed`, `session.worker_question`) or watchdog wakes
+(`session.unresponsive`, `session.stale`, `session.run_limit`), including
+watchdog events with no thread ID. Before rolling back, confirm none of these
+wakes are queued. Also confirm no queued wake targets a closed thread, even
+if the message wake has no thread ID. Postpone the rollback otherwise.
+Unrecognized queued triggers may stay queued without executing; interrupted
+running wakes without trusted terminal receipts fail with
+`unsupported_trigger_interrupted`. An older server can also mark wakes for
+closed threads done; reopening those threads will not restore the wakes.
 
 For a code-only rollback that retains a schema-compatible database, restore the
 pre-upgrade database if you need to remove the seeded Explore role and can
