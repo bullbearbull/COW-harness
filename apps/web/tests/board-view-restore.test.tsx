@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { App } from "../src/App";
 import { COMPLETE_SETUP, TS } from "./fixtures";
@@ -6,6 +6,7 @@ import { COMPLETE_SETUP, TS } from "./fixtures";
 const FIRST = "project-one";
 const SECOND = "project-two";
 const TEAM = "design-team";
+const STUDIO = "studio-team";
 const LABEL = "research-label";
 const ISSUE = "first-issue";
 const title = "DES-1: Review notes";
@@ -14,6 +15,12 @@ const team = {
   key: "DES",
   name: "Design",
   statuses: [{ id: "open", teamId: TEAM, name: "Open", type: "backlog", position: 0 }],
+};
+const studio = {
+  id: STUDIO,
+  key: "STD",
+  name: "Studio",
+  statuses: [{ id: "studio-open", teamId: STUDIO, name: "Open", type: "backlog", position: 0 }],
 };
 const label = { id: LABEL, teamId: TEAM, name: "Research", color: "blue" };
 const issue = {
@@ -45,7 +52,9 @@ function server() {
   let labelsFailed = false;
   let issueReadable = true;
   const requests: URL[] = [];
-  const fetchImpl: typeof fetch = async (input) => {
+  const creates: string[] = [];
+  let completeCreate: (() => void) | undefined;
+  const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(String(input), "https://fixture.invalid");
     requests.push(url);
     const path = url.pathname;
@@ -56,8 +65,26 @@ function server() {
         : page("labels", labelExists ? [label] : []);
     if (path === `/api/issues/${ISSUE}`)
       return issueReadable ? Response.json({ issue }) : fail("This issue is unavailable.", 404);
-    if (path.endsWith("/teams")) return page("teams", teamExists ? [team] : []);
-    if (path.endsWith("/issues")) return page("issues", [issue]);
+    if (path.endsWith("/teams")) return page("teams", teamExists ? [team, studio] : [studio]);
+    if (path.endsWith("/issues")) {
+      if (init?.method === "POST") {
+        const payload = JSON.parse(String(init.body)) as Pick<
+          typeof issue,
+          "title" | "teamId" | "statusId"
+        >;
+        creates.push(payload.teamId);
+        return new Promise<Response>((resolve) => {
+          completeCreate = () =>
+            resolve(
+              Response.json(
+                { issue: { ...issue, ...payload, id: "created-issue", key: "DES-2" } },
+                { status: 201 },
+              ),
+            );
+        });
+      }
+      return page("issues", [issue]);
+    }
     if (path.endsWith("/comments")) return page("comments", []);
     if (path.endsWith("/sessions")) return page("sessions", []);
     if (path.endsWith("/links")) return page("links", []);
@@ -79,6 +106,11 @@ function server() {
   };
   return {
     fetchImpl,
+    creates,
+    releaseCreate: () => {
+      if (!completeCreate) throw new Error("Expected a pending create request.");
+      completeCreate();
+    },
     listReads: (project = FIRST) =>
       requests.filter(({ pathname }) => pathname === `/api/projects/${project}/issues`),
     removeTeam: () => {
@@ -222,4 +254,56 @@ it("clears both remembered filters when a successful project-team read no longer
   });
   expect(select("Team").value).toBe("");
   expect(board().queryByLabelText("Label", { exact: true })).toBeNull();
+});
+
+it.each([
+  { leave: true, change: true },
+  { leave: true, change: false },
+  { leave: false, change: true },
+])(
+  "does not overwrite filters when a pending create completes (left: $leave, changed: $change)",
+  async ({ leave, change }) => {
+    const f = server();
+    render(<App fetchImpl={f.fetchImpl} />);
+    await openBoard();
+    await pickFilters();
+    press("New issue");
+    fireEvent.change(board().getByLabelText("Issue title"), {
+      target: { value: "Pending new issue" },
+    });
+    press("Create issue");
+    expect(f.creates).toEqual([TEAM]);
+    if (leave) {
+      press("Project chat");
+      await openBoard();
+    }
+    await within(select("Team")).findByRole("option", { name: "Studio" });
+    if (change) fireEvent.change(select("Team"), { target: { value: STUDIO } });
+    else await board().findByRole("option", { name: "Research" });
+    const expectedTeam = change ? STUDIO : TEAM;
+    expect(select("Team").value).toBe(expectedTeam);
+    await act(async () => f.releaseCreate());
+    expect(select("Team").value).toBe(expectedTeam);
+    expect(f.listReads().at(-1)?.search).toBe(
+      change ? `?teamId=${STUDIO}` : `?teamId=${TEAM}&labelIds=${LABEL}`,
+    );
+    expect(f.creates).toEqual([TEAM]);
+  },
+);
+
+it("still clears the starting tag filter and shows the created row when nothing changed", async () => {
+  const f = server();
+  render(<App fetchImpl={f.fetchImpl} />);
+  await openBoard();
+  await pickFilters();
+  press("New issue");
+  fireEvent.change(board().getByLabelText("Issue title"), {
+    target: { value: "Pending new issue" },
+  });
+  press("Create issue");
+  await act(async () => f.releaseCreate());
+  expect(select("Team").value).toBe(TEAM);
+  expect(select("Label").value).toBe("");
+  expect(await board().findByRole("button", { name: "DES-2: Pending new issue" })).toBeTruthy();
+  expect(f.creates).toEqual([TEAM]);
 });
