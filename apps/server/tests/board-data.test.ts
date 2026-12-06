@@ -84,6 +84,32 @@ describe("board data", () => {
     expect(s.board.getTeam(team.id)).toEqual(team);
   });
 
+  it("includes the current team in ordinary issue updates and both teams in move changes", () => {
+    const s = fixture();
+    const issue = s.issue();
+    s.board.updateIssue(issue.id, { title: "Revised title" }, s.meta);
+    const ordinary = s.engine.log.list({ types: ["issue.updated"], issueId: issue.id });
+    expect(ordinary).toHaveLength(1);
+    expect(ordinary[0]?.line.payload).toEqual({
+      issueId: issue.id,
+      teamId: s.defaultTeam.id,
+      changes: { title: { from: issue.title, to: "Revised title" } },
+    });
+
+    const destination = s.anotherTeam();
+    s.board.updateIssue(issue.id, { teamId: destination.id }, s.meta);
+    const moved = s.engine.log.list({ types: ["issue.updated"], issueId: issue.id });
+    expect(moved).toHaveLength(2);
+    expect(moved.map(({ line }) => line.payload)).toContainEqual(
+      expect.objectContaining({
+        teamId: destination.id,
+        changes: expect.objectContaining({
+          teamId: { from: s.defaultTeam.id, to: destination.id },
+        }),
+      }),
+    );
+  });
+
   it.each(["backlog", "unstarted"])(
     "moves a non-default team's %s issue to its own started status when opening a Worker session",
     async (type) => {
