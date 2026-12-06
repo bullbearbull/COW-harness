@@ -218,6 +218,20 @@ function send(res: ServerResponse, status: number, body: unknown) {
   res.end(json);
 }
 
+/** Check only; the caller holds the same issue queue as command admission. */
+export async function requireCompatibilityCleanup(
+  workspaces: Pick<Workspaces, "compatibilityCleanupOwner">,
+  tracker: Pick<ProcessTracker, "requirePreparationTermination" | "requireStoppedWorkspaceGroups">,
+  issueId: string,
+  worktree: string,
+) {
+  const owner = await workspaces.compatibilityCleanupOwner(issueId);
+  if (owner !== null) {
+    await tracker.requirePreparationTermination(owner.sessionId, worktree, owner.generation);
+  }
+  await tracker.requireStoppedWorkspaceGroups(worktree);
+}
+
 export function createRunnerHandler({
   workspaces,
   tracker,
@@ -663,6 +677,8 @@ export function createRunnerHandler({
             await workspaces.requireBundleOwner(issueId, generation, session);
             if ((await tracker.terminationState(session, work, generation)) !== "gone")
               throw new RunnerError("conflict", "The preparation's commands may still be running.");
+          } else {
+            await requireCompatibilityCleanup(workspaces, tracker, issueId, work);
           }
           return { paths: await workspaces.discardChanges(issueId, data.generation !== undefined) };
         });
@@ -670,6 +686,8 @@ export function createRunnerHandler({
         const sha = requiredString(data.sha);
         return queue(issueId, async () => {
           await tracker.requireReconciledWorkspace(work);
+          validateSha(sha);
+          await requireCompatibilityCleanup(workspaces, tracker, issueId, work);
           await workspaces.resetBranch(issueId, sha);
           return {};
         });

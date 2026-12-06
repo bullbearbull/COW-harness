@@ -1141,6 +1141,26 @@ export class Workspaces {
     if (record.sessionId !== sessionId || record.prepareComplete !== true) throw staleGeneration();
   }
 
+  /** Do not turn a malformed, pending or stale generation into a legacy workspace. */
+  async compatibilityCleanupOwner(
+    issueId: string,
+  ): Promise<{ sessionId: string; generation: string } | null> {
+    await this.requireWorktree(issueId);
+    const stored = await this.readGeneration(issueId);
+    if (stored === undefined) return null;
+    const { record, source } = stored;
+    if (!(await this.matchesGenerationDirectory(issueId, stored))) throw staleGeneration();
+    if (record.sessionId === undefined && source === "legacy") return null;
+    if (
+      record.sessionId === undefined ||
+      record.prepareComplete !== true ||
+      (source === "state" && record.worktreeIdentity === undefined)
+    ) {
+      throw staleGeneration();
+    }
+    return { sessionId: record.sessionId, generation: record.generation };
+  }
+
   withBundleStorage<T>(use: (root: string, git: string) => Promise<T>): Promise<T> {
     return use(this.root, this.program);
   }
