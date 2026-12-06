@@ -179,8 +179,18 @@ export class ApiClient {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/lifecycle`, { action });
   }
 
-  postThreadMessage(threadId: string, text: string): Promise<MessageReceipt> {
-    return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, { text });
+  postThreadMessage(
+    threadId: string,
+    text: string,
+    idempotencyKey?: string,
+  ): Promise<MessageReceipt> {
+    return this.request(
+      `/api/threads/${encodeURIComponent(threadId)}/messages`,
+      { text },
+      undefined,
+      "POST",
+      idempotencyKey,
+    );
   }
 
   answerDecision(

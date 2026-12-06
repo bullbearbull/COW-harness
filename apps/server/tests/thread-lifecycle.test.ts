@@ -256,6 +256,53 @@ it("completes, hides and reopens without erasing history, and audits rejected wo
   }
 });
 
+it.each(["done", "hidden"] as const)(
+  "retains the keyed message rejection audit after a thread is %s",
+  async (status) => {
+    const f = await fixture();
+    try {
+      const { app, engine, ownerId, projectId, thread } = f;
+      const send = (key: string) =>
+        app.request(`/api/threads/${thread.id}/messages`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${principal}`,
+            "Content-Type": "application/json",
+            "Idempotency-Key": key,
+          },
+          body: JSON.stringify({ text: "A fixture thread message." }),
+        });
+
+      const original = await send("original-message");
+      expect(original.status).toBe(201);
+      const receipt = await original.json();
+      await engine.idle();
+      expect((await f.lifecycle("complete")).status).toBe(200);
+      if (status === "hidden") expect((await f.lifecycle("hide")).status).toBe(200);
+
+      const replay = await send("original-message");
+      expect(replay.status).toBe(201);
+      expect(await replay.json()).toEqual(receipt);
+      expect((await send("new-closed-message")).status).toBe(409);
+      expect(
+        engine.log.list({ projectId, types: ["thread.work_rejected"] }).map(({ line }) => ({
+          actor: line.actor,
+          thread: line.thread,
+          payload: line.payload,
+        })),
+      ).toEqual([
+        {
+          actor: { kind: "human", id: ownerId },
+          thread: thread.id,
+          payload: { operation: "message", status, reason: "thread_closed" },
+        },
+      ]);
+    } finally {
+      f.engine.close();
+    }
+  },
+);
+
 it("does not journal or dispatch a new wake to a completed thread", async () => {
   const f = await fixture();
   try {
