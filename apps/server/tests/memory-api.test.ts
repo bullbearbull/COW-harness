@@ -1,6 +1,8 @@
 import { AliasTable } from "@cow-harness/protocol";
+import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
+import { memory } from "../src/db/schema.js";
 import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
 import { ok, openThread, setup } from "./helpers.js";
 
@@ -33,6 +35,25 @@ function fixture() {
     threadId: null,
   } as const;
   return { ...f, app, get, path, meta, otherProject };
+}
+
+function seedMemoryRows(f: ReturnType<typeof fixture>, subjects: string[]) {
+  // Bulk seed old malformed names without generating irrelevant update events.
+  const db = f.engine.database.db;
+  f.engine.log.transaction(() => {
+    for (const subject of subjects) {
+      db.insert(memory)
+        .values({
+          id: f.engine.ids.next("mem"),
+          projectId: f.projectId,
+          subject,
+          content: "Synthetic page fixture.",
+          updatedBy: f.engine.system.id,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        })
+        .run();
+    }
+  });
 }
 
 afterEach(async () => {
@@ -138,6 +159,114 @@ it("fills keyset pages despite inaccessible subjects and reads bounded chunks", 
   }
   expect((await f.get(`${f.path()}?cursor=missing-subject`)).status).toBe(400);
   expect((await f.get(`${f.path()}?cursor=zz_legacy`)).status).toBe(400);
+});
+
+it("bounds sparse memory scans and continues without disclosing or losing hidden anchors", async () => {
+  const f = fixture();
+  const otherOwned = f.engine.createProject({
+    key: "SAME",
+    name: "Same owner",
+    ownerId: f.ownerId,
+  });
+  const visible = ["a-start", "z-one", "z-two", "z-three", "z-four", "z-five"].sort();
+  const withheld = Array.from(
+    { length: 2_100 },
+    (_, index) => `hidden_legacy_${String(index).padStart(4, "0")}`,
+  );
+  const db = f.engine.database.db;
+  seedMemoryRows(f, [...visible, ...withheld]);
+  const list = vi.spyOn(f.engine.board, "listMemorySubjects");
+  const findAnchor = vi.spyOn(f.engine.board, "memoryCursorSubject");
+  const makeAnchor = vi.spyOn(f.engine.board, "memoryCursorId");
+  const get = (cursor?: string, projectId = f.projectId) =>
+    f.get(
+      `${f.path(projectId)}?${new URLSearchParams({ limit: "3", ...(cursor === undefined ? {} : { cursor }) })}`,
+    );
+  const page = async (cursor?: string) => {
+    list.mockClear();
+    findAnchor.mockClear();
+    makeAnchor.mockClear();
+    const response = await get(cursor);
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { subjects: string[]; nextCursor: string | null };
+    const rows = list.mock.results.flatMap((outcome) =>
+      outcome.type === "return" ? outcome.value : [],
+    );
+    expect(
+      rows.length + findAnchor.mock.calls.length + makeAnchor.mock.calls.length,
+    ).toBeLessThanOrEqual(1_024);
+    expect(
+      list.mock.calls.every(
+        ([project, chunk]) =>
+          project === f.projectId && chunk?.limit !== undefined && chunk.limit <= 4,
+      ),
+    ).toBe(true);
+    return { ...result, anchor: makeAnchor.mock.calls.at(-1)?.[1], rowCount: rows.length };
+  };
+  const first = await page();
+  expect(first.subjects).toEqual(["a-start"]);
+  expect(first.rowCount).toBe(1_022);
+  const firstCursor = first.nextCursor;
+  const firstAnchor = first.anchor;
+  if (firstCursor === null || firstAnchor === undefined)
+    throw new Error("Expected a sparse cursor.");
+  expect(firstCursor).toMatch(/^m1\.[A-Za-z0-9_-]+$/u);
+  expect(firstCursor).not.toContain(firstAnchor);
+  const recreatedApi = createApi(f.engine, {
+    tokens: [{ token: fixtureOwnerToken, personId: f.ownerId }],
+  });
+  const resumed = await recreatedApi.request(
+    `${f.path()}?${new URLSearchParams({ limit: "3", cursor: firstCursor })}`,
+    { headers: { authorization: `Bearer ${fixtureOwnerToken}` } },
+  );
+  expect(resumed.status).toBe(200);
+  expect(await resumed.json()).toMatchObject({ subjects: [], nextCursor: expect.any(String) });
+  const second = await page(firstCursor);
+  expect(second.subjects).toEqual([]);
+  expect(second.rowCount).toBe(1_022);
+  const secondCursor = second.nextCursor;
+  if (secondCursor === null) throw new Error("Expected an empty page with a sparse cursor.");
+  expect(secondCursor).not.toBe(firstCursor);
+  const third = await page(secondCursor);
+  expect(third.nextCursor).toBe(third.subjects.at(-1));
+  if (third.nextCursor === null) throw new Error("Expected the existing plain cursor.");
+  const last = await page(third.nextCursor);
+  expect(last.nextCursor).toBeNull();
+  expect([...first.subjects, ...second.subjects, ...third.subjects, ...last.subjects]).toEqual(
+    visible,
+  );
+
+  const invalid = async (response: Response) => {
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+  };
+  const bitFlipped =
+    firstCursor.slice(0, 3) + (firstCursor[3] === "A" ? "B" : "A") + firstCursor.slice(4);
+  await invalid(await get("m1.invalid"));
+  await invalid(await get(bitFlipped));
+  await invalid(await get(firstAnchor));
+  await invalid(await get(firstCursor, otherOwned.id));
+  const anchorId = f.engine.board.memoryCursorId(f.projectId, firstAnchor);
+  if (anchorId === undefined) throw new Error("Expected a stored anchor.");
+  expect(firstCursor).not.toContain(anchorId);
+  db.delete(memory).where(eq(memory.id, anchorId)).run();
+  await invalid(await get(firstCursor));
+});
+
+it("uses a plain subject at a visible scan boundary and null when it is the last row", async () => {
+  const f = fixture();
+  const end = "visible-boundary";
+  const withheld = Array.from({ length: 1_020 }, (_, index) => `hidden_legacy_${index}`);
+  seedMemoryRows(f, [...withheld, end, "z-next"]);
+  expect(await (await f.get(f.path())).json()).toEqual({ subjects: [end], nextCursor: end });
+  expect(await (await f.get(`${f.path()}?cursor=${end}`)).json()).toEqual({
+    subjects: ["z-next"],
+    nextCursor: null,
+  });
+  const extraId = f.engine.board.memoryCursorId(f.projectId, "z-next");
+  if (extraId === undefined) throw new Error("Expected a row after the scan boundary.");
+  f.engine.database.db.delete(memory).where(eq(memory.id, extraId)).run();
+  expect(await (await f.get(f.path())).json()).toEqual({ subjects: [end], nextCursor: null });
 });
 
 it("paginates sorted memory subjects without overlap or unbounded response pages", async () => {

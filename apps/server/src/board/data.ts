@@ -1064,6 +1064,22 @@ export abstract class BoardData {
     );
   }
 
+  memoryCursorId(projectId: string, subject: string): string | undefined {
+    return this.dataDb
+      .select({ id: t.memory.id })
+      .from(t.memory)
+      .where(and(eq(t.memory.projectId, projectId), eq(t.memory.subject, subject)))
+      .get()?.id;
+  }
+
+  memoryCursorSubject(projectId: string, id: string): string | undefined {
+    return this.dataDb
+      .select({ subject: t.memory.subject })
+      .from(t.memory)
+      .where(and(eq(t.memory.projectId, projectId), eq(t.memory.id, id)))
+      .get()?.subject;
+  }
+
   listMemorySubjects(projectId: string, page?: { after?: string; limit: number }): string[] {
     const query = this.dataDb
       .select({ subject: t.memory.subject })
