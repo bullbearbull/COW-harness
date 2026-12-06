@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardPage, Cursor } from "./board";
 import { ApiError } from "./client";
 import { createRefreshQueue } from "./refresh";
@@ -56,6 +56,7 @@ interface PagingOptions {
   all?: boolean;
   seek?: string;
   restartOnInvalidCursor?: boolean;
+  appendOnMore?: boolean;
 }
 
 async function readPages<Row extends { id: string }, C extends Cursor>(
@@ -97,7 +98,7 @@ async function readPages<Row extends { id: string }, C extends Cursor>(
       if (cursors.has(cursor)) throw new Error("The server repeated a page cursor.");
       cursors.add(cursor);
     } while (pages < minimum || (seek !== undefined && !rows.has(seek)));
-    return { rows: [...rows.values()], nextCursor: cursor, pages };
+    return { rows: [...rows.values()], nextCursor: cursor, pages, cursors };
   }
 }
 
@@ -105,11 +106,51 @@ async function readPages<Row extends { id: string }, C extends Cursor>(
 export function useBoardPages<Row extends { id: string }, C extends Cursor>(
   loadPage: PageLoader<Row, C>,
   revision: number,
-  { all = false, seek, restartOnInvalidCursor = false }: PagingOptions = {},
+  { all = false, seek, restartOnInvalidCursor = false, appendOnMore = false }: PagingOptions = {},
 ) {
   const minimum = useRef(1);
+  const currentRevision = useRef(revision);
+  useLayoutEffect(() => {
+    currentRevision.current = revision;
+  }, [revision]);
+  const append = useRef<
+    | {
+        loader: PageLoader<Row, C>;
+        revision: number;
+        rows: Row[];
+        pages: number;
+        cursors: Set<C>;
+        cursor: C;
+      }
+    | undefined
+  >(undefined);
   const load = useCallback(
     async (signal: AbortSignal) => {
+      const loadedRevision = currentRevision.current;
+      const pending = append.current;
+      if (pending?.loader === loadPage && pending.revision === loadedRevision) {
+        try {
+          const next = await loadPage(pending.cursor, signal);
+          signal.throwIfAborted();
+          const cursors = new Set(pending.cursors);
+          if (next.nextCursor !== null) {
+            if (cursors.has(next.nextCursor)) throw new Error("The server repeated a page cursor.");
+            cursors.add(next.nextCursor);
+          }
+          const rows = new Map(pending.rows.map((row) => [row.id, row]));
+          for (const row of next.rows) rows.set(row.id, row);
+          return {
+            rows: [...rows.values()],
+            nextCursor: next.nextCursor,
+            pages: pending.pages + 1,
+            cursors,
+            loadedRevision,
+          };
+        } finally {
+          if (append.current === pending) append.current = undefined;
+        }
+      }
+      append.current = undefined;
       const page = await readPages(
         loadPage,
         signal,
@@ -120,7 +161,7 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
       signal.throwIfAborted();
       // Seeking a comment can also expand the visible window before the user presses Load more.
       minimum.current = Math.max(minimum.current, page.pages);
-      return page;
+      return { ...page, loadedRevision };
     },
     [all, loadPage, seek, restartOnInvalidCursor],
   );
@@ -129,6 +170,18 @@ export function useBoardPages<Row extends { id: string }, C extends Cursor>(
     ...read,
     more() {
       if (read.loading || !read.data || read.data.nextCursor === null) return;
+      if (appendOnMore) {
+        // A pending revision refresh must still start from the first page.
+        if (append.current || read.data.loadedRevision !== currentRevision.current) return;
+        append.current = {
+          loader: loadPage,
+          revision: read.data.loadedRevision,
+          rows: read.data.rows,
+          pages: read.data.pages,
+          cursors: read.data.cursors,
+          cursor: read.data.nextCursor,
+        };
+      }
       minimum.current = Math.max(minimum.current, read.data.pages + 1);
       read.reload();
     },

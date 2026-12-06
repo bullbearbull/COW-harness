@@ -9,7 +9,7 @@ export function MemoryView({ api, revision }: { api: BoardClient; revision: numb
     (cursor: string | undefined, signal: AbortSignal) => api.listMemory(cursor, signal),
     [api],
   );
-  const subjects = useBoardPages(load, revision);
+  const subjects = useBoardPages(load, revision, { appendOnMore: true });
   return (
     <section aria-label="Project memory">
       <h2>Project memory</h2>
