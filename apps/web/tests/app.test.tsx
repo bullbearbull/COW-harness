@@ -1001,6 +1001,96 @@ it("retries a lost thread delivery with the same key and clears the draft only f
   expect(keys).toEqual([keys[0], keys[0], keys[0]]);
 });
 
+it.each([false, true])("recovers the thread submission after 403 (edited: %s)", async (edited) => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const path = `${THREAD_PATH}/messages`;
+  const stored = new Map<string, { messageId: string }>();
+  const draft = "Keep this delivery.";
+  const requestKey = () =>
+    new Headers(server.fetchImpl.mock.lastCall?.[1]?.headers).get("Idempotency-Key");
+  const storeOrReplay = () => {
+    const key = requestKey();
+    if (key === null) throw new Error("Missing thread submission key.");
+    const saved = stored.get(key) ?? { messageId: eventId(8 + stored.size) };
+    stored.set(key, saved);
+    return saved;
+  };
+  server.reply(path, async () => {
+    storeOrReplay();
+    throw new TypeError("Response was lost after storage.");
+  });
+  server.reply(path, async () => new Response(null, { status: 403 }));
+  server.reply(path, async () => Response.json(storeOrReplay(), { status: 201 }));
+
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  await user.type(screen.getByLabelText("Thread message"), draft);
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await user.click(await screen.findByRole("button", { name: "Send again" }));
+  expect(await screen.findByText("You no longer have access to this thread.")).toBeTruthy();
+  expect(screen.queryByLabelText("Thread message")).toBeNull();
+  expect(screen.queryByText(thread.goal)).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "Refresh thread" }));
+  const recovered = await screen.findByLabelText<HTMLTextAreaElement>("Thread message");
+  expect(recovered.value).toBe(draft);
+  if (edited) await user.type(recovered, " Changed.");
+  await user.click(screen.getByRole("button", { name: edited ? "Send" : "Send again" }));
+  await waitFor(() => expect(recovered.value).toBe(""));
+
+  const sent = server.fetchImpl.mock.calls.filter(([target]) => target === path);
+  const keys = sent.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+  expect(sent.map(([, init]) => JSON.parse(String(init?.body)).text)).toEqual([
+    draft,
+    draft,
+    edited ? `${draft} Changed.` : draft,
+  ]);
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(keys[1]).toBe(keys[0]);
+  if (edited) {
+    expect(keys[2]).not.toBe(keys[0]);
+    expect(stored.size).toBe(2);
+  } else {
+    expect(keys[2]).toBe(keys[0]);
+    expect(stored.size).toBe(1);
+  }
+});
+
+it("drops an unconfirmed thread submission on disconnect and a new connection", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const path = `${THREAD_PATH}/messages`;
+  const draft = "Key scoped to the connection.";
+  server.reply(path, async () => {
+    throw new TypeError("Response was lost.");
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  await user.type(screen.getByLabelText("Thread message"), draft);
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText(/Delivery could not be confirmed/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  await user.type(screen.getByLabelText("API token"), "second-fixture-connection");
+  await user.type(screen.getByLabelText("Project ID"), connection.projectId);
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+
+  const reconnected = await selectThread();
+  const input = screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+  expect(input.value).toBe("");
+  await reconnected.type(input, draft);
+  await reconnected.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(input.value).toBe(""));
+  const headers = server.fetchImpl.mock.calls
+    .filter(([target]) => target === path)
+    .map(([, init]) => new Headers(init?.headers));
+  expect(headers).toHaveLength(2);
+  expect(headers[0]?.get("Authorization")).toBe(`Bearer ${connection.token}`);
+  expect(headers[1]?.get("Authorization")).toBe("Bearer second-fixture-connection");
+  expect(headers[0]?.get("Idempotency-Key")).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(headers[1]?.get("Idempotency-Key")).not.toBe(headers[0]?.get("Idempotency-Key"));
+});
+
 it.each([401, 403])(
   "hides stored detail and the draft after a thread read returns %s",
   async (status) => {

@@ -1,12 +1,16 @@
 import { type FormEvent, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 
+type SubmissionAttempt = { text: string; key: string; unconfirmed: boolean };
+export type MessageSubmissionRef = { current: SubmissionAttempt | undefined };
+
 interface Props {
   label: string;
   onSend: (text: string, submissionKey: string) => Promise<unknown>;
   useSubmissionKey?: boolean;
   disabled?: boolean;
   allowUnconfirmedRetry?: boolean;
+  submissionRef?: MessageSubmissionRef | undefined;
 }
 
 export function errorMessage(error: unknown): string {
@@ -19,13 +23,16 @@ export function MessageForm({
   useSubmissionKey = false,
   disabled = false,
   allowUnconfirmedRetry = false,
+  submissionRef,
 }: Props) {
-  const [text, setText] = useState("");
+  const restored = submissionRef?.current?.unconfirmed ? submissionRef.current : undefined;
+  const [text, setText] = useState(() => restored?.text ?? "");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(() => restored !== undefined);
   const active = useRef(false);
-  const attempt = useRef<{ text: string; key: string } | undefined>(undefined);
+  const localAttempt = useRef<SubmissionAttempt | undefined>(undefined);
+  const attempt = submissionRef ?? localAttempt;
 
   const retryAvailable = allowUnconfirmedRetry && useSubmissionKey && outcomeUnknown;
 
@@ -40,12 +47,14 @@ export function MessageForm({
     active.current = true;
     setSending(true);
     setError("");
+    let submitted: SubmissionAttempt | undefined;
     try {
       if (useSubmissionKey && attempt.current?.text !== text) {
-        attempt.current = { text, key: globalThis.crypto.randomUUID() };
+        attempt.current = { text, key: globalThis.crypto.randomUUID(), unconfirmed: false };
       }
-      await onSend(text, attempt.current?.key ?? "");
-      attempt.current = undefined;
+      submitted = attempt.current;
+      await onSend(text, submitted?.key ?? "");
+      if (attempt.current === submitted) attempt.current = undefined;
       setOutcomeUnknown(false);
       setText((current) => (current === text ? "" : current));
     } catch (failure) {
@@ -54,11 +63,18 @@ export function MessageForm({
         failure.status >= 400 &&
         failure.status < 500 &&
         failure.status !== 408;
-      if (rejected) {
-        attempt.current = undefined;
+      const deniedAfterUnconfirmed =
+        submissionRef !== undefined &&
+        submitted?.unconfirmed === true &&
+        failure instanceof ApiError &&
+        (failure.status === 401 || failure.status === 403);
+      if (rejected && !deniedAfterUnconfirmed) {
+        if (attempt.current === submitted) attempt.current = undefined;
         setOutcomeUnknown(false);
         setError(errorMessage(failure));
       } else {
+        if (attempt.current === submitted && submitted !== undefined)
+          attempt.current = { ...submitted, unconfirmed: true };
         setOutcomeUnknown(true);
       }
     } finally {

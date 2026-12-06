@@ -20,7 +20,7 @@ import { BoardView, useBoardViewState } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
 import { DocumentsView } from "./components/DocumentsView";
 import { MemoryView } from "./components/MemoryView";
-import { errorMessage } from "./components/MessageForm";
+import { errorMessage, type MessageSubmissionRef } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
 import {
@@ -491,6 +491,9 @@ function ThreadPanel({
   streamRevision: number;
   chatDisabled: boolean;
 }) {
+  // This panel is keyed by thread inside the keyed connection workspace.
+  // Losing read access unmounts only the form, so its uncertain receipt survives.
+  const submissionRef = useRef<MessageSubmissionRef["current"]>(undefined);
   const [timeline, setTimeline] = useState<ThreadTimeline | null>(null);
   const [pinnedDetail, setPinnedDetail] = useState<ThreadDetail | null>(null);
   const detail = pinnedDetail ?? timeline?.detail ?? null;
@@ -664,6 +667,7 @@ function ThreadPanel({
       {detail ? (
         <ThreadView
           api={api}
+          submissionRef={submissionRef}
           detail={detail}
           stale={error !== ""}
           chatDisabled={chatDisabled}
