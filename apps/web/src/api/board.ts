@@ -242,6 +242,20 @@ export class BoardClient extends ApiClient {
     return result.issue;
   }
 
+  async editIssue(
+    id: string,
+    input: Pick<BoardIssue, "title" | "description">,
+    signal?: AbortSignal,
+  ) {
+    const { issue } = await this.request<BoardIssueResponse>(
+      issuePath(id),
+      { title: input.title, description: input.description },
+      signal,
+      "PATCH",
+    );
+    return issue;
+  }
+
   async setIssueStatus(id: string, statusId: string, signal?: AbortSignal) {
     const { issue } = await this.request<BoardIssueResponse>(
       `${issuePath(id)}/status`,
