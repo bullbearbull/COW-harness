@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { Engine } from "../src/engine.js";
 import { FakeRepo, scriptedModel, testRole } from "./helpers.js";
 
@@ -199,19 +199,31 @@ it("seeds explore across real native restarts without replacing existing role se
 it.each(["", "   "])(
   "reports the required Coordinator model for a blank setting %j",
   async (value) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts"], {
-      cwd: new URL("../", import.meta.url),
-      stdio: ["ignore", "ignore", "pipe"],
-      env: { ...process.env, COW_COORDINATOR_MODEL: value },
+    // This guard runs during entrypoint evaluation, before starting the server.
+    // Check it in the already-running test worker rather than cold-starting tsx.
+    const exited = new Error("Fixture process exit");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw exited;
     });
-    let stderr = "";
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const [exitCode] = await once(child, "close");
-    expect(exitCode).toBe(1);
-    expect(stderr.trim()).toBe("COW_COORDINATOR_MODEL is required and must not be blank");
+    vi.stubEnv("COW_COORDINATOR_MODEL", value);
+    // Keep this test offline even if a regression bypasses the early guard.
+    vi.stubEnv("COW_MODELS", "");
+    vi.stubEnv("COW_DATABASE", ":memory:");
+    try {
+      // Re-evaluate only the entrypoint for each case, not the whole module graph.
+      const entry =
+        value === "" ? "../src/main.ts?blank-coordinator" : "../src/main.ts?whitespace-coordinator";
+      await expect(vi.importActual(entry)).rejects.toBe(exited);
+      expect(exit.mock.calls).toEqual([[1]]);
+      expect(stderr.mock.calls).toEqual([
+        ["COW_COORDINATOR_MODEL is required and must not be blank"],
+      ]);
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+      vi.unstubAllEnvs();
+    }
   },
 );
 
