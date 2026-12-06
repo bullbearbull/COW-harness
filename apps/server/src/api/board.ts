@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow, SessionRow } from "../board.js";
 import type { Engine } from "../engine.js";
+import type { StoredEvent } from "../events/log.js";
 import { refreshablePullLinkIds } from "../repositories/pull-refresh.js";
 import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
@@ -114,18 +115,11 @@ function postKey(c: Context<ApiEnv>) {
   return key === undefined ? undefined : parse(PostKey, key);
 }
 
-function workerSelectionReason(engine: Engine, issue: IssueRow, session: SessionRow) {
-  if (session.trigger !== "worker_call") return undefined;
-  // session.created points at the opening tool call even when dispatch is queued.
-  const [created] = engine.log.list({
-    projectId: issue.projectId,
-    issueId: issue.id,
-    sessionId: session.id,
-    types: ["session.created"],
-    latest: 1,
-  });
-  if (!created?.line.causedBy || created.line.trust !== "relay") return undefined;
-  const call = engine.log.get(created.line.causedBy);
+function workerSelectionReason(
+  issue: IssueRow,
+  created: StoredEvent,
+  call: StoredEvent | undefined,
+) {
   if (
     !call ||
     call.seq >= created.seq ||
@@ -149,6 +143,26 @@ function workerSelectionReason(engine: Engine, issue: IssueRow, session: Session
   )
     return undefined;
   return maskValue(input.reason);
+}
+
+function workerSelectionReasons(engine: Engine, issue: IssueRow, sessions: readonly SessionRow[]) {
+  const ids = sessions.filter(({ trigger }) => trigger === "worker_call").map(({ id }) => id);
+  // Select newest first even if its provenance fails. Never fall back to an older reason.
+  const creations = engine.log.latestSessionCreations(issue.projectId, issue.id, ids);
+  const causes = new Set<string>();
+  for (const { line } of creations) {
+    if (line.causedBy && line.trust === "relay") causes.add(line.causedBy);
+  }
+  const calls = engine.log.getToolCalls(issue.projectId, [...causes]);
+  const reasons = new Map<string, string>();
+  for (const created of creations) {
+    const { line } = created;
+    const { sessionId } = line.payload;
+    if (typeof sessionId !== "string" || !line.causedBy || line.trust !== "relay") continue;
+    const reason = workerSelectionReason(issue, created, calls.get(line.causedBy));
+    if (reason !== undefined) reasons.set(sessionId, reason);
+  }
+  return reasons;
 }
 
 function issueView(issue: IssueRow, projectKey: string) {
@@ -530,9 +544,10 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       issue,
       sessions.map(({ id }) => id),
     );
+    const reasons = workerSelectionReasons(engine, issue, sessions);
     return c.json({
       sessions: sessions.map((session) => {
-        const selectionReason = workerSelectionReason(engine, issue, session);
+        const selectionReason = reasons.get(session.id);
         return {
           ...board.sessionView(session),
           ...(blocked.has(session.id) ? { noticeBlocked: "agent_chain_limit" as const } : {}),

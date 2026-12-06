@@ -240,6 +240,42 @@ export class EventLog {
     return row === undefined ? undefined : toStored(row);
   }
 
+  /** Fetch the same newest creation per session as the single-session read, in one scan. */
+  latestSessionCreations(projectId: string, issueId: string, sessionIds: string[]): StoredEvent[] {
+    if (sessionIds.length === 0) return [];
+    const sessionId = sql<string>`json_extract(${event.payload}, '$.sessionId')`;
+    const latest = this.#database.db
+      .select({ seq: sql<number>`max(${event.seq})` })
+      .from(event)
+      .where(
+        and(
+          eq(event.projectId, projectId),
+          eq(event.type, "session.created"),
+          sql`json_extract(${event.payload}, '$.issueId') = ${issueId}`,
+          inArray(sessionId, sessionIds),
+        ),
+      )
+      .groupBy(sessionId);
+    return this.#database.db
+      .select()
+      .from(event)
+      .where(inArray(event.seq, latest))
+      .all()
+      .map(toStored);
+  }
+
+  getToolCalls(projectId: string, ids: string[]): Map<string, StoredEvent> {
+    if (ids.length === 0) return new Map();
+    const rows = this.#database.db
+      .select()
+      .from(event)
+      .where(
+        and(inArray(event.id, ids), eq(event.projectId, projectId), eq(event.type, "tool.call")),
+      )
+      .all();
+    return new Map(rows.map((row) => [row.id, toStored(row)]));
+  }
+
   /** The immutable authoring snapshot used only for recovering its own dispatch. */
   authoredPost(
     projectId: string,

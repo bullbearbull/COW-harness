@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ok, openThread, setup, testRole } from "./helpers.js";
 
@@ -100,6 +100,107 @@ it("returns the masked opening tool reason for immediate and later-started calls
     const mentioned = await read(issue.id);
     expect(mentioned.sessions).toHaveLength(1);
     expect(mentioned.sessions[0]).not.toHaveProperty("selectionReason");
+  } finally {
+    engine.close();
+  }
+});
+
+it("uses the same number of selection-reason reads on large and small pages", async () => {
+  const f = setup();
+  const { engine, ownerId, projectId } = f;
+  const { board, log } = engine;
+  try {
+    const seeded = await openThread(f);
+    const threadId = seeded.thread.id;
+    const worker = engine.addWorker(testRole("search"));
+    const actor = { kind: "orchestrator" as const, id: seeded.thread.orchestratorId };
+    const issue = board.createIssue(
+      { projectId, threadId, title: "One page of fixture sessions" },
+      { actor: { kind: "human", id: ownerId }, trust: "principal", threadId },
+    );
+    const rows = Array.from({ length: 12 }, (_, idx) => {
+      const call = log.append({
+        projectId,
+        threadId,
+        actor,
+        trust: "relay",
+        type: "tool.call",
+        payload: {
+          callId: `fixture-call-${idx}`,
+          tool: "worker_call",
+          input: { issueId: issue.id, reason: `Fixture ${idx}` },
+        },
+      });
+      const { id } = board.createSession(
+        {
+          issueId: issue.id,
+          workerId: worker.id,
+          roleId: "search",
+          model: "fixture-model",
+          effort: null,
+          trigger: "worker_call",
+          directiveCommentId: null,
+          writes: false,
+          branch: null,
+          state: "complete",
+        },
+        { actor, trust: "relay", threadId, causedBy: call.id },
+      );
+      return { id, cause: call.id, reason: `Fixture ${idx}` };
+    });
+
+    const invalid = rows.at(-1);
+    if (!invalid) throw new Error("Missing fixture session.");
+    // The latest creation is invalid even though an older event has a valid reason.
+    log.append({
+      projectId,
+      threadId,
+      actor,
+      trust: "principal",
+      type: "session.created",
+      causedBy: invalid.cause,
+      payload: { issueId: issue.id, sessionId: invalid.id },
+    });
+
+    const token = randomUUID();
+    const api = createApi(engine, { tokens: [{ token, personId: ownerId }] });
+    const prepare = vi.spyOn(engine.database.sqlite, "prepare");
+    try {
+      const read = async (limit: number, cursor?: string) => {
+        prepare.mockClear();
+        const params = new URLSearchParams({ limit: String(limit) });
+        if (cursor) params.set("cursor", cursor);
+        const response = await api.request(`/api/issues/${issue.id}/sessions?${params}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(response.status).toBe(200);
+        const data: {
+          sessions: { id: string; selectionReason?: string }[];
+          nextCursor: string | null;
+        } = await response.json();
+        return {
+          ...data,
+          eventReads: prepare.mock.calls.filter(([sql]) => /from "event"/i.test(sql)).length,
+        };
+      };
+      // Include a valid cause in both pages so each exercises both reads.
+      const small = await read(2);
+      const large = await read(12);
+      expect(small.sessions).toHaveLength(2);
+      expect(large.sessions).toHaveLength(12);
+      expect(small.eventReads).toBe(3); // Existing notice query and two selection-reason queries.
+      expect(large.eventReads).toBe(small.eventReads);
+      expect(small.nextCursor).not.toBeNull();
+      const next = await read(12, small.nextCursor ?? undefined);
+      expect([...small.sessions, ...next.sessions]).toEqual(large.sessions);
+      for (const row of rows) {
+        const match = large.sessions.find(({ id }) => id === row.id);
+        if (row.id === invalid.id) expect(match).not.toHaveProperty("selectionReason");
+        else expect(match?.selectionReason).toBe(row.reason);
+      }
+    } finally {
+      prepare.mockRestore();
+    }
   } finally {
     engine.close();
   }
