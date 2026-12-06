@@ -522,6 +522,42 @@ describe("revision-pinned diff line comments", () => {
     }
   });
 
+  it("re-masks marked receipt labels using the same current rule as the event log", async () => {
+    const s = await lineFixture();
+    const initial = "FixtureRegisteredNameBeforeRotation";
+    const rotated = "FixtureRemainingNameAfterRotation";
+    const originalPath = `notes/${initial}/${rotated}.txt`;
+    const key = "fixture-path-receipt-newly-masked";
+    try {
+      vi.stubEnv("COW_MCP_READ_TOKEN", initial);
+      s.diff.mockResolvedValue({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, path: originalPath }],
+        truncated: false,
+      });
+      const created = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(created.status).toBe(201);
+      const { comment } = await created.json();
+      expect(comment.path).toBe(`/<SECRET>/notes/<SECRET>/${rotated}.txt`);
+
+      vi.stubEnv("COW_MCP_READ_TOKEN", rotated);
+      const replay = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(replay.status).toBe(201);
+      const { comment: refreshed } = await replay.json();
+      const safePath = "/<SECRET>/notes/<SECRET>/<SECRET>.txt";
+      expect(refreshed).toEqual({ ...comment, path: safePath });
+      expect(s.diff).toHaveBeenCalledTimes(1);
+      expect(s.engine.log.get(comment.id)?.line.payload.path).toBe(safePath);
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [refreshed],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await s.engine.close();
+    }
+  });
+
   it("masks a sensitive comment path in physical storage, REST and the event stream", async () => {
     const s = await lineFixture();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;

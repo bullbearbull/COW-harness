@@ -14,7 +14,6 @@ import {
   listDiffComments,
   maskDiffCommentPath,
   requireMergeDecision,
-  UNATTACHED_PATH_PREFIX,
 } from "../merge-line-comments.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
@@ -95,9 +94,9 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
       if (!matches)
         throw new ToolFailure("conflict", "This idempotency key was used for a different comment.");
       const comment = DiffLineComment.parse(saved.result);
-      if (comment.path.startsWith(UNATTACHED_PATH_PREFIX)) return comment;
-      // A historical receipt could already have a masked result without the
-      // display-only marker. Its matching input only tells us if it changed.
+      // Apply the same current path masking as the event log, including labels
+      // behind the display-only marker. A legacy receipt may lack the marker.
+      // A matching legacy input only tells us whether it was already masked.
       return {
         ...comment,
         path: maskDiffCommentPath(comment.path, legacy && comment.path !== input.path),
