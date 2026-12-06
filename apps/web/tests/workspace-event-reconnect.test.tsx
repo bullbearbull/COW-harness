@@ -223,3 +223,92 @@ it("remembers new cursor-free frames across resets without refreshing duplicate 
     controller.abort();
   }
 });
+
+it.each(["automatic", "manual"] as const)(
+  "protects a replay snapshot across %s cursor resume, then replaces it for a new recovery",
+  async (mode) => {
+    const f = fixture();
+    const controller = new AbortController();
+    const onEvent = vi.fn();
+    const onReplayStart = vi.fn();
+    const onReplayDuplicate = vi.fn();
+    const onRecoverableClose = vi.fn<(reopen: () => void) => void>();
+    const numberedEvent = (n: number) => ({
+      ...chatEvent(1, "Fixture"),
+      id: `evt_01JF3Q2A4B5C6D7E8F9G0H${String(n).padStart(4, "0")}`,
+    });
+    const first = numberedEvent(1);
+    const second = numberedEvent(2);
+    const last = numberedEvent(5_001);
+    const invalidCursor = () =>
+      Response.json({ error: { code: "invalid_input" } }, { status: 400 });
+    try {
+      openEventStream({
+        connection,
+        signal: controller.signal,
+        fetchImpl: f.fetchImpl,
+        onEvent,
+        onReplayStart,
+        onReplayDuplicate,
+        onRecoverableClose,
+      });
+      await advance(0);
+      f.emit(...Array.from({ length: 5_001 }, (_, i) => numberedEvent(i + 1)));
+      await advance(0);
+      expect(onEvent).toHaveBeenCalledTimes(5_001);
+      onEvent.mockClear();
+
+      f.enqueue(invalidCursor());
+      f.close();
+      await advance(1000);
+      f.emit(first);
+      await advance(0);
+      // The old, already evicted row is re-applied, evicting second from the live window.
+      expect(onEvent.mock.calls).toEqual([[first]]);
+      expect(onReplayStart).toHaveBeenCalledOnce();
+
+      if (mode === "manual") f.enqueue(new Response(null, { status: 409 }));
+      f.close();
+      await advance(1000);
+      if (mode === "manual") {
+        expect(onRecoverableClose).toHaveBeenCalledOnce();
+        onRecoverableClose.mock.calls[0]?.[0]();
+        await advance(0);
+      } else {
+        expect(onRecoverableClose).not.toHaveBeenCalled();
+      }
+      expect(f.cursors).toEqual(
+        mode === "manual"
+          ? [null, last.id, null, first.id, first.id]
+          : [null, last.id, null, first.id],
+      );
+      f.emit(second);
+      await advance(0);
+      expect(onReplayStart).toHaveBeenCalledOnce();
+      expect(onEvent.mock.calls).toEqual([[first]]);
+      expect(onReplayDuplicate.mock.calls).toEqual([[second]]);
+
+      // A separate lost-cursor recovery takes a fresh snapshot of the live window,
+      // which no longer contains second; the old snapshot must not be merged into it.
+      if (mode === "manual") f.enqueue(invalidCursor());
+      else f.enqueue(new Response(null, { status: 409 }));
+      f.close();
+      await advance(1000);
+      if (mode === "automatic") {
+        expect(onRecoverableClose).toHaveBeenCalledOnce();
+        f.enqueue(invalidCursor());
+        onRecoverableClose.mock.calls[0]?.[0]();
+        await advance(0);
+      }
+      expect(onReplayStart).toHaveBeenCalledTimes(2);
+      expect(f.cursors.at(-1)).toBeNull();
+      f.emit(second);
+      await advance(0);
+      expect(onEvent.mock.calls).toEqual([[first], [second]]);
+      expect(onReplayDuplicate.mock.calls).toEqual([[second]]);
+      expect(f.writes).toEqual([]);
+    } finally {
+      controller.abort();
+    }
+  },
+);
