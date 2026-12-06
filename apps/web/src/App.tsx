@@ -16,7 +16,7 @@ import { createRefreshQueue } from "./api/refresh";
 import type { SetupStatus } from "./api/setup";
 import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
-import { BoardView } from "./components/BoardView";
+import { BoardView, useBoardViewState } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
 import { DocumentsView } from "./components/DocumentsView";
 import { MemoryView } from "./components/MemoryView";
@@ -122,6 +122,7 @@ function Workspace({
   const hiddenFilter = useRef(false);
   const refreshThreads = useRef<(() => void) | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const boardView = useBoardViewState(api);
   const [showModels, setShowModels] = useState(
     () => window.location.hash === MODEL_SETTINGS_FRAGMENT,
   );
@@ -395,6 +396,7 @@ function Workspace({
           ) : selected === "board" ? (
             <BoardView
               api={api}
+              viewState={boardView}
               setupReady={setup?.nextStep === null}
               onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
