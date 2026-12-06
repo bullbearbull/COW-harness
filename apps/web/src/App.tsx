@@ -105,7 +105,11 @@ function Workspace({
   api: BoardClient;
   initialSetup: SetupStatus | null;
 }) {
-  const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
+  const [status, setStatus] = useState<{
+    state: StreamStatus;
+    detail?: string;
+    reconnect?: () => void;
+  }>({
     state: "connecting",
   });
   const documentsApi = useMemo(
@@ -193,6 +197,7 @@ function Workspace({
         }
         opened = true;
       },
+      onRecoverableClose: (reconnect) => setStatus((closed) => ({ ...closed, reconnect })),
       onReplayStart: () => {
         replayStarted = true;
         acceptTurn = recentTurnIds();
@@ -281,6 +286,11 @@ function Workspace({
           Event stream: {status.state}
           {status.detail ? ` (${status.detail})` : null}
         </p>
+        {status.state === "closed" && status.reconnect && (
+          <button type="button" onClick={status.reconnect}>
+            다시 연결
+          </button>
+        )}
         <button type="button" onClick={onDisconnect}>
           Disconnect
         </button>

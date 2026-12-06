@@ -13,6 +13,8 @@ interface EventStreamOptions {
   /** Feed the rebuild across lost-cursor recovery and its later resumptions. */
   onReplayDuplicate?: (line: EventLogLine) => void;
   onStatus?: (status: StreamStatus, detail?: string) => void;
+  /** A manually retryable terminal status; the action keeps the resume cursor and applied IDs. */
+  onRecoverableClose?: (reconnect: () => void) => void;
   since?: string;
   fetchImpl?: typeof fetch;
   retryDelaysMs?: number[];
@@ -27,10 +29,26 @@ export function openEventStream(options: EventStreamOptions): void {
   let lastId = options.since;
   let attempt = 0;
   let didResetCursor = false;
+  let attemptedCursorReset = false;
   let openingWithoutCursor = false;
   // Remember the most recent successful applications across reconnects. Older IDs
   // may be applied again if a cursor-free replay reaches beyond this window.
   const appliedIds = new Set<string>();
+
+  function close(detail: string, recoverable: boolean) {
+    onStatus?.("closed", detail);
+    if (!recoverable) return;
+    let consumed = false;
+    options.onRecoverableClose?.(() => {
+      if (consumed || signal.aborted) return;
+      consumed = true;
+      attempt = 0;
+      // A new user-initiated attempt may recover a newly invalid cursor. If a
+      // cursor-free opening already failed, continue that recovery instead.
+      attemptedCursorReset = openingWithoutCursor;
+      void connect();
+    });
+  }
 
   async function connect() {
     if (signal.aborted) return;
@@ -38,7 +56,7 @@ export function openEventStream(options: EventStreamOptions): void {
     try {
       url = apiUrl(connection, `${projectPath(connection)}/events`);
     } catch {
-      onStatus?.("closed", "Invalid API address.");
+      close("Invalid API address.", false);
       return;
     }
     onStatus?.("connecting");
@@ -56,13 +74,14 @@ export function openEventStream(options: EventStreamOptions): void {
         });
         if (signal.aborted) return;
         const status = response.status;
-        if (status === 400 && headers.has("Last-Event-ID") && !didResetCursor) {
+        if (status === 400 && headers.has("Last-Event-ID") && !attemptedCursorReset) {
           const body = (await response.json().catch(() => null)) as {
             error?: { code?: string };
           } | null;
           if (signal.aborted) return;
           // This route uses invalid_input only when the supplied resume point is not usable.
           if (body?.error?.code === "invalid_input") {
+            attemptedCursorReset = true;
             didResetCursor = true;
             openingWithoutCursor = true;
             lastId = undefined;
@@ -70,12 +89,13 @@ export function openEventStream(options: EventStreamOptions): void {
             continue;
           }
         }
+        const canReconnect = status !== 401 && status !== 403 && status !== 404;
         if (openingWithoutCursor && (!response.ok || response.body === null)) {
-          onStatus?.("closed", `Event stream unavailable (${status}).`);
+          close(`Event stream unavailable (${status}).`, canReconnect);
           return;
         }
         if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
-          onStatus?.("closed", `Event stream unavailable (${status}).`);
+          close(`Event stream unavailable (${status}).`, canReconnect);
           return;
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
@@ -145,7 +165,7 @@ export function openEventStream(options: EventStreamOptions): void {
       }
       if (signal.aborted) return;
       if (openingWithoutCursor) {
-        onStatus?.("closed", "Event stream unavailable.");
+        close("Event stream unavailable.", true);
         return;
       }
       if (retryDetail === undefined) onStatus?.("retrying");
