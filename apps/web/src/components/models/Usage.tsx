@@ -6,10 +6,17 @@ function cost(value: number | null): string {
     : `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumSignificantDigits: 10 })}`;
 }
 
-export function Usage({ models }: { models: ReadonlyMap<string, ModelUsage> }) {
+export function Usage({
+  models,
+  partial = false,
+}: {
+  models: ReadonlyMap<string, ModelUsage>;
+  partial?: boolean;
+}) {
   return (
     <section aria-labelledby="usage-title">
       <h2 id="usage-title">Usage</h2>
+      {partial && <p role="status">Partial usage totals. Reload the page to recount.</p>}
       <p>
         Only events received since connecting are counted. Token and cost totals include reported
         values only.
