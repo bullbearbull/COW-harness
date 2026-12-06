@@ -138,9 +138,11 @@ const baseline: BoardIssue = {
 function issueFixture() {
   let issue = baseline;
   let reads = 0;
+  let failRead = false;
   const writes: Array<{
     signal: AbortSignal | null | undefined;
     resolveBody: (value: object) => void;
+    payload: unknown;
   }> = [];
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input), window.location.origin).pathname;
@@ -163,12 +165,18 @@ function issueFixture() {
       const hold = deferred<object>();
       const response = new Response(null, { status: 200 });
       vi.spyOn(response, "json").mockReturnValue(hold.promise);
-      writes.push({ signal: init.signal, resolveBody: hold.resolve });
+      writes.push({
+        signal: init.signal,
+        resolveBody: hold.resolve,
+        payload: JSON.parse(String(init.body)),
+      });
       return response;
     }
     if (url === path) {
       reads++;
-      return Response.json({ issue });
+      return failRead
+        ? Response.json({ error: { message: "Fixture reread failed" } }, { status: 503 })
+        : Response.json({ issue });
     }
     if (url === `${path}/preserved-refs`) return Response.json({ refs: [] });
     const key = url.split("/").at(-1);
@@ -180,6 +188,9 @@ function issueFixture() {
   return {
     writes,
     reads: () => reads,
+    failRead: () => {
+      failRead = true;
+    },
     changeRemotely: (fields: Partial<BoardIssue>) => {
       issue = { ...issue, ...fields };
     },
@@ -286,3 +297,58 @@ it.each(["status", "edit"] as const)(
     expect(f.reads()).toBe(2);
   },
 );
+
+it.each([
+  { stored: "Draft title", next: "Original title", afterward: { title: "Original title" } },
+  { stored: "Original title", next: "Draft title", afterward: { title: "Draft title" } },
+  { stored: "Draft title", next: "Draft title", afterward: null },
+])(
+  "compares the retained draft to the successful timeout reread ($stored → $next)",
+  async ({ stored, next, afterward }) => {
+    const f = issueFixture();
+    f.mount();
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+    const description = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Description" });
+    const save = screen.getByRole("button", { name: "Save changes" });
+    fireEvent.change(title, { target: { value: "Draft title" } });
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([{ title: "Draft title" }]);
+    f.changeRemotely({ title: stored });
+    await advance(30_000);
+    expect(f.reads()).toBe(2);
+    expect(f.writes).toHaveLength(1);
+    expect(title.value).toBe("Draft title");
+    expect(description.value).toBe("Original body");
+    expect(screen.getByRole("heading", { name: `APP-1: ${stored}` })).toBeTruthy();
+    fireEvent.change(title, { target: { value: next } });
+    fireEvent.click(save);
+    if (afterward === null) {
+      expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+      expect(f.writes).toHaveLength(1);
+    } else {
+      expect(f.writes.map(({ payload }) => payload)).toEqual([{ title: "Draft title" }, afterward]);
+    }
+  },
+);
+
+it("keeps the prior comparison baseline when the timeout reread fails", async () => {
+  const f = issueFixture();
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+  fireEvent.change(title, { target: { value: "Draft title" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  f.changeRemotely({ title: "Draft title" });
+  f.failRead();
+  await advance(30_000);
+  expect(screen.getByText(/Fixture reread failed/)).toBeTruthy();
+  expect(title.value).toBe("Draft title");
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(f.writes.map(({ payload }) => payload)).toEqual([
+    { title: "Draft title" },
+    { title: "Draft title" },
+  ]);
+});

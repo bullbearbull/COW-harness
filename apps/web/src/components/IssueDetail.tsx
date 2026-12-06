@@ -1,5 +1,5 @@
 import { ErrorCode } from "@cow-harness/protocol";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   BoardClient,
   BoardCommentWriteResponse,
@@ -50,6 +50,11 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   const generation = useRef(0);
   const [confirmed, setConfirmed] = useState<IssueSnapshot>();
   const latestRead = useRef<IssueSnapshot | undefined>(undefined);
+  const editRefreshAt = useRef<number | undefined>(undefined);
+  const [editRefresh, setEditRefresh] = useState<{
+    requested: number;
+    issue: BoardIssue;
+  }>();
   const writeInFlight = useRef(false);
   const [writing, setWriting] = useState(false);
   const [accessLostAt, setAccessLostAt] = useState<number>();
@@ -68,9 +73,19 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
       const started = generation.current;
       try {
         const snapshot = { issue: await api.getIssue(id, signal), generation: started };
-        if (!signal.aborted) latestRead.current = snapshot;
+        if (!signal.aborted) {
+          latestRead.current = snapshot;
+          const requested = editRefreshAt.current;
+          if (requested !== undefined && started >= requested) {
+            editRefreshAt.current = undefined;
+            setEditRefresh({ requested, issue: snapshot.issue });
+          }
+        }
         return snapshot;
       } catch (error) {
+        const requested = editRefreshAt.current;
+        if (!signal.aborted && requested !== undefined && started >= requested)
+          editRefreshAt.current = undefined;
         // A refusal of the read itself fences writes but must not trigger another read.
         if (!signal.aborted && accessRejected(error)) setAccessLostAt(++generation.current);
         throw error;
@@ -95,6 +110,13 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
     reloadedAfterLoss.current = refreshAfterLoss;
     reloadIssue();
   }, [refreshAfterLoss, reloadIssue]);
+  const refreshEditBaseline = () => {
+    // Let an already pending GET finish, but only use a post-timeout read as the baseline.
+    const requested = ++generation.current;
+    editRefreshAt.current = requested;
+    reloadIssue();
+    return requested;
+  };
   const beginWrite = () => {
     if (writeDisabled || writeInFlight.current) return false;
     writeInFlight.current = true;
@@ -140,7 +162,13 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             revision={revisionFor("teams")}
             {...controls}
           />
-          <IssueDescription api={api} issue={issue} {...controls} />
+          <IssueDescription
+            api={api}
+            issue={issue}
+            refreshEditBaseline={refreshEditBaseline}
+            editRefresh={editRefresh}
+            {...controls}
+          />
           <IssueComments
             api={api}
             revision={revisionFor(`comments:${id}`)}
@@ -196,17 +224,31 @@ function IssueDescription({
   beginWrite,
   endWrite,
   onChanged,
-  onUnconfirmed,
+  refreshEditBaseline,
+  editRefresh,
   onAccessLost,
 }: {
   api: BoardClient;
   issue: BoardIssue;
+  refreshEditBaseline: () => number;
+  editRefresh: { requested: number; issue: BoardIssue } | undefined;
 } & IssueWriteControls) {
-  const [draft, setDraft] = useState<IssueEditFields & { initial: IssueEditFields }>();
+  const [draft, setDraft] = useState<
+    IssueEditFields & { initial: IssueEditFields; refreshAt?: number }
+  >();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const inFlight = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => inFlight.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (editRefresh === undefined) return;
+    const { title, description } = editRefresh.issue;
+    setDraft((current) => {
+      if (current?.refreshAt !== editRefresh.requested) return current;
+      const { refreshAt: _consumed, ...values } = current;
+      return { ...values, initial: { title, description } };
+    });
+  }, [editRefresh]);
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -246,7 +288,8 @@ function IssueDescription({
       if (controller.signal.aborted) return;
       if (failure instanceof WriteDeadlineError) {
         setError(UNCONFIRMED_WRITE);
-        onUnconfirmed();
+        const refreshAt = refreshEditBaseline();
+        setDraft((current) => (current ? { ...current, refreshAt } : current));
       } else {
         setError(errorMessage(failure));
         if (accessRejected(failure)) onAccessLost();
