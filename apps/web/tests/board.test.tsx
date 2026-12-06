@@ -1363,7 +1363,9 @@ describe("focused board queries and comment submission", () => {
     await user.type(screen.getByLabelText("Issue comment"), "Added after the visible pages.");
     await user.click(screen.getByRole("button", { name: "Send" }));
     const saved = await screen.findByText("Added after the visible pages.");
-    expect(saved.closest("li")).toBe(document.activeElement);
+    const savedRow = saved.closest("li");
+    expect(savedRow).not.toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(savedRow));
     expect(screen.getByText("Saved comment.")).toBeTruthy();
     expect(screen.getByText("A third comment.")).toBeTruthy();
     const cursor = new URLSearchParams({ cursor: server.commentCursor("comment-final") });
