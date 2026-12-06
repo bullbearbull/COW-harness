@@ -1549,30 +1549,38 @@ describe("board posts and Worker mentions", () => {
     try {
       expect(() => setup({ databasePath: db })).toThrow("already open by another COW Engine");
       closeFixture(one.engine);
+      // A real competing process takes the same OS-backed SQLite reservation.
+      // It needs neither a TypeScript loader nor the app's data schema to hold
+      // the sidecar. The Engine under test must reject while it owns the lease
+      // and reopen the existing board after the OS releases it on exit.
       const child = spawn(
         process.execPath,
         [
-          "--import",
-          "tsx",
-          "--input-type=module",
           "-e",
-          `import { openDatabase } from "./src/db/open.ts";
-        const handle = openDatabase(process.argv[1], { engineLease: true });
-        console.log("fixture lease held", handle.sqlite.open);
-        setInterval(() => {}, 1000);`,
-          db,
+          `const Database = require("better-sqlite3");
+          const lease = new Database(process.argv[1], { timeout: 0, fileMustExist: true });
+          lease.exec("BEGIN IMMEDIATE");
+          process.on("message", () => {});
+          process.send("fixture lease held");`,
+          `${db}.engine-lock.sqlite`,
         ],
-        { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+        { cwd: process.cwd(), stdio: ["ignore", "ignore", "pipe", "ipc"] },
       );
       const exited = once(child, "exit");
+      let stderr = "";
+      child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
       try {
-        const ready = await Promise.race([
-          once(child.stdout, "data").then(([data]) => String(data)),
-          exited.then(() => {
-            throw new Error("Fixture lease process exited before readiness.");
+        const [ready] = await Promise.race([
+          once(child, "message"),
+          exited.then(([code, signal]) => {
+            throw new Error(
+              `Fixture lease process exited before readiness (${code ?? signal}): ${stderr}`,
+            );
           }),
         ]);
-        expect(ready).toContain("fixture lease held true");
+        expect(ready).toBe("fixture lease held");
         expect(() => setup({ databasePath: db })).toThrow("already open by another COW Engine");
       } finally {
         child.kill("SIGKILL");

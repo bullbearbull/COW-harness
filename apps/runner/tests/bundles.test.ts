@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, type FSWatcher, watch } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -710,23 +710,30 @@ it("cancels an unsuccessful download body once it exceeds the binary response li
 });
 
 it("releases both export slots after two clients stop reading their responses", async () => {
-  const { ws, issueId, branch, repo, first } = await makeFixture();
-  const origin = path.resolve(repo, "../../../origin");
-  // This ordinary binary file results in a response too large to buffer in a
-  // loopback socket whose client has paused reading.
-  const bytes = randomBytes(8 * 1024 * 1024);
-  await writeFile(path.join(origin, "fixture.bin"), bytes);
-  git(origin, "add", "fixture.bin");
-  git(origin, "commit", "-m", "Add binary export fixture");
-  const head = git(origin, "rev-parse", "HEAD");
-  git(origin, "push", "--quiet", repo, "HEAD:refs/heads/main");
-
+  const { ws, issueId, branch, first, second: head } = await makeFixture();
   const token = "fixture-bundle-token";
   const sessionId = "ses_export";
   const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: head });
   const input = { issueId, sessionId, generation, branch, base: first, head };
   const deadlines = new Set<() => void>();
-  const server = createServer(
+  const server = createServer();
+  const held: Promise<boolean>[] = [];
+  // Use real loopback clients and Runner responses, but hold the body at the
+  // test HTTP boundary rather than depending on the kernel's socket capacity.
+  server.on("request", (req, res) => {
+    if (req.url !== EXPORT_BUNDLE || req.headers["x-fixture-hold-export"] !== "1") return;
+    held.push(
+      new Promise((resolve) => {
+        res.once("close", () => resolve(res.statusCode === 200 && !res.writableFinished));
+      }),
+    );
+    vi.spyOn(res, "end").mockImplementation(() => {
+      res.flushHeaders();
+      return res;
+    });
+  });
+  server.on(
+    "request",
     createRunnerHandler({
       workspaces: ws,
       tracker: coveredBundleTracker(),
@@ -738,16 +745,9 @@ it("releases both export slots after two clients stop reading their responses", 
         };
       },
     }),
-  ).listen(0, "127.0.0.1");
+  );
+  server.listen(0, "127.0.0.1");
   const pausedRequests: ClientRequest[] = [];
-  let abortedExports = 0;
-  server.on("request", (req, res) => {
-    if (req.url === EXPORT_BUNDLE) {
-      res.once("close", () => {
-        if (res.statusCode === 200 && !res.writableFinished) abortedExports++;
-      });
-    }
-  });
   try {
     await once(server, "listening");
     const address = server.address();
@@ -763,6 +763,7 @@ it("releases both export slots after two clients stop reading their responses", 
             headers: {
               authorization: `Bearer ${token}`,
               "content-type": "application/json",
+              "x-fixture-hold-export": "1",
             },
           },
           (res) => {
@@ -775,13 +776,19 @@ it("releases both export slots after two clients stop reading their responses", 
         req.on("error", reject);
         req.end(JSON.stringify(input));
       });
-    expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
-    await expect(client.exportBundle(input)).rejects.toMatchObject({ error: { code: "limit" } });
-    expect(deadlines.size).toBe(2);
-    for (const expire of deadlines) expire();
-    await vi.waitFor(() => expect(abortedExports).toBe(2));
-    const bundle = await client.exportBundle(input);
-    expect(bundle.length).toBeGreaterThanOrEqual(bytes.length);
+    for (const pair of [1, 2]) {
+      expect(await Promise.all([pauseDownload(), pauseDownload()])).toEqual([200, 200]);
+      expect(deadlines.size).toBe(2);
+      expect(held).toHaveLength(2);
+      if (pair === 1) {
+        await expect(client.exportBundle(input)).rejects.toMatchObject({
+          error: { code: "limit" },
+        });
+      }
+      for (const expire of [...deadlines]) expire();
+      await expect(Promise.all(held.splice(0))).resolves.toEqual([true, true]);
+      expect(deadlines.size).toBe(0);
+    }
   } finally {
     for (const req of pausedRequests) req.destroy();
     await new Promise<void>((resolve) => {
