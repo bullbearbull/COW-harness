@@ -453,7 +453,11 @@ describe("minimal web client", () => {
     });
     expect(within(region).getByRole("heading", { name: older.request.question })).toBeTruthy();
     expect(screen.getAllByRole("heading", { name: visible.request.question })).toHaveLength(1);
-    expect(screen.queryByRole("heading", { name: unrelated.request.question })).toBeNull();
+    expect(
+      within(screen.getByRole("region", { name: "Earlier open decisions" })).getByRole("heading", {
+        name: unrelated.request.question,
+      }),
+    ).toBeTruthy();
     await user.click(within(region).getByRole("button", { name: "Review merge" }));
     const historyButton = screen.getByRole("button", { name: "이전 메시지 보기" });
     expect((historyButton as HTMLButtonElement).disabled).toBe(false);

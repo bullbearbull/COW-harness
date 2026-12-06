@@ -59,6 +59,13 @@ export function ThreadView({
   const requestIds = new Set(
     messages.filter((message) => message.kind === "decision.request").map(({ id }) => id),
   );
+  const visibleDecisionIds = new Set(Array.from(requestIds, (id) => cards.get(id)?.id));
+  const earlierOpenDecisions = decisions.filter(
+    (decision) =>
+      decision.status === "open" &&
+      decision.request.action?.type !== "pr.merge" &&
+      !visibleDecisionIds.has(decision.id),
+  );
   const earlierMergeDecisions = decisions.filter(
     (decision) =>
       decision.request.action?.type === "pr.merge" &&
@@ -86,6 +93,22 @@ export function ThreadView({
               </li>
             ))}
           </ul>
+        </section>
+      )}
+      {earlierOpenDecisions.length > 0 && (
+        <section aria-label="Earlier open decisions">
+          <h3>Earlier open decisions</h3>
+          {earlierOpenDecisions.map((decision) => (
+            <WorkspaceDecisionCard
+              key={decision.id}
+              api={api}
+              decision={decision}
+              threadId={thread.id}
+              revision={revision}
+              stale={stale}
+              onAccepted={reload}
+            />
+          ))}
         </section>
       )}
       {earlierMergeDecisions.length > 0 && (
