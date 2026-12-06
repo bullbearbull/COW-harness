@@ -687,10 +687,21 @@ const relationDirections = {
   duplicate: ["Duplicate of", "Duplicated by"],
 } satisfies Record<BoardRelationType, [string, string]>;
 
-function IssueRelationTarget({ api, id, revision }: IssueProps) {
+function IssueRelationTarget({
+  api,
+  id,
+  revision,
+  onLabel,
+}: IssueProps & { onLabel: (id: string, label: string | undefined) => void }) {
   const load = useCallback((signal: AbortSignal) => api.getIssue(id, signal), [api, id]);
   const related = useBoardRead(load, revision);
-  return !related.error && related.data ? `${related.data.key}: ${related.data.title}` : id;
+  const label =
+    !related.error && related.data ? `${related.data.key}: ${related.data.title}` : undefined;
+  useEffect(() => {
+    onLabel(id, label);
+  }, [id, label, onLabel]);
+  useEffect(() => () => onLabel(id, undefined), [id, onLabel]);
+  return null;
 }
 
 function IssueRelations({
@@ -717,7 +728,25 @@ function IssueRelations({
     (cursor: string | undefined, signal: AbortSignal) => api.listIssueRelations(id, cursor, signal),
     [api, id],
   );
-  const relations = useBoardPages(load, revisionFor(`relations:${id}`), { all: true });
+  const relations = useBoardPages(load, revisionFor(`relations:${id}`), {
+    all: true,
+    restartOnInvalidCursor: true,
+  });
+  const [labels, setLabels] = useState(() => new Map<string, string>());
+  const onLabel = useCallback((targetId: string, label: string | undefined) => {
+    setLabels((previous) => {
+      if (previous.get(targetId) === label) return previous;
+      const next = new Map(previous);
+      if (label === undefined) next.delete(targetId);
+      else next.set(targetId, label);
+      return next;
+    });
+  }, []);
+  const targetIds = new Set(
+    relations.data?.rows.map((relation) =>
+      relation.issueId === id ? relation.relatedId : relation.issueId,
+    ),
+  );
 
   async function findIssue(key: string, signal: AbortSignal) {
     const visited = new Set<Cursor>();
@@ -818,6 +847,15 @@ function IssueRelations({
   return (
     <section aria-label="Relations">
       <h3>Relations</h3>
+      {Array.from(targetIds, (targetId) => (
+        <IssueRelationTarget
+          key={targetId}
+          api={api}
+          id={targetId}
+          revision={revisionFor(`issue:${targetId}`)}
+          onLabel={onLabel}
+        />
+      ))}
       {relations.error !== undefined ? (
         <div>
           <p role="status">{relations.error}</p>
@@ -839,11 +877,7 @@ function IssueRelations({
               return (
                 <li key={relation.id}>
                   <strong>{relationDirections[relation.type][outgoing ? 0 : 1]}</strong>{" "}
-                  <IssueRelationTarget
-                    api={api}
-                    id={other}
-                    revision={revisionFor(`issue:${other}`)}
-                  />{" "}
+                  {labels.get(other) ?? other}{" "}
                   <button
                     type="button"
                     disabled={disabled || relations.loading || relations.error !== undefined}
