@@ -1309,32 +1309,53 @@ it("keeps an Earlier merge card mounted when past history is parsed before recor
 });
 
 it("caps passively accumulated overlapping messages and uses the new oldest cursor to recover evicted rows", async () => {
+  vi.useFakeTimers();
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
-  const server = fakeServer();
-  const pagePath = `${THREAD_PATH}?cursor=${rollingThreadNote(101).id}`;
+  const server = fakeServer("open", true);
+  const olderPath = (first: number) => `${THREAD_PATH}?cursor=${rollingThreadNote(first).id}`;
+  const firstOlderPath = olderPath(101);
   server.reply(THREAD_PATH, async () => rollingThreadPage(101, 200));
-  server.reply(pagePath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
-  render(<App fetchImpl={server.fetchImpl} />);
-  const user = await selectThread();
-  const label = "이전 메시지 보기";
-  await user.click(screen.getByRole("button", { name: label }));
-  await screen.findByText("Rolling note 1");
-  expect(visibleRollingNotes()).toHaveLength(200);
+  server.reply(firstOlderPath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
 
-  for (const [i, last] of [250, 300, 350, 400].entries()) {
-    server.reply(THREAD_PATH, async () => rollingThreadPage(last - 99, last));
-    await act(async () => server.note(3 + i, "More notes landed."));
-    await screen.findByText(`Rolling note ${last}`);
-    expect(visibleRollingNotes()).toHaveLength(Math.min(last, 300));
-  }
-  expect(visibleRollingNotes()).toEqual(
-    rollingThreadNotes(101, 400).map((_item, i) => `Rolling note ${101 + i}`),
+  const { container } = render(<App fetchImpl={server.fetchImpl} />);
+  const visibleNotes = () =>
+    Array.from(container.querySelectorAll("ol.messages > li > p"), (row) => row.textContent);
+  const expectedNotes = (first: number, last: number) =>
+    Array.from({ length: last - first + 1 }, (_, i) => `Rolling note ${first + i}`);
+  const olderButton = () => screen.getByText("이전 메시지 보기", { selector: "button" });
+  await act(async () => {});
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Review notes (working)" })),
   );
-  server.reply(pagePath, async () => Response.json({ messages: rollingThreadNotes(1, 100) }));
-  await user.click(screen.getByRole("button", { name: label }));
-  await screen.findByText("Rolling note 1");
-  expect(count(server, pagePath)).toBe(2);
-  expect(visibleRollingNotes()).toHaveLength(400);
+  expect(visibleNotes()).toEqual(expectedNotes(101, 200));
+  await act(async () => fireEvent.click(olderButton()));
+  expect(visibleNotes()).toEqual(expectedNotes(1, 200));
+  expect(screen.queryByText("이전 메시지 보기", { selector: "button" })).toBeNull();
+
+  // Each full rolling head overlaps by exactly one row. Two head advances
+  // cross the real 300-row limit without four timer waits and intermediate renders.
+  for (const [event, first, last] of [
+    [3, 1, 299],
+    [4, 99, 398],
+  ] as const) {
+    server.reply(THREAD_PATH, async () => rollingThreadPage(last - 99, last));
+    await act(async () => server.afterStreamEvents(() => server.note(event, "More notes landed.")));
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+    expect(visibleNotes()).toEqual(expectedNotes(first, last));
+  }
+  expect(count(server, THREAD_PATH)).toBe(3);
+
+  // The new oldest row is distinct from the first history cursor and the
+  // latest server head's cursor. Recover precisely the evicted rows from it.
+  const recoveryPath = olderPath(99);
+  server.reply(recoveryPath, async () => Response.json({ messages: rollingThreadNotes(1, 98) }));
+  await act(async () => fireEvent.click(olderButton()));
+  expect(
+    server.fetchImpl.mock.calls
+      .map(([path]) => String(path))
+      .filter((path) => path.startsWith(`${THREAD_PATH}?cursor=`)),
+  ).toEqual([firstOlderPath, recoveryPath]);
+  expect(visibleNotes()).toEqual(expectedNotes(1, 398));
 });
 
 it("reads the server-recorded outcome on return after navigation aborted the local recording", async () => {
