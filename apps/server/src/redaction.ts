@@ -181,12 +181,16 @@ function stripUrlMetadata(
     const foldedHost = host.toLowerCase();
     const hostRanges: Range[] = [];
     if (host !== "") {
+      const values = new Set<string>();
       for (const { start, end } of [
         ...scanSecrets(input),
         ...exactRanges(input, undefined, mask),
       ]) {
-        const value = input.slice(start, end).toLowerCase();
-        if (value === "") continue;
+        if (start < end) values.add(input.slice(start, end).toLowerCase());
+      }
+      // Both detectors and repeated labels may name the same folded value.
+      // Search it once: duplicated offsets would be merged by maskRanges anyway.
+      for (const value of values) {
         for (
           let offset = foldedHost.indexOf(value);
           offset !== -1;
