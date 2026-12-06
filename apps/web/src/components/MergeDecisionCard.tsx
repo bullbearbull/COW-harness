@@ -43,7 +43,7 @@ export function WorkspaceDecisionCard(props: Props) {
       decision={decision}
       stale={stale}
       attemptScope={api}
-      onChoose={(index, key) => api.answerDecision(decision.id, index, key)}
+      onChoose={(index, key, signal) => api.answerDecision(decision.id, index, key, signal)}
       onAccepted={onAccepted}
     />
   );

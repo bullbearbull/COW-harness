@@ -187,11 +187,12 @@ export class ApiClient {
     decisionId: string,
     chosen: number,
     idempotencyKey?: string,
+    signal?: AbortSignal,
   ): Promise<MessageReceipt> {
     return this.request(
       `/api/decisions/${encodeURIComponent(decisionId)}/answer`,
       { chosen },
-      undefined,
+      signal,
       "POST",
       idempotencyKey,
     );

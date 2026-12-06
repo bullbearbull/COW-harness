@@ -10,6 +10,7 @@ import type {
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages, useBoardRead } from "../api/board-read";
 import { ApiError } from "../api/client";
+import { WriteDeadlineError, withWriteDeadline } from "../api/write-deadline";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { errorMessage, MessageForm } from "./MessageForm";
@@ -30,6 +31,8 @@ interface IssueDetailProps {
   commentId?: string | undefined;
 }
 
+const UNCONFIRMED_WRITE = "저장을 확인하지 못했어요. 다시 읽은 뒤 확인해 주세요.";
+
 type IssueEditFields = Pick<BoardIssue, "title" | "description">;
 type IssueReceiptFields = Partial<Pick<BoardIssue, "title" | "description" | "statusId">>;
 type IssueSnapshot = { issue: BoardIssue; generation: number };
@@ -39,6 +42,7 @@ interface IssueWriteControls {
   beginWrite: () => boolean;
   endWrite: () => void;
   onChanged: (fields: IssueReceiptFields) => void;
+  onUnconfirmed: () => void;
   onAccessLost: () => void;
 }
 
@@ -117,6 +121,7 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
     beginWrite,
     endWrite,
     onChanged: confirmIssue,
+    onUnconfirmed: reloadIssue,
     onAccessLost,
   };
 
@@ -191,6 +196,7 @@ function IssueDescription({
   beginWrite,
   endWrite,
   onChanged,
+  onUnconfirmed,
   onAccessLost,
 }: {
   api: BoardClient;
@@ -221,7 +227,9 @@ function IssueDescription({
     setSaving(true);
     setError(undefined);
     try {
-      const changed = await api.editIssue(issue.id, fields, controller.signal);
+      const changed = await withWriteDeadline(controller.signal, (signal) =>
+        api.editIssue(issue.id, fields, signal),
+      );
       if (controller.signal.aborted) return;
       if (
         changed?.id !== issue.id ||
@@ -236,8 +244,13 @@ function IssueDescription({
       setDraft(undefined);
     } catch (failure) {
       if (controller.signal.aborted) return;
-      setError(errorMessage(failure));
-      if (accessRejected(failure)) onAccessLost();
+      if (failure instanceof WriteDeadlineError) {
+        setError(UNCONFIRMED_WRITE);
+        onUnconfirmed();
+      } else {
+        setError(errorMessage(failure));
+        if (accessRejected(failure)) onAccessLost();
+      }
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;
       if (!controller.signal.aborted) {
@@ -309,6 +322,7 @@ function IssueStatus({
   beginWrite,
   endWrite,
   onChanged,
+  onUnconfirmed,
   onAccessLost,
 }: {
   api: BoardClient;
@@ -346,7 +360,9 @@ function IssueStatus({
     setPendingStatus(statusId);
     setError(undefined);
     try {
-      const changed = await api.setIssueStatus(issue.id, statusId, controller.signal);
+      const changed = await withWriteDeadline(controller.signal, (signal) =>
+        api.setIssueStatus(issue.id, statusId, signal),
+      );
       if (!controller.signal.aborted) {
         if (changed?.id !== issue.id || typeof changed.statusId !== "string")
           throw new Error("Missing issue status receipt.");
@@ -354,8 +370,13 @@ function IssueStatus({
       }
     } catch (failure) {
       if (!controller.signal.aborted) {
-        setError("Issue status could not be changed.");
-        if (accessRejected(failure)) onAccessLost();
+        if (failure instanceof WriteDeadlineError) {
+          setError(UNCONFIRMED_WRITE);
+          onUnconfirmed();
+        } else {
+          setError("Issue status could not be changed.");
+          if (accessRejected(failure)) onAccessLost();
+        }
       }
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;
