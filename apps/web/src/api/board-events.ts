@@ -5,7 +5,7 @@ export type BoardScope =
   | "teams"
   | "inbox"
   | `issues:${string}`
-  | `${"issue" | "labels" | "comments" | "links" | "sessions" | "activities" | "sessionUsage" | "decisions"}:${string}`;
+  | `${"issue" | "labels" | "comments" | "relations" | "links" | "sessions" | "activities" | "sessionUsage" | "decisions"}:${string}`;
 
 export type BoardRevision = (scope: BoardScope) => number;
 
@@ -20,6 +20,7 @@ function scoped(
     | "issue"
     | "labels"
     | "comments"
+    | "relations"
     | "links"
     | "sessions"
     | "activities"
@@ -62,6 +63,14 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
     case "issue.labels_set":
       // This event carries only the new labels. A removed label may affect any cached filter.
       return ["issues", ...scoped("issue", issue)];
+    case "issue.relation_added":
+    case "issue.relation_removed":
+      return [
+        ...new Set([
+          ...scoped("relations", issue),
+          ...scoped("relations", field(payload, "relatedId")),
+        ]),
+      ];
     case "issue.team_created":
     case "issue.team_statuses_updated":
       return ["teams"];
