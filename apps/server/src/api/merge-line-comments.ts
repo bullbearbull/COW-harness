@@ -14,6 +14,7 @@ import {
   listDiffComments,
   maskDiffCommentPath,
   requireMergeDecision,
+  UNATTACHED_PATH_PREFIX,
 } from "../merge-line-comments.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
@@ -87,13 +88,20 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
       const saved =
         key === undefined ? undefined : engine.board.findIdempotent(personId, receiptScope, key);
       if (saved === undefined) return undefined;
-      const matches = /^[a-f0-9]{64}$/.test(saved.inputHash)
+      const legacy = /^[a-f0-9]{64}$/.test(saved.inputHash);
+      const matches = legacy
         ? saved.inputHash === createHash("sha256").update(canonical).digest("hex")
         : saved.inputHash === hash;
       if (!matches)
         throw new ToolFailure("conflict", "This idempotency key was used for a different comment.");
       const comment = DiffLineComment.parse(saved.result);
-      return { ...comment, path: maskDiffCommentPath(input.path) };
+      if (comment.path.startsWith(UNATTACHED_PATH_PREFIX)) return comment;
+      // A historical receipt could already have a masked result without the
+      // display-only marker. Its matching input only tells us if it changed.
+      return {
+        ...comment,
+        path: maskDiffCommentPath(comment.path, legacy && comment.path !== input.path),
+      };
     };
     c.header("Cache-Control", "no-store");
     // Same authored comment remains recoverable even if the host head moved.

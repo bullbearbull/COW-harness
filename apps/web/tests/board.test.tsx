@@ -2038,6 +2038,26 @@ describe("merge review from an issue", () => {
     expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
   });
 
+  it("shows one revision notice when only an unattached saved comment is available", async () => {
+    const server = fakeBoardServer();
+    server.configureMergeDecision();
+    server.externalLineComment("A display-only saved note.", "/<SECRET>/notes/<SECRET>.txt");
+    server.markReviewUnavailable();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    await user.click(await screen.findByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    const unattached = await within(panel).findByRole("region", {
+      name: "Comments not attached to a line",
+    });
+    expect(within(unattached).getByText("A display-only saved note.")).toBeTruthy();
+    expect(within(panel).getAllByText("The current review revision is unavailable.")).toHaveLength(
+      1,
+    );
+    expect(within(panel).queryByRole("region", { name: "Saved diff comments" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
+  });
+
   it("shows expandable pinned evidence while redacting keys and tokens", async () => {
     const { user, panel } = await openReview(fakeBoardServer());
     expect(within(panel).getByText(baseHead)).toBeTruthy();

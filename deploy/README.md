@@ -270,7 +270,9 @@ such as a new issue's title and description or an unsaved message or edit,
 because those drafts live only in the open tab. An older server may ignore
 the `Idempotency-Key` header, so retrying from a stale tab can duplicate a
 chat message, a decision answer, or a board write. Check the existing result
-before retrying.
+before retrying. If a code-only rollback retains the upgraded database, an older
+server may return 409 for a review comment retry with a newer `h1:` receipt,
+even when that comment is already saved.
 
 During a code-only rollback, an older server may not recognize Worker result
 or question wakes for the Orchestrator (`session.worker_completed`,

@@ -199,6 +199,9 @@ export function ReviewDiff({
         ) : (
           revisionMismatch && <p role="status">The current review revision is unavailable.</p>
         ))}
+      {live === undefined && anchorable.length === 0 && comments.length > 0 && (
+        <p>The current review revision is unavailable.</p>
+      )}
       {live === undefined && anchorable.length > 0 && (
         <section aria-label="Saved diff comments">
           <h5>Saved diff comments</h5>

@@ -494,6 +494,34 @@ describe("revision-pinned diff line comments", () => {
     }
   });
 
+  it("replays the original display-only comment after the masking credential rotates", async () => {
+    const s = await lineFixture();
+    const token = "FixtureHostMarkerAlphaForRotation";
+    const originalPath = `notes/${token}.txt`;
+    const key = "fixture-rotated-path-receipt";
+    try {
+      vi.stubEnv("COW_MCP_READ_TOKEN", token);
+      s.diff.mockResolvedValue({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, path: originalPath }],
+        truncated: false,
+      });
+      const response = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(response.status).toBe(201);
+      const saved = await response.json();
+      expect(saved).toMatchObject({ comment: { path: "/<SECRET>/notes/<SECRET>.txt" } });
+      vi.stubEnv("COW_MCP_READ_TOKEN", "FixtureHostMarkerBravoForRotation");
+      const replay = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(replay.status).toBe(201);
+      expect(await replay.json()).toEqual(saved);
+      expect(s.diff).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+      await s.engine.close();
+    }
+  });
+
   it("masks a sensitive comment path in physical storage, REST and the event stream", async () => {
     const s = await lineFixture();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
