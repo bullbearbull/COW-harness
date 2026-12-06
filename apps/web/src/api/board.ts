@@ -75,6 +75,7 @@ export interface BoardComment {
 export interface BoardCommentWriteResponse {
   comment: BoardComment;
   mentionDispatches?: readonly {
+    role?: string;
     status: "started" | "prompted" | "pending" | "denied" | "failed" | "unknown";
     error?: { code: string };
   }[];

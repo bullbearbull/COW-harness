@@ -33,7 +33,14 @@ interface IssueDetailProps {
 export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProps) {
   const generation = useRef(0);
   const [confirmed, setConfirmed] = useState<{ issue: BoardIssue; generation: number }>();
-  const [accessLost, setAccessLost] = useState(false);
+  const [accessLostAt, setAccessLostAt] = useState<number>();
+  const [commentsAccessLost, setCommentsAccessLost] = useState(false);
+  const reloadedAfterLoss = useRef<number | undefined>(undefined);
+  const onAccessLost = useCallback((fromCommentsRead = false) => {
+    setAccessLostAt(++generation.current);
+    if (fromCommentsRead) setCommentsAccessLost(true);
+  }, []);
+  const onCommentsAccessRestored = useCallback(() => setCommentsAccessLost(false), []);
   const load = useCallback(
     async (signal: AbortSignal) => {
       const started = generation.current;
@@ -47,14 +54,21 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
     confirmed && (read.data?.generation ?? -1) < confirmed.generation
       ? confirmed.issue
       : read.data?.issue;
-  const writeDisabled = accessLost || read.error !== undefined;
+  // A pre-denial read may complete before the queued refresh; it cannot restore writes.
+  // An issue read also cannot establish that the separate comments read is allowed.
+  const writeDisabled =
+    commentsAccessLost ||
+    read.error !== undefined ||
+    (accessLostAt !== undefined && (read.data?.generation ?? -1) < accessLostAt);
+  const reloadIssue = read.reload;
+  useEffect(() => {
+    if (accessLostAt === undefined || accessLostAt === reloadedAfterLoss.current) return;
+    reloadedAfterLoss.current = accessLostAt;
+    reloadIssue();
+  }, [accessLostAt, reloadIssue]);
   const confirmStatus = (changed: BoardIssue) => {
     const next = ++generation.current;
     setConfirmed({ issue: changed, generation: next });
-    read.reload();
-  };
-  const onAccessLost = () => {
-    setAccessLost(true);
     read.reload();
   };
 
@@ -86,6 +100,7 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             commentId={commentId}
             disabled={writeDisabled}
             onAccessLost={onAccessLost}
+            onCommentsAccessRestored={onCommentsAccessRestored}
           />
           <IssueSessions
             api={api}
@@ -216,19 +231,20 @@ function mentionOutcomes(value: BoardCommentWriteResponse["mentionDispatches"]):
   return value.map((dispatch) => {
     const code = ErrorCode.safeParse(dispatch?.error?.code);
     const suffix = code.success ? ` (${code.data})` : "";
+    const prefix = typeof dispatch?.role === "string" ? `${dispatch.role}: ` : "";
     switch (dispatch?.status) {
       case "started":
-        return "Worker call started.";
+        return `${prefix}Worker call started.`;
       case "prompted":
-        return "Worker received the prompt.";
+        return `${prefix}Worker received the prompt.`;
       case "denied":
-        return `Worker call was denied${suffix}.`;
+        return `${prefix}Worker call was denied${suffix}.`;
       case "failed":
-        return `Worker call failed${suffix}.`;
+        return `${prefix}Worker call failed${suffix}.`;
       case "pending":
-        return "Worker call is pending.";
+        return `${prefix}Worker call is pending.`;
       default:
-        return `Worker call delivery could not be confirmed${dispatch?.status === "unknown" ? suffix : ""}.`;
+        return `${prefix}Worker call delivery could not be confirmed${dispatch?.status === "unknown" ? suffix : ""}.`;
     }
   });
 }
@@ -240,10 +256,23 @@ function IssueComments({
   commentId,
   disabled,
   onAccessLost,
-}: IssueProps & { commentId?: string | undefined; disabled: boolean; onAccessLost: () => void }) {
+  onCommentsAccessRestored,
+}: IssueProps & {
+  commentId?: string | undefined;
+  disabled: boolean;
+  onAccessLost: (fromCommentsRead?: boolean) => void;
+  onCommentsAccessRestored: () => void;
+}) {
   const load = useCallback(
-    (cursor: string | undefined, signal: AbortSignal) => api.listComments(id, cursor, signal),
-    [api, id],
+    async (cursor: string | undefined, signal: AbortSignal) => {
+      try {
+        return await api.listComments(id, cursor, signal);
+      } catch (error) {
+        if (!signal.aborted && accessRejected(error)) onAccessLost(true);
+        throw error;
+      }
+    },
+    [api, id, onAccessLost],
   );
   const [savedId, setSavedId] = useState<string>();
   const [dispatch, setDispatch] = useState<string[]>([]);
@@ -251,6 +280,11 @@ function IssueComments({
   const target = useRef<HTMLLIElement | null>(null);
   const focused = useRef<string | undefined>(undefined);
   const comments = useBoardPages(load, revision, targetId === undefined ? {} : { seek: targetId });
+  const commentsReadOk =
+    comments.data !== undefined && !comments.loading && comments.error === undefined;
+  useEffect(() => {
+    if (commentsReadOk) onCommentsAccessRestored();
+  }, [commentsReadOk, onCommentsAccessRestored]);
   const found = targetId !== undefined && comments.data?.rows.some(({ id }) => id === targetId);
   useEffect(() => {
     if (!found || focused.current === targetId || target.current === null) return;

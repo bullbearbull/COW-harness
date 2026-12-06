@@ -1,8 +1,9 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { BoardClient, type BoardIssue } from "../src/api/board";
 import { BoardView } from "../src/components/BoardView";
+import { IssueDetail } from "../src/components/IssueDetail";
 
 const issueId = "issue-1";
 const path = `/api/issues/${issueId}`;
@@ -37,11 +38,15 @@ function fixture({
   rejectComment = false,
   noAccess = false,
   loseWriteAccess = false,
+  denyComments = false,
+  dispatches,
 }: {
   mention?: string;
   rejectComment?: boolean;
   noAccess?: boolean;
   loseWriteAccess?: boolean;
+  denyComments?: boolean;
+  dispatches?: unknown[];
 } = {}) {
   let issue: BoardIssue = {
     id: issueId,
@@ -53,7 +58,12 @@ function fixture({
     threadId: null,
   };
   const comments: unknown[] = [];
-  let finish: (ok: boolean) => void = () => {
+  let denyIssue = noAccess;
+  let denyCommentList = denyComments;
+  let holdIssue = false;
+  let issueReads = 0;
+  const issueResponses: Array<() => void> = [];
+  let finish: (ok: boolean, status?: number) => void = () => {
     throw new Error("No PATCH in flight");
   };
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
@@ -65,19 +75,31 @@ function fixture({
     if (pathname === `${project}/teams`) return Response.json({ teams, nextCursor: null });
     if (pathname === `${project}/issues`)
       return Response.json({ issues: [issue], nextCursor: null });
-    if (pathname === path)
-      return noAccess ? apiError("Project access denied.", 403) : Response.json({ issue });
+    if (pathname === path) {
+      issueReads++;
+      if (denyIssue)
+        return apiError(noAccess ? "Project access denied." : "Issue read denied.", 403);
+      const snapshot = issue;
+      if (holdIssue)
+        return new Promise<Response>((resolve) => {
+          issueResponses.push(() => resolve(Response.json({ issue: snapshot })));
+        });
+      return Response.json({ issue: snapshot });
+    }
     if (pathname === `${path}/status` && method === "PATCH") {
       const { statusId } = JSON.parse(String(init?.body)) as { statusId: string };
       return new Promise<Response>((resolve) => {
-        finish = (ok) => {
+        finish = (ok, status = 400) => {
           if (ok) issue = { ...issue, statusId };
-          resolve(ok ? Response.json({ issue }) : apiError("Status invalid.", 400));
+          resolve(ok ? Response.json({ issue }) : apiError("Status invalid.", status));
         };
       });
     }
     if (pathname === `${path}/comments` && method === "POST") {
-      if (loseWriteAccess) return apiError("Project access denied.", 403);
+      if (loseWriteAccess) {
+        denyIssue = true;
+        return apiError("Project access denied.", 403);
+      }
       if (rejectComment) return apiError("Comment not accepted.", 400);
       const { body } = JSON.parse(String(init?.body)) as { body: string };
       const comment = {
@@ -92,7 +114,7 @@ function fixture({
       return Response.json(
         {
           comment,
-          mentionDispatches: [
+          mentionDispatches: dispatches ?? [
             {
               status: mention,
               error: {
@@ -105,7 +127,10 @@ function fixture({
         { status: 201 },
       );
     }
-    if (pathname === `${path}/comments`) return Response.json({ comments, nextCursor: null });
+    if (pathname === `${path}/comments`)
+      return denyCommentList
+        ? apiError("Comment list denied.", 403)
+        : Response.json({ comments, nextCursor: null });
     if (pathname === `${path}/preserved-refs`) return Response.json({ refs: [] });
     const resource = pathname.split("/").at(-1);
     if (resource === "links" || resource === "sessions")
@@ -121,7 +146,23 @@ function fixture({
         method: init?.method,
         body: JSON.parse(String(init?.body)) as unknown,
       }));
-  return { api, writes, finish: (ok: boolean) => finish(ok) };
+  return {
+    api,
+    writes,
+    finish: (ok: boolean, status?: number) => finish(ok, status),
+    hangIssueReads: () => {
+      holdIssue = true;
+    },
+    issueReads: () => issueReads,
+    releaseIssue: () => {
+      const next = issueResponses.shift();
+      if (!next) throw new Error("No issue read in flight");
+      next();
+    },
+    allowComments: () => {
+      denyCommentList = false;
+    },
+  };
 }
 
 afterEach(cleanup);
@@ -231,9 +272,79 @@ it("disables both mutations when access is lost after the issue opens", async ()
   const draft = section.getByRole<HTMLTextAreaElement>("textbox", { name: "Issue comment" });
   await user.type(draft, "Keep this draft");
   await user.click(section.getByRole("button", { name: "Send" }));
-  expect((await section.findByRole("alert")).textContent).toContain("Project access denied.");
+  expect(await section.findByText("Project access denied.")).toBeDefined();
   expect(draft.value).toBe("Keep this draft");
   expect(draft.disabled).toBe(true);
   expect(select.disabled).toBe(true);
   expect(f.writes()).toHaveLength(1);
+});
+
+it("keeps the draft locked through a pre-denial issue read and restores both writes after a fresh read", async () => {
+  const f = fixture();
+  const user = userEvent.setup();
+  const detail = (revision: number) => (
+    <IssueDetail
+      api={f.api}
+      id={issueId}
+      revisionFor={(key) => (key === `issue:${issueId}` ? revision : 0)}
+    />
+  );
+  const view = render(detail(0));
+  const select = await screen.findByRole<HTMLSelectElement>("combobox", { name: "Issue status" });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Issue comment" });
+  await waitFor(() => expect(select.disabled).toBe(false));
+  await user.type(draft, "Draft survives");
+  f.hangIssueReads();
+  view.rerender(detail(1));
+  await waitFor(() => expect(f.issueReads()).toBe(2));
+  await user.selectOptions(select, "working");
+  await act(async () => f.finish(false, 403));
+  expect(select.disabled).toBe(true);
+  expect(draft.disabled).toBe(true);
+  await act(async () => f.releaseIssue());
+  await waitFor(() => expect(f.issueReads()).toBe(3));
+  expect(select.disabled).toBe(true);
+  expect(draft.disabled).toBe(true);
+  expect(draft.value).toBe("Draft survives");
+  await act(async () => f.releaseIssue());
+  await waitFor(() => expect(select.disabled).toBe(false));
+  expect(draft.disabled).toBe(false);
+  expect(draft.value).toBe("Draft survives");
+});
+
+it("locks both writes after a comment-list denial until access is restored", async () => {
+  const f = fixture({ denyComments: true });
+  const user = await open(f);
+  await screen.findByText("Comment list denied.");
+  const select = await screen.findByRole<HTMLSelectElement>("combobox", { name: "Issue status" });
+  const draft = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Issue comment" });
+  await waitFor(() => expect(select.disabled).toBe(true));
+  expect(draft.disabled).toBe(true);
+  f.allowComments();
+  await user.click(screen.getByRole("button", { name: "Refresh comments" }));
+  await waitFor(() => expect(select.disabled).toBe(false));
+  expect(draft.disabled).toBe(false);
+  expect(f.writes()).toEqual([]);
+});
+
+it("labels each returned Worker result without exposing invalid role or error values", async () => {
+  const f = fixture({
+    dispatches: [
+      { role: "reviewer", status: "started" },
+      { role: "worker", status: "denied", error: { code: "timeout" } },
+      { role: { text: "HIDDEN" }, status: "denied", error: { code: "PRIVATE-CODE" } },
+    ],
+  });
+  const user = await open(f);
+  await user.type(
+    screen.getByRole("textbox", { name: "Issue comment" }),
+    "@reviewer @worker check",
+  );
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect(
+    await screen.findByText(
+      "Comment saved. reviewer: Worker call started. worker: Worker call was denied (timeout). Worker call was denied.",
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByText(/HIDDEN|PRIVATE-CODE/)).toBeNull();
 });
