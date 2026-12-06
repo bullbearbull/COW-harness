@@ -172,7 +172,39 @@ function stripUrlMetadata(
       start += part.length + 1;
     }
     url.pathname = maskRanges(originalPath, ranges, "%3CSECRET%3E");
-    return preserveCleanAddress && !hasMetadata && url.pathname === originalPath ? input : url.href;
+    if (preserveCleanAddress && !hasMetadata && url.pathname === originalPath) return input;
+
+    // URL serialization can lowercase DNS labels before the outer scanner runs.
+    // Match only values already detected on the raw URL against the rendered host.
+    const serialized = url.href;
+    const host = url.hostname;
+    const foldedHost = host.toLowerCase();
+    const hostRanges: Range[] = [];
+    if (host !== "") {
+      for (const { start, end } of [
+        ...scanSecrets(input),
+        ...exactRanges(input, undefined, mask),
+      ]) {
+        const value = input.slice(start, end).toLowerCase();
+        if (value === "") continue;
+        for (
+          let offset = foldedHost.indexOf(value);
+          offset !== -1;
+          offset = foldedHost.indexOf(value, offset + 1)
+        ) {
+          hostRanges.push({ start: offset, end: offset + value.length });
+        }
+      }
+    }
+    if (hostRanges.length === 0) return serialized;
+    const prefix = `${url.protocol}//`;
+    if (!serialized.startsWith(prefix + host)) return "<URL>";
+    // The mask is display text, not a DNS label for the URL parser to consume.
+    return (
+      prefix +
+      maskRanges(host, hostRanges, "<SECRET>") +
+      serialized.slice(prefix.length + host.length)
+    );
   } catch {
     // Do not retain a URL-like token when its credential boundary is unclear.
     return "<URL>";

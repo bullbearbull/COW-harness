@@ -271,11 +271,16 @@ describe("BuiltinWorkers", () => {
     const command = `check ${credential}`;
     const note = `Cookie: session=${cookie}`;
     const risk = `See https://${username}:${password}@example.test/path`;
+    const awsHost = `AKIA${"A".repeat(16)}`;
+    const awsUser = `ASIA${"B".repeat(16)}`;
+    const awsPath = `AKIA${"C".repeat(16)}`;
+    const awsUrl = `https://${awsUser}@${awsHost}.example.test/${awsPath}?metadata=removed`;
+    const cleanAwsUrl = "https://<SECRET>.example.test/%3CSECRET%3E";
     const text = JSON.stringify({
       status: "done",
       summary,
+      risks: [risk, awsUrl],
       checks: [{ command, exitCode: 0, note }],
-      risks: [risk],
     });
     const git = { branch: WRITER_BRANCH, headSha: "f".repeat(40), filesChanged: ["checked.txt"] };
     const f = fixture(scriptedModel([{ text }]).model, {
@@ -293,7 +298,7 @@ describe("BuiltinWorkers", () => {
       status: "done",
       summary: clean(summary),
       checks: [{ command: clean(command), exitCode: 0, note: clean(note) }],
-      risks: [clean(risk)],
+      risks: [clean(risk), cleanAwsUrl],
       ...git,
     };
     expect(response.payload.body).toEqual(expected);
@@ -303,9 +308,10 @@ describe("BuiltinWorkers", () => {
       .get(response.payload.id);
     expect(stored).toBeTypeOf("string");
     expect(JSON.parse(String(stored))).toEqual(expected);
-    expect(
-      f.matching("model.turn").find((event) => event.actor.kind === "worker")?.payload.text,
-    ).toBe(clean(text));
+    const modelText = f.matching("model.turn").find((event) => event.actor.kind === "worker")
+      ?.payload.text;
+    expect(modelText).toBe(clean(text));
+    expect(modelText).toContain(cleanAwsUrl);
 
     const token = "fixture-api-token";
     const app = createApi(f.engine, { tokens: [{ token, personId: f.owner.id }] });
@@ -340,8 +346,10 @@ describe("BuiltinWorkers", () => {
         type: "activity.created",
         payload: { body: expected },
       });
-      for (const value of [credential, cookie, username, password]) {
-        expect([stored, JSON.stringify(response), restText, wire].join("\n")).not.toContain(value);
+      for (const value of [credential, cookie, username, password, awsUser, awsHost, awsPath]) {
+        expect(
+          [stored, JSON.stringify(response), restText, wire, modelText].join("\n").toLowerCase(),
+        ).not.toContain(value.toLowerCase());
       }
     } finally {
       await reader.cancel();
