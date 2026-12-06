@@ -49,11 +49,20 @@ The production UI loads scripts and styles from separate same-origin assets
 and connects to the API and its event stream on that origin. Keep these
 headers when proxying the service, and do not add inline scripts or styles.
 
-The UI keeps its bearer token in the tab's `sessionStorage` when browser
-storage is available. The headers limit browser capabilities but do not make
-that token inaccessible to scripts running on the same origin. An in-memory
-token would avoid persistence at the cost of entering it again after reload;
-that option is not implemented. Disconnect to clear the saved connection.
+Choose a token storage mode on the connection screen:
+
+- **Remember in this tab (이 탭에 기억)** is the default. When browser storage
+  is available, the UI saves the connection and bearer token in this tab's
+  `sessionStorage`. Reloading the tab restores the connection. Closing the
+  tab ends its page session; a new tab normally requires connecting again.
+  If browser storage is unavailable, the token stays in memory instead.
+- **Memory only (메모리에만)** clears any saved connection and keeps the token
+  only in the current page's memory. Reloading or closing the tab requires
+  connecting again. Prefer this mode on shared computers.
+
+Disconnect to clear the saved connection. The security headers limit browser
+capabilities but do not hide a token in `sessionStorage` from scripts running
+on the same origin.
 
 ## Read-only MCP
 
