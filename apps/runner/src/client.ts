@@ -216,6 +216,34 @@ function timedOut(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof Error && error.name === "TimeoutError");
 }
 
+const RUNNER_JSON_SUCCESS_LIMIT = 32 * 1024 * 1024;
+const RUNNER_JSON_ERROR_LIMIT = 128 * 1024;
+
+/** Fetch exposes decoded bytes, so Content-Length is not the enforcement boundary. */
+async function readRunnerJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error("Missing runner response body.");
+  const limit = response.ok ? RUNNER_JSON_SUCCESS_LIMIT : RUNNER_JSON_ERROR_LIMIT;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) {
+        done = true;
+        return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks, size)));
+      }
+      size += next.value.byteLength;
+      if (size > limit) throw new Error("Runner response body is too large.");
+      chunks.push(next.value);
+    }
+  } finally {
+    if (!done) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 export class RunnerClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -343,7 +371,7 @@ export class RunnerClient {
       }
     } else {
       try {
-        body = await response.json();
+        body = await readRunnerJson(response);
       } catch (error) {
         if (timedOut(error, signal)) throw timeout();
         throw invalidResponse();
