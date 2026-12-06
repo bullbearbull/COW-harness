@@ -239,17 +239,23 @@ schema in place or point the old image at the upgraded database. Restoring the
 backup loses database writes made after it was taken.
 
 After rolling back, reload any browser tabs that were already open before
-retrying a write. An older server may ignore the `Idempotency-Key` header, so
-retrying from a stale tab can duplicate a chat message, a decision answer, or
-a board write. Check the existing result before retrying.
+retrying a write. Before reloading, copy any unsent text you want to keep,
+such as a new issue's title and description or an unsaved message or edit,
+because those drafts live only in the open tab. An older server may ignore
+the `Idempotency-Key` header, so retrying from a stale tab can duplicate a
+chat message, a decision answer, or a board write. Check the existing result
+before retrying.
 
 During a code-only rollback, an older server may not recognize Worker result
 or question wakes for the Orchestrator (`session.worker_completed`,
 `session.worker_failed`, `session.worker_question`) or watchdog wakes
 (`session.unresponsive`, `session.stale`, `session.run_limit`), including
-watchdog events with no thread ID. Before rolling back, confirm none of these
-wakes are queued. Also confirm no queued wake targets a closed thread, even
-if the message wake has no thread ID. Postpone the rollback otherwise.
+watchdog events with no thread ID. Before rolling back, stop the upgraded
+server and wait for it to exit: Worker results can still enqueue wakes
+during shutdown. With the server stopped, check the database and confirm
+none of these wakes are queued. Also confirm no queued wake targets a closed
+thread, even if the message wake has no thread ID. Postpone the rollback
+otherwise.
 Unrecognized queued triggers may stay queued without executing; interrupted
 running wakes without trusted terminal receipts fail with
 `unsupported_trigger_interrupted`. An older server can also mark wakes for
