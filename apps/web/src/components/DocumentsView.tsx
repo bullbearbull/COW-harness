@@ -86,11 +86,11 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     setDocument(saved);
   }
 
-  async function open(id: string) {
+  async function open(id: string, retainDocument = false) {
     detailRead.current?.abort();
     const controller = new AbortController();
     detailRead.current = controller;
-    setDocument(null);
+    if (!retainDocument) setDocument(null);
     setForm(null);
     setError("");
     setRetryDocumentId(null);
@@ -100,11 +100,26 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
       if (!controller.signal.aborted) storeDocument(result);
     } catch (failure) {
       if (!controller.signal.aborted) {
+        if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
+          setDocument(null);
+        }
         setError(documentError(failure));
         setRetryDocumentId(id);
       }
     } finally {
       if (!controller.signal.aborted) setDetailPending(false);
+    }
+  }
+
+  function cancel() {
+    if (sending.current) return;
+    if (form === "edit" && document !== null) {
+      // Unconfirmed fields are only retried within the same edit, not a new draft.
+      uncertainFields.current.clear();
+      void open(document.id, true);
+    } else {
+      setForm(null);
+      setError("");
     }
   }
 
@@ -203,7 +218,11 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
       )}
       {error && <p role="alert">{error}</p>}
       {retryDocumentId !== null && (
-        <button type="button" onClick={() => void open(retryDocumentId)} disabled={sendingUi}>
+        <button
+          type="button"
+          onClick={() => void open(retryDocumentId, document?.id === retryDocumentId)}
+          disabled={sendingUi}
+        >
           Retry document
         </button>
       )}
@@ -230,13 +249,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
               />
             </label>
             <button type="submit">{form === "create" ? "Create document" : "Save document"}</button>
-            <button
-              type="button"
-              onClick={() => {
-                setForm(null);
-                setError("");
-              }}
-            >
+            <button type="button" onClick={cancel}>
               Cancel
             </button>
           </fieldset>
@@ -248,9 +261,11 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
             <p style={{ whiteSpace: "pre-wrap" }}>{document.body}</p>
             <button
               type="button"
+              disabled={detailPending}
               onClick={() => {
                 setDraft({ title: document.title, body: document.body });
                 setError("");
+                setRetryDocumentId(null);
                 setForm("edit");
               }}
             >
