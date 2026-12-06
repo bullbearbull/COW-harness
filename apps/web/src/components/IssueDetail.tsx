@@ -290,7 +290,8 @@ function IssueDescription({
       setDraft(undefined);
     } catch (failure) {
       if (controller.signal.aborted) return;
-      if (failure instanceof WriteDeadlineError) {
+      if (!(failure instanceof ApiError)) {
+        // A deadline, lost response, or unreadable receipt may follow an applied PATCH.
         setError(UNCONFIRMED_WRITE);
         const refreshAt = refreshEditBaseline();
         setDraft((current) =>
