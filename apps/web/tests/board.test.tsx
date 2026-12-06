@@ -2054,6 +2054,41 @@ describe("merge review from an issue", () => {
     ]);
   });
 
+  it("shows newly partial checks before asking the owner to choose again", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    const scope = within(panel);
+    const warning = "Partial: Some GitHub checks could not be read.";
+    expect(scope.queryByText(warning)).toBeNull();
+    server.updateReview({ checksPartial: true, checks: [] });
+
+    await user.click(button(panel, "Merge"));
+    expect(await scope.findByText(warning)).toBeTruthy();
+    expect(scope.getByText("No checks were read.")).toBeTruthy();
+    expect(scope.queryByText("Test suite: passed")).toBeNull();
+    expect(answerRequests(server)).toEqual([]);
+
+    await user.click(button(panel, "Merge"));
+    await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+    expect(answerRequests(server)[0]?.body).toBe('{"chosen":0}');
+  });
+
+  it.each([false, true])(
+    "posts on the first choice when check completeness is unchanged (partial: %s)",
+    async (partial) => {
+      const server = fakeBoardServer();
+      if (partial) server.updateReview({ checksPartial: true });
+      const { user, panel } = await openReview(server);
+      expect(
+        within(panel).queryByText("Partial: Some GitHub checks could not be read.") !== null,
+      ).toBe(partial);
+
+      await user.click(button(panel, "Merge"));
+      await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+      expect(answerRequests(server)[0]?.body).toBe('{"chosen":0}');
+    },
+  );
+
   it("stops before posting when head changed and shows the newly read revision", async () => {
     const server = fakeBoardServer();
     const { user, panel } = await openReview(server);

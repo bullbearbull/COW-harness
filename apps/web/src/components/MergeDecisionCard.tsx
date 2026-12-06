@@ -153,13 +153,21 @@ function MergeReviewPanel({
     [api, decision.id],
   );
   const reviewRead = useBoardRead(load, revision);
-  const review = reviewRead.data;
+  const [partialPreflight, setPartialPreflight] = useState<{
+    previous: MergeReview | undefined;
+    fresh: MergeReview;
+  }>();
+  // A later regular read supersedes the preflight snapshot.
+  const review =
+    partialPreflight && partialPreflight.previous === reviewRead.data
+      ? partialPreflight.fresh
+      : reviewRead.data;
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
-  const displayedReview = useRef(approvalReview);
+  const displayedReview = useRef({ approved: approvalReview, read: reviewRead.data });
   const currentComments = useRef(comments);
   useLayoutEffect(() => {
-    displayedReview.current = approvalReview;
+    displayedReview.current = { approved: approvalReview, read: reviewRead.data };
     currentComments.current = comments;
   });
   const pending = useRef(false);
@@ -238,10 +246,15 @@ function MergeReviewPanel({
           fresh.mergeable !== true ||
           fresh.baseSha !== approvalReview?.baseSha ||
           fresh.currentHeadSha !== approvalReview?.currentHeadSha ||
-          fresh.baseSha !== displayedReview.current?.baseSha ||
-          fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
+          fresh.baseSha !== displayedReview.current.approved?.baseSha ||
+          fresh.currentHeadSha !== displayedReview.current.approved?.currentHeadSha
         ) {
           setNeedsRead(true);
+          return;
+        }
+        if (fresh.checksPartial === true && approvalReview?.checksPartial !== true) {
+          setPartialPreflight({ previous: displayedReview.current.read, fresh });
+          setError("Some checks are now unavailable. Review the updated checks and choose again.");
           return;
         }
         // The comments hook keeps the last page for display but marks it pending
