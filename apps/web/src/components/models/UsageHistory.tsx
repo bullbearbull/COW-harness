@@ -14,6 +14,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const PRESETS = { "24h": 1, "7d": 7, "30d": 30 } as const;
 type Preset = keyof typeof PRESETS | "custom";
 
+export interface UsageHistorySelection {
+  preset: Preset;
+  period: UsagePeriod;
+  source: UsageErrorSource | undefined;
+}
+
 function relative(days: number): UsagePeriod {
   const now = Date.now();
   return { from: new Date(now - days * DAY_MS).toISOString(), to: new Date(now).toISOString() };
@@ -65,9 +71,23 @@ function withKeys<T>(rows: T[], identity: (row: T) => string) {
   });
 }
 
-export function UsageHistory({ api }: { api: UsageClient }) {
-  const [preset, setPreset] = useState<Preset>("7d");
-  const [period, setPeriod] = useState<UsagePeriod>(() => relative(7));
+export function UsageHistory({
+  api,
+  selection: savedSelection,
+  onSelectionChange,
+}: {
+  api: UsageClient;
+  selection?: UsageHistorySelection | undefined;
+  onSelectionChange?: (selection: UsageHistorySelection) => void;
+}) {
+  const [localSelection, setLocalSelection] = useState<UsageHistorySelection>(() => ({
+    preset: "7d",
+    period: relative(7),
+    source: undefined,
+  }));
+  const selection = savedSelection ?? localSelection;
+  const { preset, period, source } = selection;
+  const setSelection = onSelectionChange ?? setLocalSelection;
   const [from, setFrom] = useState(() => period.from.slice(0, 16));
   const [to, setTo] = useState(() => period.to.slice(0, 16));
   const [summary, setSummary] = useState<{
@@ -76,7 +96,6 @@ export function UsageHistory({ api }: { api: UsageClient }) {
     value: HistoryResult;
   }>();
   const [reloadSummary, setReloadSummary] = useState(0);
-  const [source, setSource] = useState<UsageErrorSource>();
   const [results, setResults] = useState<ErrorResults>();
   const [errorStatus, setErrorStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [reloadErrors, setReloadErrors] = useState(0);
@@ -140,13 +159,16 @@ export function UsageHistory({ api }: { api: UsageClient }) {
   }, [errorEntry]);
 
   function rangeChange(value: Preset) {
-    setPreset(value);
     setInvalid(false);
-    if (value !== "custom") setPeriod(relative(PRESETS[value]));
-    else {
+    if (value === "custom") {
       setFrom(period.from.slice(0, 16));
       setTo(period.to.slice(0, 16));
     }
+    setSelection({
+      ...selection,
+      preset: value,
+      period: value === "custom" ? period : relative(PRESETS[value]),
+    });
   }
 
   function apply(event: FormEvent<HTMLFormElement>) {
@@ -158,7 +180,10 @@ export function UsageHistory({ api }: { api: UsageClient }) {
       return;
     }
     setInvalid(false);
-    setPeriod({ from: new Date(start).toISOString(), to: new Date(end).toISOString() });
+    setSelection({
+      ...selection,
+      period: { from: new Date(start).toISOString(), to: new Date(end).toISOString() },
+    });
   }
 
   const unsupportedSource =
@@ -274,9 +299,12 @@ export function UsageHistory({ api }: { api: UsageClient }) {
           onChange={(change) => {
             const value = change.target.value;
             setCursorRestart(undefined);
-            setSource(
-              Object.hasOwn(USAGE_ERROR_SOURCES, value) ? (value as UsageErrorSource) : undefined,
-            );
+            setSelection({
+              ...selection,
+              source: Object.hasOwn(USAGE_ERROR_SOURCES, value)
+                ? (value as UsageErrorSource)
+                : undefined,
+            });
           }}
         >
           <option value="">All sources</option>
