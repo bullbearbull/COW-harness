@@ -763,7 +763,7 @@ function IssueRelations({
         setError("That relation already exists.");
       } else {
         setError(errorMessage(failure));
-        if (sent && accessRejected(failure)) onAccessLost();
+        if (accessRejected(failure)) onAccessLost();
       }
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;

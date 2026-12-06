@@ -27,6 +27,7 @@ afterEach(() => {
 function fixture(initial: BoardRelation[] = []) {
   let relations = initial;
   let failure: "conflict" | "timeout" | "forbidden" | undefined;
+  let denyKeyLookup = false;
   let nextIssueRead: Promise<Response> | undefined;
   const issueReads: string[] = [];
   const writes: {
@@ -42,6 +43,8 @@ function fixture(initial: BoardRelation[] = []) {
     const cursor = url.searchParams.get("cursor");
     if (url.pathname === `/api/projects/${PROJECT}/issues`) {
       keyLookup.push(cursor);
+      if (denyKeyLookup)
+        return Response.json({ error: { message: "Issue lookup refused." } }, { status: 403 });
       return Response.json({
         issues: cursor === null ? issues.slice(0, 1) : issues.slice(1),
         nextCursor: cursor === null ? "rest" : null,
@@ -103,6 +106,9 @@ function fixture(initial: BoardRelation[] = []) {
     reads,
     keyLookup,
     issueReads,
+    denyLookup: () => {
+      denyKeyLookup = true;
+    },
     holdIssueRead: (response: Promise<Response>) => {
       nextIssueRead = response;
     },
@@ -276,4 +282,31 @@ it("revalidates issue access after a definite write refusal without retrying the
   expect(section().getByLabelText<HTMLInputElement>("Issue key").value).toBe("APP-2");
   expect(f.writes).toHaveLength(1);
   expect(f.reads).toEqual([{ id: A, cursor: null }]);
+});
+
+it("locks other edits and revalidates access when target lookup is refused before sending", async () => {
+  const f = fixture();
+  render(f.view());
+  await advance(0);
+  const edit = screen.getByRole("button", { name: "Edit issue" });
+  expect(edit.matches(":disabled")).toBe(false);
+  let complete: (response: Response) => void = () => {};
+  f.holdIssueRead(
+    new Promise<Response>((resolve) => {
+      complete = resolve;
+    }),
+  );
+  f.denyLookup();
+  add("APP-2");
+  await advance(0);
+  expect(section().getByRole("alert").textContent).toBe("Issue lookup refused.");
+  expect(f.keyLookup).toEqual([null]);
+  expect(f.issueReads).toEqual([A, A]);
+  expect(edit.matches(":disabled")).toBe(true);
+  expect(section().getByRole("button", { name: "Add relation" }).matches(":disabled")).toBe(true);
+  expect(f.writes).toEqual([]);
+  await act(async () => complete(Response.json({ issue: issues[0] })));
+  expect(edit.matches(":disabled")).toBe(false);
+  expect(f.keyLookup).toEqual([null]);
+  expect(f.writes).toEqual([]);
 });
