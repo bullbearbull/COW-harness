@@ -38,7 +38,7 @@ erDiagram
 | `comment` | `id`, `issue_id`, `parent_id`, `author_id`, `body`, `edited_at` | 답글은 `parent_id`로 잇는다 |
 | `mention` | `id`, `issue_id`, `comment_id`, `actor_id`, `session_id` | 이슈 본문이나 댓글에서 찾은 `@이름`. 본문이면 `comment_id`가 비어 있다. Worker를 부른 경우 만들어진 세션을 가리킨다 |
 | `agent_session` | `id`, `issue_id`, `role_id`, `model`, `effort`, `trigger`, `directive_comment_id`, `state`, `plan`, `external_urls`, `branch`, `head_sha`, `result`, `usage` | 2절. `model`과 `effort`는 세션에 실제로 쓴 값이다 |
-| `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 고칠 수 없다. 2절 |
+| `agent_activity` | `id`, `session_id`, `type`, `body`, `action`, `parameter`, `result`, `ephemeral`, `author_id` | 활동은 고쳐 쓰지 않는다. 도구 활동의 빈 결과만 완료할 때 한 번 채운다(2절) |
 | `link` | `id`, `issue_id`, `kind`, `url`, `relation`, `external_state` | PR이면 `relation`은 `closes`, `contributes`, `links` 중 하나. `external_state`에 PR 상태와 head |
 | `document` | `id`, `project_id`, `title`, `body` | 계획, 개요 같은 문서 |
 | `thread` | `id`, `project_id`, `title`, `status`, `hidden`, `orchestrator_id` | 02의 스레드 상태. 저장된 `done`과 숨김 표시를 합쳐 API의 `hidden` 상태로 보여 준다 |
@@ -51,9 +51,12 @@ erDiagram
 
 Router는 깨우기 대상과 프로젝트별 연쇄 한도를 판정해 트리거 이벤트와 같은 트랜잭션에
 `agent_wake` 행을 저장한다. 행은 에이전트·트리거 쌍으로 중복을 막고 시도 수와
-대기·시작·종료 시각을 남긴다. 재시작 시 대기는 재개한다. 실행 도중 중단된 행은 해당
-에이전트·트리거의 `tool.call` 기록이 없을 때만 한 번 다시 실행하며, 그 외에는
+대기·시작·종료 시각을 남긴다. 재시작 시 지원하는 대기는 재개한다. 실행 도중
+중단된 행은 먼저 같은 에이전트·트리거·시도의 신뢰할 수 있는 완료 기록을 찾아
+그 결과를 반영한다. 완료 기록이 없으면 같은 에이전트·트리거의 `tool.call`과
+`model.turn`을 확인한다. 둘 다 없는 첫 시도만 한 번 다시 실행하며, 그 외에는
 `agent.wake_interrupted`에 운영자 확인 필요를 기록하고 자동 실행하지 않는다.
+지원하지 않는 트리거의 처리 규칙은 [02의 호환성 안내](02-architecture.md#review-history-and-forward-compatible-wakes)를 따른다.
 종료 시 메모리 대기를 정리하되 미완료 행은 다음 시작에 복구하도록 남긴다.
 
 `issue.spec`은 Orchestrator가 쓰는 구조화된 명세다. 이슈 본문은 사람이 읽는 글이고, 엔진이 검사에 쓰는 값은 여기에 둔다.
@@ -107,7 +110,7 @@ interface IssueSpec {
 | `error` | Worker, 엔진 | 실패 |
 | `prompt` | 사람, Orchestrator | 세션에 더한 말. Worker는 만들 수 없다 |
 
-활동은 고칠 수 없다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다. 그래서 엔진은 세션을 열 때 지시 원문(4절의 `<directive>`)을 첫 `prompt` 활동으로 남기고, 그 뒤로는 댓글이나 이슈 본문이 아니라 이 활동에서 지시를 읽는다.
+활동 내용은 고쳐 쓰지 않는다. 도구 활동이 끝날 때 아직 비어 있는 결과만 한 번 채우고, 완료 이벤트는 기존 기록을 바꾸지 않고 덧붙인다. 댓글은 나중에 고쳐질 수 있으므로, Worker에게 대화를 다시 줄 때는 활동 목록을 쓴다. 그래서 엔진은 세션을 열 때 지시 원문(4절의 `<directive>`)을 첫 `prompt` 활동으로 남기고, 그 뒤로는 댓글이나 이슈 본문이 아니라 이 활동에서 지시를 읽는다.
 
 ## 3. @호출 규칙
 
@@ -156,7 +159,10 @@ PR 자동 전환은 저장소에서 상태를 확인한 PR 연결에만 적용�
 ## 6. API와 이벤트
 
 - REST(JSON): 프로젝트, 팀, 이슈, 태그, 댓글, 세션, 활동, 링크, 결정, 기억, 모델 배정. 다음 버전의 원격 에이전트(04의 8.2)는 `POST /api/sessions/:id/activities`만 쓸 수 있는 토큰을 받는다.
-- 실시간: `GET /api/events?since=<evt_id>`(Server-Sent Events). 화면과 Orchestrator가 같은 흐름을 구독한다.
+- 실시간: 화면은 `GET /api/projects/:projectId/events`(Server-Sent Events)를 구독한다.
+  재개할 이벤트 ID는 `Last-Event-ID` 헤더 또는 `since` 쿼리로 받으며, 둘 다 있으면
+  헤더가 우선이다. 해당 프로젝트의 이벤트만 재개 지점으로 쓸 수 있다.
+  Orchestrator의 깨우기는 같은 이벤트 기록을 엔진 안에서 구독해 처리한다.
 - MCP 서버: 게시판 읽기, 댓글 쓰기, 활동 보내기를 MCP 도구로도 연다. 다음 버전의 원격·수동 에이전트가 이슈를 읽고 결과를 남길 때 쓴다.
   현재: 읽기 도구 3개만, 기본 꺼짐, 쓰기는 다음 단계. MCP 2026-07-28 전용이며 옛 `initialize` 클라이언트는 아직 지원하지 않는다. MCP 조회는 접근 권한이 없는 프로젝트와 없는 프로젝트를 구별하지 않는다.
 - 인증: 사람은 로그인 세션, 에이전트는 행위자별 토큰. 토큰마다 쓸 수 있는 프로젝트와 동작이 정해져 있다.

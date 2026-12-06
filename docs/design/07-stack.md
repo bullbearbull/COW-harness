@@ -11,13 +11,13 @@
 | 데이터베이스 | SQLite(파일 하나), Drizzle ORM | 턴키 배포와 백업이 쉽다. 여러 사람이 쓰는 배포를 위해 PostgreSQL은 나중에 선택으로 더한다 |
 | 모델 호출 | AI SDK(`ai`), Anthropic과 OpenAI 호환 공급자 | 세 계층 모두 모델 커넥터로 부른다. OpenAI 호환 공급자로 DeepSeek, Qwen, GLM 같은 모델도 붙인다. effort는 커넥터가 공급자별 설정으로 옮긴다. 학습한 로컬 Coordinator를 공급자 설정 하나로 바꿔 끼운다 |
 | Worker 루프 | AI SDK 도구 호출, 도구 실행은 러너 | 04의 내장 Worker 루프. 바깥 에이전트 연결(ACP, `@agentclientprotocol/sdk`)은 다음 버전이다(04의 8절) |
-| 도구 공개 | `@modelcontextprotocol/sdk` | 게시판 도구를 MCP로 연다(05) |
+| 도구 공개 | Hono·Zod 기반의 읽기 전용 MCP 구현 | 게시판 읽기 도구를 MCP로 연다(05) |
 | 화면 | React, Vite | |
 | 검사 | Biome(린트, 포맷), `tsc`, Vitest | |
 | 학습 도구 | Python 3.12 이상, uv, ruff, pytest | 학습 생태계가 Python이다. 학습 라이브러리는 학습을 시작할 때 고른다 |
 | 배포 | Docker Compose | 2절 |
 
-엔진과 화면이 의존하는 라이브러리는 모두 MIT 또는 Apache-2.0 라이선스다. [OPS] 실행 때 쓰는 의존성은 허용형 라이선스 여덟 가지(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, BlueOak-1.0.0, CC0-1.0)만 받는다. 개발 도구에만 쓰고 배포물에 들어가지 않는 의존성은 MPL-2.0도 받는다(예: Vitest가 쓰는 Vite의 lightningcss). 둘 다 확인 명령에서 검사한다. [OPS] 정확한 버전은 첫 코드 PR에서 잠금 파일로 고정한다.
+[OPS] 실행 때 쓰는 의존성은 허용형 라이선스 여덟 가지(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, BlueOak-1.0.0, CC0-1.0)만 받는다. 개발 도구에만 쓰고 배포물에 들어가지 않는 의존성은 MPL-2.0도 받는다(예: Vitest가 쓰는 Vite의 lightningcss). 두 허용 목록은 `scripts/license-check.mjs`에서 검사한다. [OPS] 정확한 버전은 첫 코드 PR에서 잠금 파일로 고정한다.
 
 다음 버전의 바깥 에이전트(Claude Code, Codex 등)와 그 ACP 어댑터의 라이선스는 04의 8.1절에 적었다.
 
