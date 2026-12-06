@@ -3,7 +3,6 @@ import type { Board, IssueRow, SessionRow, VerifiedCheckpointAlias } from "../bo
 import type { WorkerStart } from "../ports.js";
 import { redactText } from "../redaction.js";
 import type { ProjectSettings } from "../settings.js";
-import { redactValue } from "./records.js";
 
 const XML: Record<string, string> = {
   "&": "&amp;",
@@ -155,7 +154,11 @@ export function workerPrompt(
   ].join("\n");
 }
 
-export function readWorkerResult(text: string, writes: boolean): WorkerResult | undefined {
+export function readWorkerResult(
+  text: string,
+  writes: boolean,
+  redact: (text: string) => string = redactText,
+): WorkerResult | undefined {
   const stripped = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i, "$1");
   // A valid JSON document is authoritative, even when its shape is invalid.
   let complete: { value: unknown } | undefined;
@@ -164,7 +167,7 @@ export function readWorkerResult(text: string, writes: boolean): WorkerResult | 
   } catch {
     // Only prose or otherwise malformed JSON may use the standalone-object fallback.
   }
-  if (complete !== undefined) return workerResult(complete.value, writes);
+  if (complete !== undefined) return workerResult(complete.value, writes, redact);
   const candidates = new Set<string>();
   // Allow short prose around a JSON object. Skip nested objects and braces
   // in string values, rather than accepting fragments of an invalid result.
@@ -197,14 +200,18 @@ export function readWorkerResult(text: string, writes: boolean): WorkerResult | 
     }
     const shape = WorkerResult.safeParse(data);
     if (!shape.success) continue;
-    const parsed = workerResult(shape.data, writes);
+    const parsed = workerResult(shape.data, writes, redact);
     if (parsed === undefined || result !== undefined) return undefined;
     result = parsed;
   }
   return result;
 }
 
-function workerResult(data: unknown, writes: boolean): WorkerResult | undefined {
+function workerResult(
+  data: unknown,
+  writes: boolean,
+  redact: (text: string) => string,
+): WorkerResult | undefined {
   const parsed = WorkerResult.safeParse(data);
   if (!parsed.success) return undefined;
   const { branch, headSha, filesChanged, patch, ...body } = parsed.data;
@@ -215,5 +222,22 @@ function workerResult(data: unknown, writes: boolean): WorkerResult | undefined 
   ) {
     return undefined;
   }
-  return WorkerResult.parse(redactValue(body));
+  const { status, summary, risks, questions, checks } = body;
+  return WorkerResult.parse({
+    status,
+    summary: redact(summary),
+    ...(risks === undefined ? {} : { risks: risks.map((risk) => redact(risk)) }),
+    ...(questions === undefined
+      ? {}
+      : { questions: questions.map((question) => redact(question)) }),
+    ...(checks === undefined
+      ? {}
+      : {
+          checks: checks.map(({ command, exitCode, note }) => ({
+            command: redact(command),
+            exitCode,
+            ...(note === undefined ? {} : { note: redact(note) }),
+          })),
+        }),
+  });
 }

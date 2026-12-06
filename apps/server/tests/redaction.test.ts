@@ -44,6 +44,18 @@ describe("shared stored and tool redaction", () => {
     }
   });
 
+  it("masks every repeated hostname label found by both credential detectors", () => {
+    const token = `AKIA${"Q".repeat(16)}`;
+    const labels = Array.from({ length: 512 }, (_, i) => (i % 2 ? token.toLowerCase() : token));
+    const input = `https://${labels.join(".")}.fixture.invalid/keep?metadata=removed`;
+    const expected = `https://${Array(512).fill("<SECRET>").join(".")}.fixture.invalid/keep`;
+    const mask = exactCredentialMask(token);
+    expect(maskValue(input, mask)).toBe(expected);
+    expect(JSON.parse(turnInputSnapshot({ content: input }, mask).json)).toEqual({
+      content: expected,
+    });
+  });
+
   it("masks whole inline bearer credentials before replacing a standalone scoped token", () => {
     const token = "McPFixtureInlineTokenNotReal";
     vi.stubEnv("COW_MCP_READ_TOKEN", token);
@@ -122,7 +134,7 @@ describe("shared stored and tool redaction", () => {
     async (mcpEnabled) => {
       vi.stubEnv("COW_MCP", mcpEnabled ? "1" : "0");
       vi.stubEnv("COW_MCP_READ_TOKEN", mcpEnabled ? "fixture-cow-mcp-read-token" : undefined);
-      const provider = ["ghp", "a".repeat(36)].join("_") + "-tail-owner-fixture-secret";
+      const provider = `${["ghp", "a".repeat(36)].join("_")}-tail-owner-fixture-secret`;
       const modelName = "provider-fixture";
       const entry = modelCatalog(
         { [modelName]: { provider: "anthropic", model: "fixture" } },
