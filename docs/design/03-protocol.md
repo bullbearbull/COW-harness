@@ -189,7 +189,9 @@ type MergeMethod = "squash" | "merge" | "rebase";
 `nextCursor`는 `null`이다.
 
 `memory_read()`는 `{ subjects }`, `memory_read(subject)`는
-`{ subject, content }`를 준다. 같은 프로젝트에 해당 주제가 없으면
+`{ subject, content }`를 준다. 결정 기억을 읽을 때 저장된 내용의 일부가
+자동 기록으로 확인되지 않으면 선택적 `decisionMemoryProvenance` 필드로 그
+출처를 구분한다. 같은 프로젝트에 해당 주제가 없으면
 `not_found`다. `memory_write(subject, content)`는 `{ subject }`를
 반환한다. 주제는 영문 소문자와 숫자를 하이픈으로 이은 최대 64자이며,
 본문은 UTF-8 기준 최대 16 KiB다. 같은 주제를 저장하면 덮어쓰고
