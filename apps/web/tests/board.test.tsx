@@ -2073,6 +2073,43 @@ describe("merge review from an issue", () => {
     expect(answerRequests(server)[0]?.body).toBe('{"chosen":0}');
   });
 
+  it("keeps the newer complete review when a held preflight returns partial checks", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    const scope = within(panel);
+    const preflight = deferred();
+    const reviewPath = `/api/decisions/${CARD}/merge-review`;
+    server.holdNextReview(preflight.promise);
+    try {
+      await user.click(button(panel, "Merge"));
+      await waitFor(() =>
+        expect(server.requests().filter((path) => path === reviewPath)).toHaveLength(2),
+      );
+
+      server.updateReview({ checks: [{ name: "New complete check", state: "passed" }] });
+      await act(async () => {
+        server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+      });
+      await scope.findByText("New complete check: passed");
+
+      server.queueReviewResponses({ checksPartial: true, checks: [] });
+      await act(async () => preflight.resolve());
+      expect(
+        await scope.findByText(
+          "Some checks are now unavailable. Review the updated checks and choose again.",
+        ),
+      ).toBeTruthy();
+      expect(scope.getByText("New complete check: passed")).toBeTruthy();
+      expect(scope.queryByText("Partial: Some GitHub checks could not be read.")).toBeNull();
+      expect(answerRequests(server)).toEqual([]);
+
+      await user.click(button(panel, "Merge"));
+      await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+    } finally {
+      preflight.resolve();
+    }
+  });
+
   it.each([false, true])(
     "posts on the first choice when check completeness is unchanged (partial: %s)",
     async (partial) => {

@@ -164,10 +164,10 @@ function MergeReviewPanel({
       : reviewRead.data;
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
-  const displayedReview = useRef({ approved: approvalReview, read: reviewRead.data });
+  const displayedReview = useRef(approvalReview);
   const currentComments = useRef(comments);
   useLayoutEffect(() => {
-    displayedReview.current = { approved: approvalReview, read: reviewRead.data };
+    displayedReview.current = approvalReview;
     currentComments.current = comments;
   });
   const pending = useRef(false);
@@ -246,14 +246,15 @@ function MergeReviewPanel({
           fresh.mergeable !== true ||
           fresh.baseSha !== approvalReview?.baseSha ||
           fresh.currentHeadSha !== approvalReview?.currentHeadSha ||
-          fresh.baseSha !== displayedReview.current.approved?.baseSha ||
-          fresh.currentHeadSha !== displayedReview.current.approved?.currentHeadSha
+          fresh.baseSha !== displayedReview.current?.baseSha ||
+          fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
         ) {
           setNeedsRead(true);
           return;
         }
         if (fresh.checksPartial === true && approvalReview?.checksPartial !== true) {
-          setPartialPreflight({ previous: displayedReview.current.read, fresh });
+          // Anchor to the read from the click, not a newer read already visible.
+          setPartialPreflight({ previous: reviewRead.data, fresh });
           setError("Some checks are now unavailable. Review the updated checks and choose again.");
           return;
         }
