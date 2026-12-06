@@ -26,6 +26,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   const [form, setForm] = useState<"create" | "edit" | null>(null);
   const [draft, setDraft] = useState<DocumentText>(blank);
   const [error, setError] = useState("");
+  const uncertainFields = useRef(new Set<keyof DocumentText>());
   const sending = useRef(false);
   const [sendingUi, setSendingUi] = useState(false);
   const attempt = useRef<{ input: DocumentText; key: string } | null>(null);
@@ -76,6 +77,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   }, [loadPage]);
 
   function storeDocument(saved: ProjectDocument) {
+    uncertainFields.current.clear();
     setDocuments((previous) =>
       previous.some((row) => row.id === saved.id)
         ? previous.map((row) => (row.id === saved.id ? saved : row))
@@ -125,6 +127,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     sending.current = true;
     setSendingUi(true);
     setError("");
+    let submitted: Partial<DocumentText> | undefined;
     try {
       if (form === "create") {
         const previous = attempt.current;
@@ -141,14 +144,25 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
       }
       if (document === null) return;
       const fields: Partial<DocumentText> = {};
-      if (input.title !== document.title) fields.title = input.title;
-      if (input.body !== document.body) fields.body = input.body;
+      if (input.title !== document.title || uncertainFields.current.has("title"))
+        fields.title = input.title;
+      if (input.body !== document.body || uncertainFields.current.has("body"))
+        fields.body = input.body;
       if (Object.keys(fields).length > 0) {
+        submitted = fields;
         const saved = await api.editDocument(document.id, fields);
         if (mounted.current) storeDocument(saved);
       }
       if (mounted.current) setForm(null);
     } catch (failure) {
+      if (
+        submitted !== undefined &&
+        (!(failure instanceof ApiError) || failure.status === 408 || failure.status >= 500)
+      ) {
+        // A write without a confirmed response may already have reached the server.
+        if (submitted.title !== undefined) uncertainFields.current.add("title");
+        if (submitted.body !== undefined) uncertainFields.current.add("body");
+      }
       setError(documentError(failure));
     } finally {
       sending.current = false;

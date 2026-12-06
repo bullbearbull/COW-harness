@@ -595,12 +595,17 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const project = member(engine, c, c.req.param("projectId"));
     const input = await body(c, DocumentInput);
     const changeMeta = meta(c);
+    const key = postKey(c);
+    if (key === undefined) {
+      const document = board.createDocument({ ...input, projectId: project.id }, changeMeta);
+      return c.json({ document }, 201);
+    }
     const result = await runBoardPost(
       engine.boardCalls,
       {
         actorId: changeMeta.actor.id,
         scope: `api.document.create:${project.id}`,
-        key: postKey(c),
+        key,
         input,
       },
       () => {
