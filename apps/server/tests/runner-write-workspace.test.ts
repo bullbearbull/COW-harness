@@ -325,7 +325,7 @@ exec git "$@"
   30_000,
 );
 
-function adapterFixture() {
+function adapterFixture(overrideClient?: RunnerClient) {
   const base = "a".repeat(40);
   const sha = "b".repeat(40);
   const alternate = "c".repeat(40);
@@ -399,7 +399,7 @@ function adapterFixture() {
   repo.branches.set(`${repoName}:main`, base);
   const adapter = new RunnerWriteWorkspace({
     board,
-    client,
+    client: overrideClient ?? client,
     git,
     repo,
     read: unconnectedWorkspace,
@@ -432,6 +432,57 @@ function adapterFixture() {
     generation,
   };
 }
+
+it("sends scoped stop after decoding a large workspace status", async () => {
+  const generation = "87654321-4321-4321-8765-876543218765";
+  const stop = vi.fn<(scope: unknown) => void>();
+  const encode = (text: string) => new TextEncoder().encode(text);
+  // A streamed synthetic status response with valid JSON per-path records.
+  const entry = JSON.stringify({ path: `fixture/${"x".repeat(4050)}`, kind: "untracked" });
+  const batch = encode(`${entry},`.repeat(260));
+  expect(batch.byteLength * 33).toBeGreaterThan(32 * 1024 * 1024);
+  const client = new RunnerClient({
+    baseUrl: "http://127.0.0.1:8765",
+    token,
+    fetch: async (input, init) => {
+      const route = new URL(String(input)).pathname;
+      if (route === "/v1/sessions/stop") {
+        stop(JSON.parse(String(init?.body)));
+        return Response.json({ stopped: 1 });
+      }
+      expect(route).toBe("/v1/workspaces/status");
+      const status = JSON.stringify({
+        sessionId: "ses_fixture",
+        generation,
+        head: "a".repeat(40),
+        branch: "cow/sample",
+        clean: false,
+      });
+      const chunks = [
+        encode(`${status.slice(0, -1)},"changed":[`),
+        ...Array<Uint8Array>(33).fill(batch),
+        encode(`${entry}]}`),
+      ];
+      let i = 0;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            const chunk = chunks[i++];
+            if (chunk === undefined) controller.close();
+            else controller.enqueue(chunk);
+          },
+        }),
+      );
+    },
+  });
+  const f = adapterFixture(client);
+  await expect(f.adapter.stopAll(f.session.id)).resolves.toEqual({ stopped: 1 });
+  expect(stop).toHaveBeenCalledExactlyOnceWith({
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+    generation,
+  });
+});
 
 it("aliases each same-issue checked SHA in its exact slot and audits the verified import", async () => {
   const f = adapterFixture();

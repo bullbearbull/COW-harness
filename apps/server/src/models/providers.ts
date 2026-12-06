@@ -66,6 +66,99 @@ const AdapterModelConfig = z.strictObject({
 });
 
 /** The model a layer can use; configuration contains environment variable names, not keys. */
+const MODEL_JSON_RESPONSE_LIMIT = 16 * 1024 * 1024;
+const MODEL_ERROR_RESPONSE_LIMIT = 1024 * 1024;
+const MODEL_STREAM_RESPONSE_LIMIT = 64 * 1024 * 1024;
+const MODEL_STREAM_LINE_LIMIT = 2 * 1024 * 1024;
+
+/** The pinned SDKs send JSON strings and choose the reader from the request mode. */
+function isStreamingRequest(init: RequestInit | undefined): boolean {
+  if (typeof init?.body !== "string") return false;
+  try {
+    const input: unknown = JSON.parse(init.body);
+    return (
+      typeof input === "object" && input !== null && "stream" in input && input.stream === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Keep response parsing and retry classification in the existing SDK paths. */
+function boundedModelResponse(response: Response, stream: boolean): Response {
+  if (response.body === null) return response;
+  const limit = !response.ok
+    ? MODEL_ERROR_RESPONSE_LIMIT
+    : stream
+      ? MODEL_STREAM_RESPONSE_LIMIT
+      : MODEL_JSON_RESPONSE_LIMIT;
+  const reader = response.body.getReader();
+  let bytes = 0;
+  let line = 0;
+  let stopped = false;
+  const stop = (reason?: unknown) => {
+    if (stopped) return;
+    stopped = true;
+    // SDK error inspection may tee the stream; do not await cancellation.
+    void reader.cancel(reason).catch(() => undefined);
+    reader.releaseLock();
+  };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let next: ReadableStreamReadResult<Uint8Array>;
+        try {
+          next = await reader.read();
+        } catch (error) {
+          if (stopped) return;
+          stopped = true;
+          reader.releaseLock();
+          controller.error(error);
+          return;
+        }
+        if (stopped) return;
+        if (next.done) {
+          stopped = true;
+          reader.releaseLock();
+          controller.close();
+          return;
+        }
+        const chunk = next.value;
+        bytes += chunk.byteLength;
+        let oversized = bytes > limit;
+        if (stream && !oversized) {
+          for (const byte of chunk) {
+            if (byte === 0x0a || byte === 0x0d) line = 0;
+            else if (++line > MODEL_STREAM_LINE_LIMIT) {
+              oversized = true;
+              break;
+            }
+          }
+        }
+        if (oversized) {
+          stop();
+          controller.error(new TypeError("The model response exceeded its size limit."));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel: stop,
+    },
+    { highWaterMark: 0 },
+  );
+  const bounded = new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+  Object.defineProperties(bounded, {
+    url: { value: response.url },
+    redirected: { value: response.redirected },
+    type: { value: response.type },
+  });
+  return bounded;
+}
+
 export const ModelConfig = z.union([AdapterModelConfig, LegacyModelConfig]);
 export type ModelConfig = z.infer<typeof ModelConfig>;
 export const ModelCatalogConfig = z.record(z.string().min(1).max(100), ModelConfig);
@@ -212,14 +305,17 @@ function modelEntry(
   }
 
   const baseURL = base.href.replace(/\/$/, "");
-  const providerFetch: typeof fetch = (input, init) => {
+  const providerFetch: typeof fetch = async (input, init) => {
     if (apiKey !== undefined) {
       const destination = URL.parse(input instanceof Request ? input.url : input);
       if (destination === null || destination.origin !== base.origin)
         throw new CredentialOriginError("untrusted_origin");
       requireCredentialOrigin(destination, adapter, local, keyEnv, approved);
     }
-    return (customFetch ?? fetch)(input, { ...init, redirect: "error" });
+    return boundedModelResponse(
+      await (customFetch ?? fetch)(input, { ...init, redirect: "error" }),
+      isStreamingRequest(init),
+    );
   };
   if (dialect !== undefined && apiKey !== undefined) {
     return {

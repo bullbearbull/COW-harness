@@ -5,6 +5,7 @@ import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
+import { RunnerClient } from "../../runner/src/client.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
@@ -31,7 +32,8 @@ import {
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
-import type { WorkspacePrepare } from "../src/workers/workspace.js";
+import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
+import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
 import {
   FakeRepo,
   FakeWorkers,
@@ -1414,6 +1416,108 @@ describe("Worker finalization", () => {
             line.payload.result === "src/pending.ts",
         ),
     ).toBe(true);
+  });
+
+  it("records a large scoped discard and strictly checks the workspace afterward", async () => {
+    const f = await fixture();
+    const generation = "87654321-4321-4321-8765-876543218765";
+    const reportedPath = "src/fixture-uncommitted.ts";
+    const encode = (text: string) => new TextEncoder().encode(text);
+    // Escaped characters expand on the wire without buffering the entire fixture body here.
+    const segment = String.fromCharCode(1).repeat(250);
+    const fixturePath = Array(15).fill(segment).join("/");
+    const pathItem = JSON.stringify(fixturePath);
+    const middle = encode(`,${pathItem}`.repeat(100));
+    expect(15 * middle.byteLength).toBeGreaterThan(32 * 1024 * 1024);
+    expect(15 * middle.byteLength).toBeLessThan(128 * 1024 * 1024);
+    let dirty = true;
+    let discardCalls = 0;
+    let strictAfterDiscard = 0;
+    const client = new RunnerClient({
+      baseUrl: "http://127.0.0.1:8765",
+      token: "fixture-only",
+      fetch: async (input, init) => {
+        const route = new URL(String(input)).pathname;
+        const body = JSON.parse(String(init?.body));
+        expect(body.issueId).toBe(f.issueId);
+        switch (route) {
+          case "/v1/workspaces/status":
+            if (!dirty && body.includeIgnored === true && body.attestIndex !== false) {
+              strictAfterDiscard++;
+              expect(
+                f.engine.log
+                  .list({ types: ["activity.created"] })
+                  .some(
+                    ({ line }) =>
+                      line.payload.action === "discard_uncommitted" &&
+                      String(line.payload.result).startsWith(reportedPath),
+                  ),
+              ).toBe(true);
+            }
+            return Response.json({
+              branch: BRANCH,
+              head: BASE,
+              generation,
+              sessionId: f.session,
+              prepareComplete: true,
+              clean: !dirty,
+              changed: dirty ? [{ path: reportedPath, kind: "untracked" }] : [],
+            });
+          case "/v1/sessions/stop":
+            expect(body).toMatchObject({ sessionId: f.session, generation });
+            return Response.json({ stopped: 1 });
+          case "/v1/sessions/termination-status":
+            expect(body).toMatchObject({ sessionId: f.session, generation });
+            return Response.json({ state: "gone" });
+          case "/v1/workspaces/discard": {
+            expect(body).toMatchObject({ sessionId: f.session, generation });
+            discardCalls++;
+            dirty = false;
+            const chunks = [
+              encode(`{"paths":[${JSON.stringify(reportedPath)}`),
+              ...Array<Uint8Array>(15).fill(middle),
+              encode("]}"),
+            ];
+            let index = 0;
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  const chunk = chunks[index++];
+                  if (chunk === undefined) controller.close();
+                  else controller.enqueue(chunk);
+                },
+              }),
+            );
+          }
+          default:
+            throw new Error(`Unexpected fixture route: ${route}`);
+        }
+      },
+    });
+    const workspace = new RunnerWriteWorkspace({
+      board: f.engine.board,
+      client,
+      read: unconnectedWorkspace,
+      repo: f.repo,
+      git: { checkoutSeed: vi.fn(), retained: vi.fn(), seed: vi.fn() },
+      source: () => ({ source: "/fixture/unused" }),
+      admit: () => true,
+    });
+    const finalizer = new WorkerFinalizer({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      repo: f.repo,
+      workspace,
+      git: f.git,
+      attempts: 1,
+      retryDelayMs: 0,
+    });
+    await finalizer.finalize(f.session, "done");
+    expect(discardCalls).toBe(1);
+    expect(strictAfterDiscard).toBeGreaterThan(0);
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
   });
 
   it("holds the branch without reinspecting when correction cleanup cannot be verified", async () => {
