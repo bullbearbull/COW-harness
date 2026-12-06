@@ -4,6 +4,7 @@ import {
   Effort,
   type ErrorCode,
   IdempotencyKey,
+  isClosedThread,
   MergeHostOutcome,
   MessageKind,
   ModelAssignmentChange,
@@ -432,10 +433,22 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
         return { messageId: stored.id };
       }
 
+      // A closed-thread rejection must be recorded outside the successful-write transaction.
+      if (isClosedThread(thread.status)) return { closedThread: thread };
+
       const message = { messageId: engine.postThreadMessage(thread.id, personId, text).id };
       engine.board.saveIdempotent(personId, scope, key, inputHash, message);
       return message;
     });
+    if (receipt.closedThread !== undefined) {
+      const thread = receipt.closedThread;
+      engine.board.requireOpenThread(
+        thread,
+        { actor: { kind: "human", id: personId }, trust: "principal", threadId: thread.id },
+        "message",
+      );
+      throw new Error("Expected a closed thread.");
+    }
     return c.json(receipt, 201);
   });
 
