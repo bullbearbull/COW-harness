@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { DecisionView, ThreadDetail, ThreadView } from "../src/api/types";
 import { DecisionCard } from "../src/components/DecisionCard";
+import { createMessageSubmissionStore } from "../src/components/MessageForm";
 import {
   CARD,
   COMPLETE_SETUP,
@@ -1056,6 +1057,108 @@ it.each([false, true])("recovers the thread submission after 403 (edited: %s)", 
     expect(stored.size).toBe(1);
   }
 });
+
+it.each(["receipt", "unknown"] as const)(
+  "keeps one thread send in flight across an access remount, then reconciles %s",
+  async (outcome) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    const path = `${THREAD_PATH}/messages`;
+    const draft = "In-flight replay draft.";
+    const stored = new Map<string, { messageId: string }>();
+    const pending = deferredResponse();
+    const save = () => {
+      const key = new Headers(server.fetchImpl.mock.lastCall?.[1]?.headers).get("Idempotency-Key");
+      if (key === null) throw new Error("Missing thread submission key.");
+      const receipt = stored.get(key) ?? { messageId: eventId(8 + stored.size) };
+      stored.set(key, receipt);
+      return receipt;
+    };
+    server.reply(path, async () => {
+      save();
+      throw new TypeError("The first response was lost after storage.");
+    });
+    server.reply(path, () => pending.pending);
+    server.reply(path, async () => Response.json(save(), { status: 201 }));
+
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const original = screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+    await user.type(original, draft);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(await screen.findByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(count(server, path)).toBe(2));
+
+    const denyAndRestore = async (eventNumber: number) => {
+      server.reply(THREAD_PATH, async () => new Response(null, { status: 403 }));
+      await act(async () => server.note(eventNumber, `Access transition ${eventNumber}`));
+      expect(await screen.findByText("You no longer have access to this thread.")).toBeTruthy();
+      expect(screen.queryByLabelText("Thread message")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Refresh thread" }));
+      return screen.findByLabelText<HTMLTextAreaElement>("Thread message");
+    };
+    const remounted = await denyAndRestore(7);
+    expect(remounted).not.toBe(original);
+    expect(remounted.value).toBe(draft);
+    expect(remounted.disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Sending…" }).disabled).toBe(true);
+    const form = remounted.closest("form");
+    if (!form) throw new Error("Missing thread form");
+    fireEvent.submit(form);
+    expect(count(server, path)).toBe(2);
+
+    const receipt = [...stored.values()][0];
+    if (!receipt) throw new Error("Missing saved fixture receipt");
+    await act(async () =>
+      pending.release(
+        outcome === "receipt"
+          ? Response.json(receipt, { status: 201 })
+          : new Response(null, { status: 503 }),
+      ),
+    );
+    if (outcome === "unknown") {
+      expect(remounted.value).toBe(draft);
+      await user.click(await screen.findByRole("button", { name: "Send again" }));
+    }
+    await waitFor(() => expect(remounted.value).toBe(""));
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    expect(screen.queryByText(/Delivery could not be confirmed/)).toBeNull();
+    const afterReceipt = await denyAndRestore(8);
+    expect(afterReceipt.value).toBe("");
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    const keys = server.fetchImpl.mock.calls
+      .filter(([target]) => target === path)
+      .map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(keys).toHaveLength(outcome === "receipt" ? 2 : 3);
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(new Set(keys).size).toBe(1);
+    expect(stored.size).toBe(1);
+  },
+);
+
+it.each([false, true])(
+  "ignores an obsolete same-key failure around a receipt (after: %s)",
+  (after) => {
+    const store = createMessageSubmissionStore();
+    const unknown = new TypeError("Missing response");
+    store.edit("One delivery");
+    const first = store.begin(false, true);
+    if (!first) throw new Error("Missing first submission");
+    expect(store.begin(false, true)).toBeUndefined();
+    store.fail(first, unknown);
+    const second = store.begin(false, true);
+    if (!second) throw new Error("Missing retry submission");
+    expect(second.key).toBe(first.key);
+    if (!after) {
+      store.fail(first, unknown);
+      expect(store.getSnapshot().attempt?.sending).toBe(true);
+    }
+    store.confirm({ ...second });
+    if (after) store.fail(first, unknown);
+    store.hide();
+    expect(store.getSnapshot()).toEqual({ text: "", error: "" });
+  },
+);
 
 it("drops an unconfirmed thread submission on disconnect and a new connection", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
