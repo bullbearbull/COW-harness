@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import type { DocumentsClient, DocumentText, ProjectDocument } from "../api/documents";
 import { errorMessage } from "./MessageForm";
@@ -15,10 +15,13 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   const [documents, setDocuments] = useState<ProjectDocument[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [listError, setListError] = useState("");
+  const [firstPageFailed, setFirstPageFailed] = useState(false);
   const [listPending, setListPending] = useState(true);
   const listRead = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
   const detailRead = useRef<AbortController | null>(null);
   const [document, setDocument] = useState<ProjectDocument | null>(null);
+  const [retryDocumentId, setRetryDocumentId] = useState<string | null>(null);
   const [detailPending, setDetailPending] = useState(false);
   const [form, setForm] = useState<"create" | "edit" | null>(null);
   const [draft, setDraft] = useState<DocumentText>(blank);
@@ -27,65 +30,77 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   const [sendingUi, setSendingUi] = useState(false);
   const attempt = useRef<{ input: DocumentText; key: string } | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    api
-      .listDocuments(undefined, controller.signal)
-      .then((page) => {
+  const loadPage = useCallback(
+    async (pageCursor?: string) => {
+      if (listRead.current !== null || sending.current) return;
+      const controller = new AbortController();
+      listRead.current = controller;
+      setListPending(true);
+      setListError("");
+      setFirstPageFailed(false);
+      try {
+        const page = await api.listDocuments(pageCursor, controller.signal);
+        if (controller.signal.aborted) return;
+        setDocuments((previous) => {
+          if (pageCursor === undefined) {
+            const included = new Set(page.documents.map((row) => row.id));
+            return [...page.documents, ...previous.filter((row) => !included.has(row.id))];
+          }
+          const seen = new Set(previous.map((row) => row.id));
+          return [...previous, ...page.documents.filter((row) => !seen.has(row.id))];
+        });
+        setCursor(page.nextCursor);
+      } catch (failure) {
         if (!controller.signal.aborted) {
-          setDocuments(page.documents);
-          setCursor(page.nextCursor);
+          setListError(documentError(failure));
+          setFirstPageFailed(pageCursor === undefined);
         }
-      })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setListError(documentError(failure));
-      })
-      .finally(() => {
+      } finally {
+        if (listRead.current === controller) listRead.current = null;
         if (!controller.signal.aborted) setListPending(false);
-      });
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    mounted.current = true;
+    void loadPage();
     return () => {
-      controller.abort();
-      listRead.current?.abort();
+      mounted.current = false;
+      const list = listRead.current;
+      listRead.current = null;
+      list?.abort();
       detailRead.current?.abort();
     };
-  }, [api]);
+  }, [loadPage]);
 
-  async function loadMore() {
-    if (cursor === null || listRead.current !== null || sending.current) return;
-    const controller = new AbortController();
-    listRead.current = controller;
-    setListPending(true);
-    setListError("");
-    try {
-      const page = await api.listDocuments(cursor, controller.signal);
-      if (controller.signal.aborted) return;
-      setDocuments((previous) => {
-        const seen = new Set(previous.map((row) => row.id));
-        return [...previous, ...page.documents.filter((row) => !seen.has(row.id))];
-      });
-      setCursor(page.nextCursor);
-    } catch (failure) {
-      if (!controller.signal.aborted) setListError(documentError(failure));
-    } finally {
-      listRead.current = null;
-      if (!controller.signal.aborted) setListPending(false);
-    }
+  function storeDocument(saved: ProjectDocument) {
+    setDocuments((previous) =>
+      previous.some((row) => row.id === saved.id)
+        ? previous.map((row) => (row.id === saved.id ? saved : row))
+        : [...previous, saved],
+    );
+    setDocument(saved);
   }
 
   async function open(id: string) {
-    if (sending.current) return;
     detailRead.current?.abort();
     const controller = new AbortController();
     detailRead.current = controller;
     setDocument(null);
     setForm(null);
     setError("");
+    setRetryDocumentId(null);
     setDetailPending(true);
     try {
       const result = await api.getDocument(id, controller.signal);
-      if (!controller.signal.aborted) setDocument(result);
+      if (!controller.signal.aborted) storeDocument(result);
     } catch (failure) {
-      if (!controller.signal.aborted) setError(documentError(failure));
+      if (!controller.signal.aborted) {
+        setError(documentError(failure));
+        setRetryDocumentId(id);
+      }
     } finally {
       if (!controller.signal.aborted) setDetailPending(false);
     }
@@ -98,6 +113,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     setDocument(null);
     setDraft(blank);
     setError("");
+    setRetryDocumentId(null);
     attempt.current = null;
     setForm("create");
   }
@@ -110,7 +126,6 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     setSendingUi(true);
     setError("");
     try {
-      let saved: ProjectDocument;
       if (form === "create") {
         const previous = attempt.current;
         const key =
@@ -118,19 +133,21 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
             ? previous.key
             : globalThis.crypto.randomUUID();
         attempt.current = { input, key };
-        saved = await api.createDocument(input, key);
+        const receipt = await api.createDocument(input, key);
         attempt.current = null;
-      } else {
-        if (document === null) return;
-        saved = await api.editDocument(document.id, input);
+        // The create response can be masked or replay an older snapshot.
+        if (mounted.current) await open(receipt.id);
+        return;
       }
-      setDocuments((previous) =>
-        previous.some((row) => row.id === saved.id)
-          ? previous.map((row) => (row.id === saved.id ? saved : row))
-          : [...previous, saved],
-      );
-      setDocument(saved);
-      setForm(null);
+      if (document === null) return;
+      const fields: Partial<DocumentText> = {};
+      if (input.title !== document.title) fields.title = input.title;
+      if (input.body !== document.body) fields.body = input.body;
+      if (Object.keys(fields).length > 0) {
+        const saved = await api.editDocument(document.id, fields);
+        if (mounted.current) storeDocument(saved);
+      }
+      if (mounted.current) setForm(null);
     } catch (failure) {
       setError(documentError(failure));
     } finally {
@@ -146,6 +163,11 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
         New document
       </button>
       {listError && <p role="alert">{listError}</p>}
+      {firstPageFailed && (
+        <button type="button" onClick={() => void loadPage()} disabled={sendingUi}>
+          Retry documents
+        </button>
+      )}
       {listPending && <p role="status">Loading documents…</p>}
       <ul aria-label="Documents list">
         {documents.map((row) => (
@@ -157,11 +179,20 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
         ))}
       </ul>
       {cursor !== null && (
-        <button type="button" onClick={() => void loadMore()} disabled={listPending || sendingUi}>
+        <button
+          type="button"
+          onClick={() => void loadPage(cursor)}
+          disabled={listPending || sendingUi}
+        >
           More documents
         </button>
       )}
       {error && <p role="alert">{error}</p>}
+      {retryDocumentId !== null && (
+        <button type="button" onClick={() => void open(retryDocumentId)} disabled={sendingUi}>
+          Retry document
+        </button>
+      )}
       {detailPending && <p role="status">Loading document…</p>}
       {form !== null ? (
         <form

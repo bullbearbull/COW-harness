@@ -29,18 +29,18 @@ export class DocumentsClient extends ApiClient {
     return document;
   }
 
-  async createDocument(input: DocumentText, key: string): Promise<ProjectDocument> {
-    const { document } = await this.request<{ document: ProjectDocument }>(
+  async createDocument(input: DocumentText, key: string): Promise<{ id: string }> {
+    const { document } = await this.request<{ document: { id: string } }>(
       `${projectPath(this.connection)}/documents`,
       input,
       undefined,
       "POST",
       key,
     );
-    return document;
+    return { id: document.id };
   }
 
-  async editDocument(id: string, input: DocumentText): Promise<ProjectDocument> {
+  async editDocument(id: string, input: Partial<DocumentText>): Promise<ProjectDocument> {
     const { document } = await this.request<{ document: ProjectDocument }>(
       `/api/documents/${encodeURIComponent(id)}`,
       input,

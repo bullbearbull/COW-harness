@@ -95,15 +95,16 @@ it("lists additional pages, opens a text-only document, and saves title and body
 
 it("keeps a failed draft and reuses only the same send's key", async () => {
   const keys: (string | null)[] = [];
+  const stored = new Map();
   const user = setup(async (input, options) => {
-    expect(new URL(String(input), window.location.origin).pathname).toBe(projectPath);
+    const path = new URL(String(input), window.location.origin).pathname;
+    if (path !== projectPath) return Response.json({ document: stored.get(path) });
     if (options?.method !== "POST") return Response.json({ documents: [], nextCursor: null });
     keys.push(new Headers(options.headers).get("Idempotency-Key"));
     if (keys.length === 1) return failure(503, "Try again later.");
-    return Response.json(
-      { document: { id: String(keys.length), ...JSON.parse(String(options.body)) } },
-      { status: 201 },
-    );
+    const document = { id: String(keys.length), ...JSON.parse(String(options.body)) };
+    stored.set(`/api/documents/${document.id}`, document);
+    return Response.json({ document }, { status: 201 });
   });
   await waitFor(() => expect(screen.queryByText("Loading documents…")).toBeNull());
   const fill = (title: string) => {
@@ -138,4 +139,88 @@ it.each([403, 404])("shows the same safe not-found message for %s", async (statu
   );
   await user.click(await screen.findByRole("button", { name: "First" }));
   expect((await screen.findByRole("alert")).textContent).toBe("문서를 찾을 수 없음");
+});
+
+it("treats a create receipt as an ID and patches only changed fields from the freshly read document", async () => {
+  const example =
+    "Authorization: Bearer fixture-not-a-credential\nhttps://example.test/page?filter=active";
+  const canonical = { id: "created", title: "Current stored title", body: example };
+  const writes: unknown[] = [];
+  let postCount = 0;
+  let getCount = 0;
+  const user = setup(async (input, options) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    if (path === projectPath && options?.method === "POST") {
+      postCount++;
+      expect(JSON.parse(String(options.body)).body).toBe(example);
+      return Response.json(
+        {
+          document: {
+            id: canonical.id,
+            title: "Stale receipt title",
+            body: "<SECRET> https://example.test/page",
+          },
+        },
+        { status: 201 },
+      );
+    }
+    if (path === projectPath) return Response.json({ documents: [], nextCursor: null });
+    if (path === "/api/documents/created") {
+      if (options?.method === "PATCH") {
+        const fields = JSON.parse(String(options.body));
+        writes.push(fields);
+        return Response.json({ document: { ...canonical, ...fields } });
+      }
+      getCount++;
+      return getCount === 1
+        ? failure(503, "Could not read saved document.")
+        : Response.json({ document: canonical });
+    }
+    throw new Error("Unexpected document request");
+  });
+  await waitFor(() => expect(screen.queryByText("Loading documents…")).toBeNull());
+  await user.click(screen.getByRole("button", { name: "New document" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Submitted title" } });
+  fireEvent.change(screen.getByLabelText("Body"), { target: { value: example } });
+  await user.click(screen.getByRole("button", { name: "Create document" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not read saved document.");
+  expect(screen.queryByText("Stale receipt title")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Edit document" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Retry document" }));
+  expect(await screen.findByRole("heading", { name: canonical.title })).toBeTruthy();
+  const detail = screen.getByRole("article", { name: "Document detail" });
+  expect(detail.querySelector("p")?.textContent).toBe(example);
+  await user.click(screen.getByRole("button", { name: "Edit document" }));
+  expect((screen.getByLabelText("Body") as HTMLTextAreaElement).value).toBe(example);
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(writes).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Edit document" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Renamed" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  await screen.findByRole("heading", { name: "Renamed" });
+  expect(writes).toEqual([{ title: "Renamed" }]);
+  expect(postCount).toBe(1);
+  expect(getCount).toBe(2);
+});
+
+it("retries the first page without clearing an open draft", async () => {
+  let reads = 0;
+  const user = setup(async (input) => {
+    expect(String(input)).toBe(projectPath);
+    reads++;
+    return reads === 1
+      ? failure(503, "List temporarily unavailable.")
+      : Response.json({ documents: [first], nextCursor: null });
+  });
+  expect((await screen.findByRole("alert")).textContent).toBe("List temporarily unavailable.");
+  await user.click(screen.getByRole("button", { name: "New document" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "My draft" } });
+  fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Untouched draft body" } });
+  await user.click(screen.getByRole("button", { name: "Retry documents" }));
+  expect(await screen.findByRole("button", { name: "First" })).toBeTruthy();
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("My draft");
+  expect((screen.getByLabelText("Body") as HTMLTextAreaElement).value).toBe("Untouched draft body");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(reads).toBe(2);
 });
