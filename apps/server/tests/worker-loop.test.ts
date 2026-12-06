@@ -1,6 +1,7 @@
 import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { agentWake } from "../src/db/schema.js";
@@ -498,8 +499,23 @@ describe("BuiltinWorkers", () => {
       { text: DONE },
     ]);
     const f = fixture(model, { spec: { tools: ["git_commit"] } });
-    await f.start();
-    await f.until("complete");
+    let unsubscribe = () => {};
+    const terminal = new Promise<string>((resolve) => {
+      unsubscribe = f.engine.log.subscribe(({ line }) => {
+        if (
+          line.payload.sessionId === f.row.id &&
+          (line.type === WORKER_COMPLETED || line.type === WORKER_FAILED)
+        )
+          resolve(line.type);
+      });
+    });
+    try {
+      await f.start();
+      expect(await terminal).toBe(WORKER_COMPLETED);
+      expect(f.state()).toBe("complete");
+    } finally {
+      unsubscribe();
+    }
     expect(f.workspace.calls).toHaveLength(0);
     expect(f.actions()).toHaveLength(3);
     expect(f.actions().every((entry) => entry.result?.includes("invalid_input"))).toBe(true);
