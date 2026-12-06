@@ -1,10 +1,11 @@
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { ApiError } from "../api/client";
 import type { DecisionView } from "../api/types";
+import { withWriteDeadline } from "../api/write-deadline";
 import { errorMessage } from "./MessageForm";
 
 type AnswerAttempt =
-  | { index: number; key: string; state: "sending" | "unconfirmed" }
+  | { index: number; key: string; state: "sending" | "unconfirmed" | "interrupted" }
   | { index: number; key: string; state: "rejected"; error: string }
   | { index: number; state: "accepted" };
 
@@ -25,7 +26,7 @@ function setAttempt(scope: object, id: string, next: AnswerAttempt) {
 interface Props {
   decision: DecisionView;
   attemptScope?: object;
-  onChoose: (index: number, key: string) => Promise<unknown>;
+  onChoose: (index: number, key: string, signal: AbortSignal) => Promise<unknown>;
   onAccepted: () => void;
   stale: boolean;
 }
@@ -34,6 +35,9 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
   const localScope = useRef({});
   const scope = attemptScope ?? localScope.current;
   const { id, request, status, chosen, execution } = decision;
+  const activeWrite = useRef<AbortController | undefined>(undefined);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a different card or client ends this view's write.
+  useEffect(() => () => activeWrite.current?.abort(), [scope, id]);
   const readAttempt = useCallback(() => attempts.get(scope)?.get(id), [scope, id]);
   const subscribe = useCallback(
     (changed: () => void) => {
@@ -50,7 +54,10 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
     [scope],
   );
   const attempt = useSyncExternalStore(subscribe, readAttempt, readAttempt);
-  const pendingChoice = attempt?.state === "unconfirmed" ? attempt.index : undefined;
+  const pendingChoice =
+    attempt?.state === "unconfirmed" || attempt?.state === "interrupted"
+      ? attempt.index
+      : undefined;
   const open = status === "open" && attempt?.state !== "accepted";
   const answered = status === "answered" || (status === "open" && attempt?.state === "accepted");
   const choice = status === "answered" ? chosen : attempt?.index;
@@ -62,14 +69,23 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
       status !== "open" ||
       previous?.state === "sending" ||
       previous?.state === "accepted" ||
-      (previous?.state === "unconfirmed" && previous.index !== index)
+      ((previous?.state === "unconfirmed" || previous?.state === "interrupted") &&
+        previous.index !== index)
     )
       return;
     const key = previous?.index === index ? previous.key : globalThis.crypto.randomUUID();
+    const controller = new AbortController();
+    activeWrite.current = controller;
     setAttempt(scope, id, { key, index, state: "sending" });
     try {
-      await onChoose(index, key);
+      await withWriteDeadline(controller.signal, (signal) => onChoose(index, key, signal));
+      controller.signal.throwIfAborted();
     } catch (failure) {
+      if (controller.signal.aborted) {
+        // Navigation is quiet, but a later view must still reuse the same key.
+        setAttempt(scope, id, { key, index, state: "interrupted" });
+        return;
+      }
       const rejected =
         failure instanceof ApiError &&
         failure.status >= 400 &&
@@ -83,6 +99,8 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
           : { key, index, state: "unconfirmed" },
       );
       return;
+    } finally {
+      if (activeWrite.current === controller) activeWrite.current = undefined;
     }
     setAttempt(scope, id, { index, state: "accepted" });
     onAccepted();
@@ -133,7 +151,7 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
             : "Unknown error."}
         </p>
       )}
-      {open && pendingChoice !== undefined && (
+      {open && attempt?.state === "unconfirmed" && (
         <p role="alert">The answer could not be confirmed. Retry the same choice.</p>
       )}
       {open && attempt?.state === "rejected" && <p role="alert">{attempt.error}</p>}

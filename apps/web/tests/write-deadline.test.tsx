@@ -1,0 +1,288 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { BoardClient, type BoardIssue } from "../src/api/board";
+import { ApiClient } from "../src/api/client";
+import type { DecisionView } from "../src/api/types";
+import { IssueDetail } from "../src/components/IssueDetail";
+import { WorkspaceDecisionCard } from "../src/components/MergeDecisionCard";
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+const connection = { baseUrl: "", token: "fixture", projectId: "project-1" };
+const decision: DecisionView = {
+  id: "decision-1",
+  status: "open",
+  request: {
+    question: "Choose a path",
+    recommended: 0,
+    options: [
+      { label: "Alpha", consequence: "First path" },
+      { label: "Beta", consequence: "Second path" },
+    ],
+  },
+  requestMessageId: "request-1",
+  chosen: null,
+  answeredAt: null,
+  executedAt: null,
+  execution: null,
+};
+const message = "저장을 확인하지 못했어요. 다시 읽은 뒤 확인해 주세요.";
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function decisionFixture(first: () => Promise<Response>) {
+  const fetchImpl = vi
+    .fn<typeof fetch>()
+    .mockImplementationOnce(first)
+    .mockImplementation(async () => Response.json({ messageId: "receipt" }));
+  const api = new ApiClient(connection, fetchImpl);
+  const accepted = vi.fn();
+  const card = () => (
+    <WorkspaceDecisionCard
+      api={api}
+      decision={decision}
+      stale={false}
+      onAccepted={accepted}
+      threadId="thread-1"
+      revision={0}
+    />
+  );
+  return { fetchImpl, card, accepted };
+}
+
+it.each(["fetch", "body"] as const)(
+  "aborts a stuck decision %s and retries the same choice and key",
+  async (phase) => {
+    const hold = deferred<Response>();
+    const body = deferred<object>();
+    const f = decisionFixture(() => {
+      if (phase === "fetch") return hold.promise;
+      const response = new Response(null, { status: 201 });
+      vi.spyOn(response, "json").mockReturnValue(body.promise);
+      return Promise.resolve(response);
+    });
+    render(f.card());
+    fireEvent.click(screen.getByRole("button", { name: "Choose Alpha" }));
+    const [firstUrl, first] = f.fetchImpl.mock.calls[0] ?? [];
+    expect(firstUrl).toBe("/api/decisions/decision-1/answer");
+    const key = new Headers(first?.headers).get("Idempotency-Key");
+    expect(key).toMatch(/^[0-9a-f-]{36}$/i);
+    await advance(29_999);
+    expect(first?.signal?.aborted).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await advance(1);
+    expect(first?.signal?.aborted).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("could not be confirmed");
+    const alternative = screen.getByRole<HTMLButtonElement>("button", { name: "Choose Beta" });
+    expect(alternative.disabled).toBe(true);
+    fireEvent.click(alternative);
+    expect(f.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(f.accepted).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry Alpha" }));
+    await act(async () => {});
+    const [, second] = f.fetchImpl.mock.calls[1] ?? [];
+    expect(new Headers(second?.headers).get("Idempotency-Key")).toBe(key);
+    expect(second?.body).toBe(first?.body);
+    expect(screen.getByText("Answered")).toBeTruthy();
+    await act(async () => {
+      hold.resolve(Response.json({ messageId: "late" }));
+      body.resolve({ messageId: "late" });
+    });
+    expect(f.accepted).toHaveBeenCalledOnce();
+  },
+);
+
+it("quietly aborts a decision when its view leaves and preserves the pending key", async () => {
+  const hold = deferred<Response>();
+  const f = decisionFixture(() => hold.promise);
+  const view = render(f.card());
+  fireEvent.click(screen.getByRole("button", { name: "Choose Alpha" }));
+  const [, first] = f.fetchImpl.mock.calls[0] ?? [];
+  view.unmount();
+  await advance(30_000);
+  expect(first?.signal?.aborted).toBe(true);
+  render(f.card());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(f.accepted).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry Alpha" }));
+  await act(async () => {});
+  const [, second] = f.fetchImpl.mock.calls[1] ?? [];
+  expect(new Headers(second?.headers).get("Idempotency-Key")).toBe(
+    new Headers(first?.headers).get("Idempotency-Key"),
+  );
+  expect(f.accepted).toHaveBeenCalledOnce();
+});
+
+const path = "/api/issues/issue-1";
+const baseline: BoardIssue = {
+  id: "issue-1",
+  key: "APP-1",
+  teamId: "team",
+  statusId: "open",
+  threadId: null,
+  title: "Original title",
+  description: "Original body",
+};
+
+function issueFixture() {
+  let issue = baseline;
+  let reads = 0;
+  const writes: Array<{
+    signal: AbortSignal | null | undefined;
+    resolveBody: (value: object) => void;
+  }> = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input), window.location.origin).pathname;
+    if (url === "/api/projects/project-1/teams")
+      return Response.json({
+        teams: [
+          {
+            id: "team",
+            key: "APP",
+            name: "Team",
+            statuses: [
+              { id: "open", teamId: "team", name: "Open", position: 0, type: "backlog" },
+              { id: "working", teamId: "team", name: "Working", position: 1, type: "started" },
+            ],
+          },
+        ],
+        nextCursor: null,
+      });
+    if (init?.method === "PATCH" && (url === path || url === `${path}/status`)) {
+      const hold = deferred<object>();
+      const response = new Response(null, { status: 200 });
+      vi.spyOn(response, "json").mockReturnValue(hold.promise);
+      writes.push({ signal: init.signal, resolveBody: hold.resolve });
+      return response;
+    }
+    if (url === path) {
+      reads++;
+      return Response.json({ issue });
+    }
+    if (url === `${path}/preserved-refs`) return Response.json({ refs: [] });
+    const key = url.split("/").at(-1);
+    if (key === "comments" || key === "links" || key === "sessions")
+      return Response.json({ [key]: [], nextCursor: null });
+    return new Response(null, { status: 404 });
+  });
+  const api = new BoardClient(connection, fetchImpl);
+  return {
+    writes,
+    reads: () => reads,
+    changeRemotely: (fields: Partial<BoardIssue>) => {
+      issue = { ...issue, ...fields };
+    },
+    mount: () => render(<IssueDetail api={api} revisionFor={() => 0} id={baseline.id} />),
+  };
+}
+
+function draft() {
+  const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+  const description = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Description" });
+  fireEvent.change(title, { target: { value: "Draft title" } });
+  fireEvent.change(description, { target: { value: "Draft body" } });
+  return {
+    title,
+    description,
+    save: screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }),
+  };
+}
+
+it("unlocks both issue writes, rereads once for each timeout, and retains the edit draft", async () => {
+  const f = issueFixture();
+  f.mount();
+  await act(async () => {});
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Issue status" });
+  const edit = screen.getByRole<HTMLButtonElement>("button", { name: "Edit issue" });
+  expect(select.disabled).toBe(false);
+  fireEvent.change(select, { target: { value: "working" } });
+  expect(edit.disabled).toBe(true);
+  f.changeRemotely({ statusId: "working" });
+  await advance(29_999);
+  expect(f.reads()).toBe(1);
+  expect(f.writes[0]?.signal?.aborted).toBe(false);
+  await advance(1);
+  expect(f.writes[0]?.signal?.aborted).toBe(true);
+  expect(edit.disabled).toBe(false);
+  expect(select.value).toBe("working");
+  expect(
+    within(screen.getByRole("region", { name: "Status" })).getByRole("alert").textContent,
+  ).toBe(message);
+  expect(f.reads()).toBe(2);
+
+  fireEvent.click(edit);
+  const { title, description, save } = draft();
+  fireEvent.click(save);
+  expect(select.disabled).toBe(true);
+  await advance(30_000);
+  expect(f.writes[1]?.signal?.aborted).toBe(true);
+  expect(select.disabled).toBe(false);
+  expect(title.value).toBe("Draft title");
+  expect(description.value).toBe("Draft body");
+  expect(save.matches(":disabled")).toBe(false);
+  expect(
+    within(screen.getByRole("form", { name: "Edit issue" })).getByRole("alert").textContent,
+  ).toBe(message);
+  expect(f.reads()).toBe(3);
+  expect(f.writes).toHaveLength(2);
+  await act(async () => {
+    for (const write of f.writes)
+      write.resolveBody({ issue: { ...baseline, title: "Late reply" } });
+  });
+  expect(f.reads()).toBe(3);
+  expect(title.value).toBe("Draft title");
+});
+
+it("accepts a response before the deadline and does not schedule a later reload", async () => {
+  const f = issueFixture();
+  f.mount();
+  await act(async () => {});
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Issue status" });
+  fireEvent.change(select, { target: { value: "working" } });
+  await advance(29_999);
+  f.changeRemotely({ statusId: "working" });
+  await act(async () => f.writes[0]?.resolveBody({ issue: { ...baseline, statusId: "working" } }));
+  await advance(1);
+  expect(f.writes[0]?.signal?.aborted).toBe(false);
+  expect(select.value).toBe("working");
+  expect(select.disabled).toBe(false);
+  expect(f.reads()).toBe(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it.each(["status", "edit"] as const)(
+  "quietly aborts issue %s when its view leaves",
+  async (mode) => {
+    const f = issueFixture();
+    const view = f.mount();
+    await act(async () => {});
+    if (mode === "status") {
+      fireEvent.change(screen.getByRole("combobox", { name: "Issue status" }), {
+        target: { value: "working" },
+      });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+      fireEvent.click(draft().save);
+    }
+    expect(f.writes).toHaveLength(1);
+    view.unmount();
+    await advance(30_000);
+    expect(f.writes[0]?.signal?.aborted).toBe(true);
+    expect(f.reads()).toBe(1);
+    f.mount();
+    await act(async () => {});
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(f.reads()).toBe(2);
+  },
+);
