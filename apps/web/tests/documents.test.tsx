@@ -224,3 +224,36 @@ it("retries the first page without clearing an open draft", async () => {
   expect(screen.queryByRole("alert")).toBeNull();
   expect(reads).toBe(2);
 });
+
+it("resends an unconfirmed field even after its draft returns to the old value", async () => {
+  let stored = first;
+  const patches: unknown[] = [];
+  const user = setup(async (input, options) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    if (path === projectPath) return Response.json({ documents: [stored], nextCursor: null });
+    if (path !== "/api/documents/first") throw new Error("Unexpected document path");
+    if (options?.method === "PATCH") {
+      const patch = JSON.parse(String(options.body));
+      patches.push(patch);
+      stored = { ...stored, ...patch };
+      if (patches.length === 1) throw new Error("Synthetic lost response");
+    }
+    return Response.json({ document: stored });
+  });
+  await user.click(await screen.findByRole("button", { name: first.title }));
+  await user.click(await screen.findByRole("button", { name: "Edit document" }));
+  const title = screen.getByLabelText("Title");
+  fireEvent.change(title, { target: { value: "Changed before response loss" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(stored.title).toBe("Changed before response loss");
+  fireEvent.change(title, { target: { value: first.title } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  await screen.findByRole("heading", { name: first.title });
+  expect(patches).toEqual([{ title: "Changed before response loss" }, { title: first.title }]);
+  expect(stored).toEqual(first);
+  await user.click(screen.getByRole("button", { name: "Edit document" }));
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(patches).toHaveLength(2);
+});

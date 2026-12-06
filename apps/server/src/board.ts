@@ -2767,6 +2767,7 @@ export class Board extends BoardData {
           or(
             like(t.idempotency.tool, "api.issue.create:%"),
             like(t.idempotency.tool, "api.comment.create:%"),
+            like(t.idempotency.tool, "api.document.create:%"),
             like(t.idempotency.tool, "tool.issue.create:%"),
             like(t.idempotency.tool, "tool.comment.create:%"),
           ),
