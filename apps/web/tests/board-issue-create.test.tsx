@@ -1,9 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { BoardIssue } from "../src/api/board";
-import { COMPLETE_SETUP, PROJECT } from "./fixtures";
+import { COMPLETE_SETUP, chatEvent, PROJECT, streamEntry } from "./fixtures";
 
 const prefix = `/api/projects/${PROJECT}`;
 const issuePath = `${prefix}/issues`;
@@ -40,13 +40,18 @@ function fixture({
   mode = "ok",
   access = true,
   setup = true,
+  hideCreated = false,
 }: {
   mode?: Mode;
   access?: boolean;
   setup?: boolean;
+  hideCreated?: boolean;
 } = {}) {
   const receipts = new Map<string, BoardIssue>();
   const writes: { key: string; draft: Draft }[] = [];
+  let hidden = hideCreated;
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let revisions = 0;
   const api = vi.fn<typeof fetch>(async (input, init) => {
     const path = String(input).split("?")[0];
     if (path === "/api/setup/status")
@@ -76,9 +81,23 @@ function fixture({
       if (mode === "lose" && count === 1) throw new TypeError("Fixture response lost");
       return Response.json({ issue }, { status: 201 });
     }
-    if (path === issuePath)
-      return Response.json({ issues: [...receipts.values()], nextCursor: null });
-    if (path === `${prefix}/events`) return new Response(new ReadableStream());
+    if (path === issuePath) {
+      const teamId = new URL(String(input), window.location.origin).searchParams.get("teamId");
+      return Response.json({
+        issues: hidden
+          ? []
+          : [...receipts.values()].filter((issue) => teamId === null || issue.teamId === teamId),
+        nextCursor: null,
+      });
+    }
+    if (path === `${prefix}/events`)
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            stream = controller;
+          },
+        }),
+      );
     if (path === `${prefix}/threads`) return Response.json({ threads: [] });
     if (path?.startsWith("/api/issues/")) {
       const [, , , id, resource] = path.split("/");
@@ -89,7 +108,29 @@ function fixture({
     if (path?.endsWith("/model-assignments")) return Response.json({ assignments: [] });
     return new Response(null, { status: 404 });
   });
-  return { api, writes, receipts };
+  return {
+    api,
+    writes,
+    receipts,
+    publishIssue(change: Partial<Draft>) {
+      const first = [...receipts.entries()][0];
+      if (first === undefined) throw new Error("No created issue");
+      const [key, before] = first;
+      const after = { ...before, ...change };
+      receipts.set(key, after);
+      hidden = false;
+      const event = {
+        ...chatEvent(++revisions, "Issue updated"),
+        type: "issue.updated",
+        payload: {
+          issueId: before.id,
+          teamId: after.teamId,
+          changes: { teamId: { from: before.teamId, to: after.teamId } },
+        },
+      };
+      stream?.enqueue(new TextEncoder().encode(streamEntry(event)));
+    },
+  };
 }
 
 beforeEach(() => {
@@ -205,4 +246,64 @@ it.each([
   await user.click(button);
   expect(screen.queryByRole("form", { name: "New issue" })).toBeNull();
   expect(f.writes).toEqual([]);
+});
+
+it.each(["trailing spaces", "change and restore", "different value", "close and reopen"] as const)(
+  "uses the correct request key after an unconfirmed create: %s",
+  async (change) => {
+    const f = fixture({ mode: "lose" });
+    const user = await openBoard(f);
+    let form = await openForm(user);
+    const original = "Unconfirmed issue";
+    await user.type(form.getByLabelText("Issue title"), original);
+    await user.click(form.getByRole("button", { name: "Create issue" }));
+    expect(await form.findByRole("alert")).toBeTruthy();
+    if (change === "close and reopen") {
+      await user.click(form.getByRole("button", { name: "Cancel" }));
+      form = await openForm(user);
+      await user.clear(form.getByLabelText("Issue title"));
+      await user.type(form.getByLabelText("Issue title"), original);
+    } else if (change === "trailing spaces") {
+      await user.type(form.getByLabelText("Issue title"), " ");
+    } else {
+      const title = form.getByLabelText("Issue title");
+      await user.clear(title);
+      await user.type(title, "Changed");
+      if (change === "change and restore") {
+        await user.clear(title);
+        await user.type(title, original);
+      }
+    }
+    await user.click(form.getByRole("button", { name: /^(Create issue|Retry issue creation)$/ }));
+    expect(f.writes).toHaveLength(2);
+    if (change === "different value") {
+      expect(f.writes[1]?.key).not.toBe(f.writes[0]?.key);
+      expect(f.writes[1]?.draft.title).toBe("Changed");
+      expect(f.receipts.size).toBe(2);
+    } else {
+      expect(f.writes[1]).toEqual(f.writes[0]);
+      expect(f.receipts.size).toBe(1);
+    }
+  },
+);
+
+it("shows a created issue immediately, then stops using its snapshot after the list confirms it", async () => {
+  const f = fixture({ hideCreated: true });
+  const user = await openBoard(f);
+  await screen.findByRole("option", { name: "Design" });
+  await user.selectOptions(screen.getByLabelText("Team", { exact: true }), "team-design");
+  const form = await openForm(user);
+  await user.type(form.getByLabelText("Issue title"), "New draft");
+  await user.click(form.getByRole("button", { name: "Create issue" }));
+  expect(await screen.findByRole("button", { name: "APP-1: New draft" })).toBeTruthy();
+
+  await act(async () => f.publishIssue({ title: "Server title", statusId: "design-active" }));
+  expect(
+    await within(screen.getByRole("region", { name: "In progress" })).findByRole("button", {
+      name: "APP-1: Server title",
+    }),
+  ).toBeTruthy();
+  await act(async () => f.publishIssue({ teamId: "team-writing", statusId: "writing-queue" }));
+  expect(await screen.findByText("No issues match the selected filters.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^APP-1:/ })).toBeNull();
 });

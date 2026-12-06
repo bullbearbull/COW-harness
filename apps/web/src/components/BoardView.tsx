@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { BoardClient, BoardIssue, BoardTeam, Cursor } from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages } from "../api/board-read";
@@ -106,7 +106,10 @@ function IssueBoard({
   );
   const teams = useBoardPages(loadTeams, revisionFor("teams"), { all: true });
   const selectedTeam = teams.data?.rows.find(({ id }) => id === filters.team);
-  const [created, setCreated] = useState<{ issue: BoardIssue; revision: number }>();
+  const [created, setCreated] = useState<{ issue: BoardIssue | null; revision: number }>();
+  const confirmedInList = useCallback((id: string) => {
+    setCreated((current) => (current?.issue?.id === id ? { ...current, issue: null } : current));
+  }, []);
   const creatableTeams = (teams.data?.rows ?? []).filter((team) => team.statuses.length > 0);
   const disabledReason = teams.error
     ? "Project access could not be verified."
@@ -191,6 +194,7 @@ function IssueBoard({
         filters={filters}
         teams={teams.data?.rows ?? []}
         created={created}
+        confirmedInList={confirmedInList}
         layout={layout}
         onIssue={onIssue}
       />
@@ -234,12 +238,14 @@ function IssueResults({
   filters,
   teams,
   created,
+  confirmedInList,
   layout,
   onIssue,
 }: BoardProps &
   Pick<IssuesProps, "filters" | "layout" | "onIssue"> & {
     teams: BoardTeam[];
-    created: { issue: BoardIssue; revision: number } | undefined;
+    created: { issue: BoardIssue | null; revision: number } | undefined;
+    confirmedInList: (id: string) => void;
   }) {
   const { team, label } = filters;
   const load = useCallback(
@@ -262,11 +268,12 @@ function IssueResults({
   const statusIds = new Set(visibleTeams.flatMap((entry) => entry.statuses.map(({ id }) => id)));
   const listed = issues.data?.rows ?? [];
   const latest = created?.issue;
+  const confirmed = latest != null && listed.some(({ id }) => id === latest.id);
+  useEffect(() => {
+    if (confirmed && latest != null) confirmedInList(latest.id);
+  }, [confirmed, latest, confirmedInList]);
   const entries =
-    latest &&
-    label === "" &&
-    (team === "" || latest.teamId === team) &&
-    !listed.some(({ id }) => id === latest.id)
+    latest && label === "" && (team === "" || latest.teamId === team) && !confirmed
       ? [latest, ...listed]
       : listed;
   const unmatched = entries.filter((issue) => !statusIds.has(issue.statusId));

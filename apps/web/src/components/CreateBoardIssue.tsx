@@ -35,8 +35,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
   const canSubmit =
     !reason && !!title.trim() && team?.statuses.some(({ id }) => id === statusId) === true;
 
-  function clearAttempt() {
-    attempt.current = undefined;
+  function clearFeedback() {
     setError("");
     setAmbiguous(false);
   }
@@ -48,7 +47,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
     setStatusId(firstStatus(initial.statuses));
     setTitle("");
     setDescription("");
-    clearAttempt();
+    clearFeedback();
     setOpen(true);
   }
 
@@ -74,7 +73,8 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
         issue.teamId !== teamId
       )
         throw new Error("Missing issue creation receipt.");
-      clearAttempt();
+      attempt.current = undefined;
+      clearFeedback();
       setOpen(false);
       onCreated(issue);
     } catch (failure) {
@@ -84,7 +84,6 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
         failure.status < 500 &&
         failure.status !== 408
       ) {
-        attempt.current = undefined;
         setAmbiguous(false);
         setError(errorMessage(failure));
         if (failure.status === 401 || failure.status === 403) setDenied(true);
@@ -128,7 +127,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
                   const id = event.target.value;
                   setTeamId(id);
                   setStatusId(firstStatus(teams.find((entry) => entry.id === id)?.statuses ?? []));
-                  clearAttempt();
+                  clearFeedback();
                 }}
               >
                 {teams.map((entry) => (
@@ -146,7 +145,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
                 value={title}
                 onChange={(event) => {
                   setTitle(event.target.value);
-                  clearAttempt();
+                  clearFeedback();
                 }}
               />
             </label>
@@ -157,7 +156,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
                 value={description}
                 onChange={(event) => {
                   setDescription(event.target.value);
-                  clearAttempt();
+                  clearFeedback();
                 }}
               />
             </label>
@@ -168,7 +167,7 @@ export function CreateBoardIssue({ api, teams, selectedTeamId, disabledReason, o
                 value={statusId}
                 onChange={(event) => {
                   setStatusId(event.target.value);
-                  clearAttempt();
+                  clearFeedback();
                 }}
               >
                 {[...(team?.statuses ?? [])].sort(compareStatuses).map((status) => (
