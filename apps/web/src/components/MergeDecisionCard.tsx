@@ -488,8 +488,9 @@ function ReviewEvidence({ api, review }: { api: ApiClient; review: MergeReview }
         </dd>
       </dl>
       <h5>Checks</h5>
+      {review.checksPartial && <p>Partial: Some GitHub checks could not be read.</p>}
       {review.checks.length === 0 ? (
-        <p>No checks reported.</p>
+        <p>{review.checksPartial ? "No checks were read." : "No checks reported."}</p>
       ) : (
         <ul>
           {review.checks.map(({ name, state }, index) => (

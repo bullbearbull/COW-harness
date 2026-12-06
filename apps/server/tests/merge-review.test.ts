@@ -150,6 +150,42 @@ describe("merge review API", () => {
     expect(s.engine.log.list()).toHaveLength(before);
   });
 
+  it.each(["checkRuns", "combinedStatuses"] as const)(
+    "marks incomplete %s in live merge review without changing eligibility",
+    async (source) => {
+      const s = await fixture();
+      try {
+        s.repo.heads.set(`${repo}#5`, approved);
+        vi.spyOn(s.repo, "pullRequestStatus").mockResolvedValue(
+          fakePullStatus(repo, 5, {
+            headSha: approved,
+            mergeable: true,
+            checks: [{ name: "Tests", status: "completed", conclusion: "success" }],
+            partial: {
+              checkRuns: source === "checkRuns",
+              combinedStatuses: source === "combinedStatuses",
+              reviews: false,
+              reviewComments: false,
+            },
+          }),
+        );
+
+        const response = await s.get();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          currentHeadSha: approved,
+          headChanged: false,
+          mergeable: true,
+          checks: [{ name: "Tests", state: "passed" }],
+          checksPartial: true,
+        });
+        expect(s.repo.merged).toEqual([]);
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
+
   it("shows the current revision as stale when the card is pinned to an older head", async () => {
     const s = await fixture();
     s.repo.heads.set(`${repo}#5`, current);

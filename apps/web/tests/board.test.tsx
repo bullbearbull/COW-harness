@@ -1474,6 +1474,21 @@ describe("merge review from an issue", () => {
     return { user, panel };
   }
 
+  it.each([false, true])(
+    "shows a partial-check note only for a partial review (%s)",
+    async (partial) => {
+      const server = fakeBoardServer();
+      if (partial) server.updateReview({ checksPartial: true });
+      const { panel } = await openReview(server);
+      const scope = within(panel);
+      expect(scope.getByRole("heading", { name: "Checks" })).toBeTruthy();
+      expect(scope.getByText("Test suite: passed")).toBeTruthy();
+      expect(scope.queryByText("Partial: Some GitHub checks could not be read.") !== null).toBe(
+        partial,
+      );
+    },
+  );
+
   it("loads first-page comments once through initial review resolution and reloads for a later revision", async () => {
     const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token: "fixture" });
     const comments = vi.spyOn(api, "getMergeLineComments").mockResolvedValue({
