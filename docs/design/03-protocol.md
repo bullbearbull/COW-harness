@@ -111,6 +111,7 @@ interface DecisionAnswer { decisionId: Id; chosen: number }
 type GuardedAction =
   | { type: "pr.merge"; repo: string; pr: number; headSha: string; method: MergeMethod }
   | { type: "branch.delete"; repo: string; branch: string; sha: string }
+  | { type: "preserved_ref.discard"; repo: string; issueId: string; ref: string; sha: string }
   | { type: "message.external"; channel: string; to: string[]; body: string };
 
 // 프로젝트 설정에서 허용한 방식만 쓴다. 기본은 squash 하나다(02의 R7).
@@ -119,7 +120,8 @@ type MergeMethod = "squash" | "merge" | "rebase";
 
 - 카드 하나에 답은 한 번이다. `principal`만 답할 수 있다.
 - `pr.merge`의 `method`는 프로젝트 설정이 허용한 방식이어야 한다. 엔진은 카드를 올릴 때 확인해 허용 밖이면 `decision_request`를 `invalid_input`으로 거부하고, 실행 직전에 다시 확인한다.
-- 사람이 `executes: true`인 선택지를 고르면 Orchestrator가 `decision_execute`를 부른다. 엔진은 실행 직전에 상태를 다시 본다. `pr.merge`는 PR의 지금 head가 `headSha`와 다르면 실행하지 않고, 카드에 그 사실을 남긴다. 엔진은 이전 카드를 닫고 최신 head와 읽을 수 있는 diff·검사 요약을 기존 스레드 메시지로 Orchestrator에 보낸다. Orchestrator는 새 head를 검토해 새 카드를 올리며, 이전 승인은 승계하지 않는다.
+- `preserved_ref.discard`는 프로젝트 소유자만 요청하고 승인할 수 있는 로컬 보존 작업 폐기다. Orchestrator 도구로 요청하거나 실행하지 않으며, 원격 브랜치는 삭제하지 않는다. `sha`는 대상 커밋의 소문자 16진수 40자 또는 64자 문자열이다.
+- 위 로컬 폐기처럼 소유자가 직접 관리하는 작업을 제외하고, 사람이 `executes: true`인 선택지를 고르면 Orchestrator가 `decision_execute`를 부른다. 엔진은 실행 직전에 상태를 다시 본다. `pr.merge`는 PR의 지금 head가 `headSha`와 다르면 실행하지 않고, 카드에 그 사실을 남긴다. 엔진은 이전 카드를 닫고 최신 head와 읽을 수 있는 diff·검사 요약을 기존 스레드 메시지로 Orchestrator에 보낸다. Orchestrator는 새 head를 검토해 새 카드를 올리며, 이전 승인은 승계하지 않는다.
 - 사람이 카드 대신 말로 답해도 `GuardedAction`은 실행되지 않는다. 말이 허락인지는 엔진이 확인할 수 없으므로, 되돌릴 수 없는 일은 카드 선택으로만 한다. Orchestrator는 사람에게 열린 카드에서 고르도록 안내한다.
 - Orchestrator는 답을 기다리는 동안 되돌릴 수 있는 일(브랜치, 초안 PR, 파일 수정)은 추천안대로 계속한다.
 
