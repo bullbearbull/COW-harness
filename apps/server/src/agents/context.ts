@@ -1,4 +1,10 @@
-import { type AliasTable, type EventLogLine, MessageKind } from "@cow-harness/protocol";
+import {
+  type AliasTable,
+  type Cite,
+  type EventLogLine,
+  MessageKind,
+  Trust,
+} from "@cow-harness/protocol";
 import type { ActorRow, Board, ThreadRow } from "../board.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import type { ModelAssignments } from "../models/assignments.js";
@@ -189,7 +195,8 @@ function workerLine(
 
 /**
  * One event as a line of model input: its alias, kind, sender and the body
- * as JSON with ids replaced by aliases. Cited originals follow on their own lines.
+ * as JSON with ids replaced by aliases. Trust labels come from event metadata;
+ * citations have no independent stored trust and retain their source marker.
  */
 function renderer(board: Board, aliases: AliasTable, selfId: string) {
   const names = new Map<string, string>();
@@ -205,7 +212,8 @@ function renderer(board: Board, aliases: AliasTable, selfId: string) {
   }
 
   return (line: EventLogLine): string => {
-    const head = `[${aliases.alias(line.id)}]`;
+    const level = Trust.safeParse(line.trust);
+    const head = `[${aliases.alias(line.id)}]${level.success ? ` [trust=${level.data}]` : ""}`;
     if (isWorkerWake(line.type)) {
       const { sessionId, issueId } = line.payload;
       return `${head} ${line.type}: ${JSON.stringify(aliases.aliasDeep({ sessionId, issueId, reason: workerWakeReason(line.type) }))}`;
@@ -217,7 +225,7 @@ function renderer(board: Board, aliases: AliasTable, selfId: string) {
       kind: string;
       body: unknown;
       threadId?: string;
-      cites?: { messageId: string; author: EventLogLine["actor"]; text: string }[];
+      cites?: Cite[];
     };
     const where = envelope.threadId === undefined ? "" : ` in ${aliases.alias(envelope.threadId)}`;
     const lines = [
