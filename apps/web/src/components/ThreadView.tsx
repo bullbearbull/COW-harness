@@ -2,7 +2,7 @@ import { EventId, isClosedThread, type MessageEnvelope } from "@cow-harness/prot
 import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
-import { MessageForm } from "./MessageForm";
+import { MessageForm, type MessageSubmissionStore } from "./MessageForm";
 import { MessageOutputs } from "./MessageOutputs";
 import { ACTOR_LABELS } from "./ProjectChat";
 import { ThreadLifecycleControls } from "./ThreadLifecycleControls";
@@ -16,6 +16,7 @@ interface Props {
   chatDisabled: boolean;
   olderMessages?: { load: () => void; disabled: boolean; error: string };
   onSendFailure?: (failure: unknown) => void;
+  submissionStore?: MessageSubmissionStore | undefined;
   onHostOutcomeRecording?: ((pending: boolean) => void) | undefined;
 }
 
@@ -55,6 +56,7 @@ export function ThreadView({
   olderMessages,
   onHostOutcomeRecording,
   onSendFailure,
+  submissionStore,
 }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
@@ -173,6 +175,7 @@ export function ThreadView({
       </ol>
       <MessageForm
         label="Thread message"
+        submissionStore={submissionStore}
         disabled={chatDisabled || isClosedThread(thread.status)}
         useSubmissionKey
         allowUnconfirmedRetry

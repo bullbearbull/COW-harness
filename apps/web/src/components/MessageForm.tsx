@@ -1,5 +1,92 @@
-import { type FormEvent, useRef, useState } from "react";
+import { type FormEvent, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError } from "../api/client";
+
+type SubmissionAttempt = { text: string; key: string; unconfirmed: boolean };
+type ActiveSubmission = SubmissionAttempt & { request: number; sending: boolean };
+type SubmissionSnapshot = { text: string; attempt?: ActiveSubmission; error: string };
+const emptySubmission: SubmissionSnapshot = { text: "", error: "" };
+const readEmptySubmission = () => emptySubmission;
+const subscribeToNothing = () => () => {};
+
+export function createMessageSubmissionStore() {
+  const listeners = new Set<() => void>();
+  let state = emptySubmission;
+  let nextRequest = 0;
+  function set(next: SubmissionSnapshot) {
+    if (state === next) return;
+    state = next;
+    for (const listener of listeners) listener();
+  }
+  function isCurrent(sent: ActiveSubmission) {
+    return (
+      state.attempt?.sending === true &&
+      state.attempt.key === sent.key &&
+      state.attempt.request === sent.request
+    );
+  }
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => state,
+    hide() {
+      if (!state.attempt) set(emptySubmission);
+    },
+    edit(text: string) {
+      if (!state.attempt?.sending) set({ text, error: state.error });
+    },
+    begin(disabled: boolean, allowUnconfirmedRetry: boolean): ActiveSubmission | undefined {
+      const { text, attempt } = state;
+      if (
+        attempt?.sending ||
+        !text.trim() ||
+        (disabled && !(allowUnconfirmedRetry && attempt?.unconfirmed && attempt.text === text))
+      )
+        return undefined;
+      const reusable = attempt?.text === text ? attempt : undefined;
+      const sent = {
+        text,
+        key: reusable?.key ?? globalThis.crypto.randomUUID(),
+        unconfirmed: reusable?.unconfirmed ?? false,
+        request: ++nextRequest,
+        sending: true,
+      };
+      set({ text, attempt: sent, error: "" });
+      return sent;
+    },
+    confirm(sent: ActiveSubmission) {
+      if (isCurrent(sent)) set(emptySubmission);
+    },
+    fail(sent: ActiveSubmission, failure: unknown) {
+      if (!isCurrent(sent)) return;
+      const denied =
+        failure instanceof ApiError && (failure.status === 401 || failure.status === 403);
+      if (definitivelyRejected(failure) && !(denied && sent.unconfirmed)) {
+        set(denied ? emptySubmission : { text: sent.text, error: errorMessage(failure) });
+      } else {
+        set({
+          text: sent.text,
+          attempt: { ...sent, sending: false, unconfirmed: true },
+          error: "",
+        });
+      }
+    },
+  };
+}
+
+export type MessageSubmissionStore = ReturnType<typeof createMessageSubmissionStore>;
+
+function definitivelyRejected(failure: unknown): boolean {
+  return (
+    failure instanceof ApiError &&
+    failure.status >= 400 &&
+    failure.status < 500 &&
+    failure.status !== 408
+  );
+}
 
 interface Props {
   label: string;
@@ -7,6 +94,7 @@ interface Props {
   useSubmissionKey?: boolean;
   disabled?: boolean;
   allowUnconfirmedRetry?: boolean;
+  submissionStore?: MessageSubmissionStore | undefined;
 }
 
 export function errorMessage(error: unknown): string {
@@ -19,18 +107,39 @@ export function MessageForm({
   useSubmissionKey = false,
   disabled = false,
   allowUnconfirmedRetry = false,
+  submissionStore,
 }: Props) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState("");
-  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const snapshot = useSyncExternalStore(
+    submissionStore?.subscribe ?? subscribeToNothing,
+    submissionStore?.getSnapshot ?? readEmptySubmission,
+  );
+  const [localText, setText] = useState("");
+  const [localSending, setSending] = useState(false);
+  const [localError, setError] = useState("");
+  const [localOutcomeUnknown, setOutcomeUnknown] = useState(false);
   const active = useRef(false);
-  const attempt = useRef<{ text: string; key: string } | undefined>(undefined);
-
+  const attempt = useRef<SubmissionAttempt | undefined>(undefined);
+  const text = submissionStore ? snapshot.text : localText;
+  const sending = submissionStore ? snapshot.attempt?.sending === true : localSending;
+  const error = submissionStore ? snapshot.error : localError;
+  const outcomeUnknown = submissionStore
+    ? snapshot.attempt?.unconfirmed === true
+    : localOutcomeUnknown;
   const retryAvailable = allowUnconfirmedRetry && useSubmissionKey && outcomeUnknown;
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submissionStore) {
+      const sent = submissionStore.begin(disabled, allowUnconfirmedRetry && useSubmissionKey);
+      if (!sent) return;
+      try {
+        await onSend(sent.text, sent.key);
+        submissionStore.confirm(sent);
+      } catch (failure) {
+        submissionStore.fail(sent, failure);
+      }
+      return;
+    }
     if (
       active.current ||
       !text.trim() ||
@@ -40,25 +149,24 @@ export function MessageForm({
     active.current = true;
     setSending(true);
     setError("");
+    let submitted: SubmissionAttempt | undefined;
     try {
       if (useSubmissionKey && attempt.current?.text !== text) {
-        attempt.current = { text, key: globalThis.crypto.randomUUID() };
+        attempt.current = { text, key: globalThis.crypto.randomUUID(), unconfirmed: false };
       }
-      await onSend(text, attempt.current?.key ?? "");
-      attempt.current = undefined;
+      submitted = attempt.current;
+      await onSend(text, submitted?.key ?? "");
+      if (attempt.current === submitted) attempt.current = undefined;
       setOutcomeUnknown(false);
       setText((current) => (current === text ? "" : current));
     } catch (failure) {
-      const rejected =
-        failure instanceof ApiError &&
-        failure.status >= 400 &&
-        failure.status < 500 &&
-        failure.status !== 408;
-      if (rejected) {
-        attempt.current = undefined;
+      if (definitivelyRejected(failure)) {
+        if (attempt.current === submitted) attempt.current = undefined;
         setOutcomeUnknown(false);
         setError(errorMessage(failure));
       } else {
+        if (attempt.current === submitted && submitted !== undefined)
+          attempt.current = { ...submitted, unconfirmed: true };
         setOutcomeUnknown(true);
       }
     } finally {
@@ -76,6 +184,10 @@ export function MessageForm({
           maxLength={20_000}
           disabled={disabled || (useSubmissionKey && sending)}
           onChange={(event) => {
+            if (submissionStore) {
+              submissionStore.edit(event.target.value);
+              return;
+            }
             if (useSubmissionKey) {
               attempt.current = undefined;
               setOutcomeUnknown(false);
@@ -85,7 +197,7 @@ export function MessageForm({
         />
       </label>
       <button type="submit" disabled={sending || !text.trim() || (disabled && !retryAvailable)}>
-        {outcomeUnknown ? "Send again" : "Send"}
+        {submissionStore && sending ? "Sending…" : outcomeUnknown ? "Send again" : "Send"}
       </button>
       {outcomeUnknown && (
         <p role="alert">

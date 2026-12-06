@@ -20,7 +20,7 @@ import { BoardView, useBoardViewState } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
 import { DocumentsView } from "./components/DocumentsView";
 import { MemoryView } from "./components/MemoryView";
-import { errorMessage } from "./components/MessageForm";
+import { createMessageSubmissionStore, errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
 import { type ChatMessage, ProjectChat } from "./components/ProjectChat";
 import {
@@ -491,6 +491,9 @@ function ThreadPanel({
   streamRevision: number;
   chatDisabled: boolean;
 }) {
+  // This panel is keyed by thread inside the keyed connection workspace.
+  // The store survives form remounts, not thread or connection changes.
+  const submissionStore = useState(createMessageSubmissionStore)[0];
   const [timeline, setTimeline] = useState<ThreadTimeline | null>(null);
   const [pinnedDetail, setPinnedDetail] = useState<ThreadDetail | null>(null);
   const detail = pinnedDetail ?? timeline?.detail ?? null;
@@ -506,6 +509,7 @@ function ThreadPanel({
   const previousStreamRevision = useRef(streamRevision);
 
   const hideRestrictedThread = useCallback(() => {
+    submissionStore.hide();
     latest.current += 1;
     olderRequest.current?.controller.abort();
     olderRequest.current = null;
@@ -513,7 +517,7 @@ function ThreadPanel({
     setPinnedDetail(null);
     setOlderError(undefined);
     setError("You no longer have access to this thread.");
-  }, []);
+  }, [submissionStore]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -664,6 +668,7 @@ function ThreadPanel({
       {detail ? (
         <ThreadView
           api={api}
+          submissionStore={submissionStore}
           detail={detail}
           stale={error !== ""}
           chatDisabled={chatDisabled}
