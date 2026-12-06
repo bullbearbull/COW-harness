@@ -82,6 +82,7 @@ export interface BoardCommentWriteResponse {
 }
 
 export interface BoardSession {
+  selectionReason?: string;
   noticeBlocked?: "agent_chain_limit";
   id: string;
   roleId: string;
