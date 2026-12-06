@@ -1,11 +1,12 @@
 import { GitSha, IssueSpec, type ThreadId } from "@cow-harness/protocol";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow } from "../board.js";
+import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow, SessionRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import { refreshablePullLinkIds } from "../repositories/pull-refresh.js";
 import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { maskValue } from "../tools/redact.js";
 import { dispatchIssueDelegate, unconfirmedDispatch } from "../tools/worker-dispatch.js";
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
@@ -111,6 +112,43 @@ async function body<T>(c: Context<ApiEnv>, schema: z.ZodType<T>): Promise<T> {
 function postKey(c: Context<ApiEnv>) {
   const key = c.req.header("Idempotency-Key");
   return key === undefined ? undefined : parse(PostKey, key);
+}
+
+function workerSelectionReason(engine: Engine, issue: IssueRow, session: SessionRow) {
+  if (session.trigger !== "worker_call") return undefined;
+  // session.created points at the opening tool call even when dispatch is queued.
+  const [created] = engine.log.list({
+    projectId: issue.projectId,
+    issueId: issue.id,
+    sessionId: session.id,
+    types: ["session.created"],
+    latest: 1,
+  });
+  if (!created?.line.causedBy || created.line.trust !== "relay") return undefined;
+  const call = engine.log.get(created.line.causedBy);
+  if (
+    !call ||
+    call.seq >= created.seq ||
+    call.line.project !== issue.projectId ||
+    call.line.thread !== created.line.thread ||
+    call.line.actor.kind !== "orchestrator" ||
+    call.line.actor.id !== created.line.actor.id ||
+    call.line.trust !== "relay" ||
+    call.line.type !== "tool.call" ||
+    call.line.payload.tool !== "worker_call"
+  )
+    return undefined;
+  const input = call.line.payload.input;
+  if (
+    input === null ||
+    typeof input !== "object" ||
+    !("issueId" in input) ||
+    input.issueId !== issue.id ||
+    !("reason" in input) ||
+    typeof input.reason !== "string"
+  )
+    return undefined;
+  return maskValue(input.reason);
 }
 
 function issueView(issue: IssueRow, projectKey: string) {
@@ -493,10 +531,14 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
       sessions.map(({ id }) => id),
     );
     return c.json({
-      sessions: sessions.map((session) => ({
-        ...board.sessionView(session),
-        ...(blocked.has(session.id) ? { noticeBlocked: "agent_chain_limit" as const } : {}),
-      })),
+      sessions: sessions.map((session) => {
+        const selectionReason = workerSelectionReason(engine, issue, session);
+        return {
+          ...board.sessionView(session),
+          ...(blocked.has(session.id) ? { noticeBlocked: "agent_chain_limit" as const } : {}),
+          ...(selectionReason === undefined ? {} : { selectionReason }),
+        };
+      }),
       nextCursor,
     });
   });
