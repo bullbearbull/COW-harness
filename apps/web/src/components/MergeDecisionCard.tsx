@@ -164,10 +164,10 @@ function MergeReviewPanel({
       : reviewRead.data;
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
-  const displayedReview = useRef(approvalReview);
+  const displayedReview = useRef({ approved: approvalReview, read: reviewRead.data });
   const currentComments = useRef(comments);
   useLayoutEffect(() => {
-    displayedReview.current = approvalReview;
+    displayedReview.current = { approved: approvalReview, read: reviewRead.data };
     currentComments.current = comments;
   });
   const pending = useRef(false);
@@ -241,20 +241,29 @@ function MergeReviewPanel({
           onAccepted();
           return;
         }
+        const displayed = displayedReview.current;
         if (
           !pinnedMatch(fresh, decision) ||
           fresh.mergeable !== true ||
           fresh.baseSha !== approvalReview?.baseSha ||
           fresh.currentHeadSha !== approvalReview?.currentHeadSha ||
-          fresh.baseSha !== displayedReview.current?.baseSha ||
-          fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
+          fresh.baseSha !== displayed.approved?.baseSha ||
+          fresh.currentHeadSha !== displayed.approved?.currentHeadSha
         ) {
           setNeedsRead(true);
           return;
         }
-        if (fresh.checksPartial === true && approvalReview?.checksPartial !== true) {
-          // Anchor to the read from the click, not a newer read already visible.
-          setPartialPreflight({ previous: reviewRead.data, fresh });
+        const clickedPartial = approvalReview?.checksPartial === true;
+        if (
+          fresh.checksPartial === true &&
+          (!clickedPartial || !displayed.approved?.checksPartial)
+        ) {
+          // Preserve newer complete evidence after a complete click. When a
+          // partial click is followed by a complete display, show the warning again.
+          setPartialPreflight({
+            previous: clickedPartial ? displayed.read : reviewRead.data,
+            fresh,
+          });
           setError("Some checks are now unavailable. Review the updated checks and choose again.");
           return;
         }
