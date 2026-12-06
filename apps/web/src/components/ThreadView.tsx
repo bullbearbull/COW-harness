@@ -63,8 +63,9 @@ export function ThreadView({
   const earlierOpenDecisions = decisions.filter(
     (decision) =>
       decision.status === "open" &&
-      decision.request.action?.type !== "pr.merge" &&
-      !visibleDecisionIds.has(decision.id),
+      !visibleDecisionIds.has(decision.id) &&
+      (decision.request.action?.type !== "pr.merge" ||
+        (decision.chosen === null && decision.canRecordMergeHostOutcome !== true)),
   );
   const earlierMergeDecisions = decisions.filter(
     (decision) =>
@@ -107,6 +108,7 @@ export function ThreadView({
               revision={revision}
               stale={stale}
               onAccepted={reload}
+              onHostOutcomeRecording={onHostOutcomeRecording}
             />
           ))}
         </section>
