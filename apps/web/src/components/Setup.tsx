@@ -1,6 +1,6 @@
 import type { ModelAssignmentChange } from "@cow-harness/protocol";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import type { ApiClient } from "../api/client";
+import { type ApiClient, ApiError } from "../api/client";
 import type { AssignmentRow, CatalogModel } from "../api/models";
 import {
   type RepositoryProtection,
@@ -404,22 +404,33 @@ function AssignmentStep({
   const [data, setData] = useState<{ models: CatalogModel[]; assignments: AssignmentRow[] } | null>(
     null,
   );
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ message: string; retryable: boolean }>();
+  const request = useRef<AbortController | null>(null);
+
+  const reload = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setError(undefined);
+    setData(null);
+    try {
+      const [models, assignments] = await Promise.all([api.listModels(), api.listAssignments()]);
+      if (!controller.signal.aborted) setData({ models, assignments });
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      // Like the project event stream, retry transport failures, 408, 429 and 5xx,
+      // but not other client errors such as access denial.
+      const status = failure instanceof ApiError ? failure.status : undefined;
+      const permanent =
+        status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+      setError({ message: errorMessage(failure), retryable: !permanent });
+    }
+  }, [api]);
 
   useEffect(() => {
-    let current = true;
-    Promise.all([api.listModels(), api.listAssignments()]).then(
-      ([models, assignments]) => {
-        if (current) setData({ models, assignments });
-      },
-      (failure: unknown) => {
-        if (current) setError(errorMessage(failure));
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [api]);
+    void reload();
+    return () => request.current?.abort();
+  }, [reload]);
 
   async function save(change: ModelAssignmentChange) {
     await api.changeAssignments(change);
@@ -428,7 +439,17 @@ function AssignmentStep({
     await onSave();
   }
 
-  if (error) return <p role="alert">{error}</p>;
+  if (error)
+    return (
+      <>
+        <p role="alert">{error.message}</p>
+        {error.retryable && (
+          <button type="button" lang="ko" onClick={() => void reload()}>
+            다시 시도
+          </button>
+        )}
+      </>
+    );
   if (data === null) return <p role="status">Loading assignments…</p>;
   return (
     <>
