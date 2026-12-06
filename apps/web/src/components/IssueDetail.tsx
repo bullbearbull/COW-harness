@@ -226,8 +226,9 @@ function IssueDescription({
 } & IssueWriteControls) {
   const [draft, setDraft] = useState<
     IssueEditFields & {
+      original: IssueEditFields;
       baseline: IssueEditFields;
-      edited: Partial<Record<keyof IssueEditFields, true>>;
+      timedOut: Partial<Record<keyof IssueEditFields, true>>;
       refreshAt?: number;
     }
   >();
@@ -250,8 +251,16 @@ function IssueDescription({
     if (disabled || inFlight.current || !draft || !title) return;
 
     const fields: Partial<IssueEditFields> = {};
-    if (draft.edited.title && title !== draft.baseline.title) fields.title = title;
-    if (draft.edited.description && draft.description !== draft.baseline.description)
+    // An undo can still be a write if this edit already attempted that field without a receipt.
+    if (
+      (title !== draft.original.title.trim() || draft.timedOut.title) &&
+      title !== draft.baseline.title.trim()
+    )
+      fields.title = title;
+    if (
+      (draft.description !== draft.original.description || draft.timedOut.description) &&
+      draft.description !== draft.baseline.description
+    )
       fields.description = draft.description;
     if (Object.keys(fields).length === 0) {
       setDraft(undefined);
@@ -284,7 +293,19 @@ function IssueDescription({
       if (failure instanceof WriteDeadlineError) {
         setError(UNCONFIRMED_WRITE);
         const refreshAt = refreshEditBaseline();
-        setDraft((current) => (current ? { ...current, refreshAt } : current));
+        setDraft((current) =>
+          current
+            ? {
+                ...current,
+                refreshAt,
+                timedOut: {
+                  ...current.timedOut,
+                  ...(fields.title !== undefined ? { title: true } : {}),
+                  ...(fields.description !== undefined ? { description: true } : {}),
+                },
+              }
+            : current,
+        );
       } else {
         setError(errorMessage(failure));
         if (accessRejected(failure)) onAccessLost();
@@ -309,26 +330,14 @@ function IssueDescription({
               Title
               <input
                 value={draft.title}
-                onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    title: event.currentTarget.value,
-                    edited: { ...draft.edited, title: true },
-                  })
-                }
+                onChange={(event) => setDraft({ ...draft, title: event.currentTarget.value })}
               />
             </label>
             <label>
               Description
               <textarea
                 value={draft.description}
-                onChange={(event) =>
-                  setDraft({
-                    ...draft,
-                    description: event.currentTarget.value,
-                    edited: { ...draft.edited, description: true },
-                  })
-                }
+                onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })}
               />
             </label>
             <button type="submit" disabled={draft.title.trim() === ""}>
@@ -353,8 +362,8 @@ function IssueDescription({
           type="button"
           disabled={disabled}
           onClick={() => {
-            const baseline = { title: issue.title, description: issue.description };
-            setDraft({ ...baseline, baseline, edited: {} });
+            const original = { title: issue.title, description: issue.description };
+            setDraft({ ...original, original, baseline: original, timedOut: {} });
           }}
         >
           Edit issue
