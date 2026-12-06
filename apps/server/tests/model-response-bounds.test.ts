@@ -10,7 +10,7 @@ const PAYLOAD = JSON.parse(
   readFileSync(new URL("../../../fixtures/providers/zai/responses.json", import.meta.url), "utf8"),
 ) as { openai: { text: unknown; stream: Record<string, unknown>[] } };
 
-function responseFixture(chunks: readonly Uint8Array[], type: string, fail?: Error) {
+function responseFixture(chunks: readonly Uint8Array[], type: string | undefined, fail?: Error) {
   let reads = 0;
   const cancel = vi.fn();
   const response = new Response(
@@ -26,7 +26,7 @@ function responseFixture(chunks: readonly Uint8Array[], type: string, fail?: Err
       },
       { highWaterMark: 0 },
     ),
-    { headers: { "content-type": type } },
+    type === undefined ? undefined : { headers: { "content-type": type } },
   );
   const config = ModelConfig.parse({
     provider: "openai-compatible",
@@ -57,26 +57,45 @@ describe("model provider decoded response bounds", () => {
     const space = new Uint8Array(MiB).fill(32);
     const fixture = responseFixture(
       [...Array<Uint8Array>(17).fill(space), encode(JSON.stringify(PAYLOAD.openai.text))],
-      "application/json",
+      "text/event-stream", // A non-stream request still has the JSON cap.
     );
     await expect(generateText(opts(fixture))).rejects.toThrow();
     expect(fixture.reads()).toBe(17);
     expect(fixture.cancel).toHaveBeenCalledOnce();
   });
 
-  it("limits an SSE line across chunks with the same classification as a stream failure", async () => {
-    const unit = new Uint8Array(MiB).fill(32);
-    const fixture = responseFixture([encode(":"), unit, unit, unit], "text/event-stream");
-    const interrupted = responseFixture(
-      [],
-      "text/event-stream",
-      new TypeError("Fixture body interrupted."),
-    );
-    const failure = await streamFailure(fixture);
-    expect(failure.errorKind).toBe((await streamFailure(interrupted)).errorKind);
-    expect(fixture.reads()).toBe(3);
-    expect(fixture.cancel).toHaveBeenCalledOnce();
-  });
+  it.each([undefined, "application/octet-stream"])(
+    "uses the request mode for a long stream with response type %s",
+    async (type) => {
+      const comment = encode(`:${" ".repeat(MiB - 2)}\n`);
+      const payload = PAYLOAD.openai.stream
+        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+        .join("");
+      const fixture = responseFixture(
+        [...Array<Uint8Array>(17).fill(comment), encode(`${payload}data: [DONE]\n\n`)],
+        type,
+      );
+      await expect(streamText(opts(fixture)).text).resolves.toBe("Stream works.");
+      expect(fixture.cancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, "application/octet-stream"])(
+    "limits an SSE line across chunks with response type %s",
+    async (type) => {
+      const unit = new Uint8Array(MiB).fill(32);
+      const fixture = responseFixture([encode(":"), unit, unit, unit], type);
+      const interrupted = responseFixture(
+        [],
+        "text/event-stream",
+        new TypeError("Fixture body interrupted."),
+      );
+      const failure = await streamFailure(fixture);
+      expect(failure.errorKind).toBe((await streamFailure(interrupted)).errorKind);
+      expect(fixture.reads()).toBe(3);
+      expect(fixture.cancel).toHaveBeenCalledOnce();
+    },
+  );
 
   it("cancels an SSE response at its total cap even though each line fits", async () => {
     const comment = encode(`:${" ".repeat(MiB - 2)}\n`);

@@ -71,13 +71,22 @@ const MODEL_ERROR_RESPONSE_LIMIT = 1024 * 1024;
 const MODEL_STREAM_RESPONSE_LIMIT = 64 * 1024 * 1024;
 const MODEL_STREAM_LINE_LIMIT = 2 * 1024 * 1024;
 
+/** The pinned SDKs send JSON strings and choose the reader from the request mode. */
+function isStreamingRequest(init: RequestInit | undefined): boolean {
+  if (typeof init?.body !== "string") return false;
+  try {
+    const input: unknown = JSON.parse(init.body);
+    return (
+      typeof input === "object" && input !== null && "stream" in input && input.stream === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Keep response parsing and retry classification in the existing SDK paths. */
-function boundedModelResponse(response: Response): Response {
+function boundedModelResponse(response: Response, stream: boolean): Response {
   if (response.body === null) return response;
-  const stream =
-    response.ok &&
-    response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ===
-      "text/event-stream";
   const limit = !response.ok
     ? MODEL_ERROR_RESPONSE_LIMIT
     : stream
@@ -305,6 +314,7 @@ function modelEntry(
     }
     return boundedModelResponse(
       await (customFetch ?? fetch)(input, { ...init, redirect: "error" }),
+      isStreamingRequest(init),
     );
   };
   if (dialect !== undefined && apiKey !== undefined) {
