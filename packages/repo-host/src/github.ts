@@ -34,6 +34,17 @@ const UPDATE_REFS =
 const GITHUB_API = "https://api.github.com";
 const REVIEW_ITEMS_PER_PAGE = 100;
 const MAX_REVIEW_PAGES = 5;
+// Metadata and write receipts are smaller than reviews with long bodies and diff previews.
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_REVIEW_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_DIFF_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_ERROR_JSON_BYTES = 64 * 1024;
+
+class ResponseLimitError extends RepoHostError {
+  constructor() {
+    super("upstream", "GitHub returned a response larger than the allowed limit.");
+  }
+}
 const TIMEOUT_STATUSES = new Set([408, 504, 522, 524]);
 
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
@@ -101,11 +112,44 @@ function repoPath(repo: string): string {
   return `/repos/${pathComponent(repo)}`;
 }
 
-async function tryJson(response: Response): Promise<unknown> {
+async function tryJson(
+  response: Response,
+  maxBytes = MAX_JSON_BYTES,
+  deadline?: AbortSignal,
+): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return undefined;
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  deadline?.addEventListener("abort", cancel, { once: true });
   try {
-    return await response.json();
-  } catch {
+    const decoder = new TextDecoder();
+    let size = 0;
+    const parts: string[] = [];
+    for (;;) {
+      if (deadline?.aborted) {
+        cancel();
+        return undefined;
+      }
+      const next = await reader.read();
+      if (deadline?.aborted) return undefined;
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > maxBytes) {
+        cancel();
+        throw new ResponseLimitError();
+      }
+      parts.push(decoder.decode(next.value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return JSON.parse(parts.join(""));
+  } catch (error) {
+    if (error instanceof ResponseLimitError) throw error;
     return undefined;
+  } finally {
+    deadline?.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
 }
 
@@ -211,7 +255,12 @@ export class GitHubRepoHost implements RepoHost {
     }
   }
 
-  private async httpError(response: Response, merge = false, privateFields?: string[]) {
+  private async httpError(
+    response: Response,
+    merge = false,
+    privateFields?: string[],
+    deadline?: AbortSignal,
+  ) {
     const status = response.status;
     if (status === 404) return new RepoHostError("not_found", "GitHub resource was not found.");
     if (status === 401) return new RepoHostError("upstream", "GitHub rejected the token.");
@@ -228,7 +277,7 @@ export class GitHubRepoHost implements RepoHost {
       return new MergeNoEffectError("conflict", HEAD_CHANGED, false, "head_changed");
     if (status === 409) return new RepoHostError("conflict", "GitHub reported a conflict.");
     if (status === 422 || (merge && status === 405)) {
-      const raw = await tryJson(response);
+      const raw = await tryJson(response, MAX_ERROR_JSON_BYTES, deadline).catch(() => undefined);
       const detail = this.detail(
         raw && typeof raw === "object" && "message" in raw ? raw.message : undefined,
         privateFields,
@@ -254,13 +303,23 @@ export class GitHubRepoHost implements RepoHost {
     path: string,
     method: Method = "GET",
     body?: object,
-    options: { notFoundIsNull?: boolean; merge?: boolean; privateFields?: string[] } = {},
+    options: {
+      notFoundIsNull?: boolean;
+      merge?: boolean;
+      privateFields?: string[];
+      maxBytes?: number;
+      deadline?: AbortSignal;
+    } = {},
   ): Promise<unknown> {
-    const response = await this.request(`${this.apiUrl}${path}`, method, body);
+    const deadline = options.deadline ?? AbortSignal.timeout(this.timeoutMs);
+    const response = await this.request(`${this.apiUrl}${path}`, method, body, deadline);
     if (options.notFoundIsNull && response.status === 404) return null;
-    if (!response.ok) throw await this.httpError(response, options.merge, options.privateFields);
+    if (!response.ok)
+      throw await this.httpError(response, options.merge, options.privateFields, deadline);
     if (response.status === 204) return undefined;
-    const value = await tryJson(response);
+    const value = await tryJson(response, options.maxBytes, deadline);
+    if (deadline.aborted && options.deadline !== undefined)
+      throw new RepoHostError("timeout", "The GitHub request timed out.", true);
     if (value === undefined) throw new RepoHostError("upstream", "GitHub returned invalid JSON.");
     return value;
   }
@@ -591,6 +650,9 @@ export class GitHubRepoHost implements RepoHost {
     const data = obj(
       await this.rest(
         `${prefix}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}?per_page=100`,
+        "GET",
+        undefined,
+        { maxBytes: MAX_DIFF_JSON_BYTES },
       ),
     );
     const commits = list(data.commits).map((item) => {
@@ -655,6 +717,9 @@ export class GitHubRepoHost implements RepoHost {
     const [comparison] = await Promise.allSettled([
       this.rest(
         `${prefix}/compare/${encodeURIComponent(before.baseSha)}...${encodeURIComponent(before.headSha)}?per_page=1&page=1`,
+        "GET",
+        undefined,
+        { maxBytes: MAX_DIFF_JSON_BYTES },
       ),
     ]);
     const after = await readRevision();
@@ -715,18 +780,23 @@ export class GitHubRepoHost implements RepoHost {
     path: string,
     parsePage: (value: unknown) => { rows: unknown[]; total?: unknown },
     parseItem: (item: unknown) => T,
+    deadline: AbortSignal,
   ): Promise<{ items: T[]; partial: boolean }> {
     const items: T[] = [];
     let total: number | undefined;
     for (let page = 1; page <= MAX_REVIEW_PAGES; page++) {
+      if (deadline.aborted) return { items, partial: true };
       try {
         // Keep the path tied to the validated repo, PR, and observed head.
         const response = await this.request(
           `${this.apiUrl}${path}?per_page=${REVIEW_ITEMS_PER_PAGE}${page === 1 ? "" : `&page=${page}`}`,
           "GET",
+          undefined,
+          deadline,
         );
-        if (!response.ok) throw await this.httpError(response);
-        const value = await tryJson(response);
+        if (!response.ok) throw await this.httpError(response, false, undefined, deadline);
+        const value = await tryJson(response, MAX_REVIEW_JSON_BYTES, deadline);
+        if (deadline.aborted) return { items, partial: true };
         if (value === undefined)
           throw new RepoHostError("upstream", "GitHub returned invalid JSON.");
         const parsed = parsePage(value);
@@ -743,7 +813,7 @@ export class GitHubRepoHost implements RepoHost {
         }
         if (!more) return { items, partial: false };
       } catch (error) {
-        if (page === 1) throw error;
+        if (page === 1 && !deadline.aborted && !(error instanceof ResponseLimitError)) throw error;
         return { items, partial: true };
       }
     }
@@ -753,7 +823,8 @@ export class GitHubRepoHost implements RepoHost {
   async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
     const prefix = repoPath(repo);
     validatePullRequestNumber(pr);
-    const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    const data = obj(await this.rest(`${prefix}/pulls/${pr}`, "GET", undefined, { deadline }));
     const identity = this.parsePullIdentity(data);
     validateSha(identity.headSha);
     const commit = `${prefix}/commits/${encodeURIComponent(identity.headSha)}`;
@@ -772,6 +843,7 @@ export class GitHubRepoHost implements RepoHost {
             conclusion: check.conclusion == null ? null : str(check.conclusion),
           };
         },
+        deadline,
       ),
       this.reviewPages(
         `${commit}/status`,
@@ -787,6 +859,7 @@ export class GitHubRepoHost implements RepoHost {
             conclusion: check.state === "pending" ? null : str(check.state),
           };
         },
+        deadline,
       ),
       this.reviewPages(
         `${prefix}/pulls/${pr}/reviews`,
@@ -800,6 +873,7 @@ export class GitHubRepoHost implements RepoHost {
             body: typeof review.body === "string" ? review.body.slice(0, 2000) : "",
           };
         },
+        deadline,
       ),
       this.reviewPages(
         `${prefix}/pulls/${pr}/comments`,
@@ -813,6 +887,7 @@ export class GitHubRepoHost implements RepoHost {
             body: typeof comment.body === "string" ? comment.body.slice(0, 2000) : "",
           };
         },
+        deadline,
       ),
     ]);
     const partial = {
