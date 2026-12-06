@@ -244,7 +244,7 @@ export class BoardClient extends ApiClient {
 
   async editIssue(
     id: string,
-    input: Pick<BoardIssue, "title" | "description">,
+    input: Partial<Pick<BoardIssue, "title" | "description">>,
     signal?: AbortSignal,
   ) {
     const { issue } = await this.request<BoardIssueResponse>(
