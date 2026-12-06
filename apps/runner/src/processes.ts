@@ -1030,8 +1030,7 @@ export class ProcessTracker {
         [...(this.failedStarts.get(workspace) ?? [])].some((failed) => failed.session === session)
       )
         return { state: "unknown" };
-      let unknown =
-        this.journal?.canConfirmRuntimeAbsence() !== true || this.fencedWorkspaces.has(workspace);
+      let unknown = !this.canConfirmRuntimeAbsence() || this.fencedWorkspaces.has(workspace);
       for (const [pid, start] of this.tracked.get(session) ?? []) {
         if (this.groupGenerations.get(session)?.get(pid) !== generation) {
           // A stale group cannot qualify as verified live for the requested

@@ -360,7 +360,15 @@ describe("runner HTTP service", () => {
   it("ensures and prepares a real Git workspace then writes, commits, and reads its history over HTTP", async () => {
     const fixture = await setup();
     const { client } = fixture;
-    const { start, repo, created, path: work, head } = await prepare(fixture);
+    const { start, repo, created, path: work, head, generation } = await prepare(fixture);
+    // This transport fixture does not configure a durable process journal.
+    // Supply the idle receipt for precisely this preparation, keeping the real Git assertions.
+    vi.spyOn(fixture.tracker, "terminationResult").mockImplementation(
+      async (session, worktree, preparedGeneration) => {
+        expect([session, worktree, preparedGeneration]).toEqual([sessionId, work, generation]);
+        return { state: "gone" };
+      },
+    );
     expect(repo).toBe(fixture.workspaces.repoPath(issueId));
     expect(work).toBe(fixture.workspaces.worktreePath(issueId));
     expect({ created, head }).toEqual({ created: true, head: start });
