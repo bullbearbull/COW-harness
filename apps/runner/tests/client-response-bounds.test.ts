@@ -68,6 +68,37 @@ describe("Runner client response bounds", () => {
     expect(f.cancel).toHaveBeenCalledOnce();
   });
 
+  it("cancels oversized discard responses with the existing unknown-outcome error", async () => {
+    const chunk = new Uint8Array(MiB).fill(32);
+    const f = fixture(Array<Uint8Array>(130).fill(chunk));
+    await expect(f.client.discard("fixture")).rejects.toMatchObject({
+      error: {
+        code: "upstream",
+        message: "The runner response could not be read; the request outcome is unknown.",
+        retryable: false,
+      },
+    });
+    expect(f.reads()).toBe(129);
+    expect(f.cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["commits", { commits: [] }],
+    ["git_status", { result: { changed: [] } }],
+    ["git_log", { result: [] }],
+    ["git_commit", { result: { sha: "a".repeat(40), filesChanged: [] } }],
+  ] as const)("allows a bounded large %s Git report", async (route, body) => {
+    const chunk = new Uint8Array(MiB).fill(32);
+    const last = new TextEncoder().encode(JSON.stringify(body));
+    const f = fixture([...Array<Uint8Array>(33).fill(chunk), last]);
+    const result =
+      route === "commits"
+        ? f.client.commitsSince("fixture", "a".repeat(40))
+        : f.client.call({ tool: route, issueId: "fixture", sessionId: "ses_fixture", input: {} });
+    await expect(result).resolves.toEqual(body);
+    expect(f.cancel).not.toHaveBeenCalled();
+  });
+
   it("caps large error replies before parsing", async () => {
     const f = fixture(
       Array<Uint8Array>(5).fill(new Uint8Array(64 * 1024).fill(32)),

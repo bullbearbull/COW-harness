@@ -220,7 +220,15 @@ const WORKSPACE_STATUS_ROUTE = "/v1/workspaces/status";
 const RUNNER_JSON_SUCCESS_LIMIT = 32 * 1024 * 1024;
 // Git status is limited as raw output. JSON escaping and the per-path objects
 // expand it before the generation can be read for a scoped cleanup.
-const WORKSPACE_STATUS_JSON_LIMIT = 128 * 1024 * 1024;
+const RUNNER_GIT_REPORT_JSON_LIMIT = 128 * 1024 * 1024;
+const LARGE_GIT_REPORT_ROUTES = new Set([
+  WORKSPACE_STATUS_ROUTE,
+  "/v1/workspaces/discard",
+  "/v1/workspaces/commits",
+  "/v1/tools/git_status",
+  "/v1/tools/git_log",
+  "/v1/tools/git_commit",
+]);
 const RUNNER_JSON_ERROR_LIMIT = 128 * 1024;
 
 /** Fetch exposes decoded bytes, so Content-Length is not the enforcement boundary. */
@@ -377,8 +385,8 @@ export class RunnerClient {
       try {
         body = await readRunnerJson(
           response,
-          route === WORKSPACE_STATUS_ROUTE
-            ? WORKSPACE_STATUS_JSON_LIMIT
+          LARGE_GIT_REPORT_ROUTES.has(route)
+            ? RUNNER_GIT_REPORT_JSON_LIMIT
             : RUNNER_JSON_SUCCESS_LIMIT,
         );
       } catch (error) {
