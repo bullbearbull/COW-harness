@@ -71,7 +71,7 @@ import {
 } from "../workers/unstarted.js";
 import { preparePostMentions, runBoardPost } from "./board-post.js";
 import { notFound, ToolFailure } from "./errors.js";
-import { checkOutbound } from "./outbound.js";
+import { checkOutbound, recordBoundaryCheck } from "./outbound.js";
 import { createProjectHandlers } from "./project.js";
 import { maskValue } from "./redact.js";
 import type { ToolCall, ToolHandlers } from "./runner.js";
@@ -1128,9 +1128,21 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       if (issue === undefined || issue.projectId !== row.id || issue.threadId !== call.threadId) {
         throw new ToolFailure("forbidden", "The branch is not paired to an issue in this thread.");
       }
+      const branchBoundary = boundaryResult(board, row, input.branch, "branch_name");
+      const audit = (ok: boolean) =>
+        recordBoundaryCheck(
+          log,
+          row,
+          "branch_name",
+          { ok, nameCoverage: branchBoundary.nameCoverage },
+          meta(call),
+        );
       const compared = await hostCall(() =>
         deps.repo.compareBranches(repo, input.base, input.branch),
-      );
+      ).catch((error: unknown) => {
+        audit(false);
+        throw error;
+      });
       const spec = issuePaths(issue);
       const outside = [
         ...new Set(
@@ -1146,7 +1158,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         ),
       ];
       const checked = [
-        boundaryResult(board, row, input.branch, "branch_name"),
+        branchBoundary,
         ...compared.commits.map(({ message }) =>
           boundaryResult(board, row, message, "commit_message"),
         ),
@@ -1162,6 +1174,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             : entry.findings.map(({ category, line }) => ({ category, line })),
         })),
       };
+      audit(boundary.ok);
       return maskValue({
         ...compared,
         outsidePaths: outside,
