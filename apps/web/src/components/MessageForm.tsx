@@ -34,10 +34,17 @@ export function createMessageSubmissionStore() {
     },
     getSnapshot: () => state,
     hide() {
-      if (!state.attempt) set(emptySubmission);
+      const { attempt, text } = state;
+      if (!attempt) set(emptySubmission);
+      else if (!attempt.sending && text !== attempt.text) {
+        // Discard an unsent edit on access loss, but keep the unconfirmed send.
+        set({ ...state, text: attempt.text });
+      }
     },
     edit(text: string) {
-      if (!state.attempt?.sending) set({ text, error: state.error });
+      const { attempt, error } = state;
+      if (attempt?.sending) return;
+      set(attempt?.unconfirmed ? { text, attempt, error } : { text, error });
     },
     begin(disabled: boolean, allowUnconfirmedRetry: boolean): ActiveSubmission | undefined {
       const { text, attempt } = state;
@@ -59,8 +66,10 @@ export function createMessageSubmissionStore() {
       return sent;
     },
     confirm(sent: ActiveSubmission) {
-      if (matches(sent) && (state.attempt?.sending || state.attempt?.deadlineElapsed))
-        set(emptySubmission);
+      if (matches(sent) && (state.attempt?.sending || state.attempt?.deadlineElapsed)) {
+        // A receipt clears its send, not a different draft typed after the deadline.
+        set(state.text === sent.text ? emptySubmission : { text: state.text, error: state.error });
+      }
     },
     expire(sent: ActiveSubmission) {
       if (!matches(sent) || !state.attempt?.sending) return;
@@ -133,7 +142,7 @@ export function MessageForm({
   const sending = submissionStore ? snapshot.attempt?.sending === true : localSending;
   const error = submissionStore ? snapshot.error : localError;
   const outcomeUnknown = submissionStore
-    ? snapshot.attempt?.unconfirmed === true
+    ? snapshot.attempt?.unconfirmed === true && snapshot.attempt.text === snapshot.text
     : localOutcomeUnknown;
   const retryAvailable = allowUnconfirmedRetry && useSubmissionKey && outcomeUnknown;
 
