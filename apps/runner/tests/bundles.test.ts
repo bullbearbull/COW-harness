@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync, type FSWatcher, watch } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { type ClientRequest, createServer, request } from "node:http";
 import path from "node:path";
@@ -1337,7 +1338,20 @@ it.runIf(process.platform !== "win32")(
     const { generation } = await ws.prepareBranch({ issueId, sessionId, branch, start: base });
     const entered = path.join(root, "rollback-entered");
     const resume = path.join(root, "rollback-resume");
+    const barrier = path.join(root, "rollback-barrier.cjs");
     const wrapper = path.join(root, "rollback-git");
+    await writeFile(
+      barrier,
+      `const { existsSync, watch, writeFileSync } = require("node:fs");
+const [directory, entered, resume] = process.argv.slice(2);
+const release = () => {
+  if (existsSync(resume)) watcher.close();
+};
+const watcher = watch(directory, release);
+writeFileSync(entered, "");
+release();
+`,
+    );
     await writeFile(
       wrapper,
       `#!/bin/sh
@@ -1347,17 +1361,21 @@ case " $* " in
     exit $?
     ;;
   *" read-tree --reset -u ${base} "*)
-    : > '${entered}'
-    for count in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      test ! -f '${resume}' || break
-      sleep 0.1
-    done
+    '${process.execPath}' '${barrier}' '${root}' '${entered}' '${resume}' || exit $?
     ;;
 esac
 exec git "$@"
 `,
       { mode: 0o700 },
     );
+    // Subscribe before starting the import; rollback cannot proceed until this
+    // test releases it, regardless of when the subprocess reaches this point.
+    let enterWatcher: FSWatcher | undefined;
+    const rollbackEntered = new Promise<void>((resolve, reject) => {
+      enterWatcher = watch(root, () => {
+        if (existsSync(entered)) resolve();
+      }).once("error", reject);
+    });
     const available = oldBytes + 4096n;
     failedCleanup.disk = 32n * 1024n * 1024n + available;
     const imported = privateBundle(root, async (dir, file) => {
@@ -1371,12 +1389,19 @@ exec git "$@"
         wrapper,
       );
     });
-    // Allow the import to fail after rollback without a transient unhandled rejection.
-    void imported.catch(() => {});
     try {
-      await vi.waitFor(async () => {
-        expect(await readFile(entered, "utf8")).toBe("");
-      });
+      await Promise.race([
+        rollbackEntered,
+        imported.then(
+          () => {
+            throw new Error("The import succeeded without entering rollback.");
+          },
+          (cause) => {
+            throw new Error("The import failed without entering rollback.", { cause });
+          },
+        ),
+      ]);
+      expect(await readFile(entered, "utf8")).toBe("");
       expect(git(repo, "rev-parse", `refs/heads/${branch}`)).toBe(base);
       await expect(reserveCheckoutVolume(root, 1n)).rejects.toMatchObject({
         error: { code: "limit" },
@@ -1391,6 +1416,7 @@ exec git "$@"
       expect(await ws.status(issueId, true)).toMatchObject({ head: base, clean: true });
       (await reserveCheckoutVolume(root, available))();
     } finally {
+      enterWatcher?.close();
       await writeFile(resume, "").catch(() => {});
       await imported.catch(() => {});
       failedCleanup.disk = 0n;
