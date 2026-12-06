@@ -310,3 +310,76 @@ it.each([false, true])(
     expect(stored.title).toBe("Changed by someone else");
   },
 );
+
+async function reopenStaleDocument(retryStatus = 200) {
+  let stored = first;
+  let reads = 0;
+  const patches: unknown[] = [];
+  const user = setup(async (input, options) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    if (path === projectPath) return Response.json({ documents: [stored], nextCursor: null });
+    if (path !== "/api/documents/first") throw new Error("Unexpected document path");
+    if (options?.method === "PATCH") {
+      const patch = JSON.parse(String(options.body));
+      patches.push(patch);
+      stored = { ...stored, ...patch };
+      if (patches.length === 1) throw new Error("Synthetic lost response");
+      return Response.json({ document: stored });
+    }
+    reads++;
+    if (reads === 2) return failure(503, "Could not refresh the document.");
+    if (reads > 2 && retryStatus !== 200) return failure(retryStatus, "Access was lost.");
+    return Response.json({ document: stored });
+  });
+  await user.click(await screen.findByRole("button", { name: first.title }));
+  await user.click(await screen.findByRole("button", { name: "Edit document" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Unconfirmed title" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  stored = { ...stored, body: "Remote body" };
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(await screen.findByText("최신 내용을 확인하지 못했어요.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Retry document" })).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Edit document" }));
+  expect(screen.getByText("최신 내용을 확인하지 못했어요.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Retry document" })).toBeTruthy();
+  return { user, patches };
+}
+
+it("keeps the stale warning in a new edit and writes only the touched title even at its cached value", async () => {
+  const { user, patches } = await reopenStaleDocument();
+  const title = screen.getByLabelText("Title");
+  fireEvent.change(title, { target: { value: "Temporary title" } });
+  fireEvent.change(title, { target: { value: first.title } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(await screen.findByRole("heading", { name: first.title })).toBeTruthy();
+  expect(screen.getByText("Remote body")).toBeTruthy();
+  expect(patches).toEqual([{ title: "Unconfirmed title" }, { title: first.title }]);
+});
+
+it("keeps touched inputs on a successful retry, refreshes untouched ones, and restores no-op saves", async () => {
+  const { user, patches } = await reopenStaleDocument();
+  fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Confirm this draft" } });
+
+  await user.click(screen.getByRole("button", { name: "Retry document" }));
+  await waitFor(() => expect(screen.queryByText("최신 내용을 확인하지 못했어요.")).toBeNull());
+  expect(screen.queryByRole("button", { name: "Retry document" })).toBeNull();
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Unconfirmed title");
+  expect((screen.getByLabelText("Body") as HTMLTextAreaElement).value).toBe("Confirm this draft");
+  expect(patches).toEqual([{ title: "Unconfirmed title" }]);
+
+  fireEvent.change(screen.getByLabelText("Body"), { target: { value: "Remote body" } });
+  await user.click(screen.getByRole("button", { name: "Save document" }));
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(patches).toEqual([{ title: "Unconfirmed title" }]);
+});
+
+it("drops the cached detail and edit on a retry that denies access", async () => {
+  const { user, patches } = await reopenStaleDocument(403);
+  await user.click(screen.getByRole("button", { name: "Retry document" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("문서를 찾을 수 없음");
+  expect(screen.queryByRole("form", { name: "Edit document" })).toBeNull();
+  expect(screen.queryByRole("article", { name: "Document detail" })).toBeNull();
+  expect(screen.queryByText(first.body)).toBeNull();
+  expect(patches).toEqual([{ title: "Unconfirmed title" }]);
+});
