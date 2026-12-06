@@ -649,7 +649,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
     confirmLateHostMerge() {
       hostMergeObserved = true;
     },
-    externalLineComment(body: string) {
+    externalLineComment(body: string, path = "notes.txt") {
       lineComments.push({
         id: eventId(lineComments.length + 2),
         authorId: ACTOR,
@@ -657,7 +657,7 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
         ts: TS,
         baseSha: review.baseSha,
         headSha: review.currentHeadSha,
-        path: "notes.txt",
+        path,
         side: "new",
         line: 21,
         body,
@@ -1824,6 +1824,38 @@ describe("merge review from an issue", () => {
     expect(answerRequests(server)).toEqual([]);
   });
 
+  it("keeps masked comment paths unlinked even beside a file with the same display name", async () => {
+    const server = fakeBoardServer();
+    const files = ["notes.txt", "notes/<SECRET>.txt"].map((path) => ({
+      path,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -10,2 +20,2 @@\n shared\n-before\n+after",
+      patchTruncated: false,
+    }));
+    server.updateReview({ files });
+    server.externalLineComment("Unattached fixture", "/<SECRET>/notes/<SECRET>.txt");
+    server.externalLineComment("Exact-path fixture", "notes.txt");
+    const { user, panel } = await openReview(server);
+    const unattached = await within(panel).findByRole("region", {
+      name: "Comments not attached to a line",
+    });
+    expect(within(unattached).getByText("notes/<SECRET>.txt")).toBeTruthy();
+    expect(within(unattached).getByText("Unattached fixture")).toBeTruthy();
+    expect(within(unattached).queryByText("Exact-path fixture")).toBeNull();
+    await user.click(within(panel).getByText(/notes\/<SECRET>\.txt \(modified/));
+    const collision = await within(panel).findByRole("region", {
+      name: "Diff for notes/<SECRET>.txt",
+    });
+    expect(within(collision).queryByRole("list", { name: "Comments on new line 21" })).toBeNull();
+    await user.click(within(panel).getByText(/notes\.txt \(modified/));
+    const normal = await within(panel).findByRole("region", { name: "Diff for notes.txt" });
+    const inline = await within(normal).findByRole("list", { name: "Comments on new line 21" });
+    expect(within(inline).getByText("Exact-path fixture")).toBeTruthy();
+    expect(within(inline).queryByText("Unattached fixture")).toBeNull();
+  });
+
   it("posts to an exact side and line and keeps old revisions out of the new patch", async () => {
     const server = fakeBoardServer();
     server.updateReview({
@@ -2003,6 +2035,26 @@ describe("merge review from an issue", () => {
     const archive = await within(panel).findByRole("region", { name: "Saved diff comments" });
     expect(within(archive).getByText("A saved note without a live diff.")).toBeTruthy();
     expect(within(archive).getByText("The current review revision is unavailable.")).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
+  });
+
+  it("shows one revision notice when only an unattached saved comment is available", async () => {
+    const server = fakeBoardServer();
+    server.configureMergeDecision();
+    server.externalLineComment("A display-only saved note.", "/<SECRET>/notes/<SECRET>.txt");
+    server.markReviewUnavailable();
+    const user = await openBoard(server);
+    await user.click(await screen.findByRole("button", { name: /Write the first draft/ }));
+    await user.click(await screen.findByRole("button", { name: "Review merge" }));
+    const panel = screen.getByRole("region", { name: "Merge review" });
+    const unattached = await within(panel).findByRole("region", {
+      name: "Comments not attached to a line",
+    });
+    expect(within(unattached).getByText("A display-only saved note.")).toBeTruthy();
+    expect(within(panel).getAllByText("The current review revision is unavailable.")).toHaveLength(
+      1,
+    );
+    expect(within(panel).queryByRole("region", { name: "Saved diff comments" })).toBeNull();
     expect(within(panel).getByRole("button", { name: "Merge" })).toHaveProperty("disabled", true);
   });
 

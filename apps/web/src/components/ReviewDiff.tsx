@@ -16,6 +16,11 @@ import {
 import { errorMessage } from "./MessageForm";
 
 const SIDES: DiffSide[] = ["old", "new"];
+// The server reserves this non-Git path prefix for a masked display name.
+const UNATTACHED_PATH_PREFIX = "/<SECRET>/";
+const isDisplayOnlyPath = (path: string) => path.startsWith(UNATTACHED_PATH_PREFIX);
+const displayCommentPath = (path: string) =>
+  isDisplayOnlyPath(path) ? path.slice(UNATTACHED_PATH_PREFIX.length) : path;
 const anchorKey = ({ path, side, line }: Pick<DiffLineAnchor, "path" | "side" | "line">) =>
   JSON.stringify([path, side, line]);
 const revisionOf = (comment: DiffLineComment) => JSON.stringify([comment.baseSha, comment.headSha]);
@@ -137,7 +142,9 @@ export function ReviewDiff({
   const pageCursor = olderCursor === undefined ? firstCursor : olderCursor;
   const inline = new Map<string, DiffLineComment[]>();
   const history = new Map<string, DiffLineComment[]>();
-  for (const comment of live === undefined ? [] : comments) {
+  const displayOnly = comments.filter((comment) => isDisplayOnlyPath(comment.path));
+  const anchorable = comments.filter((comment) => !isDisplayOnlyPath(comment.path));
+  for (const comment of live === undefined ? [] : anchorable) {
     const onReview =
       comment.headSha === (firstRevision?.headSha ?? live?.currentHeadSha) &&
       comment.baseSha === (firstRevision?.baseSha ?? live?.baseSha);
@@ -192,12 +199,15 @@ export function ReviewDiff({
         ) : (
           revisionMismatch && <p role="status">The current review revision is unavailable.</p>
         ))}
-      {live === undefined && comments.length > 0 && (
+      {live === undefined && anchorable.length === 0 && comments.length > 0 && (
+        <p>The current review revision is unavailable.</p>
+      )}
+      {live === undefined && anchorable.length > 0 && (
         <section aria-label="Saved diff comments">
           <h5>Saved diff comments</h5>
           <p>The current review revision is unavailable.</p>
           <ul>
-            {comments.map((comment) => (
+            {anchorable.map((comment) => (
               <li key={comment.id}>
                 <code>
                   {api.reviewText(comment.path)}:{comment.side}:{comment.line}
@@ -233,6 +243,19 @@ export function ReviewDiff({
           }}
         />
       ))}
+      {displayOnly.length > 0 && (
+        <section aria-label="Comments not attached to a line">
+          <h5>Comments not attached to a line</h5>
+          <ul>
+            {displayOnly.map((comment) => (
+              <li key={comment.id}>
+                <code>{api.reviewText(displayCommentPath(comment.path))}</code>
+                <p>{api.reviewText(comment.body)}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {outside.length > 0 && (
         <section aria-label="Comments outside the available files">
           <h5>Comments outside the available files</h5>

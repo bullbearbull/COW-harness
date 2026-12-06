@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
@@ -488,6 +488,164 @@ describe("revision-pinned diff line comments", () => {
       expect(s.workers.started).toEqual([]);
       expect(s.repo.merged).toEqual([]);
       expect(s.engine.board.getDecision(s.decisionId)?.status).toBe("open");
+    } finally {
+      await reader?.cancel();
+      await s.engine.close();
+    }
+  });
+
+  it("replays the original display-only comment after the masking credential rotates", async () => {
+    const s = await lineFixture();
+    const token = "FixtureHostMarkerAlphaForRotation";
+    const originalPath = `notes/${token}.txt`;
+    const key = "fixture-rotated-path-receipt";
+    try {
+      vi.stubEnv("COW_MCP_READ_TOKEN", token);
+      s.diff.mockResolvedValue({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, path: originalPath }],
+        truncated: false,
+      });
+      const response = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(response.status).toBe(201);
+      const saved = await response.json();
+      expect(saved).toMatchObject({ comment: { path: "/<SECRET>/notes/<SECRET>.txt" } });
+      vi.stubEnv("COW_MCP_READ_TOKEN", "FixtureHostMarkerBravoForRotation");
+      const replay = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(replay.status).toBe(201);
+      expect(await replay.json()).toEqual(saved);
+      expect(s.diff).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+      await s.engine.close();
+    }
+  });
+
+  it("re-masks marked receipt labels using the same current rule as the event log", async () => {
+    const s = await lineFixture();
+    const initial = "FixtureRegisteredNameBeforeRotation";
+    const rotated = "FixtureRemainingNameAfterRotation";
+    const originalPath = `notes/${initial}/${rotated}.txt`;
+    const key = "fixture-path-receipt-newly-masked";
+    try {
+      vi.stubEnv("COW_MCP_READ_TOKEN", initial);
+      s.diff.mockResolvedValue({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, path: originalPath }],
+        truncated: false,
+      });
+      const created = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(created.status).toBe(201);
+      const { comment } = await created.json();
+      expect(comment.path).toBe(`/<SECRET>/notes/<SECRET>/${rotated}.txt`);
+
+      vi.stubEnv("COW_MCP_READ_TOKEN", rotated);
+      const replay = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(replay.status).toBe(201);
+      const { comment: refreshed } = await replay.json();
+      const safePath = "/<SECRET>/notes/<SECRET>/<SECRET>.txt";
+      expect(refreshed).toEqual({ ...comment, path: safePath });
+      expect(s.diff).toHaveBeenCalledTimes(1);
+      expect(s.engine.log.get(comment.id)?.line.payload.path).toBe(safePath);
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [refreshed],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await s.engine.close();
+    }
+  });
+
+  it("masks a sensitive comment path in physical storage, REST and the event stream", async () => {
+    const s = await lineFixture();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const fixtureToken = `ghp_${"x".repeat(36)}`;
+      const originalPath = `notes/${fixtureToken}.txt`;
+      const safePath = "/<SECRET>/notes/<SECRET>.txt";
+      s.diff.mockResolvedValue({
+        headSha: approved,
+        baseSha: base,
+        files: [{ ...file, path: originalPath }],
+        truncated: false,
+      });
+      expect((await s.post({ path: safePath })).status).toBe(400);
+      const last = s.engine.log.list({ projectId: s.projectId }).at(-1);
+      const stream = await s.get(`/api/projects/${s.projectId}/events?since=${last?.line.id}`);
+      reader = stream.body?.getReader();
+      const key = "fixture-path-receipt";
+      const response = await s.post({ path: originalPath }, s.ownerToken, key);
+      expect(response.status).toBe(201);
+      const { comment } = await response.json();
+      expect(comment.path).toBe(safePath);
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({ comments: [comment] });
+      const wire = new TextDecoder().decode((await reader?.read())?.value);
+      expect(wire).toContain("event: decision.diff_comment_created");
+      expect(wire).toContain(safePath);
+      expect(wire).not.toContain(fixtureToken);
+      const sqlite = s.engine.database.sqlite;
+      const stored = sqlite
+        .prepare("SELECT payload FROM event WHERE id = ?")
+        .pluck()
+        .get(comment.id);
+      expect(String(stored)).not.toContain(fixtureToken);
+      expect(JSON.parse(String(stored))).toMatchObject({ path: safePath });
+      const scope = `review.diff-comment:${s.decisionId}`;
+      const saved = s.engine.board.findIdempotent(s.ownerId, scope, key);
+      const canonical = JSON.stringify({
+        baseSha: base,
+        headSha: approved,
+        path: originalPath,
+        side: "new",
+        line: 21,
+        body: s.body.body,
+      });
+      const oldHash = createHash("sha256").update(canonical).digest("hex");
+      expect(saved?.inputHash).toBe(`h1:${s.engine.board.auditInputFingerprint(canonical)}`);
+      expect(saved?.inputHash).not.toContain(oldHash);
+      expect(JSON.stringify(saved?.result)).not.toContain(fixtureToken);
+      expect(await (await s.post({ path: originalPath }, s.ownerToken, key)).json()).toEqual({
+        comment,
+      });
+      expect(
+        (await s.post({ path: originalPath, body: "Different note" }, s.ownerToken, key)).status,
+      ).toBe(409);
+
+      // An old receipt masks the visible result but kept an unkeyed input digest.
+      const legacyKey = "fixture-legacy-path";
+      s.engine.board.saveIdempotent(s.ownerId, scope, legacyKey, oldHash, {
+        ...comment,
+        path: originalPath,
+      });
+      const calls = s.diff.mock.calls.length;
+      expect(await (await s.post({ path: originalPath }, s.ownerToken, legacyKey)).json()).toEqual({
+        comment,
+      });
+      expect(
+        (await s.post({ path: originalPath, body: "Different note" }, s.ownerToken, legacyKey))
+          .status,
+      ).toBe(409);
+      expect(s.diff).toHaveBeenCalledTimes(calls);
+      expect(s.engine.log.list({ types: ["decision.diff_comment_created"] })).toHaveLength(1);
+
+      // Seed an old row through SQLite, without rewriting the append-only event log.
+      const legacyEventId = s.engine.ids.next("evt");
+      sqlite
+        .prepare(
+          "INSERT INTO event (id, project_id, thread_id, ts, type, schema_version, actor_kind, actor_id, trust, payload) " +
+            "SELECT ?, project_id, thread_id, ts, type, schema_version, actor_kind, actor_id, trust, ? FROM event WHERE id = ?",
+        )
+        .run(
+          legacyEventId,
+          JSON.stringify({ ...s.body, path: originalPath, decisionId: s.decisionId }),
+          comment.id,
+        );
+      expect(await (await s.get(s.commentsPath)).json()).toMatchObject({
+        comments: [comment, { ...comment, id: legacyEventId }],
+      });
+      expect(s.engine.log.get(legacyEventId)?.line.payload.path).toBe(safePath);
     } finally {
       await reader?.cancel();
       await s.engine.close();

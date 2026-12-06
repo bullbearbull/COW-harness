@@ -2,9 +2,25 @@ import { DecisionRequestShape, DiffLineComment } from "@cow-harness/protocol";
 import type { DecisionRow, ThreadRow } from "./board.js";
 import type { EventLog } from "./events/log.js";
 import { notFound, ToolFailure } from "./tools/errors.js";
+import { maskValue } from "./tools/redact.js";
 
 export const DIFF_COMMENT_CREATED = "decision.diff_comment_created";
 const PAGE_SIZE = 25;
+// Git paths are relative. A leading slash reserves a display-only namespace
+// in the existing path field, without risking an inline path collision.
+export const UNATTACHED_PATH_PREFIX = "/<SECRET>/";
+const MAX_COMMENT_PATH = DiffLineComment.shape.path.maxLength ?? 4096;
+
+export function maskDiffCommentPath(path: string, alreadyRedacted = false): string {
+  const marked = path.startsWith(UNATTACHED_PATH_PREFIX);
+  const label = marked ? path.slice(UNATTACHED_PATH_PREFIX.length) : path;
+  const visible = maskValue(label);
+  if (!marked && !alreadyRedacted && visible === path) return path;
+  return (
+    UNATTACHED_PATH_PREFIX +
+    (visible.length + UNATTACHED_PATH_PREFIX.length <= MAX_COMMENT_PATH ? visible : "<SECRET>")
+  );
+}
 
 export function requireMergeDecision(card: DecisionRow | undefined) {
   if (card === undefined) throw notFound("The decision card");

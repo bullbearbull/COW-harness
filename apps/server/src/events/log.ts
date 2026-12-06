@@ -12,6 +12,7 @@ import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { auditInstallation, event, modelTurnInput } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
+import { DIFF_COMMENT_CREATED, maskDiffCommentPath } from "../merge-line-comments.js";
 import type { StoredTurnInput } from "../models/turn-input.js";
 import { maskToolInput, maskValue } from "../tools/redact.js";
 
@@ -424,6 +425,9 @@ function toStored(row: typeof event.$inferSelect): StoredEvent {
 
 // Historical rows are append-only; project the same safe representation on reads.
 function auditPayload(type: string, payload: Record<string, unknown>): Record<string, unknown> {
+  if (type === DIFF_COMMENT_CREATED && typeof payload.path === "string") {
+    return { ...payload, path: maskDiffCommentPath(payload.path) };
+  }
   if (type !== "tool.call" && type !== "tool.result") return payload;
   if (type === "tool.result") return maskValue(payload) as Record<string, unknown>;
   const { input, inputHash, ...values } = payload;
