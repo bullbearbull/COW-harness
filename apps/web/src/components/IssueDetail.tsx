@@ -30,9 +30,24 @@ interface IssueDetailProps {
   commentId?: string | undefined;
 }
 
+type IssueEditFields = Pick<BoardIssue, "title" | "description">;
+type IssueReceiptFields = Partial<Pick<BoardIssue, "title" | "description" | "statusId">>;
+type IssueSnapshot = { issue: BoardIssue; generation: number };
+
+interface IssueWriteControls {
+  disabled: boolean;
+  beginWrite: () => boolean;
+  endWrite: () => void;
+  onChanged: (fields: IssueReceiptFields) => void;
+  onAccessLost: () => void;
+}
+
 export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProps) {
   const generation = useRef(0);
-  const [confirmed, setConfirmed] = useState<{ issue: BoardIssue; generation: number }>();
+  const [confirmed, setConfirmed] = useState<IssueSnapshot>();
+  const latestRead = useRef<IssueSnapshot | undefined>(undefined);
+  const writeInFlight = useRef(false);
+  const [writing, setWriting] = useState(false);
   const [accessLostAt, setAccessLostAt] = useState<number>();
   const [commentsAccessLost, setCommentsAccessLost] = useState(false);
   const [refreshAfterLoss, setRefreshAfterLoss] = useState<number>();
@@ -48,7 +63,9 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
     async (signal: AbortSignal) => {
       const started = generation.current;
       try {
-        return { issue: await api.getIssue(id, signal), generation: started };
+        const snapshot = { issue: await api.getIssue(id, signal), generation: started };
+        if (!signal.aborted) latestRead.current = snapshot;
+        return snapshot;
       } catch (error) {
         // A refusal of the read itself fences writes but must not trigger another read.
         if (!signal.aborted && accessRejected(error)) setAccessLostAt(++generation.current);
@@ -74,10 +91,33 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
     reloadedAfterLoss.current = refreshAfterLoss;
     reloadIssue();
   }, [refreshAfterLoss, reloadIssue]);
-  const confirmIssue = (changed: BoardIssue) => {
+  const beginWrite = () => {
+    if (writeDisabled || writeInFlight.current) return false;
+    writeInFlight.current = true;
+    setWriting(true);
+    return true;
+  };
+  const endWrite = () => {
+    writeInFlight.current = false;
+    setWriting(false);
+  };
+  const confirmIssue = (fields: IssueReceiptFields) => {
     const next = ++generation.current;
-    setConfirmed({ issue: changed, generation: next });
+    const snapshot = latestRead.current;
+    setConfirmed((previous) => {
+      const latest =
+        previous && (snapshot?.generation ?? -1) < previous.generation ? previous : snapshot;
+      // A PATCH may carry stale unrelated fields. Apply only its confirmed changes.
+      return latest ? { issue: { ...latest.issue, ...fields }, generation: next } : previous;
+    });
     read.reload();
+  };
+  const controls: IssueWriteControls = {
+    disabled: writeDisabled || writing,
+    beginWrite,
+    endWrite,
+    onChanged: confirmIssue,
+    onAccessLost,
   };
 
   return (
@@ -93,17 +133,9 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             api={api}
             issue={issue}
             revision={revisionFor("teams")}
-            disabled={writeDisabled}
-            onChanged={confirmIssue}
-            onAccessLost={onAccessLost}
+            {...controls}
           />
-          <IssueDescription
-            api={api}
-            issue={issue}
-            disabled={writeDisabled}
-            onChanged={confirmIssue}
-            onAccessLost={onAccessLost}
-          />
+          <IssueDescription api={api} issue={issue} {...controls} />
           <IssueComments
             api={api}
             revision={revisionFor(`comments:${id}`)}
@@ -156,16 +188,15 @@ function IssueDescription({
   api,
   issue,
   disabled,
+  beginWrite,
+  endWrite,
   onChanged,
   onAccessLost,
 }: {
   api: BoardClient;
   issue: BoardIssue;
-  disabled: boolean;
-  onChanged: (issue: BoardIssue) => void;
-  onAccessLost: () => void;
-}) {
-  const [draft, setDraft] = useState<{ title: string; description: string }>();
+} & IssueWriteControls) {
+  const [draft, setDraft] = useState<IssueEditFields & { initial: IssueEditFields }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const inFlight = useRef<AbortController | undefined>(undefined);
@@ -176,24 +207,32 @@ function IssueDescription({
     const title = draft?.title.trim();
     if (disabled || inFlight.current || !draft || !title) return;
 
+    const fields: Partial<IssueEditFields> = {};
+    if (title !== draft.initial.title) fields.title = title;
+    if (draft.description !== draft.initial.description) fields.description = draft.description;
+    if (Object.keys(fields).length === 0) {
+      setDraft(undefined);
+      setError(undefined);
+      return;
+    }
+    if (!beginWrite()) return;
     const controller = new AbortController();
     inFlight.current = controller;
     setSaving(true);
     setError(undefined);
     try {
-      const changed = await api.editIssue(
-        issue.id,
-        { title, description: draft.description },
-        controller.signal,
-      );
+      const changed = await api.editIssue(issue.id, fields, controller.signal);
       if (controller.signal.aborted) return;
       if (
         changed?.id !== issue.id ||
-        typeof changed.title !== "string" ||
-        typeof changed.description !== "string"
+        (fields.title !== undefined && typeof changed.title !== "string") ||
+        (fields.description !== undefined && typeof changed.description !== "string")
       )
         throw new Error("Missing issue edit receipt.");
-      onChanged(changed);
+      onChanged({
+        ...(fields.title === undefined ? {} : { title: changed.title }),
+        ...(fields.description === undefined ? {} : { description: changed.description }),
+      });
       setDraft(undefined);
     } catch (failure) {
       if (controller.signal.aborted) return;
@@ -201,7 +240,10 @@ function IssueDescription({
       if (accessRejected(failure)) onAccessLost();
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;
-      if (!controller.signal.aborted) setSaving(false);
+      if (!controller.signal.aborted) {
+        endWrite();
+        setSaving(false);
+      }
     }
   }
 
@@ -247,7 +289,10 @@ function IssueDescription({
         <button
           type="button"
           disabled={disabled}
-          onClick={() => setDraft({ title: issue.title, description: issue.description })}
+          onClick={() => {
+            const initial = { title: issue.title, description: issue.description };
+            setDraft({ ...initial, initial });
+          }}
         >
           Edit issue
         </button>
@@ -261,16 +306,15 @@ function IssueStatus({
   issue,
   revision,
   disabled,
+  beginWrite,
+  endWrite,
   onChanged,
   onAccessLost,
 }: {
   api: BoardClient;
   issue: BoardIssue;
   revision: number;
-  disabled: boolean;
-  onChanged: (issue: BoardIssue) => void;
-  onAccessLost: () => void;
-}) {
+} & IssueWriteControls) {
   const load = useCallback(
     (cursor: string | undefined, signal: AbortSignal) =>
       issue.teamId === null
@@ -296,6 +340,7 @@ function IssueStatus({
       !statuses.some(({ id }) => id === statusId)
     )
       return;
+    if (!beginWrite()) return;
     const controller = new AbortController();
     inFlight.current = controller;
     setPendingStatus(statusId);
@@ -305,7 +350,7 @@ function IssueStatus({
       if (!controller.signal.aborted) {
         if (changed?.id !== issue.id || typeof changed.statusId !== "string")
           throw new Error("Missing issue status receipt.");
-        onChanged(changed);
+        onChanged({ statusId: changed.statusId });
       }
     } catch (failure) {
       if (!controller.signal.aborted) {
@@ -314,7 +359,10 @@ function IssueStatus({
       }
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;
-      if (!controller.signal.aborted) setPendingStatus(undefined);
+      if (!controller.signal.aborted) {
+        endWrite();
+        setPendingStatus(undefined);
+      }
     }
   }
 
