@@ -1,5 +1,5 @@
 import { ErrorCode } from "@cow-harness/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type {
   BoardClient,
   BoardCommentWriteResponse,
@@ -12,7 +12,7 @@ import { useBoardPages, useBoardRead } from "../api/board-read";
 import { ApiError } from "../api/client";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
-import { MessageForm } from "./MessageForm";
+import { errorMessage, MessageForm } from "./MessageForm";
 import { PreservedWork } from "./PreservedWork";
 import { SessionUsage } from "./SessionUsage";
 import { compareStatuses } from "./TeamStatusEditor";
@@ -35,16 +35,25 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   const [confirmed, setConfirmed] = useState<{ issue: BoardIssue; generation: number }>();
   const [accessLostAt, setAccessLostAt] = useState<number>();
   const [commentsAccessLost, setCommentsAccessLost] = useState(false);
+  const [refreshAfterLoss, setRefreshAfterLoss] = useState<number>();
   const reloadedAfterLoss = useRef<number | undefined>(undefined);
   const onAccessLost = useCallback((fromCommentsRead = false) => {
-    setAccessLostAt(++generation.current);
+    const lostAt = ++generation.current;
+    setAccessLostAt(lostAt);
+    setRefreshAfterLoss(lostAt);
     if (fromCommentsRead) setCommentsAccessLost(true);
   }, []);
   const onCommentsAccessRestored = useCallback(() => setCommentsAccessLost(false), []);
   const load = useCallback(
     async (signal: AbortSignal) => {
       const started = generation.current;
-      return { issue: await api.getIssue(id, signal), generation: started };
+      try {
+        return { issue: await api.getIssue(id, signal), generation: started };
+      } catch (error) {
+        // A refusal of the read itself fences writes but must not trigger another read.
+        if (!signal.aborted && accessRejected(error)) setAccessLostAt(++generation.current);
+        throw error;
+      }
     },
     [api, id],
   );
@@ -58,15 +67,14 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   // An issue read also cannot establish that the separate comments read is allowed.
   const writeDisabled =
     commentsAccessLost ||
-    read.error !== undefined ||
     (accessLostAt !== undefined && (read.data?.generation ?? -1) < accessLostAt);
   const reloadIssue = read.reload;
   useEffect(() => {
-    if (accessLostAt === undefined || accessLostAt === reloadedAfterLoss.current) return;
-    reloadedAfterLoss.current = accessLostAt;
+    if (refreshAfterLoss === undefined || refreshAfterLoss === reloadedAfterLoss.current) return;
+    reloadedAfterLoss.current = refreshAfterLoss;
     reloadIssue();
-  }, [accessLostAt, reloadIssue]);
-  const confirmStatus = (changed: BoardIssue) => {
+  }, [refreshAfterLoss, reloadIssue]);
+  const confirmIssue = (changed: BoardIssue) => {
     const next = ++generation.current;
     setConfirmed({ issue: changed, generation: next });
     read.reload();
@@ -86,13 +94,16 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             issue={issue}
             revision={revisionFor("teams")}
             disabled={writeDisabled}
-            onChanged={confirmStatus}
+            onChanged={confirmIssue}
             onAccessLost={onAccessLost}
           />
-          <section aria-label="Description">
-            <h3>Description</h3>
-            <p className="board-content">{issue.description || "No description."}</p>
-          </section>
+          <IssueDescription
+            api={api}
+            issue={issue}
+            disabled={writeDisabled}
+            onChanged={confirmIssue}
+            onAccessLost={onAccessLost}
+          />
           <IssueComments
             api={api}
             revision={revisionFor(`comments:${id}`)}
@@ -139,6 +150,110 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
 
 function accessRejected(error: unknown): boolean {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
+}
+
+function IssueDescription({
+  api,
+  issue,
+  disabled,
+  onChanged,
+  onAccessLost,
+}: {
+  api: BoardClient;
+  issue: BoardIssue;
+  disabled: boolean;
+  onChanged: (issue: BoardIssue) => void;
+  onAccessLost: () => void;
+}) {
+  const [draft, setDraft] = useState<{ title: string; description: string }>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const inFlight = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => inFlight.current?.abort(), []);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const title = draft?.title.trim();
+    if (disabled || inFlight.current || !draft || !title) return;
+
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setSaving(true);
+    setError(undefined);
+    try {
+      const changed = await api.editIssue(
+        issue.id,
+        { title, description: draft.description },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (
+        changed?.id !== issue.id ||
+        typeof changed.title !== "string" ||
+        typeof changed.description !== "string"
+      )
+        throw new Error("Missing issue edit receipt.");
+      onChanged(changed);
+      setDraft(undefined);
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      setError(errorMessage(failure));
+      if (accessRejected(failure)) onAccessLost();
+    } finally {
+      if (inFlight.current === controller) inFlight.current = undefined;
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-label="Description">
+      <h3>Description</h3>
+      <p className="board-content">{issue.description || "No description."}</p>
+      {draft ? (
+        <form aria-label="Edit issue" onSubmit={(event) => void save(event)}>
+          <fieldset disabled={disabled || saving}>
+            <label>
+              Title
+              <input
+                value={draft.title}
+                onChange={(event) => setDraft({ ...draft, title: event.currentTarget.value })}
+              />
+            </label>
+            <label>
+              Description
+              <textarea
+                value={draft.description}
+                onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })}
+              />
+            </label>
+            <button type="submit" disabled={draft.title.trim() === ""}>
+              Save changes
+            </button>
+          </fieldset>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => {
+              setDraft(undefined);
+              setError(undefined);
+            }}
+          >
+            Cancel
+          </button>
+          {saving && <p role="status">Saving issue…</p>}
+          {error && <p role="alert">{error}</p>}
+        </form>
+      ) : (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => setDraft({ title: issue.title, description: issue.description })}
+        >
+          Edit issue
+        </button>
+      )}
+    </section>
+  );
 }
 
 function IssueStatus({
