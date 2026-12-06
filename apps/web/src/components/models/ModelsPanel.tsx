@@ -245,7 +245,12 @@ export function ModelsPanel({
       {accounts.data === null ? (
         <ResourceStatus label="Provider accounts" error={accounts.error} retry={accounts.refresh} />
       ) : (
-        <Accounts accounts={accounts.data} api={api} onSave={replaceAccount} />
+        <Accounts
+          accounts={accounts.data}
+          catalogModels={catalog.error === "" ? (data?.models ?? []) : []}
+          api={api}
+          onSave={replaceAccount}
+        />
       )}
       <RoleBudgets
         api={api}

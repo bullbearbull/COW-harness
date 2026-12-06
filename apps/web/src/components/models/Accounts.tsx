@@ -1,23 +1,28 @@
 import { useState } from "react";
 import type { ApiClient } from "../../api/client";
-import type { BalanceSource, ProviderAccount } from "../../api/models";
+import type { BalanceSource, CatalogModel, ProviderAccount } from "../../api/models";
 import { errorMessage } from "../MessageForm";
 
 export function Accounts({
   accounts,
+  catalogModels = [],
   api,
   onSave,
 }: {
   accounts: ProviderAccount[];
+  catalogModels?: readonly CatalogModel[];
   api: ApiClient;
   onSave: (account: ProviderAccount) => void;
 }) {
-  const listed: ProviderAccount[] = accounts.some((account) => account.provider === "stepfun")
-    ? accounts
-    : [
-        ...accounts,
-        { provider: "stepfun", balanceSource: "counted", lastBalance: null, checkedAt: null },
-      ];
+  const saved = new Map(accounts.map((account) => [account.provider, account]));
+  const providers = new Set([...saved.keys(), "stepfun"]);
+  for (const model of catalogModels) {
+    if (model.available !== true || model.local === true) continue;
+    // The public catalog adapter ID identifies the account without SDK protocol suffixes.
+    const adapter = "adapter" in model ? model.adapter : undefined;
+    providers.add(typeof adapter === "string" && adapter.length > 0 ? adapter : model.provider);
+  }
+  const listed = [...providers].sort((a, b) => a.localeCompare(b));
 
   return (
     <section aria-labelledby="accounts-title">
@@ -33,9 +38,25 @@ export function Accounts({
             </tr>
           </thead>
           <tbody>
-            {listed.map((account) => (
-              <Account key={account.provider} account={account} api={api} onSave={onSave} />
-            ))}
+            {listed.map((provider) => {
+              const account = saved.get(provider);
+              return (
+                <Account
+                  key={provider}
+                  account={
+                    account ?? {
+                      provider,
+                      balanceSource: "counted",
+                      lastBalance: null,
+                      checkedAt: null,
+                    }
+                  }
+                  unsaved={account === undefined}
+                  api={api}
+                  onSave={onSave}
+                />
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -45,10 +66,12 @@ export function Accounts({
 
 function Account({
   account,
+  unsaved,
   api,
   onSave,
 }: {
   account: ProviderAccount;
+  unsaved: boolean;
   api: ApiClient;
   onSave: (account: ProviderAccount) => void;
 }) {
@@ -103,6 +126,16 @@ function Account({
           </option>
           <option value="counted">Counted usage</option>
         </select>
+        {unsaved && !supportsBalance && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`Save counted usage for ${account.provider}`}
+            onClick={() => void save("counted")}
+          >
+            Save counted usage
+          </button>
+        )}
         {!supportsBalance && (
           <p>
             No supported official balance API for this provider or plan. Only StepFun pay-as-you-go
