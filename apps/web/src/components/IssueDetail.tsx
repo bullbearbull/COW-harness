@@ -1,5 +1,5 @@
 import { ErrorCode } from "@cow-harness/protocol";
-import { type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type {
   BoardClient,
   BoardCommentWriteResponse,
@@ -50,11 +50,6 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   const generation = useRef(0);
   const [confirmed, setConfirmed] = useState<IssueSnapshot>();
   const latestRead = useRef<IssueSnapshot | undefined>(undefined);
-  const editRefreshAt = useRef<number | undefined>(undefined);
-  const [editRefresh, setEditRefresh] = useState<{
-    requested: number;
-    issue: BoardIssue;
-  }>();
   const writeInFlight = useRef(false);
   const [writing, setWriting] = useState(false);
   const [accessLostAt, setAccessLostAt] = useState<number>();
@@ -73,19 +68,9 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
       const started = generation.current;
       try {
         const snapshot = { issue: await api.getIssue(id, signal), generation: started };
-        if (!signal.aborted) {
-          latestRead.current = snapshot;
-          const requested = editRefreshAt.current;
-          if (requested !== undefined && started >= requested) {
-            editRefreshAt.current = undefined;
-            setEditRefresh({ requested, issue: snapshot.issue });
-          }
-        }
+        if (!signal.aborted) latestRead.current = snapshot;
         return snapshot;
       } catch (error) {
-        const requested = editRefreshAt.current;
-        if (!signal.aborted && requested !== undefined && started >= requested)
-          editRefreshAt.current = undefined;
         // A refusal of the read itself fences writes but must not trigger another read.
         if (!signal.aborted && accessRejected(error)) setAccessLostAt(++generation.current);
         throw error;
@@ -113,7 +98,6 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   const refreshEditBaseline = () => {
     // Let an already pending GET finish, but only use a post-timeout read as the baseline.
     const requested = ++generation.current;
-    editRefreshAt.current = requested;
     reloadIssue();
     return requested;
   };
@@ -166,7 +150,7 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             api={api}
             issue={issue}
             refreshEditBaseline={refreshEditBaseline}
-            editRefresh={editRefresh}
+            issueRead={read.data}
             {...controls}
           />
           <IssueComments
@@ -225,39 +209,43 @@ function IssueDescription({
   endWrite,
   onChanged,
   refreshEditBaseline,
-  editRefresh,
+  issueRead,
   onAccessLost,
 }: {
   api: BoardClient;
   issue: BoardIssue;
   refreshEditBaseline: () => number;
-  editRefresh: { requested: number; issue: BoardIssue } | undefined;
+  issueRead: IssueSnapshot | undefined;
 } & IssueWriteControls) {
   const [draft, setDraft] = useState<
-    IssueEditFields & { initial: IssueEditFields; refreshAt?: number }
+    IssueEditFields & {
+      baseline: IssueEditFields;
+      edited: Partial<Record<keyof IssueEditFields, true>>;
+      refreshAt?: number;
+    }
   >();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const inFlight = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => inFlight.current?.abort(), []);
-  useLayoutEffect(() => {
-    if (editRefresh === undefined) return;
-    const { title, description } = editRefresh.issue;
-    setDraft((current) => {
-      if (current?.refreshAt !== editRefresh.requested) return current;
-      const { refreshAt: _consumed, ...values } = current;
-      return { ...values, initial: { title, description } };
-    });
-  }, [editRefresh]);
-
+  // Keep the last accepted comparison baseline even when a later timeout moves the fence.
+  if (
+    draft?.refreshAt !== undefined &&
+    issueRead &&
+    issueRead.generation >= draft.refreshAt &&
+    draft.baseline !== issueRead.issue
+  ) {
+    setDraft({ ...draft, baseline: issueRead.issue });
+  }
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const title = draft?.title.trim();
     if (disabled || inFlight.current || !draft || !title) return;
 
     const fields: Partial<IssueEditFields> = {};
-    if (title !== draft.initial.title) fields.title = title;
-    if (draft.description !== draft.initial.description) fields.description = draft.description;
+    if (draft.edited.title && title !== draft.baseline.title) fields.title = title;
+    if (draft.edited.description && draft.description !== draft.baseline.description)
+      fields.description = draft.description;
     if (Object.keys(fields).length === 0) {
       setDraft(undefined);
       setError(undefined);
@@ -314,14 +302,26 @@ function IssueDescription({
               Title
               <input
                 value={draft.title}
-                onChange={(event) => setDraft({ ...draft, title: event.currentTarget.value })}
+                onChange={(event) =>
+                  setDraft({
+                    ...draft,
+                    title: event.currentTarget.value,
+                    edited: { ...draft.edited, title: true },
+                  })
+                }
               />
             </label>
             <label>
               Description
               <textarea
                 value={draft.description}
-                onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })}
+                onChange={(event) =>
+                  setDraft({
+                    ...draft,
+                    description: event.currentTarget.value,
+                    edited: { ...draft.edited, description: true },
+                  })
+                }
               />
             </label>
             <button type="submit" disabled={draft.title.trim() === ""}>
@@ -346,8 +346,8 @@ function IssueDescription({
           type="button"
           disabled={disabled}
           onClick={() => {
-            const initial = { title: issue.title, description: issue.description };
-            setDraft({ ...initial, initial });
+            const baseline = { title: issue.title, description: issue.description };
+            setDraft({ ...baseline, baseline, edited: {} });
           }}
         >
           Edit issue
