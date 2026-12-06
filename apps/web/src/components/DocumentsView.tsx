@@ -21,12 +21,14 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   const mounted = useRef(false);
   const detailRead = useRef<AbortController | null>(null);
   const [document, setDocument] = useState<ProjectDocument | null>(null);
-  const [retryDocumentId, setRetryDocumentId] = useState<string | null>(null);
+  const [detailFailure, setDetailFailure] = useState<{ id: string; message: string } | null>(null);
   const [detailPending, setDetailPending] = useState(false);
   const [form, setForm] = useState<"create" | "edit" | null>(null);
   const [draft, setDraft] = useState<DocumentText>(blank);
   const [error, setError] = useState("");
   const uncertainFields = useRef(new Set<keyof DocumentText>());
+  const touchedFields = useRef(new Set<keyof DocumentText>());
+  const staleDocument = detailFailure !== null && document?.id === detailFailure.id;
   const sending = useRef(false);
   const [sendingUi, setSendingUi] = useState(false);
   const attempt = useRef<{ input: DocumentText; key: string } | null>(null);
@@ -77,7 +79,6 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
   }, [loadPage]);
 
   function storeDocument(saved: ProjectDocument) {
-    uncertainFields.current.clear();
     setDocuments((previous) =>
       previous.some((row) => row.id === saved.id)
         ? previous.map((row) => (row.id === saved.id ? saved : row))
@@ -86,37 +87,64 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     setDocument(saved);
   }
 
-  async function open(id: string, retainDocument = false) {
+  async function open(id: string, mode: "open" | "cancel" | "retry" = "open") {
     detailRead.current?.abort();
     const controller = new AbortController();
     detailRead.current = controller;
-    if (!retainDocument) setDocument(null);
-    setForm(null);
-    setError("");
-    setRetryDocumentId(null);
+    const keepDraft = mode === "retry" && form === "edit" && document?.id === id;
+    if (!keepDraft) {
+      setForm(null);
+      setError("");
+      touchedFields.current.clear();
+      uncertainFields.current.clear();
+    }
+    if (mode === "open") {
+      setDocument(null);
+      setDetailFailure(null);
+    }
     setDetailPending(true);
     try {
       const result = await api.getDocument(id, controller.signal);
-      if (!controller.signal.aborted) storeDocument(result);
+      if (controller.signal.aborted) return;
+      storeDocument(result);
+      setDetailFailure(null);
+      if (keepDraft) {
+        // Refresh untouched inputs against the new baseline without replacing local edits.
+        const { title, body } = result;
+        const keepTitle = touchedFields.current.has("title");
+        const keepBody = touchedFields.current.has("body");
+        setDraft((current) => ({
+          title: keepTitle ? current.title : title,
+          body: keepBody ? current.body : body,
+        }));
+      }
     } catch (failure) {
       if (!controller.signal.aborted) {
         if (failure instanceof ApiError && [401, 403, 404].includes(failure.status)) {
           setDocument(null);
+          setForm(null);
+          setDraft(blank);
+          setError("");
+          touchedFields.current.clear();
+          uncertainFields.current.clear();
         }
-        setError(documentError(failure));
-        setRetryDocumentId(id);
+        setDetailFailure({ id, message: documentError(failure) });
       }
     } finally {
       if (!controller.signal.aborted) setDetailPending(false);
     }
   }
 
+  function changeDraft(field: keyof DocumentText, value: string) {
+    touchedFields.current.add(field);
+    setDraft((current) => ({ ...current, [field]: value }));
+  }
+
   function cancel() {
     if (sending.current) return;
     if (form === "edit" && document !== null) {
       // Unconfirmed fields are only retried within the same edit, not a new draft.
-      uncertainFields.current.clear();
-      void open(document.id, true);
+      void open(document.id, "cancel");
     } else {
       setForm(null);
       setError("");
@@ -130,14 +158,14 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
     setDocument(null);
     setDraft(blank);
     setError("");
-    setRetryDocumentId(null);
+    setDetailFailure(null);
     attempt.current = null;
     setForm("create");
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (sending.current || form === null || draft.title.trim() === "") return;
+    if (sending.current || form === null || detailPending || draft.title.trim() === "") return;
     const input = { title: draft.title.trim(), body: draft.body };
     sending.current = true;
     setSendingUi(true);
@@ -159,14 +187,20 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
       }
       if (document === null) return;
       const fields: Partial<DocumentText> = {};
-      if (input.title !== document.title || uncertainFields.current.has("title"))
-        fields.title = input.title;
-      if (input.body !== document.body || uncertainFields.current.has("body"))
-        fields.body = input.body;
+      for (const field of ["title", "body"] as const) {
+        if (
+          uncertainFields.current.has(field) ||
+          (staleDocument ? touchedFields.current.has(field) : input[field] !== document[field])
+        )
+          fields[field] = input[field];
+      }
       if (Object.keys(fields).length > 0) {
         submitted = fields;
         const saved = await api.editDocument(document.id, fields);
-        if (mounted.current) storeDocument(saved);
+        if (mounted.current) {
+          uncertainFields.current.clear();
+          storeDocument(saved);
+        }
       }
       if (mounted.current) setForm(null);
     } catch (failure) {
@@ -217,14 +251,18 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
         </button>
       )}
       {error && <p role="alert">{error}</p>}
-      {retryDocumentId !== null && (
-        <button
-          type="button"
-          onClick={() => void open(retryDocumentId, document?.id === retryDocumentId)}
-          disabled={sendingUi}
-        >
-          Retry document
-        </button>
+      {staleDocument && <p>최신 내용을 확인하지 못했어요.</p>}
+      {detailFailure && (
+        <>
+          <p role="alert">{detailFailure.message}</p>
+          <button
+            type="button"
+            onClick={() => void open(detailFailure.id, "retry")}
+            disabled={sendingUi || detailPending}
+          >
+            Retry document
+          </button>
+        </>
       )}
       {detailPending && <p role="status">Loading document…</p>}
       {form !== null ? (
@@ -232,20 +270,20 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
           aria-label={form === "create" ? "New document" : "Edit document"}
           onSubmit={(event) => void save(event)}
         >
-          <fieldset disabled={sendingUi}>
+          <fieldset disabled={sendingUi || detailPending}>
             <label>
               Title
               <input
                 required
                 value={draft.title}
-                onChange={(event) => setDraft({ ...draft, title: event.currentTarget.value })}
+                onChange={(event) => changeDraft("title", event.currentTarget.value)}
               />
             </label>
             <label>
               Body
               <textarea
                 value={draft.body}
-                onChange={(event) => setDraft({ ...draft, body: event.currentTarget.value })}
+                onChange={(event) => changeDraft("body", event.currentTarget.value)}
               />
             </label>
             <button type="submit">{form === "create" ? "Create document" : "Save document"}</button>
@@ -265,7 +303,7 @@ export function DocumentsView({ api }: { api: DocumentsClient }) {
               onClick={() => {
                 setDraft({ title: document.title, body: document.body });
                 setError("");
-                setRetryDocumentId(null);
+                touchedFields.current.clear();
                 setForm("edit");
               }}
             >
