@@ -13,7 +13,9 @@ export function registerThreadRoutes(app: Hono<ApiEnv>, engine: Engine): void {
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
     const state = c.req.query("status");
     const status = state === undefined ? undefined : parse(ThreadState, state);
-    return c.json({ threads: engine.board.listThreads(project.id, status).map(threadView) });
+    return c.json({ threads: engine.board.listThreads(project.id, status).map(threadView) }, 200, {
+      "Cache-Control": "no-store",
+    });
   });
 
   app.post("/api/threads/:threadId/lifecycle", async (c) => {

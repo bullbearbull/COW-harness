@@ -13,6 +13,7 @@ import { notFound, ToolFailure } from "../tools/errors.js";
 import type { WriteRunnerStatus } from "../workers/runner-workspace.js";
 
 import type { ApiEnv } from "./app.js";
+import { readJson } from "./input.js";
 
 export type SetupEnv = ApiEnv;
 
@@ -61,7 +62,7 @@ async function setupBody<T extends Record<string, string>>(
   request: Request,
   schema: z.ZodType<T>,
 ): Promise<T> {
-  const input: unknown = await request.json().catch(() => undefined);
+  const input = await readJson(request, { invalidMessage: "The setup fields are invalid." });
   const parsed = schema.safeParse(input);
   if (!parsed.success || Object.values(parsed.data).some((value) => !checkSecrets(value).ok)) {
     throw new ToolFailure("invalid_input", "The setup fields are invalid.");
