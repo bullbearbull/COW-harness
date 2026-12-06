@@ -761,6 +761,88 @@ describe("GitHub repo host", () => {
       );
     });
 
+    it("cancels oversized streamed JSON and preserves finished review pages", async () => {
+      const cancel = vi.fn();
+      const chunk = new Uint8Array(1024 * 1024).fill(32);
+      let produced = 0;
+      const largeBody = new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (++produced <= 64) controller.enqueue(chunk);
+            else controller.close();
+          },
+          cancel,
+        }),
+      );
+      const { adapter } = pagedHost({
+        [runs]: json({ check_runs: [check("kept")] }, hints),
+        [second(runs)]: largeBody,
+        [combined]: json({ statuses: [] }),
+        [reviews]: json([]),
+        [comments]: json([]),
+      });
+      const status = await adapter.pullRequestStatus(REPO, 5);
+      expect(status.checks.map(({ name }) => name)).toEqual(["kept"]);
+      expect(status.partial).toMatchObject({ checkRuns: true });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(produced).toBeLessThan(64);
+    });
+
+    it("uses one deadline from identity through every review page and cancels a waiting body", async () => {
+      const deadline = new AbortController();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      try {
+        let enter!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enter = resolve;
+        });
+        const cancel = vi.fn();
+        const { adapter, fetch } = pagedHost({
+          [runs]: json({ check_runs: [check("kept")] }, hints),
+          [second(runs)]: new Response(
+            new ReadableStream({ pull: enter, cancel }, { highWaterMark: 0 }),
+          ),
+          [combined]: json({ statuses: [] }),
+          [reviews]: json([]),
+          [comments]: json([]),
+        });
+        const pending = adapter.pullRequestStatus(REPO, 5);
+        await entered;
+        deadline.abort();
+        const status = await pending;
+        expect(status.checks.map(({ name }) => name)).toEqual(["kept"]);
+        expect(status.partial).toMatchObject({ checkRuns: true });
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(timeout).toHaveBeenCalledOnce();
+        expect(fetch).toHaveBeenCalledTimes(6);
+        for (const [, init] of fetch.mock.calls) expect(init?.signal).toBe(deadline.signal);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
+
+    it("keeps the existing upstream error for oversized non-review metadata", async () => {
+      const cancel = vi.fn();
+      const chunk = new Uint8Array(1024 * 1024).fill(32);
+      let reads = 0;
+      const { adapter } = host(
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (++reads <= 12) controller.enqueue(chunk);
+              else controller.close();
+            },
+            cancel,
+          }),
+        ),
+      );
+      await expect(adapter.pullRequestIdentity(REPO, 5)).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(reads).toBeLessThan(12);
+    });
+
     it("preserves a typed first-page failure", async () => {
       const { adapter, fetch } = pagedHost({
         [runs]: json({ check_runs: [] }),
