@@ -1227,6 +1227,79 @@ it.each(["retry", "403 remount", "late receipt"] as const)(
   },
 );
 
+it.each([
+  { outcome: "network", restore: true },
+  { outcome: "deadline", restore: true },
+  { outcome: "deadline", restore: false },
+] as const)(
+  "keeps a $outcome submission apart from the edited draft (restore: $restore)",
+  async ({ outcome, restore }) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    const path = `${THREAD_PATH}/messages`;
+    const firstResponse = deferredResponse();
+    const attempts: Array<{ key: string; text: string }> = [];
+    const receipts = new Map<string, { messageId: string }>();
+    const save = () => {
+      const init = server.fetchImpl.mock.lastCall?.[1];
+      const key = new Headers(init?.headers).get("Idempotency-Key");
+      if (key === null || typeof init?.body !== "string") throw new Error("Missing submission.");
+      const { text } = JSON.parse(init.body) as { text: string };
+      attempts.push({ key, text });
+      const receipt = receipts.get(key) ?? { messageId: eventId(8 + receipts.size) };
+      receipts.set(key, receipt);
+      return receipt;
+    };
+    server.reply(path, async () => {
+      save();
+      if (outcome === "network") throw new TypeError("Fixture lost the first response.");
+      return firstResponse.pending;
+    });
+    server.reply(path, async () => Response.json(save(), { status: 201 }));
+
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+    const original = "The message already submitted.";
+    await user.type(input, original);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      });
+      if (outcome === "deadline") {
+        await act(async () => vi.advanceTimersByTimeAsync(WRITE_DEADLINE_MS));
+      }
+      expect(screen.getByRole("button", { name: "Send again" })).toBeTruthy();
+      expect(screen.getByText(/Delivery could not be confirmed/)).toBeTruthy();
+
+      const changed = `${original} Edited.`;
+      fireEvent.change(input, { target: { value: changed } });
+      expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+      expect(screen.queryByText(/Delivery could not be confirmed/)).toBeNull();
+      if (restore) {
+        fireEvent.change(input, { target: { value: original } });
+        expect(screen.getByText(/Delivery could not be confirmed/)).toBeTruthy();
+      }
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: restore ? "Send again" : "Send" }));
+      });
+      if (outcome === "deadline") {
+        await act(async () => firstResponse.release(new Response(null, { status: 503 })));
+      }
+      expect(input.value).toBe("");
+      expect(screen.queryByText(/Delivery could not be confirmed/)).toBeNull();
+      expect(attempts.map(({ text }) => text)).toEqual([original, restore ? original : changed]);
+      expect(attempts[0]?.key).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(receipts.size).toBe(restore ? 1 : 2);
+      if (restore) expect(attempts[1]?.key).toBe(attempts[0]?.key);
+      else expect(attempts[1]?.key).not.toBe(attempts[0]?.key);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("does not settle a newer generation or an edited draft with an expired receipt", () => {
   const store = createMessageSubmissionStore();
   store.edit("First draft");
