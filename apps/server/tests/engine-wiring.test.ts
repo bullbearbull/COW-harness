@@ -1,7 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
+import process from "node:process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import { createApi } from "../src/api/app.js";
@@ -118,26 +119,46 @@ describe("actor handle conflicts", () => {
         try {
           engine.addPerson({ handle: "coordinator-cli", displayName: "Person" });
         } finally {
-          engine.close();
+          await engine.close();
         }
-        const result = spawnSync(process.execPath, ["--import", "tsx", "src/main.ts"], {
-          env: {
+
+        // Exercise the real startup module without a cold Node/tsx process racing the test clock.
+        vi.resetModules();
+        const previousEnv = process.env;
+        const exited = new Error("Fixture process exit");
+        const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+          throw exited;
+        });
+        const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+        const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+        const serve = vi.fn(() => {
+          throw new Error("Unexpected startup listener");
+        });
+        vi.doMock("@hono/node-server", () => ({ serve }));
+        try {
+          process.env = {
             COW_DATABASE: databasePath,
             COW_MODELS: JSON.stringify({ fixture: { adapter: "anthropic", modelId: "fixture" } }),
             COW_COORDINATOR_MODEL: "fixture",
             COW_OWNER_HANDLE: owner,
             COW_OWNER_TOKEN: "fixture-placeholder-never-used",
             COW_PROJECT_KEY: key,
-          },
-          encoding: "utf8",
-          timeout: 5_000,
-        });
-        expect(result.error).toBeUndefined();
-        expect(result.status).toBe(1);
-        expect(result.stderr.trim()).toBe(
-          `${message} Set ${setting} to a value that does not collide.`,
-        );
-        expect(result.stdout).not.toContain("engine listening");
+          };
+          await expect(import("../src/main.js")).rejects.toBe(exited);
+          expect(exit.mock.calls).toEqual([[1]]);
+          expect(stderr.mock.calls).toEqual([
+            [`${message} Set ${setting} to a value that does not collide.`],
+          ]);
+          expect(stdout.mock.calls.flat().join("\n")).not.toContain("engine listening");
+          expect(serve).not.toHaveBeenCalled();
+        } finally {
+          process.env = previousEnv;
+          exit.mockRestore();
+          stderr.mockRestore();
+          stdout.mockRestore();
+          vi.doUnmock("@hono/node-server");
+          vi.resetModules();
+        }
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
