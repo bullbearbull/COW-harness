@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
@@ -506,7 +506,7 @@ it("opens the ready workspace while optional protection metadata remains unresol
   const mock = fake({ ...COMPLETE_SETUP, repositoryProtectionAvailable: true }, lookup);
   render(<App fetchImpl={mock.fetchImpl} />);
   expect(await screen.findByRole("heading", { name: "Project chat" })).toBeTruthy();
-  expect(lookup).toHaveBeenCalledOnce();
+  await waitFor(() => expect(lookup).toHaveBeenCalledOnce());
   expect(screen.queryByText(/Default branch visible rules/)).toBeNull();
   expect(screen.queryByText("First-run setup")).toBeNull();
 });
