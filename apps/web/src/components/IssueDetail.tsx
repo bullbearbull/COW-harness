@@ -218,25 +218,34 @@ function IssueDescription({
   issueRead: IssueSnapshot | undefined;
 } & IssueWriteControls) {
   const [draft, setDraft] = useState<
-    IssueEditFields & { initial: IssueEditFields; refreshAt?: number }
+    IssueEditFields & {
+      baseline: IssueEditFields;
+      edited: Partial<Record<keyof IssueEditFields, true>>;
+      refreshAt?: number;
+    }
   >();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const inFlight = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => inFlight.current?.abort(), []);
+  // Keep the last accepted comparison baseline even when a later timeout moves the fence.
+  if (
+    draft?.refreshAt !== undefined &&
+    issueRead &&
+    issueRead.generation >= draft.refreshAt &&
+    draft.baseline !== issueRead.issue
+  ) {
+    setDraft({ ...draft, baseline: issueRead.issue });
+  }
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const title = draft?.title.trim();
     if (disabled || inFlight.current || !draft || !title) return;
 
-    // Only a draft left open by a timed-out write follows successful newer GETs.
-    const initial =
-      draft.refreshAt !== undefined && issueRead && issueRead.generation >= draft.refreshAt
-        ? issueRead.issue
-        : draft.initial;
     const fields: Partial<IssueEditFields> = {};
-    if (title !== initial.title) fields.title = title;
-    if (draft.description !== initial.description) fields.description = draft.description;
+    if (draft.edited.title && title !== draft.baseline.title) fields.title = title;
+    if (draft.edited.description && draft.description !== draft.baseline.description)
+      fields.description = draft.description;
     if (Object.keys(fields).length === 0) {
       setDraft(undefined);
       setError(undefined);
@@ -293,14 +302,26 @@ function IssueDescription({
               Title
               <input
                 value={draft.title}
-                onChange={(event) => setDraft({ ...draft, title: event.currentTarget.value })}
+                onChange={(event) =>
+                  setDraft({
+                    ...draft,
+                    title: event.currentTarget.value,
+                    edited: { ...draft.edited, title: true },
+                  })
+                }
               />
             </label>
             <label>
               Description
               <textarea
                 value={draft.description}
-                onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })}
+                onChange={(event) =>
+                  setDraft({
+                    ...draft,
+                    description: event.currentTarget.value,
+                    edited: { ...draft.edited, description: true },
+                  })
+                }
               />
             </label>
             <button type="submit" disabled={draft.title.trim() === ""}>
@@ -325,8 +346,8 @@ function IssueDescription({
           type="button"
           disabled={disabled}
           onClick={() => {
-            const initial = { title: issue.title, description: issue.description };
-            setDraft({ ...initial, initial });
+            const baseline = { title: issue.title, description: issue.description };
+            setDraft({ ...baseline, baseline, edited: {} });
           }}
         >
           Edit issue

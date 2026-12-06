@@ -423,3 +423,55 @@ it("does not take the baseline from a late read that began before the timeout", 
     { title: "Late title" },
   ]);
 });
+
+it("keeps the last successful comparison baseline after a second timeout and failed read", async () => {
+  const f = issueFixture();
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+  const save = screen.getByRole("button", { name: "Save changes" });
+  fireEvent.change(title, { target: { value: "Draft title" } });
+  fireEvent.click(save);
+  f.changeRemotely({ title: "Remote title" });
+  await advance(30_000);
+  expect(screen.getByRole("heading", { name: "APP-1: Remote title" })).toBeTruthy();
+  fireEvent.click(save);
+  f.failRead();
+  await advance(30_000);
+  expect(screen.getByText(/Fixture reread failed/)).toBeTruthy();
+  fireEvent.change(title, { target: { value: "Original title" } });
+  fireEvent.click(save);
+  expect(f.writes.map(({ payload }) => payload)).toEqual([
+    { title: "Draft title" },
+    { title: "Draft title" },
+    { title: "Original title" },
+  ]);
+});
+
+it.each([false, true])(
+  "never sends an untouched description changed elsewhere after timeout (edit title again: %s)",
+  async (editAgain) => {
+    const f = issueFixture();
+    const view = f.mount();
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+    const save = screen.getByRole("button", { name: "Save changes" });
+    fireEvent.change(title, { target: { value: "Draft title" } });
+    fireEvent.click(save);
+    f.changeRemotely({ title: "Draft title" });
+    await advance(30_000);
+    expect(screen.getByRole("heading", { name: "APP-1: Draft title" })).toBeTruthy();
+    f.changeRemotely({ description: "Remote body" });
+    view.rerender(f.view(1));
+    await advance(300);
+    expect(screen.getByText("Remote body")).toBeTruthy();
+    if (editAgain) fireEvent.change(title, { target: { value: "Next title" } });
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual(
+      editAgain ? [{ title: "Draft title" }, { title: "Next title" }] : [{ title: "Draft title" }],
+    );
+    if (!editAgain) expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+  },
+);
