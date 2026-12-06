@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import type { DecisionView, ThreadDetail, ThreadView } from "../src/api/types";
+import { WRITE_DEADLINE_MS } from "../src/api/write-deadline";
 import { DecisionCard } from "../src/components/DecisionCard";
 import { createMessageSubmissionStore } from "../src/components/MessageForm";
 import {
@@ -1135,6 +1136,114 @@ it.each(["receipt", "unknown"] as const)(
     expect(stored.size).toBe(1);
   },
 );
+
+it.each(["retry", "403 remount", "late receipt"] as const)(
+  "releases a thread send at its deadline and reconciles %s",
+  async (scenario) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    const path = `${THREAD_PATH}/messages`;
+    const stored = new Map<string, { messageId: string }>();
+    const original = deferredResponse();
+    let originalSignal: RequestInit["signal"];
+    const save = () => {
+      const key = new Headers(server.fetchImpl.mock.lastCall?.[1]?.headers).get("Idempotency-Key");
+      if (key === null) throw new Error("Missing thread submission key.");
+      const receipt = stored.get(key) ?? { messageId: eventId(8 + stored.size) };
+      stored.set(key, receipt);
+      return receipt;
+    };
+    server.reply(path, () => {
+      originalSignal = server.fetchImpl.mock.lastCall?.[1]?.signal;
+      save();
+      // Deliberately ignore abort so a late transport response is observable.
+      return original.pending;
+    });
+    server.reply(path, async () => Response.json(save(), { status: 201 }));
+
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const draft = "Wait for this delivery receipt.";
+    const input = () => screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+    await user.type(input(), draft);
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      });
+      expect(count(server, path)).toBe(1);
+      expect(originalSignal?.aborted).toBe(false);
+      expect(input().disabled).toBe(true);
+
+      let elapsed = 0;
+      if (scenario === "403 remount") {
+        const beforeRemount = input();
+        server.reply(THREAD_PATH, async () => new Response(null, { status: 403 }));
+        await act(async () => server.note(7, "Lost thread access."));
+        // SSE-triggered thread reads are coalesced before starting.
+        elapsed = 300;
+        await act(async () => vi.advanceTimersByTimeAsync(elapsed));
+        expect(screen.queryByLabelText("Thread message")).toBeNull();
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Refresh thread" }));
+        });
+        expect(input()).not.toBe(beforeRemount);
+      }
+      await act(async () => vi.advanceTimersByTimeAsync(WRITE_DEADLINE_MS - elapsed - 1));
+      expect(input().disabled).toBe(true);
+      expect(originalSignal?.aborted).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(originalSignal?.aborted).toBe(true);
+      expect(input().value).toBe(draft);
+      expect(input().disabled).toBe(false);
+      const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Send again" });
+      expect(retry.disabled).toBe(false);
+      expect(count(server, path)).toBe(1);
+
+      if (scenario === "late receipt") {
+        const receipt = [...stored.values()][0];
+        if (!receipt) throw new Error("Missing saved fixture receipt.");
+        await act(async () => original.release(Response.json(receipt, { status: 201 })));
+      } else {
+        await act(async () => {
+          fireEvent.click(retry);
+        });
+        // An expired request must not hide the restored composer on a late denial.
+        await act(async () => original.release(new Response(null, { status: 403 })));
+      }
+      expect(input().value).toBe("");
+      expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+      const keys = server.fetchImpl.mock.calls
+        .filter(([target]) => target === path)
+        .map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+      expect(keys).toHaveLength(scenario === "late receipt" ? 1 : 2);
+      expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(new Set(keys).size).toBe(1);
+      expect(stored.size).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not settle a newer generation or an edited draft with an expired receipt", () => {
+  const store = createMessageSubmissionStore();
+  store.edit("First draft");
+  const old = store.begin(false, true);
+  if (!old) throw new Error("Missing original request.");
+  store.expire(old);
+  const retry = store.begin(false, true);
+  if (!retry) throw new Error("Missing retry.");
+  expect(retry.key).toBe(old.key);
+  store.confirm(old);
+  expect(store.getSnapshot().attempt?.request).toBe(retry.request);
+  expect(store.getSnapshot().attempt?.sending).toBe(true);
+  store.expire(retry);
+  store.edit("A different draft");
+  store.confirm(retry);
+  expect(store.getSnapshot()).toEqual({ text: "A different draft", error: "" });
+});
 
 it.each([false, true])(
   "ignores an obsolete same-key failure around a receipt (after: %s)",

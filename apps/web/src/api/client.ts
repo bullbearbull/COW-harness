@@ -183,11 +183,12 @@ export class ApiClient {
     threadId: string,
     text: string,
     idempotencyKey?: string,
+    signal?: AbortSignal,
   ): Promise<MessageReceipt> {
     return this.request(
       `/api/threads/${encodeURIComponent(threadId)}/messages`,
       { text },
-      undefined,
+      signal,
       "POST",
       idempotencyKey,
     );
