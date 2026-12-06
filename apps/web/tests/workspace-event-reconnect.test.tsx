@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { openEventStream } from "../src/api/events";
 import { COMPLETE_SETUP, chatEvent, eventId, PROJECT, streamEntry } from "./fixtures";
 
 const reconnect = { name: "다시 연결" };
@@ -132,4 +133,93 @@ it.each([401, 403, 404])("does not offer a reconnect for terminal HTTP %s", asyn
   expect(screen.queryByRole("button", reconnect)).toBeNull();
   await advance(30_000);
   expect(f.cursors).toEqual([null]);
+});
+
+it("keeps the incomplete usage warning after a manual reconnect before missing events arrive", async () => {
+  const f = fixture();
+  render(<App fetchImpl={f.fetchImpl} />);
+  await act(async () => {});
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Models" })));
+
+  const turn = (n: number, modelName: string) => ({
+    ...chatEvent(n, ""),
+    type: "model.turn",
+    payload: { modelName, step: 1 },
+  });
+  const first = turn(1, "fixture-first");
+  await act(async () => f.emit(first, turn(2, "fixture-missing")));
+  expect(screen.getByText("fixture-missing")).toBeTruthy();
+
+  f.enqueue(Response.json({ error: { code: "invalid_input" } }, { status: 400 }));
+  await act(async () => f.close());
+  await advance(1000);
+  await act(async () => f.emit(first));
+  expect(screen.queryByText("fixture-missing")).toBeNull();
+
+  f.enqueue(new Response(null, { status: 409 }));
+  await act(async () => f.close());
+  await advance(1000);
+  const warning = "Partial usage totals. Reload the page to recount.";
+  expect(screen.getByText(warning)).toBeTruthy();
+
+  await act(async () => fireEvent.click(screen.getByRole("button", reconnect)));
+  expect(screen.getByText(/Event stream: open/)).toBeTruthy();
+  expect(screen.queryByText("fixture-missing")).toBeNull();
+  expect(screen.getByText(warning)).toBeTruthy();
+  expect(f.cursors).toEqual([null, eventId(2), null, eventId(1), eventId(1)]);
+});
+
+it("remembers new cursor-free frames across resets without refreshing duplicate recency", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const onReplayStart = vi.fn();
+  const onRecoverableClose = vi.fn<(reopen: () => void) => void>();
+  const numberedEvent = (n: number) => {
+    const id = `evt_01JF3Q2A4B5C6D7E8F9G0H${String(n).padStart(4, "0")}`;
+    return { ...chatEvent(1, "Fixture"), id };
+  };
+  const first = numberedEvent(1);
+  const second = numberedEvent(2);
+  const newest = numberedEvent(5_001);
+  const invalidCursor = () => Response.json({ error: { code: "invalid_input" } }, { status: 400 });
+  try {
+    openEventStream({
+      connection,
+      signal: controller.signal,
+      fetchImpl: f.fetchImpl,
+      onEvent,
+      onReplayStart,
+      onRecoverableClose,
+    });
+    await advance(0);
+    f.emit(...Array.from({ length: 5_000 }, (_, i) => numberedEvent(i + 1)));
+    await advance(0);
+    expect(onEvent).toHaveBeenCalledTimes(5_000);
+
+    f.enqueue(invalidCursor());
+    f.close();
+    await advance(1000);
+    f.emit(first, newest, newest, second);
+    await advance(0);
+    expect(onEvent.mock.calls.slice(5_000)).toEqual([[newest]]);
+
+    f.enqueue(invalidCursor());
+    f.close();
+    await advance(1000);
+    expect(onRecoverableClose).toHaveBeenCalledOnce();
+    f.enqueue(invalidCursor());
+    onRecoverableClose.mock.calls[0]?.[0]();
+    await advance(0);
+    f.emit(first, second, newest);
+    await advance(0);
+
+    expect(onReplayStart).toHaveBeenCalledTimes(2);
+    // A duplicate first frame did not move it to the end of the bounded
+    // window; only applying newest evicted it. Newest is still known.
+    expect(onEvent.mock.calls.slice(5_000)).toEqual([[newest], [first]]);
+    expect(f.cursors).toEqual([null, numberedEvent(5_000).id, null, second.id, second.id, null]);
+  } finally {
+    controller.abort();
+  }
 });

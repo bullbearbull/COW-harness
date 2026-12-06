@@ -100,10 +100,11 @@ export function openEventStream(options: EventStreamOptions): void {
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
 
-        // During the one cursor-free response, replay is oldest-first. Freeze the
-        // bounded pre-recovery window so old frames cannot evict newer duplicates
-        // before they arrive. The resume cursor still advances on applied frames.
+        // Keep a snapshot of at most MAX_APPLIED_IDS for this cursor-free
+        // response only. Growing the bounded live window must not make a
+        // previously known ID look new later in the same oldest-first replay.
         const recovering = didResetCursor && !headers.has("Last-Event-ID");
+        const preRecoveryIds = recovering ? new Set(appliedIds) : undefined;
         openingWithoutCursor = false;
         if (recovering) options.onReplayStart?.();
         // Reuse the regular reopen notification so the workspace refreshes once.
@@ -122,7 +123,8 @@ export function openEventStream(options: EventStreamOptions): void {
             retryDetail = "Invalid event. Reconnecting from the last applied event.";
             throw new Error(retryDetail);
           }
-          const alreadyApplied = appliedIds.has(parsed.data.id);
+          const alreadyApplied =
+            appliedIds.has(parsed.data.id) || preRecoveryIds?.has(parsed.data.id) === true;
           // A cursor-based reconnect can resume a partial rebuild, so a frame
           // known to the original stream may still be new to the rebuild.
           if (alreadyApplied && !didResetCursor) return;
@@ -133,7 +135,7 @@ export function openEventStream(options: EventStreamOptions): void {
             retryDetail = "Could not apply event. Reconnecting from the last applied event.";
             throw new Error(retryDetail);
           }
-          if (!recovering) {
+          if (!alreadyApplied) {
             if (appliedIds.size === MAX_APPLIED_IDS) {
               const oldest = appliedIds.values().next();
               if (!oldest.done) appliedIds.delete(oldest.value);
