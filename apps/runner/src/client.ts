@@ -216,14 +216,18 @@ function timedOut(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof Error && error.name === "TimeoutError");
 }
 
+const WORKSPACE_STATUS_ROUTE = "/v1/workspaces/status";
 const RUNNER_JSON_SUCCESS_LIMIT = 32 * 1024 * 1024;
+// Git status is limited as raw output. JSON escaping and the per-path objects
+// expand it before the generation can be read for a scoped cleanup.
+const WORKSPACE_STATUS_JSON_LIMIT = 128 * 1024 * 1024;
 const RUNNER_JSON_ERROR_LIMIT = 128 * 1024;
 
 /** Fetch exposes decoded bytes, so Content-Length is not the enforcement boundary. */
-async function readRunnerJson(response: Response): Promise<unknown> {
+async function readRunnerJson(response: Response, successLimit: number): Promise<unknown> {
   const reader = response.body?.getReader();
   if (reader === undefined) throw new Error("Missing runner response body.");
-  const limit = response.ok ? RUNNER_JSON_SUCCESS_LIMIT : RUNNER_JSON_ERROR_LIMIT;
+  const limit = response.ok ? successLimit : RUNNER_JSON_ERROR_LIMIT;
   const chunks: Uint8Array[] = [];
   let size = 0;
   let done = false;
@@ -371,7 +375,12 @@ export class RunnerClient {
       }
     } else {
       try {
-        body = await readRunnerJson(response);
+        body = await readRunnerJson(
+          response,
+          route === WORKSPACE_STATUS_ROUTE
+            ? WORKSPACE_STATUS_JSON_LIMIT
+            : RUNNER_JSON_SUCCESS_LIMIT,
+        );
       } catch (error) {
         if (timedOut(error, signal)) throw timeout();
         throw invalidResponse();
@@ -509,7 +518,7 @@ export class RunnerClient {
 
   status(issueId: string, includeIgnored = false, attestIndex = includeIgnored) {
     return this.request<WorkspaceStatus>(
-      "/v1/workspaces/status",
+      WORKSPACE_STATUS_ROUTE,
       "read",
       {
         issueId,

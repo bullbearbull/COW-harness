@@ -54,6 +54,20 @@ describe("Runner client response bounds", () => {
     },
   );
 
+  it("cancels workspace status beyond its own success limit with the existing error", async () => {
+    const chunk = new Uint8Array(MiB).fill(32);
+    const f = fixture(Array<Uint8Array>(130).fill(chunk));
+    await expect(f.client.status("fixture")).rejects.toMatchObject({
+      error: {
+        code: "upstream",
+        message: "The runner returned an invalid response.",
+        retryable: true,
+      },
+    });
+    expect(f.reads()).toBe(129);
+    expect(f.cancel).toHaveBeenCalledOnce();
+  });
+
   it("caps large error replies before parsing", async () => {
     const f = fixture(
       Array<Uint8Array>(5).fill(new Uint8Array(64 * 1024).fill(32)),
