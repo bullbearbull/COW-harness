@@ -371,13 +371,15 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
     const messages = shown.map(({ line }) => line.payload);
     const nextCursor = page.length > THREAD_PAGE ? shown[0]?.line.id : undefined;
     if (cursors !== undefined) {
-      return c.json({ messages, ...(nextCursor === undefined ? {} : { nextCursor }) });
+      return c.json({ messages, ...(nextCursor === undefined ? {} : { nextCursor }) }, 200, {
+        "Cache-Control": "no-store",
+      });
     }
     // Legacy consumers keep the exact same JSON shape.
     if (nextCursor !== undefined) {
       c.header("X-Cow-Thread-Older-Cursor", encodeURIComponent(nextCursor));
     }
-    return c.json({
+    const detail = {
       thread: threadView(thread),
       decisions: engine.board
         .listDecisions(thread.id)
@@ -389,7 +391,8 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
           ),
         ),
       messages,
-    });
+    };
+    return c.json(detail, 200, { "Cache-Control": "no-store" });
   });
 
   app.post("/api/threads/:threadId/messages", async (c) => {
@@ -454,7 +457,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       after = known.seq;
     }
 
-    return streamSSE(c, async (stream) => {
+    const response = streamSSE(c, async (stream) => {
       // Subscribe before reading the backlog so nothing falls between the two.
       // The subscription only marks that new events exist; they are read back
       // from the log a page at a time, so a slow client holds no queue in memory.
@@ -533,6 +536,9 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
         unsubscribe();
       }
     });
+    // Hono sets no-cache while creating the stream. Keep it and disallow storage.
+    response.headers.append("Cache-Control", "no-store");
+    return response;
   });
 
   registerBoardApi(app, engine);
