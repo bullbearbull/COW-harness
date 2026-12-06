@@ -179,13 +179,13 @@ export function ThreadView({
         disabled={chatDisabled || isClosedThread(thread.status)}
         useSubmissionKey
         allowUnconfirmedRetry
-        onSend={async (text, key) => {
+        onSend={async (text, key, signal) => {
           try {
-            const receipt = await api.postThreadMessage(thread.id, text, key);
+            const receipt = await api.postThreadMessage(thread.id, text, key, signal);
             if (!EventId.safeParse(receipt?.messageId).success)
               throw new Error("Missing thread message delivery receipt.");
           } catch (failure) {
-            onSendFailure?.(failure);
+            if (!signal?.aborted) onSendFailure?.(failure);
             throw failure;
           }
           reload();

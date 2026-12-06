@@ -1,4 +1,4 @@
-const WRITE_DEADLINE_MS = 30_000;
+export const WRITE_DEADLINE_MS = 30_000;
 
 export class WriteDeadlineError extends Error {
   constructor() {

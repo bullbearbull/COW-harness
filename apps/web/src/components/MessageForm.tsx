@@ -1,8 +1,13 @@
 import { type FormEvent, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError } from "../api/client";
+import { WriteDeadlineError, withWriteDeadline } from "../api/write-deadline";
 
 type SubmissionAttempt = { text: string; key: string; unconfirmed: boolean };
-type ActiveSubmission = SubmissionAttempt & { request: number; sending: boolean };
+type ActiveSubmission = SubmissionAttempt & {
+  request: number;
+  sending: boolean;
+  deadlineElapsed?: true;
+};
 type SubmissionSnapshot = { text: string; attempt?: ActiveSubmission; error: string };
 const emptySubmission: SubmissionSnapshot = { text: "", error: "" };
 const readEmptySubmission = () => emptySubmission;
@@ -17,12 +22,8 @@ export function createMessageSubmissionStore() {
     state = next;
     for (const listener of listeners) listener();
   }
-  function isCurrent(sent: ActiveSubmission) {
-    return (
-      state.attempt?.sending === true &&
-      state.attempt.key === sent.key &&
-      state.attempt.request === sent.request
-    );
+  function matches(sent: ActiveSubmission) {
+    return state.attempt?.key === sent.key && state.attempt.request === sent.request;
   }
   return {
     subscribe(listener: () => void) {
@@ -58,10 +59,19 @@ export function createMessageSubmissionStore() {
       return sent;
     },
     confirm(sent: ActiveSubmission) {
-      if (isCurrent(sent)) set(emptySubmission);
+      if (matches(sent) && (state.attempt?.sending || state.attempt?.deadlineElapsed))
+        set(emptySubmission);
+    },
+    expire(sent: ActiveSubmission) {
+      if (!matches(sent) || !state.attempt?.sending) return;
+      set({
+        text: sent.text,
+        attempt: { ...sent, sending: false, unconfirmed: true, deadlineElapsed: true },
+        error: "",
+      });
     },
     fail(sent: ActiveSubmission, failure: unknown) {
-      if (!isCurrent(sent)) return;
+      if (!matches(sent) || !state.attempt?.sending) return;
       const denied =
         failure instanceof ApiError && (failure.status === 401 || failure.status === 403);
       if (definitivelyRejected(failure) && !(denied && sent.unconfirmed)) {
@@ -90,7 +100,7 @@ function definitivelyRejected(failure: unknown): boolean {
 
 interface Props {
   label: string;
-  onSend: (text: string, submissionKey: string) => Promise<unknown>;
+  onSend: (text: string, submissionKey: string, signal?: AbortSignal) => Promise<unknown>;
   useSubmissionKey?: boolean;
   disabled?: boolean;
   allowUnconfirmedRetry?: boolean;
@@ -133,10 +143,15 @@ export function MessageForm({
       const sent = submissionStore.begin(disabled, allowUnconfirmedRetry && useSubmissionKey);
       if (!sent) return;
       try {
-        await onSend(sent.text, sent.key);
-        submissionStore.confirm(sent);
+        // A temporary form remount must not end the attempt or restart its deadline.
+        await withWriteDeadline(new AbortController().signal, async (signal) => {
+          await onSend(sent.text, sent.key, signal);
+          // A receipt that still matches can settle even if the timer already fired.
+          submissionStore.confirm(sent);
+        });
       } catch (failure) {
-        submissionStore.fail(sent, failure);
+        if (failure instanceof WriteDeadlineError) submissionStore.expire(sent);
+        else submissionStore.fail(sent, failure);
       }
       return;
     }
