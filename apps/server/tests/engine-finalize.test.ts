@@ -2415,6 +2415,80 @@ describe("repository tools", () => {
     expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
   });
 
+  it("records one content-free boundary audit for a remote verification", async () => {
+    const f = await publicationFixture();
+    const prior = f.engine.log.list({ types: ["policy.boundary_checked"] }).length;
+    const read = vi.spyOn(f.repo, "compareBranches");
+    const result = await ok(f, f.call, "repo_branch_verify", {
+      repo: REPO,
+      branch: BRANCH,
+      base: "main",
+      allowedPaths: ["**"],
+    });
+    expect(result).toMatchObject({ verified: true });
+    expect(read).toHaveBeenCalledOnce();
+    const { log } = f.engine;
+    const events = log.list({ types: ["policy.boundary_checked"] }).slice(prior);
+    expect(events).toHaveLength(1);
+    const line = events[0]?.line;
+    expect(line).toMatchObject({
+      project: f.projectId,
+      thread: f.call.threadId,
+      causedBy: log.list({ types: ["tool.call"] }).at(-1)?.line.id,
+    });
+    expect(line?.payload).toEqual({ kind: "branch_name", ok: true, nameCoverage: "list" });
+    expect(JSON.stringify(line)).not.toContain(REPO);
+    expect(JSON.stringify(line)).not.toContain(BRANCH);
+  });
+
+  it("retains the host failure and records one boundary audit without the host response", async () => {
+    const f = await publicationFixture();
+    const prior = f.engine.log.list({ types: ["policy.boundary_checked"] }).length;
+    const hostError = { code: "upstream", message: "Synthetic host failure.", retryable: true };
+    const read = vi.spyOn(f.repo, "compareBranches").mockRejectedValue({
+      error: hostError,
+      rawResponse: LEAK,
+    });
+    expect(
+      await fails(f, f.call, "repo_branch_verify", {
+        repo: REPO,
+        branch: BRANCH,
+        base: "main",
+        allowedPaths: ["**"],
+      }),
+    ).toEqual(hostError);
+    expect(read).toHaveBeenCalledOnce();
+    const events = f.engine.log.list({ types: ["policy.boundary_checked"] }).slice(prior);
+    expect(events.map(({ line }) => line.payload)).toEqual([
+      { kind: "branch_name", ok: false, nameCoverage: "list" },
+    ]);
+    expect(JSON.stringify(events)).not.toContain(LEAK);
+    expect(JSON.stringify(events)).not.toContain(hostError.message);
+  });
+
+  it("does not audit remote verification inputs rejected before the host read", async () => {
+    const f = await publicationFixture();
+    const prior = f.engine.log.list({ types: ["policy.boundary_checked"] }).length;
+    const read = vi.spyOn(f.repo, "compareBranches");
+    for (const change of [
+      { repo: "other/repo" },
+      { branch: "cow/unpaired" },
+      { base: "wrong-base" },
+    ]) {
+      expect(
+        await fails(f, f.call, "repo_branch_verify", {
+          repo: REPO,
+          branch: BRANCH,
+          base: "main",
+          allowedPaths: ["**"],
+          ...change,
+        }),
+      ).toMatchObject({ code: "forbidden" });
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(f.engine.log.list({ types: ["policy.boundary_checked"] })).toHaveLength(prior);
+  });
+
   it("checks both sides of a rename and uses board scope rather than only model-requested scope", async () => {
     const f = await publicationFixture();
     vi.spyOn(f.repo, "compareBranches").mockResolvedValue({
