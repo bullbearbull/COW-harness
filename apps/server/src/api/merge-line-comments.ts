@@ -12,6 +12,7 @@ import type { Engine } from "../engine.js";
 import {
   DIFF_COMMENT_CREATED,
   listDiffComments,
+  maskDiffCommentPath,
   requireMergeDecision,
 } from "../merge-line-comments.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
@@ -78,14 +79,21 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
     const input = parse(CommentBody, await readJson(c.req.raw));
     const key = parse(IdempotencyKey.optional(), c.req.header("Idempotency-Key"));
     const receiptScope = `review.diff-comment:${decisionId}`;
-    const hash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    const canonical = JSON.stringify(input);
+    // The prefix distinguishes new keyed receipts from the historical raw digest.
+    const hash =
+      key === undefined ? undefined : `h1:${engine.board.auditInputFingerprint(canonical)}`;
     const replay = () => {
       const saved =
         key === undefined ? undefined : engine.board.findIdempotent(personId, receiptScope, key);
       if (saved === undefined) return undefined;
-      if (saved.inputHash !== hash)
+      const matches = /^[a-f0-9]{64}$/.test(saved.inputHash)
+        ? saved.inputHash === createHash("sha256").update(canonical).digest("hex")
+        : saved.inputHash === hash;
+      if (!matches)
         throw new ToolFailure("conflict", "This idempotency key was used for a different comment.");
-      return DiffLineComment.parse(saved.result);
+      const comment = DiffLineComment.parse(saved.result);
+      return { ...comment, path: maskDiffCommentPath(input.path) };
     };
     c.header("Cache-Control", "no-store");
     // Same authored comment remains recoverable even if the host head moved.
@@ -134,7 +142,8 @@ export function registerMergeLineCommentRoutes(app: Hono<ApiEnv>, engine: Engine
         ts: line.ts,
         ...line.payload,
       });
-      if (key !== undefined) engine.board.saveIdempotent(personId, receiptScope, key, hash, result);
+      if (key !== undefined && hash !== undefined)
+        engine.board.saveIdempotent(personId, receiptScope, key, hash, result);
       return result;
     });
     return c.json({ comment }, 201);
