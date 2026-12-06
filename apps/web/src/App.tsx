@@ -10,6 +10,7 @@ import {
   type TokenStorageMode,
   writeStorageMode,
 } from "./api/connection-storage";
+import { DocumentsClient } from "./api/documents";
 import { openEventStream, type StreamStatus } from "./api/events";
 import { createRefreshQueue } from "./api/refresh";
 import type { SetupStatus } from "./api/setup";
@@ -17,6 +18,7 @@ import type { ThreadDetail, ThreadView as ThreadSummary } from "./api/types";
 import { addTurn, type ModelUsage, recentTurnIds } from "./api/usage";
 import { BoardView } from "./components/BoardView";
 import { ConnectForm } from "./components/ConnectForm";
+import { DocumentsView } from "./components/DocumentsView";
 import { MemoryView } from "./components/MemoryView";
 import { errorMessage } from "./components/MessageForm";
 import { ModelsPanel } from "./components/models/ModelsPanel";
@@ -106,6 +108,10 @@ function Workspace({
   const [status, setStatus] = useState<{ state: StreamStatus; detail?: string }>({
     state: "connecting",
   });
+  const documentsApi = useMemo(
+    () => new DocumentsClient(connection, fetchImpl),
+    [connection, fetchImpl],
+  );
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsError, setThreadsError] = useState("");
   const [hiddenThreads, setHiddenThreads] = useState(false);
@@ -320,6 +326,13 @@ function Workspace({
           </button>
           <button
             type="button"
+            aria-pressed={!showModels && selected === "documents"}
+            onClick={() => selectWorkspaceView("documents")}
+          >
+            Documents
+          </button>
+          <button
+            type="button"
             aria-pressed={!showModels && selected === "memory"}
             onClick={() => selectWorkspaceView("memory")}
           >
@@ -375,6 +388,8 @@ function Workspace({
               onThread={selectWorkspaceView}
               revisionFor={(scope) => (boardRevisions[scope] ?? 0) + streamRevision}
             />
+          ) : selected === "documents" ? (
+            <DocumentsView key={connection.projectId} api={documentsApi} />
           ) : selected === "memory" ? (
             <MemoryView api={api} revision={memoryRevision + streamRevision} />
           ) : (
