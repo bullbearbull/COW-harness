@@ -96,6 +96,9 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
       ];
     case "session.action_completed":
       return scoped("activities", session);
+    case "session.stale":
+      // Staleness is projected on read without a separate stored session update.
+      return scoped("sessions", issue);
     case "session.created":
     case "session.updated":
     case "session.finalized":

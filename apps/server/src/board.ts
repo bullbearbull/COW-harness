@@ -892,7 +892,11 @@ export class Board extends BoardData {
         .where(eq(t.issue.id, id))
         .returning()
         .get();
-      this.#event("issue.updated", row.projectId, meta, { issueId: id, changes });
+      this.#event("issue.updated", row.projectId, meta, {
+        issueId: id,
+        teamId: row.teamId,
+        changes,
+      });
       return row;
     });
   }
