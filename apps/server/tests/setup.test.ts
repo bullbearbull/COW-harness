@@ -669,6 +669,74 @@ describe("first-run API", () => {
     });
   });
 
+  it.each([false, true])(
+    "does not let an older lookup overwrite newer repository settings (same repository and branch: %s)",
+    async (same) => {
+      const firstStarted = deferred<void>();
+      const secondStarted = deferred<void>();
+      const first = deferred<string>();
+      const second = deferred<string>();
+      const probe = vi
+        .fn<NonNullable<SetupOptions["branchHead"]>>()
+        .mockImplementationOnce(() => {
+          firstStarted.resolve();
+          return first.promise;
+        })
+        .mockImplementationOnce(() => {
+          secondStarted.resolve();
+          return second.promise;
+        });
+      const s = fixture({ branchHead: probe });
+      const older = { repo: "org/demo", baseBranch: "main" };
+      const newer = same ? older : { repo: "org/other", baseBranch: "release/new" };
+      s.engine.board.setProjectRepository(s.projectId, { ...older, baseHead: "c".repeat(40) });
+      const oldRequest = s.app.request(s.repo, request(OWNER_TOKEN, older));
+      await firstStarted.promise;
+      const newRequest = s.app.request(s.repo, request(OWNER_TOKEN, newer));
+      await secondStarted.promise;
+
+      const newHead = "b".repeat(40);
+      second.resolve(newHead);
+      const saved = await newRequest;
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toEqual(newer);
+      first.resolve("a".repeat(40));
+      const late = await oldRequest;
+      expect(late.status).toBe(409);
+      expect(await late.json()).toMatchObject({ error: { code: "conflict" } });
+      expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({
+        ...newer,
+        baseHead: newHead,
+      });
+    },
+  );
+
+  it("keeps normal sequential repository saves and their verified heads", async () => {
+    const probe = vi
+      .fn<NonNullable<SetupOptions["branchHead"]>>()
+      .mockResolvedValueOnce("a".repeat(40))
+      .mockResolvedValueOnce("b".repeat(64));
+    const s = fixture({ branchHead: probe });
+    const save = (baseBranch: string) =>
+      s.app.request(s.repo, request(OWNER_TOKEN, { repo: "org/demo", baseBranch }));
+    expect((await save("main")).status).toBe(200);
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({
+      repo: "org/demo",
+      baseBranch: "main",
+      baseHead: "a".repeat(40),
+    });
+    expect((await save("release/new")).status).toBe(200);
+    expect(probe.mock.calls).toEqual([
+      ["org/demo", "main"],
+      ["org/demo", "release/new"],
+    ]);
+    expect(s.engine.board.getProject(s.projectId)?.settings).toEqual({
+      repo: "org/demo",
+      baseBranch: "release/new",
+      baseHead: "b".repeat(64),
+    });
+  });
+
   it("rejects credentials, untrusted repository addresses, and invalid refs before the read", async () => {
     const probe = vi.fn(async () => "a".repeat(40));
     const s = fixture({ branchHead: probe });

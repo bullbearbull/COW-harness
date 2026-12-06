@@ -278,7 +278,9 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
   app.put("/api/projects/:projectId/setup/repository", async (c) => {
     const projectId = c.req.param("projectId");
     const personId = c.get("personId");
-    engine.requireMember(projectId, personId);
+    const snapshot = ({ repo, baseBranch, baseHead }: Record<string, unknown>) =>
+      JSON.stringify({ repo, baseBranch, baseHead });
+    const before = snapshot(engine.requireMember(projectId, personId).settings);
     const settings = await setupBody(c.req.raw, RepositoryBody);
     if (options.branchHead === undefined) {
       throw new ToolFailure(
@@ -297,7 +299,15 @@ export function registerSetupRoutes(app: Hono<SetupEnv>, engine: Engine, options
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
       throw new ToolFailure("upstream", "Could not verify the repository base branch.", true);
     }
-    engine.requireMember(projectId, personId);
+    const current = engine.requireMember(projectId, personId);
+    // Verification is asynchronous. Compare the recipe and its previously
+    // verified head before the synchronous save, which also checks existing work.
+    if (snapshot(current.settings) !== before) {
+      throw new ToolFailure(
+        "conflict",
+        "Repository settings changed while verifying the base branch. Refresh setup and try again.",
+      );
+    }
     try {
       engine.board.setProjectRepository(projectId, { ...settings, baseHead: sha });
     } catch (error) {
