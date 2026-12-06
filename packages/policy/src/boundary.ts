@@ -189,6 +189,35 @@ function findMentions(text: string): Range[] {
   return ranges;
 }
 
+/** Translate a lowercased UTF-16 boundary without changing the searched string. */
+function lowercaseOffsets(text: string) {
+  const starts: number[] = [];
+  const changes: { source: number; width: number; end: number }[] = [];
+  let source = 0;
+  let folded = 0;
+  for (const character of text) {
+    const width = character.length;
+    // The context-sensitive final sigma mapping changes the letter, not its width.
+    const lowerWidth = character.toLowerCase().length;
+    if (lowerWidth !== width) {
+      starts.push(folded);
+      changes.push({ source, width, end: folded + lowerWidth });
+    }
+    source += width;
+    folded += lowerWidth;
+  }
+  return (offset: number, right: boolean): number => {
+    if (starts.length === 0 || offset < (starts[0] ?? 0)) return offset;
+    const index = lineAt(starts, offset) - 1;
+    const start = starts[index];
+    const change = changes[index];
+    if (start === undefined || change === undefined) return offset;
+    if (offset === start) return change.source;
+    if (offset < change.end) return change.source + (right ? change.width : 0);
+    return change.source + change.width + offset - change.end;
+  };
+}
+
 function findBoardRefs(text: string, config: BoundaryConfig): Range[] {
   const ranges: Range[] = [];
   for (const prefix of config.issueKeyPrefixes) {
@@ -200,16 +229,22 @@ function findBoardRefs(text: string, config: BoundaryConfig): Range[] {
       ranges.push({ start: at, end: at + match[0].length });
     }
   }
+  let lower: string | undefined;
+  let originalOffset: ReturnType<typeof lowercaseOffsets> | undefined;
   for (const url of config.boardUrls) {
     const entry = url.trim().toLowerCase();
     if (entry.length === 0) continue;
-    const lower = text.toLowerCase();
+    lower ??= text.toLowerCase();
     let from = 0;
     for (;;) {
       const at = lower.indexOf(entry, from);
       if (at === -1) break;
       from = at + 1;
-      ranges.push({ start: at, end: at + entry.length });
+      if (lower.length !== text.length) originalOffset ??= lowercaseOffsets(text);
+      ranges.push({
+        start: originalOffset?.(at, false) ?? at,
+        end: originalOffset?.(at + entry.length, true) ?? at + entry.length,
+      });
     }
   }
   return ranges;

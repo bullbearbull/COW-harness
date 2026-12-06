@@ -213,6 +213,43 @@ describe("mention", () => {
 });
 
 describe("board_ref", () => {
+  it("reports NFC source URL ranges and line numbers after Unicode lowercase expansion", () => {
+    const urls = ["HTTPS://BOARD.EXAMPLE.TEST/ISSUE/", "https://board-other.example.test/İ"];
+    const text = `intro\n${"İ".repeat(64)}\n${urls[0]}\nseparator\n${urls[1]}`;
+    const result = checkBoundary(
+      text,
+      "pr_body",
+      allEnabled({ boardUrls: ["https://board.example.test/issue/", urls[1] ?? ""] }),
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      denial: {
+        rule: "P5",
+        code: "forbidden",
+        retryable: false,
+        message: "The text contains a forbidden board_ref on line 3.",
+      },
+    });
+    if (result.ok) throw new Error("expected a denial");
+    expect(
+      result.findings.map(({ category, start, end, line }) => ({
+        category,
+        start,
+        end,
+        line,
+        excerpt: text.slice(start, end),
+      })),
+    ).toEqual(
+      urls.map((url, index) => ({
+        category: "board_ref",
+        start: text.indexOf(url),
+        end: text.indexOf(url) + url.length,
+        line: index === 0 ? 3 : 5,
+        excerpt: url,
+      })),
+    );
+  });
+
   it("denies issue keys case-insensitively", () => {
     expect(categories("fixes APP-12", allEnabled())).toEqual(["board_ref"]);
     expect(categories("fixes app-12", allEnabled())).toEqual(["board_ref"]);
