@@ -681,9 +681,9 @@ function IssueLabels({
 }
 
 const relationDirections = {
-  blocks: ["막음", "막힘"],
-  related: ["관련", "관련"],
-  duplicate: ["중복임", "중복됨"],
+  blocks: ["Blocks", "Blocked by"],
+  related: ["Related to", "Related to"],
+  duplicate: ["Duplicate of", "Duplicated by"],
 } satisfies Record<BoardRelationType, [string, string]>;
 
 function IssueRelationTarget({ api, id, revision }: IssueProps) {
@@ -699,11 +699,12 @@ function IssueRelations({
   disabled,
   beginWrite,
   endWrite,
+  onAccessLost,
 }: {
   api: BoardClient;
   issue: BoardIssue;
   revisionFor: BoardRevision;
-} & Pick<IssueWriteControls, "disabled" | "beginWrite" | "endWrite">) {
+} & Pick<IssueWriteControls, "disabled" | "beginWrite" | "endWrite" | "onAccessLost">) {
   const { id } = issue;
   const [key, setKey] = useState("");
   const [type, setType] = useState<BoardRelationType>("blocks");
@@ -759,9 +760,10 @@ function IssueRelations({
         setError(UNCONFIRMED_WRITE);
         relations.reload();
       } else if (sent && failure instanceof ApiError && failure.status === 409) {
-        setError("이미 있는 관계예요.");
+        setError("That relation already exists.");
       } else {
         setError(errorMessage(failure));
+        if (sent && accessRejected(failure)) onAccessLost();
       }
     } finally {
       if (inFlight.current === controller) inFlight.current = undefined;
@@ -775,18 +777,18 @@ function IssueRelations({
     const requested = key.trim().toUpperCase();
     if (requested === "") return;
     if (requested === issue.key.toUpperCase()) {
-      setError("같은 이슈에는 관계를 추가할 수 없어요.");
+      setError("An issue can't relate to itself.");
       return;
     }
     void write(
       async (signal, sent) => {
         const candidate = await findIssue(requested, signal);
         if (candidate === undefined) {
-          setError("이 프로젝트에서 해당 이슈 키를 찾지 못했어요.");
+          setError("No issue with that key in this project.");
           return false;
         }
         if (candidate.id === id) {
-          setError("같은 이슈에는 관계를 추가할 수 없어요.");
+          setError("An issue can't relate to itself.");
           return false;
         }
         signal.throwIfAborted();
@@ -813,13 +815,13 @@ function IssueRelations({
   }
 
   return (
-    <section aria-label="이슈 관계">
-      <h3>이슈 관계</h3>
+    <section aria-label="Relations">
+      <h3>Relations</h3>
       {relations.error !== undefined ? (
         <div>
           <p role="status">{relations.error}</p>
           <button type="button" onClick={relations.reload}>
-            관계 다시 읽기
+            Reload relations
           </button>
         </div>
       ) : (
@@ -827,7 +829,7 @@ function IssueRelations({
       )}
       {relations.data &&
         (relations.data.rows.length === 0 ? (
-          <p>등록된 관계가 없어요.</p>
+          <p>No relations yet.</p>
         ) : (
           <ul>
             {relations.data.rows.map((relation) => {
@@ -846,37 +848,37 @@ function IssueRelations({
                     disabled={disabled || relations.loading || relations.error !== undefined}
                     onClick={() => remove(relation)}
                   >
-                    관계 삭제
+                    Remove
                   </button>
                 </li>
               );
             })}
           </ul>
         ))}
-      <form aria-label="관계 추가" onSubmit={add}>
+      <form aria-label="Add relation" onSubmit={add}>
         <fieldset
           disabled={
             disabled || !relations.data || relations.loading || relations.error !== undefined
           }
         >
-          <legend>관계 추가</legend>
+          <legend>Add relation</legend>
           <label>
-            상대 이슈 키
+            Issue key
             <input value={key} onChange={(event) => setKey(event.target.value)} required />
           </label>
           <label>
-            관계 종류
+            Relation type
             <select
               value={type}
               onChange={(event) => setType(event.target.value as BoardRelationType)}
             >
-              <option value="blocks">막음</option>
-              <option value="related">관련</option>
-              <option value="duplicate">중복임</option>
+              <option value="blocks">Blocks</option>
+              <option value="related">Related to</option>
+              <option value="duplicate">Duplicate of</option>
             </select>
           </label>
           <button type="submit" disabled={key.trim() === ""}>
-            관계 추가
+            Add relation
           </button>
         </fieldset>
       </form>
