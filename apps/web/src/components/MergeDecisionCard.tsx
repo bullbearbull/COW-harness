@@ -153,7 +153,15 @@ function MergeReviewPanel({
     [api, decision.id],
   );
   const reviewRead = useBoardRead(load, revision);
-  const review = reviewRead.data;
+  const [partialPreflight, setPartialPreflight] = useState<{
+    previous: MergeReview | undefined;
+    fresh: MergeReview;
+  }>();
+  // A later regular read supersedes the preflight snapshot.
+  const review =
+    partialPreflight && partialPreflight.previous === reviewRead.data
+      ? partialPreflight.fresh
+      : reviewRead.data;
   const comments = useReviewLineComments(api, decision.id, revision);
   const approvalReview = visibleReview(review, comments.data);
   const displayedReview = useRef(approvalReview);
@@ -242,6 +250,12 @@ function MergeReviewPanel({
           fresh.currentHeadSha !== displayedReview.current?.currentHeadSha
         ) {
           setNeedsRead(true);
+          return;
+        }
+        if (fresh.checksPartial === true && approvalReview?.checksPartial !== true) {
+          // Anchor to the read from the click, not a newer read already visible.
+          setPartialPreflight({ previous: reviewRead.data, fresh });
+          setError("Some checks are now unavailable. Review the updated checks and choose again.");
           return;
         }
         // The comments hook keeps the last page for display but marks it pending
@@ -488,8 +502,9 @@ function ReviewEvidence({ api, review }: { api: ApiClient; review: MergeReview }
         </dd>
       </dl>
       <h5>Checks</h5>
+      {review.checksPartial && <p>Partial: Some GitHub checks could not be read.</p>}
       {review.checks.length === 0 ? (
-        <p>No checks reported.</p>
+        <p>{review.checksPartial ? "No checks were read." : "No checks reported."}</p>
       ) : (
         <ul>
           {review.checks.map(({ name, state }, index) => (

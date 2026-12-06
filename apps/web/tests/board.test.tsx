@@ -1474,6 +1474,21 @@ describe("merge review from an issue", () => {
     return { user, panel };
   }
 
+  it.each([false, true])(
+    "shows a partial-check note only for a partial review (%s)",
+    async (partial) => {
+      const server = fakeBoardServer();
+      if (partial) server.updateReview({ checksPartial: true });
+      const { panel } = await openReview(server);
+      const scope = within(panel);
+      expect(scope.getByRole("heading", { name: "Checks" })).toBeTruthy();
+      expect(scope.getByText("Test suite: passed")).toBeTruthy();
+      expect(scope.queryByText("Partial: Some GitHub checks could not be read.") !== null).toBe(
+        partial,
+      );
+    },
+  );
+
   it("loads first-page comments once through initial review resolution and reloads for a later revision", async () => {
     const api = new ApiClient({ baseUrl: "", projectId: PROJECT, token: "fixture" });
     const comments = vi.spyOn(api, "getMergeLineComments").mockResolvedValue({
@@ -2038,6 +2053,78 @@ describe("merge review from an issue", () => {
       [`/api/decisions/${CARD}/answer`, expect.objectContaining({ body: '{"chosen":0}' })],
     ]);
   });
+
+  it("shows newly partial checks before asking the owner to choose again", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    const scope = within(panel);
+    const warning = "Partial: Some GitHub checks could not be read.";
+    expect(scope.queryByText(warning)).toBeNull();
+    server.updateReview({ checksPartial: true, checks: [] });
+
+    await user.click(button(panel, "Merge"));
+    expect(await scope.findByText(warning)).toBeTruthy();
+    expect(scope.getByText("No checks were read.")).toBeTruthy();
+    expect(scope.queryByText("Test suite: passed")).toBeNull();
+    expect(answerRequests(server)).toEqual([]);
+
+    await user.click(button(panel, "Merge"));
+    await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+    expect(answerRequests(server)[0]?.body).toBe('{"chosen":0}');
+  });
+
+  it("keeps the newer complete review when a held preflight returns partial checks", async () => {
+    const server = fakeBoardServer();
+    const { user, panel } = await openReview(server);
+    const scope = within(panel);
+    const preflight = deferred();
+    const reviewPath = `/api/decisions/${CARD}/merge-review`;
+    server.holdNextReview(preflight.promise);
+    try {
+      await user.click(button(panel, "Merge"));
+      await waitFor(() =>
+        expect(server.requests().filter((path) => path === reviewPath)).toHaveLength(2),
+      );
+
+      server.updateReview({ checks: [{ name: "New complete check", state: "passed" }] });
+      await act(async () => {
+        server.emit("decision.diff_comment_created", { decisionId: CARD }, THREAD);
+      });
+      await scope.findByText("New complete check: passed");
+
+      server.queueReviewResponses({ checksPartial: true, checks: [] });
+      await act(async () => preflight.resolve());
+      expect(
+        await scope.findByText(
+          "Some checks are now unavailable. Review the updated checks and choose again.",
+        ),
+      ).toBeTruthy();
+      expect(scope.getByText("New complete check: passed")).toBeTruthy();
+      expect(scope.queryByText("Partial: Some GitHub checks could not be read.")).toBeNull();
+      expect(answerRequests(server)).toEqual([]);
+
+      await user.click(button(panel, "Merge"));
+      await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+    } finally {
+      preflight.resolve();
+    }
+  });
+
+  it.each([false, true])(
+    "posts on the first choice when check completeness is unchanged (partial: %s)",
+    async (partial) => {
+      const server = fakeBoardServer();
+      if (partial) server.updateReview({ checksPartial: true });
+      const { user, panel } = await openReview(server);
+      expect(
+        within(panel).queryByText("Partial: Some GitHub checks could not be read.") !== null,
+      ).toBe(partial);
+
+      await user.click(button(panel, "Merge"));
+      await waitFor(() => expect(answerRequests(server)).toHaveLength(1));
+      expect(answerRequests(server)[0]?.body).toBe('{"chosen":0}');
+    },
+  );
 
   it("stops before posting when head changed and shows the newly read revision", async () => {
     const server = fakeBoardServer();

@@ -19,6 +19,7 @@ export interface MergeReview {
   mergeable: boolean | null;
   reconciliationRequired?: boolean;
   checks: { name: string; state: "passed" | "failed" | "pending" }[];
+  checksPartial?: true;
   files: MergeReviewFile[];
   truncated: boolean;
 }

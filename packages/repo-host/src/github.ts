@@ -32,6 +32,8 @@ type Method = "GET" | "POST" | "PUT";
 const UPDATE_REFS =
   "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 const GITHUB_API = "https://api.github.com";
+const REVIEW_ITEMS_PER_PAGE = 100;
+const MAX_REVIEW_PAGES = 5;
 const TIMEOUT_STATUSES = new Set([408, 504, 522, 524]);
 
 const BRANCH_CHANGED = "The branch head is not the approved head; nothing was deleted.";
@@ -105,6 +107,15 @@ async function tryJson(response: Response): Promise<unknown> {
   } catch {
     return undefined;
   }
+}
+
+function hasNextPage(link: string | null): boolean {
+  // Use the relation only. Never request the URL supplied by a remote response.
+  for (const [, attributes] of (link ?? "").matchAll(/<[^>]*>([^<]*)/gu)) {
+    const relation = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^;,\s]+))/iu.exec(attributes ?? "");
+    if ((relation?.[1] ?? relation?.[2])?.split(/\s+/u).includes("next")) return true;
+  }
+  return false;
 }
 
 export class GitHubRepoHost implements RepoHost {
@@ -700,57 +711,123 @@ export class GitHubRepoHost implements RepoHost {
     return this.parsePullIdentity(obj(await this.rest(`${prefix}/pulls/${pr}`)));
   }
 
+  private async reviewPages<T>(
+    path: string,
+    parsePage: (value: unknown) => { rows: unknown[]; total?: unknown },
+    parseItem: (item: unknown) => T,
+  ): Promise<{ items: T[]; partial: boolean }> {
+    const items: T[] = [];
+    let total: number | undefined;
+    for (let page = 1; page <= MAX_REVIEW_PAGES; page++) {
+      try {
+        // Keep the path tied to the validated repo, PR, and observed head.
+        const response = await this.request(
+          `${this.apiUrl}${path}?per_page=${REVIEW_ITEMS_PER_PAGE}${page === 1 ? "" : `&page=${page}`}`,
+          "GET",
+        );
+        if (!response.ok) throw await this.httpError(response);
+        const value = await tryJson(response);
+        if (value === undefined)
+          throw new RepoHostError("upstream", "GitHub returned invalid JSON.");
+        const parsed = parsePage(value);
+        const pageItems = parsed.rows.slice(0, REVIEW_ITEMS_PER_PAGE).map(parseItem);
+        items.push(...pageItems);
+        if (typeof parsed.total === "number" && Number.isSafeInteger(parsed.total)) {
+          total = Math.max(total ?? 0, parsed.total);
+        }
+        const more =
+          hasNextPage(response.headers.get("link")) ||
+          (total !== undefined && total > items.length);
+        if (parsed.rows.length > REVIEW_ITEMS_PER_PAGE || (more && pageItems.length === 0)) {
+          return { items, partial: true };
+        }
+        if (!more) return { items, partial: false };
+      } catch (error) {
+        if (page === 1) throw error;
+        return { items, partial: true };
+      }
+    }
+    return { items, partial: true };
+  }
+
   async pullRequestStatus(repo: string, pr: number): Promise<PullRequestStatus> {
     const prefix = repoPath(repo);
     validatePullRequestNumber(pr);
     const data = obj(await this.rest(`${prefix}/pulls/${pr}`));
     const identity = this.parsePullIdentity(data);
+    validateSha(identity.headSha);
     const commit = `${prefix}/commits/${encodeURIComponent(identity.headSha)}`;
     const [runs, combined, reviews, comments] = await Promise.all([
-      this.rest(`${commit}/check-runs?per_page=100`),
-      this.rest(`${commit}/status`),
-      this.rest(`${prefix}/pulls/${pr}/reviews?per_page=100`),
-      this.rest(`${prefix}/pulls/${pr}/comments?per_page=100`),
-    ]);
-    return {
-      ...identity,
-      mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
-      checks: [
-        ...list(obj(runs).check_runs).map((item) => {
+      this.reviewPages(
+        `${commit}/check-runs`,
+        (value) => {
+          const result = obj(value);
+          return { rows: list(result.check_runs), total: result.total_count };
+        },
+        (item) => {
           const check = obj(item);
           return {
             name: str(check.name),
             status: str(check.status),
             conclusion: check.conclusion == null ? null : str(check.conclusion),
           };
-        }),
-        ...list(obj(combined).statuses).map((item) => {
+        },
+      ),
+      this.reviewPages(
+        `${commit}/status`,
+        (value) => {
+          const result = obj(value);
+          return { rows: list(result.statuses), total: result.total_count };
+        },
+        (item) => {
           const check = obj(item);
           return {
             name: str(check.context),
             status: check.state === "pending" ? "pending" : "completed",
             conclusion: check.state === "pending" ? null : str(check.state),
           };
-        }),
-      ],
-      reviews: list(reviews).map((item) => {
-        const review = obj(item);
-        return {
-          ...actor(review.user),
-          state: str(review.state),
-          submittedAt: typeof review.submitted_at === "string" ? review.submitted_at : null,
-          body: typeof review.body === "string" ? review.body.slice(0, 2000) : "",
-        };
-      }),
-      reviewComments: list(comments).map((item) => {
-        const comment = obj(item);
-        return {
-          ...actor(comment.user),
-          path: str(comment.path),
-          line: typeof comment.line === "number" ? comment.line : null,
-          body: typeof comment.body === "string" ? comment.body.slice(0, 2000) : "",
-        };
-      }),
+        },
+      ),
+      this.reviewPages(
+        `${prefix}/pulls/${pr}/reviews`,
+        (value) => ({ rows: list(value) }),
+        (item) => {
+          const review = obj(item);
+          return {
+            ...actor(review.user),
+            state: str(review.state),
+            submittedAt: typeof review.submitted_at === "string" ? review.submitted_at : null,
+            body: typeof review.body === "string" ? review.body.slice(0, 2000) : "",
+          };
+        },
+      ),
+      this.reviewPages(
+        `${prefix}/pulls/${pr}/comments`,
+        (value) => ({ rows: list(value) }),
+        (item) => {
+          const comment = obj(item);
+          return {
+            ...actor(comment.user),
+            path: str(comment.path),
+            line: typeof comment.line === "number" ? comment.line : null,
+            body: typeof comment.body === "string" ? comment.body.slice(0, 2000) : "",
+          };
+        },
+      ),
+    ]);
+    const partial = {
+      checkRuns: runs.partial,
+      combinedStatuses: combined.partial,
+      reviews: reviews.partial,
+      reviewComments: comments.partial,
+    };
+    return {
+      ...identity,
+      mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
+      checks: [...runs.items, ...combined.items],
+      reviews: reviews.items,
+      reviewComments: comments.items,
+      ...(Object.values(partial).some(Boolean) ? { partial } : {}),
     };
   }
 }

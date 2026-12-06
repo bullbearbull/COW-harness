@@ -867,6 +867,9 @@ export class Engine {
       ...(reconciliationRequired ? { reconciliationRequired: true } : {}),
       mergeable: notEligible ? false : status.mergeable,
       checks: reviewChecks(status.checks),
+      ...(status.partial?.checkRuns || status.partial?.combinedStatuses
+        ? { checksPartial: true as const }
+        : {}),
       files: diff.files,
       truncated: diff.truncated,
     };

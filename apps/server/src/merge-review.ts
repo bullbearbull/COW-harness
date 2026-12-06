@@ -93,13 +93,22 @@ export async function replacementReview(
     changes = `Diff preview: ${files}, +${counts.additions}/-${counts.deletions}${diff.truncated ? " (truncated)" : ""}.`;
   }
   let checks = "Check results are unavailable for this revision.";
+  const evidence: string[] = [];
   if (status?.headSha === head) {
     const counts = { passed: 0, failed: 0, pending: 0 };
     for (const { state } of reviewChecks(status.checks)) counts[state]++;
+    const checkCounts = `${counts.passed} passed, ${counts.failed} failed, ${counts.pending} pending`;
     checks =
-      status.checks.length === 0
-        ? "Checks: none reported."
-        : `Checks: ${counts.passed} passed, ${counts.failed} failed, ${counts.pending} pending.`;
+      status.partial?.checkRuns || status.partial?.combinedStatuses
+        ? `Checks (partial): observed ${checkCounts}.`
+        : status.checks.length === 0
+          ? "Checks: none reported."
+          : `Checks: ${checkCounts}.`;
+    if (status.partial?.reviews || status.partial?.reviewComments) {
+      evidence.push(
+        `Review evidence is partial: ${status.reviews.length} reviews and ${status.reviewComments.length} review comments read.`,
+      );
+    }
   }
   // Use bounded counts and validated identifiers, not untrusted patch or check text.
   const text = [
@@ -107,6 +116,7 @@ export async function replacementReview(
     `Current observed head: ${head}.`,
     changes,
     checks,
+    ...evidence,
     "Review this revision and ask the owner to confirm a new merge decision. The previous approval does not apply.",
   ].join("\n");
   return { headSha: head, text };
