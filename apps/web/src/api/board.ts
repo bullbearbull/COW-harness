@@ -42,6 +42,14 @@ export interface BoardIssue {
   threadId: string | null;
 }
 
+export type BoardRelationType = "blocks" | "related" | "duplicate";
+
+export interface BoardRelation {
+  issueId: string;
+  relatedId: string;
+  type: BoardRelationType;
+}
+
 interface BoardIssueResponse {
   issue: BoardIssue;
 }
@@ -258,6 +266,45 @@ export class BoardClient extends ApiClient {
       { labelIds },
       signal,
       "PUT",
+    );
+  }
+
+  async listIssueRelations(id: string, cursor?: string, signal?: AbortSignal) {
+    const page = await this.page<BoardRelation, string, "relations">(
+      `${issuePath(id)}/relations`,
+      "relations",
+      cursor,
+      signal,
+    );
+    return {
+      rows: page.rows.map((relation) => ({
+        ...relation,
+        id: JSON.stringify([relation.issueId, relation.relatedId, relation.type]),
+      })),
+      nextCursor: page.nextCursor,
+    };
+  }
+
+  addIssueRelation(id: string, relatedId: string, type: BoardRelationType, signal?: AbortSignal) {
+    return this.request<{ relation: BoardRelation }>(
+      `${issuePath(id)}/relations`,
+      { relatedId, type },
+      signal,
+      "POST",
+    );
+  }
+
+  removeIssueRelation(
+    id: string,
+    relatedId: string,
+    type: BoardRelationType,
+    signal?: AbortSignal,
+  ) {
+    return this.request<void>(
+      `${issuePath(id)}/relations/${encodeURIComponent(relatedId)}/${encodeURIComponent(type)}`,
+      undefined,
+      signal,
+      "DELETE",
     );
   }
 

@@ -5,7 +5,10 @@ import type {
   BoardCommentWriteResponse,
   BoardIssue,
   BoardLink,
+  BoardRelation,
+  BoardRelationType,
   BoardSession,
+  Cursor,
 } from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages, useBoardRead } from "../api/board-read";
@@ -155,6 +158,13 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
           />
           <IssueLabels
             key={JSON.stringify([id, issue.teamId])}
+            api={api}
+            issue={issue}
+            revisionFor={revisionFor}
+            {...controls}
+          />
+          <IssueRelations
+            key={id}
             api={api}
             issue={issue}
             revisionFor={revisionFor}
@@ -667,6 +677,213 @@ function IssueLabels({
             Edit labels
           </button>
         ))}
+    </section>
+  );
+}
+
+const relationDirections = {
+  blocks: ["Blocks", "Blocked by"],
+  related: ["Related to", "Related to"],
+  duplicate: ["Duplicate of", "Duplicated by"],
+} satisfies Record<BoardRelationType, [string, string]>;
+
+function IssueRelationTarget({ api, id, revision }: IssueProps) {
+  const load = useCallback((signal: AbortSignal) => api.getIssue(id, signal), [api, id]);
+  const related = useBoardRead(load, revision);
+  return !related.error && related.data ? `${related.data.key}: ${related.data.title}` : id;
+}
+
+function IssueRelations({
+  api,
+  issue,
+  revisionFor,
+  disabled,
+  beginWrite,
+  endWrite,
+  onAccessLost,
+}: {
+  api: BoardClient;
+  issue: BoardIssue;
+  revisionFor: BoardRevision;
+} & Pick<IssueWriteControls, "disabled" | "beginWrite" | "endWrite" | "onAccessLost">) {
+  const { id } = issue;
+  const [key, setKey] = useState("");
+  const [type, setType] = useState<BoardRelationType>("blocks");
+  const [error, setError] = useState<string>();
+  const inFlight = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => inFlight.current?.abort(), []);
+
+  const load = useCallback(
+    (cursor: string | undefined, signal: AbortSignal) => api.listIssueRelations(id, cursor, signal),
+    [api, id],
+  );
+  const relations = useBoardPages(load, revisionFor(`relations:${id}`), { all: true });
+
+  async function findIssue(key: string, signal: AbortSignal) {
+    const visited = new Set<Cursor>();
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await api.listIssues({}, cursor, signal);
+      signal.throwIfAborted();
+      const match = page.rows.find((candidate) => candidate.key.toUpperCase() === key);
+      if (match !== undefined || page.nextCursor === null) return match;
+      cursor = page.nextCursor;
+      if (visited.has(cursor)) throw new Error("The server repeated a page cursor.");
+      visited.add(cursor);
+    }
+  }
+
+  async function write(
+    action: (signal: AbortSignal, sent: () => void) => Promise<boolean>,
+    afterSuccess?: () => void,
+  ) {
+    if (disabled || inFlight.current || !beginWrite()) return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setError(undefined);
+    let sent = false;
+    try {
+      const changed = await withWriteDeadline(controller.signal, (signal) =>
+        action(signal, () => {
+          sent = true;
+        }),
+      );
+      if (changed && !controller.signal.aborted) {
+        afterSuccess?.();
+        relations.reload();
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if (
+        sent &&
+        (!(failure instanceof ApiError) || failure.status === 408 || failure.status >= 500)
+      ) {
+        setError(UNCONFIRMED_WRITE);
+        relations.reload();
+      } else if (sent && failure instanceof ApiError && failure.status === 409) {
+        setError("That relation already exists.");
+      } else {
+        setError(errorMessage(failure));
+        if (accessRejected(failure)) onAccessLost();
+      }
+    } finally {
+      if (inFlight.current === controller) inFlight.current = undefined;
+      endWrite();
+    }
+  }
+
+  function add(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled || inFlight.current) return;
+    const requested = key.trim().toUpperCase();
+    if (requested === "") return;
+    if (requested === issue.key.toUpperCase()) {
+      setError("An issue can't relate to itself.");
+      return;
+    }
+    void write(
+      async (signal, sent) => {
+        const candidate = await findIssue(requested, signal);
+        if (candidate === undefined) {
+          setError("No issue with that key in this project.");
+          return false;
+        }
+        if (candidate.id === id) {
+          setError("An issue can't relate to itself.");
+          return false;
+        }
+        signal.throwIfAborted();
+        sent();
+        const { relation } = await api.addIssueRelation(id, candidate.id, type, signal);
+        if (
+          relation?.issueId !== id ||
+          relation.relatedId !== candidate.id ||
+          relation.type !== type
+        )
+          throw new Error("Missing issue relation receipt.");
+        return true;
+      },
+      () => setKey(""),
+    );
+  }
+
+  function remove(relation: BoardRelation) {
+    void write(async (signal, sent) => {
+      sent();
+      await api.removeIssueRelation(relation.issueId, relation.relatedId, relation.type, signal);
+      return true;
+    });
+  }
+
+  return (
+    <section aria-label="Relations">
+      <h3>Relations</h3>
+      {relations.error !== undefined ? (
+        <div>
+          <p role="status">{relations.error}</p>
+          <button type="button" onClick={relations.reload}>
+            Reload relations
+          </button>
+        </div>
+      ) : (
+        <BoardReadStatus read={relations} label="issue relations" />
+      )}
+      {relations.data &&
+        (relations.data.rows.length === 0 ? (
+          <p>No relations yet.</p>
+        ) : (
+          <ul>
+            {relations.data.rows.map((relation) => {
+              const outgoing = relation.issueId === id;
+              const other = outgoing ? relation.relatedId : relation.issueId;
+              return (
+                <li key={relation.id}>
+                  <strong>{relationDirections[relation.type][outgoing ? 0 : 1]}</strong>{" "}
+                  <IssueRelationTarget
+                    api={api}
+                    id={other}
+                    revision={revisionFor(`issue:${other}`)}
+                  />{" "}
+                  <button
+                    type="button"
+                    disabled={disabled || relations.loading || relations.error !== undefined}
+                    onClick={() => remove(relation)}
+                  >
+                    Remove
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        ))}
+      <form aria-label="Add relation" onSubmit={add}>
+        <fieldset
+          disabled={
+            disabled || !relations.data || relations.loading || relations.error !== undefined
+          }
+        >
+          <legend>Add relation</legend>
+          <label>
+            Issue key
+            <input value={key} onChange={(event) => setKey(event.target.value)} required />
+          </label>
+          <label>
+            Relation type
+            <select
+              value={type}
+              onChange={(event) => setType(event.target.value as BoardRelationType)}
+            >
+              <option value="blocks">Blocks</option>
+              <option value="related">Related to</option>
+              <option value="duplicate">Duplicate of</option>
+            </select>
+          </label>
+          <button type="submit" disabled={key.trim() === ""}>
+            Add relation
+          </button>
+        </fieldset>
+      </form>
+      {error && <p role="alert">{error}</p>}
     </section>
   );
 }
