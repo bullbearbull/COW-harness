@@ -16,7 +16,9 @@ export function MemoryView({ api, revision }: { api: BoardClient; revision: numb
       <BoardReadStatus read={subjects} label="memory subjects" />
       {subjects.error === undefined && (
         <>
-          {subjects.data?.rows.length === 0 && <p>No memory subjects yet.</p>}
+          {subjects.data?.rows.length === 0 && subjects.data.nextCursor === null && (
+            <p>No memory subjects yet.</p>
+          )}
           <ul>
             {subjects.data?.rows.map(({ id }) => (
               <li key={id}>

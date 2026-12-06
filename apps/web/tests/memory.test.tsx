@@ -59,6 +59,42 @@ it("opens project memory, loads more subjects, and shows decision content as rea
   expect(within(detail).queryByRole("button", { name: /edit|save|delete/i })).toBeNull();
 });
 
+it("can continue an empty memory page without looping automatically", async () => {
+  sessionStorage.setItem(
+    "cow.connection",
+    JSON.stringify({ baseUrl: "", token: "fixture", projectId: PROJECT }),
+  );
+  const requests: Array<string | null> = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+    const url = new URL(String(input), "https://fixture.invalid");
+    if (url.pathname === "/api/setup/status") return Response.json(COMPLETE_SETUP);
+    if (url.pathname.endsWith("/threads")) return Response.json({ threads: [] });
+    if (url.pathname.endsWith("/events"))
+      return new Response(new ReadableStream(), {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    if (url.pathname === `/api/projects/${PROJECT}/memory`) {
+      const cursor = url.searchParams.get("cursor");
+      requests.push(cursor);
+      return cursor === "m1.opaque-fixture"
+        ? Response.json({ subjects: ["visible-topic"], nextCursor: null })
+        : Response.json({ subjects: [], nextCursor: "m1.opaque-fixture" });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const user = userEvent.setup();
+  render(<App fetchImpl={fetchImpl} />);
+  await user.click(await screen.findByRole("button", { name: "Memory" }));
+  const memory = await screen.findByRole("region", { name: "Project memory" });
+  const more = await within(memory).findByRole("button", { name: "Load more memory subjects" });
+  expect(requests).toEqual([null]);
+  expect(within(memory).queryByText("No memory subjects yet.")).toBeNull();
+  await user.click(more);
+  expect(await within(memory).findByRole("button", { name: "visible-topic" })).toBeTruthy();
+  expect(requests).toEqual([null, null, "m1.opaque-fixture"]);
+  expect(within(memory).queryByRole("button", { name: "Load more memory subjects" })).toBeNull();
+});
+
 it("does not carry a selected subject or its text into a reconnected project and token", async () => {
   const otherProject = "prj_01JF3Q2A4B5C6D7E8F9G0H1J2M";
   sessionStorage.setItem(
