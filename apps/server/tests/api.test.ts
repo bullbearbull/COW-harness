@@ -178,6 +178,77 @@ describe("HTTP API", () => {
     }
   });
 
+  it("replays only the scoped thread message receipt and leaves unkeyed sends independent", async () => {
+    const s = setup();
+    try {
+      const { thread } = await openThread(s);
+      const { thread: sibling } = await openThread(s);
+      const app = api(s);
+      const key = "same-thread-submission";
+      const post = (threadId: string, text: string, requestKey?: string, token = TOKEN) =>
+        app.request(`/api/threads/${threadId}/messages`, {
+          method: "POST",
+          headers: {
+            ...headers(token),
+            ...(requestKey === undefined ? {} : { "Idempotency-Key": requestKey }),
+          },
+          body: JSON.stringify({ text }),
+        });
+
+      const [first, replay] = await Promise.all([
+        post(thread.id, "Please review the thread.", key),
+        post(thread.id, "Please review the thread.", key),
+      ]);
+      expect([first.status, replay.status]).toEqual([201, 201]);
+      const receipt = (await first.json()) as { messageId: string };
+      expect(await replay.json()).toEqual(receipt);
+      const conflict = await post(thread.id, "Different thread message.", key);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        error: {
+          code: "conflict",
+          message: "This idempotency key was used with a different input.",
+        },
+      });
+      expect((await post(thread.id, "Please review the thread.", key, OTHER_TOKEN)).status).toBe(
+        403,
+      );
+      const otherThread = await post(sibling.id, "Another thread can use the same key.", key);
+      expect(otherThread.status).toBe(201);
+      expect(await otherThread.json()).not.toEqual(receipt);
+
+      const legacy = await Promise.all([
+        post(thread.id, "Independent legacy send."),
+        post(thread.id, "Independent legacy send."),
+      ]);
+      expect(legacy.map((reply) => reply.status)).toEqual([201, 201]);
+      const legacyReceipts = await Promise.all(legacy.map((reply) => reply.json()));
+      expect(legacyReceipts[0]).not.toEqual(legacyReceipts[1]);
+      await s.engine.idle();
+      const threadEvents = s.engine.log.list({
+        projectId: s.projectId,
+        threadId: thread.id,
+        types: ["message.thread.message"],
+      });
+      expect(threadEvents.map(({ line }) => line.id)).toEqual([
+        receipt.messageId,
+        ...legacyReceipts.map(({ messageId }) => messageId),
+      ]);
+      for (const { messageId } of [receipt, ...legacyReceipts]) {
+        const wakes = s.engine.database.db
+          .select()
+          .from(agentWake)
+          .all()
+          .filter(({ triggerId }) => triggerId === messageId);
+        expect(wakes).toMatchObject([
+          { agentId: thread.orchestratorId, triggerId: messageId, state: "done", attempts: 1 },
+        ]);
+      }
+    } finally {
+      await s.engine.close();
+    }
+  });
+
   it("keeps chat requests without a key independent", async () => {
     const s = setup();
     try {

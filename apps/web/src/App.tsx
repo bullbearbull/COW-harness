@@ -1,8 +1,8 @@
 import { type EventLogLine, MessageEnvelope } from "@cow-harness/protocol";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BoardClient } from "./api/board";
 import { type BoardScope, boardScopes } from "./api/board-events";
-import type { ApiClient, Connection } from "./api/client";
+import { type ApiClient, ApiError, type Connection } from "./api/client";
 import {
   clearStoredConnection,
   persistConnection,
@@ -474,6 +474,10 @@ function mergeThreadHead(previous: ThreadTimeline | null, next: ThreadDetail): T
   };
 }
 
+function threadAccessDenied(failure: unknown): boolean {
+  return failure instanceof ApiError && (failure.status === 401 || failure.status === 403);
+}
+
 function ThreadPanel({
   api,
   id,
@@ -501,6 +505,16 @@ function ThreadPanel({
   const previousRevision = useRef(revision);
   const previousStreamRevision = useRef(streamRevision);
 
+  const hideRestrictedThread = useCallback(() => {
+    latest.current += 1;
+    olderRequest.current?.controller.abort();
+    olderRequest.current = null;
+    setTimeline(null);
+    setPinnedDetail(null);
+    setOlderError(undefined);
+    setError("You no longer have access to this thread.");
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     const current = createRefreshQueue(async () => {
@@ -517,8 +531,10 @@ function ThreadPanel({
           setError("");
         }
       } catch (failure) {
-        if (!controller.signal.aborted && version === latest.current)
-          setError(errorMessage(failure));
+        if (!controller.signal.aborted && version === latest.current) {
+          if (threadAccessDenied(failure)) hideRestrictedThread();
+          else setError(errorMessage(failure));
+        }
       }
     });
     queue.current = current;
@@ -531,7 +547,7 @@ function ThreadPanel({
       current.dispose();
       queue.current = null;
     };
-  }, [api, id]);
+  }, [api, id, hideRestrictedThread]);
 
   useEffect(() => {
     if (previousRevision.current === revision) return;
@@ -616,7 +632,10 @@ function ThreadPanel({
         };
       });
     } catch (failure) {
-      if (!controller.signal.aborted) setOlderError({ cursor, error: errorMessage(failure) });
+      if (!controller.signal.aborted) {
+        if (threadAccessDenied(failure)) hideRestrictedThread();
+        else setOlderError({ cursor, error: errorMessage(failure) });
+      }
     } finally {
       if (olderRequest.current?.controller === controller) olderRequest.current = null;
       if (!controller.signal.aborted) {
@@ -651,6 +670,9 @@ function ThreadPanel({
           revision={revision + streamRevision}
           reload={() => queue.current?.refresh()}
           onHostOutcomeRecording={recordHostOutcomePending}
+          onSendFailure={(failure) => {
+            if (threadAccessDenied(failure)) hideRestrictedThread();
+          }}
           olderMessages={{
             load: () => void loadOlder(),
             disabled: pinnedDetail !== null || recording > 0 || timeline?.pending !== undefined,

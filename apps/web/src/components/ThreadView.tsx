@@ -1,4 +1,4 @@
-import { isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
+import { EventId, isClosedThread, type MessageEnvelope } from "@cow-harness/protocol";
 import type { ApiClient } from "../api/client";
 import type { ThreadDetail } from "../api/types";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
@@ -15,6 +15,7 @@ interface Props {
   revision: number;
   chatDisabled: boolean;
   olderMessages?: { load: () => void; disabled: boolean; error: string };
+  onSendFailure?: (failure: unknown) => void;
   onHostOutcomeRecording?: ((pending: boolean) => void) | undefined;
 }
 
@@ -53,6 +54,7 @@ export function ThreadView({
   chatDisabled,
   olderMessages,
   onHostOutcomeRecording,
+  onSendFailure,
 }: Props) {
   const { thread, decisions, messages } = detail;
   const cards = new Map(decisions.map((decision) => [decision.requestMessageId, decision]));
@@ -172,8 +174,17 @@ export function ThreadView({
       <MessageForm
         label="Thread message"
         disabled={chatDisabled || isClosedThread(thread.status)}
-        onSend={async (text) => {
-          await api.postThreadMessage(thread.id, text);
+        useSubmissionKey
+        allowUnconfirmedRetry
+        onSend={async (text, key) => {
+          try {
+            const receipt = await api.postThreadMessage(thread.id, text, key);
+            if (!EventId.safeParse(receipt?.messageId).success)
+              throw new Error("Missing thread message delivery receipt.");
+          } catch (failure) {
+            onSendFailure?.(failure);
+            throw failure;
+          }
           reload();
         }}
       />

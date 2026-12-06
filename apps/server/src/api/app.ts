@@ -396,13 +396,47 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   });
 
   app.post("/api/threads/:threadId/messages", async (c) => {
-    const body = parse(TextBody, await readJson(c.req.raw));
-    const envelope = engine.postThreadMessage(
-      c.req.param("threadId"),
-      c.get("personId"),
-      body.text,
-    );
-    return c.json({ messageId: envelope.id }, 201);
+    const { text } = parse(TextBody, await readJson(c.req.raw));
+    const threadId = c.req.param("threadId");
+    const personId = c.get("personId");
+    const key = parse(IdempotencyKey.optional(), c.req.header("Idempotency-Key"));
+    if (key === undefined)
+      return c.json({ messageId: engine.postThreadMessage(threadId, personId, text).id }, 201);
+
+    const receipt = engine.log.transaction(() => {
+      const thread = engine.threadFor(threadId, personId);
+      const scope = `api.thread.message.create:${thread.id}`;
+      const inputHash = engine.board.auditInputFingerprint(JSON.stringify({ text }));
+      const earlier = engine.board.findIdempotent(personId, scope, key);
+      if (earlier !== undefined) {
+        if (earlier.inputHash !== inputHash)
+          throw new ToolFailure(
+            "conflict",
+            "This idempotency key was used with a different input.",
+          );
+        const messageId = earlier.result.messageId;
+        const stored = typeof messageId === "string" ? engine.log.get(messageId)?.line : undefined;
+        if (
+          stored === undefined ||
+          stored.project !== thread.projectId ||
+          stored.thread !== thread.id ||
+          stored.type !== "message.thread.message" ||
+          stored.actor.kind !== "human" ||
+          stored.actor.id !== personId ||
+          stored.trust !== "principal"
+        )
+          throw new ToolFailure(
+            "conflict",
+            "The original thread message receipt could not be verified.",
+          );
+        return { messageId: stored.id };
+      }
+
+      const message = { messageId: engine.postThreadMessage(thread.id, personId, text).id };
+      engine.board.saveIdempotent(personId, scope, key, inputHash, message);
+      return message;
+    });
+    return c.json(receipt, 201);
   });
 
   registerMergeLineCommentRoutes(app, engine);

@@ -955,6 +955,103 @@ it("shows Korean Coordinator setup guidance for a refused chat and keeps the una
   expect(count(server, CHAT_PATH)).toBe(1);
 });
 
+it("retries a lost thread delivery with the same key and clears the draft only for a valid receipt", async () => {
+  sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+  const server = fakeServer();
+  const path = `${THREAD_PATH}/messages`;
+  const stored = new Map<string, { messageId: string }>();
+  const requestKey = () =>
+    new Headers(server.fetchImpl.mock.lastCall?.[1]?.headers).get("Idempotency-Key");
+  server.reply(path, async () => {
+    const key = requestKey();
+    if (!key) throw new Error("Missing fixture submission key.");
+    stored.set(key, { messageId: eventId(8) });
+    throw new TypeError("Response was lost after storage.");
+  });
+  server.reply(path, async () => Response.json({ messageId: "invalid" }, { status: 201 }));
+  server.reply(path, async () => {
+    const key = requestKey();
+    return Response.json(key === null ? undefined : stored.get(key), { status: 201 });
+  });
+  render(<App fetchImpl={server.fetchImpl} />);
+  const user = await selectThread();
+  const input = screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+  const detailReads = count(server, THREAD_PATH);
+  await user.type(input, "Keep this exact draft.");
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText(/Delivery could not be confirmed/)).toBeTruthy();
+  expect(input.value).toBe("Keep this exact draft.");
+
+  await user.click(screen.getByRole("button", { name: "Send again" }));
+  expect(await screen.findByText(/Delivery could not be confirmed/)).toBeTruthy();
+  expect(input.value).toBe("Keep this exact draft.");
+  expect(count(server, THREAD_PATH)).toBe(detailReads);
+
+  await user.click(screen.getByRole("button", { name: "Send again" }));
+  await waitFor(() => expect(input.value).toBe(""));
+  expect(screen.queryByText(/Delivery could not be confirmed/)).toBeNull();
+  expect(count(server, THREAD_PATH)).toBe(detailReads + 1);
+  const sent = server.fetchImpl.mock.calls.filter(([target]) => target === path);
+  const keys = sent.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+  expect(sent.map(([, init]) => init?.body)).toEqual(
+    Array(3).fill('{"text":"Keep this exact draft."}'),
+  );
+  expect(stored.size).toBe(1);
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/i);
+  expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+});
+
+it.each([401, 403])(
+  "hides stored detail and the draft after a thread read returns %s",
+  async (status) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    server.reply(THREAD_PATH, async () =>
+      Response.json({ thread, messages, decisions: [card] } satisfies ThreadDetail, {
+        headers: { "X-Cow-Thread-Older-Cursor": encodeURIComponent(messages[0]?.id ?? "") },
+      }),
+    );
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    expect(screen.getByText("The notes are ready.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "이전 메시지 보기" })).toBeTruthy();
+    await user.type(screen.getByLabelText("Thread message"), "Draft before authorization failed.");
+    server.reply(THREAD_PATH, async () => new Response(null, { status }));
+    await act(async () => server.note(6, "Trigger the denied refresh."));
+    expect(await screen.findByText("You no longer have access to this thread.")).toBeTruthy();
+    expect(screen.queryByText("The notes are ready.")).toBeNull();
+    expect(screen.queryByText(thread.goal)).toBeNull();
+    expect(screen.queryByLabelText("Thread message")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Choose Short draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "이전 메시지 보기" })).toBeNull();
+  },
+);
+
+it.each([503, "network"] as const)(
+  "keeps thread contents and draft on a transient %s read error",
+  async (failure) => {
+    sessionStorage.setItem("cow.connection", JSON.stringify(connection));
+    const server = fakeServer();
+    render(<App fetchImpl={server.fetchImpl} />);
+    const user = await selectThread();
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Thread message");
+    await user.type(input, "Unsent draft");
+    server.reply(THREAD_PATH, async () => {
+      if (failure === "network") throw new TypeError("Fixture connection interrupted.");
+      return new Response(null, { status: failure });
+    });
+    await act(async () => server.note(6, "Later thread note"));
+    expect(await screen.findByText(/Thread data may be out of date/)).toBeTruthy();
+    expect(screen.getByText("The notes are ready.")).toBeTruthy();
+    expect(input.value).toBe("Unsent draft");
+    expect(input.disabled).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Refresh thread" }));
+    expect(await screen.findByText("Later thread note")).toBeTruthy();
+    expect(screen.queryByText(/Thread data may be out of date/)).toBeNull();
+    expect(input.value).toBe("Unsent draft");
+  },
+);
+
 it("shows Korean Orchestrator setup guidance and retains a refused thread draft until accepted", async () => {
   sessionStorage.setItem("cow.connection", JSON.stringify(connection));
   const server = fakeServer();
