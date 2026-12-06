@@ -1,12 +1,21 @@
+import { ErrorCode } from "@cow-harness/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BoardClient, BoardLink, BoardSession } from "../api/board";
+import type {
+  BoardClient,
+  BoardCommentWriteResponse,
+  BoardIssue,
+  BoardLink,
+  BoardSession,
+} from "../api/board";
 import type { BoardRevision } from "../api/board-events";
 import { useBoardPages, useBoardRead } from "../api/board-read";
+import { ApiError } from "../api/client";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { WorkspaceDecisionCard } from "./MergeDecisionCard";
 import { MessageForm } from "./MessageForm";
 import { PreservedWork } from "./PreservedWork";
 import { SessionUsage } from "./SessionUsage";
+import { compareStatuses } from "./TeamStatusEditor";
 
 interface IssueProps {
   api: BoardClient;
@@ -22,9 +31,46 @@ interface IssueDetailProps {
 }
 
 export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProps) {
-  const load = useCallback((signal: AbortSignal) => api.getIssue(id, signal), [api, id]);
+  const generation = useRef(0);
+  const [confirmed, setConfirmed] = useState<{ issue: BoardIssue; generation: number }>();
+  const [accessLostAt, setAccessLostAt] = useState<number>();
+  const [commentsAccessLost, setCommentsAccessLost] = useState(false);
+  const reloadedAfterLoss = useRef<number | undefined>(undefined);
+  const onAccessLost = useCallback((fromCommentsRead = false) => {
+    setAccessLostAt(++generation.current);
+    if (fromCommentsRead) setCommentsAccessLost(true);
+  }, []);
+  const onCommentsAccessRestored = useCallback(() => setCommentsAccessLost(false), []);
+  const load = useCallback(
+    async (signal: AbortSignal) => {
+      const started = generation.current;
+      return { issue: await api.getIssue(id, signal), generation: started };
+    },
+    [api, id],
+  );
   const read = useBoardRead(load, revisionFor(`issue:${id}`));
-  const issue = read.data;
+  // In-flight pre-write GETs cannot replace the authoritative PATCH receipt.
+  const issue =
+    confirmed && (read.data?.generation ?? -1) < confirmed.generation
+      ? confirmed.issue
+      : read.data?.issue;
+  // A pre-denial read may complete before the queued refresh; it cannot restore writes.
+  // An issue read also cannot establish that the separate comments read is allowed.
+  const writeDisabled =
+    commentsAccessLost ||
+    read.error !== undefined ||
+    (accessLostAt !== undefined && (read.data?.generation ?? -1) < accessLostAt);
+  const reloadIssue = read.reload;
+  useEffect(() => {
+    if (accessLostAt === undefined || accessLostAt === reloadedAfterLoss.current) return;
+    reloadedAfterLoss.current = accessLostAt;
+    reloadIssue();
+  }, [accessLostAt, reloadIssue]);
+  const confirmStatus = (changed: BoardIssue) => {
+    const next = ++generation.current;
+    setConfirmed({ issue: changed, generation: next });
+    read.reload();
+  };
 
   return (
     <section aria-label="Issue details">
@@ -34,6 +80,15 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
           <h2>
             {issue.key}: {issue.title}
           </h2>
+          <IssueStatus
+            key={id}
+            api={api}
+            issue={issue}
+            revision={revisionFor("teams")}
+            disabled={writeDisabled}
+            onChanged={confirmStatus}
+            onAccessLost={onAccessLost}
+          />
           <section aria-label="Description">
             <h3>Description</h3>
             <p className="board-content">{issue.description || "No description."}</p>
@@ -43,6 +98,9 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             revision={revisionFor(`comments:${id}`)}
             id={id}
             commentId={commentId}
+            disabled={writeDisabled}
+            onAccessLost={onAccessLost}
+            onCommentsAccessRestored={onCommentsAccessRestored}
           />
           <IssueSessions
             api={api}
@@ -79,21 +137,154 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
   );
 }
 
+function accessRejected(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status);
+}
+
+function IssueStatus({
+  api,
+  issue,
+  revision,
+  disabled,
+  onChanged,
+  onAccessLost,
+}: {
+  api: BoardClient;
+  issue: BoardIssue;
+  revision: number;
+  disabled: boolean;
+  onChanged: (issue: BoardIssue) => void;
+  onAccessLost: () => void;
+}) {
+  const load = useCallback(
+    (cursor: string | undefined, signal: AbortSignal) =>
+      issue.teamId === null
+        ? Promise.resolve({ rows: [], nextCursor: null })
+        : api.listTeams(cursor, signal),
+    [api, issue.teamId],
+  );
+  const teams = useBoardPages(load, revision, { all: true });
+  const team = teams.data?.rows.find(({ id }) => id === issue.teamId);
+  const statuses = [...(team?.statuses ?? [])].sort(compareStatuses);
+  const inFlight = useRef<AbortController | undefined>(undefined);
+  const [pendingStatus, setPendingStatus] = useState<string>();
+  const [error, setError] = useState<string>();
+  useEffect(() => () => inFlight.current?.abort(), []);
+
+  const hasCurrent = statuses.some(({ id }) => id === issue.statusId);
+  const unavailable = disabled || teams.error !== undefined || !hasCurrent;
+  async function change(statusId: string) {
+    if (
+      unavailable ||
+      inFlight.current !== undefined ||
+      statusId === issue.statusId ||
+      !statuses.some(({ id }) => id === statusId)
+    )
+      return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setPendingStatus(statusId);
+    setError(undefined);
+    try {
+      const changed = await api.setIssueStatus(issue.id, statusId, controller.signal);
+      if (!controller.signal.aborted) {
+        if (changed?.id !== issue.id || typeof changed.statusId !== "string")
+          throw new Error("Missing issue status receipt.");
+        onChanged(changed);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        setError("Issue status could not be changed.");
+        if (accessRejected(failure)) onAccessLost();
+      }
+    } finally {
+      if (inFlight.current === controller) inFlight.current = undefined;
+      if (!controller.signal.aborted) setPendingStatus(undefined);
+    }
+  }
+
+  return (
+    <section aria-label="Status">
+      <label>
+        Issue status
+        <select
+          value={pendingStatus ?? issue.statusId}
+          disabled={unavailable || pendingStatus !== undefined}
+          onChange={(event) => void change(event.currentTarget.value)}
+        >
+          {!hasCurrent && <option value={issue.statusId}>{issue.statusId}</option>}
+          {statuses.map((status) => (
+            <option key={status.id} value={status.id}>
+              {status.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {pendingStatus !== undefined && <p role="status">Saving issue status…</p>}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
+function mentionOutcomes(value: BoardCommentWriteResponse["mentionDispatches"]): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((dispatch) => {
+    const code = ErrorCode.safeParse(dispatch?.error?.code);
+    const suffix = code.success ? ` (${code.data})` : "";
+    const prefix = typeof dispatch?.role === "string" ? `${dispatch.role}: ` : "";
+    switch (dispatch?.status) {
+      case "started":
+        return `${prefix}Worker call started.`;
+      case "prompted":
+        return `${prefix}Worker received the prompt.`;
+      case "denied":
+        return `${prefix}Worker call was denied${suffix}.`;
+      case "failed":
+        return `${prefix}Worker call failed${suffix}.`;
+      case "pending":
+        return `${prefix}Worker call is pending.`;
+      default:
+        return `${prefix}Worker call delivery could not be confirmed${dispatch?.status === "unknown" ? suffix : ""}.`;
+    }
+  });
+}
+
 function IssueComments({
   api,
   revision,
   id,
   commentId,
-}: IssueProps & { commentId?: string | undefined }) {
+  disabled,
+  onAccessLost,
+  onCommentsAccessRestored,
+}: IssueProps & {
+  commentId?: string | undefined;
+  disabled: boolean;
+  onAccessLost: (fromCommentsRead?: boolean) => void;
+  onCommentsAccessRestored: () => void;
+}) {
   const load = useCallback(
-    (cursor: string | undefined, signal: AbortSignal) => api.listComments(id, cursor, signal),
-    [api, id],
+    async (cursor: string | undefined, signal: AbortSignal) => {
+      try {
+        return await api.listComments(id, cursor, signal);
+      } catch (error) {
+        if (!signal.aborted && accessRejected(error)) onAccessLost(true);
+        throw error;
+      }
+    },
+    [api, id, onAccessLost],
   );
   const [savedId, setSavedId] = useState<string>();
+  const [dispatch, setDispatch] = useState<string[]>([]);
   const targetId = savedId ?? commentId;
   const target = useRef<HTMLLIElement | null>(null);
   const focused = useRef<string | undefined>(undefined);
   const comments = useBoardPages(load, revision, targetId === undefined ? {} : { seek: targetId });
+  const commentsReadOk =
+    comments.data !== undefined && !comments.loading && comments.error === undefined;
+  useEffect(() => {
+    if (commentsReadOk) onCommentsAccessRestored();
+  }, [commentsReadOk, onCommentsAccessRestored]);
   const found = targetId !== undefined && comments.data?.rows.some(({ id }) => id === targetId);
   useEffect(() => {
     if (!found || focused.current === targetId || target.current === null) return;
@@ -130,18 +321,27 @@ function IssueComments({
         ))}
       </ol>
       <LoadMore read={comments} label="comments" />
+      {dispatch.length > 0 && <p role="status">Comment saved. {dispatch.join(" ")}</p>}
       <MessageForm
         label="Issue comment"
+        disabled={disabled}
         useSubmissionKey
         onSend={async (text, key) => {
-          const { comment } = await api.postComment(id, text, key);
-          if (typeof comment.id !== "string" || comment.id === "")
-            throw new Error("Missing receipt.");
-          if (comment.id === targetId) {
-            setSavedId(comment.id);
-            comments.reload();
-          } else {
-            setSavedId(comment.id);
+          setDispatch([]);
+          try {
+            const { comment, mentionDispatches } = await api.postComment(id, text, key);
+            if (typeof comment?.id !== "string" || comment.id === "")
+              throw new Error("Missing receipt.");
+            setDispatch(mentionOutcomes(mentionDispatches));
+            if (comment.id === targetId) {
+              setSavedId(comment.id);
+              comments.reload();
+            } else {
+              setSavedId(comment.id);
+            }
+          } catch (failure) {
+            if (accessRejected(failure)) onAccessLost();
+            throw failure;
           }
         }}
       />
