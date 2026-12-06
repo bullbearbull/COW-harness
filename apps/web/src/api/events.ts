@@ -34,6 +34,9 @@ export function openEventStream(options: EventStreamOptions): void {
   // Remember the most recent successful applications across reconnects. Older IDs
   // may be applied again if a cursor-free replay reaches beyond this window.
   const appliedIds = new Set<string>();
+  // The bounded snapshot belongs to the recovery, not to a single response.
+  // Its IDs stay protected across cursor-based resumes until a new recovery opens.
+  let preRecoveryIds: ReadonlySet<string> | undefined;
 
   function close(detail: string, recoverable: boolean) {
     onStatus?.("closed", detail);
@@ -100,11 +103,8 @@ export function openEventStream(options: EventStreamOptions): void {
         }
         if (!response.ok || response.body === null) throw new Error("No event stream");
 
-        // Keep a snapshot of at most MAX_APPLIED_IDS for this cursor-free
-        // response only. Growing the bounded live window must not make a
-        // previously known ID look new later in the same oldest-first replay.
         const recovering = didResetCursor && !headers.has("Last-Event-ID");
-        const preRecoveryIds = recovering ? new Set(appliedIds) : undefined;
+        if (openingWithoutCursor) preRecoveryIds = new Set(appliedIds);
         openingWithoutCursor = false;
         if (recovering) options.onReplayStart?.();
         // Reuse the regular reopen notification so the workspace refreshes once.
