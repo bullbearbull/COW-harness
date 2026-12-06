@@ -118,6 +118,9 @@ type GuardedAction =
 type MergeMethod = "squash" | "merge" | "rebase";
 ```
 
+- `recommended`는 실제 선택지를 가리키는 0부터 시작하는 정수다. 즉, `0 <= recommended < options.length`다. 선택지가 두 개면 `0`과 `1`만 가능하다.
+- `action`이 있으면 선택지 중 적어도 하나에 `executes: true`가 있어야 한다. `action`이 없으면 어떤 선택지에도 `executes: true`를 둘 수 없다. 두 경우 모두 실행하지 않는 선택지는 `executes: false`로 표시하거나 필드를 생략할 수 있다.
+- 예: `pr.merge` 작업을 담은 카드에서 첫 선택지인 ‘병합’은 `executes: true`, 두 번째인 ‘보류’는 `executes: false`로 두고 `recommended: 1`로 보류를 추천할 수 있다. 작업 없는 ‘A안’/‘B안’ 카드에서는 두 선택지 모두 `executes`를 생략하고 `recommended: 0`으로 A안을 추천할 수 있다.
 - 카드 하나에 답은 한 번이다. `principal`만 답할 수 있다.
 - `pr.merge`의 `method`는 프로젝트 설정이 허용한 방식이어야 한다. 엔진은 카드를 올릴 때 확인해 허용 밖이면 `decision_request`를 `invalid_input`으로 거부하고, 실행 직전에 다시 확인한다.
 - `preserved_ref.discard`는 프로젝트 소유자만 요청하고 승인할 수 있는 로컬 보존 작업 폐기다. Orchestrator 도구로 요청하거나 실행하지 않으며, 원격 브랜치는 삭제하지 않는다. `sha`는 대상 커밋의 소문자 16진수 40자 또는 64자 문자열이다.
