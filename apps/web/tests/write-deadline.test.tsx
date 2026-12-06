@@ -135,7 +135,7 @@ const baseline: BoardIssue = {
   description: "Original body",
 };
 
-function issueFixture() {
+function issueFixture(firstWrite?: () => Response) {
   let issue = baseline;
   let reads = 0;
   let failRead = false;
@@ -171,7 +171,7 @@ function issueFixture() {
         resolveBody: hold.resolve,
         payload: JSON.parse(String(init.body)),
       });
-      return response;
+      return firstWrite && writes.length === 1 ? firstWrite() : response;
     }
     if (url === path) {
       reads++;
@@ -520,4 +520,124 @@ it("does not save after all draft fields return to their opening values", async 
   fireEvent.click(save);
   expect(f.writes).toEqual([]);
   expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+});
+
+it.each(["network", "unreadable body"] as const)(
+  "can undo a title write with an unconfirmed %s outcome after a later timeout",
+  async (failure) => {
+    const f = issueFixture(() => {
+      if (failure === "network") throw new TypeError("Fixture response lost");
+      return new Response(null, { status: 200 });
+    });
+    f.mount();
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+    const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+    const description = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Description" });
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
+    fireEvent.change(title, { target: { value: "Draft title" } });
+    fireEvent.click(save);
+    await act(async () => {});
+    expect(screen.getByRole("alert").textContent).toBe(message);
+    expect(f.reads()).toBe(2);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([{ title: "Draft title" }]);
+
+    // The first GET has not observed the title. The next one will.
+    fireEvent.change(title, { target: { value: "Original title" } });
+    fireEvent.change(description, { target: { value: "Draft body" } });
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([
+      { title: "Draft title" },
+      { description: "Draft body" },
+    ]);
+    f.changeRemotely({ title: "Draft title", description: "Draft body" });
+    await advance(30_000);
+    expect(f.reads()).toBe(3);
+    expect(screen.getByRole("heading", { name: "APP-1: Draft title" })).toBeTruthy();
+    expect(title.value).toBe("Original title");
+    expect(f.writes).toHaveLength(2);
+
+    fireEvent.click(save);
+    expect(f.writes.map(({ payload }) => payload)).toEqual([
+      { title: "Draft title" },
+      { description: "Draft body" },
+      { title: "Original title" },
+    ]);
+  },
+);
+
+it.each([204, 200])("rereads after a %s response without a valid edit receipt", async (status) => {
+  const f = issueFixture(() =>
+    status === 204 ? new Response(null, { status }) : Response.json({ issue: {} }, { status }),
+  );
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const { title, description, save } = draft();
+  f.changeRemotely({ title: "Draft title", description: "Draft body" });
+  fireEvent.click(save);
+  await act(async () => {});
+  expect(screen.getByRole("alert").textContent).toBe(message);
+  expect(f.reads()).toBe(2);
+  expect(f.writes).toHaveLength(1);
+  expect(title.value).toBe("Draft title");
+  expect(description.value).toBe("Draft body");
+  fireEvent.click(save);
+  expect(f.writes).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+});
+
+it("keeps a definite edit rejection distinct and omits its reverted field from later PATCHes", async () => {
+  const f = issueFixture(() =>
+    Response.json({ error: { message: "Title was rejected." } }, { status: 422 }),
+  );
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const title = screen.getByRole<HTMLInputElement>("textbox", { name: "Title" });
+  const description = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Description" });
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
+  fireEvent.change(title, { target: { value: "Draft title" } });
+  fireEvent.click(save);
+  await act(async () => {});
+  expect(screen.getByRole("alert").textContent).toBe("Title was rejected.");
+  expect(f.reads()).toBe(1);
+
+  fireEvent.change(title, { target: { value: "Original title" } });
+  fireEvent.change(description, { target: { value: "Draft body" } });
+  fireEvent.click(save);
+  f.changeRemotely({ title: "Remote title", description: "Draft body" });
+  await advance(30_000);
+  expect(f.reads()).toBe(2);
+  expect(screen.getByRole("heading", { name: "APP-1: Remote title" })).toBeTruthy();
+  fireEvent.click(save);
+  expect(f.writes.map(({ payload }) => payload)).toEqual([
+    { title: "Draft title" },
+    { description: "Draft body" },
+  ]);
+  expect(screen.getByRole("button", { name: "Edit issue" })).toBeTruthy();
+});
+
+it("preserves the access fence after a definite issue edit denial", async () => {
+  const f = issueFixture(() =>
+    Response.json({ error: { message: "Issue write denied." } }, { status: 403 }),
+  );
+  f.mount();
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Edit issue" }));
+  const { title, save } = draft();
+  const nextRead = f.holdNextRead();
+  fireEvent.click(save);
+  await act(async () => {});
+  expect(screen.getByRole("alert").textContent).toBe("Issue write denied.");
+  expect(f.reads()).toBe(2);
+  expect(save.matches(":disabled")).toBe(true);
+  await act(async () =>
+    nextRead.resolve(Response.json({ error: { message: "Issue read denied." } }, { status: 403 })),
+  );
+  expect(screen.getByText(/Issue read denied/)).toBeTruthy();
+  expect(title.value).toBe("Draft title");
+  expect(save.matches(":disabled")).toBe(true);
+  fireEvent.click(save);
+  expect(f.writes).toHaveLength(1);
 });
