@@ -153,6 +153,13 @@ export function IssueDetail({ api, revisionFor, id, commentId }: IssueDetailProp
             issueRead={read.data}
             {...controls}
           />
+          <IssueLabels
+            key={JSON.stringify([id, issue.teamId])}
+            api={api}
+            issue={issue}
+            revisionFor={revisionFor}
+            {...controls}
+          />
           <IssueComments
             api={api}
             revision={revisionFor(`comments:${id}`)}
@@ -474,6 +481,184 @@ function mentionOutcomes(value: BoardCommentWriteResponse["mentionDispatches"]):
         return `${prefix}Worker call delivery could not be confirmed${dispatch?.status === "unknown" ? suffix : ""}.`;
     }
   });
+}
+
+function IssueLabels({
+  api,
+  issue,
+  revisionFor,
+  disabled,
+  beginWrite,
+  endWrite,
+  onAccessLost,
+}: {
+  api: BoardClient;
+  issue: BoardIssue;
+  revisionFor: BoardRevision;
+} & Pick<IssueWriteControls, "disabled" | "beginWrite" | "endWrite" | "onAccessLost">) {
+  const { id, teamId } = issue;
+  const [editing, setEditing] = useState(false);
+  const [intent, setIntent] = useState(new Map<string, boolean>());
+  const [error, setError] = useState<string>();
+  const [saving, setSaving] = useState(false);
+  const inFlight = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => inFlight.current?.abort(), []);
+
+  const loadIssueLabels = useCallback(
+    (cursor: string | undefined, signal: AbortSignal) => api.listIssueLabels(id, cursor, signal),
+    [api, id],
+  );
+  const attached = useBoardPages(loadIssueLabels, revisionFor(`issue:${id}`), { all: true });
+  const loadTeamLabels = useCallback(
+    (cursor: string | undefined, signal: AbortSignal) =>
+      !editing || teamId === null
+        ? Promise.resolve({ rows: [], nextCursor: null })
+        : api.listLabels(teamId, cursor, signal),
+    [api, editing, teamId],
+  );
+  const options = useBoardPages(loadTeamLabels, revisionFor(`labels:${teamId}`), { all: true });
+  const labelIds = new Set(attached.data?.rows.map(({ id: labelId }) => labelId));
+  const selected = new Set(labelIds);
+  for (const [labelId, include] of intent) {
+    if (include) selected.add(labelId);
+    else selected.delete(labelId);
+  }
+
+  function close() {
+    setEditing(false);
+    setIntent(new Map());
+    setError(undefined);
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (
+      disabled ||
+      !editing ||
+      teamId === null ||
+      inFlight.current ||
+      attached.loading ||
+      attached.error !== undefined ||
+      !attached.data ||
+      options.loading ||
+      options.error !== undefined ||
+      !options.data
+    )
+      return;
+    if (
+      selected.size === labelIds.size &&
+      [...selected].every((labelId) => labelIds.has(labelId))
+    ) {
+      close();
+      return;
+    }
+    if (!beginWrite()) return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setSaving(true);
+    setError(undefined);
+    try {
+      await withWriteDeadline(controller.signal, (signal) =>
+        api.setIssueLabels(id, [...selected], signal),
+      );
+      if (!controller.signal.aborted) {
+        close();
+        attached.reload();
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if (failure instanceof WriteDeadlineError) {
+        setError(UNCONFIRMED_WRITE);
+        attached.reload();
+      } else {
+        setError(errorMessage(failure));
+        if (accessRejected(failure)) onAccessLost();
+      }
+    } finally {
+      if (inFlight.current === controller) inFlight.current = undefined;
+      endWrite();
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-label="Labels">
+      <h3>Labels</h3>
+      {attached.error !== undefined ? (
+        <div>
+          <p role="status">
+            {attached.error}
+            {attached.data !== undefined && " The displayed issue labels may be out of date."}
+          </p>
+          <button type="button" onClick={attached.reload}>
+            Refresh issue labels
+          </button>
+        </div>
+      ) : (
+        <BoardReadStatus read={attached} label="issue labels" />
+      )}
+      {attached.data &&
+        (attached.data.rows.length === 0 ? (
+          <p>No labels.</p>
+        ) : (
+          <ul>
+            {attached.data.rows.map((label) => (
+              <li key={label.id}>{label.name}</li>
+            ))}
+          </ul>
+        ))}
+      {teamId !== null &&
+        (editing ? (
+          <form aria-label="Edit labels" onSubmit={(event) => void save(event)}>
+            <BoardReadStatus read={options} label="team labels" />
+            <fieldset
+              disabled={disabled || saving || options.loading || options.error !== undefined}
+            >
+              <legend>Team labels</legend>
+              {options.data?.rows
+                .filter((label) => label.teamId === teamId)
+                .map((label) => (
+                  <label key={label.id}>
+                    <input
+                      type="checkbox"
+                      checked={selected.has(label.id)}
+                      onChange={(event) => {
+                        const include = event.currentTarget.checked;
+                        setIntent((current) => {
+                          const next = new Map(current);
+                          if (include === labelIds.has(label.id)) next.delete(label.id);
+                          else next.set(label.id, include);
+                          return next;
+                        });
+                      }}
+                    />
+                    {label.name}
+                  </label>
+                ))}
+              <button
+                type="submit"
+                disabled={attached.loading || attached.error !== undefined || !attached.data}
+              >
+                Save labels
+              </button>
+            </fieldset>
+            <button type="button" disabled={saving} onClick={close}>
+              Cancel
+            </button>
+            {saving && <p role="status">Saving labels…</p>}
+            {error && <p role="alert">{error}</p>}
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setEditing(true)}
+            disabled={disabled || !attached.data || attached.error !== undefined}
+          >
+            Edit labels
+          </button>
+        ))}
+    </section>
+  );
 }
 
 function IssueComments({
