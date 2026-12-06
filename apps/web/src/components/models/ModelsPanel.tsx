@@ -16,7 +16,11 @@ import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
 import { RoleBudgets } from "./RoleBudgets";
 import { Usage } from "./Usage";
-import { UsageHistory, type UsageHistorySelection } from "./UsageHistory";
+import {
+  defaultUsageHistorySelection,
+  UsageHistory,
+  type UsageHistorySelection,
+} from "./UsageHistory";
 
 /** Each section owns its read and revision, including retries and mutations. */
 function useModelResource<T>(read: () => Promise<T>) {
@@ -109,7 +113,13 @@ export function ModelsPanel({
   }>({ api, generation: 0 });
   // The workspace creates a new client for a new project connection. Drop the
   // old selection before rendering so it cannot start a read for that project.
-  if (history.api !== api) setHistory({ api, generation: history.generation + 1 });
+  if (history.api !== api) {
+    setHistory({
+      api,
+      generation: history.generation + 1,
+      ...(historyOpen ? { selection: defaultUsageHistorySelection() } : {}),
+    });
+  }
   const catalog = useModelResource(useCallback(() => api.modelCatalog(), [api]));
   const groups = useModelResource(useCallback(() => api.listGroups(), [api]));
   const accounts = useModelResource(useCallback(() => api.listAccounts(), [api]));
@@ -268,7 +278,12 @@ export function ModelsPanel({
       <button
         type="button"
         aria-expanded={historyOpen}
-        onClick={() => setHistoryOpen(!historyOpen)}
+        onClick={() => {
+          if (!historyOpen && history.selection === undefined) {
+            setHistory({ ...history, selection: defaultUsageHistorySelection() });
+          }
+          setHistoryOpen(!historyOpen);
+        }}
       >
         {historyOpen ? "Hide usage history" : "Show usage history"}
       </button>

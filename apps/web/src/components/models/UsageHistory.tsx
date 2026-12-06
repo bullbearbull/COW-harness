@@ -25,6 +25,10 @@ function relative(days: number): UsagePeriod {
   return { from: new Date(now - days * DAY_MS).toISOString(), to: new Date(now).toISOString() };
 }
 
+export function defaultUsageHistorySelection(): UsageHistorySelection {
+  return { preset: "7d", period: relative(7), source: undefined };
+}
+
 /** Settle on deadline even when the client ignores abort. */
 async function readWithDeadline<T>(parent: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
   parent.throwIfAborted();
@@ -80,16 +84,21 @@ export function UsageHistory({
   selection?: UsageHistorySelection | undefined;
   onSelectionChange?: (selection: UsageHistorySelection) => void;
 }) {
-  const [localSelection, setLocalSelection] = useState<UsageHistorySelection>(() => ({
-    preset: "7d",
-    period: relative(7),
-    source: undefined,
-  }));
+  const [localSelection, setLocalSelection] = useState(defaultUsageHistorySelection);
   const selection = savedSelection ?? localSelection;
   const { preset, period, source } = selection;
   const setSelection = onSelectionChange ?? setLocalSelection;
-  const [from, setFrom] = useState(() => period.from.slice(0, 16));
-  const [to, setTo] = useState(() => period.to.slice(0, 16));
+  const rangeKey = JSON.stringify([preset, period.from, period.to]);
+  const rangeDraft = () => ({
+    key: rangeKey,
+    from: period.from.slice(0, 16),
+    to: period.to.slice(0, 16),
+    invalid: false,
+  });
+  const [draft, setDraft] = useState(rangeDraft);
+  // A different committed range resets the form, but changing the error
+  // source or re-creating the same selection must not discard local edits.
+  if (draft.key !== rangeKey) setDraft(rangeDraft());
   const [summary, setSummary] = useState<{
     api: UsageClient;
     period: UsagePeriod;
@@ -102,7 +111,6 @@ export function UsageHistory({
   const [cursorRestart, setCursorRestart] = useState<Pick<ErrorResults, "period" | "source">>();
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [moreState, setMoreState] = useState<"idle" | "loading" | "failed">("idle");
-  const [invalid, setInvalid] = useState(false);
   const pageRequest = useRef<AbortController | null>(null);
   // Matching rows may still be displayed after re-entry, but their old cursor cannot be reused.
   const errorEntry = useMemo(
@@ -159,11 +167,6 @@ export function UsageHistory({
   }, [errorEntry]);
 
   function rangeChange(value: Preset) {
-    setInvalid(false);
-    if (value === "custom") {
-      setFrom(period.from.slice(0, 16));
-      setTo(period.to.slice(0, 16));
-    }
     setSelection({
       ...selection,
       preset: value,
@@ -173,13 +176,13 @@ export function UsageHistory({
 
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const start = Date.parse(`${from}Z`);
-    const end = Date.parse(`${to}Z`);
+    const start = Date.parse(`${draft.from}Z`);
+    const end = Date.parse(`${draft.to}Z`);
     if (!(end > start) || end - start > 90 * DAY_MS) {
-      setInvalid(true);
+      setDraft({ ...draft, invalid: true });
       return;
     }
-    setInvalid(false);
+    if (draft.invalid) setDraft({ ...draft, invalid: false });
     setSelection({
       ...selection,
       period: { from: new Date(start).toISOString(), to: new Date(end).toISOString() },
@@ -251,8 +254,8 @@ export function UsageHistory({
             From (UTC){" "}
             <input
               type="datetime-local"
-              value={from}
-              onChange={(e) => setFrom(e.target.value)}
+              value={draft.from}
+              onChange={(e) => setDraft({ ...draft, from: e.target.value })}
               required
             />
           </label>
@@ -260,15 +263,15 @@ export function UsageHistory({
             To (UTC){" "}
             <input
               type="datetime-local"
-              value={to}
-              onChange={(e) => setTo(e.target.value)}
+              value={draft.to}
+              onChange={(e) => setDraft({ ...draft, to: e.target.value })}
               required
             />
           </label>
           <button type="submit">Apply period</button>
         </form>
       )}
-      {invalid && <p role="status">Choose a positive period of at most 90 days.</p>}
+      {draft.invalid && <p role="status">Choose a positive period of at most 90 days.</p>}
       {state === "loading" && <p role="status">Loading usage history…</p>}
       {state === "failed" && (
         <p role="status">
