@@ -26,6 +26,7 @@ afterEach(() => {
 
 function fixture(initial: BoardRelation[] = []) {
   let relations = initial;
+  let invalidatedPage: BoardRelation[] | undefined;
   let failure: "conflict" | "timeout" | "forbidden" | undefined;
   let denyKeyLookup = false;
   let nextIssueRead: Promise<Response> | undefined;
@@ -74,6 +75,11 @@ function fixture(initial: BoardRelation[] = []) {
           return new Response(null, { status: 204 });
         }
         reads.push({ id, cursor });
+        if (cursor !== null && invalidatedPage !== undefined) {
+          relations = invalidatedPage;
+          invalidatedPage = undefined;
+          return Response.json({ error: { message: "Invalid page cursor." } }, { status: 400 });
+        }
         const rows = relations.filter((row) => row.issueId === id || row.relatedId === id);
         return Response.json({
           relations: cursor === null ? rows.slice(0, 1) : rows.slice(1),
@@ -111,6 +117,9 @@ function fixture(initial: BoardRelation[] = []) {
     },
     holdIssueRead: (response: Promise<Response>) => {
       nextIssueRead = response;
+    },
+    invalidateNextPageWith: (next: BoardRelation[]) => {
+      invalidatedPage = next;
     },
     replace: (next: BoardRelation[]) => {
       relations = next;
@@ -308,5 +317,42 @@ it("locks other edits and revalidates access when target lookup is refused befor
   await act(async () => complete(Response.json({ issue: issues[0] })));
   expect(edit.matches(":disabled")).toBe(false);
   expect(f.keyLookup).toEqual([null]);
+  expect(f.writes).toEqual([]);
+});
+
+it("looks up each related issue once while rendering all its relations", async () => {
+  const f = fixture([
+    { issueId: A, relatedId: B, type: "blocks" },
+    { issueId: A, relatedId: B, type: "related" },
+  ]);
+  render(f.view());
+  await advance(0);
+  expect(f.issueReads.filter((id) => id === B)).toEqual([B]);
+  expect(
+    section()
+      .getAllByRole("listitem")
+      .map(({ textContent }) => textContent),
+  ).toEqual(["Blocks APP-2: Two Remove", "Related to APP-2: Two Remove"]);
+});
+
+it("starts relations from the first page again when the next cursor becomes invalid", async () => {
+  const f = fixture([
+    { issueId: A, relatedId: B, type: "blocks" },
+    { issueId: A, relatedId: C, type: "blocks" },
+  ]);
+  f.invalidateNextPageWith([{ issueId: A, relatedId: C, type: "blocks" }]);
+  render(f.view());
+  await advance(0);
+  expect(f.reads).toEqual([
+    { id: A, cursor: null },
+    { id: A, cursor: "more" },
+    { id: A, cursor: null },
+  ]);
+  expect(section().getAllByRole("listitem")).toHaveLength(1);
+  expect(section().getByRole("listitem").textContent).toContain("Blocks APP-3: Three");
+  expect(section().queryByRole("button", { name: "Reload relations" })).toBeNull();
+  expect(section().getByRole("button", { name: "Remove" }).matches(":disabled")).toBe(false);
+  fireEvent.change(section().getByLabelText("Issue key"), { target: { value: "APP-2" } });
+  expect(section().getByRole("button", { name: "Add relation" }).matches(":disabled")).toBe(false);
   expect(f.writes).toEqual([]);
 });
