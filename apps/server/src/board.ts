@@ -1626,7 +1626,7 @@ export class Board extends BoardData {
     );
   }
 
-  /** A stored UI timestamp is usable only when matching server refresh evidence exists. */
+  /** A stored UI timestamp is usable only when the latest matching check observed these values. */
   verifiedPullCheckIds(issue: IssueRow, links: readonly LinkRow[]): Set<string> {
     const candidates = links.filter(
       (link) =>
@@ -1646,8 +1646,20 @@ export class Board extends BoardData {
           ),
           // v23's existing (project_id, type, ...) prefix excludes unrelated events
           // even for legacy check records without a linkId or a recent check time.
-          sql`EXISTS (
-            SELECT 1 FROM event AS checked INDEXED BY event_decision_memory_evidence
+          sql`(
+            SELECT CASE
+              WHEN json_type(checked.payload, '$.state') IS NULL
+                AND json_type(checked.payload, '$.headSha') IS NULL THEN 1
+              WHEN json_extract(checked.payload, '$.state') = json_extract(${t.link.externalState}, '$.state')
+                AND json_extract(checked.payload, '$.headSha') = json_extract(${t.link.externalState}, '$.headSha')
+                AND (json_type(checked.payload, '$.repo') IS NULL
+                  OR json_extract(checked.payload, '$.repo') = json_extract(${t.link.externalState}, '$.repo'))
+                AND (json_type(checked.payload, '$.pr') IS NULL
+                  OR json_extract(checked.payload, '$.pr') = json_extract(${t.link.externalState}, '$.pr'))
+                THEN 1
+              ELSE 0
+            END
+            FROM event AS checked INDEXED BY event_decision_memory_evidence
             WHERE checked.project_id = ${issue.projectId}
               AND checked.type = 'issue.pull_linked'
               AND json_extract(checked.payload, '$.issueId') = ${issue.id}
@@ -1666,7 +1678,11 @@ export class Board extends BoardData {
                   )
                 )
               )
-          )`,
+            -- A newer check can share the same timestamp. Do not fall back to
+            -- older evidence when the latest observation disagrees.
+            ORDER BY checked.seq DESC
+            LIMIT 1
+          ) = 1`,
         ),
       )
       .all();

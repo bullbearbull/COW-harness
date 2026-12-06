@@ -305,6 +305,105 @@ it("keeps the host-written timestamp through HTTP saves, pr_status changes and p
   });
 });
 
+it("shows the current host observation only, even after rechecking at the same timestamp", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  f.link(issue, 1, "contributes");
+  const open = fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" });
+  const identity = vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(open);
+  const read = async () => {
+    const response = await f.view(issue.id);
+    expect(response.status).toBe(200);
+    return (await response.json()).links[0];
+  };
+  expect((await f.request(issue.id)).status).toBe(200);
+  const link = managed(f, issue.id, 1);
+  const initial = { repo: REPO, pr: 1, state: "open", headSha: open.headSha };
+  const checkedAt = f.clock.iso();
+  expect(await read()).toMatchObject({ checkedAt, externalState: { ...initial, checkedAt } });
+  const patch = async (externalState: object | null) => {
+    const response = await f.api.request(`/api/links/${link.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${OWNER}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ externalState }),
+    });
+    expect(response.status).toBe(200);
+    expect(managed(f, issue.id, 1).externalState?.checkedAt).toBe(checkedAt);
+  };
+
+  // A caller may re-save equal host fields (or change unrelated metadata).
+  await patch({ ...initial, note: "Manual annotation" });
+  expect(await read()).toMatchObject({ checkedAt });
+  for (const change of [
+    { state: "closed" },
+    { headSha: "b".repeat(40) },
+    { repo: "fixture/other" },
+    { pr: 2 },
+  ]) {
+    const edited = { ...initial, ...change };
+    await patch(edited);
+    const view = await read();
+    expect(view).not.toHaveProperty("checkedAt");
+    expect(view.externalState).toEqual(edited);
+  }
+  await patch(null);
+  const cleared = await read();
+  expect(cleared.externalState).toEqual({});
+  expect(cleared).not.toHaveProperty("checkedAt");
+
+  identity.mockResolvedValue({ ...open, state: "closed", headSha: "b".repeat(40) });
+  expect(await (await f.request(issue.id)).json()).toEqual({ checkedAt });
+  expect(identity).toHaveBeenCalledTimes(2);
+  expect(await read()).toMatchObject({
+    checkedAt,
+    externalState: { ...initial, state: "closed", headSha: "b".repeat(40), checkedAt },
+  });
+
+  // The old observation matches these values and shares the timestamp but is superseded.
+  await patch(initial);
+  expect(await read()).not.toHaveProperty("checkedAt");
+});
+
+it("accepts an adjacent legacy check missing observed values but not over a newer same-time check", async () => {
+  const f = fixture();
+  const issue = f.makeIssue();
+  const checkedAt = f.clock.iso();
+  f.link(issue, 1, "contributes");
+  const link = managed(f, issue.id, 1);
+  f.engine.database.sqlite
+    .prepare(
+      "UPDATE link SET external_state = json_set(external_state, '$.checkedAt', ?) WHERE id = ?",
+    )
+    .run(checkedAt, link.id);
+  f.engine.log.transaction(() => {
+    f.board.upsertLink(
+      issue.id,
+      { kind: link.kind, relation: link.relation, url: link.url },
+      f.meta,
+    );
+    f.engine.log.append({
+      ...f.meta,
+      type: "issue.pull_linked",
+      payload: { issueId: issue.id, repo: REPO, pr: 1, url: link.url, checkedAt },
+    });
+  });
+  const historicalEdit = { ...link.externalState, state: "closed" };
+  f.board.updateLinkState(link.id, historicalEdit, f.meta);
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [{ checkedAt, externalState: { state: "closed", checkedAt } }],
+  });
+
+  vi.spyOn(f.host, "pullRequestIdentity").mockResolvedValue(fakePullStatus(REPO, 1, {}));
+  expect(await (await f.request(issue.id)).json()).toEqual({ checkedAt });
+  expect(await (await f.view(issue.id)).json()).toMatchObject({
+    links: [{ checkedAt, externalState: { state: "open", checkedAt } }],
+  });
+  f.board.updateLinkState(link.id, historicalEdit, f.meta);
+  const { links } = await (await f.view(issue.id)).json();
+  expect(links[0]).not.toHaveProperty("checkedAt");
+  expect(links[0].externalState).toEqual(historicalEdit);
+});
+
 it("does not use a recent stored checkedAt as process-local host-read evidence", async () => {
   const f = fixture();
   const issue = f.makeIssue();
