@@ -35,6 +35,7 @@ const failedCleanup = vi.hoisted(() => ({
   path: "",
   uploadWrite: false,
   procUnavailable: false,
+  procFixtureScope: false,
   disk: 0n,
 }));
 vi.mock("node:fs/promises", async (original) => {
@@ -59,6 +60,7 @@ vi.mock("node:fs/promises", async (original) => {
     readdir: ((...args: Parameters<typeof actual.readdir>) => {
       if (failedCleanup.procUnavailable && args[0] === "/proc")
         throw Object.assign(new Error("Fixture process table unavailable"), { code: "EIO" });
+      if (failedCleanup.procFixtureScope && args[0] === "/proc") return Promise.resolve([]);
       return actual.readdir(...args);
     }) as typeof actual.readdir,
     rm: async (...args: Parameters<typeof actual.rm>) => {
@@ -1038,6 +1040,22 @@ exec git "$@"
         },
       });
       failedCleanup.procUnavailable = false;
+      expect(timedOutGroup).toBeLessThan(-1);
+      await expect
+        .poll(async () => {
+          const table = await readLinuxProcessTable(
+            () => readdir("/proc"),
+            (pid) => readFile(`/proc/${pid}/stat`, "utf8"),
+            false,
+          );
+          return [...table.values()].some(
+            (item) => item.pgrp === -Number(timedOutGroup) && stillRunning(item),
+          );
+        })
+        .toBe(false);
+      // The fixture only starts children in that group. Don't make the later
+      // strict session scans depend on unrelated processes in the test host.
+      failedCleanup.procFixtureScope = true;
       failedCleanup.path = path.join(root, dirs[0] ?? "");
       await expect(client.reset(issueId, first)).rejects.toMatchObject({
         error: {
@@ -1071,6 +1089,7 @@ exec git "$@"
       failedCleanup.path = "";
       kill.mockRestore();
       failedCleanup.procUnavailable = false;
+      failedCleanup.procFixtureScope = false;
       configureGit.mockRestore();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
