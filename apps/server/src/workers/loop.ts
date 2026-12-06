@@ -166,7 +166,8 @@ interface Runtime {
   abandonedPreparation?: Preparation;
   preparationStarted: boolean;
   controller?: AbortController;
-  firstTimer?: ReturnType<typeof setTimeout>;
+  stopFirstActivityWatch?: () => void;
+  firstActivityNoticeFinished?: true;
   canceled: string | undefined;
   closing: boolean;
   acceptingPrompts: boolean;
@@ -181,6 +182,8 @@ const FINALIZATION_MS = 120_000;
 const TERMINAL_ATTEMPTS = 3;
 const QUEUED_GATE_ATTEMPTS = 3;
 const TERMINAL_RETRY_MS = 100;
+const FIRST_ACTIVITY_NOTICE_RETRIES = 3;
+const FIRST_ACTIVITY_NOTICE_RETRY_MS = 1_000;
 const TIMER_MAX_MS = 2_147_483_647;
 
 export class BuiltinWorkers implements WorkerGateway {
@@ -792,16 +795,7 @@ export class BuiltinWorkers implements WorkerGateway {
       );
     let fixes = 0;
     let correcting = false;
-    session.firstTimer = setTimeout(() => {
-      session.firstTimer = undefined;
-      if (!signal.aborted && (!session.closing || session.repairing)) {
-        try {
-          recordWorkerWatchdog(this.#deps.log, row, issue, WORKER_UNRESPONSIVE);
-        } catch {
-          console.error("Could not record that a Worker is unresponsive.");
-        }
-      }
-    }, this.#deps.limits?.firstActivityMs ?? 10_000);
+    this.#watchFirstActivity(session, signal);
     while (true) {
       checkTime();
       if (remaining === 0) throw stepLimit();
@@ -1116,9 +1110,79 @@ export class BuiltinWorkers implements WorkerGateway {
     return call;
   }
 
+  #watchFirstActivity(session: Runtime, signal: AbortSignal): void {
+    this.#firstActivity(session);
+    const shutdown = this.#shutdown.signal;
+    if (signal.aborted || shutdown.aborted || session.firstActivityNoticeFinished) return;
+
+    const { board, log } = this.#deps;
+    const { row, issue } = session;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let retries = 0;
+    const stop = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      shutdown.removeEventListener("abort", stop);
+      unsubscribe?.();
+      if (session.stopFirstActivityWatch === stop) session.stopFirstActivityWatch = undefined;
+    };
+    const finish = () => {
+      session.firstActivityNoticeFinished = true;
+      stop();
+    };
+    const attempt = () => {
+      if (
+        signal.aborted ||
+        shutdown.aborted ||
+        (session.closing && !session.repairing) ||
+        !log.isOpen
+      ) {
+        stop();
+        return;
+      }
+      try {
+        const current = board.getSession(row.id);
+        if (current === undefined || CLOSED.has(current.state)) {
+          stop();
+          return;
+        }
+        // This is a transactional insert-or-no-op scoped to the same notice.
+        recordWorkerWatchdog(log, row, issue, WORKER_UNRESPONSIVE);
+        finish();
+      } catch {
+        if (retries === 0) console.error("Could not record that a Worker is unresponsive.");
+        if (retries >= FIRST_ACTIVITY_NOTICE_RETRIES) {
+          console.error("Could not record that a Worker is unresponsive after retrying.");
+          finish();
+          return;
+        }
+        if (session.stopFirstActivityWatch !== stop) return;
+        unsubscribe ??= log.subscribe(({ line }) => {
+          if (
+            line.project !== issue.projectId ||
+            line.payload.sessionId !== row.id ||
+            line.payload.issueId !== issue.id
+          )
+            return;
+          if (line.type === WORKER_UNRESPONSIVE) finish();
+          else if (line.type === "session.updated") {
+            const state = line.payload.state as { to?: string } | undefined;
+            if (state?.to !== undefined && CLOSED.has(state.to)) stop();
+          }
+        });
+        retries++;
+        timer = setTimeout(attempt, FIRST_ACTIVITY_NOTICE_RETRY_MS);
+      }
+    };
+    session.stopFirstActivityWatch = stop;
+    signal.addEventListener("abort", stop, { once: true });
+    shutdown.addEventListener("abort", stop, { once: true });
+    timer = setTimeout(attempt, this.#deps.limits?.firstActivityMs ?? 10_000);
+  }
+
   #firstActivity(session: Runtime): void {
-    clearTimeout(session.firstTimer);
-    session.firstTimer = undefined;
+    session.stopFirstActivityWatch?.();
   }
 
   async #repair(
