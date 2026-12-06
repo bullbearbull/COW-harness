@@ -255,12 +255,14 @@ runner before backing up workspace files.
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.
 Finishing or canceling Worker sessions alone does not make a migrated database
-readable by an older server. The budget and Worker-failure upgrade brings the
-database to schema v22. A server that supports only v21 (or earlier) refuses to
-open it. Stop the upgraded server, then restore the consistent pre-upgrade SQLite
-backup and the matching server image before restarting. Do not downgrade the
-schema in place or point the old image at the upgraded database. Restoring the
-backup loses database writes made after it was taken.
+readable by an older server. For example, the decision-memory evidence index
+upgrade brings the database from schema v22 to v23. A server that supports only
+v22 (or earlier) refuses to open it. Stop the upgraded server, then restore the
+consistent pre-upgrade SQLite backup and its matching server image before
+restarting. In this example, restore the v22 backup with the v22-compatible
+image recorded when that backup was taken. Do not downgrade the schema in place
+or point the old image at the upgraded database. Restoring the backup loses
+database writes made after it was taken.
 
 After rolling back, reload any browser tabs that were already open before
 retrying a write. Before reloading, copy any unsent text you want to keep,
