@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { redactSecrets } from "@cow-harness/policy";
 import {
   type ActorRef,
   type AnyToolResult,
@@ -235,14 +234,30 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+// Match the HTTP error budget before scanning diagnostics.
+const MAX_TOOL_ERROR_BYTES = 2 * 1024;
+
+function withinToolErrorBudget(message: string): boolean {
+  return (
+    message.length <= MAX_TOOL_ERROR_BYTES && Buffer.byteLength(message) <= MAX_TOOL_ERROR_BYTES
+  );
+}
+
+function toolErrorMessage(message: string): string {
+  const omitted = "Error details were omitted.";
+  if (!withinToolErrorBudget(message)) return omitted;
+  const masked = maskValue(message);
+  return withinToolErrorBudget(masked) ? masked : omitted;
+}
+
 export function toToolError(error: unknown): ToolError {
   if (error instanceof ToolFailure) {
-    return { ...error.error, message: redactSecrets(error.error.message).text };
+    return { ...error.error, message: toolErrorMessage(error.error.message) };
   }
   // An engine bug or an unexpected port failure. Keep the details in the
   // server log; the agent only learns that the call failed.
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  console.error("tool call failed", redactSecrets(message).text);
+  console.error("tool call failed", toolErrorMessage(message));
   return { code: "upstream", message: "The engine could not run this tool.", retryable: false };
 }
 

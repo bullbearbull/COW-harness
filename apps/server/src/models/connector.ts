@@ -11,7 +11,7 @@ import {
   wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
-import { type CredentialMask, maskExactCredentials } from "../redaction.js";
+import { type CredentialMask, maskExactCredentials, redactText } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
@@ -307,7 +307,9 @@ export class ModelConnector {
               durationMs: this.#clock.now() - started,
               finishReason: step.finishReason,
               toolCallIds: step.toolCalls.map((call) => mask(call.toolCallId)),
-              ...(step.text.length === 0 ? {} : { text: mask(step.text) }),
+              ...(step.text.length === 0
+                ? {}
+                : { text: redactText(step.text, entry.maskCredential) }),
             },
             snapshot,
             captureFailed,
