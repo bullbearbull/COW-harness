@@ -26,6 +26,21 @@
    field reports `api_only` if the built UI is missing or cannot be read.
    There is no runner port on the host.
 
+   A server HTTP 200 means the API is alive, not that Worker dispatch is
+   ready. Send `GET /api/health` to the server without an authentication
+   header and check the top-level `workerDispatch` field:
+
+   - `paused`: dispatch was paused by configuration.
+   - `waiting_runner`: the dispatch runner gateway is not ready.
+   - `recovering`: dispatch recovery or the reservation scan has not finished,
+     including time spent waiting to retry a failed scan.
+   - `ready`: the dispatch gateway is ready and both recovery checks are complete.
+   - `closed`: the dispatch engine is shutting down or has closed.
+
+   Check for `workerDispatch: "ready"` before treating the service as ready
+   to dispatch Worker jobs. This snapshot does not start recovery or probe
+   the runner and does not guarantee that a particular job can run.
+
 ## Browser security and the owner token
 
 The bundled UI and API send a same-origin Content Security Policy,
