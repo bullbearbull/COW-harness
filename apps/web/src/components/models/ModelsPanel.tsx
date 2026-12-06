@@ -16,7 +16,7 @@ import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
 import { RoleBudgets } from "./RoleBudgets";
 import { Usage } from "./Usage";
-import { UsageHistory } from "./UsageHistory";
+import { UsageHistory, type UsageHistorySelection } from "./UsageHistory";
 
 /** Each section owns its read and revision, including retries and mutations. */
 function useModelResource<T>(read: () => Promise<T>) {
@@ -102,6 +102,14 @@ export function ModelsPanel({
   usagePartial?: boolean;
 }) {
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<{
+    api: ApiClient;
+    generation: number;
+    selection?: UsageHistorySelection;
+  }>({ api, generation: 0 });
+  // The workspace creates a new client for a new project connection. Drop the
+  // old selection before rendering so it cannot start a read for that project.
+  if (history.api !== api) setHistory({ api, generation: history.generation + 1 });
   const catalog = useModelResource(useCallback(() => api.modelCatalog(), [api]));
   const groups = useModelResource(useCallback(() => api.listGroups(), [api]));
   const accounts = useModelResource(useCallback(() => api.listAccounts(), [api]));
@@ -264,7 +272,14 @@ export function ModelsPanel({
       >
         {historyOpen ? "Hide usage history" : "Show usage history"}
       </button>
-      {historyOpen && <UsageHistory api={api} />}
+      {historyOpen && (
+        <UsageHistory
+          key={history.generation}
+          api={api}
+          selection={history.selection}
+          onSelectionChange={(selection) => setHistory({ ...history, selection })}
+        />
+      )}
     </>
   );
 }
