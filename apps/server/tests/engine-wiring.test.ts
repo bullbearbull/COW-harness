@@ -168,7 +168,9 @@ describe("actor handle conflicts", () => {
 
 describe("runner startup wiring", () => {
   it("allows the absent runner, rejects a partial or invalid pair, and opts into private HTTP explicitly", () => {
-    expect(configureRunner({})).toEqual({ client: undefined, probe: undefined, writes: false });
+    expect(configureRunner({})).toEqual({ client: undefined, probe: undefined, writes: true });
+    expect(configureRunner({ COW_WORKER_WRITES: "0" }).writes).toBe(false);
+    expect(configureRunner({ COW_WORKER_WRITES: "" }).writes).toBe(false);
     const unreadable = Object.defineProperty({}, "COW_RUNNER_TOKEN", {
       get() {
         throw new Error("The API must not read the full credential.");
@@ -954,12 +956,12 @@ describe("runner-backed read-only Workspaces", () => {
   });
 
   it.each([false, true])(
-    "refuses write reservations before changing the Board (write opt-in: %s)",
+    "refuses write reservations before changing the Board (write switch: %s)",
     async (writeFlag) => {
       const readHead = vi.fn(async () => HEAD);
       const fetch = vi.fn<typeof globalThis.fetch>();
-      const { client, probe } = configureRunner(
-        { ...runnerEnv, ...(writeFlag ? { COW_WORKER_WRITES: "1" } : {}) },
+      const { client, probe, writes } = configureRunner(
+        { ...runnerEnv, ...(writeFlag ? {} : { COW_WORKER_WRITES: "0" }) },
         fetch,
       );
       if (client === undefined || probe === undefined) throw new Error("Missing runner fixture.");
@@ -972,7 +974,7 @@ describe("runner-backed read-only Workspaces", () => {
         },
         readOnlyWorkers: {
           workspace: () => new RunnerReadOnlyWorkspace({ client, probe, readHead }),
-          requireStart: (writes) => requireReadOnlyWorker(writes, writeFlag),
+          requireStart: (requestedWrites) => requireReadOnlyWorker(requestedWrites, writes),
         },
       });
       engines.push(engine);
@@ -991,7 +993,7 @@ describe("runner-backed read-only Workspaces", () => {
       expect(body).toContain(
         writeFlag
           ? "does not support cancelable session-owned preparation"
-          : "COW_WORKER_WRITES is not set to 1",
+          : "COW_WORKER_WRITES is set to 0 or empty",
       );
       expect(engine.board.getIssue(issue.id)).toMatchObject({ branch: null, delegateId: null });
       expect(engine.board.listSessions(issue.id)).toEqual([]);

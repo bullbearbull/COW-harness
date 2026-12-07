@@ -22,7 +22,7 @@ export type WriteRunnerStatus =
   | "runner_unavailable"
   | "ready";
 export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
-  disabled: "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+  disabled: "Worker writes are disabled (COW_WORKER_WRITES is set to 0 or empty).",
   not_configured: "Worker writes cannot start: no runner address is configured.",
   missing_runner_credential:
     "Worker writes cannot start: the existing full runner credential is not configured.",
@@ -40,7 +40,7 @@ export function configureWriteRunner(
   sourceAvailable: boolean,
   fetch?: typeof globalThis.fetch,
 ) {
-  const enabled = flag(env, "COW_WORKER_WRITES");
+  const enabled = flag(env, "COW_WORKER_WRITES", true);
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_TOKEN;
   const validCredential =
@@ -140,7 +140,7 @@ export function observeRunnerHealth(probe?: () => Promise<RunnerHealth>) {
 }
 
 export function configureRunner(env: Environment, fetch?: typeof globalThis.fetch) {
-  const writes = flag(env, "COW_WORKER_WRITES");
+  const writes = flag(env, "COW_WORKER_WRITES", true);
   const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
   const allowPlaintextRunnerTraffic = flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
   const baseUrl = env.COW_RUNNER_URL;
@@ -177,9 +177,10 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   return { client, probe: () => probeRunner(health), writes };
 }
 
-function flag(env: Environment, key: string): boolean {
+function flag(env: Environment, key: string, defaultValue = false): boolean {
   const value = env[key];
-  if (value === undefined || value === "" || value === "0") return false;
+  if (value === undefined) return defaultValue;
+  if (value === "" || value === "0") return false;
   if (value === "1") return true;
   throw new Error(`${key} must be 0 or 1.`);
 }
@@ -219,7 +220,7 @@ export function requireReadOnlyWorker(writes: boolean, enabled: boolean): void {
       "forbidden",
       enabled
         ? "Worker writes cannot start: the runner does not support cancelable session-owned preparation and verified process and archive finalization."
-        : "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+        : writeRunnerReason.disabled,
     );
   }
 }

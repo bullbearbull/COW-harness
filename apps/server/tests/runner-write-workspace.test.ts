@@ -35,7 +35,7 @@ const token = "fixture-runner-only-test-token";
 const repoName = "acme/app";
 const runnerEnv = { COW_RUNNER_URL: "http://127.0.0.1:8788", COW_RUNNER_TOKEN: token };
 
-it("keeps writes off by default and requires authenticated, advertised runner features", async () => {
+it("enables writes by default only with authenticated, advertised runner features", async () => {
   const calls: string[] = [];
   let advertised = false;
   let authorized = false;
@@ -53,11 +53,27 @@ it("keeps writes off by default and requires authenticated, advertised runner fe
     expect(init?.headers).toMatchObject({ authorization: `Bearer ${token}` });
     return authorized ? Response.json({ ready: true }) : Response.json({}, { status: 403 });
   };
-  const off = configureWriteRunner(runnerEnv, true, respond);
+  const off = configureWriteRunner({ ...runnerEnv, COW_WORKER_WRITES: "0" }, true, respond);
   expect(await off.check()).toBe("disabled");
   expect(() => off.requireStart(true)).toThrow(/disabled/);
   expect(calls).toEqual([]);
-  const on = configureWriteRunner({ ...runnerEnv, COW_WORKER_WRITES: "1" }, true, respond);
+  const missingAddress = configureWriteRunner({}, true, respond);
+  expect(await missingAddress.check()).toBe("not_configured");
+  expect(() => missingAddress.requireStart(true)).toThrow(/no runner address/);
+  const missingCredential = configureWriteRunner(
+    { COW_RUNNER_URL: runnerEnv.COW_RUNNER_URL },
+    true,
+    respond,
+  );
+  expect(await missingCredential.check()).toBe("missing_runner_credential");
+  expect(() => missingCredential.requireStart(true)).toThrow(/full runner credential/);
+  const missingSource = configureWriteRunner(runnerEnv, false, respond);
+  expect(await missingSource.check()).toBe("missing_checkout_source");
+  expect(() => missingSource.requireStart(true)).toThrow(/trusted checkout source/);
+  expect(calls).toEqual([]);
+  const on = configureWriteRunner(runnerEnv, true, respond);
+  expect(on.status()).toBe("checking");
+  expect(on.canStart()).toBe(false);
   expect(await on.check()).toBe("runner_capabilities_missing");
   expect(() => on.requireStart(true)).toThrow(/does not advertise/);
   advertised = true;

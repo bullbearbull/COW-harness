@@ -23,8 +23,8 @@ services:
       # Plaintext (bearer tokens and repository contents) is only for the isolated
       # Compose network with no published runner port. Set to 0 for an HTTPS runner.
       COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: ${COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC:-1}
-      # Override env_file so the API container never receives the full credential.
-      COW_RUNNER_TOKEN: ""
+      # Use the same full credential as the runner for writes and recovery.
+      COW_RUNNER_TOKEN: "${COW_RUNNER_TOKEN:?Set COW_RUNNER_TOKEN in deploy/.env}"
       COW_RUNNER_READ_TOKEN: "${COW_RUNNER_READ_TOKEN:-}"
     networks:
       - default

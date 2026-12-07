@@ -175,12 +175,12 @@ the runner create that subdirectory and its journal. A pre-existing root with
 no journal cannot establish process absence. The runner receives no provider credentials or repository
 tokens; the full and read-only runner tokens are its only secrets.
 
-The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read
-bearer token and request bodies (which can include repository contents) in
+The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends runner
+bearer tokens and request bodies (which can include repository contents) in
 plaintext over the isolated Compose network. Never let them cross an
 untrusted network. With explicit opt-in, plaintext is limited to loopback,
 single-label hosts, and private IP literals; use HTTPS for any other host.
-Only the runner gets the full credential in the default Compose deployment.
+Both services get the same full credential in the default Compose deployment.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
 Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides and defaults
@@ -188,8 +188,7 @@ the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
 `http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
 `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
 Outside Compose, plaintext defaults to off. Configure the runner URL and
-read token together to enable guarded reads. The default Compose server
-is not given the full runner token. A URL without a read
+read token together to enable guarded reads. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
 Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
 Keep both ports off public interfaces unless a corresponding access design
@@ -222,15 +221,16 @@ alive or the group cannot be verified. Guarded Git subprocesses are timed out
 so a stalled Git operation releases the issue queue. Keep the runner exclusive to the engine and trusted provisioner,
 and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
-The runner HTTP API does not clone, fetch, or push. The default server
-does not use the runner's full-token bundle routes.
+The runner HTTP API does not clone, fetch, or push. The server uses the
+runner's full-token bundle routes for verified writes and recovery.
 On server restart, the engine closes only sessions recorded as belonging to its
 ephemeral read runtime. Older or unverified reservations are left untouched.
-`COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
-An explicitly approved deployment can opt in by supplying the already
-configured full runner credential to the server, with a verified checkout
-source and a runner that supports cancelable preparation, exact session
-ownership, independent process verification, and bundle finalization.
+`COW_WORKER_WRITES` defaults to on when unset. An explicit `1` enables it,
+`0` or an empty value disables it, and other values are invalid. Starting a
+write Worker still requires the existing full runner credential (distinct
+from the read token), a verified checkout source, a persistent database,
+and a runner that supports cancelable preparation, exact session ownership,
+independent process verification, and bundle finalization.
 Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
 server's existing full runner credential needed for recovery and cleanup.
 Verified results are retained on the server without host publication.
@@ -251,6 +251,8 @@ before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
 
 ## Roll back an upgrade
+
+Starting with this release, Worker writes default to on; set `COW_WORKER_WRITES=0` to keep them off.
 
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.
