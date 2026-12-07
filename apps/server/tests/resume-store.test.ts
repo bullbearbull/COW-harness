@@ -66,7 +66,7 @@ describe("private resume journal", () => {
       const prior = sqlite.prepare("SELECT * FROM event").all();
       migrate(sqlite);
       migrate(sqlite);
-      expect(sqlite.pragma("user_version", { simple: true })).toBe(27);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
       expect(sqlite.prepare("SELECT * FROM event").all()).toEqual(prior);
       expect(count(sqlite, "project")).toBe(2);
       expect(count(sqlite, "resume_generation")).toBe(0);

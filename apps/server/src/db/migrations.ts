@@ -739,6 +739,22 @@ BEGIN SELECT RAISE(ABORT, 'invalid resume usage event'); END;
 CREATE TRIGGER IF NOT EXISTS resume_attempt_usage_immutable BEFORE UPDATE ON resume_attempt_usage
 BEGIN SELECT RAISE(ABORT, 'immutable resume attempt usage'); END;
 `,
+  `
+CREATE TABLE IF NOT EXISTS project_budget_stop (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES project(id),
+  cause_seq INTEGER NOT NULL REFERENCES event(seq),
+  mode TEXT NOT NULL CHECK (mode IN ('soft','hard')),
+  requested_at TEXT NOT NULL,
+  grace_until TEXT,
+  settings TEXT NOT NULL CHECK (json_valid(settings)),
+  evidence TEXT NOT NULL CHECK (json_valid(evidence)),
+  CHECK ((mode = 'soft') = (grace_until IS NOT NULL))
+);
+CREATE TRIGGER IF NOT EXISTS project_budget_stop_cause BEFORE INSERT ON project_budget_stop
+WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.cause_seq AND project_id = NEW.project_id
+  AND type = 'model.turn' AND trust = 'relay' AND actor_kind IN ('coordinator','orchestrator','worker'))
+BEGIN SELECT RAISE(ABORT, 'invalid project budget stop evidence'); END;
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

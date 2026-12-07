@@ -66,6 +66,7 @@ import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalizat
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import { PreservedRefs } from "./workers/preserved-refs.js";
+import { attachProjectBudgetMonitoring } from "./workers/project-budget.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
 import { attachRepeatedFailureMonitoring } from "./workers/repeated-failures.js";
 import {
@@ -436,6 +437,13 @@ export class Engine {
         messages: this.messages,
         systemId: this.system.id,
       });
+      const detachProjectBudget = attachProjectBudgetMonitoring(
+        this.board,
+        this.database,
+        this.log,
+        this.clock,
+      );
+      startupCleanup.push(detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({
         board: this.board,
         log: this.log,
@@ -494,6 +502,7 @@ export class Engine {
         detachWorkerReady?.();
         detachDispatch();
         detachBudgetMonitoring();
+        detachProjectBudget();
         detachFailureMonitoring();
         detachStaleWorkers();
         routerHooks.dispatch();

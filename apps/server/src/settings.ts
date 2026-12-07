@@ -7,6 +7,7 @@ import {
 import { MergeMethod, RoleSpec } from "@cow-harness/protocol";
 import { z } from "zod";
 import type { ActorRow, ProjectRow } from "./board.js";
+import { budgetCycle } from "./workers/budget-cron.js";
 
 // Service settings that supply internal credentials, never model-provider keys.
 const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
@@ -23,6 +24,33 @@ export function isReservedServerSecretEnv(name: string): boolean {
 }
 
 const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
+
+const BudgetPercent = z.number().positive().max(100);
+
+/** Optional private project-wide policy, separate from role budgets. */
+export const ProjectBudget = z
+  .strictObject({
+    unit: z.enum(["tokens", "usd"]),
+    allowance: z.number().positive().max(1e15),
+    resetCron: z.string().min(1).max(128),
+    alertPercents: z.array(BudgetPercent).max(100).default([]),
+    maxPercent: BudgetPercent.default(98),
+    mode: z.enum(["soft", "hard"]).default("soft"),
+  })
+  .superRefine((config, ctx) => {
+    if (config.alertPercents.some((alert) => alert >= config.maxPercent))
+      ctx.addIssue({
+        code: "custom",
+        path: ["maxPercent"],
+        message: "Must exceed every alert threshold.",
+      });
+    try {
+      budgetCycle(config.resetCron, Date.UTC(2026, 0, 1));
+    } catch {
+      ctx.addIssue({ code: "custom", path: ["resetCron"], message: "Invalid UTC reset schedule." });
+    }
+  });
+export type ProjectBudget = z.infer<typeof ProjectBudget>;
 
 /** 05 §1 `project.settings`: the parts the engine core reads. Other keys are kept as they are. */
 export const ProjectSettings = z.looseObject({
