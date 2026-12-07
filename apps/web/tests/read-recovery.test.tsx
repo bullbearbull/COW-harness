@@ -1,0 +1,231 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { BoardClient, type ReadRecoveryChoice, type ReadRecoveryTicket } from "../src/api/board";
+import { BoardView } from "../src/components/BoardView";
+import { ReadRecoveryInbox } from "../src/components/ReadRecoveryInbox";
+
+const baseUrl = "";
+const projectId = "work/project";
+const token = "fixture-owner";
+const recoveryPath = "/api/projects/work%2Fproject/read-recovery";
+const privateError = "Untrusted backend error detail";
+const empty = () => Response.json({ batches: [] });
+const reject = (status: number) => Response.json({ error: { message: privateError } }, { status });
+
+const ticket = (values: Partial<ReadRecoveryTicket> = {}): ReadRecoveryTicket => ({
+  sessionId: "ses_first",
+  generation: 2,
+  checkpoint: 3,
+  roleId: "explore",
+  issueId: "iss_first",
+  threadId: "thr_first",
+  expiresAt: Date.now() + 60_000,
+  stopConfirmed: true,
+  status: "awaiting_approval",
+  choice: null,
+  chosenAt: null,
+  ...values,
+});
+
+function server(tickets: ReadRecoveryTicket[] = [ticket()]) {
+  let current = tickets;
+  const posted: unknown[] = [];
+  const createdAt = Date.now();
+  const get = vi.fn(() =>
+    Response.json({
+      batches: current.length === 0 ? [] : [{ id: "notice-id", createdAt, tickets: current }],
+    }),
+  );
+  const post = vi.fn((body: ReadRecoveryTicket) => {
+    const chosenAt = Date.now();
+    current = current.map((row) =>
+      row.sessionId === body.sessionId
+        ? {
+            ...row,
+            choice: body.choice,
+            chosenAt,
+            status: body.choice === "continue" ? "approved_waiting" : "declined",
+          }
+        : row,
+    );
+    return Response.json({
+      sessionId: body.sessionId,
+      generation: body.generation,
+      checkpoint: body.checkpoint,
+      choice: body.choice,
+      chosenAt,
+    });
+  });
+  const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+    const path = new URL(String(url), window.location.origin).pathname;
+    if (path === recoveryPath && init?.method === "GET") {
+      expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${token}`);
+      expect(init.cache).toBe("no-store");
+      return get();
+    }
+    if (path === `${recoveryPath}/choice` && init?.method === "POST") {
+      expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${token}`);
+      const body = JSON.parse(String(init.body));
+      posted.push(body);
+      return post(body);
+    }
+    if (path === "/api/projects/work%2Fproject/inbox") {
+      return Response.json({ items: [], nextCursor: null });
+    }
+    if (path === "/api/projects/work%2Fproject/teams") {
+      return Response.json({ teams: [], nextCursor: null });
+    }
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  return { api: new BoardClient({ baseUrl, projectId, token }, fetchImpl), get, post, posted };
+}
+
+function openInbox(api: BoardClient) {
+  const onThread = vi.fn();
+  render(<BoardView api={api} revisionFor={() => 0} setupReady onThread={onThread} />);
+  fireEvent.click(screen.getByRole("button", { name: "Inbox" }));
+  return onThread;
+}
+
+async function openCard() {
+  const toggle = await screen.findByRole("button", { name: /Restart read recovery/ });
+  fireEvent.click(toggle);
+  return toggle;
+}
+
+const row = (id: string) => within(screen.getByRole("listitem", { name: `Read session ${id}` }));
+const disabled = (element: HTMLElement) => (element as HTMLButtonElement).disabled;
+afterEach(cleanup);
+
+it("adds a collapsed card to the existing Inbox, reloads on open and keeps navigation", async () => {
+  const f = server([ticket({ stopConfirmed: false })]);
+  const onThread = openInbox(f.api);
+  const toggle = await screen.findByRole("button", { name: /Restart read recovery/ });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByText("Session: ses_first")).toBeNull();
+  expect(screen.getByText("No inbox items.")).toBeTruthy();
+  await openCard();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  await waitFor(() => expect(f.get).toHaveBeenCalledTimes(2));
+  expect(row("ses_first").getByText("Role: explore")).toBeTruthy();
+  expect(row("ses_first").getByText("Runner stop not confirmed")).toBeTruthy();
+  expect(screen.getByText("Resend cost: unknown")).toBeTruthy();
+  expect(disabled(row("ses_first").getByRole("button", { name: "Continue" }))).toBe(true);
+  await waitFor(() =>
+    expect(disabled(row("ses_first").getByRole("button", { name: "Do not send" }))).toBe(false),
+  );
+  expect(row("ses_first").getByRole("button", { name: "Open issue: iss_first" })).toBeTruthy();
+  fireEvent.click(row("ses_first").getByRole("button", { name: "Open thread: thr_first" }));
+  expect(onThread).toHaveBeenCalledExactlyOnceWith("thr_first");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByText("Session: ses_first")).toBeNull();
+});
+
+it.each([
+  ["Continue", "continue", "Approved · Not sent"],
+  ["Do not send", "do_not_send", "Declined"],
+] as const)(
+  "records %s with exact fields, reloads, and shows the receipt",
+  async (label, choice, status) => {
+    const f = server([ticket({ stopConfirmed: choice === "continue" })]);
+    openInbox(f.api);
+    await openCard();
+    await waitFor(() =>
+      expect(disabled(row("ses_first").getByRole("button", { name: label }))).toBe(false),
+    );
+    fireEvent.click(row("ses_first").getByRole("button", { name: label }));
+    await waitFor(() => expect(f.get).toHaveBeenCalledTimes(3));
+    expect(f.posted).toEqual([{ sessionId: "ses_first", generation: 2, checkpoint: 3, choice }]);
+    expect(await screen.findByText(`Status: ${status}`)).toBeTruthy();
+    expect(row("ses_first").getByText(/Project owner \(name unavailable\)/)).toBeTruthy();
+    expect(row("ses_first").getAllByRole("time")).toHaveLength(2);
+    for (const name of ["Continue", "Do not send"]) {
+      expect(disabled(row("ses_first").getByRole("button", { name }))).toBe(true);
+    }
+  },
+);
+
+it("shows expired, superseded and already chosen tickets without permitting changes", async () => {
+  const f = server([
+    ticket({ sessionId: "ses_expired", expiresAt: Date.now() - 1 }),
+    ticket({ sessionId: "ses_old", status: "superseded" }),
+    ticket({
+      sessionId: "ses_chosen",
+      status: "declined",
+      choice: "do_not_send",
+      chosenAt: Date.now(),
+    }),
+  ]);
+  openInbox(f.api);
+  await openCard();
+  expect(row("ses_expired").getByText("Status: Expired")).toBeTruthy();
+  expect(row("ses_old").getByText("Status: Superseded")).toBeTruthy();
+  expect(row("ses_chosen").getByText("Status: Declined")).toBeTruthy();
+  await waitFor(() => expect(f.get).toHaveBeenCalledTimes(2));
+  for (const id of ["ses_expired", "ses_old", "ses_chosen"]) {
+    for (const name of ["Continue", "Do not send"]) {
+      expect(disabled(row(id).getByRole("button", { name }))).toBe(true);
+    }
+  }
+  expect(f.posted).toEqual([]);
+});
+
+it("shows a generic 403 read error without hiding the existing Inbox", async () => {
+  const f = server();
+  f.get.mockImplementation(() => reject(403));
+  openInbox(f.api);
+  expect(await screen.findByText("Could not load read recovery notices.")).toBeTruthy();
+  expect(screen.getByText("No inbox items.")).toBeTruthy();
+  expect(screen.queryByText(privateError)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Restart read recovery/ })).toBeNull();
+});
+
+it.each([403, 409])(
+  "shows a generic %s choice error, rereads and does not resend",
+  async (status) => {
+    const f = server();
+    f.post.mockImplementation((body) => {
+      expect(body.choice).toBe("continue" satisfies ReadRecoveryChoice);
+      return reject(status);
+    });
+    openInbox(f.api);
+    await openCard();
+    await waitFor(() =>
+      expect(disabled(row("ses_first").getByRole("button", { name: "Continue" }))).toBe(false),
+    );
+    fireEvent.click(row("ses_first").getByRole("button", { name: "Continue" }));
+    expect(await screen.findByText("Could not record the read recovery choice.")).toBeTruthy();
+    await waitFor(() => expect(f.get).toHaveBeenCalledTimes(3));
+    expect(f.post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(privateError)).toBeNull();
+  },
+);
+
+it("has no card for empty batches and follows the existing board revision", async () => {
+  const f = server([]);
+  const props = { api: f.api, onIssue: vi.fn(), onThread: vi.fn() };
+  const { rerender } = render(<ReadRecoveryInbox {...props} revision={0} />);
+  await waitFor(() => expect(f.get).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole("region", { name: "Read recovery notices" })).toBeNull();
+  rerender(<ReadRecoveryInbox {...props} revision={1} />);
+  await waitFor(() => expect(f.get).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("button", { name: /Restart read recovery/ })).toBeNull();
+});
+
+it("does not expose a prior connection's recovery card while the new owner read is pending", async () => {
+  const f = server();
+  const props = { onIssue: vi.fn(), onThread: vi.fn(), revision: 0 };
+  const { rerender } = render(<ReadRecoveryInbox {...props} api={f.api} />);
+  await openCard();
+  expect(screen.getByText("Session: ses_first")).toBeTruthy();
+  let release = (_: Response) => {};
+  const result = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const next = new BoardClient({ baseUrl, projectId: "another", token }, () => result);
+  rerender(<ReadRecoveryInbox {...props} api={next} />);
+  expect(screen.queryByText("Session: ses_first")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Restart read recovery/ })).toBeNull();
+  await act(async () => release(empty()));
+});

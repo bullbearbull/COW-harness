@@ -142,6 +142,39 @@ export type InboxEntry = {
   | { kind: "blocked_session"; reason: string }
 );
 
+export type ReadRecoveryChoice = "continue" | "do_not_send";
+
+interface ReadRecoveryKey {
+  sessionId: string;
+  generation: number;
+  checkpoint: number;
+}
+
+export interface ReadRecoveryTicket extends ReadRecoveryKey {
+  roleId: string;
+  issueId: string;
+  threadId: string | null;
+  expiresAt: number;
+  stopConfirmed: boolean;
+  status: "awaiting_approval" | "expired" | "superseded" | "approved_waiting" | "declined";
+  choice: ReadRecoveryChoice | null;
+  chosenAt: number | null;
+}
+
+export interface ReadRecoveryBatch {
+  id: string;
+  createdAt: number;
+  tickets: ReadRecoveryTicket[];
+}
+
+export interface ReadRecoverySelection extends ReadRecoveryKey {
+  choice: ReadRecoveryChoice;
+}
+
+export interface ReadRecoveryReceipt extends ReadRecoverySelection {
+  chosenAt: number;
+}
+
 export interface BoardMention {
   id: string;
   issueId: string;
@@ -424,6 +457,30 @@ export class BoardClient extends ApiClient {
     return this.request<{ checkedAt: string | null }>(
       `${projectPath(this.connection)}/issues/${encodeURIComponent(id)}/links/refresh`,
       undefined,
+      signal,
+      "POST",
+    );
+  }
+
+  async listReadRecovery(signal?: AbortSignal): Promise<ReadRecoveryBatch[]> {
+    const { batches } = await this.request<{ batches: ReadRecoveryBatch[] }>(
+      `${projectPath(this.connection)}/read-recovery`,
+      undefined,
+      signal,
+      "GET",
+      undefined,
+      "no-store",
+    );
+    return batches;
+  }
+
+  chooseReadRecovery(
+    { sessionId, generation, checkpoint, choice }: ReadRecoverySelection,
+    signal?: AbortSignal,
+  ): Promise<ReadRecoveryReceipt> {
+    return this.request(
+      `${projectPath(this.connection)}/read-recovery/choice`,
+      { sessionId, generation, checkpoint, choice },
       signal,
       "POST",
     );
