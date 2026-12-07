@@ -38,6 +38,7 @@ import {
   REDACTED_RESULT_NOTICE,
   REDACTED_RESULT_REASON,
   UNKNOWN_RESULT_HOLD_NOTICE,
+  UNKNOWN_RESULT_HOLD_REASON,
 } from "./result-protection.js";
 import { isPreparationOwner } from "./workspace.js";
 
@@ -265,7 +266,7 @@ export class WorkerFinalizer {
       finish?.retainOnly === true && finish.proposal?.holdReason === REDACTED_RESULT_REASON;
     const preservationBlocked =
       Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined;
-    const unknownHold =
+    const newUnknownHold =
       finish === null &&
       started !== undefined &&
       prepare?.phase === "session.prepared" &&
@@ -276,12 +277,17 @@ export class WorkerFinalizer {
       session.state !== "canceled" &&
       session.state !== "complete" &&
       session.state !== "error";
+    const unknownHold =
+      newUnknownHold ||
+      (finish?.retainOnly === true &&
+        finish.outcome === "error" &&
+        finish.proposal?.holdReason === UNKNOWN_RESULT_HOLD_REASON);
     const notice = redacted
       ? REDACTED_RESULT_NOTICE
-      : preservationBlocked
-        ? PRESERVATION_BLOCKED_NOTICE
-        : unknownHold
-          ? UNKNOWN_RESULT_HOLD_NOTICE
+      : unknownHold
+        ? UNKNOWN_RESULT_HOLD_NOTICE
+        : preservationBlocked
+          ? PRESERVATION_BLOCKED_NOTICE
           : undefined;
     signal.throwIfAborted();
     const readNotice = () =>
@@ -291,7 +297,11 @@ export class WorkerFinalizer {
           ? this.#tryRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false)
           : undefined;
     let noticeEvidence = readNotice();
-    if (preservationBlocked) return;
+    if (preservationBlocked) {
+      if (notice !== PRESERVATION_BLOCKED_NOTICE)
+        this.#tryRecoveryNotice(session.id, PRESERVATION_BLOCKED_NOTICE);
+      return;
+    }
     let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
       const { workspace } = this.#deps;
@@ -390,6 +400,18 @@ export class WorkerFinalizer {
         : undefined) ??
       (session.state === "complete" ? "done" : session.state === "canceled" ? "canceled" : "error");
     try {
+      if (newUnknownHold) {
+        // Commit the classification with the first finish, separately from
+        // advisory activity writes. Neither a failed notice nor failed cleanup
+        // should turn this interruption into a generic error on restart.
+        log.transaction(() => {
+          if (board.getFinish(session.id) !== undefined) return;
+          board.beginFinish(session.id, "error", started?.refs ?? [], true);
+          board.updateFinish(session.id, {
+            proposal: { holdReason: UNKNOWN_RESULT_HOLD_REASON },
+          });
+        });
+      }
       if (confirmedAbsent) {
         this.#eventForSession(session, "session.prepare_discarded", { outcome, recovered: true });
       }
@@ -703,7 +725,11 @@ export class WorkerFinalizer {
       // An internal policy marker can coexist with an existing proposal, but
       // does not by itself provide any checked candidate or publication evidence.
       let proposal = start.proposal;
-      if (start.retainOnly && proposal?.holdReason === REDACTED_RESULT_REASON) {
+      if (
+        start.retainOnly &&
+        (proposal?.holdReason === REDACTED_RESULT_REASON ||
+          proposal?.holdReason === UNKNOWN_RESULT_HOLD_REASON)
+      ) {
         const { holdReason: _holdReason, ...original } = proposal;
         proposal = Object.keys(original).length === 0 ? null : original;
       }

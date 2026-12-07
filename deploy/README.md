@@ -389,7 +389,8 @@ or newer against the actual stopped SQLite database:
 node scripts/check-server-redaction-rollback.mjs /path/to/stopped/cow.db
 ```
 
-A pending redaction hold or an unreadable check blocks rollback. Reconcile it
+A pending redaction hold, a pending unknown interruption hold, or an unreadable
+check blocks rollback. Reconcile it
 using the upgraded server and repeat the stopped check, or use the matching
 pre-upgrade database and image. A successful check does not replace the other
 rollback checks below.

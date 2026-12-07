@@ -820,6 +820,87 @@ describe("Worker finalization", () => {
     expect(errors).toEqual([expect.objectContaining({ body: UNKNOWN_RESULT_HOLD_NOTICE })]);
   });
 
+  it("retries an unknown interruption notice after cleanup failed and the server restarted", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-unknown-"));
+    scratch.push(dir);
+    const databasePath = path.join(dir, "notice.sqlite");
+    const f = await fixture(undefined, undefined, databasePath);
+    const session = f.engine.board.getSession(f.session);
+    if (session === undefined) throw new Error("Missing test session.");
+    f.engine.board.setSessionState(f.session, "active", {
+      ...boardMeta(f),
+      projectId: f.projectId,
+    });
+    for (const type of ["session.started", "session.prepared"] as const) {
+      f.engine.log.append({
+        actor: { kind: "worker", id: session.workerId },
+        trust: "relay",
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        type,
+        payload: { sessionId: f.session, issueId: f.issueId },
+      });
+    }
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(f.engine.board, "addActivity").mockImplementationOnce(() => {
+      throw new Error("Fixture notice write failure.");
+    });
+    vi.spyOn(f.workspace, "stopAll").mockRejectedValueOnce(new Error("Fixture stop failure."));
+    try {
+      await f.finalizer.recover();
+      expect(f.engine.board.getFinish(f.session)).toMatchObject({
+        outcome: "error",
+        retainOnly: true,
+        proposal: { holdReason: "interrupted_result_unknown" },
+      });
+      expect(f.engine.board.getSession(f.session)).toMatchObject({
+        state: "active",
+        finalizedAt: null,
+      });
+      expect(
+        f.engine.board.pageActivities(f.session, { includeEphemeral: false, limit: 100 }).rows,
+      ).not.toContainEqual(expect.objectContaining({ body: UNKNOWN_RESULT_HOLD_NOTICE }));
+    } finally {
+      await f.engine.close();
+    }
+    const quiet = scriptedModel([]).model;
+    const reopened = new Engine({
+      databasePath,
+      clock: f.clock,
+      repo: f.repo,
+      workers: new FakeWorkers(),
+      models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    try {
+      const recovery = new WorkerFinalizer({
+        board: reopened.board,
+        log: reopened.log,
+        ids: reopened.ids,
+        systemActorId: reopened.system.id,
+        repo: f.repo,
+        workspace: f.workspace,
+        git: f.git,
+      });
+      await recovery.recover();
+      await recovery.recover();
+      const notices = reopened.log
+        .list({ sessionId: f.session, types: ["activity.created"] })
+        .filter(({ line }) => line.payload.type === "error");
+      expect(notices.map(({ line }) => line.payload.body)).toEqual([UNKNOWN_RESULT_HOLD_NOTICE]);
+      expect(
+        reopened.log.list({ sessionId: f.session, types: ["session.worker_failed"] }),
+      ).toMatchObject([{ line: { causedBy: notices[0]?.line.id } }]);
+      expect(reopened.board.getSession(f.session)).toMatchObject({
+        state: "error",
+        finalizedAt: expect.any(String),
+      });
+      expect(f.git.pushes).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  });
+
   it.each(["canceled", "error", "active"] as const)(
     "persists exactly one redaction notice for state %s when recovery cleanup fails",
     async (state) => {
@@ -3843,6 +3924,59 @@ it.each([false, true])(
   },
 );
 
+it("records both notices when recovery opens a durable redacted preservation plan", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-plan-"));
+  scratch.push(dir);
+  const databasePath = path.join(dir, "plan.sqlite");
+  const f = await fixture(undefined, undefined, databasePath);
+  const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
+  try {
+    f.engine.board.beginFinish(f.session, "error", [], true);
+    f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+    await expect(f.finalizer.finalize(f.session, "error")).rejects.toBeInstanceOf(
+      PreservationLimit,
+    );
+    expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
+      preservationBlockedHead: CLEAN,
+    });
+  } finally {
+    await f.engine.close();
+  }
+  const quiet = scriptedModel([]).model;
+  const reopened = new Engine({
+    databasePath,
+    clock: f.clock,
+    repo: f.repo,
+    workers: new FakeWorkers(),
+    models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+    defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+  });
+  try {
+    const recovery = new WorkerFinalizer({
+      board: reopened.board,
+      log: reopened.log,
+      ids: reopened.ids,
+      systemActorId: reopened.system.id,
+      repo: f.repo,
+      workspace: f.workspace,
+      git: f.git,
+    });
+    await recovery.recover();
+    await recovery.recover();
+    expect(
+      reopened.board
+        .pageActivities(f.session, { includeEphemeral: false, limit: 100 })
+        .rows.flatMap((row) => (row.type === "error" ? [row.body] : []))
+        .sort(),
+    ).toEqual([REDACTED_RESULT_NOTICE, PRESERVATION_BLOCKED_NOTICE].sort());
+    expect(reopened.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(bundle).toHaveBeenCalledOnce();
+    expect(f.git.pushes).toEqual([]);
+  } finally {
+    await reopened.close();
+  }
+});
+
 it.each([false, true])(
   "records a newly discovered recovery preservation limit immediately (redacted: %s)",
   async (redacted) => {
@@ -3901,8 +4035,11 @@ it("continues same-issue recovery after an advisory write fails and retries on t
   });
   vi.spyOn(f.workspace, "stopAll").mockRejectedValueOnce(new Error("Fixture stop failure."));
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  const write = vi.spyOn(f.engine.board, "addActivity").mockImplementationOnce(() => {
-    throw new Error("Fixture notice write failure.");
+  const add = f.engine.board.addActivity.bind(f.engine.board);
+  const write = vi.spyOn(f.engine.board, "addActivity").mockImplementation((...args) => {
+    if (args[0].sessionId === first.id && args[0].type === "error")
+      throw new Error("Fixture notice write failure.");
+    return add(...args);
   });
   expect(first.id < second.id).toBe(true);
   await f.finalizer.recover();
@@ -3916,6 +4053,10 @@ it("continues same-issue recovery after an advisory write fails and retries on t
     finalizedAt: expect.any(String),
     state: "error",
   });
+  await f.finalizer.recover();
+  expect(warn.mock.calls.length).toBeGreaterThan(1);
+  expect(f.engine.board.getSession(first.id)?.state).not.toBe("error");
+  write.mockRestore();
   await f.finalizer.recover();
   await f.finalizer.recover();
   expect(

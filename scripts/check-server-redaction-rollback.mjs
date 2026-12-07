@@ -5,10 +5,10 @@ function check(file) {
   try {
     return db
       .prepare(
-        `SELECT 1 FROM worker_finish AS f
+        `SELECT json_extract(f.proposal, '$.holdReason') AS reason FROM worker_finish AS f
          LEFT JOIN agent_session AS s ON s.id = f.session_id
          WHERE f.retain_only = 1
-           AND json_extract(f.proposal, '$.holdReason') = 'result_redacted'
+           AND json_extract(f.proposal, '$.holdReason') IN ('result_redacted', 'interrupted_result_unknown')
            AND (
              s.finalized_at IS NULL
              OR s.state IN ('active', 'pending', 'awaitingInput', 'stale')
@@ -28,14 +28,18 @@ if (file === undefined || file.length === 0 || file === ":memory:" || process.ar
   process.exitCode = 1;
 } else {
   try {
-    if (check(file) !== undefined) {
+    const hold = check(file);
+    if (hold !== undefined) {
       console.error(
-        "Rollback blocked: a Worker redaction hold is pending. Reconcile with the upgraded server or restore a matching pre-upgrade database and image.",
+        (hold.reason === "result_redacted"
+          ? "Rollback blocked: a Worker redaction hold is pending."
+          : "Rollback blocked: a Worker unknown interruption hold is pending.") +
+          " Reconcile with the upgraded server or restore a matching pre-upgrade database and image.",
       );
       process.exitCode = 1;
     } else {
       console.log(
-        "No pending Worker redaction holds found. Complete the remaining rollback checks.",
+        "No pending Worker redaction or unknown interruption holds found. Complete the remaining rollback checks.",
       );
     }
   } catch {
