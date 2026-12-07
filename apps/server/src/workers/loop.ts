@@ -201,6 +201,7 @@ interface Runtime {
   running?: Promise<void>;
   finishing?: Promise<void>;
   abandonedPreparation?: Preparation;
+  readPreparationDiscarded?: true;
   preparationStarted: boolean;
   controller?: AbortController;
   stopFirstActivityWatch?: () => void;
@@ -748,23 +749,20 @@ export class BuiltinWorkers implements WorkerGateway {
     const ownedDiscard = (signal: AbortSignal) =>
       this.#withCleanupOwner(session, signal, discard, true);
     const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
+    const cleanupMs = this.#deps.limits?.prepareCleanupMs ?? CLEANUP_MS;
     let postSettlement: Promise<void> | undefined;
     try {
-      await withCleanupDeadline(
-        this.#deps.limits?.prepareCleanupMs ?? CLEANUP_MS,
-        timeout,
-        async (signal) => {
-          if (!preparation.settled()) {
-            await abortable(ownedDiscard(signal), signal);
-            await abortable(preparation.done, signal);
-          }
-          signal.throwIfAborted();
-          await abortable(
-            this.#withCleanupOwner(session, signal, () => (postSettlement = discard()), true),
-            signal,
-          );
-        },
-      );
+      await withCleanupDeadline(cleanupMs, timeout, async (signal) => {
+        if (!preparation.settled()) {
+          await abortable(ownedDiscard(signal), signal);
+          await abortable(preparation.done, signal);
+        }
+        signal.throwIfAborted();
+        await abortable(
+          this.#withCleanupOwner(session, signal, () => (postSettlement = discard()), true),
+          signal,
+        );
+      });
     } catch (error) {
       if (error instanceof ReadOwnershipLost) throw error;
       // A late discard can confirm cleanup only after the old preparation has
@@ -773,10 +771,11 @@ export class BuiltinWorkers implements WorkerGateway {
       // record the exact call's eventual success without blocking the Worker.
       const confirmation =
         postSettlement ??
-        preparation.done.then(() => {
-          session.owner?.assert(true);
-          return discard();
-        });
+        preparation.done.then(() =>
+          session.owner === undefined
+            ? discard()
+            : withCleanupDeadline(cleanupMs, timeout, ownedDiscard),
+        );
       void confirmation
         .then(async () => {
           session.latePreparationDiscarded = outcome;
@@ -1553,8 +1552,12 @@ export class BuiltinWorkers implements WorkerGateway {
       // The runner is the only authority on whether processes stopped. Never
       // advance a failed stop into branch finalization or release.
       if (abandoned !== undefined) {
-        await this.#discardPreparation(session, abandoned, outcome.kind);
-        this.#event(session, "session.prepare_discarded", { outcome: outcome.kind });
+        if (!session.readPreparationDiscarded) {
+          await this.#discardPreparation(session, abandoned, outcome.kind);
+          if (session.owner !== undefined) session.readPreparationDiscarded = true;
+        }
+        if (session.owner === undefined)
+          this.#event(session, "session.prepare_discarded", { outcome: outcome.kind });
       } else if (!preparationNotStarted) {
         await this.#stopWorkspace(session);
       }
@@ -1570,6 +1573,13 @@ export class BuiltinWorkers implements WorkerGateway {
               `The engine could not verify that Worker ${subject} stopped.`,
             );
       finalizerFailure = cleanupError.error.message;
+    }
+    if (stopped && abandoned !== undefined && session.owner !== undefined) {
+      // A failed audit read is not evidence that discard failed. Retain the
+      // confirmed result so retrying terminal work cannot re-call the adapter.
+      await this.#retryTerminalStorage(() =>
+        this.#event(session, "session.prepare_discarded", { outcome: outcome.kind }),
+      );
     }
     let finalized = false;
     let verified: undefined | FinishResult;

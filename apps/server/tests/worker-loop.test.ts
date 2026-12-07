@@ -3470,6 +3470,116 @@ describe("read Worker send journal", () => {
     },
   );
 
+  it.each(["transient", "lost", "deadline"] as const)(
+    "bounds a separate ownership read window for late preparation discard (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const prep = gate();
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, {
+        ...reader,
+        prepareCleanupMs: 15,
+        cleanupRetryMs: mode === "deadline" ? 30 : 1,
+      });
+      f.workspace.waitPreparation = prep.waiting;
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      let late = false;
+      const check = vi.fn();
+      beforeOwnershipRead((cleanup) => {
+        if (!late || cleanup !== true) return;
+        check();
+        if (mode === "lost") throw new ReadOwnershipLost();
+        if (mode === "deadline" || check.mock.calls.length === 1)
+          throw new Error("Fixture late ownership read failed.");
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.workspace.prepared).toHaveLength(1);
+      const cancel = expect(f.workers.cancel(f.row.id, "Stop fixture.")).rejects.toMatchObject({
+        error: { code: "timeout" },
+      });
+      await vi.advanceTimersByTimeAsync(15);
+      await cancel;
+      expect(f.state()).toBe("canceled");
+      expect(f.engine.database.sqlite.prepare("SELECT phase FROM read_worker_owner").get()).toEqual(
+        {
+          phase: "finished",
+        },
+      );
+      expect(discard).toHaveBeenCalledOnce();
+
+      late = true;
+      prep.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.workspace.preparedCheckout).toBe(true);
+      expect(discard).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(15);
+      if (mode === "transient") {
+        expect(discard).toHaveBeenCalledTimes(2);
+        expect(f.workspace.preparedCheckout).toBe(false);
+        expect(f.matching("session.prepare_discarded").map(({ payload }) => payload)).toEqual([
+          expect.objectContaining({ sessionId: f.row.id, outcome: "canceled", late: true }),
+        ]);
+      } else {
+        expect(check).toHaveBeenCalledOnce();
+        expect(discard).toHaveBeenCalledOnce();
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+      }
+      expect(model.doGenerateCalls).toHaveLength(0);
+    },
+  );
+
+  it.each(["transient", "exhausted", "lost"] as const)(
+    "keeps confirmed discard while recording its audit separately (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const f = fixture(scriptedModel([]).model, { ...reader, terminalRetryMs: 1 });
+      f.workspace.prepareError = new Error("Original fixture preparation error.");
+      let fail = false;
+      let remaining = mode === "exhausted" ? 3 : 1;
+      const injected = new Error("Fixture discard audit ownership read failed.");
+      const base = f.workspace.discardPreparation.bind(f.workspace);
+      const discard = vi.spyOn(f.workspace, "discardPreparation").mockImplementation(async () => {
+        await base();
+        fail = true;
+      });
+      beforeOwnershipRead((cleanup) => {
+        if (!fail || cleanup !== true || remaining === 0) return;
+        remaining--;
+        if (mode === "lost") throw new ReadOwnershipLost();
+        throw injected;
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(discard).toHaveBeenCalledOnce();
+      expect(remaining).toBe(mode === "exhausted" ? 2 : 0);
+      expect(f.matching("session.prepare_discarded")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(3);
+      if (mode === "lost") {
+        expect(f.matching(WORKER_FAILED)).toEqual([]);
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+      } else {
+        if (mode === "exhausted") {
+          expect(f.state()).toBe("pending");
+          await expect(
+            f.workers.cancel(f.row.id, "Do not replace the original outcome."),
+          ).rejects.toMatchObject({
+            error: { code: "conflict" },
+          });
+        }
+        expect(f.state()).toBe("error");
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+        expect(f.activities()).toContainEqual(
+          expect.objectContaining({ type: "error", body: "Original fixture preparation error." }),
+        );
+      }
+      expect(discard).toHaveBeenCalledOnce();
+      expect(f.matching("session.cleanup_failed")).toEqual([]);
+    },
+  );
+
   it("retries a transient ownership read while keeping the original terminal outcome", async () => {
     const original = ReadOwnership.prototype.claim;
     const failedOnce = gate();
