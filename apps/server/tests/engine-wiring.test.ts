@@ -821,141 +821,176 @@ describe("runner-backed read-only Workspaces", () => {
     }
   });
 
-  it("refuses a second Engine before recovering persisted ephemeral read runtimes", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "cow-wire-lease-recovery-"));
-    const databasePath = join(dir, "engine.sqlite");
-    const fixture = setup({ databasePath });
-    let first: Engine | undefined = fixture.engine;
-    let second: Engine | undefined;
-    try {
-      const meta = {
-        actor: { kind: "human" as const, id: fixture.ownerId },
-        trust: "principal" as const,
-        threadId: null,
-      };
-      const issue = first.board.createIssue(
-        { projectId: fixture.projectId, threadId: null, title: "Lease recovery fixture" },
-        meta,
-      );
-      const reader = first.addWorker(testRole("explore"));
-      const pending = first.board.createSession(
-        {
-          issueId: issue.id,
-          workerId: reader.id,
-          roleId: "explore",
-          model: "test-model",
-          effort: null,
-          trigger: "delegate",
-          directiveCommentId: null,
-          writes: false,
-          branch: null,
-          state: "pending",
-          runtime: "ephemeral_read",
-        },
-        meta,
-      );
-      first.log.append({
-        projectId: fixture.projectId,
-        threadId: null,
-        actor: { kind: "worker", id: reader.id },
-        trust: "relay",
-        type: "session.read_runtime_owned",
-        payload: { sessionId: pending.id, issueId: issue.id },
-      });
-      const key = { projectId: fixture.projectId, roleId: "explore", sessionId: pending.id };
-      const boot = new ReadOwnership(first.database.sqlite, "fixture-first-boot", Date.now);
-      const owner = boot.claim(key);
-      if (!owner) throw new Error("Missing fixture ownership.");
-      owner.checkpoint();
-      const stopRecoveredRead = vi.fn(async () => {});
-      const quiet = scriptedModel([]).model;
-      const model = scriptedModel([]).model;
-      const prepare = vi.fn(async () => ({ head: HEAD }));
-      const reopen = () =>
-        new Engine({
-          databasePath,
-          models: {
-            coordinator: { model: quiet },
-            orchestrator: { model: quiet },
-            "test-model": { model },
+  it.each(["ephemeral", "runner"] as const)(
+    "refuses a second Engine and approves only after %s read recovery",
+    async (mode) => {
+      const dir = await mkdtemp(join(tmpdir(), "cow-wire-lease-recovery-"));
+      const databasePath = join(dir, "engine.sqlite");
+      const fixture = setup({ databasePath });
+      let first: Engine | undefined = fixture.engine;
+      let second: Engine | undefined;
+      try {
+        const meta = {
+          actor: { kind: "human" as const, id: fixture.ownerId },
+          trust: "principal" as const,
+          threadId: null,
+        };
+        const issue = first.board.createIssue(
+          { projectId: fixture.projectId, threadId: null, title: "Lease recovery fixture" },
+          meta,
+        );
+        const reader = first.addWorker(testRole("explore"));
+        const pending = first.board.createSession(
+          {
+            issueId: issue.id,
+            workerId: reader.id,
+            roleId: "explore",
+            model: "test-model",
+            effort: null,
+            trigger: "delegate",
+            directiveCommentId: null,
+            writes: false,
+            branch: null,
+            state: "pending",
+            runtime: "ephemeral_read",
           },
-          defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
-          repo: fixture.repo,
-          recoverEphemeralReadRuntime: true,
-          readOnlyWorkers: {
-            workspace: () => ({
-              prepare,
-              call: async () => ({}),
-              discardPreparation: async () => {},
-              stopAll: async () => ({ stopped: 0 }),
-            }),
-            requireStart: (writes) => requireReadOnlyWorker(writes, false),
-          },
-          stopRecoveredRead,
+          meta,
+        );
+        first.log.append({
+          projectId: fixture.projectId,
+          threadId: null,
+          actor: { kind: "worker", id: reader.id },
+          trust: "relay",
+          type: "session.read_runtime_owned",
+          payload: { sessionId: pending.id, issueId: issue.id },
         });
-      const interrupted = { types: ["session.read_runtime_interrupted"] };
-      expect(() => {
-        second = reopen();
-      }).toThrow("already open by another COW Engine");
-      expect(first.board.getSession(pending.id)?.state).toBe("pending");
-      expect(first.log.list(interrupted)).toEqual([]);
-      expect(() => owner.assert()).not.toThrow();
+        const key = { projectId: fixture.projectId, roleId: "explore", sessionId: pending.id };
+        const boot = new ReadOwnership(first.database.sqlite, "fixture-first-boot", Date.now);
+        const owner = boot.claim(key);
+        if (!owner) throw new Error("Missing fixture ownership.");
+        owner.checkpoint();
+        const stopRecoveredRead = vi.fn(async () => {});
+        const quiet = scriptedModel([]).model;
+        const model = scriptedModel([]).model;
+        const prepare = vi.fn(async () => ({ head: HEAD }));
+        const reopen = () =>
+          new Engine({
+            databasePath,
+            models: {
+              coordinator: { model: quiet },
+              orchestrator: { model: quiet },
+              "test-model": { model },
+            },
+            defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+            repo: fixture.repo,
+            recoverEphemeralReadRuntime: mode === "ephemeral",
+            readOnlyWorkers: {
+              workspace: () => ({
+                prepare,
+                call: async () => ({}),
+                discardPreparation: async () => {},
+                stopAll: async () => ({ stopped: 0 }),
+              }),
+              requireStart: (writes) => requireReadOnlyWorker(writes, false),
+            },
+            stopRecoveredRead,
+          });
+        const interrupted = { types: ["session.read_runtime_interrupted"] };
+        expect(() => {
+          second = reopen();
+        }).toThrow("already open by another COW Engine");
+        expect(first.board.getSession(pending.id)?.state).toBe("pending");
+        expect(first.log.list(interrupted)).toEqual([]);
+        expect(() => owner.assert()).not.toThrow();
 
-      first.close();
-      first = undefined;
-      second = reopen();
-      expect(second.board.getSession(pending.id)?.state).toBe("error");
-      await second.idle();
-      expect(stopRecoveredRead).not.toHaveBeenCalled();
-      expect(() => owner.assert()).toThrow(ReadOwnershipLost);
-      const approval = second.database.sqlite
-        .prepare("SELECT boot_id, generation, phase, checkpoint, expires_at FROM read_worker_owner")
-        .get() as {
-        boot_id: string;
-        generation: number;
-        phase: string;
-        checkpoint: number;
-        expires_at: number;
-      };
-      expect(approval).toMatchObject({ generation: 2, phase: "awaiting_approval", checkpoint: 1 });
-      const ticket = { ...key, generation: approval.generation, checkpoint: approval.checkpoint };
-      const store = new ReadOwnership(
-        second.database.sqlite,
-        approval.boot_id,
-        () => approval.expires_at - 1,
-      );
-      const expired = new ReadOwnership(
-        second.database.sqlite,
-        approval.boot_id,
-        () => approval.expires_at,
-      );
-      expect(expired.approve(ticket)).toBe(false);
-      expect(store.approve({ ...ticket, projectId: "foreign" })).toBe(false);
-      expect(store.approve({ ...ticket, roleId: "worker" })).toBe(false);
-      expect(store.approve({ ...ticket, generation: 1 })).toBe(false);
-      expect(store.approve({ ...ticket, checkpoint: 0 })).toBe(false);
-      expect(store.approve(ticket)).toBe(true);
-      expect(second.database.sqlite.prepare("SELECT phase FROM read_worker_owner").get()).toEqual({
-        phase: "approved",
-      });
-      expect(store.approve(ticket)).toBe(false);
-      expect(store.claim(key)).toBeUndefined();
-      await second.idle();
-      expect(quiet.doGenerateCalls).toHaveLength(0);
-      expect(model.doGenerateCalls).toHaveLength(0);
-      expect(prepare).not.toHaveBeenCalled();
-      expect(
-        second.log.list({ types: ["session.read_runtime_lost", "session.read_stop_pending"] }),
-      ).toEqual([]);
-      expect(second.log.list(interrupted)).toMatchObject([
-        { line: { payload: { sessionId: pending.id, previousState: "pending" } } },
-      ]);
-    } finally {
-      second?.close();
-      first?.close();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
+        first.close();
+        first = undefined;
+        second = reopen();
+        await second.idle();
+        expect(second.board.getSession(pending.id)?.state).toBe("error");
+        if (mode === "runner")
+          expect(stopRecoveredRead).toHaveBeenCalledExactlyOnceWith(
+            pending.id,
+            issue.id,
+            expect.any(AbortSignal),
+          );
+        else expect(stopRecoveredRead).not.toHaveBeenCalled();
+        expect(() => owner.assert()).toThrow(ReadOwnershipLost);
+        const approval = second.database.sqlite
+          .prepare(
+            "SELECT boot_id, generation, phase, checkpoint, expires_at FROM read_worker_owner",
+          )
+          .get() as {
+          boot_id: string;
+          generation: number;
+          phase: string;
+          checkpoint: number;
+          expires_at: number;
+        };
+        expect(approval).toMatchObject({
+          generation: 2,
+          phase: "awaiting_approval",
+          checkpoint: 1,
+        });
+        const ticket = { ...key, generation: approval.generation, checkpoint: approval.checkpoint };
+        const store = new ReadOwnership(
+          second.database.sqlite,
+          approval.boot_id,
+          () => approval.expires_at - 1,
+        );
+        const expired = new ReadOwnership(
+          second.database.sqlite,
+          approval.boot_id,
+          () => approval.expires_at,
+        );
+        expect(expired.approve(ticket)).toBe(false);
+        expect(store.approve({ ...ticket, projectId: "foreign" })).toBe(false);
+        expect(store.approve({ ...ticket, roleId: "worker" })).toBe(false);
+        expect(store.approve({ ...ticket, generation: 1 })).toBe(false);
+        expect(store.approve({ ...ticket, checkpoint: 0 })).toBe(false);
+        expect(store.approve(ticket)).toBe(true);
+        expect(second.database.sqlite.prepare("SELECT phase FROM read_worker_owner").get()).toEqual(
+          {
+            phase: "approved",
+          },
+        );
+        expect(store.approve(ticket)).toBe(false);
+        expect(store.claim(key)).toBeUndefined();
+        await second.idle();
+        expect(quiet.doGenerateCalls).toHaveLength(0);
+        expect(model.doGenerateCalls).toHaveLength(0);
+        expect(prepare).not.toHaveBeenCalled();
+        const runnerOutcomes = second.log.list({
+          types: ["session.read_runtime_lost", "session.read_stop_pending"],
+        });
+        if (mode === "runner") {
+          expect(second.log.list(interrupted)).toEqual([]);
+          expect(runnerOutcomes).toMatchObject([
+            { line: { type: "session.read_stop_pending", payload: { sessionId: pending.id } } },
+            {
+              line: {
+                type: "session.read_runtime_lost",
+                payload: {
+                  sessionId: pending.id,
+                  previousState: "pending",
+                  confirmedBy: "runner_stop",
+                },
+              },
+            },
+          ]);
+        } else {
+          expect(runnerOutcomes).toEqual([]);
+          expect(second.log.list(interrupted)).toMatchObject([
+            { line: { payload: { sessionId: pending.id, previousState: "pending" } } },
+          ]);
+        }
+      } finally {
+        second?.close();
+        first?.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each(["error", "complete", "canceled"] as const)(
     "rejects a read approval for an unrelated terminal state (%s)",
