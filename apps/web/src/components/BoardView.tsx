@@ -5,6 +5,7 @@ import { useBoardPages } from "../api/board-read";
 import { BoardReadStatus, LoadMore } from "./BoardReadStatus";
 import { CreateBoardIssue } from "./CreateBoardIssue";
 import { IssueDetail } from "./IssueDetail";
+import { ReadRecoveryInbox } from "./ReadRecoveryInbox";
 import { compareStatuses, TeamStatusEditor } from "./TeamStatusEditor";
 
 interface BoardProps {
@@ -420,6 +421,12 @@ function Inbox({
   return (
     <section aria-label="Inbox">
       <h2>Inbox</h2>
+      <ReadRecoveryInbox
+        api={api}
+        revision={revisionFor("inbox")}
+        onIssue={(id) => onIssue(id, null)}
+        onThread={onThread}
+      />
       <BoardReadStatus read={inbox} label="inbox items" />
       {inbox.data?.rows.length === 0 && <p>No inbox items.</p>}
       <ul className="board-issues">
