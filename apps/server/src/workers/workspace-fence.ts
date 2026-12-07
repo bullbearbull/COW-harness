@@ -16,6 +16,14 @@ function guarded(signal: AbortSignal) {
 export function fenceWorkspace(workspace: WorkerWorkspace, signal: AbortSignal): WorkerWorkspace {
   const run = guarded(signal);
   return {
+    ...(workspace.preparationOwner === undefined
+      ? {}
+      : {
+          preparationOwner: () => {
+            signal.throwIfAborted();
+            return workspace.preparationOwner?.();
+          },
+        }),
     prepare: (...args) => run(() => workspace.prepare(...args)),
     discardPreparation: (...args) => run(() => workspace.discardPreparation(...args)),
     call: (...args) => run(() => workspace.call(...args)),

@@ -235,6 +235,37 @@ function fixture(model: Model, options: FixtureOptions = {}) {
   };
 }
 
+it("durably records the configured Runner fingerprint before starting write preparation", async () => {
+  const f = fixture(scriptedModel([{ text: DONE }]).model);
+  const fingerprint = "b".repeat(64);
+  Object.assign(f.workspace, { preparationOwner: () => fingerprint });
+  const original = f.workspace.prepare.bind(f.workspace);
+  const witnessed: unknown[] = [];
+  vi.spyOn(f.workspace, "prepare").mockImplementation(async (...args) => {
+    witnessed.push(...f.matching("session.preparing").map(({ payload }) => payload));
+    return original(...args);
+  });
+  await f.start();
+  await f.until("complete");
+  expect(witnessed).toEqual([
+    {
+      sessionId: f.row.id,
+      issueId: f.issue.id,
+      runnerOwnerFingerprint: fingerprint,
+    },
+  ]);
+});
+
+it("does not start bound write preparation if owner evidence cannot be recorded", async () => {
+  const f = fixture(scriptedModel([{ text: DONE }]).model);
+  Object.assign(f.workspace, { preparationOwner: () => undefined });
+  const prepare = vi.spyOn(f.workspace, "prepare");
+  await f.start();
+  await f.until("error");
+  expect(prepare).not.toHaveBeenCalled();
+  expect(f.matching("session.preparing")).toEqual([]);
+});
+
 function firstWorkerInput(model: Model): string {
   const user = model.doGenerateCalls[0]?.prompt.find(({ role }) => role === "user");
   if (user?.role !== "user") throw new Error("Missing first Worker input");

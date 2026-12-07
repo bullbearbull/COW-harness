@@ -479,7 +479,16 @@ export class BuiltinWorkers implements WorkerGateway {
       if (first) {
         if (row.writes)
           await this.#deps.finalizer?.pinPublication?.(row.id, request.resumeFrom, signal);
-        this.#event(session, "session.preparing", {});
+        const identifyOwner = this.#deps.workspace.preparationOwner;
+        const owner = row.writes ? identifyOwner?.call(this.#deps.workspace) : undefined;
+        if (row.writes && identifyOwner !== undefined && owner === undefined) {
+          throw new ToolFailure("conflict", "The Runner preparation owner could not be recorded.");
+        }
+        this.#event(
+          session,
+          "session.preparing",
+          owner === undefined ? {} : { runnerOwnerFingerprint: owner },
+        );
         session.preparationStarted = true;
         await this.#prepareWorkspace(
           session,

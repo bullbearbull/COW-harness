@@ -118,6 +118,19 @@ export function configureWriteRunner(
   const health = options && new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
   return {
     client,
+    preparationOwner: (log: EventLog): string | undefined => {
+      if (!options) return undefined;
+      const url = validatedRunnerUrl(
+        options.baseUrl,
+        options.allowPrivateNetwork,
+        options.allowPlaintextRunnerTraffic,
+      );
+      return log.workerMonitorDigest([
+        "runner-preparation-owner-v1",
+        url.origin + url.pathname.replace(/\/+$/u, ""),
+        options.token,
+      ]);
+    },
     status: () => state,
     canStart: () => state === "ready",
     requireStart: (writes: boolean) => {

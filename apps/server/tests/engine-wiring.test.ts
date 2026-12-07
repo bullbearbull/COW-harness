@@ -1074,6 +1074,27 @@ describe("runner-backed read-only Workspaces", () => {
   });
 });
 
+it("binds Runner preparation to the normalized endpoint and full credential", async () => {
+  const { engine } = setup();
+  try {
+    const digest = (env: typeof runnerEnv) =>
+      configureWriteRunner(env, true).preparationOwner(engine.log);
+    const configured = digest(runnerEnv);
+    expect(configured).toMatch(/^[0-9a-f]{64}$/u);
+    expect(digest({ ...runnerEnv, COW_RUNNER_URL: `${runnerEnv.COW_RUNNER_URL}/` })).toBe(
+      configured,
+    );
+    expect(digest({ ...runnerEnv, COW_RUNNER_URL: "https://separate-fixture.invalid" })).not.toBe(
+      configured,
+    );
+    expect(digest({ ...runnerEnv, COW_RUNNER_TOKEN: "separate-full-fixture-token" })).not.toBe(
+      configured,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
 it("requires the custom Compose override without disclosing the requested runner", () => {
   const candidate = "https://custom-fixture.invalid";
   expect(() =>

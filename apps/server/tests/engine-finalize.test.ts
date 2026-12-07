@@ -1049,6 +1049,46 @@ describe("Worker finalization", () => {
     expect(warn).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])(
+    "requires the original Runner configuration before reconciling bare absence (same=%s)",
+    async (same) => {
+      const f = await fixture();
+      const row = f.engine.board.getSession(f.session);
+      if (row === undefined) throw new Error("Missing fixture session.");
+      f.engine.board.beginFinish(f.session, "canceled");
+      const owner = "a".repeat(64);
+      f.engine.log.append({
+        type: "session.preparing",
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        actor: { kind: "worker", id: row.workerId },
+        trust: "relay",
+        payload: { sessionId: row.id, issueId: row.issueId, runnerOwnerFingerprint: owner },
+      });
+      const recover = vi.fn(async () => true);
+      Object.assign(f.workspace, {
+        preparationOwner: () => (same ? owner : "b".repeat(64)),
+        recoverInterruptedPreparation: recover,
+      });
+      await f.finalizer.recover();
+      const events = f.engine.log.list({ sessionId: row.id }).map(({ line }) => line);
+      if (same) {
+        expect(recover).toHaveBeenCalledExactlyOnceWith(f.session, {
+          recordGeneration: expect.any(Function),
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+        expect(events.filter((e) => e.type === "session.prepare_discarded")).toHaveLength(1);
+      } else {
+        expect(recover).not.toHaveBeenCalled();
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(events.some((e) => e.type === "session.prepare_discarded")).toBe(false);
+        expect(events.find((e) => e.type === "session.finalize_failed")?.payload.error).toBe(
+          "Worker preparation remains locked: restore its original Runner configuration.",
+        );
+      }
+    },
+  );
+
   it("journals a selected retirement generation before release, without falling back on missing status", async () => {
     const f = await fixture();
     const row = f.engine.board.getSession(f.session);

@@ -71,6 +71,7 @@ async function checked<T>(invoke: () => Promise<T>): Promise<T> {
 
 export class RunnerWriteWorkspace implements FinalizationWorkspace {
   readonly #attempts = new Map<string, Attempt>();
+  readonly preparationOwner?: () => string | undefined;
 
   constructor(
     private readonly deps: {
@@ -81,8 +82,11 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       git: Pick<EngineGit, "checkoutSeed" | "retained" | "seed">;
       source: Source;
       admit: () => boolean;
+      preparationOwner?: () => string | undefined;
     },
-  ) {}
+  ) {
+    if (deps.preparationOwner !== undefined) this.preparationOwner = deps.preparationOwner;
+  }
 
   #load(sessionId: string) {
     const { board } = this.deps;
@@ -419,7 +423,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       if (state.state === "pending") {
         generation = state.generation;
         recovery.recordGeneration(generation);
-      } else if (state.state !== "absent") {
+      } else if (state.state !== "absent" || recovery.requirePositiveEvidence) {
         return false;
       }
     }

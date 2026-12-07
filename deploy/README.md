@@ -285,7 +285,24 @@ work are separate. With no full credential, startup preserves interrupted
 preparation and warns without printing the address or credentials. Restore
 the same runner and credential before retrying recovery.
 
+New interrupted preparations are bound to a fingerprint of the configured
+endpoint and full credential. A matching fingerprint is configuration evidence,
+not proof of a physical runner instance. Assign a distinct URL or a new dedicated
+full credential when replacing a runner or its workspace volume. Do not repoint
+the existing endpoint/credential pair to different storage. While recovering work,
+keep the original endpoint, credential, and workspace volume. Legacy preparations
+without this binding stay locked on a bare absence response; recovery can still
+reconcile positive evidence for the exact issue, session, and generation.
+
 ## Roll back an upgrade
+
+Roll back the Compose files and overrides together with the matching server image.
+Do not start an older image under the newer base Compose file alone when using a
+custom runner. The older image does not recognize the missing-override guard and
+can otherwise switch to the bundled runner. Verify the effective runner endpoint
+and the file pair before starting the server. Compose interpolation alone cannot
+require the override only for non-bundled URLs while preserving the bundled
+default.
 
 Starting with this release, Worker writes default to on; set `COW_WORKER_WRITES=0` to keep them off.
 

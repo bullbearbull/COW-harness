@@ -139,7 +139,17 @@ export class WorkerFinalizer {
         })
         .map(
           ({ line }) =>
-            [line.payload.sessionId, { phase: line.type, outcome: line.payload.outcome }] as const,
+            [
+              line.payload.sessionId,
+              {
+                phase: line.type,
+                outcome: line.payload.outcome,
+                owner: line.payload.runnerOwnerFingerprint,
+                actor: line.actor,
+                trust: line.trust,
+                issueId: line.payload.issueId,
+              },
+            ] as const,
         ),
     );
     const sessions = board.unfinished();
@@ -230,7 +240,16 @@ export class WorkerFinalizer {
     session: SessionRow,
     finish: FinishRow | null,
     started: { refs: string[]; beforePrepare: boolean } | undefined,
-    prepare: { phase: string; outcome: unknown } | undefined,
+    prepare:
+      | {
+          phase: string;
+          outcome: unknown;
+          owner: unknown;
+          actor: { kind: string; id: string };
+          trust: string;
+          issueId: unknown;
+        }
+      | undefined,
     signal: AbortSignal,
   ): Promise<void> {
     const { log, board } = this.#deps;
@@ -241,6 +260,24 @@ export class WorkerFinalizer {
       const { workspace } = this.#deps;
       try {
         signal.throwIfAborted();
+        const bound = workspace.preparationOwner !== undefined;
+        const recordedOwner = prepare.owner;
+        if (
+          recordedOwner !== undefined &&
+          (typeof recordedOwner !== "string" ||
+            !/^[0-9a-f]{64}$/u.test(recordedOwner) ||
+            prepare.actor.kind !== "worker" ||
+            prepare.actor.id !== session.workerId ||
+            prepare.trust !== "relay" ||
+            prepare.issueId !== session.issueId ||
+            recordedOwner !== workspace.preparationOwner?.())
+        ) {
+          this.#eventForSession(session, "session.finalize_failed", {
+            error: "Worker preparation remains locked: restore its original Runner configuration.",
+          });
+          return;
+        }
+        const requirePositiveEvidence = bound && recordedOwner === undefined;
         if (workspace.recoverInterruptedPreparation !== undefined) {
           const issue = board.getIssue(session.issueId);
           if (issue === undefined) throw new Error("Missing recovery issue.");
@@ -270,6 +307,7 @@ export class WorkerFinalizer {
             (await untilAborted(
               workspace.recoverInterruptedPreparation(session.id, {
                 ...(generation === undefined ? {} : { generation }),
+                ...(requirePositiveEvidence ? { requirePositiveEvidence: true } : {}),
                 recordGeneration: (selected) => {
                   signal.throwIfAborted();
                   log.transaction(() => {
@@ -286,7 +324,10 @@ export class WorkerFinalizer {
               }),
               signal,
             )) === true;
-        } else if ((await untilAborted(workspace.inspect(session.id), signal)) === null) {
+        } else if (
+          !requirePositiveEvidence &&
+          (await untilAborted(workspace.inspect(session.id), signal)) === null
+        ) {
           signal.throwIfAborted();
           confirmedAbsent =
             (await untilAborted(workspace.running(session.id), signal)) === 0 &&

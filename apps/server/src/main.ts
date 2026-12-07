@@ -146,8 +146,9 @@ const engine = new Engine({
             if (!requestedWrites && client === undefined)
               missingRunnerCredentialGateway(false).requireStart?.(false);
           },
-          workspace: (board: Engine["board"]) =>
+          workspace: (board, log) =>
             new RunnerWriteWorkspace({
+              preparationOwner: () => writeRunner.preparationOwner(log),
               board,
               repo,
               client: writeClient,

@@ -967,6 +967,27 @@ it("seals an absent session and can bind a pending generation discovered after a
   });
 });
 
+it("requires positive generation evidence to reconcile a legacy unbound preparation", async () => {
+  const f = adapterFixture();
+  const recordGeneration = vi.fn();
+  const recovery = { requirePositiveEvidence: true, recordGeneration };
+  f.client.inspectInterruptedPreparation.mockResolvedValueOnce({ state: "absent" });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id, recovery)).resolves.toBe(
+    false,
+  );
+  expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
+
+  const generation = (await f.client.status()).generation;
+  f.client.inspectInterruptedPreparation.mockResolvedValueOnce({ state: "pending", generation });
+  await expect(f.adapter.recoverInterruptedPreparation(f.session.id, recovery)).resolves.toBe(true);
+  expect(recordGeneration).toHaveBeenCalledExactlyOnceWith(generation);
+  expect(f.client.sealInterruptedPreparation).toHaveBeenCalledExactlyOnceWith({
+    issueId: f.issue.id,
+    sessionId: f.session.id,
+    generation,
+  });
+});
+
 it.each(["complete", "unknown"] as const)(
   "does not seal when the authenticated recovery probe is %s",
   async (state) => {

@@ -12,6 +12,8 @@ export interface WorkspacePrepare {
 }
 
 export interface WorkerWorkspace {
+  /** Durable equality evidence for the configured write Runner, if supported. */
+  preparationOwner?: () => string | undefined;
   /** Stop preparation when the engine aborts this signal. */
   prepare(input: WorkspacePrepare, signal: AbortSignal): Promise<{ head: string }>;
   /**
