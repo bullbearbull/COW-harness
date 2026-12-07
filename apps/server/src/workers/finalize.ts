@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { checkSecrets, redactSecrets } from "@cow-harness/policy";
+import { checkSecrets, OPEN_SESSION_STATES, redactSecrets } from "@cow-harness/policy";
 import { Activity } from "@cow-harness/protocol";
 import { z } from "zod";
 import { RepoHostError } from "../../../../packages/repo-host/src/errors.js";
@@ -96,6 +96,13 @@ const Proposal = z.strictObject({
   rebuild: z.boolean().optional(),
   preflightConflict: z.literal(true).optional(),
 });
+
+function resultHoldNotice(finish: FinishRow | null | undefined): string | undefined {
+  if (finish?.retainOnly !== true) return;
+  if (finish.proposal?.holdReason === REDACTED_RESULT_REASON) return REDACTED_RESULT_NOTICE;
+  if (finish.outcome === "error" && finish.proposal?.holdReason === UNKNOWN_RESULT_HOLD_REASON)
+    return UNKNOWN_RESULT_HOLD_NOTICE;
+}
 
 export class WorkerFinalizer {
   readonly #deps: FinalizerOptions;
@@ -211,8 +218,37 @@ export class WorkerFinalizer {
     await Promise.all(tasks);
   }
 
-  issueReady(issueId: string): Promise<void> {
-    return this.#recovering.get(issueId) ?? Promise.resolve();
+  async issueReady(issueId: string): Promise<void> {
+    const existing = this.#recovering.get(issueId);
+    if (existing !== undefined) return existing;
+    const { board } = this.#deps;
+    const pending = board.listSessions(issueId).flatMap((session) => {
+      if (
+        !session.writes ||
+        session.finalizedAt === null ||
+        !OPEN_SESSION_STATES.some((state) => state === session.state)
+      )
+        return [];
+      const finish = board.getFinish(session.id);
+      return finish !== undefined && resultHoldNotice(finish) !== undefined
+        ? [{ session, finish }]
+        : [];
+    });
+    if (pending.length === 0) return;
+    // Existing Worker actions can reconcile durable notices after cleanup
+    // without waiting for a restart, a scheduler, or another Runner operation.
+    const task = Promise.resolve()
+      .then(() =>
+        withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (budget) => {
+          const signal = this.#signal(budget) ?? budget;
+          for (const { session, finish } of pending)
+            await this.#recoverSession(session, finish, undefined, undefined, signal, true);
+        }),
+      )
+      .catch((error: unknown) => this.#issueRecoveryFailure(issueId, error))
+      .finally(() => this.#recovering.delete(issueId));
+    this.#recovering.set(issueId, task);
+    return task;
   }
 
   #signal(signal?: AbortSignal): AbortSignal | undefined {
@@ -259,11 +295,12 @@ export class WorkerFinalizer {
         }
       | undefined,
     signal: AbortSignal,
+    noticeOnly = false,
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
-    const redacted =
-      finish?.retainOnly === true && finish.proposal?.holdReason === REDACTED_RESULT_REASON;
+    const holdNotice = resultHoldNotice(finish);
+    const redacted = holdNotice === REDACTED_RESULT_NOTICE;
     const preservationBlocked =
       Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined;
     const newUnknownHold =
@@ -277,24 +314,19 @@ export class WorkerFinalizer {
       session.state !== "canceled" &&
       session.state !== "complete" &&
       session.state !== "error";
-    const unknownHold =
-      newUnknownHold ||
-      (finish?.retainOnly === true &&
-        finish.outcome === "error" &&
-        finish.proposal?.holdReason === UNKNOWN_RESULT_HOLD_REASON);
-    const notice = redacted
-      ? REDACTED_RESULT_NOTICE
-      : unknownHold
+    const notice =
+      holdNotice ??
+      (newUnknownHold
         ? UNKNOWN_RESULT_HOLD_NOTICE
         : preservationBlocked
           ? PRESERVATION_BLOCKED_NOTICE
-          : undefined;
+          : undefined);
     signal.throwIfAborted();
     const readNotice = () =>
       notice !== undefined
         ? this.#tryRecoveryNotice(session.id, notice)
         : finish?.retainOnly === true && finish.outcome === "error"
-          ? this.#tryRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false)
+          ? (this.#tryRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false) ?? undefined)
           : undefined;
     let noticeEvidence = readNotice();
     if (preservationBlocked) {
@@ -428,7 +460,7 @@ export class WorkerFinalizer {
       signal.throwIfAborted();
       if (noticeEvidence === null) noticeEvidence = readNotice();
       log.transaction(() => {
-        if (result.unpushedRef !== undefined && result.headSha === null) {
+        if (!noticeOnly && result.unpushedRef !== undefined && result.headSha === null) {
           const target = this.#target(session.id);
           this.#activity(target, "recovery_retained", [
             "Recovered checked changes were preserved locally without publication.",
@@ -450,7 +482,7 @@ export class WorkerFinalizer {
                 : outcome;
           // A narrow notice is the causal evidence for this failure. Leave
           // the state eligible for recovery if both advisory writes failed.
-          if (state === "error" && noticeEvidence === null) return;
+          if (state === "error" && notice !== undefined && noticeEvidence == null) return;
           const activity = Activity.parse({
             id: this.#deps.ids.next("acv"),
             sessionId: session.id,
@@ -523,7 +555,9 @@ export class WorkerFinalizer {
         }
       });
     } catch (error) {
-      signal.throwIfAborted();
+      // A bundle may return after the per-issue deadline, but its durable
+      // preservation decision still needs the advisory before unwinding.
+      this.#deps.lifetime?.throwIfAborted();
       if (
         Plan.safeParse(board.getFinish(session.id)?.plan).data?.preservationBlockedHead !==
         undefined
@@ -531,6 +565,7 @@ export class WorkerFinalizer {
         this.#tryRecoveryNotice(session.id, PRESERVATION_BLOCKED_NOTICE);
         if (redacted && noticeEvidence === null) readNotice();
       }
+      signal.throwIfAborted();
       log.transaction(() => {
         this.#eventForSession(session, "session.finalize_failed", {
           error:
