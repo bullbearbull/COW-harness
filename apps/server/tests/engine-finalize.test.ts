@@ -34,6 +34,10 @@ import {
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
+import {
+  REDACTED_HOLD_STORAGE_NOTICE,
+  REDACTED_RESULT_NOTICE,
+} from "../src/workers/result-protection.js";
 import { warnInterruptedCustomRunnerPreparation } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
 import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
@@ -608,6 +612,243 @@ describe("Worker finalization", () => {
     expect(f.workspace.operations).toEqual([]);
     expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
   });
+
+  it.each([
+    { blocked: true, storageFailure: "none", terminalFailure: false },
+    { blocked: false, storageFailure: "none", terminalFailure: false },
+    { blocked: true, storageFailure: "transient", terminalFailure: false },
+    { blocked: true, storageFailure: "persistent", terminalFailure: false },
+    { blocked: true, storageFailure: "persistent", terminalFailure: true },
+    { blocked: true, storageFailure: "none", terminalFailure: true },
+  ])(
+    "recovers interrupted Worker cancellation (blocked: $blocked, storage: $storageFailure, terminal write failed: $terminalFailure)",
+    async ({ blocked, storageFailure, terminalFailure }) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-cancel-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "cancel.sqlite");
+      const summary = "Ordinary result policy fixture.";
+      const f = await fixture(undefined, JSON.stringify({ status: "done", summary }), databasePath);
+      const request = f.workers.started[0];
+      if (!request) throw new Error("Fixture start missing.");
+      if (blocked) {
+        vi.spyOn(f.engine.connector, "redactOutputText").mockImplementation((_name, text) =>
+          text.replace(summary, "[withheld]"),
+        );
+      }
+      const durable = vi.spyOn(f.engine.board, "beginFinish");
+      const storageUnavailable = () => {
+        throw new Error("Fixture storage is unavailable.");
+      };
+      if (storageFailure === "transient") durable.mockImplementationOnce(storageUnavailable);
+      if (storageFailure === "persistent") durable.mockImplementation(storageUnavailable);
+      const e = console.error;
+      const backgroundError = vi.spyOn(console, "error").mockImplementation((...args) => {
+        if (args[0] !== "Could not finish a Worker session.") e(...args);
+      });
+      if (terminalFailure) {
+        const setState = f.engine.board.setSessionState.bind(f.engine.board);
+        vi.spyOn(f.engine.board, "setSessionState").mockImplementation((...args) => {
+          if (args[1] === "canceled" || args[1] === "error") storageUnavailable();
+          return setState(...args);
+        });
+      }
+      let beforeCleanup: ReturnType<Engine["board"]["getFinish"]>;
+      const stop = vi.spyOn(f.workspace, "stopAll").mockImplementationOnce(async () => {
+        beforeCleanup = f.engine.board.getFinish(f.session);
+        if (storageFailure !== "persistent") throw new Error("Fixture cleanup is unavailable.");
+        return { stopped: 1 };
+      });
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      const finalize = vi.spyOn(f.finalizer, "finalize");
+      const worker = new BuiltinWorkers({
+        board: f.engine.board,
+        log: f.engine.log,
+        ids: f.engine.ids,
+        clock: f.engine.clock,
+        connector: f.engine.connector,
+        workspace: f.workspace,
+        finalizer: f.finalizer,
+      });
+      let cancel: Promise<unknown> | undefined;
+      const unlisten = f.engine.log.subscribe(({ line }) => {
+        if (line.type === "model.turn" && line.actor.kind === "worker") {
+          cancel ??= worker.cancel(f.session, "Fixture cancellation.").catch((error) => error);
+        }
+      });
+      try {
+        await worker.start(request);
+        await vi.waitFor(() => expect(cancel).toBeDefined());
+        const failure = await cancel;
+        expect(stop).toHaveBeenCalledOnce();
+        expect(discard).not.toHaveBeenCalled();
+        expect(finalize).not.toHaveBeenCalled();
+        if (storageFailure === "transient") expect(durable).toHaveBeenCalledTimes(2);
+        if (storageFailure === "persistent") {
+          expect(durable).toHaveBeenCalledTimes(3);
+          expect(beforeCleanup).toBeUndefined();
+        } else if (blocked) {
+          expect(beforeCleanup).toMatchObject({
+            outcome: "canceled",
+            retainOnly: true,
+            proposal: { holdReason: "result_redacted" },
+          });
+        } else expect(beforeCleanup).toBeUndefined();
+        if (terminalFailure)
+          expect(failure).toMatchObject({ message: "Fixture storage is unavailable." });
+        else if (storageFailure === "persistent") expect(failure).toBeUndefined();
+        else expect(failure).toBeInstanceOf(ToolFailure);
+        const state = terminalFailure
+          ? "pending"
+          : storageFailure === "persistent"
+            ? "error"
+            : "canceled";
+        expect(f.engine.board.getSession(f.session)?.state).toBe(state);
+        if (storageFailure === "persistent" && !terminalFailure) {
+          expect(
+            f.engine.log.list({ sessionId: f.session, types: ["activity.created"] }),
+          ).toContainEqual(
+            expect.objectContaining({
+              line: expect.objectContaining({
+                payload: expect.objectContaining({
+                  type: "error",
+                  body: expect.stringContaining(REDACTED_HOLD_STORAGE_NOTICE),
+                }),
+              }),
+            }),
+          );
+        }
+        expect(f.git.pushes).toEqual([]);
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      } finally {
+        unlisten();
+        backgroundError.mockRestore();
+        await f.engine.close();
+      }
+      const quiet = scriptedModel([]).model;
+      const reopened = new Engine({
+        databasePath,
+        clock: f.clock,
+        repo: f.repo,
+        workers: new FakeWorkers(),
+        models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+      try {
+        const recovery = new WorkerFinalizer({
+          board: reopened.board,
+          log: reopened.log,
+          ids: reopened.ids,
+          systemActorId: reopened.system.id,
+          repo: f.repo,
+          workspace: f.workspace,
+          git: f.git,
+          attempts: 2,
+          retryDelayMs: 0,
+        });
+        await recovery.recover();
+        expect(f.git.pushes).toEqual(blocked ? [] : [CLEAN]);
+        expect(reopened.board.getSession(f.session)).toMatchObject({
+          state: storageFailure === "persistent" ? "error" : "canceled",
+          finalizedAt: expect.any(String),
+        });
+        expect(reopened.board.getFinish(f.session)?.retainOnly).toBe(blocked);
+        if (blocked && storageFailure !== "persistent") {
+          const notices = () =>
+            reopened.log
+              .list({ sessionId: f.session, types: ["activity.created"] })
+              .filter(
+                ({ line }) =>
+                  line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
+              );
+          expect(notices()).toHaveLength(1);
+          const activities = reopened.board.pageActivities(f.session, {
+            includeEphemeral: false,
+            limit: 100,
+          }).rows;
+          expect(activities.filter(({ id }) => id === notices()[0]?.line.payload.id)).toEqual([
+            expect.objectContaining({ type: "error", body: REDACTED_RESULT_NOTICE }),
+          ]);
+          await recovery.recover();
+          expect(notices()).toHaveLength(1);
+        }
+      } finally {
+        await reopened.close();
+      }
+    },
+  );
+
+  it.each(["canceled", "error"] as const)(
+    "persists exactly one redaction notice for terminal state %s when recovery cleanup fails",
+    async (state) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-notice-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "notice.sqlite");
+      const f = await fixture(undefined, undefined, databasePath);
+      f.engine.board.beginFinish(f.session, state, [], true);
+      f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+      f.engine.board.setSessionState(f.session, state, { ...boardMeta(f), projectId: f.projectId });
+      await f.engine.close();
+
+      const quiet = scriptedModel([]).model;
+      const open = () =>
+        new Engine({
+          databasePath,
+          clock: f.clock,
+          repo: f.repo,
+          workers: new FakeWorkers(),
+          models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+          defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+        });
+      const reopened = open();
+      const stop = vi
+        .spyOn(f.workspace, "stopAll")
+        .mockRejectedValue(new Error("Fixture stop failure."));
+      try {
+        const recovery = new WorkerFinalizer({
+          board: reopened.board,
+          log: reopened.log,
+          ids: reopened.ids,
+          systemActorId: reopened.system.id,
+          repo: f.repo,
+          workspace: f.workspace,
+          git: f.git,
+        });
+        await recovery.recover();
+        await recovery.recover();
+        expect(stop).toHaveBeenCalledTimes(2);
+        expect(reopened.board.getSession(f.session)).toMatchObject({
+          state,
+          finalizedAt: null,
+        });
+        expect(f.git.pushes).toEqual([]);
+      } finally {
+        await reopened.close();
+      }
+      const again = open();
+      try {
+        const notices = again.log
+          .list({ sessionId: f.session, types: ["activity.created"] })
+          .filter(
+            ({ line }) =>
+              line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
+          );
+        expect(notices).toHaveLength(1);
+        expect(
+          again.board
+            .pageActivities(f.session, { includeEphemeral: false, limit: 100 })
+            .rows.filter((activity) => activity.type === "error"),
+        ).toEqual([
+          expect.objectContaining({
+            id: notices[0]?.line.payload.id,
+            type: "error",
+            body: REDACTED_RESULT_NOTICE,
+          }),
+        ]);
+      } finally {
+        await again.close();
+      }
+    },
+  );
 
   it("shows a typed publication refusal instead of reporting a completed push after an unknown outcome", async () => {
     const f = await fixture(

@@ -158,6 +158,7 @@ export function readWorkerResult(
   text: string,
   writes: boolean,
   redact: (text: string) => string = redactText,
+  rejectDecoded?: (json: string) => boolean,
 ): WorkerResult | undefined {
   const stripped = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i, "$1");
   // A valid JSON document is authoritative, even when its shape is invalid.
@@ -167,7 +168,10 @@ export function readWorkerResult(
   } catch {
     // Only prose or otherwise malformed JSON may use the standalone-object fallback.
   }
-  if (complete !== undefined) return workerResult(complete.value, writes, redact);
+  if (complete !== undefined) {
+    if (rejectDecoded?.(stripped)) return undefined;
+    return workerResult(complete.value, writes, redact);
+  }
   const candidates = new Set<string>();
   // Allow short prose around a JSON object. Skip nested objects and braces
   // in string values, rather than accepting fragments of an invalid result.
@@ -190,7 +194,7 @@ export function readWorkerResult(
       if (depth === 0) candidates.add(stripped.slice(first, index + 1));
     }
   }
-  let result: WorkerResult | undefined;
+  const decoded: unknown[] = [];
   for (const candidate of candidates) {
     let data: unknown;
     try {
@@ -198,6 +202,11 @@ export function readWorkerResult(
     } catch {
       continue;
     }
+    if (rejectDecoded?.(candidate)) return undefined;
+    decoded.push(data);
+  }
+  let result: WorkerResult | undefined;
+  for (const data of decoded) {
     const shape = WorkerResult.safeParse(data);
     if (!shape.success) continue;
     const parsed = workerResult(shape.data, writes, redact);
@@ -205,6 +214,21 @@ export function readWorkerResult(
     result = parsed;
   }
   return result;
+}
+
+/** Inspect decoded string tokens of a syntactically valid JSON document.
+ * Inspect source tokens rather than object entries so even duplicate members
+ * discarded by JSON.parse are checked before result shape/filtering.
+ */
+export function workerResultJsonNeedsRedaction(
+  json: string,
+  redact: (text: string) => string,
+): boolean {
+  for (const [token] of json.matchAll(/"(?:[^"\\]|\\[\s\S])*"/g)) {
+    const value: string = JSON.parse(token);
+    if (redact(value) !== value) return true;
+  }
+  return false;
 }
 
 function workerResult(

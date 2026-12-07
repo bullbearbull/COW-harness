@@ -12,8 +12,8 @@ import {
   WorkerPromptRejected,
   type WorkerStart,
 } from "../src/ports.js";
-import { type CredentialMask, exactCredentialMask, redactText } from "../src/redaction.js";
-import { readWorkerResult } from "../src/workers/context.js";
+import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
+import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
 import { inputSummary } from "../src/workers/records.js";
@@ -296,7 +296,7 @@ function deferredModel(waiting: Promise<void>) {
 }
 
 describe("BuiltinWorkers", () => {
-  it("applies model output redaction before persisting and exposing a Worker result", async () => {
+  it("blocks a redacted Worker result and reports a safe session error over REST and SSE", async () => {
     const credential = "registered-fixture-credential";
     const cookie = "fixture-cookie-value";
     const username = "fixture-username";
@@ -310,43 +310,41 @@ describe("BuiltinWorkers", () => {
     const awsUser = `ASIA${"B".repeat(16)}`;
     const awsPath = `AKIA${"C".repeat(16)}`;
     const awsUrl = `https://${awsUser}@${awsHost}.example.test/${awsPath}?metadata=removed`;
-    const cleanAwsUrl = "https://<SECRET>.example.test/%3CSECRET%3E";
     const text = JSON.stringify({
       status: "done",
       summary,
       risks: [risk, awsUrl],
       checks: [{ command, exitCode: 0, note }],
     });
-    const git = { branch: WRITER_BRANCH, headSha: "f".repeat(40), filesChanged: ["checked.txt"] };
+    const finalize = vi.fn<SessionFinalizer["finalize"]>().mockResolvedValue(undefined);
     const f = fixture(scriptedModel([{ text }]).model, {
       maskCredential,
-      finalizer: { finalize: async () => git },
+      finalizer: { finalize },
     });
     await f.start();
-    await f.until("complete");
-    const response = f
-      .matching("activity.created")
-      .find((event) => event.payload.type === "response");
-    if (response === undefined) throw new Error("Missing Worker result event.");
-    const clean = (value: string) => redactText(value, maskCredential);
-    const expected = {
-      status: "done",
-      summary: clean(summary),
-      checks: [{ command: clean(command), exitCode: 0, note: clean(note) }],
-      risks: [clean(risk), cleanAwsUrl],
-      ...git,
-    };
-    expect(response.payload.body).toEqual(expected);
+    await f.until("error");
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+    expect(f.matching(WORKER_FAILED).map(({ payload }) => payload)).toEqual([
+      expect.objectContaining({ sessionId: f.row.id, issueId: f.issue.id }),
+    ]);
+    expect(finalize).toHaveBeenCalledExactlyOnceWith(
+      f.row.id,
+      "error",
+      expect.objectContaining({ retainOnly: true }),
+    );
+    expect(f.activities().some((activity) => activity.type === "response")).toBe(false);
+    const notice = f.matching("activity.created").find((event) => event.payload.type === "error");
+    if (notice === undefined) throw new Error("Missing Worker result block notice.");
+    const expected = "Worker result blocked because sensitive content was redacted.";
+    expect(notice.payload.body).toEqual(expected);
     const stored = f.engine.database.sqlite
       .prepare("SELECT body FROM agent_activity WHERE id = ?")
       .pluck()
-      .get(response.payload.id);
-    expect(stored).toBeTypeOf("string");
+      .get(notice.payload.id);
     expect(JSON.parse(String(stored))).toEqual(expected);
-    const modelText = f.matching("model.turn").find((event) => event.actor.kind === "worker")
-      ?.payload.text;
-    expect(modelText).toBe(clean(text));
-    expect(modelText).toContain(cleanAwsUrl);
+    const modelTurn = f.matching("model.turn").find((event) => event.actor.kind === "worker");
+    expect(modelTurn).toBeDefined();
+    expect(modelTurn?.payload).not.toHaveProperty("text");
 
     const token = "fixture-api-token";
     const app = createApi(f.engine, { tokens: [{ token, personId: f.owner.id }] });
@@ -355,11 +353,11 @@ describe("BuiltinWorkers", () => {
     expect(rest.status).toBe(200);
     const restText = await rest.text();
     expect(JSON.parse(restText).activities).toContainEqual(
-      expect.objectContaining({ id: response.payload.id, body: expected }),
+      expect.objectContaining({ id: notice.payload.id, body: expected }),
     );
 
     const preceding = f.engine.log.list({ projectId: f.project.id });
-    const previous = preceding[preceding.findIndex(({ line }) => line.id === response.id) - 1];
+    const previous = preceding[preceding.findIndex(({ line }) => line.id === notice.id) - 1];
     if (previous === undefined) throw new Error("Missing SSE resume event.");
     const sse = await app.request(`/api/projects/${f.project.id}/events`, {
       headers: { ...headers, "Last-Event-ID": previous.line.id },
@@ -372,23 +370,158 @@ describe("BuiltinWorkers", () => {
       const decoder = new TextDecoder();
       while (!wire.includes("\n\n")) {
         const chunk = await reader.read();
-        if (chunk.done) throw new Error("SSE ended before the Worker response.");
+        if (chunk.done) throw new Error("SSE ended before the Worker notice.");
         wire += decoder.decode(chunk.value, { stream: true });
       }
       const data = wire.split("\n").find((line) => line.startsWith("data: "));
       expect(JSON.parse(data?.slice(6) ?? "{}")).toMatchObject({
-        id: response.id,
+        id: notice.id,
         type: "activity.created",
         payload: { body: expected },
       });
       for (const value of [credential, cookie, username, password, awsUser, awsHost, awsPath]) {
         expect(
-          [stored, JSON.stringify(response), restText, wire, modelText].join("\n").toLowerCase(),
+          [stored, JSON.stringify(preceding), restText, wire].join("\n").toLowerCase(),
         ).not.toContain(value.toLowerCase());
       }
     } finally {
       await reader.cancel();
     }
+  });
+
+  it("blocks secrets in decoded Worker fields before asking a redacted question", async () => {
+    const credential = "registered-fixture-credential";
+    const model = scriptedModel([
+      {
+        text: JSON.stringify({
+          status: "needs_input",
+          summary: "Please choose an option.",
+          questions: [credential],
+        }).replace(credential, "\\u0072egistered-fixture-credential"),
+      },
+    ]).model;
+    const f = fixture(model, { maskCredential: exactCredentialMask(credential) });
+    await f.start();
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.matching("session.worker_question")).toEqual([]);
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+    const turns = f.matching("model.turn");
+    expect(turns[0]?.payload).not.toHaveProperty("text");
+    expect(JSON.stringify(f.engine.log.list({ projectId: f.project.id }))).not.toContain(
+      "egistered-fixture-credential",
+    );
+  });
+
+  it.each([
+    [
+      "unknown nested key",
+      JSON.stringify({ status: "done", summary: "Done.", extra: { marker: [1] } }),
+      "marker",
+    ],
+    [
+      "unknown nested value",
+      JSON.stringify({ status: "done", summary: "Done.", extra: ["marker"] }),
+      "marker",
+    ],
+    [
+      "invalid result shape",
+      JSON.stringify({ status: "not-a-result", details: { message: "marker" } }),
+      "marker",
+    ],
+    ["invalid candidate before a result", `Prefix {"details":"marker"} then ${DONE}`, "marker"],
+  ])("checks decoded strings before schema or filtering: %s", (_label, json, fixtureValue) => {
+    const redact = vi.fn((text: string) => (text === fixtureValue ? "<SECRET>" : text));
+    let detected = false;
+    const result = readWorkerResult(json, false, redact, (source) => {
+      detected = workerResultJsonNeedsRedaction(source, redact);
+      return detected;
+    });
+    expect(detected).toBe(true);
+    expect(redact).toHaveBeenCalledWith(fixtureValue);
+    expect(result).toBeUndefined();
+  });
+
+  it("requires local retention when cancellation follows a redaction block", async () => {
+    const fixtureValue = "synthetic-result-fixture";
+    const finalize = vi.fn<SessionFinalizer["finalize"]>().mockResolvedValue(undefined);
+    const f = fixture(
+      scriptedModel([{ text: JSON.stringify({ status: "done", summary: fixtureValue }) }]).model,
+      { maskCredential: exactCredentialMask(fixtureValue), finalizer: { finalize } },
+    );
+    let cancellation: Promise<void> | undefined;
+    const unsubscribe = f.engine.log.subscribe(({ line }) => {
+      if (line.type === "model.turn" && line.actor.kind === "worker") {
+        cancellation ??= f.workers.cancel(f.row.id, "Synthetic cancellation.");
+      }
+    });
+    try {
+      await f.start();
+      await f.until("canceled");
+      expect(cancellation).toBeDefined();
+      await cancellation;
+      expect(finalize).toHaveBeenCalledExactlyOnceWith(
+        f.row.id,
+        "canceled",
+        expect.objectContaining({ retainOnly: true }),
+      );
+      expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+      expect(f.activities()).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          body: "Worker result blocked because sensitive content was redacted.",
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("reports an unprocessed queued instruction without repeating or carrying it", async () => {
+    const fixtureValue = "synthetic-result-fixture";
+    const queued = "Use the other fixture.";
+    const waiting = gate();
+    const requested = gate();
+    const answer = scriptedModel([
+      { text: JSON.stringify({ status: "done", summary: fixtureValue }) },
+    ]).model;
+    const model = new MockLanguageModelV4({
+      modelId: "redacted-result-fixture",
+      provider: "test",
+      doGenerate: async (options) => {
+        requested.open();
+        await waiting.waiting;
+        return answer.doGenerate(options);
+      },
+    });
+    const f = fixture(model, { maskCredential: exactCredentialMask(fixtureValue) });
+    await f.start();
+    await requested.waiting;
+    try {
+      await f.workers.prompt(f.row.id, queued);
+    } finally {
+      waiting.open();
+    }
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).not.toContain(queued);
+    expect(f.activities().filter((activity) => activity.type === "error")).toEqual([
+      expect.objectContaining({
+        body: "Worker result blocked because sensitive content was redacted. One or more queued instructions were not processed.",
+      }),
+    ]);
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+  });
+
+  it("still completes when the Worker result needs no redaction", async () => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model);
+    await f.start();
+    await f.until("complete");
+    expect(f.matching(WORKER_FAILED)).toEqual([]);
+    expect(f.matching(WORKER_COMPLETED)).toHaveLength(1);
+    expect(f.activities()).toContainEqual(
+      expect.objectContaining({ type: "response", body: JSON.parse(DONE) }),
+    );
   });
 
   it("starts in the background, forwards tools by order, and sets active on its first activity", async () => {
@@ -1846,7 +1979,7 @@ describe("BuiltinWorkers", () => {
     const synthetic = `sk-ant-${"A3bD5fK8".repeat(4)}`;
     const { model } = scriptedModel([
       { calls: [{ name: "search_code", input: { query: synthetic } }] },
-      { text: JSON.stringify({ status: "done", summary: synthetic, risks: [synthetic] }) },
+      { text: DONE },
     ]);
     const f = fixture(model, { spec: { tools: ["search_code"] } });
     f.workspace.run = () => ({ contents: synthetic });
