@@ -513,12 +513,17 @@ export class ResumeStore {
       const replay = this.verifyReplay(key, key.attempt, boundary);
       if (replay.kind !== "verified") return none;
       const recovered = this.sqlite
-        .prepare(`SELECT origin_attempt+1 AS attempt FROM read_recovery_send
+        .prepare(`SELECT origin_attempt+1 AS attempt, outcome FROM read_recovery_send
         WHERE project_id=? AND session_id=? AND origin_generation=? AND request_key=?
-        AND origin_attempt=? AND outcome='completed'`)
-        .get(...request(key), key.attempt) as { attempt: number } | undefined;
-      const attempt = recovered?.attempt ?? key.attempt;
-      const model = this.readAttempt(key, attempt);
+        AND origin_attempt=?`)
+        .get(...request(key), key.attempt) as
+        | { attempt: number; outcome: string | null }
+        | undefined;
+      const original = this.readAttempt(key, key.attempt);
+      const resend = recovered === undefined ? undefined : this.readAttempt(key, recovered.attempt);
+      const useResendResult = recovered?.outcome === "completed";
+      const attempt = useResendResult ? recovered.attempt : key.attempt;
+      const model = useResendResult ? resend : original;
       const calls = [];
       if (model?.outcome === "completed") {
         const slots = ownData(model.result, "content");
@@ -550,7 +555,7 @@ export class ResumeStore {
       // Charge only durations with both ends recorded by the same runtime, never wall-clock downtime.
       const elapsed = (a: ReturnType<ResumeStore["readAttempt"]>) =>
         a?.finishedAt ? Math.max(0, Date.parse(a.finishedAt) - Date.parse(a.startedAt)) : 0;
-      const spent = elapsed(model) + (recovered ? elapsed(this.readAttempt(key, key.attempt)) : 0);
+      const spent = elapsed(original) + elapsed(resend);
       if (!Number.isSafeInteger(spent)) return none;
       return {
         kind: "found",

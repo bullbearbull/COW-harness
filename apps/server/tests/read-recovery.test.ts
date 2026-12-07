@@ -643,6 +643,56 @@ describe("v27 replay foundation, no dispatch", () => {
     expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "verified", input });
   });
 
+  it.each([
+    ["unknown", "unknown", 13_000],
+    ["failed", "not_sent", 13_000],
+    [null, null, 23_000],
+  ] as const)(
+    "charges only the recorded runtime of a %s B1 resend",
+    async (result, receipt, millis) => {
+      const f = fixture();
+      const j = journal(f);
+      const key = { ...j.key, attempt: 1 };
+      j.store.startJournalAttempt(key, j.binding, j.input, 1, f.clock.iso(), {
+        steps: 4,
+        millis: 30_000,
+      });
+      f.clock.advance(7_000);
+      expect(j.store.finishAttempt(key, 1, "unknown", null, f.clock.iso())).toBe(true);
+      f.clock.advance(60_000); // Gap between runtimes, not chargeable.
+      f.boot("restart").recover();
+      f.db
+        .prepare(
+          "UPDATE read_recovery_ticket SET choice = 'continue', chosen_by = ?, chosen_at = ?",
+        )
+        .run(f.engine.board.getProject(f.projectId)?.ownerId, f.clock.now());
+      f.db
+        .prepare("INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)")
+        .run(key.projectId, key.sessionId, 2, 0, key.generation, key.requestKey, key.attempt);
+      expect(j.store.startAttempt(key, 2, f.clock.iso())).toBe(true);
+      f.clock.advance(10_000);
+      if (result !== null) {
+        f.db.transaction(() => {
+          const disposition = result === "failed" ? "recovery_not_sent" : "recovery_uncertain";
+          expect(j.store.finishAttempt(key, 2, result, null, f.clock.iso(), { disposition })).toBe(
+            true,
+          );
+          expect(
+            f.db.prepare("UPDATE read_recovery_send SET outcome = ?").run(receipt).changes,
+          ).toBe(1);
+        })();
+      }
+      f.clock.advance(60_000); // Observation time is not an attempt endpoint.
+      expect(j.store.readReentryEvidence(key)).toMatchObject({
+        kind: "found",
+        limits: { steps: 4, millis },
+        outcome: "unknown",
+        calls: null,
+      });
+      await f.noDispatch();
+    },
+  );
+
   it("fences reservations and atomically rejects duplicate or foreign model turns", async () => {
     const f = fixture();
     const j = journal(f);
