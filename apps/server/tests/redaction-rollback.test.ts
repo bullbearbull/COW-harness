@@ -20,6 +20,7 @@ function rollbackSchema(db: DatabaseSync) {
       session_id TEXT, retain_only INTEGER, proposal TEXT, checkpoints_pending INTEGER
     );
     CREATE TABLE issue (id TEXT PRIMARY KEY, project_id TEXT);
+    CREATE TABLE external_effect (key TEXT PRIMARY KEY, project_id TEXT, result TEXT);
     CREATE TABLE event (
       seq INTEGER PRIMARY KEY, project_id TEXT, type TEXT,
       actor_kind TEXT, actor_id TEXT, trust TEXT, payload TEXT
@@ -118,6 +119,21 @@ it.each(["session.prepare_discarded", "session.finalized"])(
         // An event alone is insufficient without the matching release on the row.
         check(1, "an ownership-bound Worker write preparation is unresolved");
         db.prepare("UPDATE agent_session SET finalized_at = 'confirmed' WHERE id = ?").run(session);
+        check(1, "an ownership-bound Worker write preparation is unresolved");
+        db.prepare("INSERT INTO external_effect VALUES (?, ?, ?)").run(
+          `worker-runner-quiet:${session}:2`,
+          project,
+          JSON.stringify({
+            disposition: "runner_owner_matched",
+            sessionId: session,
+            issueId: "unrelated-issue",
+            preparingSeq: 2,
+          }),
+        );
+        check(1, "an ownership-bound Worker write preparation is unresolved");
+        db.prepare("UPDATE external_effect SET result = json_set(result, '$.issueId', ?)").run(
+          issue,
+        );
       }
       check(0);
       record(7, "session.preparing", { runnerOwnerFingerprint: fingerprint });

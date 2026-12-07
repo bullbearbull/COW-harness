@@ -1573,6 +1573,9 @@ export class BuiltinWorkers implements WorkerGateway {
             : {
                 headSha: verified.headSha,
                 filesChanged: verified.filesChanged,
+                ...(verified.verifiedRunnerPreparingSeq === undefined
+                  ? {}
+                  : { verifiedRunnerPreparingSeq: verified.verifiedRunnerPreparingSeq }),
                 ...(verified.unpushedRef === undefined
                   ? {}
                   : { unpushedRef: verified.unpushedRef }),

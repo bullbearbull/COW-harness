@@ -392,10 +392,12 @@ node scripts/check-server-redaction-rollback.mjs /path/to/stopped/cow.db
 A pending result hold, an unresolved Worker write preparation with a recorded
 Runner owner fingerprint, or an unreadable check blocks an image-only rollback
 using the same database. A prepared event, a terminal status alone, or a
-retirement selection does not confirm cleanup. Use the upgraded server and the
-original Runner to resolve the preparation, then stop the server and repeat the
-check, or restore the matching pre-upgrade database and image. Do not edit the
-database to clear a hold. This read-only check prints no database values and
+retirement selection does not confirm cleanup. Finalization needs a private
+receipt confirming the original Runner for that preparation, or a verified
+discard. If an older record has neither, reconcile it using the upgraded server
+and original Runner and repeat the check on the stopped server, or restore the
+matching pre-upgrade database and image together. Do not edit the database
+to clear a hold. This read-only check prints no database values and
 does not replace the other rollback checks below.
 
 After rolling back, reload any browser tabs that were already open before
