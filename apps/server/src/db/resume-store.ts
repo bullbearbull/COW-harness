@@ -47,7 +47,7 @@ function request(key: Request) {
   return [...scope(key), key.requestKey] as const;
 }
 
-function serialize(input: unknown, mask?: CredentialMask): string {
+function serialize(input: unknown, mask: CredentialMask): string {
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -59,7 +59,11 @@ function serialize(input: unknown, mask?: CredentialMask): string {
     if (Buffer.byteLength(value) > RESUME_MAX_BYTES)
       throw new Error("resume snapshot exceeds 8 MiB");
     // Reject opaque blobs before invoking scanners with URL and entropy patterns.
-    if (OPAQUE_RUN.test(value) || redactText(value, mask) !== value)
+    if (
+      OPAQUE_RUN.test(value) ||
+      mask.ranges(value).length !== 0 ||
+      redactText(value, mask) !== value
+    )
       throw new Error("unsafe resume snapshot");
     push(JSON.stringify(value));
   };
@@ -119,8 +123,20 @@ function serialize(input: unknown, mask?: CredentialMask): string {
 export class ResumeStore {
   constructor(
     private readonly sqlite: Database.Database,
-    private readonly mask?: CredentialMask,
-  ) {}
+    private readonly mask: CredentialMask,
+  ) {
+    if (typeof mask?.ranges !== "function") throw new Error("resume credential mask is required");
+  }
+
+  #writeRequest(key: Request) {
+    const args = request(key);
+    if (
+      this.mask.ranges(key.requestKey).length !== 0 ||
+      redactText(key.requestKey, this.mask) !== key.requestKey
+    )
+      throw new Error("invalid resume request key");
+    return args;
+  }
 
   latestCheckpoint(
     key: Scope,
@@ -223,9 +239,7 @@ export class ResumeStore {
     eventSeqs: readonly number[],
     at: string,
   ): { snapshotId: string; replay: boolean } {
-    const args = request(key);
-    if (this.mask && redactText(key.requestKey, this.mask) !== key.requestKey)
-      throw new Error("invalid resume request key");
+    const args = this.#writeRequest(key);
     if (eventSeqs.length > MAX_REFS) throw new Error("too many resume references");
     const inputJson = serialize(input, this.mask);
     return this.sqlite
@@ -306,7 +320,7 @@ export class ResumeStore {
         .prepare(`INSERT INTO resume_model_attempt
       (project_id, session_id, generation, request_key, attempt, started_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (project_id, session_id, generation, request_key, attempt) DO NOTHING`)
-        .run(...request(key), positive(attempt), timestamp(at)).changes === 1
+        .run(...this.#writeRequest(key), positive(attempt), timestamp(at)).changes === 1
     );
   }
 
@@ -326,8 +340,14 @@ export class ResumeStore {
       this.sqlite
         .prepare(`UPDATE resume_model_attempt SET outcome = ?, usage_json = ?, result_json = ?, finished_at = ?
       WHERE project_id = ? AND session_id = ? AND generation = ? AND request_key = ? AND attempt = ? AND outcome IS NULL`)
-        .run(outcome, usageJson, resultJson, timestamp(at), ...request(key), positive(attempt))
-        .changes === 1
+        .run(
+          outcome,
+          usageJson,
+          resultJson,
+          timestamp(at),
+          ...this.#writeRequest(key),
+          positive(attempt),
+        ).changes === 1
     );
   }
 }

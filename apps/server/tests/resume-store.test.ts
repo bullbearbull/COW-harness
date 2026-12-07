@@ -4,6 +4,8 @@ import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { openDatabase } from "../src/db/open.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 
+import { exactCredentialMask } from "../src/redaction.js";
+
 const NOW = "2026-01-01T00:00:00.000Z";
 const key = {
   projectId: "fixture-a",
@@ -38,7 +40,7 @@ function fixture(run: (store: ResumeStore, sqlite: Database.Database) => void) {
   const db = openDatabase(":memory:");
   try {
     projects(db.sqlite);
-    const store = new ResumeStore(db.sqlite);
+    const store = new ResumeStore(db.sqlite, exactCredentialMask(""));
     store.createGeneration(key, NOW);
     run(store, db.sqlite);
   } finally {
@@ -105,6 +107,79 @@ describe("private resume journal", () => {
         /FOREIGN KEY/,
       );
       expect(count(sqlite, "resume_request_snapshot")).toBe(1);
+    }));
+
+  it("makes checkpoint rows immutable without affecting append-only updates", () =>
+    fixture((store, sqlite) => {
+      const foreignProject = { ...key, projectId: "fixture-b" };
+      store.createGeneration(foreignProject, NOW);
+      const first = event(sqlite, 1, key.projectId, {});
+      const foreign = event(sqlite, 2, foreignProject.projectId, {});
+      const next = event(sqlite, 3, key.projectId, {});
+      store.checkpoint(key, 1, first);
+      expect(() =>
+        sqlite
+          .prepare("UPDATE resume_checkpoint SET event_seq = ? WHERE project_id = ?")
+          .run(foreign, key.projectId),
+      ).toThrow("immutable resume checkpoint");
+      expect(() =>
+        sqlite
+          .prepare("UPDATE resume_checkpoint SET project_id = ? WHERE project_id = ?")
+          .run(foreignProject.projectId, key.projectId),
+      ).toThrow("immutable resume checkpoint");
+      store.checkpoint(key, 2, next);
+      expect(store.latestCheckpoint(key)).toEqual({
+        version: 2,
+        eventSeq: next,
+        summaryVersion: null,
+      });
+      expect(store.latestCheckpoint(foreignProject)).toBeUndefined();
+      expect(count(sqlite, "resume_checkpoint")).toBe(2);
+    }));
+
+  it("requires an explicit credential mask even for an untyped caller", () =>
+    fixture((store, sqlite) => {
+      expect(() => Reflect.construct(ResumeStore, [sqlite])).toThrow("credential mask is required");
+      expect(() => store.recordIntent(key, { note: "plain fixture" }, [], NOW)).not.toThrow();
+    }));
+
+  it("rejects exact masked credentials in snapshots, request keys and attempt data", () =>
+    fixture((_store, sqlite) => {
+      const value = "masked fixture phrase";
+      const store = new ResumeStore(sqlite, exactCredentialMask(value));
+      const maskedKey = { ...key, requestKey: value };
+      const ref = event(sqlite, 1, key.projectId, { note: value });
+      expect(() => store.recordIntent(key, { note: value }, [], NOW)).toThrow("unsafe");
+      expect(() =>
+        store.recordIntent(
+          key,
+          { note: `https://example.test/${encodeURIComponent(value)}` },
+          [],
+          NOW,
+        ),
+      ).toThrow("unsafe");
+
+      expect(() => store.recordIntent(key, {}, [ref], NOW)).toThrow("unsafe");
+      expect(() => store.recordIntent(maskedKey, {}, [], NOW)).toThrow(
+        "invalid resume request key",
+      );
+      expect(count(sqlite, "resume_request_snapshot")).toBe(0);
+      store.recordIntent(key, {}, [], NOW);
+      expect(() => store.startAttempt(maskedKey, 1, NOW)).toThrow("invalid resume request key");
+      expect(store.startAttempt(key, 1, NOW)).toBe(true);
+      expect(() => store.finishAttempt(maskedKey, 1, "completed", null, NOW)).toThrow(
+        "invalid resume request key",
+      );
+      expect(() => store.finishAttempt(key, 1, "completed", { note: value }, NOW)).toThrow(
+        "unsafe",
+      );
+      expect(() => store.finishAttempt(key, 1, "completed", null, NOW, { note: value })).toThrow(
+        "unsafe",
+      );
+      expect(store.readAttempt(key, 1)).toMatchObject({ outcome: null, usage: null, result: null });
+      expect(store.finishAttempt(key, 1, "completed", null, NOW, { note: "plain fixture" })).toBe(
+        true,
+      );
     }));
 
   it("journals payload and references once, resolves exact replay and seals live snapshots", () =>

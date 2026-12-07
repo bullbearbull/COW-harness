@@ -579,6 +579,8 @@ CREATE TABLE IF NOT EXISTS resume_model_attempt (
 CREATE TRIGGER IF NOT EXISTS resume_checkpoint_project BEFORE INSERT ON resume_checkpoint
 WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.event_seq AND project_id = NEW.project_id)
 BEGIN SELECT RAISE(ABORT, 'invalid checkpoint event scope'); END;
+CREATE TRIGGER IF NOT EXISTS resume_checkpoint_immutable BEFORE UPDATE ON resume_checkpoint
+BEGIN SELECT RAISE(ABORT, 'immutable resume checkpoint'); END;
 CREATE TRIGGER IF NOT EXISTS resume_ref_project BEFORE INSERT ON resume_snapshot_ref
 WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.event_seq AND project_id = NEW.project_id)
   OR EXISTS (SELECT 1 FROM resume_model_request
