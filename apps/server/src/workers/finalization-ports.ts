@@ -132,6 +132,8 @@ export function publicationRefusalMessage(reason: PublicationRefusal): string {
 }
 
 export interface FinishResult {
+  /** Internal release evidence, never part of the published Worker result. */
+  verifiedRunnerPreparingSeq?: number;
   branch: string;
   headSha: string | null;
   filesChanged: string[];

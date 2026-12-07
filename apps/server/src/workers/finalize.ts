@@ -946,6 +946,9 @@ export class WorkerFinalizer {
     control.signal?.throwIfAborted();
     await this.#quiet(target);
     control.signal?.throwIfAborted();
+    const preparingSeq = this.#verifiedRunnerPreparation(target);
+    const runnerEvidence =
+      preparingSeq === undefined ? {} : { verifiedRunnerPreparingSeq: preparingSeq };
     await git.purge?.(id);
     control.signal?.throwIfAborted();
     // Recheck the actual PR-facing ref; never turn a moved remote ref into
@@ -1016,6 +1019,7 @@ export class WorkerFinalizer {
         board.recordUnpushed(target.issue.id, target.unpushed, plan.unpushedSha);
       if (!control.deferRelease) {
         board.finalizeSession(id, this.#meta(target), {
+          ...runnerEvidence,
           headSha: plan.headSha,
           filesChanged: plan.filesChanged,
           ...(plan.unpushedSha === null ? {} : { unpushedRef: target.unpushed }),
@@ -1026,6 +1030,7 @@ export class WorkerFinalizer {
     });
     if (!control.deferRelease) await this.cleanupReleasedSession(id, control.signal);
     return {
+      ...runnerEvidence,
       branch: target.branch,
       headSha: plan.headSha,
       filesChanged: plan.filesChanged,
@@ -1524,6 +1529,32 @@ export class WorkerFinalizer {
       signal?.throwIfAborted();
     }
     return { pushed: false, headSha: null, unconfirmed: true };
+  }
+
+  #verifiedRunnerPreparation(target: Target): number | undefined {
+    try {
+      const owner = this.#deps.workspace.preparationOwner?.();
+      if (!isPreparationOwner(owner)) return undefined;
+      const record = this.#deps.log
+        .list({
+          projectId: target.project.id,
+          sessionId: target.row.id,
+          types: ["session.preparing"],
+          latest: 1,
+        })
+        .at(-1);
+      // The scoped event sequence identifies the exact server preparation generation.
+      if (
+        record?.line.actor.kind === "worker" &&
+        record.line.actor.id === target.row.workerId &&
+        record.line.trust === "relay" &&
+        record.line.payload.issueId === target.issue.id &&
+        record.line.payload.runnerOwnerFingerprint === owner
+      )
+        return record.seq;
+    } catch {
+      // Unavailable ownership proof must not change normal release behavior.
+    }
   }
 
   async #quiet(target: Target): Promise<void> {

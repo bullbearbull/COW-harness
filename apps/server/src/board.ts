@@ -1365,6 +1365,7 @@ export class Board extends BoardData {
       headSha: string | null;
       unpushedRef?: string;
       filesChanged: string[];
+      verifiedRunnerPreparingSeq?: number;
       remoteConflict?: boolean;
       publicationRefused?: NonNullable<FinishRow["publicationRefusal"]>;
     },
@@ -1388,6 +1389,27 @@ export class Board extends BoardData {
         .set({ checkpointsPending: true })
         .where(eq(t.workerFinish.sessionId, id))
         .run();
+      const preparingSeq = detail?.verifiedRunnerPreparingSeq;
+      if (before.writes && preparingSeq !== undefined) {
+        // Private receipt; do not add evidence or fingerprints to the public event.
+        const key = `worker-runner-quiet:${id}:${preparingSeq}`;
+        this.#db
+          .insert(t.externalEffect)
+          .values({
+            key,
+            projectId: meta.projectId,
+            inputHash: createHash("sha256").update(key).digest("hex"),
+            result: {
+              disposition: "runner_owner_matched",
+              sessionId: id,
+              issueId: before.issueId,
+              preparingSeq,
+            },
+            createdAt: now,
+          })
+          .onConflictDoNothing()
+          .run();
+      }
       this.#event("session.finalized", meta.projectId, meta, {
         sessionId: id,
         issueId: before.issueId,

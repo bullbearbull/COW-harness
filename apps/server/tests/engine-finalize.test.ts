@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
@@ -316,6 +316,111 @@ function boardMeta(f: Awaited<ReturnType<typeof fixture>>) {
     threadId: f.call.threadId,
   };
 }
+
+it.each(["ordinary", "same Runner recovery", "different Runner recovery"] as const)(
+  "keeps Runner ownership evidence private and gates stopped DB rollback (%s)",
+  async (mode) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-runner-rollback-proof-"));
+    scratch.push(dir);
+    const dbPath = path.join(dir, "stop.sqlite");
+    const f = await fixture(
+      undefined,
+      JSON.stringify({ status: "done", summary: "Fixture finished." }),
+      dbPath,
+    );
+    const original = "original-runner-owner-fixture";
+    Object.assign(f.workspace, {
+      preparationOwner: () =>
+        mode === "different Runner recovery" ? "changed-runner-fixture" : original,
+    });
+    const { board, log, database } = f.engine;
+    const row = board.getSession(f.session);
+    if (row === undefined) throw new Error("Fixture session missing.");
+    const workerMeta = {
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker" as const, id: row.workerId },
+      trust: "relay" as const,
+    };
+    if (mode === "ordinary") {
+      const request = f.workers.started[0];
+      if (request === undefined) throw new Error("Fixture start missing.");
+      const worker = new BuiltinWorkers({
+        board,
+        log,
+        ids: f.engine.ids,
+        clock: f.engine.clock,
+        connector: f.engine.connector,
+        workspace: f.workspace,
+        finalizer: f.finalizer,
+      });
+      await worker.start(request);
+      await vi.waitFor(() => expect(board.getSession(f.session)?.state).toBe("complete"));
+    } else {
+      const payload = { sessionId: f.session, issueId: f.issueId };
+      log.append({
+        ...workerMeta,
+        type: "session.preparing",
+        payload: { ...payload, runnerOwnerFingerprint: original },
+      });
+      log.append({ ...workerMeta, type: "session.prepared", payload });
+      board.beginFinish(f.session, "error", [], true);
+      board.updateFinish(f.session, {
+        plan: {
+          headSha: null,
+          filesChanged: [],
+          resetHead: null,
+          unpushedSha: null,
+          consume: false,
+        },
+      });
+      await f.finalizer.recover();
+      expect(f.workspace.restores).toEqual([]);
+    }
+    expect(board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    const preparingSeq = log
+      .list({
+        projectId: f.projectId,
+        sessionId: f.session,
+        types: ["session.preparing"],
+        latest: 1,
+      })
+      .at(-1)?.seq;
+    expect(preparingSeq).toEqual(expect.any(Number));
+    const proof = board.getExternal(`worker-runner-quiet:${f.session}:${preparingSeq}`);
+    if (mode === "different Runner recovery") expect(proof).toBeUndefined();
+    else {
+      expect(proof?.result).toEqual({
+        disposition: "runner_owner_matched",
+        sessionId: f.session,
+        issueId: f.issueId,
+        preparingSeq,
+      });
+      expect(JSON.stringify(proof)).not.toContain(original);
+    }
+    const terminal = log.list({
+      projectId: f.projectId,
+      sessionId: f.session,
+      types: ["session.finalized"],
+    });
+    expect(terminal).toHaveLength(1);
+    expect(JSON.stringify(terminal)).not.toMatch(
+      /runner_owner_matched|verifiedRunnerPreparingSeq|original-runner-owner-fixture/,
+    );
+    const copy = path.join(dir, "stopped-copy.sqlite");
+    await database.sqlite.backup(copy);
+    const command = new URL(
+      "../../../scripts/check-server-redaction-rollback.mjs",
+      import.meta.url,
+    );
+    const result = spawnSync(process.execPath, [decodeURIComponent(command.pathname), copy], {
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(mode === "different Runner recovery" ? 1 : 0);
+    if (mode === "different Runner recovery")
+      expect(result.stderr).toContain("write preparation is unresolved");
+  },
+);
 
 describe("Worker finalization", () => {
   it.each([
