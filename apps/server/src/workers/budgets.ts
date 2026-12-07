@@ -72,6 +72,7 @@ function unlinkedAttemptUnknown(
     .iterate(projectId, roleId, cycle, cycle, cycle) as Iterable<
     ResumeAttemptKey & { startedAt: string; finishedAt: string | null }
   >;
+  let count = 0;
   for (const a of candidates) {
     if (
       cycle === null ||
@@ -79,9 +80,9 @@ function unlinkedAttemptUnknown(
       (a.finishedAt !== null && a.finishedAt >= cycle) ||
       active.has(readAttemptIdentity(a))
     )
-      return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
+      count++;
   }
-  return 0;
+  return count;
 }
 
 export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now: number) {

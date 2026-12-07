@@ -1087,6 +1087,32 @@ describe("COW-263 approved read recovery", () => {
     },
   );
 
+  it("counts every current-cycle unlinked attempt and still holds B1 Continue", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    replaySeed(f, "unknown");
+    replaySeed(f, "unknown");
+    const candidate = replaySeed(f, "unsent", "not_sent_budget_stop");
+    await stopBeforeReplay(f);
+    expect((await f.choose(candidate.session.key, "continue")).status).toBe(200);
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [
+        {
+          tickets: expect.arrayContaining([
+            expect.objectContaining({
+              sessionId: candidate.key.sessionId,
+              recovery: { state: "held", reason: "budget_unproven" },
+            }),
+          ]),
+        },
+      ],
+    });
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    expect(await (await f.roleBalances()).json()).toMatchObject({
+      budgets: [{ role: "explore", status: "unknown", remaining: null, unknownCalls: 2 }],
+    });
+    await f.noDispatch();
+  });
+
   it("allows the selected original that ended unknown in the previous budget cycle", async () => {
     const f = fixture({ replay: true, budget: roleBudget });
     const original = replaySeed(f, "unknown");
