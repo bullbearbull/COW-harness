@@ -2188,6 +2188,8 @@ describe("repository tools", () => {
     const f = await publicationFixture();
     const payload = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
     const original = await ok(f, f.call, "pr_open", payload);
+    expect(original).toMatchObject({ draft: true });
+    const oldReceipt = { number: original.number, url: original.url, headSha: original.headSha };
     const status = await f.repo.pullRequestIdentity(REPO, Number(original.number));
     const read = vi
       .spyOn(f.repo, "pullRequestIdentity")
@@ -2202,7 +2204,7 @@ describe("repository tools", () => {
       "pr_open",
       "fixture-legacy",
       hash,
-      JSON.stringify({ data: original }),
+      JSON.stringify({ data: oldReceipt }),
       "2000-01-01T00:00:00Z",
     );
     legacy.run(f.call.agent.id, "pr_open", "fixture-ambiguous", hash, "{}", "2000-01-01T00:00:00Z");
@@ -2212,7 +2214,7 @@ describe("repository tools", () => {
     ).toBe(0);
     expect(
       await ok(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-legacy" }),
-    ).toEqual(original);
+    ).toEqual(oldReceipt);
     expect(
       await fails(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-ambiguous" }),
     ).toMatchObject({ code: "conflict" });
@@ -2484,17 +2486,48 @@ describe("repository tools", () => {
     const find = vi.fn(async () => opened ?? null);
     Object.assign(f.repo, { findOpenPullRequest: find });
     const result = await ok(f, f.call, "pr_open", input);
-    expect(result).toMatchObject({ number: 1 });
+    expect(result).toMatchObject({
+      number: 1,
+      draft: true,
+      note: "Opened as a draft. Verified-head promotion is not available.",
+    });
     expect(find).toHaveBeenCalledWith({
       repo: REPO,
       head: BRANCH,
       base: "main",
       title: "Publish",
       body: "Fixture.",
+      draft: true,
     });
     expect(await ok(f, f.call, "pr_open", input)).toEqual(result);
     expect(f.repo.opened).toHaveLength(1);
     expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(1);
+  });
+
+  it("declines a host that does not support drafts before requesting repository effects", async () => {
+    const f = await publicationFixture();
+    Object.defineProperty(f.repo, "supportsDraftPullRequests", { value: undefined });
+    const create = vi.spyOn(f.repo, "openPullRequest");
+    const read = vi.spyOn(f.repo, "branchHead");
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "forbidden",
+      message: "This repository host cannot open draft pull requests.",
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("does not accept an ordinary pull as a new draft claim or attempt creation again", async () => {
+    const f = await publicationFixture();
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const existing = await f.repo.openPullRequest(input);
+    const create = vi.spyOn(f.repo, "openPullRequest").mockResolvedValue(existing);
+    Object.assign(f.repo, { findOpenPullRequest: vi.fn(async () => existing) });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(create).toHaveBeenCalledExactlyOnceWith({ ...input, draft: true });
+    expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
   });
 
   it("does not adopt a lookup whose scoped status disagrees or resend the mutation", async () => {

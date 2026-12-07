@@ -32,6 +32,7 @@ interface PullRequest {
   state: PullRequestStatus["state"];
   headSha: string;
   mergeSha?: string;
+  draft?: true;
 }
 
 interface PullSnapshot {
@@ -94,6 +95,7 @@ function validPull(value: unknown): value is PullRequest {
   validateBranch(value.head);
   validateBranch(value.base);
   validateSha(value.headSha);
+  if ("draft" in value && value.draft !== true) return false;
   if ("mergeSha" in value) {
     if (typeof value.mergeSha !== "string") return false;
     validateSha(value.mergeSha);
@@ -288,6 +290,7 @@ async function canonicalGitDirectory(directory: string): Promise<string> {
 }
 
 export class LocalGitRepoHost implements RepoHost {
+  readonly supportsDraftPullRequests = true;
   private readonly paths: Readonly<Record<string, string>>;
   private readonly git: string;
   private readonly env: NodeJS.ProcessEnv;
@@ -605,9 +608,15 @@ export class LocalGitRepoHost implements RepoHost {
         body: input.body,
         state: "open",
         headSha,
+        ...(input.draft ? { draft: true } : {}),
       });
       if (await this.storePulls(path, snapshot)) {
-        return { number, url: pullUrl(input.repo, number), headSha };
+        return {
+          number,
+          url: pullUrl(input.repo, number),
+          headSha,
+          ...(input.draft ? { draft: true } : {}),
+        };
       }
       if ((await this.pullOid(path)) === snapshot.oid) throw upstream();
     }
@@ -623,8 +632,16 @@ export class LocalGitRepoHost implements RepoHost {
       pull.head === input.head &&
       pull.base === input.base &&
       pull.title === input.title &&
-      pull.body === input.body
-        ? [{ number: index + 1, url: pullUrl(input.repo, index + 1), headSha: pull.headSha }]
+      pull.body === input.body &&
+      (!input.draft || pull.draft === true)
+        ? [
+            {
+              number: index + 1,
+              url: pullUrl(input.repo, index + 1),
+              headSha: pull.headSha,
+              ...(pull.draft ? { draft: true as const } : {}),
+            },
+          ]
         : [],
     );
     return candidates.length === 1 ? (candidates[0] ?? null) : null;

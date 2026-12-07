@@ -98,6 +98,7 @@ export class FakeWorkers implements WorkerGateway {
 }
 
 export class FakeRepo implements RepoHost {
+  readonly supportsDraftPullRequests = true;
   readonly opened: Parameters<RepoHost["openPullRequest"]>[0][] = [];
   readonly merged: Parameters<RepoHost["mergePullRequest"]>[0][] = [];
   readonly deleted: Parameters<RepoHost["deleteBranch"]>[0][] = [];
@@ -111,7 +112,12 @@ export class FakeRepo implements RepoHost {
     const number = this.opened.length;
     const headSha = (await this.branchHead(input.repo, input.head)) ?? "a".repeat(40);
     this.heads.set(`${input.repo}#${number}`, headSha);
-    return { number, url: `https://example.test/${input.repo}/pull/${number}`, headSha };
+    return {
+      number,
+      url: `https://example.test/${input.repo}/pull/${number}`,
+      headSha,
+      ...(input.draft ? { draft: true } : {}),
+    };
   }
 
   async pullRequestHead(repo: string, pr: number): Promise<string> {
