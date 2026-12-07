@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
 import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
@@ -2708,6 +2709,183 @@ describe("read Worker send journal", () => {
       f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
     ).toHaveLength(2);
   }, 11_000);
+
+  it.each([
+    "signed",
+    "unsupported option",
+    "extra signature fields",
+    "unsupported provider",
+    "invalid type",
+    "oversize",
+    "raw credential",
+    "encoded credential",
+  ])("preserves only bounded safe Anthropic reasoning signatures (%s)", async (kind) => {
+    const secret = "private signature test credential";
+    const fixtureSignature = Buffer.concat(
+      Array.from({ length: 9 }, (_, index) =>
+        createHash("sha512").update(`reasoning fixture ${index}`).digest(),
+      ),
+    ).toString("base64");
+    const signature =
+      kind === "invalid type"
+        ? 5
+        : kind === "oversize"
+          ? "ABCD".repeat(8193)
+          : kind === "raw credential"
+            ? secret
+            : kind === "encoded credential"
+              ? Buffer.from(secret).toString("base64")
+              : fixtureSignature;
+    const providerMetadata = {
+      anthropic: { signature, ...(kind === "extra signature fields" ? { other: true } : {}) },
+    };
+    const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+    const model = new MockLanguageModelV4({
+      provider: kind === "unsupported provider" ? "compatible.messages" : "anthropic.messages",
+      doGenerate: async (opts) => {
+        const result = await scripted.doGenerate(opts);
+        if (opts.prompt.some((message) => message.role === "tool")) return result;
+        return {
+          ...result,
+          content: [
+            { type: "reasoning", text: "Check the named file.", providerMetadata },
+            ...(kind === "unsupported option"
+              ? [
+                  {
+                    type: "text" as const,
+                    text: "Extra option.",
+                    providerMetadata: { anthropic: { unknown: true } },
+                  },
+                ]
+              : []),
+            ...result.content,
+          ],
+        };
+      },
+    });
+    const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(secret) });
+    await f.start();
+    await f.until(kind === "signed" ? "complete" : "error");
+    const snapshots = f.engine.database.sqlite
+      .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+      .all() as { input_json: string }[];
+    expect(model.doGenerateCalls).toHaveLength(kind === "signed" ? 2 : 1);
+    if (kind === "signed") {
+      expect(model.doGenerateCalls[1]?.prompt).toEqual(
+        JSON.parse(snapshots[1]?.input_json ?? "null").prompt,
+      );
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject({
+        content: [{ type: "reasoning", providerMetadata }, { type: "tool-call" }],
+      });
+      expect(snapshots[1]?.input_json).toContain(fixtureSignature);
+      expect(f.workspace.calls).toHaveLength(1);
+    } else {
+      expect(snapshots).toHaveLength(1);
+      if (kind === "unsupported option") {
+        expect(snapshots[0]?.input_json).not.toContain("unknown");
+      } else {
+        expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toEqual({
+          disposition: "completed_result_rejected",
+        });
+      }
+      expect(f.workspace.calls).toHaveLength(kind === "unsupported option" ? 1 : 0);
+    }
+  });
+
+  it.each(["", " \t\n", "{invalid"])(
+    "journals only blank tool arguments as an empty object (%j)",
+    async (input) => {
+      const scripted = scriptedModel([
+        { calls: [{ name: "git_status", input: {} }] },
+        { text: DONE },
+      ]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const result = await scripted.doGenerate(opts);
+          return {
+            ...result,
+            content: result.content.map((part) =>
+              part.type === "tool-call" ? { ...part, input } : part,
+            ),
+          };
+        },
+      });
+      const f = fixture(model, { ...reader, spec: { writesBranch: false, tools: ["git_status"] } });
+      const blank = input.trim() === "";
+      await f.start();
+      await f.until(blank ? "complete" : "error");
+      expect(model.doGenerateCalls).toHaveLength(blank ? 2 : 1);
+      expect(f.workspace.calls.map(({ tool, input }) => ({ tool, input }))).toEqual(
+        blank ? [{ tool: "git_status", input: {} }] : [],
+      );
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject(
+        blank
+          ? { content: [{ toolName: "git_status", input: {}, slot: 0 }] }
+          : { disposition: "completed_result_rejected" },
+      );
+    },
+  );
+
+  it("retains drained instructions for a later prompt without automatic send or repeating a tool", async () => {
+    const entered = gate();
+    const release = gate();
+    const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+    let call = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (opts) => {
+        if (++call === 1) {
+          entered.open();
+          await release.waiting;
+        }
+        return scripted.doGenerate(opts);
+      },
+    });
+    const f = fixture(model, {
+      ...reader,
+      maskCredential: exactCredentialMask("dummy configured credential"),
+    });
+    const original = ResumeStore.prototype.recordIntent;
+    let writes = 0;
+    vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementation(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      if (++writes === 2) throw new Error("synthetic storage refusal");
+      return original.apply(this, args);
+    });
+    const first = "Check the first queued item.";
+    const second = "Then check the second queued item.";
+    const next = "Continue after the store is ready.";
+    await f.start();
+    await entered.waiting;
+    await f.workers.prompt(f.row.id, first);
+    await f.workers.prompt(f.row.id, second);
+    release.open();
+    await f.until("awaitingInput");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toHaveLength(1);
+    expect(f.matching(WORKER_FAILED)).toEqual([]);
+    expect(f.activities().filter(({ type }) => type === "error")).toMatchObject([
+      {
+        body: "The model journal did not send 2 queued instruction(s). They remain queued for the next Worker prompt.",
+      },
+    ]);
+    await f.workers.prompt(f.row.id, next);
+    await f.until("complete");
+    expect(model.doGenerateCalls).toHaveLength(2);
+    const resumed = model.doGenerateCalls[1]?.prompt;
+    expect(resumed?.map(({ role }) => role)).toContain("tool");
+    expect(
+      resumed
+        ?.flatMap((message) =>
+          message.role === "user"
+            ? message.content.map((part) => (part.type === "text" ? part.text : ""))
+            : [],
+        )
+        .slice(-3),
+    ).toEqual([first, second, next]);
+    expect(f.workspace.calls).toHaveLength(1);
+  });
 
   it.each(["failed write", "escaped secret", "marker also unavailable"])(
     "never dispatches tools or resends on completion rejection (%s)",

@@ -233,6 +233,20 @@ export function redactText(
   return redactSecrets(credentialsSafe).text;
 }
 
+/** Only for the journal's bounded, structured reasoning signature field. */
+export function reasoningSignatureHasCredential(value: string, mask: CredentialMask): boolean {
+  const findings = scanSecrets(value);
+  const decoded = Buffer.from(value, "base64").toString("utf8");
+  // High entropy over the entire signature is expected; concrete matches are not.
+  return (
+    exactRanges(value, mcpTokenPattern(), mask).length !== 0 ||
+    findings.some(
+      ({ kind, start, end }) => kind !== "high_entropy" || start !== 0 || end !== value.length,
+    ) ||
+    redactText(decoded, mask) !== decoded
+  );
+}
+
 /** Snapshots omit adapter transport metadata; other records preserve the field shape. */
 export function omitSnapshotMetadata(key: string): boolean {
   return OMITTED_METADATA.test(key);

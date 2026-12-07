@@ -7,6 +7,13 @@ import { type CredentialMask, exactCredentialMask, redactText } from "../redacti
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
 
 const refused = () => new Error("The read Worker model journal blocked this step.");
+// Only a refusal before the first adapter invocation can prove nothing was sent.
+export class ReadWorkerJournalUnsent extends Error {
+  constructor() {
+    super("The read Worker model journal blocked this step before sending.");
+  }
+}
+
 const rejected = { disposition: "completed_result_rejected" };
 
 export function readWorkerSendJournal(
@@ -66,7 +73,7 @@ export function readWorkerSendJournal(
           throw refused();
       } catch {
         current.blocked = true;
-        throw refused();
+        throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
       }
       const response = await Promise.resolve()
         .then(doGenerate)
@@ -94,8 +101,15 @@ export function readWorkerSendJournal(
         });
         let slot = 0;
         const content = response.content.map((part) => {
-          if (part.type === "text" || part.type === "reasoning")
-            return { type: part.type, text: part.text };
+          if (part.type === "text") return { type: part.type, text: part.text };
+          if (part.type === "reasoning")
+            return {
+              type: part.type,
+              text: part.text,
+              ...(part.providerMetadata?.anthropic?.signature === undefined
+                ? {}
+                : { providerMetadata: part.providerMetadata }),
+            };
           if (part.type !== "tool-call" || part.providerExecuted) throw refused();
           // Check the source tokens too: JSON.parse would drop duplicate keys.
           if (workerResultJsonNeedsRedaction(part.input, redact)) throw refused();
@@ -104,7 +118,7 @@ export function readWorkerSendJournal(
             toolCallId: part.toolCallId,
             toolName: part.toolName,
             slot: slot++,
-            input: JSON.parse(part.input),
+            input: part.input.trim() === "" ? {} : JSON.parse(part.input),
           };
         });
         const id = response.response?.id;
@@ -126,6 +140,7 @@ export function readWorkerSendJournal(
             },
             clock.iso(),
             { content, finishReason: response.finishReason.unified, ...providerId },
+            model.provider,
           )
         )
           throw refused();

@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { type CredentialMask, redactText, sensitiveField } from "../redaction.js";
+import { getAdapter } from "../models/adapters.js";
+import {
+  type CredentialMask,
+  reasoningSignatureHasCredential,
+  redactText,
+  sensitiveField,
+} from "../redaction.js";
 
 export const RESUME_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_REFS = 4096;
@@ -47,7 +53,47 @@ function request(key: Request) {
   return [...scope(key), key.requestKey] as const;
 }
 
-function serialize(input: unknown, mask: CredentialMask, sdkInput = false): string {
+type SerializeMode = "sdk-input" | "sdk-result";
+
+function ownData(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor?.enumerable && "value" in descriptor ? descriptor.value : undefined;
+}
+
+function onlyField(value: unknown, key: string): unknown {
+  const field = ownData(value, key);
+  if (field === undefined || Reflect.ownKeys(value as object).length !== 1)
+    throw new Error("unsafe resume snapshot");
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null)
+    throw new Error("invalid resume snapshot");
+  return field;
+}
+
+function serializeReasoningSignature(options: unknown, mask: CredentialMask): string {
+  const signature = onlyField(onlyField(options, "anthropic"), "signature");
+  if (
+    typeof signature !== "string" ||
+    signature.length > 32 * 1024 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(signature) ||
+    Buffer.from(signature, "base64").toString("base64") !== signature ||
+    reasoningSignatureHasCredential(signature, mask)
+  )
+    throw new Error("unsafe resume snapshot");
+  return JSON.stringify({ anthropic: { signature } });
+}
+
+function serialize(
+  input: unknown,
+  mask: CredentialMask,
+  mode?: SerializeMode,
+  provider?: string,
+): string {
+  const sdkInput = mode === "sdk-input";
+  const messagesAdapter =
+    provider?.endsWith(".messages") === true &&
+    getAdapter(provider.slice(0, -".messages".length))?.protocol === "anthropic";
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -67,8 +113,8 @@ function serialize(input: unknown, mask: CredentialMask, sdkInput = false): stri
       throw new Error("unsafe resume snapshot");
     push(JSON.stringify(value));
   };
-  const visit = (value: unknown, depth: number) => {
-    if (depth > 64) throw new Error("invalid resume snapshot");
+  const visit = (value: unknown, path: (string | number)[], assistant = false) => {
+    if (path.length > 64) throw new Error("invalid resume snapshot");
     if (typeof value === "string") return safeString(value);
     if (
       value === null ||
@@ -85,7 +131,7 @@ function serialize(input: unknown, mask: CredentialMask, sdkInput = false): stri
         if (i) push(",");
         const descriptor = Object.getOwnPropertyDescriptor(value, i);
         if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
-        visit(descriptor.value, depth + 1);
+        visit(descriptor.value, [...path, i], assistant);
       }
       push("]");
       return;
@@ -108,6 +154,30 @@ function serialize(input: unknown, mask: CredentialMask, sdkInput = false): stri
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
       if (sdkInput && descriptor.value === undefined) continue;
+      if (
+        messagesAdapter &&
+        ownData(value, "type") === "reasoning" &&
+        ((sdkInput &&
+          assistant &&
+          key === "providerOptions" &&
+          path.length === 4 &&
+          path[0] === "prompt" &&
+          typeof path[1] === "number" &&
+          path[2] === "content" &&
+          typeof path[3] === "number") ||
+          (mode === "sdk-result" &&
+            key === "providerMetadata" &&
+            path.length === 2 &&
+            path[0] === "content" &&
+            typeof path[1] === "number"))
+      ) {
+        if (emitted) push(",");
+        emitted = true;
+        push(JSON.stringify(key));
+        push(":");
+        push(serializeReasoningSignature(descriptor.value, mask));
+        continue;
+      }
       const isCounter =
         USAGE_COUNTERS.has(key) &&
         (descriptor.value === null ||
@@ -121,11 +191,20 @@ function serialize(input: unknown, mask: CredentialMask, sdkInput = false): stri
       emitted = true;
       safeString(key);
       push(":");
-      visit(descriptor.value, depth + 1);
+      visit(
+        descriptor.value,
+        [...path, key],
+        assistant ||
+          (path.length === 2 &&
+            path[0] === "prompt" &&
+            typeof path[1] === "number" &&
+            key === "content" &&
+            ownData(value, "role") === "assistant"),
+      );
     }
     push("}");
   };
-  visit(input, 0);
+  visit(input, []);
   return chunks.join("");
 }
 
@@ -252,7 +331,13 @@ export class ResumeStore {
   ): { snapshotId: string; replay: boolean } {
     const args = this.#writeRequest(key);
     if (eventSeqs.length > MAX_REFS) throw new Error("too many resume references");
-    const inputJson = serialize(input, this.mask, mode === "sdk-input");
+    const provider = mode === "sdk-input" ? ownData(input, "provider") : undefined;
+    const inputJson = serialize(
+      input,
+      this.mask,
+      mode,
+      typeof provider === "string" ? provider : undefined,
+    );
     return this.sqlite
       .transaction(() => {
         const readSize = this.sqlite.prepare(
@@ -342,9 +427,18 @@ export class ResumeStore {
     usage: unknown,
     at: string,
     result: unknown = null,
+    sdkResultProvider?: string,
   ): boolean {
     const usageJson = usage === null ? null : serialize(usage, this.mask);
-    const resultJson = result === null ? null : serialize(result, this.mask);
+    const resultJson =
+      result === null
+        ? null
+        : serialize(
+            result,
+            this.mask,
+            sdkResultProvider === undefined ? undefined : "sdk-result",
+            sdkResultProvider,
+          );
     if (Buffer.byteLength(usageJson ?? "") + Buffer.byteLength(resultJson ?? "") > RESUME_MAX_BYTES)
       throw new Error("resume attempt exceeds 8 MiB");
     return (

@@ -17,7 +17,7 @@ import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
-import { readWorkerSendJournal } from "./send-journal.js";
+import { ReadWorkerJournalUnsent, readWorkerSendJournal } from "./send-journal.js";
 import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
@@ -369,7 +369,8 @@ export class ModelConnector {
       if (
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||
-        cause instanceof PlanPresetDisabled
+        cause instanceof PlanPresetDisabled ||
+        cause instanceof ReadWorkerJournalUnsent
       )
         throw cause;
       // SDK errors can carry whole upstream responses and request metadata.

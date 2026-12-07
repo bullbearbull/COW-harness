@@ -27,6 +27,7 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
+import { ReadWorkerJournalUnsent } from "../models/send-journal.js";
 import {
   type WorkerGateway,
   WorkerPromptRejected,
@@ -161,6 +162,7 @@ interface Runtime {
   deadline?: Deadline;
   runLimitReached?: true;
   resultRedacted?: true;
+  journalWaiting?: boolean;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -410,6 +412,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   #startTurn(session: Runtime, first: boolean): void {
+    session.journalWaiting = false;
     const run = Promise.resolve().then(() => this.#run(session, first));
     // Observe failures in the background without replacing the promise awaited by cancel().
     session.running = run;
@@ -428,7 +431,7 @@ export class BuiltinWorkers implements WorkerGateway {
       void this.#finish(session, { kind: "canceled", reason: session.canceled }).catch(() => {
         console.error("Could not finish Worker session cancellation.");
       });
-    } else if (!session.closing && session.prompts.length > 0) {
+    } else if (!session.closing && !session.journalWaiting && session.prompts.length > 0) {
       this.#startTurn(session, false);
     }
   }
@@ -567,6 +570,7 @@ export class BuiltinWorkers implements WorkerGateway {
           ? { kind: "error", message: result.summary, retainOnly: true }
           : { kind: "done", result };
     } catch (error) {
+      if (session.journalWaiting && error instanceof ReadWorkerJournalUnsent) return;
       session.acceptingPrompts = false;
       // A provider may reject after the wall-clock limit, but before the
       // deadline callback runs. Keep normal cleanup and the original outcome.
@@ -828,6 +832,9 @@ export class BuiltinWorkers implements WorkerGateway {
       let result: WorkerResult | undefined;
       let lastRequest = session.history;
       const conversation = session.history;
+      let unsent: QueuedPrompt[] = [];
+      let beforeSend = conversation;
+      let previousFingerprint = session.activeFingerprint;
       const run = connector.run({
         role: request.role,
         model: request.model,
@@ -870,6 +877,9 @@ export class BuiltinWorkers implements WorkerGateway {
             prepareStep: async ({ messages, stepNumber }) => {
               checkTime();
               if (remaining === 0) throw stepLimit();
+              const priorMessages = stepNumber === 0 ? conversation : messages;
+              beforeSend = priorMessages;
+              previousFingerprint = session.activeFingerprint;
               remaining--;
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
@@ -916,6 +926,7 @@ export class BuiltinWorkers implements WorkerGateway {
                   if (entry.deferredActivity !== undefined) {
                     try {
                       this.#emit(session, { type: "prompt", body: entry.deferredActivity });
+                      delete entry.deferredActivity;
                     } catch {
                       console.warn("The Worker could not record an accepted queued directive.");
                     }
@@ -954,6 +965,7 @@ export class BuiltinWorkers implements WorkerGateway {
                 return false;
               });
               const submitted = pending.filter((entry) => entry !== session.repairPrompt);
+              unsent = submitted;
               if (submitted.length > 0) {
                 // Use the directive(s) consumed by this request, never a later
                 // queued submission. A mixed batch cannot prove one identity.
@@ -977,10 +989,7 @@ export class BuiltinWorkers implements WorkerGateway {
                 }
               }
               lastRequest = this.#rewriteDenied(
-                [
-                  ...(stepNumber === 0 ? conversation : messages),
-                  ...pending.map(({ message }) => message),
-                ],
+                [...priorMessages, ...pending.map(({ message }) => message)],
                 session.denied,
               );
               return { messages: lastRequest, ...(correcting ? { activeTools: [] } : {}) };
@@ -1016,7 +1025,35 @@ export class BuiltinWorkers implements WorkerGateway {
             },
           }),
       });
-      await abortable(run, signal);
+      try {
+        await abortable(run, signal);
+      } catch (error) {
+        if (
+          error instanceof ReadWorkerJournalUnsent &&
+          !signal.aborted &&
+          !session.closing &&
+          unsent.length > 0
+        ) {
+          session.prompts.unshift(...unsent);
+          session.history = this.#rewriteDenied(beforeSend, session.denied);
+          session.activeFingerprint = previousFingerprint;
+          session.acceptingPrompts = true;
+          session.journalWaiting = true;
+          try {
+            this.#emit(
+              session,
+              {
+                type: "error",
+                body: `The model journal did not send ${unsent.length} queued instruction(s). They remain queued for the next Worker prompt.`,
+              },
+              "awaitingInput",
+            );
+          } catch {
+            console.warn("Could not record the Worker journal refusal notice.");
+          }
+        }
+        throw error;
+      }
       if (session.resultRedacted) throw new ToolFailure("forbidden", REDACTED_RESULT_NOTICE);
       checkTime();
       const step = last as ModelStep | undefined;
