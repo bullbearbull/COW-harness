@@ -117,6 +117,9 @@ export function configuredRepoHost(
     repository,
     checkoutSource,
     repo: {
+      ...(mode === "github" && host.supportsDraftPullRequests
+        ? { supportsDraftPullRequests: true }
+        : {}),
       ...(host.repositoryIdentity === undefined
         ? {}
         : {

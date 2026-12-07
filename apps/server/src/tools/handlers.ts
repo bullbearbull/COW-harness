@@ -1206,7 +1206,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ) {
         throw new ToolFailure("forbidden", "The branch is not paired to an issue in this thread.");
       }
-      return openPublicationPull({
+      const opened = await openPublicationPull({
         board,
         log,
         host: deps.repo,
@@ -1216,6 +1216,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         issueId: issue.id,
         legacyRepo: input.repo,
       });
+      return opened.draft === true
+        ? { ...opened, note: "Opened as a draft. Verified-head promotion is not available." }
+        : opened.legacyNonDraft
+          ? { ...opened, note: "Non-draft PR (pre-upgrade request)." }
+          : opened;
     },
 
     pr_link_issue: async (input, call) => {

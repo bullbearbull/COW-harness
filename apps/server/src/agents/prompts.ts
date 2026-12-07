@@ -80,7 +80,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   worker_cancel: "Stop a Worker session.",
   repo_branch_verify: "Check a branch on the repository host.",
   checks_run: "Run the check commands.",
-  pr_open: "Open a pull request. Its title and body must not carry names, mentions or secrets.",
+  pr_open:
+    "Open a draft pull request. Promotion to ready for review after verification is not available. Its title and body must not carry names, mentions or secrets.",
   pr_link_issue: "Link a pull request to an issue on the board.",
   pr_status: "Read a pull request's status.",
   decision_execute:

@@ -332,7 +332,7 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
     const [card] = detail.decisions;
     expect(card).toMatchObject({ status: "open" });
     if (!card) throw new Error("No HTTP decision");
-    expect(outbound).toHaveBeenCalledExactlyOnceWith(request);
+    expect(outbound).toHaveBeenCalledExactlyOnceWith({ ...request, draft: true });
     expect(merge).not.toHaveBeenCalled();
     expect(await fixture.repo.branchHead(REPO, "main")).toBe(fixture.base);
 

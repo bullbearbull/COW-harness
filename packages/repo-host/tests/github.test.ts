@@ -261,6 +261,34 @@ describe("GitHub repo host", () => {
     });
   });
 
+  it("sends a requested draft and only reports draft when the GitHub response confirms it", async () => {
+    const pull = { number: 8, html_url: "https://host.invalid/pr", head: { sha: HEAD } };
+    const { adapter, fetch } = host(json({ ...pull, draft: true }), json(pull));
+    const input = {
+      repo: REPO,
+      head: "cow/topic",
+      base: "main",
+      title: "Title",
+      body: "Description",
+      draft: true,
+    } as const;
+    await expect(adapter.openPullRequest(input)).resolves.toMatchObject({ draft: true });
+    expect(fetch.mock.calls[0]).toEqual([
+      `${ROOT}/pulls`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          head: input.head,
+          base: input.base,
+          body: input.body,
+          draft: true,
+        }),
+      }),
+    ]);
+    await expect(adapter.openPullRequest(input)).resolves.not.toHaveProperty("draft");
+  });
+
   it("reads a pull request head without a request body", async () => {
     const { adapter, fetch } = host(json({ head: { sha: HEAD } }));
     await expect(adapter.pullRequestHead(REPO, 5)).resolves.toBe(HEAD);

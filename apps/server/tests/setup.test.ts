@@ -138,7 +138,7 @@ describe("first-run API", () => {
     expect(board.getProject(s.projectId)?.settings).toEqual(before);
     expect(rejected.status).toBe(409);
     expect(await rejected.json()).toMatchObject({
-      error: { code: "conflict" },
+      error: { code: "conflict", message: expect.stringContaining("verify its origin") },
       pendingRepositoryEffects: 2,
     });
     const baseRejected = await s.app.request(

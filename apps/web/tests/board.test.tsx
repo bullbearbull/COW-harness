@@ -748,8 +748,12 @@ function fakeBoardServer(initialSetup: SetupStatus = COMPLETE_SETUP) {
       const top = comments[0];
       if (top !== undefined) comments[0] = { ...top, body: text, editedAt: TS };
     },
-    editLink(state: string, head: string) {
-      currentLink = { ...link, externalState: { state, head } };
+    editLink(state: string, head: string, legacyNonDraft?: true) {
+      currentLink = {
+        ...link,
+        ...(legacyNonDraft ? { legacyNonDraft } : {}),
+        externalState: { state, head },
+      };
     },
     refreshUsage(hold?: Promise<void>) {
       usageVersion++;
@@ -1395,6 +1399,17 @@ describe("focused board queries and comment submission", () => {
     expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
     expect(keys[1]).toBe(keys[0]);
     expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("labels a linked PR with a verified pre-upgrade non-draft receipt", async () => {
+    const server = fakeBoardServer();
+    await openIssue(server);
+    await screen.findByText(/Stored PR state: open/);
+    await act(async () => {
+      server.editLink("open", "saved-head", true);
+      server.emit("issue.pull_open_reconciled", { issueId: issue.id, legacyNonDraft: true });
+    });
+    expect(await screen.findByText("Non-draft PR (pre-upgrade request).")).toBeTruthy();
   });
 
   it("refreshes only the issue's links and ignores comment changes to another issue", async () => {

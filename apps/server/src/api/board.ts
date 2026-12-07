@@ -5,6 +5,7 @@ import type { Board, ChangeMeta, IssueFilter, IssueRow, ProjectRow, SessionRow }
 import type { Engine } from "../engine.js";
 import type { StoredEvent } from "../events/log.js";
 import { refreshablePullLinkIds } from "../repositories/pull-refresh.js";
+import { projectSettings } from "../settings.js";
 import { runBoardPost } from "../tools/board-post.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
@@ -582,6 +583,28 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
     const managedLinks = links.filter((link) => refreshable.has(link.id));
     const verified = board.verifiedPullCheckIds(issue, managedLinks);
     const blocked = board.blockedPullCompletionIds(issue, managedLinks);
+    const repo = projectSettings(project).repo;
+    const legacyNonDraftUrls = new Set<string>();
+    if (repo !== undefined && managedLinks.length > 0) {
+      const nonDraft = new Set(
+        engine.log
+          .list({ projectId: project.id, issueId: issue.id, types: ["issue.pull_open_reconciled"] })
+          .map(({ line }) => line.payload)
+          .filter(
+            (entry) =>
+              entry.repo === repo && entry.draft === false && entry.legacyNonDraft === true,
+          )
+          .map((entry) => entry.number),
+      );
+      if (nonDraft.size > 0)
+        for (const pull of board.listIssuePulls(
+          issue.id,
+          repo,
+          managedLinks.map((link) => link.url),
+        )) {
+          if (nonDraft.has(pull.pr)) legacyNonDraftUrls.add(pull.url);
+        }
+    }
     return c.json({
       links: links.map((link) => ({
         ...link,
@@ -589,6 +612,9 @@ export function registerBoardApi(app: Hono<ApiEnv>, engine: Engine): void {
           ? link.externalState
           : withoutPullCheck(link.externalState),
         ...(refreshable.has(link.id) ? { refreshable: true } : {}),
+        ...(refreshable.has(link.id) && legacyNonDraftUrls.has(link.url)
+          ? { legacyNonDraft: true as const }
+          : {}),
         ...(blocked.has(link.id) ? { completionBlocked: "issue_status_changed" as const } : {}),
         ...(verified.has(link.id) ? { checkedAt: link.externalState?.checkedAt } : {}),
       })),
