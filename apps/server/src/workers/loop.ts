@@ -45,6 +45,7 @@ import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js"
 import { notFound, ToolFailure } from "../tools/errors.js";
 import {
   assertWorkerBudget,
+  flushPendingBudgetHolds,
   isBudgetHeld,
   recordRuntimeBudgetHold,
   WorkerBudgetHeld,
@@ -250,6 +251,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   /** Cancel and await every in-process session, within Engine’s shared shutdown budget. */
   shutdown(): Promise<void> | undefined {
+    if (!this.#shutdown.signal.aborted) flushPendingBudgetHolds(this.#deps.log);
     this.#shutdown.abort(new Error("The engine is shutting down."));
     if (this.#runs.size === 0) return undefined;
     return Promise.allSettled(

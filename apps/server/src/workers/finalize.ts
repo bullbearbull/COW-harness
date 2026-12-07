@@ -574,10 +574,7 @@ export class WorkerFinalizer {
         return;
       }
     }
-    if (cancelHeld && finish?.outcome !== "canceled") {
-      if (finish?.plan || finish?.proposal) return; // An existing effect may require reconciliation.
-      if (finish) board.updateFinish(session.id, { outcome: "canceled", retainOnly: true });
-    }
+    if (cancelHeld && finish?.outcome !== "canceled" && (finish?.plan || finish?.proposal)) return; // An existing effect may require reconciliation.
     const outcome =
       (cancelHeld ? "canceled" : finish?.outcome) ??
       (prepare?.phase === "session.prepare_discarded" && prepare.outcome === "canceled"
@@ -889,7 +886,24 @@ export class WorkerFinalizer {
     const { board, log, workspace, git } = this.#deps;
     control.signal?.throwIfAborted();
     const target = this.#target(id);
-    const start = board.beginFinish(id, outcome, control.unpushedRefs ?? [], control.retainOnly);
+    const start =
+      outcome === "canceled" &&
+      target.row.finalizedAt === null &&
+      isBudgetHeld(log, target.project.id, id, target.issue.id)
+        ? log.transaction(() => {
+            const prior = board.beginFinish(id, "canceled", control.unpushedRefs ?? [], true);
+            if (prior.outcome === "canceled" && (prior.retainOnly || prior.plan || prior.proposal))
+              return prior;
+            // Do not rewrite a plan or proposal that may describe a prior publication.
+            if (prior.plan || prior.proposal)
+              throw new ToolFailure(
+                "conflict",
+                "Prior Worker finalization requires reconciliation.",
+              );
+            board.updateFinish(id, { outcome: "canceled", retainOnly: true });
+            return board.beginFinish(id, "canceled");
+          })
+        : board.beginFinish(id, outcome, control.unpushedRefs ?? [], control.retainOnly);
     if (target.row.finalizedAt !== null) {
       const plan = Plan.safeParse(start.plan);
       return {

@@ -496,10 +496,10 @@ async function processReserved(
     preflight,
   ).catch((error: unknown) => {
     if (!(error instanceof WorkerBudgetHeld)) throw error;
-    deps.log.transaction(() => {
-      if (deps.board.returnUnsentBoardDispatch(row.id, deps.dispatchBootId))
-        recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
-    });
+    const returned = deps.log.transaction(() =>
+      deps.board.returnUnsentBoardDispatch(row.id, deps.dispatchBootId),
+    );
+    if (returned) recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
   });
   if (outcome) finish(deps, row, "sending", outcome, post);
 }

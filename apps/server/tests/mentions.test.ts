@@ -2641,6 +2641,33 @@ it("keeps upper-layer chat active but blocks an allowed Worker fallback", async 
   expect(s.workers.started).toEqual([]);
 });
 
+it("keeps the boot-owned reservation known unsent when its budget hold write fails", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const winner = claim(...args);
+    if (winner) stopProjectBudget(s.engine, s.projectId);
+    return winner;
+  });
+  const append = s.engine.log.append.bind(s.engine.log);
+  const failed = vi.fn(() => {
+    throw new Error("Synthetic hold storage failure");
+  });
+  vi.spyOn(s.engine.log, "append").mockImplementation((entry) =>
+    entry.type === "session.budget_send_held" ? failed() : append(entry),
+  );
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  expect(failed).toHaveBeenCalledOnce();
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "reserved", sendingBootId: null, outcome: null },
+  ]);
+  expect(s.workers.started).toEqual([]);
+});
+
 it("settles a closed budget-held reservation and never sends its queued start", async () => {
   const s = fixture();
   const issue = s.issue();

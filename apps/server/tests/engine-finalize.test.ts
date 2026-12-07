@@ -58,6 +58,7 @@ import {
   openThread,
   scriptedModel,
   setup,
+  stopProjectBudget,
   testRole,
 } from "./helpers.js";
 
@@ -788,6 +789,128 @@ describe("Worker finalization", () => {
       state: "active",
       finalizedAt: null,
     });
+  });
+
+  it.each(["live cancellation", "interrupted cleanup"] as const)(
+    "persists a correction-held write cancellation before cleanup (%s)",
+    async (mode) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-held-write-cancel-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "held.sqlite");
+      const f = await fixture(
+        undefined,
+        JSON.stringify({ status: "done", summary: "Fixture change is ready." }),
+        databasePath,
+      );
+      const request = f.workers.started[0];
+      if (!request) throw new Error("Fixture start missing.");
+      f.workspace.dirty = ["src/fixture.ts"];
+      const inspect = f.workspace.inspect.bind(f.workspace);
+      vi.spyOn(f.workspace, "inspect").mockImplementation((id, attest) => {
+        if (attest === false) {
+          const stop = f.engine.board.workerBudgetBlock(f.projectId);
+          if (!stop) stopProjectBudget(f.engine, f.projectId);
+        }
+        return inspect(id, attest);
+      });
+      const worker = new BuiltinWorkers({
+        board: f.engine.board,
+        log: f.engine.log,
+        ids: f.engine.ids,
+        clock: f.engine.clock,
+        connector: f.engine.connector,
+        workspace: f.workspace,
+        finalizer: f.finalizer,
+      });
+      await worker.start(request);
+      await vi.waitFor(() =>
+        expect(
+          f.engine.log.list({ sessionId: f.session, types: ["session.budget_send_held"] }),
+        ).toHaveLength(1),
+      );
+      expect(f.engine.board.getFinish(f.session)).toMatchObject({
+        outcome: "done",
+        retainOnly: true,
+        plan: null,
+        proposal: null,
+      });
+      const cut = new AbortController();
+      const update = f.engine.board.updateFinish.bind(f.engine.board);
+      const planned: string[] = [];
+      vi.spyOn(f.engine.board, "updateFinish").mockImplementation((id, patch) => {
+        update(id, patch);
+        if (id === f.session && patch.plan) {
+          planned.push(f.engine.board.getFinish(id)?.outcome ?? "missing");
+          if (mode === "interrupted cleanup") cut.abort(new Error("Fixture process cut."));
+        }
+      });
+      if (mode === "live cancellation") {
+        await worker.cancel(f.session, "Explicit fixture cancellation.");
+        expect(f.engine.board.getSession(f.session)).toMatchObject({
+          state: "canceled",
+          headSha: null,
+          finalizedAt: expect.any(String),
+        });
+      } else {
+        await expect(
+          f.finalizer.finalize(f.session, "canceled", { signal: cut.signal }),
+        ).rejects.toThrow("Fixture process cut.");
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(f.engine.board.getFinish(f.session)?.plan).not.toBeNull();
+        await worker.shutdown();
+        await f.engine.close();
+        // Leave the first boot recovery unable to verify quiescence so the
+        // repeat owner cancellation must resume the same durable plan.
+        f.workspace.active = 1;
+        const quiet = scriptedModel([]).model;
+        const engine = new Engine({
+          databasePath,
+          models: { quiet: { model: quiet } },
+          defaults: { coordinator: "quiet", orchestrator: "quiet" },
+          repo: f.repo,
+          finalization: { workspace: f.workspace, git: f.git },
+        });
+        databases.push(engine);
+        await engine.recoverBoardDispatches();
+        expect(engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(engine.board.getFinish(f.session)).toMatchObject({
+          outcome: "canceled",
+          retainOnly: true,
+        });
+        f.workspace.active = 0;
+        expect(
+          await ok({ ...f, engine }, f.call, "worker_cancel", {
+            sessionId: f.session,
+            reason: "Repeat fixture cancellation.",
+          }),
+        ).toMatchObject({ state: "canceled" });
+        expect(engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+        expect(quiet.doGenerateCalls).toEqual([]);
+      }
+      expect(planned).toEqual(["canceled"]);
+      expect(f.git.pushes).toEqual([]);
+    },
+  );
+
+  it("does not replace a prior uncertain publication with a held cancellation", async () => {
+    const f = await fixture();
+    const { board, log } = f.engine;
+    const meta = { ...boardMeta(f), projectId: f.projectId };
+    board.setSessionState(f.session, "active", meta);
+    board.beginFinish(f.session, "done", [], true);
+    board.updateFinish(f.session, {
+      publicationRefusal: "push_outcome_unknown",
+      proposal: { candidate: CLEAN, base: BASE, expected: null, checkedFiles: ["src/file.ts"] },
+    });
+    const prior = board.getFinish(f.session);
+    recordBudgetHold(log, meta, f.session, f.issueId, "budget_stop_requested");
+    await expect(f.finalizer.finalize(f.session, "canceled")).rejects.toThrow(
+      "Prior Worker finalization requires reconciliation.",
+    );
+    expect(board.getFinish(f.session)).toEqual(prior);
+    expect(board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.workspace.operations).toEqual([]);
+    expect(f.git.pushes).toEqual([]);
   });
 
   it("holds the branch lease until process quiescence is verified", async () => {

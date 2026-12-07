@@ -5048,67 +5048,84 @@ it("records definite non-send when the budget stops after journal reservation", 
   expect(f.workspace.order).toEqual([]);
 });
 
-it("preserves the recorded nonterminal hold across deadline, stale watchdog, shutdown and DB reopen", async () => {
-  vi.useFakeTimers();
-  const dir = mkdtempSync(join(tmpdir(), "cow-budget-held-"));
-  const databasePath = join(dir, "held.sqlite");
-  const answer = scriptedModel([{ text: "format must be repaired" }]).model;
-  const model = new MockLanguageModelV4({
-    doGenerate: async (options) => {
-      stopProjectBudget(f.engine, f.project.id);
-      return answer.doGenerate(options);
-    },
-  });
-  const f = fixture(model, {
-    role: "explore",
-    journalReadWorkers: true,
-    ephemeralReadRuntime: true,
-    databasePath,
-    spec: { limits: { ...testRole("explore").limits, maxRunMinutes: 1 } },
-  });
-  try {
-    await f.start();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(f.matching("session.budget_send_held")).toHaveLength(1);
-    f.clock.advance(31 * 60_000);
-    await vi.advanceTimersByTimeAsync(31 * 60_000);
-    expect(f.matching(WORKER_STALE)).toEqual([]);
-    expect(f.state()).toBe("active");
-    await f.workers.shutdown();
-    expect(f.workspace.order).toEqual([]);
-    await f.engine.close();
-    const reopened = new Engine({
+it.each(["already stored", "shutdown flush"] as const)(
+  "preserves the nonterminal budget hold after DB reopen (%s)",
+  async (mode) => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), "cow-budget-held-"));
+    const databasePath = join(dir, "held.sqlite");
+    const answer = scriptedModel([{ text: "format must be repaired" }]).model;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        stopProjectBudget(f.engine, f.project.id);
+        return answer.doGenerate(options);
+      },
+    });
+    const f = fixture(model, {
+      role: "explore",
+      journalReadWorkers: true,
+      ephemeralReadRuntime: true,
       databasePath,
-      workers: new FakeWorkers(),
-      repo: unconnectedRepo,
-      recoverEphemeralReadRuntime: true,
-      clock: f.clock,
-      models: { quiet: { model: scriptedModel([]).model } },
-      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      spec: { limits: { ...testRole("explore").limits, maxRunMinutes: 1 } },
+    });
+    const append = f.engine.log.append.bind(f.engine.log);
+    let broken = mode === "shutdown flush";
+    let attempts = 0;
+    vi.spyOn(f.engine.log, "append").mockImplementation((entry) => {
+      if (entry.type === "session.budget_send_held") {
+        attempts++;
+        if (broken) throw new Error("Synthetic hold storage failure");
+      }
+      return append(entry);
     });
     try {
-      await reopened.recoverBoardDispatches();
-      expect(reopened.board.getSession(f.row.id)).toMatchObject({
-        state: "active",
-        finalizedAt: null,
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+      expect(f.matching("session.budget_send_held")).toHaveLength(broken ? 0 : 1);
+      if (!broken) {
+        f.clock.advance(31 * 60_000);
+        await vi.advanceTimersByTimeAsync(31 * 60_000);
+      }
+      broken = false;
+      expect(f.matching(WORKER_STALE)).toEqual([]);
+      expect(f.state()).toBe("active");
+      await f.workers.shutdown();
+      expect(f.workspace.order).toEqual([]);
+      await f.engine.close();
+      const reopened = new Engine({
+        databasePath,
+        workers: new FakeWorkers(),
+        repo: unconnectedRepo,
+        recoverEphemeralReadRuntime: true,
+        clock: f.clock,
+        models: { quiet: { model: scriptedModel([]).model } },
+        defaults: { coordinator: "quiet", orchestrator: "quiet" },
       });
-      expect(
-        reopened.log.list({ sessionId: f.row.id, types: ["session.budget_send_held"] }),
-      ).toHaveLength(1);
-      expect(
-        reopened.log.list({
-          sessionId: f.row.id,
-          types: ["session.read_stop_pending", "session.read_runtime_interrupted"],
-        }),
-      ).toEqual([]);
+      try {
+        await reopened.recoverBoardDispatches();
+        expect(reopened.board.getSession(f.row.id)).toMatchObject({
+          state: "active",
+          finalizedAt: null,
+        });
+        expect(
+          reopened.log.list({ sessionId: f.row.id, types: ["session.budget_send_held"] }),
+        ).toHaveLength(1);
+        expect(
+          reopened.log.list({
+            sessionId: f.row.id,
+            types: ["session.read_stop_pending", "session.read_runtime_interrupted"],
+          }),
+        ).toEqual([]);
+      } finally {
+        await reopened.close();
+      }
     } finally {
-      await reopened.close();
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    await f.engine.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 it("keeps the write session nonterminal when its finalization correction hits the budget stop", async () => {
   const model = scriptedModel([{ text: DONE }]).model;

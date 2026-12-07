@@ -15,7 +15,13 @@ export function assertWorkerBudget(board: Board, projectId: string): void {
   if (reason) throw new WorkerBudgetHeld(reason);
 }
 
-const pendingHolds = new WeakMap<EventLog, Set<string>>();
+const pendingHolds = new WeakMap<EventLog, Map<string, () => boolean>>();
+
+export function flushPendingBudgetHolds(log: EventLog): void {
+  for (const persist of [...(pendingHolds.get(log)?.values() ?? [])]) {
+    if (!persist()) console.error("Could not persist Worker budget hold before shutdown.");
+  }
+}
 const holdKey = (...scope: string[]) => JSON.stringify(scope);
 
 export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string, issueId: string) {
@@ -51,18 +57,24 @@ export function recordRuntimeBudgetHold(
   reason: WorkerBudgetHeld["reason"],
   signal: AbortSignal,
 ): void {
-  if (!pendingHolds.has(log)) pendingHolds.set(log, new Set());
-  const pending = pendingHolds.get(log);
+  const pending = pendingHolds.get(log) ?? new Map<string, () => boolean>();
+  pendingHolds.set(log, pending);
   const key = holdKey(meta.projectId, sessionId, issueId);
-  const retry = () => {
-    if (signal.aborted) return;
-    pending?.delete(key);
+  if (pending.has(key)) return;
+  const persist = () => {
+    pending.delete(key);
     try {
       recordBudgetHold(log, meta, sessionId, issueId, reason);
+      return true;
     } catch {
-      pending?.add(key);
-      setTimeout(retry, 1_000).unref();
+      pending.set(key, persist);
+      return false;
     }
   };
+  const retry = () => {
+    if (!signal.aborted && pending.get(key) === persist && !persist())
+      setTimeout(retry, 1_000).unref();
+  };
+  pending.set(key, persist);
   retry();
 }
