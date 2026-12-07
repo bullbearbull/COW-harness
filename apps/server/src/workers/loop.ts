@@ -33,9 +33,16 @@ import {
   type WorkerStart,
   WorkerStartRejected,
 } from "../ports.js";
+import { redactText } from "../redaction.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
+import {
+  correctionPrompt,
+  readWorkerResult,
+  workerPrompt,
+  workerResultJsonNeedsRedaction,
+  workerSystem,
+} from "./context.js";
 import {
   CheckpointMissing,
   type FinishControl,
@@ -50,6 +57,11 @@ import {
   recordCallIdentity,
   workerToolObservation,
 } from "./repeated-failures.js";
+import {
+  REDACTED_HOLD_STORAGE_NOTICE,
+  REDACTED_RESULT_NOTICE,
+  REDACTED_RESULT_REASON,
+} from "./result-protection.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -121,6 +133,7 @@ interface TerminalRecord {
   finalizerFailure?: string | undefined;
   verified?: FinishResult | undefined;
   checkpointMissing?: boolean;
+  holdFailed?: boolean;
 }
 
 interface Deadline {
@@ -146,6 +159,7 @@ interface Runtime {
   startedAt: number;
   deadline?: Deadline;
   runLimitReached?: true;
+  resultRedacted?: true;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -784,6 +798,7 @@ export class BuiltinWorkers implements WorkerGateway {
       });
     }
     const { request, row, issue, projectId } = session;
+    const redact = connector.redactOutputText?.bind(connector, request.model) ?? redactText;
     const prompt = session.history[0]?.content;
     if (typeof prompt !== "string") throw new Error("The Worker context is missing.");
     const retries = this.#deps.limits?.formatRetries ?? 2;
@@ -800,6 +815,7 @@ export class BuiltinWorkers implements WorkerGateway {
       checkTime();
       if (remaining === 0) throw stepLimit();
       let last: ModelStep | undefined;
+      let result: WorkerResult | undefined;
       let lastRequest = session.history;
       const conversation = session.history;
       const run = connector.run({
@@ -814,10 +830,11 @@ export class BuiltinWorkers implements WorkerGateway {
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
+          const { text, ...metadata } = entry as typeof entry & { text?: string };
           const payload =
-            "text" in entry && entry.text !== undefined
-              ? { ...entry, text: mask(entry.text, Number.MAX_SAFE_INTEGER) }
-              : { ...entry };
+            text !== undefined && !session.resultRedacted
+              ? { ...metadata, text: mask(text, Number.MAX_SAFE_INTEGER) }
+              : metadata;
           this.#deps.log.appendModelTurn(
             {
               projectId,
@@ -958,6 +975,29 @@ export class BuiltinWorkers implements WorkerGateway {
               return { messages: lastRequest, ...(correcting ? { activeTools: [] } : {}) };
             },
             onStepFinish: async (step) => {
+              if (
+                !signal.aborted &&
+                (!session.closing || session.repairing) &&
+                step.toolCalls.length === 0 &&
+                step.finishReason === "stop"
+              ) {
+                // Scan raw output as well as all decoded JSON tokens before
+                // the parser validates or discards any result fields.
+                let changed = redact(step.text) !== step.text;
+                if (!changed) {
+                  result = readWorkerResult(step.text, spec.writesBranch, redact, (json) => {
+                    changed = workerResultJsonNeedsRedaction(json, redact);
+                    return changed;
+                  });
+                }
+                // Set the disposition before the connector records model output.
+                // Usage metadata is retained, but the result body is not.
+                if (changed) {
+                  result = undefined;
+                  session.resultRedacted = true;
+                  session.acceptingPrompts = false;
+                }
+              }
               await options.onStepFinish?.(step);
               if (signal.aborted || (session.closing && !session.repairing)) return;
               last = step;
@@ -966,6 +1006,7 @@ export class BuiltinWorkers implements WorkerGateway {
           }),
       });
       await abortable(run, signal);
+      if (session.resultRedacted) throw new ToolFailure("forbidden", REDACTED_RESULT_NOTICE);
       checkTime();
       const step = last as ModelStep | undefined;
       if (step === undefined) throw new Error("The model returned no Worker step.");
@@ -983,14 +1024,6 @@ export class BuiltinWorkers implements WorkerGateway {
           `The model did not finish its Worker response: ${step.finishReason}.`,
         );
       }
-      const redactOutputText = connector.redactOutputText?.bind(connector);
-      const result = readWorkerResult(
-        step.text,
-        spec.writesBranch,
-        redactOutputText === undefined
-          ? undefined
-          : (text) => redactOutputText(request.model, text),
-      );
       if (result !== undefined && session.prompts.length === 0) {
         if (result.status !== "needs_input") session.acceptingPrompts = false;
         return result;
@@ -1258,7 +1291,13 @@ export class BuiltinWorkers implements WorkerGateway {
       // Keep the original failed disposition even if audit storage is down.
       failure = { cause };
       try {
-        if (log.isOpen) board.updateFinish(session.row.id, { retainOnly: true });
+        if (session.resultRedacted) {
+          // Correction has already committed retain-only before calling the model.
+          // This adds the reason without clearing that preexisting hold on failure.
+          await this.#persistRedactedHold(session, "done");
+        } else if (log.isOpen) {
+          board.updateFinish(session.row.id, { retainOnly: true });
+        }
       } catch (error) {
         recordFailure = { cause: error };
       }
@@ -1308,12 +1347,47 @@ export class BuiltinWorkers implements WorkerGateway {
     return session.finishing;
   }
 
+  async #persistRedactedHold(session: Runtime, outcome: Outcome["kind"]): Promise<boolean> {
+    const { board, log } = this.#deps;
+    for (let attempt = 1; log.isOpen; attempt++) {
+      try {
+        log.transaction(() => {
+          const finish = board.beginFinish(
+            session.row.id,
+            outcome,
+            session.request.unpushedRefs ?? [],
+            true,
+          );
+          board.updateFinish(session.row.id, {
+            retainOnly: true,
+            proposal: { ...finish.proposal, holdReason: REDACTED_RESULT_REASON },
+          });
+        });
+        return true;
+      } catch {
+        if (attempt === TERMINAL_ATTEMPTS) break;
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+      }
+    }
+    return false;
+  }
+
   async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
-    const abandoned = session.abandonedPreparation;
+    const { log } = this.#deps;
+    let holdFailed = false;
+    if (session.writes && session.resultRedacted) {
+      holdFailed = !(await this.#persistRedactedHold(session, outcome.kind));
+      // An unrecorded canceled disposition could be interpreted as publishable
+      // on restart. An error without a finish record defaults to retain-only.
+      if (holdFailed) {
+        outcome = { kind: "error", message: REDACTED_HOLD_STORAGE_NOTICE, retainOnly: true };
+      }
+    }
+    const abandoned = holdFailed ? undefined : session.abandonedPreparation;
     const preparationNotStarted = !session.preparationStarted;
     let stopped = false;
     let cleanupError: ToolFailure | undefined;
-    let finalizerFailure: string | undefined;
+    let finalizerFailure = holdFailed ? REDACTED_HOLD_STORAGE_NOTICE : undefined;
     try {
       // The runner is the only authority on whether processes stopped. Never
       // advance a failed stop into branch finalization or release.
@@ -1338,7 +1412,7 @@ export class BuiltinWorkers implements WorkerGateway {
     let finalized = false;
     let verified: undefined | FinishResult;
     let checkpointMissing = false;
-    if (session.writes && stopped && this.#deps.log.isOpen) {
+    if (session.writes && stopped && !holdFailed && log.isOpen) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
@@ -1353,7 +1427,8 @@ export class BuiltinWorkers implements WorkerGateway {
                 finalizer.finalize(session.row.id, outcome.kind, {
                   signal,
                   deferRelease: true,
-                  ...(outcome.kind === "error" && outcome.retainOnly === true
+                  ...(session.resultRedacted ||
+                  (outcome.kind === "error" && outcome.retainOnly === true)
                     ? { retainOnly: true }
                     : {}),
                   ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
@@ -1390,6 +1465,7 @@ export class BuiltinWorkers implements WorkerGateway {
       cleanupError,
       finalizerFailure,
       checkpointMissing,
+      holdFailed,
       verified:
         verified === undefined
           ? undefined
@@ -1451,9 +1527,11 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     session.terminalCommitted = true;
     this.#runs.delete(session.row.id);
-    void this.#recordLateDiscardAndRelease(session).catch(() => {
-      console.error("Could not finalize after the confirmed late Worker discard.");
-    });
+    if (!terminal.holdFailed) {
+      void this.#recordLateDiscardAndRelease(session).catch(() => {
+        console.error("Could not finalize after the confirmed late Worker discard.");
+      });
+    }
     if (terminal.outcome.kind === "canceled" && terminal.cleanupError !== undefined) {
       throw terminal.cleanupError;
     }
@@ -1495,9 +1573,20 @@ export class BuiltinWorkers implements WorkerGateway {
               },
         );
       }
+      const redactionNotice =
+        REDACTED_RESULT_NOTICE +
+        (terminal.holdFailed ? ` ${REDACTED_HOLD_STORAGE_NOTICE}` : "") +
+        (session.prompts.some((prompt) => prompt !== session.repairPrompt)
+          ? " One or more queued instructions were not processed."
+          : "");
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
+        if (session.resultRedacted) this.#emit(session, { type: "error", body: redactionNotice });
+      } else if (session.resultRedacted) {
+        // The session error is visible to people; the normal failure wake
+        // carries only its standard reason and scoped session/issue IDs.
+        this.#emit(session, { type: "error", body: redactionNotice }, "error");
       } else if (terminal.checkpointMissing) {
         this.#emit(
           session,
