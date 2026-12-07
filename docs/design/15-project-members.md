@@ -49,12 +49,26 @@ authorize against current state before effects or replay of stored receipts.
 A later additive migration must preserve all existing owners and history,
 create no implicit members, and require no change to the bootstrap bearer.
 
+A committed rotation with a lost response cannot be replayed as a secret
+response. Persist only nonsecret operation metadata: project, person,
+operation ID, expected old credential ID/version and minted credential
+ID/new version. The owner can inspect current generation and recover that
+exact rotation with an explicit owner-only action. In one transaction, compare
+the affected generation and minted credential against current state, revoke
+the undelivered mint, and optionally mint a different credential as a new
+version, shown once. Never restore the original credential. A retry of the
+original or recovery operation returns only a safe prior outcome or a typed
+stale conflict; it cannot revoke, replace or reveal any newer credential.
+A repeated lost response can be recovered at its own generation. Audit
+and stream-invalidate committed revocations without recording the secret.
+
 ## Permission matrix
 
 | Capability | Owner | Member | Nonmember |
 | --- | --- | --- | --- |
 | Discover project and read permitted board/history/inbox/SSE | Yes | Scoped | No |
 | Edit ordinary issues, labels/relations, comments, board documents and assignments | Yes | Scoped | No |
+| Read the minimal project readiness boolean | Yes | Scoped | No |
 | Manage project configuration, teams/status definitions, models/provider accounts, budgets or role visibility | Yes | No | No |
 | Invite/remove people, change roles, issue/revoke credentials | Yes | No | No |
 | Submit merge outcome corrections, approve merge, discard/retire preserved refs | Yes | No | No |
@@ -68,6 +82,19 @@ execution capability. Expose only board-safe fields in REST/history/SSE;
 configuration, audit-only events, provider detail and sensitive diagnostics
 stay owner-only. A member-originated post may suggest action to the owning
 Orchestrator; routing is not execution permission.
+
+Keep existing `GET /api/setup/status` and its configuration payload owner-only.
+Add a scoped, non-cacheable member readiness response whose payload is only
+`{ "ready": true }` or `{ "ready": false }`. Use the same server-side
+readiness predicate as the owner experience, without exposing checks,
+identities, connection state, URLs, models, providers or reasons. Today
+`SetupGate` calls `ApiClient.setupStatus`, and `App` passes
+`setup?.nextStep === null` to `BoardView`, which gates issue creation.
+Route member sessions through scoped readiness instead: enter the board
+without running the owner wizard, pass the authorized readiness boolean to
+the create control, and display a generic notice to contact the owner when
+not ready. Handle failed/revoked reads as access failures, not as a readiness
+result. Server authorization still applies to each board operation.
 
 ## Inventory at the pinned revision
 
@@ -87,7 +114,7 @@ never a client-supplied author or scope alone.
 | `board.ts` `recordMergeHostOutcome`, `canRecheckMergeHostOutcome`, `mergeHostRecheckTarget` | Retain explicit owner-only guards and affordances. Verify again at the actual merge/outcome/reconciliation boundary. |
 | `workers/preserved-refs.ts` `list` and `#requireOwner` across requests, answers, execution and retirement; `board.ts` `protectsPreservedRefFromClosedCleanup` | Do not broaden preservation controls or accept a member's decision as an owner retention instruction. Project a safe listing without controls for members only if board policy allows the fields. |
 | `tools/board-post.ts` dispatch allows owner humans and owning Orchestrator; `agents/scheduler.ts` `#diffCommentTarget` admits owner-origin review wakes | Keep execution owner-gated initially; allow normal member posts and preserve Orchestrator's existing exact-thread guard. Gate any eventual member wake separately and check on delayed dispatch. |
-| `agents/decision-outbox.ts` owner-derived recipient and owner-source recovery check | Keep owner for action decisions; if ordinary member answers are added, validate the stored actor, project, card/choice/thread and allowed permission at recovery. Never promote the member to owner identity. |
+| `agents/decision-outbox.ts` owner-directed notice and owner-source recovery check | Keep owner routing for action decisions. If informational member answers are approved, preserve the real author and require the durable credential/membership and current authorization checks below. |
 | `board/mentions.ts` owner-only human matching; `workers/budgets.ts` owner recipient; `tools/handlers.ts`, `workers/finalize.ts`, `board/data.ts` owner-derived identity/fallback | Use active project roster for human mentions, budget notifications stay owner-only, and retain audit/system identities where intentional. Remove actor fallback from member entry points: attribute actual author, keep existing trusted service identity separate. |
 
 Compatibility: preserve existing per-route lookup/error order and error codes.
@@ -121,15 +148,42 @@ control is not authorization.
 
 Parse the server-stored decision action and bind approvals to the exact
 project/thread/issue, card revision and option; permission is not inferred
-from display text or user-specified IDs. Current typed actions are
-`pr.merge` and `preserved_ref.discard`. Classify the whole card owner-only
-if any option executes an external effect, including non-merge actions;
-unknown action types fail closed. Informational responses cannot be
-reinterpreted as authorization for a later effect. Check authority at answer
-receipt, durable outbox/replay and execution admission. If access changes
-before dispatch, hold or withdraw unstarted work; do not retry ambiguous
-in-flight effects or pretend to revoke completed ones. Keep reconciliation
-and pinned-revision protections.
+from display text or user-specified IDs. In `packages/protocol/src/decisions.ts`,
+`GuardedAction` has exactly four variants: `pr.merge`, `branch.delete`,
+`preserved_ref.discard` and `message.external`. All four are owner-only at
+answer and effect admission, even when the chosen option does not execute the
+action. Preserve each existing dedicated path, including local preserved-work
+controls. Unknown or malformed actions fail closed; informational cards must
+have no action and no executable option. An informational response cannot
+authorize a later effect.
+
+Today `engine.answerDecision` records the person and choice, not the original
+credential or membership revision. Recovery in `agents/decision-outbox.ts`
+checks that the responder is the project owner. Keep that owner path;
+if members may answer informational cards, persist a private authorization
+record atomically with the accepted answer and outbox event. Bind the original
+nonsecret credential ID and monotonic membership revision to the human author,
+project, thread, decision/request revision, chosen option and answer event.
+Revision changes on removal, re-add or permission edit; it never resets for
+the same membership key. Keep this metadata out of public event/review
+payloads and never copy the token secret or digest into the answer record.
+
+At both live delivery and restart recovery, check the actual author, exact
+bindings, active original credential, matching current membership revision
+and current permission for informational decisions only. An unstarted
+answer from the same revision proceeds if still authorized. A revision
+mismatch (including removal followed by re-add) holds the answer without
+dispatch or implicit resumption; a matching revision with a definitive
+denial (such as revoked credential or no current informational permission)
+records a terminal, deduplicated refusal. Do not treat a transient lookup
+failure as authorization or a terminal refusal. Held answers require explicit
+resolution; a new credential or role never silently adopts the old answer.
+Retain the member as author and the system as the actor recording the hold
+or refusal, never replay the answer as the owner. Keep the old owner behavior
+for historical owner records without a member authorization record. Check
+owner authority separately at execution admission; do not retry ambiguous
+in-flight effects or pretend to revoke completed ones. Preserve existing
+reconciliation and pinned-revision protections.
 
 Trust is provenance, not capability. Authenticated direct human text keeps
 `principal` with its real author and project at creation. Worker and
@@ -154,8 +208,10 @@ action based on old context must still satisfy current actor/effect policy.
    scoped auth and route authorization/error tests. Keep member issuance off
    until explicit owner-only checks and streaming projections are in place.
 2. Board reads/writes, active assignee/mention roster, inbox/history field
-   projections and revocation-safe SSE. Test race cases at backlog, live
-   write, idle heartbeat and reconnect.
+   projections and revocation-safe SSE. Add scoped readiness and update
+   `ApiClient`, `SetupGate`, `App` and `BoardView` so member board access does
+   not depend on owner setup details. Test ready/not-ready, stale session,
+   backlog, live write, idle heartbeat and reconnect.
 3. Decision, Worker and Orchestrator permission separation; durable effect
    revalidation with replay/removal/role-change coverage. Update
    `02-architecture.md` trust/actor boundaries, `03-protocol.md` decisions and
@@ -165,3 +221,17 @@ action based on old context must still satisfy current actor/effect policy.
    `09-environment.md` bootstrap and credential handling, and the design
    index in `README.md`. Roll out after owner regressions, isolation tests,
    and the authorization/event review all pass.
+
+### Proposed contract and storage work
+
+- Add a private, migration-backed member answer authorization record with
+  exact answer-event binding and durable held/terminal disposition; cover
+  queued, resumed, removed/re-added and stale-revision cases. No public
+  decision envelope change is needed for the proposed internal binding.
+- Add token generation and a nonsecret rotation/recovery operation record
+  with compare-and-swap; test lost responses, exact recovery, repeated
+  recovery and stale requests after another successful rotation.
+- Add the member readiness REST contract and the owner-only rotation recovery
+  contract; document the decision policy against the existing four
+  `GuardedAction` variants. This design does not change protocol v5 or
+  include migration or application code.
