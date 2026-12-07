@@ -6,6 +6,14 @@ import { migrateAuditReceipts } from "./audit.js";
  * `PRAGMA user_version` records how many have run. Never edit an entry that
  * has shipped; add a new one.
  */
+const PROJECT_BUDGET_USAGE_V28 = `
+CREATE TABLE IF NOT EXISTS project_budget_usage (
+  project_id TEXT NOT NULL REFERENCES project(id), cycle_start TEXT NOT NULL,
+  latest_seq INTEGER NOT NULL, state TEXT NOT NULL CHECK (json_valid(state)), PRIMARY KEY (project_id, cycle_start));
+CREATE INDEX IF NOT EXISTS event_model_budget_seq ON event(project_id, seq) WHERE
+  type = 'model.turn' AND trust = 'relay' AND actor_kind IN ('coordinator','orchestrator','worker');
+`;
+
 export const MIGRATIONS: readonly string[] = [
   `
 CREATE TABLE project (
@@ -739,6 +747,22 @@ BEGIN SELECT RAISE(ABORT, 'invalid resume usage event'); END;
 CREATE TRIGGER IF NOT EXISTS resume_attempt_usage_immutable BEFORE UPDATE ON resume_attempt_usage
 BEGIN SELECT RAISE(ABORT, 'immutable resume attempt usage'); END;
 `,
+  `
+CREATE TABLE IF NOT EXISTS project_budget_stop (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES project(id),
+  cause_seq INTEGER NOT NULL REFERENCES event(seq),
+  mode TEXT NOT NULL CHECK (mode IN ('soft','hard')),
+  requested_at TEXT NOT NULL,
+  grace_until TEXT,
+  settings TEXT NOT NULL CHECK (json_valid(settings)),
+  evidence TEXT NOT NULL CHECK (json_valid(evidence)),
+  CHECK ((mode = 'soft') = (grace_until IS NOT NULL))
+);
+CREATE TRIGGER IF NOT EXISTS project_budget_stop_cause BEFORE INSERT ON project_budget_stop
+WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.cause_seq AND project_id = NEW.project_id
+  AND type = 'model.turn' AND trust = 'relay' AND actor_kind IN ('coordinator','orchestrator','worker'))
+BEGIN SELECT RAISE(ABORT, 'invalid project budget stop evidence'); END;
+${PROJECT_BUDGET_USAGE_V28}`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;
@@ -895,4 +919,6 @@ export function migrate(sqlite: Database.Database): void {
       sqlite.pragma(`user_version = ${version + 1}`);
     })();
   }
+  // PR #249's prior v28 builds predate the additive, rebuildable rollup.
+  if (current === 28) sqlite.transaction(() => sqlite.exec(PROJECT_BUDGET_USAGE_V28))();
 }

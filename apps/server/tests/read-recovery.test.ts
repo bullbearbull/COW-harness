@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import type { RoleSpec } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
-import { migrate } from "../src/db/migrations.js";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { ReadOwnership } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import type { Engine } from "../src/engine.js";
@@ -366,7 +366,7 @@ describe("project read recovery", () => {
       f.db.prepare(`SELECT * FROM ${table}`).all(),
     );
     migrate(f.db);
-    expect(f.db.pragma("user_version", { simple: true })).toBe(27);
+    expect(f.db.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     expect(
       ["read_worker_owner", "read_worker_receipt"].map((table) =>
         f.db.prepare(`SELECT * FROM ${table}`).all(),
@@ -417,7 +417,7 @@ describe("v27 replay foundation, no dispatch", () => {
     const owner = f.db.prepare("SELECT * FROM read_worker_owner").all();
     const tickets = f.db.prepare("SELECT * FROM read_recovery_ticket").all();
     migrate(f.db);
-    expect(f.db.pragma("user_version", { simple: true })).toBe(27);
+    expect(f.db.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
     expect(j.store.readIntent(j.key)).toEqual(before);
     expect(j.store.readAttempt(j.key, 1)).toMatchObject({ outcome: "unknown", usage: null });
     expect(f.db.prepare("SELECT * FROM read_worker_owner").all()).toEqual(owner);

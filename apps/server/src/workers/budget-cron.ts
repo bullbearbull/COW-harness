@@ -36,7 +36,11 @@ function cronField(text: string, min: number, max: number, names?: string[]) {
 }
 
 /** Last matching five-field cron minute, inclusive, evaluated in UTC. */
-export function budgetCycle(resetCron: string | undefined, now: number): string | null {
+export function budgetCycle(
+  resetCron: string | undefined,
+  now: number,
+  projectSchedule = false,
+): string | null {
   if (resetCron === undefined) return null;
   if (resetCron.length > 128) throw new Error("Invalid budget reset schedule.");
   const fields = resetCron.trim().split(/\s+/u);
@@ -56,6 +60,8 @@ export function budgetCycle(resetCron: string | undefined, now: number): string 
   const months = cronField(mon, 1, 12, MONTHS);
   const weekdays = cronField(dow, 0, 7, WEEKDAYS);
   if (weekdays.has(7)) weekdays.add(0);
+  if (projectSchedule && monthDays.size < 31 && weekdays.size - Number(weekdays.has(7)) < 7)
+    throw new Error("Restrict either day of month or weekday, not both.");
   const today = Math.floor(now / DAY) * DAY;
   for (let back = 0; back <= DAYS_BACK; back++) {
     const midnight = today - back * DAY;
@@ -63,7 +69,8 @@ export function budgetCycle(resetCron: string | undefined, now: number): string 
     if (!months.has(date.getUTCMonth() + 1)) continue;
     const dom = monthDays.has(date.getUTCDate());
     const week = weekdays.has(date.getUTCDay());
-    const dayMatches = d.startsWith("*") || dow.startsWith("*") ? dom && week : dom || week;
+    const dayMatches =
+      projectSchedule || d.startsWith("*") || dow.startsWith("*") ? dom && week : dom || week;
     if (!dayMatches) continue;
     for (const hour of hours) {
       for (const minute of minutes) {

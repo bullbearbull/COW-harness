@@ -49,6 +49,7 @@ import type { EventLog } from "./events/log.js";
 import type { IdGenerator } from "./ids.js";
 import { mergeNeedsReconciliation, replacementReviewPending } from "./merge-review.js";
 import { effectKey, projectRepo } from "./repositories/tools.js";
+import { ProjectBudget } from "./settings.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
 
@@ -255,6 +256,8 @@ export class Board extends BoardData {
     coordinatorId: string;
     settings?: Record<string, unknown>;
   }): ProjectRow {
+    if (!ProjectBudget.optional().safeParse(input.settings?.budget).success)
+      throw new ToolFailure("invalid_input", "Invalid project budget settings.");
     return this.#log.transaction(() => {
       const row = this.#db
         .insert(t.project)

@@ -17,6 +17,8 @@ import {
   unique,
 } from "drizzle-orm/sqlite-core";
 import type { DispatchOutcome, DispatchRecipe } from "../board/dispatch-record.js";
+import type { ProjectBudget } from "../settings.js";
+import type { ProjectBudgetUsage } from "../workers/project-budget.js";
 
 /**
  * 05 §1. The tables the engine core needs. `migrations.ts` creates them; this
@@ -202,6 +204,21 @@ export const event = sqliteTable(
       .where(sql`${table.type} = 'model.turn' AND json_type(${table.payload}, '$.error') = 'text'`),
   ],
 );
+
+export const projectBudgetStop = sqliteTable("project_budget_stop", {
+  projectId: text("project_id")
+    .primaryKey()
+    .notNull()
+    .references(() => project.id),
+  causeSeq: integer("cause_seq")
+    .notNull()
+    .references(() => event.seq),
+  mode: text("mode").notNull().$type<"soft" | "hard">(),
+  requestedAt: text("requested_at").notNull(),
+  graceUntil: text("grace_until"),
+  settings: text("settings", { mode: "json" }).notNull().$type<ProjectBudget>(),
+  evidence: text("evidence", { mode: "json" }).notNull().$type<ProjectBudgetUsage>(),
+});
 
 export const agentWake = sqliteTable(
   "agent_wake",

@@ -66,6 +66,7 @@ import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalizat
 import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import { PreservedRefs } from "./workers/preserved-refs.js";
+import { attachProjectBudgetMonitoring } from "./workers/project-budget.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
 import { attachRepeatedFailureMonitoring } from "./workers/repeated-failures.js";
 import {
@@ -144,6 +145,7 @@ export class Engine {
   readonly system: ActorRow;
   readonly #detach: () => void;
   readonly #detachWakePreparation: () => void;
+  readonly #detachProjectBudget: () => void;
   readonly #builtin: BuiltinWorkers | undefined;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
@@ -436,6 +438,13 @@ export class Engine {
         messages: this.messages,
         systemId: this.system.id,
       });
+      this.#detachProjectBudget = attachProjectBudgetMonitoring(
+        this.board,
+        this.database,
+        this.log,
+        this.clock,
+      );
+      startupCleanup.push(this.#detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({
         board: this.board,
         log: this.log,
@@ -1016,6 +1025,7 @@ export class Engine {
     const closeDatabase = () => {
       this.#finalizationFence.abort(new Error("The engine no longer owns Worker workspaces."));
       this.#detachWakePreparation();
+      this.#detachProjectBudget();
       this.database.close();
     };
     if (draining === undefined) {
