@@ -603,6 +603,35 @@ WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL OR NEW.started_at IS NOT OLD
   OR NEW.attempt IS NOT OLD.attempt
 BEGIN SELECT RAISE(ABORT, 'invalid attempt transition'); END;
 `,
+  `
+CREATE TABLE IF NOT EXISTS read_worker_owner (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  role_id TEXT NOT NULL,
+  session_id TEXT NOT NULL UNIQUE REFERENCES agent_session(id),
+  boot_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  checkpoint INTEGER NOT NULL CHECK (checkpoint >= 0),
+  phase TEXT NOT NULL CHECK (phase IN ('running', 'awaiting_approval', 'approved', 'finished')),
+  expires_at INTEGER CHECK ((phase = 'awaiting_approval') = (expires_at IS NOT NULL)),
+  PRIMARY KEY (project_id, role_id, session_id)
+);
+CREATE TABLE IF NOT EXISTS read_worker_receipt (
+  project_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  request_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  slot INTEGER NOT NULL CHECK (slot >= 0),
+  input_digest TEXT NOT NULL CHECK (length(input_digest) = 64),
+  outcome TEXT NOT NULL CHECK (outcome IN ('started', 'unknown', 'confirmed')),
+  result_json TEXT CHECK ((outcome = 'confirmed') = (result_json IS NOT NULL)
+    AND (result_json IS NULL OR json_valid(result_json))),
+  PRIMARY KEY (project_id, role_id, session_id, generation, request_key, attempt, slot),
+  FOREIGN KEY (project_id, role_id, session_id)
+    REFERENCES read_worker_owner(project_id, role_id, session_id)
+);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

@@ -1,0 +1,95 @@
+import type Database from "better-sqlite3";
+
+interface Scope {
+  projectId: string;
+  roleId: string;
+  sessionId: string;
+}
+
+interface Approval extends Scope {
+  generation: number;
+  checkpoint: number;
+}
+
+const scope = ({ projectId, roleId, sessionId }: Scope) => [projectId, roleId, sessionId];
+const where = "project_id = ? AND role_id = ? AND session_id = ?";
+const holder = `${where} AND boot_id = ? AND generation = ?`;
+const approvalWindowMs = 15 * 60_000;
+
+export class ReadOwnershipLost extends Error {
+  constructor() {
+    super("This runtime no longer owns the read Worker.");
+  }
+}
+
+export interface ReadOwner {
+  assert(cleanup?: boolean): void;
+  checkpoint(): void;
+  finish(): void;
+}
+
+/** Only the Engine holding the database file lease constructs this store. */
+export class ReadOwnership {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly bootId: string,
+    private readonly now: () => number,
+  ) {}
+
+  recover(): void {
+    // Takeover requires the existing exclusive Engine lease, never just age.
+    // Approval is metadata only. Future opt-in may consider proven not-sent only.
+    this.db
+      .prepare(`UPDATE read_worker_owner SET boot_id = ?, generation = generation + 1,
+        phase = 'awaiting_approval', expires_at = ?
+        WHERE boot_id <> ? AND phase <> 'finished'`)
+      .run(this.bootId, this.now() + approvalWindowMs, this.bootId);
+  }
+
+  claim(key: Scope): ReadOwner | undefined {
+    const { changes } = this.db
+      .prepare(`INSERT INTO read_worker_owner
+        (project_id, role_id, session_id, boot_id, generation, checkpoint, phase, expires_at)
+        SELECT i.project_id, s.role_id, s.id, ?, 1, 0, 'running', NULL
+        FROM agent_session s JOIN issue i ON i.id = s.issue_id
+        WHERE i.project_id = ? AND s.role_id = ? AND s.id = ?
+          AND s.writes = 0 AND s.branch IS NULL AND s.state IN ('pending', 'active', 'awaitingInput')
+        ON CONFLICT DO NOTHING`)
+      .run(this.bootId, ...scope(key));
+    if (changes !== 1) return;
+    const values = [...scope(key), this.bootId, 1];
+    const change = (set: string) => {
+      if (
+        this.db
+          .prepare(`UPDATE read_worker_owner SET ${set}
+        WHERE ${holder} AND phase = 'running'`)
+          .run(...values).changes !== 1
+      )
+        throw new ReadOwnershipLost();
+    };
+    return {
+      assert: (cleanup = false) => {
+        if (
+          !this.db.open ||
+          !this.db
+            .prepare(`SELECT 1 FROM read_worker_owner
+          WHERE ${holder} AND (phase = 'running' OR (? = 1 AND phase = 'finished'))`)
+            .get(...values, Number(cleanup))
+        )
+          throw new ReadOwnershipLost();
+      },
+      checkpoint: () => change("checkpoint = checkpoint + 1"),
+      finish: () => change("phase = 'finished'"),
+    };
+  }
+
+  // Private transition for a future authenticated owner entry point; never starts a Worker.
+  approve(key: Approval): boolean {
+    return (
+      this.db
+        .prepare(`UPDATE read_worker_owner SET phase = 'approved', expires_at = NULL
+        WHERE ${holder} AND checkpoint = ? AND phase = 'awaiting_approval' AND expires_at > ?`)
+        .run(...scope(key), this.bootId, key.generation, key.checkpoint, this.now()).changes === 1
+    );
+  }
+}

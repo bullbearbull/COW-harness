@@ -49,6 +49,7 @@ export function readWorkerSendJournal(
   mask: CredentialMask = exactCredentialMask(""),
   checkTime?: () => void,
   observePreflight?: (notSent: Promise<boolean>) => void,
+  assertOwner?: (settleAborted?: boolean) => void,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -66,6 +67,7 @@ export function readWorkerSendJournal(
   let step = newStep();
   const middleware: LanguageModelMiddleware = {
     wrapGenerate: async ({ doGenerate, params, model }) => {
+      assertOwner?.();
       const current = step;
       if (current.blocked) throw refused();
       const attempt = ++current.attempts;
@@ -115,6 +117,12 @@ export function readWorkerSendJournal(
       const response = await Promise.resolve()
         .then(() => {
           try {
+            assertOwner?.();
+          } catch (error) {
+            preflight?.(false);
+            throw error;
+          }
+          try {
             checkTime?.();
             abortSignal?.throwIfAborted();
           } catch {
@@ -133,6 +141,7 @@ export function readWorkerSendJournal(
           return doGenerate();
         })
         .catch((error: unknown) => {
+          assertOwner?.(abortSignal?.aborted);
           if (current.blocked) {
             if (error instanceof ReadWorkerJournalUnsent) throw error;
             throw refused();
@@ -147,6 +156,9 @@ export function readWorkerSendJournal(
           // Preserve existing SDK retry classification for upstream failures only.
           throw error;
         });
+      // A still-current runtime may settle its already-started aborted attempt
+      // after terminal commit, but cannot admit more model or tool work.
+      assertOwner?.(abortSignal?.aborted);
       current.blocked = true;
       if (abortSignal?.aborted) {
         try {

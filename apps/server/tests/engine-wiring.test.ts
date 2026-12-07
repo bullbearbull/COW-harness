@@ -6,6 +6,7 @@ import process from "node:process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import { createApi } from "../src/api/app.js";
+import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { Engine, type EngineOptions } from "../src/engine.js";
 import { credentialEnvError } from "../src/models/credentials.js";
 import { unconnectedRepo } from "../src/ports.js";
@@ -728,6 +729,11 @@ describe("runner-backed read-only Workspaces", () => {
         type: "session.read_runtime_owned",
         payload: { sessionId: pending.id, issueId: issue.id },
       });
+      const key = { projectId: fixture.projectId, roleId: "explore", sessionId: pending.id };
+      const boot = new ReadOwnership(first.database.sqlite, "fixture-first-boot", Date.now);
+      const owner = boot.claim(key);
+      if (!owner) throw new Error("Missing fixture ownership.");
+      owner.checkpoint();
       const stopRecoveredRead = vi.fn(async () => {});
       const quiet = scriptedModel([]).model;
       const reopen = () =>
@@ -745,6 +751,7 @@ describe("runner-backed read-only Workspaces", () => {
       }).toThrow("already open by another COW Engine");
       expect(first.board.getSession(pending.id)?.state).toBe("pending");
       expect(first.log.list(interrupted)).toEqual([]);
+      expect(() => owner.assert()).not.toThrow();
 
       first.close();
       first = undefined;
@@ -752,6 +759,38 @@ describe("runner-backed read-only Workspaces", () => {
       expect(second.board.getSession(pending.id)?.state).toBe("error");
       await second.idle();
       expect(stopRecoveredRead).not.toHaveBeenCalled();
+      expect(() => owner.assert()).toThrow(ReadOwnershipLost);
+      const approval = second.database.sqlite
+        .prepare("SELECT boot_id, generation, phase, checkpoint, expires_at FROM read_worker_owner")
+        .get() as {
+        boot_id: string;
+        generation: number;
+        phase: string;
+        checkpoint: number;
+        expires_at: number;
+      };
+      expect(approval).toMatchObject({ generation: 2, phase: "awaiting_approval", checkpoint: 1 });
+      const ticket = { ...key, generation: approval.generation, checkpoint: approval.checkpoint };
+      const store = new ReadOwnership(
+        second.database.sqlite,
+        approval.boot_id,
+        () => approval.expires_at - 1,
+      );
+      const expired = new ReadOwnership(
+        second.database.sqlite,
+        approval.boot_id,
+        () => approval.expires_at,
+      );
+      expect(expired.approve(ticket)).toBe(false);
+      expect(store.approve({ ...ticket, projectId: "foreign" })).toBe(false);
+      expect(store.approve({ ...ticket, roleId: "worker" })).toBe(false);
+      expect(store.approve({ ...ticket, generation: 1 })).toBe(false);
+      expect(store.approve({ ...ticket, checkpoint: 0 })).toBe(false);
+      expect(store.approve(ticket)).toBe(true);
+      expect(store.approve(ticket)).toBe(false);
+      expect(store.claim(key)).toBeUndefined();
+      await second.idle();
+      expect(quiet.doGenerateCalls).toHaveLength(0);
       expect(
         second.log.list({ types: ["session.read_runtime_lost", "session.read_stop_pending"] }),
       ).toEqual([]);
@@ -856,6 +895,11 @@ describe("runner-backed read-only Workspaces", () => {
         await vi.waitFor(() =>
           expect(reopened.board.getSession(retry.sessionId)?.state).toBe("complete"),
         );
+        expect(
+          reopened.database.sqlite
+            .prepare("SELECT session_id, phase, checkpoint FROM read_worker_owner")
+            .all(),
+        ).toEqual([{ session_id: retry.sessionId, phase: "finished", checkpoint: 1 }]);
       } finally {
         engine?.close();
         await rm(dir, { recursive: true, force: true });

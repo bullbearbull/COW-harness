@@ -13,6 +13,7 @@ import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { ReadOwnership } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
@@ -215,6 +216,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
             workspace.order.push(`finalize:${outcome}`);
           },
         });
+  const firstBoot = new ReadOwnership(engine.database.sqlite, "fixture-boot", () => clock.now());
   const workers = new BuiltinWorkers({
     board,
     log,
@@ -222,6 +224,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
     clock,
     connector: engine.connector,
     workspace,
+    ...(options.role === "explore" ? { readOwnership: firstBoot } : {}),
     finalizer,
     limits: {
       firstActivityMs: options.firstActivityMs ?? 1_000,
@@ -3223,6 +3226,151 @@ describe("read Worker send journal", () => {
       expect(JSON.stringify(rows(f))).not.toContain(fixtureSecret);
     },
   );
+
+  it.each([true, false])(
+    "preserves only proven journal redaction if error-turn recording fails (%s)",
+    async (redacted) => {
+      const sentinel = "synthetic masking sentinel";
+      const f = fixture(scriptedModel([{ text: redacted ? sentinel : DONE }]).model, {
+        ...reader,
+        maskCredential: exactCredentialMask(sentinel),
+      });
+      if (!redacted) {
+        vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(() => {
+          throw new Error("Synthetic safe result storage failure.");
+        });
+      }
+      const append = f.engine.log.appendModelTurn.bind(f.engine.log);
+      const failedTurns = vi.fn();
+      vi.spyOn(f.engine.log, "appendModelTurn").mockImplementation((...args) => {
+        if (args[0].payload.role === "explore" && "error" in args[0].payload) {
+          failedTurns();
+          throw new Error("Synthetic error-turn storage failure.");
+        }
+        return append(...args);
+      });
+      await f.workers.prompt(f.row.id, "Check the fixture.");
+      await f.start();
+      await f.until("error");
+      expect(failedTurns).toHaveBeenCalledOnce();
+      expect(instructionRows(f).map(({ disposition }) => disposition)).toEqual(
+        redacted ? ["submitted_result_blocked"] : [],
+      );
+    },
+  );
+
+  it("does not backfill accepted steering when its original runtime never commits a terminal", async () => {
+    const needsInput = JSON.stringify({
+      status: "needs_input",
+      summary: "Need a choice.",
+      questions: ["Which option?"],
+    });
+    const model = scriptedModel([{ text: needsInput }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    await f.workers.prompt(f.row.id, "Ask before proceeding.");
+    await f.start();
+    await f.until("awaitingInput");
+    expect(f.activities()).toContainEqual(expect.objectContaining({ type: "elicitation" }));
+    const replacement = new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now);
+    replacement.recover();
+    await expect(f.workers.cancel(f.row.id, "Cannot finish from old generation.")).rejects.toThrow(
+      /no longer owns/,
+    );
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(instructionRows(f)).toEqual([]);
+  });
+
+  it("ignores workspace results that settle after the generation changes", async () => {
+    const entered = gate();
+    const release = gate();
+    const returned = gate();
+    const model = scriptedModel([
+      { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+      { text: DONE },
+    ]).model;
+    const f = fixture(model, reader);
+    f.workspace.run = async () => {
+      entered.open();
+      await release.waiting;
+      returned.open();
+      return { text: "old callback" };
+    };
+    await f.start();
+    await entered.waiting;
+    const before = f.state();
+    new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+    release.open();
+    await returned.waiting;
+    await vi.waitFor(async () => {
+      await expect(f.workers.cancel(f.row.id, "Old runtime")).rejects.toThrow(/cannot be canceled/);
+    });
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.actions()).toEqual([]);
+    expect(f.state()).toBe(before);
+    expect(instructionRows(f)).toEqual([]);
+  });
+
+  it("blocks an SDK retry at the model adapter after an ownership change", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new APICallError({
+          message: "Synthetic retryable provider error",
+          url: "https://example.test",
+          requestBodyValues: {},
+          statusCode: 503,
+          isRetryable: true,
+        });
+      },
+    });
+    const f = fixture(model, reader);
+    const sqlite = f.engine.database.sqlite;
+    const owner = new ReadOwnership(sqlite, "original", Date.now).claim({
+      projectId: f.project.id,
+      roleId: f.row.roleId,
+      sessionId: f.row.id,
+    });
+    if (!owner) throw new Error("Missing fixture ownership.");
+    const replacement = new ReadOwnership(sqlite, "replacement", Date.now);
+    const finish = ResumeStore.prototype.finishAttempt;
+    vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const wrote = finish.apply(this, args);
+      replacement.recover();
+      return wrote;
+    });
+    const assert = vi.fn(owner.assert);
+    const record = vi.fn();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const rejection = expect(
+        f.engine.connector.run({
+          role: f.request.role,
+          model: f.request.model,
+          effort: null,
+          system: "",
+          prompt: "Fixture read.",
+          tools: {},
+          maxSteps: 1,
+          readWorkerSessionId: f.row.id,
+          assertWorkerOwner: assert,
+          record,
+        }),
+      ).rejects.toThrow(/no longer owns/);
+      await vi.runAllTimersAsync();
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(
+      assert.mock.results.filter(({ type }) => type === "throw").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toMatchObject([{ attempt: 1, outcome: "unknown" }]);
+    expect(record).not.toHaveBeenCalled();
+    expect(instructionRows(f)).toEqual([]);
+  });
 
   it("does not infer redaction when journaling a safe result fails", async () => {
     const f = fixture(scriptedModel([{ text: DONE }]).model, reader);

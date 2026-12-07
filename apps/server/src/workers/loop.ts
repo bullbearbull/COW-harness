@@ -25,6 +25,7 @@ import {
 } from "../agents/wakes.js";
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
+import { type ReadOwner, type ReadOwnership, ReadOwnershipLost } from "../db/read-ownership.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
@@ -101,6 +102,7 @@ interface WorkerDeps {
   clock: Clock;
   connector: Pick<ModelConnector, "run"> & Partial<Pick<ModelConnector, "redactOutputText">>;
   workspace: WorkerWorkspace;
+  readOwnership?: ReadOwnership;
   legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
   limits?: {
@@ -188,6 +190,7 @@ interface Runtime {
   repairPrompt?: QueuedPrompt;
   submittedInstructions: Map<string, AdmittedInstruction>;
   acceptedInstructions: Set<string>;
+  owner?: ReadOwner;
   unsentInstructions: AdmittedInstruction[];
   activeFingerprint: string | null;
   denied: Map<string, WorkerToolFailure>;
@@ -275,7 +278,18 @@ export class BuiltinWorkers implements WorkerGateway {
     if (!row.writes) {
       // This evidence belongs to the in-process Worker, even if a gateway
       // wrapper (for example the read-only runner binding) delegates to it.
-      this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
+      this.#deps.log.transaction(() => {
+        if (this.#deps.readOwnership !== undefined) {
+          const owner = this.#deps.readOwnership.claim({
+            projectId: issue.projectId,
+            roleId: row.roleId,
+            sessionId: row.id,
+          });
+          if (!owner) throw new WorkerStartRejected();
+          session.owner = owner;
+        }
+        this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
+      });
     }
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
@@ -510,6 +524,7 @@ export class BuiltinWorkers implements WorkerGateway {
       const settings = projectSettings(project);
       const deadline = this.#deadline(session, spec);
       const checkTime = () => {
+        session.owner?.assert();
         if (!signal.aborted && clock.now() >= deadline.at) {
           session.runLimitReached = true;
           controller.abort(deadline.failure);
@@ -587,6 +602,8 @@ export class BuiltinWorkers implements WorkerGateway {
             questions: result.questions?.slice(0, 5).map((question) => mask(question, 1024)) ?? [],
           },
         );
+        // Accepted steering here is runtime-local. Only this runtime's committed
+        // terminal transaction records instruction outcomes; restart never backfills them.
         for (const id of session.submittedInstructions.keys()) session.acceptedInstructions.add(id);
         return;
       }
@@ -596,6 +613,15 @@ export class BuiltinWorkers implements WorkerGateway {
           : { kind: "done", result };
     } catch (error) {
       session.acceptingPrompts = false;
+      try {
+        session.owner?.assert();
+      } catch (lost) {
+        if (!(lost instanceof ReadOwnershipLost)) throw lost;
+        session.closing = true;
+        session.deadline?.clear();
+        this.#runs.delete(row.id);
+        return;
+      }
       // A provider may reject after the wall-clock limit, but before the
       // deadline callback runs. Keep normal cleanup and the original outcome.
       if (
@@ -675,9 +701,10 @@ export class BuiltinWorkers implements WorkerGateway {
     // Normalize a synchronous adapter exception to the same preparation path.
     let preparing: Promise<{ head: string }>;
     try {
-      preparing = this.#deps.board.withWorkspacePreparation(session.issue.id, () =>
-        this.#deps.workspace.prepare(input, signal),
-      );
+      preparing = this.#deps.board.withWorkspacePreparation(session.issue.id, () => {
+        session.owner?.assert();
+        return this.#deps.workspace.prepare(input, signal);
+      });
     } catch (error) {
       preparing = Promise.reject(error);
     }
@@ -700,7 +727,10 @@ export class BuiltinWorkers implements WorkerGateway {
     preparation: Preparation,
     outcome: Outcome["kind"],
   ): Promise<void> {
-    const discard = () => this.#deps.workspace.discardPreparation(session.row.id);
+    const discard = () => {
+      session.owner?.assert(true);
+      return this.#deps.workspace.discardPreparation(session.row.id);
+    };
     const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
     let postSettlement: Promise<void> | undefined;
     try {
@@ -875,6 +905,7 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {}
           : {
               readWorkerSessionId: row.id,
+              ...(session.owner === undefined ? {} : { assertWorkerOwner: session.owner.assert }),
               observeWorkerPreflight: (notSent) => {
                 preflight = notSent;
               },
@@ -917,6 +948,7 @@ export class BuiltinWorkers implements WorkerGateway {
             prepareStep: async ({ messages, stepNumber }) => {
               checkTime();
               if (remaining === 0) throw stepLimit();
+              session.owner?.checkpoint();
               preflight = undefined;
               const priorMessages = stepNumber === 0 ? conversation : messages;
               remaining--;
@@ -1215,6 +1247,7 @@ export class BuiltinWorkers implements WorkerGateway {
       } catch (error) {
         result = toolFailure(error);
       }
+      session.owner?.assert();
       workerToolObservation(
         this.#deps.log,
         this.#meta(session),
@@ -1273,6 +1306,7 @@ export class BuiltinWorkers implements WorkerGateway {
         return;
       }
       try {
+        session.owner?.assert();
         const current = board.getSession(row.id);
         if (current === undefined || CLOSED.has(current.state)) {
           stop();
@@ -1281,7 +1315,8 @@ export class BuiltinWorkers implements WorkerGateway {
         // This is a transactional insert-or-no-op scoped to the same notice.
         recordWorkerWatchdog(log, row, issue, WORKER_UNRESPONSIVE);
         finish();
-      } catch {
+      } catch (error) {
+        if (error instanceof ReadOwnershipLost) return stop();
         if (retries === 0) console.error("Could not record that a Worker is unresponsive.");
         if (retries >= FIRST_ACTIVITY_NOTICE_RETRIES) {
           console.error("Could not record that a Worker is unresponsive after retrying.");
@@ -1428,6 +1463,7 @@ export class BuiltinWorkers implements WorkerGateway {
       session.deadline?.clear();
       session.finishing = Promise.resolve()
         .then(async () => {
+          session.owner?.assert();
           session.terminal ??= await this.#collectTerminal(session, outcome);
           await this.#recordTerminal(session, session.terminal);
         })
@@ -1565,7 +1601,10 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #stopWorkspace(session: Runtime): Promise<void> {
-    const stop = () => this.#deps.workspace.stopAll(session.row.id);
+    const stop = () => {
+      session.owner?.assert();
+      return this.#deps.workspace.stopAll(session.row.id);
+    };
     const timeout = new ToolFailure("timeout", "Could not verify that Worker tools stopped.");
     const callWasRunning = session.inWorkspaceCall;
     const retryMs = this.#deps.limits?.cleanupRetryMs ?? CLEANUP_RETRY_MS;
@@ -1597,6 +1636,7 @@ export class BuiltinWorkers implements WorkerGateway {
         this.#persistTerminal(session, terminal);
         break;
       } catch (error) {
+        if (error instanceof ReadOwnershipLost) throw error;
         if (attempt === TERMINAL_ATTEMPTS) {
           if (!session.terminalFailureRecorded) {
             try {
@@ -1632,6 +1672,7 @@ export class BuiltinWorkers implements WorkerGateway {
     const { board, log } = this.#deps;
     const { outcome, stopped, finalized, finalizerFailure, verified } = terminal;
     log.transaction(() => {
+      session.owner?.assert();
       const record = (
         instruction: AdmittedInstruction,
         disposition: Parameters<Board["recordWorkerInstructionOutcome"]>[2],
@@ -1782,6 +1823,7 @@ export class BuiltinWorkers implements WorkerGateway {
           "complete",
         );
       }
+      session.owner?.finish();
     });
   }
 
@@ -1795,11 +1837,12 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   #event(
-    session: Pick<Runtime, "row" | "issue" | "projectId">,
+    session: Pick<Runtime, "row" | "issue" | "projectId" | "owner">,
     type: string,
     data: Record<string, unknown>,
     causedBy?: string,
   ): void {
+    session.owner?.assert(type === "session.prepare_discarded");
     this.#deps.log.append({
       ...this.#meta(session),
       type,
@@ -1809,12 +1852,13 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   #emit(
-    session: Pick<Runtime, "row" | "issue" | "projectId" | "callerId">,
+    session: Pick<Runtime, "row" | "issue" | "projectId" | "callerId" | "owner">,
     body: ActivityBody,
     state?: SessionState,
     questionResult?: Record<string, unknown>,
     journalUnsent?: number,
   ): void {
+    session.owner?.assert();
     const { board, log } = this.#deps;
     const meta = this.#meta(session);
     const authorId = body.type === "prompt" ? session.callerId : session.row.workerId;
