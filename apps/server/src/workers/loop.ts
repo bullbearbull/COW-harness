@@ -960,7 +960,7 @@ export class BuiltinWorkers implements WorkerGateway {
               },
             }),
         signal,
-        record: (entry, snapshot, captureFailed) => {
+        record: (entry, snapshot, captureFailed, attempt) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
           const { text, ...metadata } = entry as typeof entry & { text?: string };
           const payload =
@@ -982,6 +982,7 @@ export class BuiltinWorkers implements WorkerGateway {
             },
             snapshot,
             captureFailed,
+            attempt,
           );
         },
         workerGenerate: (options) =>

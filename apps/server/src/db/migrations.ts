@@ -660,6 +660,76 @@ CREATE TABLE IF NOT EXISTS read_recovery_ticket (
 );
 CREATE INDEX IF NOT EXISTS read_recovery_ticket_batch ON read_recovery_ticket(project_id, boot_id);
 `,
+  `
+CREATE TABLE IF NOT EXISTS resume_model_boundary (
+  project_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  owner_generation INTEGER NOT NULL CHECK (owner_generation > 0),
+  checkpoint INTEGER NOT NULL CHECK (checkpoint >= 0),
+  generation INTEGER NOT NULL,
+  request_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  settings_fingerprint TEXT NOT NULL CHECK (length(settings_fingerprint) = 64),
+  PRIMARY KEY (project_id, session_id, generation, request_key, attempt),
+  UNIQUE (project_id, session_id, owner_generation, checkpoint, attempt),
+  FOREIGN KEY (project_id, role_id, session_id)
+    REFERENCES read_worker_owner(project_id, role_id, session_id),
+  FOREIGN KEY (project_id, session_id, generation, request_key, attempt)
+    REFERENCES resume_model_attempt(project_id, session_id, generation, request_key, attempt)
+);
+CREATE TRIGGER IF NOT EXISTS resume_model_boundary_immutable BEFORE UPDATE ON resume_model_boundary
+BEGIN SELECT RAISE(ABORT, 'immutable resume model boundary'); END;
+CREATE TABLE IF NOT EXISTS read_recovery_send (
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  checkpoint INTEGER NOT NULL,
+  origin_generation INTEGER NOT NULL,
+  request_key TEXT NOT NULL,
+  origin_attempt INTEGER NOT NULL,
+  outcome TEXT CHECK (outcome IN ('completed', 'not_sent', 'unknown')),
+  PRIMARY KEY (project_id, session_id, generation, checkpoint),
+  UNIQUE (project_id, session_id, origin_generation, request_key),
+  FOREIGN KEY (project_id, session_id, generation, checkpoint)
+    REFERENCES read_recovery_ticket(project_id, session_id, generation, checkpoint),
+  FOREIGN KEY (project_id, session_id, origin_generation, request_key, origin_attempt)
+    REFERENCES resume_model_boundary(project_id, session_id, generation, request_key, attempt)
+);
+CREATE TRIGGER IF NOT EXISTS read_recovery_send_exact BEFORE INSERT ON read_recovery_send
+WHEN NOT EXISTS (SELECT 1 FROM resume_model_boundary b JOIN read_recovery_ticket t
+  ON t.project_id = b.project_id AND t.session_id = b.session_id AND t.checkpoint = b.checkpoint
+  WHERE t.project_id = NEW.project_id AND t.session_id = NEW.session_id
+    AND t.generation = NEW.generation AND t.checkpoint = NEW.checkpoint AND t.choice = 'continue'
+    AND b.owner_generation < t.generation AND b.generation = NEW.origin_generation
+    AND b.request_key = NEW.request_key AND b.attempt = NEW.origin_attempt)
+BEGIN SELECT RAISE(ABORT, 'wrong recovery boundary'); END;
+CREATE TRIGGER IF NOT EXISTS read_recovery_send_final BEFORE UPDATE ON read_recovery_send
+WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL OR NEW.project_id IS NOT OLD.project_id
+  OR NEW.session_id IS NOT OLD.session_id OR NEW.generation IS NOT OLD.generation
+  OR NEW.checkpoint IS NOT OLD.checkpoint OR NEW.origin_generation IS NOT OLD.origin_generation
+  OR NEW.request_key IS NOT OLD.request_key OR NEW.origin_attempt IS NOT OLD.origin_attempt
+BEGIN SELECT RAISE(ABORT, 'invalid recovery send transition'); END;
+CREATE TABLE IF NOT EXISTS resume_attempt_usage (
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  request_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL UNIQUE REFERENCES event(seq),
+  PRIMARY KEY (project_id, session_id, generation, request_key, attempt),
+  FOREIGN KEY (project_id, session_id, generation, request_key, attempt)
+    REFERENCES resume_model_attempt(project_id, session_id, generation, request_key, attempt)
+);
+CREATE TRIGGER IF NOT EXISTS resume_attempt_usage_event BEFORE INSERT ON resume_attempt_usage
+WHEN NOT EXISTS (SELECT 1 FROM event e JOIN agent_session s ON s.id = NEW.session_id
+  WHERE e.seq = NEW.event_seq AND e.project_id = NEW.project_id AND e.type = 'model.turn'
+    AND e.actor_kind = 'worker' AND e.actor_id = s.worker_id
+    AND json_extract(e.payload, '$.refs.sessionId') = s.id
+    AND json_extract(e.payload, '$.refs.issueId') = s.issue_id
+    AND json_extract(e.payload, '$.role') = s.role_id)
+BEGIN SELECT RAISE(ABORT, 'invalid resume usage event'); END;
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { checkSecrets, redactSecrets } from "@cow-harness/policy";
 import type { Effort, RoleId } from "@cow-harness/protocol";
 import {
@@ -13,6 +14,7 @@ import {
 } from "ai";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
+import type { ResumeAttemptKey } from "../db/resume-store.js";
 import { type CredentialMask, maskExactCredentials, redactText } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
@@ -36,6 +38,8 @@ export interface ModelPrice {
 
 export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
+  /** Private fingerprint of a verified non-secret routing configuration. */
+  resumeRouteFingerprint?: string | null;
   /** Opt-in for adapters whose normalized options and continuation metadata are tested. */
   journalModel?: (middleware: LanguageModelMiddleware) => Exclude<LanguageModel, string>;
   adapter?: string;
@@ -124,7 +128,12 @@ export interface ModelRun {
   bindWorkerToolReceipt?: (begin: BeginReadToolReceipt | undefined) => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
-  record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
+  record: (
+    entry: ModelRecord,
+    snapshot?: StoredTurnInput,
+    captureFailed?: boolean,
+    attempt?: ResumeAttemptKey,
+  ) => void;
 }
 
 const ERROR_TEXT_LIMIT = 500;
@@ -261,10 +270,21 @@ export class ModelConnector {
     let started = this.#clock.now();
     let snapshot: StoredTurnInput | undefined;
     let captureFailed = false;
-    // When there is no snapshot metadata, retain the established single-argument callback.
+    let takeTurnAttempt: (() => ResumeAttemptKey | undefined) | undefined;
+    let turnLinkFailed = false;
+    // Without journal or snapshot metadata, preserve the single-argument callback.
     const recordTurn = (entry: ModelRecord, input?: StoredTurnInput, failed = false) => {
       request.assertWorkerOwner?.();
-      if (input !== undefined || failed) request.record(entry, input, failed);
+      const attempt = takeTurnAttempt?.();
+      if (attempt) {
+        try {
+          request.record(entry, input, failed, attempt);
+        } catch (error) {
+          // The turn and the link rolled back together. Never replace them with an unlinked turn.
+          turnLinkFailed = true;
+          throw error;
+        }
+      } else if (input !== undefined || failed) request.record(entry, input, failed);
       else request.record(entry);
     };
     try {
@@ -286,8 +306,23 @@ export class ModelConnector {
               request.checkWorkerTime,
               request.observeWorkerPreflight,
               request.assertWorkerOwner,
+              entry.resumeRouteFingerprint == null
+                ? entry.resumeRouteFingerprint
+                : createHash("sha256")
+                    .update(
+                      JSON.stringify([
+                        entry.resumeRouteFingerprint,
+                        request.model,
+                        entry.model.specificationVersion,
+                        entry.model.provider,
+                        entry.model.modelId,
+                        effort,
+                      ]),
+                    )
+                    .digest("hex"),
             )
           : undefined;
+      takeTurnAttempt = journal?.takeTurnAttempt;
       const assertOwner = request.assertWorkerOwner;
       request.bindWorkerToolReceipt?.(
         assertOwner === undefined ? undefined : journal?.beginToolReceipt,
@@ -386,6 +421,7 @@ export class ModelConnector {
         },
       });
     } catch (error) {
+      if (turnLinkFailed) throw error;
       const failure = describeError(error, mask);
       const cause = RetryError.isInstance(error) ? error.lastError : error;
       const rejectedUsage =

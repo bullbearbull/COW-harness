@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { migrate } from "../src/db/migrations.js";
 import { ReadOwnership } from "../src/db/read-ownership.js";
+import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import type { Engine } from "../src/engine.js";
+import { exactCredentialMask } from "../src/redaction.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
 import { scriptedModel, setup, testRole } from "./helpers.js";
@@ -328,9 +330,9 @@ describe("project read recovery", () => {
   it("migrates v25 ownership and receipt data without a historical notice backfill", async () => {
     const f = fixture();
     const { row } = f.read();
-    f.db.exec(
-      "DROP TABLE read_recovery_ticket; DROP TABLE read_recovery_batch; PRAGMA user_version = 25;",
-    );
+    f.db.exec(`DROP TABLE resume_attempt_usage; DROP TABLE read_recovery_send;
+      DROP TABLE resume_model_boundary; DROP TABLE read_recovery_ticket;
+      DROP TABLE read_recovery_batch; PRAGMA user_version = 25;`);
     f.db
       .prepare(`INSERT INTO read_worker_receipt
       VALUES (?, ?, ?, 1, 'request', 1, 0, ?, 'started', NULL)`)
@@ -339,7 +341,7 @@ describe("project read recovery", () => {
       f.db.prepare(`SELECT * FROM ${table}`).all(),
     );
     migrate(f.db);
-    expect(f.db.pragma("user_version", { simple: true })).toBe(26);
+    expect(f.db.pragma("user_version", { simple: true })).toBe(27);
     expect(
       ["read_worker_owner", "read_worker_receipt"].map((table) =>
         f.db.prepare(`SELECT * FROM ${table}`).all(),
@@ -347,6 +349,194 @@ describe("project read recovery", () => {
     ).toEqual(before);
     expect(await (await f.get()).json()).toEqual({ batches: [] });
     expect(await (await f.app.request("/api/health")).json()).toEqual({ ok: true });
+    await f.noDispatch();
+  });
+});
+
+function journal(f: ReturnType<typeof fixture>, session = f.read()) {
+  const store = new ResumeStore(f.db, exactCredentialMask(""));
+  const key = {
+    projectId: f.projectId,
+    sessionId: session.row.id,
+    generation: 1,
+    requestKey: "retained",
+  };
+  const config = {
+    provider: "test.messages",
+    model: "safe-fixture",
+    settingsFingerprint: "b".repeat(64),
+  };
+  const input = {
+    provider: config.provider,
+    model: config.model,
+    prompt: [{ role: "system", content: "original issue title" }],
+    tools: [{ type: "function", name: "read_file", inputSchema: { type: "object" } }],
+    temperature: 0.5,
+  };
+  const binding = { roleId: session.row.roleId, settingsFingerprint: config.settingsFingerprint };
+  return { session, store, key, config, input, binding };
+}
+
+describe("v27 replay foundation, no dispatch", () => {
+  it("preserves populated v26 records with no inferred boundary or charge", async () => {
+    const f = fixture();
+    const j = journal(f);
+    f.db.exec(`DROP TABLE resume_attempt_usage; DROP TABLE read_recovery_send;
+      DROP TABLE resume_model_boundary; PRAGMA user_version = 26;`);
+    j.store.createGeneration(j.key, f.clock.iso());
+    j.store.recordIntent(j.key, j.input, [], f.clock.iso(), "sdk-input");
+    j.store.startAttempt(j.key, 1, f.clock.iso());
+    j.store.finishAttempt(j.key, 1, "unknown", null, f.clock.iso());
+    f.boot("restart").recover();
+    const before = j.store.readIntent(j.key);
+    const owner = f.db.prepare("SELECT * FROM read_worker_owner").all();
+    const tickets = f.db.prepare("SELECT * FROM read_recovery_ticket").all();
+    migrate(f.db);
+    expect(f.db.pragma("user_version", { simple: true })).toBe(27);
+    expect(j.store.readIntent(j.key)).toEqual(before);
+    expect(j.store.readAttempt(j.key, 1)).toMatchObject({ outcome: "unknown", usage: null });
+    expect(f.db.prepare("SELECT * FROM read_worker_owner").all()).toEqual(owner);
+    expect(f.db.prepare("SELECT * FROM read_recovery_ticket").all()).toEqual(tickets);
+    expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "missing" });
+    for (const table of ["resume_model_boundary", "read_recovery_send", "resume_attempt_usage"])
+      expect(f.db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+    expect(f.db.pragma("foreign_key_check")).toEqual([]);
+    await f.noDispatch();
+  });
+
+  it("verifies saved input after the title changes and rejects another proposed input", () => {
+    const f = fixture();
+    const j = journal(f);
+    j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso());
+    f.db
+      .prepare("UPDATE issue SET title = 'a different title' WHERE id = ?")
+      .run(j.session.issue.id);
+    expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "verified", input: j.input });
+    expect(j.store.verifyReplay(j.key, 1, { ...j.config, input: j.input }).kind).toBe("verified");
+    for (const changed of [
+      { prompt: [{ role: "system", content: "a different title" }] },
+      { tools: [{ type: "function", name: "read_file", inputSchema: { type: "string" } }] },
+      { temperature: 0.7 },
+    ]) {
+      expect(
+        j.store.verifyReplay(j.key, 1, { ...j.config, input: { ...j.input, ...changed } }),
+      ).toEqual({ kind: "input" });
+    }
+  });
+
+  it.each(["missing", "size", "format", "unsafe", "integrity", "model", "settings"] as const)(
+    "returns a fixed non-sensitive replay refusal (%s)",
+    (kind) => {
+      const f = fixture();
+      const j = journal(f);
+      j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso());
+      let { store, key, config } = j;
+      if (kind === "missing") key = { ...key, requestKey: "absent" };
+      if (kind === "unsafe")
+        store = new ResumeStore(f.db, exactCredentialMask("original issue title"));
+      if (kind === "model") config = { ...config, model: "a different model" };
+      if (kind === "settings") config = { ...config, settingsFingerprint: "c".repeat(64) };
+      if (kind === "size" || kind === "format" || kind === "integrity") {
+        f.db.exec("DROP TRIGGER resume_snapshot_immutable; PRAGMA ignore_check_constraints = ON;");
+        if (kind === "size")
+          f.db
+            .prepare("UPDATE resume_request_snapshot SET verified_bytes = ?")
+            .run(RESUME_MAX_BYTES + 1);
+        if (kind === "format") f.db.exec("UPDATE resume_request_snapshot SET format_version = 2;");
+        if (kind === "integrity")
+          f.db.exec(
+            "UPDATE resume_request_snapshot SET input_json = replace(input_json, 'original', 'tampered');",
+          );
+      }
+      expect(store.verifyReplay(key, 1, config)).toEqual({ kind });
+    },
+  );
+
+  it.each(["foreign project", "changed bytes", "changed length"] as const)(
+    "rechecks immutable reference scope, length and bytes (%s)",
+    (change) => {
+      const f = fixture();
+      const j = journal(f);
+      const meta = {
+        projectId: f.projectId,
+        threadId: null,
+        actor: { kind: "system" as const, id: f.engine.system.id },
+        trust: "relay" as const,
+      };
+      const ref = f.engine.log.append({
+        ...meta,
+        type: "session.fixture_resume_reference",
+        payload: { text: "here" },
+      });
+      const seq = f.db.prepare("SELECT seq FROM event WHERE id = ?").pluck().get(ref.id) as number;
+      j.store.createGeneration(j.key, f.clock.iso());
+      j.store.recordIntent(j.key, j.input, [seq], f.clock.iso(), "sdk-input");
+      j.store.startAttempt(j.key, 1, f.clock.iso());
+      f.db
+        .prepare("INSERT INTO resume_model_boundary VALUES (?, ?, ?, 1, 0, 1, ?, 1, ?)")
+        .run(
+          f.projectId,
+          j.binding.roleId,
+          j.key.sessionId,
+          j.key.requestKey,
+          j.config.settingsFingerprint,
+        );
+      expect(j.store.verifyReplay(j.key, 1, j.config).kind).toBe("verified");
+      // Simulate corruption behind the append-only contract in this in-memory fixture.
+      f.db.exec("DROP TRIGGER event_no_update;");
+      if (change === "foreign project")
+        f.db.prepare("UPDATE event SET project_id = ? WHERE seq = ?").run(f.foreign, seq);
+      else
+        f.db
+          .prepare("UPDATE event SET payload = ? WHERE seq = ?")
+          .run(JSON.stringify({ text: change === "changed bytes" ? "else" : "longer" }), seq);
+      expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "reference" });
+    },
+  );
+
+  it("fences reservations and atomically rejects duplicate or foreign model turns", async () => {
+    const f = fixture();
+    const j = journal(f);
+    j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso());
+    f.boot("restart").recover();
+    const reserve = f.db.prepare(
+      "INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+    );
+    const params = [f.projectId, j.key.sessionId, 2, 0, 1, j.key.requestKey, 1] as const;
+    expect(() => reserve.run(...params)).toThrow(/wrong recovery boundary/);
+    f.db
+      .prepare("UPDATE read_recovery_ticket SET choice = 'continue', chosen_by = ?, chosen_at = ?")
+      .run(f.engine.board.getProject(f.projectId)?.ownerId, f.clock.now());
+    expect(reserve.run(...params).changes).toBe(1);
+    expect(() => reserve.run(...params)).toThrow(/UNIQUE/);
+    f.db.prepare("UPDATE read_recovery_send SET outcome = 'unknown'").run();
+    expect(() => f.db.prepare("UPDATE read_recovery_send SET outcome = 'completed'").run()).toThrow(
+      /invalid recovery send transition/,
+    );
+
+    const { row } = j.session;
+    const attempt = { ...j.key, attempt: 1 };
+    const turn = {
+      projectId: f.projectId,
+      threadId: null,
+      trust: "relay" as const,
+      actor: { kind: "worker" as const, id: row.workerId },
+      payload: { role: row.roleId, refs: { sessionId: row.id, issueId: row.issueId } },
+    };
+    const log = f.engine.log;
+    expect(() =>
+      log.appendModelTurn({ ...turn, projectId: f.foreign }, undefined, false, attempt),
+    ).toThrow(/invalid resume usage event/);
+    const published = log.appendModelTurn(turn, undefined, false, attempt);
+    log.transaction(() => {
+      expect(() => log.appendModelTurn(turn, undefined, false, attempt)).toThrow(/UNIQUE/);
+    });
+    expect(f.db.prepare("SELECT id FROM event WHERE type = 'model.turn'").pluck().all()).toEqual([
+      published.id,
+    ]);
+    expect(f.db.prepare("SELECT outcome FROM read_recovery_send").pluck().all()).toEqual([
+      "unknown",
+    ]);
     await f.noDispatch();
   });
 });

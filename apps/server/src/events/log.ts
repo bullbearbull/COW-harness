@@ -10,6 +10,7 @@ import {
 import { and, asc, desc, eq, gt, inArray, lt, type SQL, sql } from "drizzle-orm";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
+import { type ResumeAttemptKey, recordResumeAttemptUsage } from "../db/resume-store.js";
 import { auditInstallation, event, modelTurnInput } from "../db/schema.js";
 import type { IdGenerator } from "../ids.js";
 import { DIFF_COMMENT_CREATED, maskDiffCommentPath } from "../merge-line-comments.js";
@@ -191,35 +192,48 @@ export class EventLog {
     input: Omit<AppendInput, "type">,
     snapshot?: StoredTurnInput,
     captureFailed = false,
+    attempt?: ResumeAttemptKey,
   ): EventLogLine {
-    return this.transaction(() => {
-      if (snapshot !== undefined) {
-        try {
-          return this.savepoint(() => {
-            this.#storeModelTurnInput(snapshot);
-            return this.append({
-              ...input,
-              type: "model.turn",
-              payload: { ...input.payload, inputSha: snapshot.sha },
-            });
-          });
-        } catch {
-          captureFailed = true;
-        }
-      }
-      if (captureFailed) {
-        this.append({
-          projectId: input.projectId,
-          threadId: input.threadId,
-          actor: input.actor,
-          trust: input.trust,
-          ...(input.causedBy === undefined ? {} : { causedBy: input.causedBy }),
-          type: "model.input_snapshot_warning",
-          payload: {},
-        });
-      }
-      return this.append({ ...input, type: "model.turn" });
+    if (!attempt)
+      return this.transaction(() => this.#appendModelTurn(input, snapshot, captureFailed));
+    return this.savepoint(() => {
+      const line = this.#appendModelTurn(input, snapshot, captureFailed);
+      recordResumeAttemptUsage(this.#database.sqlite, attempt, line.id);
+      return line;
     });
+  }
+
+  #appendModelTurn(
+    input: Omit<AppendInput, "type">,
+    snapshot: StoredTurnInput | undefined,
+    captureFailed: boolean,
+  ): EventLogLine {
+    if (snapshot !== undefined) {
+      try {
+        return this.savepoint(() => {
+          this.#storeModelTurnInput(snapshot);
+          return this.append({
+            ...input,
+            type: "model.turn",
+            payload: { ...input.payload, inputSha: snapshot.sha },
+          });
+        });
+      } catch {
+        captureFailed = true;
+      }
+    }
+    if (captureFailed) {
+      this.append({
+        projectId: input.projectId,
+        threadId: input.threadId,
+        actor: input.actor,
+        trust: input.trust,
+        ...(input.causedBy === undefined ? {} : { causedBy: input.causedBy }),
+        type: "model.input_snapshot_warning",
+        payload: {},
+      });
+    }
+    return this.append({ ...input, type: "model.turn" });
   }
 
   /** Server-internal store; no API or event contains the snapshot JSON. */
