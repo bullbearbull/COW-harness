@@ -1626,6 +1626,46 @@ export class Board extends BoardData {
     );
   }
 
+  pullLinkQualificationChangedAfter(issue: IssueRow, url: string, cursor: number): boolean {
+    if (this.linkRemovedAfter(issue, url, cursor)) return true;
+    const link = this.findIssueLink(issue.id, url);
+    if (link === undefined) return false;
+    // The link ID stays stable across edits. Compare each board upsert with its
+    // predecessor so even a later edit restoring the original tuple is fenced.
+    return (
+      this.#db
+        .select({ seq: t.event.seq })
+        .from(t.event)
+        .where(
+          and(
+            eq(t.event.projectId, issue.projectId),
+            gt(t.event.seq, cursor),
+            eq(t.event.type, "link.upserted"),
+            eq(t.event.actorKind, "human"),
+            sql`json_extract(${t.event.payload}, '$.issueId') = ${issue.id}`,
+            sql`json_extract(${t.event.payload}, '$.linkId') = ${link.id}`,
+            sql`json_array(
+              json_extract(${t.event.payload}, '$.kind'),
+              json_extract(${t.event.payload}, '$.relation')
+            ) IS NOT (
+              SELECT json_array(
+                json_extract(previous.payload, '$.kind'),
+                json_extract(previous.payload, '$.relation')
+              )
+              FROM event AS previous
+              WHERE previous.project_id = ${issue.projectId}
+                AND previous.type = 'link.upserted'
+                AND previous.seq < ${t.event.seq}
+                AND json_extract(previous.payload, '$.issueId') = ${issue.id}
+                AND json_extract(previous.payload, '$.linkId') = ${link.id}
+              ORDER BY previous.seq DESC LIMIT 1
+            )`,
+          ),
+        )
+        .get() !== undefined
+    );
+  }
+
   /** A stored UI timestamp is usable only when the latest matching check observed these values. */
   verifiedPullCheckIds(issue: IssueRow, links: readonly LinkRow[]): Set<string> {
     const candidates = links.filter(

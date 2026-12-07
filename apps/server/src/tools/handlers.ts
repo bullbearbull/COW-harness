@@ -1278,9 +1278,10 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
                 previous.relation !== startingLink.relation ||
                 previous.state !== startingLink.state ||
                 previous.headSha !== startingLink.headSha)) ||
-            board.linkRemovedAfter(issue, status.url, startedAfter) ||
+            board.pullLinkQualificationChangedAfter(issue, status.url, startedAfter) ||
             (startingLink !== undefined &&
-              board.linkRemovedAfter(issue, startingLink.url, startedAfter))
+              startingLink.url !== status.url &&
+              board.pullLinkQualificationChangedAfter(issue, startingLink.url, startedAfter))
           ) {
             throw new ToolFailure("conflict", "The pull request link changed during the read.");
           }

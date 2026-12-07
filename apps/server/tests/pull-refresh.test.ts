@@ -679,6 +679,66 @@ it.each([false, true])(
   },
 );
 
+it.each(["relation", "kind restored", "metadata only"] as const)(
+  "fences pr_link_issue only after a board qualification edit: %s",
+  async (edit) => {
+    const f = fixture();
+    const { thread, call } = await openThread(f);
+    const issue = f.makeIssue(thread.id);
+    f.link(issue, 1, "closes");
+    const status = fakePullStatus(REPO, 1, { headRef: issue.branch ?? "unpaired" });
+    const hold = deferred<typeof status>();
+    const host = vi.spyOn(f.host, "pullRequestStatus").mockImplementationOnce(() => hold.promise);
+    const args = { repo: REPO, pr: 1, issueId: issue.id, relation: "closes" };
+    const pending =
+      edit === "metadata only"
+        ? ok(f, call, "pr_link_issue", args)
+        : fails(f, call, "pr_link_issue", args);
+    try {
+      await vi.waitFor(() => expect(host).toHaveBeenCalledOnce());
+      const url = managed(f, issue.id, 1).url;
+      if (edit === "metadata only") {
+        const unchanged = await saveLink(f, issue.id, {
+          kind: "pull_request",
+          relation: "closes",
+          url,
+          externalState: { state: "open" },
+        });
+        expect(unchanged.status).toBe(200);
+      } else if (edit === "relation") {
+        const changed = await saveLink(f, issue.id, {
+          kind: "pull_request",
+          relation: "contributes",
+          url,
+        });
+        expect(changed.status).toBe(200);
+      } else {
+        const changed = await saveLink(f, issue.id, { kind: "url", relation: "closes", url });
+        expect(changed.status).toBe(200);
+        const restored = await saveLink(f, issue.id, {
+          kind: "pull_request",
+          relation: "closes",
+          url,
+        });
+        expect(restored.status).toBe(200);
+      }
+    } finally {
+      hold.resolve(status);
+    }
+    if (edit === "metadata only") {
+      expect(await pending).toMatchObject({ relation: "closes" });
+      return;
+    }
+    expect(await pending).toMatchObject({ code: "conflict" });
+    expect(f.board.pullLink(issue.id, REPO, 1)?.relation).toBe(
+      edit === "relation" ? "contributes" : undefined,
+    );
+    host.mockResolvedValue(status);
+    await ok(f, call, "pr_link_issue", args);
+    expect(f.board.pullLink(issue.id, REPO, 1)?.relation).toBe("closes");
+  },
+);
+
 it("reads one identity per pull and limits failed retries and active issues while allowing joins", async () => {
   const f = fixture();
   const issues = Array.from({ length: 5 }, (_, i) => {
