@@ -88,6 +88,18 @@ if (!process.env.COW_COORDINATOR_MODEL?.trim()) {
   console.error("COW_COORDINATOR_MODEL is required and must not be blank");
   process.exit(1);
 }
+const rawTurnMaxSteps = process.env.COW_AGENT_TURN_MAX_STEPS;
+const turnMaxSteps = rawTurnMaxSteps === undefined ? undefined : Number(rawTurnMaxSteps);
+if (
+  turnMaxSteps !== undefined &&
+  (!Number.isInteger(turnMaxSteps) ||
+    turnMaxSteps < 1 ||
+    turnMaxSteps > 1000 ||
+    String(turnMaxSteps) !== rawTurnMaxSteps)
+) {
+  console.error("COW_AGENT_TURN_MAX_STEPS must be a decimal integer from 1 to 1000.");
+  process.exit(1);
+}
 const env = Env.parse(process.env);
 if (env.COW_MCP_READ_TOKEN !== undefined) {
   try {
@@ -123,6 +135,7 @@ const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,
   enabledPlans,
+  maxSteps: turnMaxSteps,
   defaults: {
     coordinator: env.COW_COORDINATOR_MODEL,
     orchestrator: env.COW_ORCHESTRATOR_MODEL ?? env.COW_COORDINATOR_MODEL,
