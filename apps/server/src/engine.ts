@@ -273,7 +273,12 @@ export class Engine {
       );
       readOwnership.recover();
       if (options.recoverEphemeralReadRuntime)
-        recoverEphemeralReads(this.board, this.log, this.system.id);
+        recoverEphemeralReads(
+          this.board,
+          this.log,
+          this.system.id,
+          options.stopRecoveredRead !== undefined,
+        );
       const readRecovery = recoverLostReadRuntimes(
         this.board,
         this.log,

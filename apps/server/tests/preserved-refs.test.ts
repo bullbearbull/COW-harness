@@ -625,6 +625,30 @@ it("stages Runner recovery before closing ephemeral reads and only accepts conti
   expect(f.workers.started).toEqual([]);
 });
 
+it("without an authenticated stop handler, releases the ephemeral slot without confirming stop", async () => {
+  const f = await fixture({ threadless: true });
+  const { key, worker } = seedInterruptedRead(f);
+  const open = ["pending", "active", "awaitingInput"] as const;
+  expect(f.engine.board.countSessions(worker.id, [...open])).toBe(1);
+  const engine = f.restart({ connect: false, recoverEphemeralReadRuntime: true });
+  await engine.idle();
+  expect(engine.board.getSession(key.sessionId)?.state).toBe("error");
+  expect(engine.board.countSessions(worker.id, [...open])).toBe(0);
+  expect(
+    engine.log.list({
+      projectId: f.projectId,
+      sessionId: key.sessionId,
+      types: ["session.read_stop_pending", "session.read_runtime_lost"],
+    }),
+  ).toEqual([]);
+  const request = readRecoveryRequest(f, engine);
+  expect(await (await request.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ ...key, status: "awaiting_approval", stopConfirmed: false }] }],
+  });
+  expect((await request.choose(key)).status).toBe(409);
+  expect(f.workers.started).toEqual([]);
+});
+
 it("omits pending and completed discard receipts from new write-session checkpoints, not the retry list", async () => {
   const f = await fixture();
   const board = f.engine.board;

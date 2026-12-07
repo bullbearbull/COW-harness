@@ -45,7 +45,12 @@ function isUnsentBoardRead(
 }
 
 /** Restore capacity without touching unproven, external, or write runtimes. */
-export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId: string): void {
+export function recoverEphemeralReads(
+  board: Board,
+  log: EventLog,
+  systemActorId: string,
+  hasAuthenticatedStop = false,
+): void {
   let afterSeq = 0;
   for (;;) {
     const batch = log.list({ types: ["session.created"], afterSeq, limit: 256 });
@@ -94,10 +99,12 @@ export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId
         // Let the board's dispatch recovery own known-unsent requests. It can
         // leave them reserved while paused or send them after readiness.
         if (isUnsentBoardRead(board, log, row, line.project)) return;
-        // Keep a known local Runner obligation open for the subsequent stop stage.
-        // A legacy pending reservation with no workspace evidence still uses the fallback.
+        // Defer newly detected obligations only to an installed authenticated stop handler.
+        // An interruption recorded by the fallback is not evidence that the Runner stopped.
         const query = { projectId: line.project, sessionId, latest: 1 };
-        const owned = log.list({ ...query, types: ["session.read_runtime_owned"] })[0]?.line;
+        const owned = hasAuthenticatedStop
+          ? log.list({ ...query, types: ["session.read_runtime_owned"] })[0]?.line
+          : undefined;
         if (
           owned?.thread === line.thread &&
           owned.payload.issueId === row.issueId &&
