@@ -330,6 +330,7 @@ export function linkMergeFixture(
   repo: string,
   pr: number,
   headSha: string,
+  relation: "closes" | "contributes" = "contributes",
 ) {
   const meta = {
     projectId: s.projectId,
@@ -343,7 +344,7 @@ export function linkMergeFixture(
   );
   const { url } = fakePullStatus(repo, pr, {});
   s.engine.board.linkPull(
-    { issueId: issue.id, repo, pr, url, relation: "contributes", state: "open", headSha },
+    { issueId: issue.id, repo, pr, url, relation, state: "open", headSha },
     meta,
   );
 }

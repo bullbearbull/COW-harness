@@ -698,14 +698,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         }
         const action = request.action;
         if (action?.type === "pr.merge") {
-          const issues = board
-            .listPullLinks(action.repo, action.pr)
-            .map((link) => board.getIssue(link.issueId))
-            .filter((issue) => issue?.projectId === call.projectId);
-          if (issues.length === 0 || issues.some((issue) => issue?.threadId !== thread.id)) {
+          const links = board.listPullLinks(action.repo, action.pr).flatMap((link) => {
+            const issue = board.getIssue(link.issueId);
+            return issue?.projectId === call.projectId ? [{ link, issue }] : [];
+          });
+          const closes = links.filter(({ link }) => link.relation === "closes");
+          const ownerLinks = closes.length > 0 ? closes : links;
+          if (
+            ownerLinks.length === 0 ||
+            ownerLinks.some(({ issue }) => issue.threadId !== thread.id)
+          ) {
             throw new ToolFailure(
               "forbidden",
-              "The pull request must be linked to an issue in this thread and no other issues outside this thread in the project.",
+              "The pull request must be linked to an issue in this thread and all ownership links in this project must belong to this thread.",
             );
           }
         }

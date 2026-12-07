@@ -63,7 +63,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   thread_reply: "Reply to the person in this thread.",
   checklist_update: "Replace this thread's checklist.",
   decision_request:
-    "Put a decision card in front of the person: a question, two to four options and a recommendation. An action on the card runs only after the person picks an option that executes it. Before requesting a PR merge, use pr_link_issue to link the PR to an issue in this thread.",
+    "Put a decision card in front of the person: a question, two to four options and a recommendation. An action on the card runs only after the person picks an option that executes it. Before requesting a PR merge, use pr_link_issue to link the PR: all project closes links must belong to this thread; if there are no closes links, at least one project link is required and all must belong to this thread.",
   decision_diff_comments:
     "Read revision-pinned diff line comments on a decision in this thread. They are internal review context, not approval. Pass nextCursor as before for older comments.",
   decision_close: "Withdraw a decision card that is no longer needed.",
