@@ -3,9 +3,11 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import type { Board } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { Db } from "../db/open.js";
+import type { ResumeAttemptKey } from "../db/resume-store.js";
 import { event } from "../db/schema.js";
 import type { EventLog, StoredEvent } from "../events/log.js";
 import type { Messages } from "../messages.js";
+import { activeReadAttempts, readAttemptIdentity } from "../models/send-journal.js";
 import { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
 import { roleSpec } from "../settings.js";
 import { budgetCycle } from "./budget-cron.js";
@@ -50,13 +52,39 @@ function dollars(amount: Decimal): number {
   return Number(`${amount.units}e-${amount.places}`);
 }
 
-export function roleBudgetStatus(
-  db: Db,
+function unlinkedAttemptUnknown(
+  db: Db["$client"],
   projectId: string,
-  spec: RoleSpec,
-  now: number,
-  extraUnknown?: (cycle: string | null) => number,
+  roleId: string,
+  cycle: string | null,
 ) {
+  const active = activeReadAttempts(db);
+  const candidates = db
+    .prepare(`SELECT a.project_id AS projectId, a.session_id AS sessionId,
+      a.generation, a.request_key AS requestKey, a.attempt, a.started_at AS startedAt,
+      CASE WHEN a.outcome IS NOT NULL THEN a.finished_at END AS finishedAt
+    FROM resume_model_attempt a JOIN agent_session s ON s.id = a.session_id
+    LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
+    WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
+      AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
+        IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent', 'not_sent_budget_stop'), 0)
+      AND (? IS NULL OR a.started_at >= ? OR (a.outcome IS NOT NULL AND a.finished_at >= ?) OR a.outcome IS NULL)`)
+    .iterate(projectId, roleId, cycle, cycle, cycle) as Iterable<
+    ResumeAttemptKey & { startedAt: string; finishedAt: string | null }
+  >;
+  for (const a of candidates) {
+    if (
+      cycle === null ||
+      a.startedAt >= cycle ||
+      (a.finishedAt !== null && a.finishedAt >= cycle) ||
+      active.has(readAttemptIdentity(a))
+    )
+      return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
+  }
+  return 0;
+}
+
+export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now: number) {
   const budget = spec.limits.budget;
   if (budget === undefined) return undefined;
   const base = {
@@ -114,7 +142,7 @@ export function roleBudgetStatus(
   if (truncated) candidates.pop();
   let used = 0;
   let usdUsed: Decimal = { units: 0n, places: 0 };
-  let unknownCalls = extraUnknown?.(cycleStart) ?? 0;
+  let unknownCalls = unlinkedAttemptUnknown(db.$client, projectId, spec.id, cycleStart);
   for (const row of candidates) {
     if (row.actorKind !== "worker" || row.role !== spec.id) continue;
     if (budget.unit === "usd") usdUsed = combine(usdUsed, decimal(row.known ?? 0));
