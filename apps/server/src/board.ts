@@ -1477,6 +1477,25 @@ export class Board extends BoardData {
     });
   }
 
+  recordWorkerInstructionOutcome(
+    scope: { projectId: string; sessionId: string },
+    instruction: { id: string; attemptId?: string },
+    disposition: "processed" | "queued_result_blocked" | "submitted_result_blocked" | "not_sent",
+  ): void {
+    const key = `worker-instruction:${scope.sessionId}:${instruction.id}`;
+    this.#db
+      .insert(t.externalEffect)
+      .values({
+        key,
+        projectId: scope.projectId,
+        inputHash: createHash("sha256").update(key).digest("hex"),
+        result: { ...instruction, disposition },
+        createdAt: this.#clock.iso(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+
   getExternal(key: string) {
     return this.#db.select().from(t.externalEffect).where(eq(t.externalEffect.key, key)).get();
   }

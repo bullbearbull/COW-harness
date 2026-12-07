@@ -18,7 +18,10 @@ export class ReadWorkerJournalUnsent extends Error {
 }
 
 export class ReadWorkerJournalResultRejected extends Error {
-  constructor(readonly usage?: LanguageModelUsage) {
+  constructor(
+    readonly usage?: LanguageModelUsage,
+    readonly resultRedacted = false,
+  ) {
     super(refused().message);
   }
 }
@@ -45,6 +48,7 @@ export function readWorkerSendJournal(
   role: string,
   mask: CredentialMask = exactCredentialMask(""),
   checkTime?: () => void,
+  observePreflight?: (notSent: Promise<boolean>) => void,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -66,6 +70,15 @@ export function readWorkerSendJournal(
       if (current.blocked) throw refused();
       const attempt = ++current.attempts;
       const { headers: _headers, abortSignal, ...input } = params;
+      // Resolve before entering the adapter, never from the adapter's settlement.
+      let preflight: ((notSent: boolean) => void) | undefined;
+      if (attempt === 1 && observePreflight) {
+        observePreflight(
+          new Promise<boolean>((resolve) => {
+            preflight = resolve;
+          }),
+        );
+      }
       try {
         abortSignal?.throwIfAborted();
         for (const message of input.prompt) {
@@ -96,6 +109,7 @@ export function readWorkerSendJournal(
           throw refused();
       } catch {
         current.blocked = true;
+        preflight?.(true);
         throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
       }
       const response = await Promise.resolve()
@@ -112,8 +126,10 @@ export function readWorkerSendJournal(
             } catch {
               // A storage failure cannot make a step safe to send.
             }
+            preflight?.(true);
             throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
           }
+          preflight?.(false);
           return doGenerate();
         })
         .catch((error: unknown) => {
@@ -143,15 +159,18 @@ export function readWorkerSendJournal(
         throw refused();
       }
       const usage = validatedUsage(response.usage);
+      let resultRedacted = false;
       try {
         if (usage === undefined) throw refused();
         const text = response.content
           .flatMap((part) => (part.type === "text" ? [part.text] : []))
           .join("");
         const redact = (value: string) => redactText(value, mask);
-        if (redact(text) !== text) throw refused();
+        resultRedacted = redact(text) !== text;
+        if (resultRedacted) throw refused();
         readWorkerResult(text, false, redact, (json) => {
-          if (workerResultJsonNeedsRedaction(json, redact)) throw refused();
+          resultRedacted = workerResultJsonNeedsRedaction(json, redact);
+          if (resultRedacted) throw refused();
           return false;
         });
         let slot = 0;
@@ -175,7 +194,10 @@ export function readWorkerSendJournal(
             };
           if (part.type !== "tool-call" || part.providerExecuted) throw refused();
           // Check the source tokens too: JSON.parse would drop duplicate keys.
-          if (workerResultJsonNeedsRedaction(part.input, redact)) throw refused();
+          if (workerResultJsonNeedsRedaction(part.input, redact)) {
+            resultRedacted = true;
+            throw refused();
+          }
           return {
             type: part.type,
             toolCallId: part.toolCallId,
@@ -213,7 +235,7 @@ export function readWorkerSendJournal(
         } catch {
           // If even the marker cannot commit, do not unblock the started attempt.
         }
-        throw new ReadWorkerJournalResultRejected(usage);
+        throw new ReadWorkerJournalResultRejected(usage, resultRedacted);
       }
       return response;
     },
