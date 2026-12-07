@@ -35,18 +35,17 @@ function setup(firstResponse: () => Promise<Response>) {
     fetchImpl,
   );
   const accepted = vi.fn();
-  const mount = () =>
-    render(
-      <WorkspaceDecisionCard
-        api={api}
-        decision={decision}
-        stale={false}
-        onAccepted={accepted}
-        threadId="thread-1"
-        revision={0}
-      />,
-    );
-  const view = mount();
+  const card = (current = decision) => (
+    <WorkspaceDecisionCard
+      api={api}
+      decision={current}
+      stale={false}
+      onAccepted={accepted}
+      threadId="thread-1"
+      revision={0}
+    />
+  );
+  const view = render(card());
   const user = userEvent.setup();
   const request = (call: number) => {
     const [url, init] = fetchImpl.mock.calls[call] ?? [];
@@ -62,9 +61,10 @@ function setup(firstResponse: () => Promise<Response>) {
     accepted,
     fetchImpl,
     request,
+    refresh: (current: DecisionView) => view.rerender(card(current)),
     remount: () => {
       view.unmount();
-      mount();
+      render(card());
     },
   };
 }
@@ -120,3 +120,44 @@ it("uses a different key for a different choice after a definite rejection", asy
   expect(request(1).body).toBe(JSON.stringify({ chosen: 1 }));
   expect(accepted).toHaveBeenCalledTimes(1);
 });
+
+it("shows a receipt, not execution or a resend, after a 201 decision answer", async () => {
+  const { user, accepted, remount, fetchImpl } = setup(async () =>
+    Response.json({ id: "receipt-1" }, { status: 201 }),
+  );
+  const receipt = "답변을 저장했어요.";
+  expect(screen.queryByText(receipt)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Choose Alpha" }));
+  expect((await screen.findByRole("status")).textContent).toBe(receipt);
+  expect(screen.getByText("Answered")).toBeDefined();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.queryByRole("button", { name: /retry|choose/i })).toBeNull();
+  expect(accepted).toHaveBeenCalledOnce();
+  remount();
+  expect(screen.getByRole("status").textContent).toBe(receipt);
+  expect(fetchImpl).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { execution: { ok: true, detail: {} }, visible: "Done" },
+  {
+    execution: { ok: false, detail: { message: "Fixture failed." } },
+    visible: "Failed: Fixture failed.",
+  },
+])(
+  "hides the 201 receipt when execution is displayed: $visible",
+  async ({ execution, visible }) => {
+    const { user, refresh, fetchImpl } = setup(async () =>
+      Response.json({ id: "receipt-1" }, { status: 201 }),
+    );
+    await user.click(screen.getByRole("button", { name: "Choose Alpha" }));
+    expect((await screen.findByRole("status")).textContent).toBe("답변을 저장했어요.");
+    refresh({ ...decision, status: "answered", chosen: 0, execution });
+    expect(screen.getByText(visible)).toBeDefined();
+    expect(screen.queryByText("답변을 저장했어요.")).toBeNull();
+    // Even a later stale open view must not allow resending the accepted answer.
+    refresh(decision);
+    expect(screen.queryByRole("button", { name: /retry|choose/i })).toBeNull();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  },
+);

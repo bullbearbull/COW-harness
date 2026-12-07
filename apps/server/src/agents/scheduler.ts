@@ -18,6 +18,7 @@ import {
 } from "./wakes.js";
 
 export const MOVE_SHUTDOWN_MS = 5_000;
+const DECISION_PRIORITY_BURST = 3;
 const WAKE_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
 
 // Drizzle may wrap the SQLite error. Walk a bounded chain and retry only
@@ -41,14 +42,20 @@ export type MoveRunner = (
   signal: AbortSignal,
 ) => Promise<void>;
 
+interface MoveLane {
+  normal: (() => Promise<void>)[];
+  answers: (() => Promise<void>)[];
+  consecutiveAnswers: number;
+}
+
 /**
- * One move at a time per agent (02 §2): moves for the same agent queue up in
- * order, different agents run side by side. `idle()` resolves once nothing is
+ * One move at a time per agent (02 §2). Select between two FIFO queues only
+ * after the current move settles. Different agents run side by side. `idle()` resolves once nothing is
  * queued or running, including moves queued by other moves.
  */
 export class Scheduler {
   readonly #run: MoveRunner;
-  readonly #tails = new Map<string, Promise<void>>();
+  readonly #lanes = new Map<string, MoveLane>();
   readonly #active = new Map<string, Set<string>>();
   readonly #lifetime = new AbortController();
   readonly #running = new Set<Promise<void>>();
@@ -68,7 +75,12 @@ export class Scheduler {
     this.#run = run;
   }
 
-  enqueue(agentId: string, triggerEventId: string, persisted = true): void {
+  enqueue(
+    agentId: string,
+    triggerEventId: string,
+    persisted = true,
+    decisionPriority = false,
+  ): void {
     const signal = this.#lifetime.signal;
     if (this.#closing) return;
     const active = this.#active.get(agentId) ?? new Set<string>();
@@ -76,7 +88,6 @@ export class Scheduler {
     active.add(triggerEventId);
     this.#active.set(agentId, active);
     this.#pending += 1;
-    const previous = this.#tails.get(agentId) ?? Promise.resolve();
     let released = false;
     const releaseActive = () => {
       if (released) return;
@@ -84,8 +95,8 @@ export class Scheduler {
       active.delete(triggerEventId);
       if (active.size === 0) this.#active.delete(agentId);
     };
-    const next = previous
-      .then(async () => {
+    const run = async () => {
+      try {
         if (this.#closing) return;
         const store = persisted ? this.store : undefined;
         let attempts: number | undefined;
@@ -103,7 +114,7 @@ export class Scheduler {
             }
           }
           if (attempts === undefined) {
-            // Reopening may enqueue this row again before the tail's finally runs.
+            // Reopening may enqueue this row again before the move's finally runs.
             releaseActive();
             return;
           }
@@ -150,17 +161,35 @@ export class Scheduler {
           this.#running.delete(settled);
           complete();
         }
-      })
-      .catch((error: unknown) => {
+      } catch (error) {
         if (!signal.aborted) this.#logError(error);
-      })
-      .finally(() => {
+      } finally {
         this.#pending -= 1;
         releaseActive();
-        if (this.#tails.get(agentId) === next) this.#tails.delete(agentId);
         if (this.#pending === 0) this.#notifyIdle();
-      });
-    this.#tails.set(agentId, next);
+      }
+    };
+    const existing = this.#lanes.get(agentId);
+    const lane = existing ?? { normal: [], answers: [], consecutiveAnswers: 0 };
+    (decisionPriority ? lane.answers : lane.normal).push(run);
+    if (existing === undefined) {
+      this.#lanes.set(agentId, lane);
+      void Promise.resolve().then(() => this.#drainLane(agentId, lane));
+    }
+  }
+
+  async #drainLane(agentId: string, lane: MoveLane): Promise<void> {
+    while (lane.normal.length || lane.answers.length) {
+      const answerNext =
+        lane.answers.length > 0 &&
+        (lane.normal.length === 0 || lane.consecutiveAnswers < DECISION_PRIORITY_BURST);
+      lane.consecutiveAnswers = answerNext
+        ? Math.min(lane.consecutiveAnswers + 1, DECISION_PRIORITY_BURST)
+        : 0;
+      const next = (answerNext ? lane.answers : lane.normal).shift();
+      if (next !== undefined) await next();
+    }
+    this.#lanes.delete(agentId);
   }
 
   /** Retry only a read of queued wake IDs; actual claims still happen in enqueue. */
@@ -386,7 +415,13 @@ export class Router {
     if (thread !== undefined && isClosedThread(thread.status)) return;
     if (line.type === "message.decision.answer") {
       const target = this.#target(line.payload as MessageEnvelope);
-      if (target !== undefined) this.scheduler.enqueue(target, line.id, false);
+      if (target !== undefined)
+        this.scheduler.enqueue(
+          target,
+          line.id,
+          false,
+          line.actor.kind === "human" && line.trust === "principal",
+        );
       return;
     }
     for (const wake of this.store.forTrigger(line.id)) {

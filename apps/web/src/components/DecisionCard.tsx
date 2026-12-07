@@ -111,6 +111,9 @@ export function DecisionCard({ decision, attemptScope, onChoose, onAccepted, sta
       <h3>{request.question}</h3>
       {request.reason && <p>{request.reason}</p>}
       {answered && <p>Answered</p>}
+      {answered && attempt?.state === "accepted" && !execution && (
+        <p role="status">답변을 저장했어요.</p>
+      )}
       {status === "withdrawn" && <p>Withdrawn</p>}
       <ol>
         {request.options.map((option, index) => (
