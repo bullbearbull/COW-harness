@@ -24,10 +24,17 @@ export function flushPendingBudgetHolds(log: EventLog): void {
 }
 const holdKey = (...scope: string[]) => JSON.stringify(scope);
 
+// A later durable start supersedes a reservation hold, but not a runtime hold.
 export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string, issueId: string) {
   return (
     pendingHolds.get(log)?.has(holdKey(projectId, sessionId, issueId)) === true ||
-    log.list({ projectId, sessionId, issueId, types: [BUDGET_SEND_HELD], latest: 1 }).length > 0
+    log.list({
+      projectId,
+      sessionId,
+      issueId,
+      types: [BUDGET_SEND_HELD, "session.started"],
+      latest: 1,
+    })[0]?.line.type === BUDGET_SEND_HELD
   );
 }
 

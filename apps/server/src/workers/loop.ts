@@ -187,6 +187,7 @@ interface Runtime {
   startedAt: number;
   deadline?: Deadline;
   runLimitReached?: true;
+  budgetHeld?: true;
   resultRedacted?: true;
   journalResultRedacted?: true;
   terminal?: TerminalRecord;
@@ -256,7 +257,16 @@ export class BuiltinWorkers implements WorkerGateway {
     if (this.#runs.size === 0) return undefined;
     return Promise.allSettled(
       [...this.#runs.values()]
-        .filter((s) => !isBudgetHeld(this.#deps.log, s.projectId, s.row.id, s.issue.id))
+        .filter((s) => {
+          try {
+            return !isBudgetHeld(this.#deps.log, s.projectId, s.row.id, s.issue.id);
+          } catch {
+            console.error(
+              "Could not confirm Worker budget hold at shutdown; cancellation skipped.",
+            );
+            return false;
+          }
+        })
         .map((s) => this.cancel(s.row.id, "The engine is shutting down.")),
     ).then(() => undefined);
   }
@@ -455,6 +465,7 @@ export class BuiltinWorkers implements WorkerGateway {
     if (
       session.canceled === undefined &&
       !session.controller?.signal.aborted &&
+      !session.budgetHeld &&
       session.deadline !== undefined &&
       this.#deps.clock.now() >= session.deadline.at
     ) {
@@ -504,6 +515,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   #holdForBudget(session: Runtime, error: WorkerBudgetHeld): void {
+    session.budgetHeld = true;
     session.closing = true;
     session.acceptingPrompts = false;
     session.deadline?.clear();

@@ -631,6 +631,15 @@ export class WorkerFinalizer {
           current.state !== "error"
         ) {
           const target = this.#target(session.id);
+          if (
+            outcome === "canceled" &&
+            result.verificationRejected &&
+            current.finalizedAt !== null &&
+            isBudgetHeld(log, target.project.id, session.id, session.issueId)
+          ) {
+            board.setSessionState(session.id, "canceled", this.#meta(target));
+            return;
+          }
           const state =
             result.publicationRefused || result.verificationRejected || result.correctionFailed
               ? "error"

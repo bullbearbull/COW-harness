@@ -4,7 +4,7 @@ import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
 import { roleSpec } from "../settings.js";
-import { recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
+import { isBudgetHeld, recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
 import {
   assertWorkerCallNotRepeated,
   callFingerprint,
@@ -746,6 +746,18 @@ function postIssue(deps: WorkerCallDeps, rows: readonly BoardDispatchRow[]): Iss
   return session === undefined ? undefined : deps.board.getIssue(session.issueId);
 }
 
+function waitsForDispatch(deps: WorkerCallDeps, row: BoardDispatchRow): boolean {
+  if (deps.dispatchCanSend?.() === false || deps.board.isQueuedWorkerPrompt(row)) return true;
+  if (row.recipe.kind === "prompt") return deps.board.hasUnconfirmedWorkerStart(row.sessionId);
+  if (row.phase !== "reserved") return false;
+  const issue = postIssue(deps, [row]);
+  return (
+    issue !== undefined &&
+    (Boolean(deps.board.workerBudgetBlock(issue.projectId)) ||
+      isBudgetHeld(deps.log, issue.projectId, row.sessionId, issue.id))
+  );
+}
+
 export function finalizedPostResult<T extends Record<string, unknown>>(
   deps: WorkerCallDeps,
   rows: readonly BoardDispatchRow[],
@@ -773,13 +785,7 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
   }
   const delegate = rows.find(({ source }) => source === "delegate");
   if (delegate !== undefined)
-    result.dispatch = boardDispatchOutcome(
-      delegate,
-      deps.dispatchCanSend?.() === false ||
-        deps.board.isQueuedWorkerPrompt(delegate) ||
-        (delegate.recipe.kind === "prompt" &&
-          deps.board.hasUnconfirmedWorkerStart(delegate.sessionId)),
-    );
+    result.dispatch = boardDispatchOutcome(delegate, waitsForDispatch(deps, delegate));
   if (Array.isArray(result.mentionDispatches)) {
     const byMention = new Map(rows.map((row) => [row.mentionId, row]));
     result.mentionDispatches = (
@@ -791,13 +797,7 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
         : {
             mentionId: entry.mentionId,
             role: entry.role,
-            ...boardDispatchOutcome(
-              row,
-              deps.dispatchCanSend?.() === false ||
-                deps.board.isQueuedWorkerPrompt(row) ||
-                (row.recipe.kind === "prompt" &&
-                  deps.board.hasUnconfirmedWorkerStart(row.sessionId)),
-            ),
+            ...boardDispatchOutcome(row, waitsForDispatch(deps, row)),
           };
     });
   }

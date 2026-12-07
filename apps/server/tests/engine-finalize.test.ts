@@ -5035,6 +5035,7 @@ it("retries a missing preservation notice on Worker entry without touching the b
 it.each([
   "write",
   "write-correction",
+  "write-verification-limit",
   "owned-read",
   "owned-read-late-stop",
   "ephemeral-read",
@@ -5090,7 +5091,10 @@ it.each([
         payload: { ...payload, workspaceEntryFenced: true },
       });
     board.setSessionState(id, "active", meta);
-    if (kind === "write-correction") board.beginFinish(id, "done");
+    if (kind === "write-correction" || kind === "write-verification-limit")
+      board.beginFinish(id, "done", [], true);
+    if (kind === "write-verification-limit")
+      vi.spyOn(f.workspace, "bundle").mockRejectedValue(new ToolFailure("limit", "Fixture limit."));
     recordBudgetHold(log, meta, id, f.issueId, "budget_stop_requested");
     await f.engine.close();
     const model = scriptedModel([]).model;
@@ -5135,6 +5139,13 @@ it.each([
       expect(f.workspace.operations).toContain("running");
       expect(engine.board.getFinish(id)?.outcome).toBe("canceled");
       expect(f.workspace.operations).not.toContain("push");
+      if (kind === "write-verification-limit") {
+        expect(f.workspace.operations).toContain("discard-preparation");
+        expect(
+          engine.log.list({ sessionId: id, types: ["session.verification_rejected"] }),
+        ).toHaveLength(1);
+        expect(engine.log.list({ sessionId: id, types: ["session.worker_failed"] })).toEqual([]);
+      }
     }
   },
 );

@@ -2529,6 +2529,7 @@ it.each(["lookup", "claim", "gateway"] as const)(
     stopAtGateway();
     expect(s.workers.started).toEqual([]);
     expect(claim).toHaveBeenCalledTimes(point === "lookup" ? 0 : 1);
+    expect(post.mentionDispatches).toMatchObject([{ status: "pending" }]);
     expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
       { phase: "reserved", outcome: null, sendingBootId: null },
     ]);
@@ -2538,6 +2539,40 @@ it.each(["lookup", "claim", "gateway"] as const)(
     ]);
   },
 );
+
+it("starts the same reserved session after a transient budget lookup failure", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  const realBudget = s.board.workerBudgetBlock.bind(s.board);
+  let unavailable = false;
+  const claimSpy = vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const won = claim(...args);
+    if (won) unavailable = true;
+    return won;
+  });
+  vi.spyOn(s.board, "workerBudgetBlock").mockImplementation((id) =>
+    unavailable ? "budget_stop_unconfirmed" : realBudget(id),
+  );
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  expect(post.mentionDispatches).toMatchObject([{ status: "pending" }]);
+  const [held] = s.board.listBoardDispatches(post.comment.id);
+  expect(held?.phase).toBe("reserved");
+  expect(s.engine.log.list({ types: ["session.budget_send_held"] })).toMatchObject([
+    { line: { payload: { reason: "budget_stop_unconfirmed" } } },
+  ]);
+  expect(s.workers.started).toEqual([]);
+  unavailable = false;
+  claimSpy.mockRestore();
+  await recoverReservedBoardDispatches(s.engine.boardCalls);
+  expect(s.workers.started).toMatchObject([{ sessionId: held?.sessionId }]);
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "settled", outcome: { status: "started" } },
+  ]);
+});
 
 it("holds a stopped project's reserved start across startup while another project drains", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cow-budget-reserved-"));
