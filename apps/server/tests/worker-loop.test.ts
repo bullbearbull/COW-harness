@@ -13,7 +13,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
-import { readWorkerResult } from "../src/workers/context.js";
+import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
 import { inputSummary } from "../src/workers/records.js";
@@ -377,6 +377,106 @@ describe("BuiltinWorkers", () => {
     expect(JSON.stringify(f.engine.log.list({ projectId: f.project.id }))).not.toContain(
       "egistered-fixture-credential",
     );
+  });
+
+  it.each([
+    [
+      "unknown nested key",
+      JSON.stringify({ status: "done", summary: "Done.", extra: { marker: [1] } }),
+      "marker",
+    ],
+    [
+      "unknown nested value",
+      JSON.stringify({ status: "done", summary: "Done.", extra: ["marker"] }),
+      "marker",
+    ],
+    [
+      "invalid result shape",
+      JSON.stringify({ status: "not-a-result", details: { message: "marker" } }),
+      "marker",
+    ],
+    ["invalid candidate before a result", `Prefix {"details":"marker"} then ${DONE}`, "marker"],
+  ])("checks decoded strings before schema or filtering: %s", (_label, json, fixtureValue) => {
+    const redact = vi.fn((text: string) => (text === fixtureValue ? "<SECRET>" : text));
+    let detected = false;
+    const result = readWorkerResult(json, false, redact, (source) => {
+      detected = workerResultJsonNeedsRedaction(source, redact);
+      return detected;
+    });
+    expect(detected).toBe(true);
+    expect(redact).toHaveBeenCalledWith(fixtureValue);
+    expect(result).toBeUndefined();
+  });
+
+  it("requires local retention when cancellation follows a redaction block", async () => {
+    const fixtureValue = "synthetic-result-fixture";
+    const finalize = vi.fn<SessionFinalizer["finalize"]>().mockResolvedValue(undefined);
+    const f = fixture(
+      scriptedModel([{ text: JSON.stringify({ status: "done", summary: fixtureValue }) }]).model,
+      { maskCredential: exactCredentialMask(fixtureValue), finalizer: { finalize } },
+    );
+    let cancellation: Promise<void> | undefined;
+    const unsubscribe = f.engine.log.subscribe(({ line }) => {
+      if (line.type === "model.turn" && line.actor.kind === "worker") {
+        cancellation ??= f.workers.cancel(f.row.id, "Synthetic cancellation.");
+      }
+    });
+    try {
+      await f.start();
+      await f.until("canceled");
+      expect(cancellation).toBeDefined();
+      await cancellation;
+      expect(finalize).toHaveBeenCalledExactlyOnceWith(
+        f.row.id,
+        "canceled",
+        expect.objectContaining({ retainOnly: true }),
+      );
+      expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+      expect(f.activities()).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          body: "Worker result blocked because sensitive content was redacted.",
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("reports an unprocessed queued instruction without repeating or carrying it", async () => {
+    const fixtureValue = "synthetic-result-fixture";
+    const queued = "Use the other fixture.";
+    const waiting = gate();
+    const requested = gate();
+    const answer = scriptedModel([
+      { text: JSON.stringify({ status: "done", summary: fixtureValue }) },
+    ]).model;
+    const model = new MockLanguageModelV4({
+      modelId: "redacted-result-fixture",
+      provider: "test",
+      doGenerate: async (options) => {
+        requested.open();
+        await waiting.waiting;
+        return answer.doGenerate(options);
+      },
+    });
+    const f = fixture(model, { maskCredential: exactCredentialMask(fixtureValue) });
+    await f.start();
+    await requested.waiting;
+    try {
+      await f.workers.prompt(f.row.id, queued);
+    } finally {
+      waiting.open();
+    }
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).not.toContain(queued);
+    expect(f.activities().filter((activity) => activity.type === "error")).toEqual([
+      expect.objectContaining({
+        body: "Worker result blocked because sensitive content was redacted. One or more queued instructions were not processed.",
+      }),
+    ]);
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
   });
 
   it("still completes when the Worker result needs no redaction", async () => {

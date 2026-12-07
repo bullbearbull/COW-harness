@@ -36,7 +36,13 @@ import {
 import { redactText } from "../redaction.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
+import {
+  correctionPrompt,
+  readWorkerResult,
+  workerPrompt,
+  workerResultJsonNeedsRedaction,
+  workerSystem,
+} from "./context.js";
 import {
   CheckpointMissing,
   type FinishControl,
@@ -563,7 +569,6 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {
               kind: "error",
               message: toolFailure(signal.aborted ? signal.reason : error).error.message,
-              ...(session.resultRedacted ? { retainOnly: true } : {}),
             }
           : { kind: "canceled", reason: session.canceled };
       // Keep the useful, redacted error from a model provider.
@@ -971,14 +976,15 @@ export class BuiltinWorkers implements WorkerGateway {
                 step.toolCalls.length === 0 &&
                 step.finishReason === "stop"
               ) {
-                // Inspect both the final text and decoded fields: JSON escaping
-                // can hide a credential from a scan of the serialized response.
+                // Scan raw output as well as all decoded JSON tokens before
+                // the parser validates or discards any result fields.
                 let changed = redact(step.text) !== step.text;
-                result = readWorkerResult(step.text, spec.writesBranch, (field) => {
-                  const safe = redact(field);
-                  changed ||= safe !== field;
-                  return safe;
-                });
+                if (!changed) {
+                  result = readWorkerResult(step.text, spec.writesBranch, redact, (json) => {
+                    changed = workerResultJsonNeedsRedaction(json, redact);
+                    return changed;
+                  });
+                }
                 // Set the disposition before the connector records model output.
                 // Usage metadata is retained, but the result body is not.
                 if (changed) {
@@ -1375,7 +1381,8 @@ export class BuiltinWorkers implements WorkerGateway {
                 finalizer.finalize(session.row.id, outcome.kind, {
                   signal,
                   deferRelease: true,
-                  ...(outcome.kind === "error" && outcome.retainOnly === true
+                  ...(session.resultRedacted ||
+                  (outcome.kind === "error" && outcome.retainOnly === true)
                     ? { retainOnly: true }
                     : {}),
                   ...(abandoned === undefined ? {} : { preparationDiscarded: true }),
@@ -1517,13 +1524,19 @@ export class BuiltinWorkers implements WorkerGateway {
               },
         );
       }
+      const redactionNotice =
+        REDACTED_RESULT_NOTICE +
+        (session.prompts.some((prompt) => prompt !== session.repairPrompt)
+          ? " One or more queued instructions were not processed."
+          : "");
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
+        if (session.resultRedacted) this.#emit(session, { type: "error", body: redactionNotice });
       } else if (session.resultRedacted) {
         // The session error is visible to people; the normal failure wake
         // carries only its standard reason and scoped session/issue IDs.
-        this.#emit(session, { type: "error", body: REDACTED_RESULT_NOTICE }, "error");
+        this.#emit(session, { type: "error", body: redactionNotice }, "error");
       } else if (terminal.checkpointMissing) {
         this.#emit(
           session,
