@@ -23,8 +23,11 @@ services:
       # Plaintext (bearer tokens and repository contents) is only for the isolated
       # Compose network with no published runner port. Set to 0 for an HTTPS runner.
       COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: ${COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC:-1}
-      # Use the same full credential as the runner for writes and recovery.
-      COW_RUNNER_TOKEN: "${COW_RUNNER_TOKEN:?Set COW_RUNNER_TOKEN in deploy/.env}"
+      # An explicitly empty override must not fall back to the bundled token.
+      COW_RUNNER_TOKEN: "${COW_SERVER_RUNNER_TOKEN-${COW_RUNNER_TOKEN:?Set COW_RUNNER_TOKEN in deploy/.env}}"
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "${COW_SERVER_RUNNER_TOKEN+1}"
+      # Do not pass a second copy of the secret through the server's env_file.
+      COW_SERVER_RUNNER_TOKEN: ""
       COW_RUNNER_READ_TOKEN: "${COW_RUNNER_READ_TOKEN:-}"
     networks:
       - default

@@ -10,6 +10,7 @@ import { isCheckpointTool, type WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
+const BUNDLED_RUNNER_URL = "http://runner:8788";
 const HEALTH_MS = 2_000;
 const READ_MS = 10_000;
 export type WriteRunnerStatus =
@@ -42,7 +43,14 @@ export function configureWriteRunner(
 ) {
   const enabled = flag(env, "COW_WORKER_WRITES", true);
   const baseUrl = env.COW_RUNNER_URL;
-  const token = env.COW_RUNNER_TOKEN;
+  // Compose marks inherited credentials so an upgraded server cannot probe a
+  // separately configured endpoint with the bundled runner's full token.
+  // A standalone server has no marker and must supply its own token.
+  const explicit = env.COW_RUNNER_TOKEN_IS_EXPLICIT;
+  const token =
+    explicit === undefined || explicit === "1" || baseUrl === BUNDLED_RUNNER_URL
+      ? env.COW_RUNNER_TOKEN
+      : undefined;
   const validCredential =
     token !== undefined && /^[!-~]{24,}$/u.test(token) && token !== env.COW_RUNNER_READ_TOKEN;
   const setup = !baseUrl
@@ -145,7 +153,7 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   const allowPlaintextRunnerTraffic = flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_READ_TOKEN;
-  if (allowPlaintextRunnerTraffic && baseUrl && baseUrl !== "http://runner:8788") {
+  if (allowPlaintextRunnerTraffic && baseUrl && baseUrl !== BUNDLED_RUNNER_URL) {
     console.warn(
       "The runner URL is customized while plaintext is allowed. Switch the runner URL to HTTPS before setting COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0.",
     );

@@ -84,6 +84,109 @@ it("enables writes by default only with authenticated, advertised runner feature
   expect(on.requireStart(true)).toBeUndefined();
 });
 
+it("keeps default writes available for the exact bundled Compose runner", async () => {
+  const request = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/v1/health") {
+      return Response.json({
+        ok: true,
+        workspaceGenerations: true,
+        sessionOwnership: true,
+        writeWorkspaces: true,
+      });
+    }
+    expect(init?.headers).toMatchObject({ authorization: `Bearer ${token}` });
+    return Response.json({ ready: true });
+  });
+  const bundled = configureWriteRunner(
+    {
+      ...runnerEnv,
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+    },
+    true,
+    request,
+  );
+  expect(bundled.status()).toBe("checking");
+  expect(await bundled.check()).toBe("ready");
+  expect(bundled.canStart()).toBe(true);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each(["0", ""])("keeps writes disabled without a full credential (%j)", async (writes) => {
+  const request = vi.fn<typeof globalThis.fetch>();
+  const disabled = configureWriteRunner(
+    {
+      ...runnerEnv,
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_TOKEN: "",
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "1",
+      COW_WORKER_WRITES: writes,
+    },
+    true,
+    request,
+  );
+  expect(disabled.client).toBeUndefined();
+  expect(await disabled.check()).toBe("disabled");
+  expect(() => disabled.requireStart(true)).toThrow(/disabled/);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.each(["https://custom-runner.example.test", "http://runner:8788/"])(
+  "does not use the inherited Compose token for a non-exact runner URL (%s)",
+  async (url) => {
+    const request = vi.fn<typeof globalThis.fetch>();
+    const gated = configureWriteRunner(
+      {
+        ...runnerEnv,
+        COW_RUNNER_URL: url,
+        COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+        COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
+        COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+      },
+      true,
+      request,
+    );
+    expect(gated.client).toBeUndefined();
+    expect(await gated.check()).toBe("missing_runner_credential");
+    expect(() => gated.requireStart(true)).toThrow(/full runner credential/);
+    expect(request).not.toHaveBeenCalled();
+  },
+);
+
+it("uses an explicit full credential for a custom Compose runner", async () => {
+  const endpoint = "https://custom-runner.example.test";
+  const explicit = "explicit-server-only-test-token";
+  const request = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    const parsed = new URL(String(url));
+    expect(parsed.origin).toBe(endpoint);
+    if (parsed.pathname === "/v1/health") {
+      return Response.json({
+        ok: true,
+        workspaceGenerations: true,
+        sessionOwnership: true,
+        writeWorkspaces: true,
+      });
+    }
+    expect(init?.headers).toMatchObject({ authorization: `Bearer ${explicit}` });
+    return Response.json({ ready: true });
+  });
+  const configured = configureWriteRunner(
+    {
+      COW_RUNNER_URL: endpoint,
+      COW_RUNNER_TOKEN: explicit,
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "1",
+    },
+    true,
+    request,
+  );
+  expect(await configured.check()).toBe("ready");
+  expect(configured.canStart()).toBe(true);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
 function git(directory: string, ...args: string[]) {
   return execFileSync("git", ["-c", `core.hooksPath=${devNull}`, ...args], {
     cwd: directory,

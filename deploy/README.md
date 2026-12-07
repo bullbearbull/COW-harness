@@ -180,7 +180,12 @@ bearer tokens and request bodies (which can include repository contents) in
 plaintext over the isolated Compose network. Never let them cross an
 untrusted network. With explicit opt-in, plaintext is limited to loopback,
 single-label hosts, and private IP literals; use HTTPS for any other host.
-Both services get the same full credential in the default Compose deployment.
+By default, Compose gives the server the bundled runner's full credential for
+the exact URL `http://runner:8788`. The server will not use that inherited
+credential for any other URL. To enable writes with a custom runner, set
+`COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to that runner's own full credential.
+This override does not change the bundled runner's token or network.
+A standalone server uses an explicitly configured `COW_RUNNER_TOKEN` instead.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
 Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides and defaults
@@ -233,6 +238,10 @@ and a runner that supports cancelable preparation, exact session ownership,
 independent process verification, and bundle finalization.
 Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
 server's existing full runner credential needed for recovery and cleanup.
+For a Compose deployment with writes disabled and no write work to recover,
+set `COW_SERVER_RUNNER_TOKEN=` (present but empty) in `deploy/.env` too.
+This withholds the full runner credential from the server; leaving the
+variable unset preserves the bundled fallback for recovery at the bundled URL.
 Verified results are retained on the server without host publication.
 Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
 `apply_checkpoint` to the intended write Worker's saved role tools. Neither
