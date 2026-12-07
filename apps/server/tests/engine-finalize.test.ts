@@ -32,6 +32,10 @@ import {
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
+import {
+  REDACTED_HOLD_STORAGE_NOTICE,
+  REDACTED_RESULT_NOTICE,
+} from "../src/workers/result-protection.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
 import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
 import {
@@ -607,12 +611,15 @@ describe("Worker finalization", () => {
   });
 
   it.each([
-    { blocked: true, storageFailure: false },
-    { blocked: false, storageFailure: false },
-    { blocked: true, storageFailure: true },
+    { blocked: true, storageFailure: "none", terminalFailure: false },
+    { blocked: false, storageFailure: "none", terminalFailure: false },
+    { blocked: true, storageFailure: "transient", terminalFailure: false },
+    { blocked: true, storageFailure: "persistent", terminalFailure: false },
+    { blocked: true, storageFailure: "persistent", terminalFailure: true },
+    { blocked: true, storageFailure: "none", terminalFailure: true },
   ])(
-    "recovers interrupted Worker cancellation (result blocked: $blocked, storage failure: $storageFailure)",
-    async ({ blocked, storageFailure }) => {
+    "recovers interrupted Worker cancellation (blocked: $blocked, storage: $storageFailure, terminal write failed: $terminalFailure)",
+    async ({ blocked, storageFailure, terminalFailure }) => {
       const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-cancel-"));
       scratch.push(dir);
       const databasePath = path.join(dir, "cancel.sqlite");
@@ -625,16 +632,31 @@ describe("Worker finalization", () => {
           text.replace(summary, "[withheld]"),
         );
       }
-      if (storageFailure) {
-        vi.spyOn(f.engine.board, "beginFinish").mockImplementation(() => {
-          throw new Error("Fixture storage is unavailable.");
+      const durable = vi.spyOn(f.engine.board, "beginFinish");
+      const storageUnavailable = () => {
+        throw new Error("Fixture storage is unavailable.");
+      };
+      if (storageFailure === "transient") durable.mockImplementationOnce(storageUnavailable);
+      if (storageFailure === "persistent") durable.mockImplementation(storageUnavailable);
+      const e = console.error;
+      const backgroundError = vi.spyOn(console, "error").mockImplementation((...args) => {
+        if (args[0] !== "Could not finish a Worker session.") e(...args);
+      });
+      if (terminalFailure) {
+        const setState = f.engine.board.setSessionState.bind(f.engine.board);
+        vi.spyOn(f.engine.board, "setSessionState").mockImplementation((...args) => {
+          if (args[1] === "canceled" || args[1] === "error") storageUnavailable();
+          return setState(...args);
         });
       }
       let beforeCleanup: ReturnType<Engine["board"]["getFinish"]>;
       const stop = vi.spyOn(f.workspace, "stopAll").mockImplementationOnce(async () => {
         beforeCleanup = f.engine.board.getFinish(f.session);
-        throw new Error("Fixture cleanup is unavailable.");
+        if (storageFailure !== "persistent") throw new Error("Fixture cleanup is unavailable.");
+        return { stopped: 1 };
       });
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      const finalize = vi.spyOn(f.finalizer, "finalize");
       const worker = new BuiltinWorkers({
         board: f.engine.board,
         log: f.engine.log,
@@ -654,24 +676,49 @@ describe("Worker finalization", () => {
         await worker.start(request);
         await vi.waitFor(() => expect(cancel).toBeDefined());
         const failure = await cancel;
-        if (storageFailure) {
+        expect(stop).toHaveBeenCalledOnce();
+        expect(discard).not.toHaveBeenCalled();
+        expect(finalize).not.toHaveBeenCalled();
+        if (storageFailure === "transient") expect(durable).toHaveBeenCalledTimes(2);
+        if (storageFailure === "persistent") {
+          expect(durable).toHaveBeenCalledTimes(3);
+          expect(beforeCleanup).toBeUndefined();
+        } else if (blocked) {
+          expect(beforeCleanup).toMatchObject({
+            outcome: "canceled",
+            retainOnly: true,
+            proposal: { holdReason: "result_redacted" },
+          });
+        } else expect(beforeCleanup).toBeUndefined();
+        if (terminalFailure)
           expect(failure).toMatchObject({ message: "Fixture storage is unavailable." });
-          expect(stop).not.toHaveBeenCalled();
-          expect(f.engine.board.getFinish(f.session)).toBeUndefined();
-          expect(f.engine.board.getSession(f.session)?.state).toBe("pending");
-        } else {
-          expect(failure).toBeInstanceOf(ToolFailure);
-          expect(stop).toHaveBeenCalledOnce();
-          expect(f.engine.board.getSession(f.session)?.state).toBe("canceled");
-          if (blocked)
-            expect(beforeCleanup).toMatchObject({ outcome: "canceled", retainOnly: true });
-          else expect(beforeCleanup).toBeUndefined();
+        else if (storageFailure === "persistent") expect(failure).toBeUndefined();
+        else expect(failure).toBeInstanceOf(ToolFailure);
+        const state = terminalFailure
+          ? "pending"
+          : storageFailure === "persistent"
+            ? "error"
+            : "canceled";
+        expect(f.engine.board.getSession(f.session)?.state).toBe(state);
+        if (storageFailure === "persistent" && !terminalFailure) {
+          expect(
+            f.engine.log.list({ sessionId: f.session, types: ["activity.created"] }),
+          ).toContainEqual(
+            expect.objectContaining({
+              line: expect.objectContaining({
+                payload: expect.objectContaining({
+                  type: "error",
+                  body: expect.stringContaining(REDACTED_HOLD_STORAGE_NOTICE),
+                }),
+              }),
+            }),
+          );
         }
         expect(f.git.pushes).toEqual([]);
         expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
       } finally {
         unlisten();
-        if (storageFailure) stop.mockRestore();
+        backgroundError.mockRestore();
         await f.engine.close();
       }
       const quiet = scriptedModel([]).model;
@@ -698,10 +745,22 @@ describe("Worker finalization", () => {
         await recovery.recover();
         expect(f.git.pushes).toEqual(blocked ? [] : [CLEAN]);
         expect(reopened.board.getSession(f.session)).toMatchObject({
-          state: storageFailure ? "error" : "canceled",
+          state: storageFailure === "persistent" ? "error" : "canceled",
           finalizedAt: expect.any(String),
         });
         expect(reopened.board.getFinish(f.session)?.retainOnly).toBe(blocked);
+        if (blocked && storageFailure !== "persistent") {
+          const notices = () =>
+            reopened.log
+              .list({ sessionId: f.session, types: ["activity.created"] })
+              .filter(
+                ({ line }) =>
+                  line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
+              );
+          expect(notices()).toHaveLength(1);
+          await recovery.recover();
+          expect(notices()).toHaveLength(1);
+        }
       } finally {
         await reopened.close();
       }

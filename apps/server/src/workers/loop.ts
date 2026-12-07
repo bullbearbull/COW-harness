@@ -58,6 +58,11 @@ import {
   workerToolObservation,
 } from "./repeated-failures.js";
 import {
+  REDACTED_HOLD_STORAGE_NOTICE,
+  REDACTED_RESULT_NOTICE,
+  REDACTED_RESULT_REASON,
+} from "./result-protection.js";
+import {
   checkWorkerTool,
   isWorkerTool,
   toolDenied,
@@ -128,6 +133,7 @@ interface TerminalRecord {
   finalizerFailure?: string | undefined;
   verified?: FinishResult | undefined;
   checkpointMissing?: boolean;
+  holdFailed?: boolean;
 }
 
 interface Deadline {
@@ -183,7 +189,6 @@ interface Runtime {
 }
 
 const CLOSED = new Set(["complete", "canceled", "error"]);
-const REDACTED_RESULT_NOTICE = "Worker result blocked because sensitive content was redacted.";
 const MINUTE = 60_000;
 const CLEANUP_MS = 5_000;
 const CLEANUP_RETRY_MS = 100;
@@ -1286,7 +1291,13 @@ export class BuiltinWorkers implements WorkerGateway {
       // Keep the original failed disposition even if audit storage is down.
       failure = { cause };
       try {
-        if (log.isOpen) board.updateFinish(session.row.id, { retainOnly: true });
+        if (session.resultRedacted) {
+          // Correction has already committed retain-only before calling the model.
+          // This adds the reason without clearing that preexisting hold on failure.
+          await this.#persistRedactedHold(session, "done");
+        } else if (log.isOpen) {
+          board.updateFinish(session.row.id, { retainOnly: true });
+        }
       } catch (error) {
         recordFailure = { cause: error };
       }
@@ -1336,26 +1347,47 @@ export class BuiltinWorkers implements WorkerGateway {
     return session.finishing;
   }
 
-  async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
+  async #persistRedactedHold(session: Runtime, outcome: Outcome["kind"]): Promise<boolean> {
     const { board, log } = this.#deps;
-    if (session.writes && session.resultRedacted && log.isOpen) {
-      // Recovery must inherit this disposition even if the runner cannot
-      // confirm cleanup. Never persist a canceled terminal state without it.
-      log.transaction(() => {
-        const finish = board.beginFinish(
-          session.row.id,
-          outcome.kind,
-          session.request.unpushedRefs ?? [],
-          true,
-        );
-        if (!finish.retainOnly) board.updateFinish(session.row.id, { retainOnly: true });
-      });
+    for (let attempt = 1; log.isOpen; attempt++) {
+      try {
+        log.transaction(() => {
+          const finish = board.beginFinish(
+            session.row.id,
+            outcome,
+            session.request.unpushedRefs ?? [],
+            true,
+          );
+          board.updateFinish(session.row.id, {
+            retainOnly: true,
+            proposal: { ...finish.proposal, holdReason: REDACTED_RESULT_REASON },
+          });
+        });
+        return true;
+      } catch {
+        if (attempt === TERMINAL_ATTEMPTS) break;
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+      }
     }
-    const abandoned = session.abandonedPreparation;
+    return false;
+  }
+
+  async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
+    const { log } = this.#deps;
+    let holdFailed = false;
+    if (session.writes && session.resultRedacted) {
+      holdFailed = !(await this.#persistRedactedHold(session, outcome.kind));
+      // An unrecorded canceled disposition could be interpreted as publishable
+      // on restart. An error without a finish record defaults to retain-only.
+      if (holdFailed) {
+        outcome = { kind: "error", message: REDACTED_HOLD_STORAGE_NOTICE, retainOnly: true };
+      }
+    }
+    const abandoned = holdFailed ? undefined : session.abandonedPreparation;
     const preparationNotStarted = !session.preparationStarted;
     let stopped = false;
     let cleanupError: ToolFailure | undefined;
-    let finalizerFailure: string | undefined;
+    let finalizerFailure = holdFailed ? REDACTED_HOLD_STORAGE_NOTICE : undefined;
     try {
       // The runner is the only authority on whether processes stopped. Never
       // advance a failed stop into branch finalization or release.
@@ -1380,7 +1412,7 @@ export class BuiltinWorkers implements WorkerGateway {
     let finalized = false;
     let verified: undefined | FinishResult;
     let checkpointMissing = false;
-    if (session.writes && stopped && this.#deps.log.isOpen) {
+    if (session.writes && stopped && !holdFailed && log.isOpen) {
       if (this.#deps.finalizer === undefined) {
         finalizerFailure = "The Worker finalizer is not connected.";
       } else {
@@ -1433,6 +1465,7 @@ export class BuiltinWorkers implements WorkerGateway {
       cleanupError,
       finalizerFailure,
       checkpointMissing,
+      holdFailed,
       verified:
         verified === undefined
           ? undefined
@@ -1494,9 +1527,11 @@ export class BuiltinWorkers implements WorkerGateway {
     }
     session.terminalCommitted = true;
     this.#runs.delete(session.row.id);
-    void this.#recordLateDiscardAndRelease(session).catch(() => {
-      console.error("Could not finalize after the confirmed late Worker discard.");
-    });
+    if (!terminal.holdFailed) {
+      void this.#recordLateDiscardAndRelease(session).catch(() => {
+        console.error("Could not finalize after the confirmed late Worker discard.");
+      });
+    }
     if (terminal.outcome.kind === "canceled" && terminal.cleanupError !== undefined) {
       throw terminal.cleanupError;
     }
@@ -1540,6 +1575,7 @@ export class BuiltinWorkers implements WorkerGateway {
       }
       const redactionNotice =
         REDACTED_RESULT_NOTICE +
+        (terminal.holdFailed ? ` ${REDACTED_HOLD_STORAGE_NOTICE}` : "") +
         (session.prompts.some((prompt) => prompt !== session.repairPrompt)
           ? " One or more queued instructions were not processed."
           : "");

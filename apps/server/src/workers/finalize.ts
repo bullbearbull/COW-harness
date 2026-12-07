@@ -33,6 +33,7 @@ import {
   RepositoryIdentityMismatch,
   type TerminalOutcome,
 } from "./finalization-ports.js";
+import { REDACTED_RESULT_NOTICE, REDACTED_RESULT_REASON } from "./result-protection.js";
 
 export interface FinalizerOptions {
   board: Board;
@@ -306,6 +307,8 @@ export class WorkerFinalizer {
         return;
       }
     }
+    const redacted =
+      finish?.retainOnly === true && finish.proposal?.holdReason === REDACTED_RESULT_REASON;
     const outcome =
       finish?.outcome ??
       (prepare?.phase === "session.prepare_discarded" && prepare.outcome === "canceled"
@@ -335,6 +338,28 @@ export class WorkerFinalizer {
           ]);
         }
         const current = board.getSession(session.id);
+        if (
+          redacted &&
+          (current?.state === "canceled" || current?.state === "error") &&
+          !log
+            .list({ sessionId: session.id, types: ["activity.created"] })
+            .some(
+              ({ line }) =>
+                line.payload.type === "error" &&
+                typeof line.payload.body === "string" &&
+                line.payload.body.startsWith(REDACTED_RESULT_NOTICE),
+            )
+        ) {
+          const target = this.#target(session.id);
+          const activity = Activity.parse({
+            id: this.#deps.ids.next("acv"),
+            sessionId: session.id,
+            authorId: this.#deps.systemActorId,
+            type: "error",
+            body: REDACTED_RESULT_NOTICE,
+          });
+          log.append({ ...this.#meta(target), type: "activity.created", payload: { ...activity } });
+        }
         if (
           current !== undefined &&
           current.state !== "canceled" &&
@@ -372,9 +397,11 @@ export class WorkerFinalizer {
                 }
               : {
                   type: "error",
-                  body: result.publicationRefused
-                    ? publicationRefusalMessage(result.publicationRefused)
-                    : "Worker finalization recovered after an interrupted engine run.",
+                  body: redacted
+                    ? REDACTED_RESULT_NOTICE
+                    : result.publicationRefused
+                      ? publicationRefusalMessage(result.publicationRefused)
+                      : "Worker finalization recovered after an interrupted engine run.",
                 }),
           });
           const evidence = log.append({
@@ -534,7 +561,14 @@ export class WorkerFinalizer {
     if (start.plan !== null) {
       plan = Plan.parse(start.plan);
     } else {
-      const prior = start.proposal === null ? undefined : Proposal.parse(start.proposal);
+      // An internal policy marker can coexist with an existing proposal, but
+      // does not by itself provide any checked candidate or publication evidence.
+      let proposal = start.proposal;
+      if (start.retainOnly && proposal?.holdReason === REDACTED_RESULT_REASON) {
+        const { holdReason: _holdReason, ...original } = proposal;
+        proposal = Object.keys(original).length === 0 ? null : original;
+      }
+      const prior = proposal === null ? undefined : Proposal.parse(proposal);
       if (prior !== undefined && prior.checkedFiles !== undefined) {
         plan = await this.#recoverProposal(target, prior, control.signal);
       } else {
