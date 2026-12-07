@@ -30,6 +30,7 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 | --- | --- |
 | [01-research.md](01-research.md) | 참고한 시스템(Linear 에이전트 모델, Vibe Kanban, Agent Swarm, Agent Client Protocol, oh-my-opencode)과 가져올 점·버릴 점 |
 | [02-architecture.md](02-architecture.md) | 요구사항, 구성 요소, 세 계층의 책임, 신뢰 모델, 작업 한 건의 흐름, 엔진이 강제하는 규칙 |
+| [02-architecture-map.md](02-architecture-map.md) | 배포, 패키지, 서버, 실행 흐름, 실제 SQLite, 신뢰 경계와 웹의 구조도 |
 | [03-protocol.md](03-protocol.md) | 계층 사이 메시지 봉투와 종류, 계층별 도구, 결정 카드, 오류 형식 |
 | [04-worker-adapter.md](04-worker-adapter.md) | Worker 루프와 역할: 역할 설정, Worker 인터페이스, 내장 Worker 루프, 작업 공간과 감시, 다음 버전의 바깥 에이전트 연결 |
 | [05-board.md](05-board.md) | 게시판 데이터 모델(팀, 태그, 모델 배정 포함), 상태와 자동 전환, @호출과 에이전트 세션, API, 화면 |
