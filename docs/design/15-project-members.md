@@ -193,8 +193,10 @@ on recovery or the next consumer fence attempt, rerun the entire check
 under a bounded retry policy; on exhaustion leave it for owner resolution.
 Revision/binding holds and terminal refusals go to owner resolution, not
 automatic retry. A replacement credential or role change never resumes the
-answer. Preserve the existing owner path for historical owner records
-without a member authorization record.
+answer. These member admission and delivery dispositions do not apply to
+owner answers. Keep the existing owner path, including answers marked
+processed as `legacy_before_outbox`; do not resend or relabel them as
+confirmed delivered.
 
 The existing Router resets the agent-chain counter when preparing a
 principal wake. For decision answers, keep that reset owner-only:
@@ -211,32 +213,47 @@ failed disposition (`decision.answer_processed`, reason `failed`); partial
 tool effects may already exist. Both failed and interrupted require
 outcome reconciliation before replacement or any explicitly authorized
 new attempt, never automatic resend. Keep completed dispositions
-unchanged. Check owner authority separately for external-effect execution
+unchanged. If a live turn ends but terminal persistence fails after
+bounded retries, keep the observed outcome for records-only reconciliation.
+When storage recovers in the same process, check that the same attempt still
+owns the start and that no terminal outcome exists, then conditionally
+record exactly one terminal outcome. Never rerun the model turn; if
+ownership or outcome cannot be established, show the case to the owner for
+resolution. Check owner authority separately for external-effect execution
 and preserve existing reconciliation and pinned-revision protections.
 
 ### Accepted answers, visibility and owner resolution
 
 Today acceptance marks the card answered, appends decision memory, and
 moves a blocked thread to working when no open cards remain. Holding or
-refusing delivery does not undo those writes. Record a separate durable
-delivery disposition, keyed to the accepted answer event, and project it in
+refusing delivery does not undo those writes. For member answers only,
+record a separate durable delivery disposition keyed to the accepted answer
+event and project it in
 the card, thread history, decision memory and operating UI. Distinguish
 accepted and queued, held (not delivered), refused (not delivered),
 started (pending completion), interrupted (delivery uncertain), failed
 (delivery uncertain; possible partial effects), and confirmed delivered.
-Require recorded successful completion for confirmed delivery; the
-original choice, card, memory row, thread or start marker is not proof.
-Worker and Orchestrator must not receive an unconfirmed choice as an
-operative instruction via history, card or memory, including in moves
+For member answers, require recorded successful completion for confirmed
+delivery; the original choice, card, memory row, thread or start marker is
+not proof. Existing owner choices, including `legacy_before_outbox`, remain
+effective under the existing owner path without replay or a new delivery
+classification.
+Worker and Orchestrator must not receive an unconfirmed member choice as
+an operative instruction via history, card or memory, including in moves
 already ahead of the answer or in any other turn. Only the answer's own
 authorized, fenced turn receives its bound choice as the direct input.
 Any explanatory projection of queued, held, refused, started,
 interrupted or failed choices is non-actionable. Audit retains the
 original choice and author.
 
-The system records hold/refusal and reconciles the thread's current
-decision-blocking projection from durable dispositions, without undoing
-unrelated progress or reopening a closed thread. The owner resolves held
+On an active thread, a required member decision remains a blocker until
+delivery is confirmed or an explicit owner resolution closes it without
+adopting the choice; a replacement card remains a blocker until resolved.
+Queued or started delivery, transient holds (including between retries),
+terminal refusals and uncertain outcomes do not release the blocker. Every
+thread-state writer, including thread messages, decision tools and owner
+resolution, uses this same durable rule rather than the presence of an
+open card; it cannot reopen closed threads or undo unrelated progress. The owner resolves held
 or refused answers explicitly: retire the stale answer/card, then either
 close the decision without adopting that choice or issue a fresh card
 revision that asks for a newly authorized answer. Record the owner's
@@ -284,8 +301,12 @@ action based on old context must still satisfy current actor/effect policy.
 4. Dedicated Members & Permissions UI, credential delivery/rotation and
    migration/rollback operator docs. Update `07-stack.md` setup/migrations,
    `09-environment.md` bootstrap and credential handling, and the design
-   index in `README.md`. Roll out after owner regressions, isolation tests,
-   and the authorization/event review all pass.
+   index in `README.md`. After enabling member answers, downgrade to a
+   version that understands their delivery dispositions, or first isolate
+   unconfirmed member answers from the older server’s card, memory and
+   history readers while preserving the original audit records. Roll out
+   after owner regressions, isolation tests, and the authorization/event
+   review all pass.
 
 ### Proposed contract and storage work
 
