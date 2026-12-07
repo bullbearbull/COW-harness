@@ -146,6 +146,19 @@ it("drives a read Worker and owner-approved fixture PR through authenticated HTT
         ],
       },
       { calls: [{ name: "pr_open", input: request }] },
+      (prompt) => ({
+        calls: [
+          {
+            name: "pr_link_issue",
+            input: {
+              issueId: aliasNear(prompt, /(i_\d+)/),
+              repo: REPO,
+              pr: 1,
+              relation: "contributes",
+            },
+          },
+        ],
+      }),
       {
         calls: [
           {

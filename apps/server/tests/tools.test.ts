@@ -14,6 +14,7 @@ import {
   coordinatorCall,
   fails,
   fakePullStatus,
+  linkMergeFixture,
   ok,
   openThread,
   type Setup,
@@ -480,7 +481,7 @@ describe("issues", () => {
 
 describe("decision cards", () => {
   async function mergeCard(s: Setup, call: Call) {
-    await pairPrIssue(s, call, "coder/fix-export");
+    const issue = await pairPrIssue(s, call, "coder/fix-export");
     s.repo.branches.set(`${REPO}:coder/fix-export`, "a".repeat(40));
     const pr = await ok(s, call, "pr_open", {
       repo: REPO,
@@ -488,6 +489,12 @@ describe("decision cards", () => {
       base: "main",
       title: "Fix the export button",
       body: "The button now saves the file.",
+    });
+    await ok(s, call, "pr_link_issue", {
+      issueId: issue.id,
+      repo: REPO,
+      pr: pr.number,
+      relation: "contributes",
     });
     const card = await ok(s, call, "decision_request", {
       question: "Merge the export fix?",
@@ -646,6 +653,189 @@ describe("decision cards", () => {
     expect(twice.code).toBe("conflict");
     expect(s.repo.merged).toHaveLength(1);
   });
+
+  const mergeScopeRequest = {
+    question: "Merge the reviewed fixture?",
+    options: [
+      { label: "Merge", consequence: "Merge the prepared revision.", executes: true },
+      { label: "Wait", consequence: "Leave it open." },
+    ],
+    recommended: 1,
+    action: {
+      type: "pr.merge",
+      repo: REPO,
+      pr: 7,
+      headSha: "a".repeat(40),
+      method: "squash",
+    },
+  };
+
+  it.each([
+    "another thread",
+    "both threads",
+    "closes across both threads",
+    "unlinked",
+    "another project only",
+  ] as const)("does not create a merge card for a pull request with scope %s", async (scope) => {
+    const s = setup();
+    try {
+      const { call, thread } = await openThread(s);
+      if (scope === "both threads") {
+        linkMergeFixture(s, thread.id, REPO, 7, "a".repeat(40));
+      }
+      if (scope === "closes across both threads") {
+        linkMergeFixture(s, thread.id, REPO, 7, "a".repeat(40), "closes");
+      }
+      if (
+        scope === "another thread" ||
+        scope === "both threads" ||
+        scope === "closes across both threads"
+      ) {
+        const { thread: other } = await openThread(s, "Prepare the archive.");
+        const relation = scope === "closes across both threads" ? "closes" : "contributes";
+        linkMergeFixture(s, other.id, REPO, 7, "a".repeat(40), relation);
+      }
+      if (scope === "another project only") await linkInAnotherProject(s);
+      const error = await fails(s, call, "decision_request", mergeScopeRequest);
+      expect(error).toMatchObject({
+        code: "forbidden",
+        message:
+          "The pull request must be linked to an issue in this thread and all ownership links in this project must belong to this thread." +
+          (scope === "another thread" || scope === "both threads"
+            ? " The owning thread can add a closes link after branch provenance checks, or a person can remove the conflicting link and retry."
+            : ""),
+      });
+      expect(s.engine.board.listDecisions(thread.id)).toEqual([]);
+      expect(
+        s.engine.log.list({ types: ["message.decision.request", "decision.executed"] }),
+      ).toEqual([]);
+      expect(s.engine.log.list({ types: ["tool.result"] }).at(-1)?.line.payload).toMatchObject({
+        tool: "decision_request",
+        result: { ok: false, error },
+      });
+      expect(s.repo.merged).toEqual([]);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("explains a conflicting tracking link without disclosing the other thread or issue", async () => {
+    const s = setup();
+    try {
+      const { call, thread } = await openThread(s);
+      const { thread: other } = await openThread(s, "Independent planning fixture.");
+      const sha = mergeScopeRequest.action.headSha;
+      linkMergeFixture(s, thread.id, REPO, 7, sha);
+      const conflict = linkMergeFixture(s, other.id, REPO, 7, sha);
+      const title = s.engine.board.getIssue(conflict.issueId)?.title;
+      if (title === undefined) throw new Error("Missing tracking issue fixture");
+
+      const error = await fails(s, call, "decision_request", mergeScopeRequest);
+      expect(error.code).toBe("forbidden");
+      expect(error.message).toContain("add a closes link after branch provenance checks");
+      expect(error.message).toContain("remove the conflicting link and retry");
+      for (const foreign of [other.id, conflict.issueId, title]) {
+        expect(error.message).not.toContain(foreign);
+      }
+      expect(s.engine.board.listDecisions(thread.id)).toEqual([]);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  async function linkInAnotherProject(s: Setup) {
+    const project = s.engine.createProject({
+      key: "AUX",
+      name: "Independent fixture",
+      ownerId: s.ownerId,
+      settings: { repo: REPO },
+    });
+    const other = { ...s, projectId: project.id };
+    const { thread } = await openThread(other, "Review the independent fixture.");
+    linkMergeFixture(other, thread.id, REPO, 7, "a".repeat(40), "closes");
+  }
+
+  it("allows multiple links in the same thread and ignores another project's links", async () => {
+    const s = setup();
+    try {
+      const { call, thread } = await openThread(s);
+      linkMergeFixture(s, thread.id, REPO, 7, "a".repeat(40));
+      linkMergeFixture(s, thread.id, REPO, 7, "a".repeat(40));
+      await linkInAnotherProject(s);
+      const { decisionId } = await ok(s, call, "decision_request", mergeScopeRequest);
+      expect(s.engine.board.listDecisions(thread.id)).toMatchObject([
+        { id: decisionId, status: "open", request: { action: mergeScopeRequest.action } },
+      ]);
+      expect(s.repo.merged).toEqual([]);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it("does not treat another thread's contributes link as ownership when this thread owns the PR", async () => {
+    const s = setup();
+    try {
+      const { call, thread } = await openThread(s);
+      const { thread: other } = await openThread(s, "Track the related work.");
+      linkMergeFixture(s, thread.id, REPO, 7, "a".repeat(40), "closes");
+      linkMergeFixture(s, other.id, REPO, 7, "a".repeat(40));
+      await linkInAnotherProject(s);
+      const { decisionId } = await ok(s, call, "decision_request", mergeScopeRequest);
+      expect(s.engine.board.listDecisions(thread.id)).toMatchObject([
+        { id: decisionId, status: "open", request: { action: mergeScopeRequest.action } },
+      ]);
+      expect(s.repo.merged).toEqual([]);
+    } finally {
+      s.engine.close();
+    }
+  });
+
+  it.each(["changed relation", "removed link", "unchanged"] as const)(
+    "uses only live matching repository links for ownership: %s",
+    async (state) => {
+      const s = setup();
+      try {
+        const { call, thread } = await openThread(s);
+        const { thread: other } = await openThread(s, "Track the independent fixture.");
+        const sha = mergeScopeRequest.action.headSha;
+        linkMergeFixture(s, thread.id, REPO, 7, sha, "closes");
+        const prior = linkMergeFixture(s, other.id, REPO, 7, sha, "closes");
+        const board = s.engine.board;
+        const mirror = board.findIssueLink(prior.issueId, prior.url);
+        if (mirror === undefined) throw new Error("Missing fixture link");
+
+        if (state === "changed relation") {
+          board.upsertLink(prior.issueId, {
+            kind: "pull_request",
+            url: prior.url,
+            relation: "contributes",
+          });
+        }
+        if (state === "removed link") {
+          board.removeLink(mirror.id);
+          expect(board.findIssueLink(prior.issueId, prior.url)).toBeUndefined();
+        } else {
+          expect(board.pullLink(prior.issueId, REPO, 7)?.relation).toBe(
+            state === "changed relation" ? "contributes" : "closes",
+          );
+        }
+
+        if (state === "unchanged") {
+          const error = await fails(s, call, "decision_request", mergeScopeRequest);
+          expect(error.code).toBe("forbidden");
+          expect(board.listDecisions(thread.id)).toEqual([]);
+        } else {
+          const { decisionId } = await ok(s, call, "decision_request", mergeScopeRequest);
+          expect(board.listDecisions(thread.id)).toMatchObject([
+            { id: decisionId, status: "open" },
+          ]);
+        }
+        expect(s.repo.merged).toEqual([]);
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
 
   it("refuses a card whose merge method the project does not allow", async () => {
     const s = setup();
@@ -2067,6 +2257,7 @@ async function pairPrIssue(s: Setup, call: Call, branch: string) {
     meta,
   );
   s.engine.board.updateIssue(issue.id, { branch }, meta);
+  return issue;
 }
 
 describe("pr_open", () => {

@@ -39,6 +39,8 @@ export function applyLinkedPullStatus(
 ) {
   if (checkedAt === undefined && link.headSha === status.headSha && link.state === status.state)
     return false;
+  // Historical mismatches are not repaired by overwriting a board edit.
+  if (activePull(board, link) === undefined) return false;
   const updated = board.linkPull(
     { ...link, state: status.state, headSha: status.headSha },
     meta,

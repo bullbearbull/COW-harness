@@ -329,6 +329,32 @@ export async function openThread(s: Setup, text = "Please fix the export button.
   return { chat, thread, call };
 }
 
+/** Records the same-thread PR association for tests of later merge stages. */
+export function linkMergeFixture(
+  s: Setup,
+  threadId: string,
+  repo: string,
+  pr: number,
+  headSha: string,
+  relation: "closes" | "contributes" = "contributes",
+) {
+  const meta = {
+    projectId: s.projectId,
+    threadId,
+    actor: { kind: "human" as const, id: s.ownerId },
+    trust: "principal" as const,
+  };
+  const issue = s.engine.board.createIssue(
+    { projectId: s.projectId, threadId, title: "Merge fixture" },
+    meta,
+  );
+  const { url } = fakePullStatus(repo, pr, {});
+  return s.engine.board.linkPull(
+    { issueId: issue.id, repo, pr, url, relation, state: "open", headSha },
+    meta,
+  );
+}
+
 /** Runs a tool and returns its data, failing the test on an error result. */
 export async function ok(
   s: Setup,

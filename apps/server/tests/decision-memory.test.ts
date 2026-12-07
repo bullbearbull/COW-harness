@@ -5,7 +5,15 @@ import { afterEach, expect, it, vi } from "vitest";
 import { migrate } from "../src/db/migrations.js";
 import { memory, project } from "../src/db/schema.js";
 import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
-import { coordinatorCall, fails, ok, openThread, scriptedModel, setup } from "./helpers.js";
+import {
+  coordinatorCall,
+  fails,
+  linkMergeFixture,
+  ok,
+  openThread,
+  scriptedModel,
+  setup,
+} from "./helpers.js";
 
 const engines: ReturnType<typeof setup>["engine"][] = [];
 const wait = { label: "Wait", consequence: "Stop." };
@@ -135,6 +143,7 @@ it("aliases embedded IDs only on the live model surface", async () => {
     models: { coordinator: { model: quiet }, orchestrator: { model: model.model } },
   });
   const { call, thread } = await openThread(f);
+  linkMergeFixture(f, thread.id, "acme/app", 5, "a".repeat(40));
   const { decisionId } = await ok(f, call, "decision_request", {
     question: "Merge the reviewed fixture?",
     options: [{ label: "Merge", consequence: "Merge this revision.", executes: true }, wait],
