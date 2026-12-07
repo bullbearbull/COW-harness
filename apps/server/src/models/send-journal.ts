@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { LanguageModelMiddleware } from "ai";
+import type { LanguageModelMiddleware, LanguageModelUsage } from "ai";
+import { asLanguageModelUsage } from "ai/internal";
 import type Database from "better-sqlite3";
 import type { Clock } from "../clock.js";
 import { ResumeStore } from "../db/resume-store.js";
@@ -13,6 +14,12 @@ export class ReadWorkerJournalUnsent extends Error {
     super(
       `The read Worker model journal refused the step before sending. Unsent queued instructions: ${unsentInstructions}.`,
     );
+  }
+}
+
+export class ReadWorkerJournalResultRejected extends Error {
+  constructor(readonly usage?: LanguageModelUsage) {
+    super(refused().message);
   }
 }
 
@@ -117,16 +124,22 @@ export function readWorkerSendJournal(
         });
         let slot = 0;
         const content = response.content.map((part) => {
-          if (part.type !== "reasoning" && Object.keys(part.providerMetadata ?? {}).length > 0)
+          const metadata =
+            Reflect.ownKeys(part.providerMetadata ?? {}).length === 0
+              ? {}
+              : { providerMetadata: part.providerMetadata };
+          if (
+            part.type !== "reasoning" &&
+            part.type !== "tool-call" &&
+            "providerMetadata" in metadata
+          )
             throw refused();
           if (part.type === "text") return { type: part.type, text: part.text };
           if (part.type === "reasoning")
             return {
               type: part.type,
               text: part.text,
-              ...(Object.keys(part.providerMetadata ?? {}).length === 0
-                ? {}
-                : { providerMetadata: part.providerMetadata }),
+              ...metadata,
             };
           if (part.type !== "tool-call" || part.providerExecuted) throw refused();
           // Check the source tokens too: JSON.parse would drop duplicate keys.
@@ -137,6 +150,7 @@ export function readWorkerSendJournal(
             toolName: part.toolName,
             slot: slot++,
             input: part.input.trim() === "" ? {} : JSON.parse(part.input),
+            ...metadata,
           };
         });
         const id = response.response?.id;
@@ -168,7 +182,18 @@ export function readWorkerSendJournal(
         } catch {
           // If even the marker cannot commit, do not unblock the started attempt.
         }
-        throw refused();
+        const { inputTokens, outputTokens } = response.usage;
+        const { total, noCache, cacheRead, cacheWrite } = inputTokens;
+        const counts = [total, outputTokens.total, noCache, cacheRead, cacheWrite];
+        const valid = counts.every(
+          (n) => n === undefined || (Number.isSafeInteger(n) && n >= 0 && n <= 1e15),
+        );
+        const accounted = (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+        const usage =
+          valid && (total === undefined || accounted <= total)
+            ? asLanguageModelUsage({ inputTokens, outputTokens })
+            : undefined;
+        throw new ReadWorkerJournalResultRejected(usage);
       }
       return response;
     },

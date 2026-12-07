@@ -25,6 +25,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
+import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
@@ -2952,7 +2953,7 @@ describe("read Worker send journal", () => {
   });
 
   it.each(["anthropic", "minimax-anthropic"] as const)(
-    "journals redacted reasoning through the real %s adapter and mock transport",
+    "journals redacted reasoning and direct caller through the real %s adapter and mock transport",
     async (adapter) => {
       const minimax = adapter === "minimax-anthropic";
       const modelId = minimax ? "MiniMax-M4" : "claude-sonnet-4-6";
@@ -2978,6 +2979,7 @@ describe("read Worker send journal", () => {
                     id: "toolu_read",
                     name: "read_file",
                     input: { path: "src/a.ts" },
+                    caller: { type: "direct" },
                   },
                 ]
               : [{ type: "text", text: DONE }],
@@ -3015,8 +3017,134 @@ describe("read Worker send journal", () => {
       }
       expect(JSON.stringify(wire[1])).toContain(blob);
       expect(saved[1]?.input_json).toContain(blob);
+      const caller = { anthropic: { caller: { type: "direct" } } };
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject({
+        content: [{ type: "reasoning" }, { type: "tool-call", providerMetadata: caller }],
+      });
+      const parts = JSON.parse(saved[1]?.input_json ?? "null")
+        .prompt.filter(
+          (message: { role: string }) => message.role === "assistant" || message.role === "tool",
+        )
+        .flatMap((message: { content: unknown[] }) => message.content);
+      expect(parts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "tool-call", providerOptions: caller }),
+        ]),
+      );
+      expect(
+        parts.find((part: { type: string }) => part.type === "tool-result"),
+      ).not.toHaveProperty("providerOptions");
+      expect(JSON.stringify(wire[1])).toContain('"caller":{"type":"direct"}');
       expect(JSON.stringify(saved)).not.toContain(credential);
       expect(f.workspace.calls).toHaveLength(1);
+    },
+  );
+
+  const invalidCallers: NonNullable<
+    Extract<RawAnswer["content"][number], { type: "tool-call" }>["providerMetadata"]
+  >[] = [
+    { anthropic: { caller: { type: "code_execution_20260120", toolId: "toolu_fixture" } } },
+    { anthropic: { caller: { type: "direct", toolId: "unexpected" } } },
+    { anthropic: { caller: { type: "direct", toolId: undefined }, extra: "unexpected" } },
+    { other: { caller: { type: "direct" } } },
+  ];
+  it.each(invalidCallers)(
+    "rejects unapproved client tool metadata before tool handoff (%j)",
+    async (providerMetadata) => {
+      const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }]).model;
+      const model = new MockLanguageModelV4({
+        provider: "anthropic.messages",
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            content: answer.content.map((part) =>
+              part.type === "tool-call" ? { ...part, providerMetadata } : part,
+            ),
+          };
+        },
+      });
+      const f = fixture(model, reader);
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toHaveLength(0);
+      expect(rows(f)).toMatchObject([
+        {
+          outcome: "failed",
+          usage_json: null,
+          result_json: '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+    },
+  );
+
+  it.each([true, false])(
+    "counts only verified rejected-response usage for the Worker budget (%s)",
+    async (valid) => {
+      const sentinel = "private response data";
+      const scripted = scriptedModel([{ text: sentinel }]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            usage: {
+              inputTokens: { total: 10, noCache: 5, cacheRead: valid ? 3 : -3, cacheWrite: 2 },
+              outputTokens: { total: 8, text: 8, reasoning: undefined },
+              raw: { detail: sentinel },
+            },
+          };
+        },
+      });
+      const f = fixture(model, {
+        ...reader,
+        maskCredential: exactCredentialMask(sentinel),
+        providerEntry: { model, price: { inputPerMTok: 2, outputPerMTok: 3 } },
+      });
+      await f.start();
+      await f.until("error");
+      const turns = f.matching("model.turn").filter((turn) => turn.payload.role === "explore");
+      expect(turns).toHaveLength(1);
+      const turn = turns[0]?.payload;
+      expect(turn?.error).toMatch(/journal blocked/i);
+      if (valid) {
+        expect(turn).toMatchObject({
+          inputTokens: 10,
+          outputTokens: 8,
+          cacheReadTokens: 3,
+          cacheWriteTokens: 2,
+          costUsd: 0.000044,
+        });
+      } else {
+        expect(turn).not.toHaveProperty("inputTokens");
+        expect(turn).not.toHaveProperty("costUsd");
+      }
+      expect(turn).not.toHaveProperty("inputSha");
+      expect(JSON.stringify(turns)).not.toContain(sentinel);
+      expect(rows(f)).toMatchObject([
+        {
+          outcome: "failed",
+          usage_json: null,
+          result_json: '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+      const spec = testRole("explore");
+      const budget = roleBudgetStatus(
+        f.engine.database.db,
+        f.project.id,
+        {
+          ...spec,
+          limits: {
+            ...spec.limits,
+            budget: { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 },
+          },
+        },
+        f.clock.now(),
+      );
+      expect(budget).toMatchObject({ used: valid ? 18 : 0, unknownCalls: valid ? 0 : 1 });
+      expect(f.workspace.calls).toEqual([]);
+      expect(model.doGenerateCalls).toHaveLength(1);
     },
   );
 

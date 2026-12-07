@@ -18,7 +18,11 @@ import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
-import { ReadWorkerJournalUnsent, readWorkerSendJournal } from "./send-journal.js";
+import {
+  ReadWorkerJournalResultRejected,
+  ReadWorkerJournalUnsent,
+  readWorkerSendJournal,
+} from "./send-journal.js";
 import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
@@ -86,7 +90,8 @@ export type ModelErrorKind =
   | "other";
 
 /** A run that ended with an error. The message is shortened and has secrets masked. */
-export interface ModelErrorRecord {
+export interface ModelErrorRecord extends Partial<ReturnType<typeof tokens>> {
+  costUsd?: number | null;
   provider: string;
   model: string;
   modelName: string;
@@ -357,8 +362,11 @@ export class ModelConnector {
     } catch (error) {
       const failure = describeError(error, mask);
       const cause = RetryError.isInstance(error) ? error.lastError : error;
+      const rejectedUsage =
+        cause instanceof ReadWorkerJournalResultRejected ? cause.usage : undefined;
       const omitSnapshot =
         request.signal?.aborted ||
+        cause instanceof ReadWorkerJournalResultRejected ||
         cause instanceof ReadWorkerJournalUnsent ||
         (cause instanceof Error && cause.name === "AbortError");
       recordTurn(
@@ -368,6 +376,9 @@ export class ModelConnector {
           modelName: request.model,
           effort,
           ...failure,
+          ...(rejectedUsage === undefined
+            ? {}
+            : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
         },
         omitSnapshot ? undefined : snapshot,
         !omitSnapshot && captureFailed,

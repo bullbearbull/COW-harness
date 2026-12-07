@@ -86,6 +86,23 @@ function serializeReasoningSignature(options: unknown, mask: CredentialMask): st
   return JSON.stringify({ anthropic: { [key]: signature } });
 }
 
+const DIRECT_CALLER = '{"anthropic":{"caller":{"type":"direct"}}}';
+
+function serializeDirectCaller(options: unknown): string {
+  const caller = onlyField(onlyField(options, "anthropic"), "caller");
+  if (
+    ownData(caller, "type") !== "direct" ||
+    (Object.getPrototypeOf(caller) !== Object.prototype &&
+      Object.getPrototypeOf(caller) !== null) ||
+    Reflect.ownKeys(caller as object).some((key) => key !== "type" && key !== "toolId")
+  )
+    throw new Error("unsafe resume snapshot");
+  const toolId = Object.getOwnPropertyDescriptor(caller, "toolId");
+  if (toolId !== undefined && (!("value" in toolId) || toolId.value !== undefined))
+    throw new Error("unsafe resume snapshot");
+  return DIRECT_CALLER;
+}
+
 const MiniMaxMessagesOptions = z.strictObject({
   anthropic: z.strictObject({
     effort: z.enum(["low", "medium", "high", "max"]).optional(),
@@ -103,6 +120,7 @@ function serialize(
   const sdkInput = mode === "sdk-input";
   const messagesAdapter =
     provider === "anthropic.messages" || provider === "minimax-anthropic.messages";
+  const directCalls = new Map<unknown, unknown>();
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -122,7 +140,7 @@ function serialize(
       throw new Error("unsafe resume snapshot");
     push(JSON.stringify(value));
   };
-  const visit = (value: unknown, path: (string | number)[], assistant = false) => {
+  const visit = (value: unknown, path: (string | number)[], role?: unknown) => {
     if (path.length > 64) throw new Error("invalid resume snapshot");
     if (typeof value === "string") return safeString(value);
     if (
@@ -140,7 +158,7 @@ function serialize(
         if (i) push(",");
         const descriptor = Object.getOwnPropertyDescriptor(value, i);
         if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
-        visit(descriptor.value, [...path, i], assistant);
+        visit(descriptor.value, [...path, i], role);
       }
       push("]");
       return;
@@ -175,29 +193,59 @@ function serialize(
         visit(MiniMaxMessagesOptions.parse(descriptor.value), [key]);
         continue;
       }
-      if (
-        messagesAdapter &&
-        ownData(value, "type") === "reasoning" &&
-        ((sdkInput &&
-          assistant &&
-          key === "providerOptions" &&
-          path.length === 4 &&
-          path[0] === "prompt" &&
-          typeof path[1] === "number" &&
-          path[2] === "content" &&
-          typeof path[3] === "number") ||
-          (mode === "sdk-result" &&
-            key === "providerMetadata" &&
-            path.length === 2 &&
-            path[0] === "content" &&
-            typeof path[1] === "number"))
-      ) {
-        if (emitted) push(",");
-        emitted = true;
-        push(JSON.stringify(key));
-        push(":");
-        push(serializeReasoningSignature(descriptor.value, mask));
-        continue;
+      const promptPart =
+        sdkInput &&
+        key === "providerOptions" &&
+        path.length === 4 &&
+        path[0] === "prompt" &&
+        typeof path[1] === "number" &&
+        path[2] === "content" &&
+        typeof path[3] === "number";
+      const resultPart =
+        mode === "sdk-result" &&
+        key === "providerMetadata" &&
+        path.length === 2 &&
+        path[0] === "content" &&
+        typeof path[1] === "number";
+      if (messagesAdapter && (promptPart || resultPart)) {
+        const type = ownData(value, "type");
+        const callId = ownData(value, "toolCallId");
+        const name = ownData(value, "toolName");
+        if (
+          promptPart &&
+          role === "tool" &&
+          type === "tool-result" &&
+          typeof callId === "string" &&
+          typeof name === "string" &&
+          directCalls.get(callId) === name
+        ) {
+          // AI SDK copies caller onto the client result. The Messages adapter
+          // ignores it there; retain the metadata only on the paired tool call.
+          serializeDirectCaller(descriptor.value);
+          continue;
+        }
+        if (
+          (resultPart || role === "assistant") &&
+          (type === "reasoning" || type === "tool-call")
+        ) {
+          const serialized =
+            type === "reasoning"
+              ? serializeReasoningSignature(descriptor.value, mask)
+              : serializeDirectCaller(descriptor.value);
+          if (
+            promptPart &&
+            type === "tool-call" &&
+            typeof callId === "string" &&
+            typeof name === "string"
+          )
+            directCalls.set(callId, name);
+          if (emitted) push(",");
+          emitted = true;
+          push(JSON.stringify(key));
+          push(":");
+          push(serialized);
+          continue;
+        }
       }
       const isCounter =
         USAGE_COUNTERS.has(key) &&
@@ -215,12 +263,12 @@ function serialize(
       visit(
         descriptor.value,
         [...path, key],
-        assistant ||
-          (path.length === 2 &&
-            path[0] === "prompt" &&
-            typeof path[1] === "number" &&
-            key === "content" &&
-            ownData(value, "role") === "assistant"),
+        path.length === 2 &&
+          path[0] === "prompt" &&
+          typeof path[1] === "number" &&
+          key === "content"
+          ? ownData(value, "role")
+          : role,
       );
     }
     push("}");
