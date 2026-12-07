@@ -298,6 +298,27 @@ function firstWorkerInput(model: Model): string {
   return user.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
 }
 
+function instructionRows(f: ReturnType<typeof fixture>) {
+  const rows = f.engine.database.sqlite
+    .prepare("SELECT project_id, result FROM external_effect WHERE key LIKE ? ORDER BY rowid")
+    .all(`worker-instruction:${f.row.id}:%`) as { project_id: string; result: string }[];
+  expect(rows.every(({ project_id }) => project_id === f.project.id)).toBe(true);
+  return rows.map(
+    ({ result }) =>
+      JSON.parse(result) as {
+        id: string;
+        attemptId?: string;
+        disposition: string;
+      },
+  );
+}
+
+function expectInstructionIds(rows: ReturnType<typeof instructionRows>, count: number) {
+  expect(rows).toHaveLength(count);
+  expect(new Set(rows.map(({ id }) => id)).size).toBe(count);
+  expect(rows.every(({ id }) => /^[a-f0-9-]{36}$/.test(id))).toBe(true);
+}
+
 function gate() {
   let open = () => {};
   const waiting = new Promise<void>((resolve) => {
@@ -500,41 +521,89 @@ describe("BuiltinWorkers", () => {
     }
   });
 
-  it("reports an unprocessed queued instruction without repeating or carrying it", async () => {
-    const fixtureValue = "synthetic-result-fixture";
-    const queued = "Use the other fixture.";
-    const waiting = gate();
-    const requested = gate();
-    const answer = scriptedModel([
-      { text: JSON.stringify({ status: "done", summary: fixtureValue }) },
-    ]).model;
-    const model = new MockLanguageModelV4({
-      modelId: "redacted-result-fixture",
-      provider: "test",
-      doGenerate: async (options) => {
-        requested.open();
-        await waiting.waiting;
-        return answer.doGenerate(options);
-      },
-    });
-    const f = fixture(model, { maskCredential: exactCredentialMask(fixtureValue) });
-    await f.start();
-    await requested.waiting;
-    try {
-      await f.workers.prompt(f.row.id, queued);
-    } finally {
-      waiting.open();
-    }
-    await f.until("error");
-    expect(model.doGenerateCalls).toHaveLength(1);
-    expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).not.toContain(queued);
-    expect(f.activities().filter((activity) => activity.type === "error")).toEqual([
-      expect.objectContaining({
-        body: "Worker result blocked because sensitive content was redacted. One or more queued instructions were not processed.",
-      }),
-    ]);
-    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
-  });
+  it.each([false, true])(
+    "records submitted versus queued redaction outcomes without replay (journal=%s)",
+    async (journalReadWorkers) => {
+      const fixtureValue = "synthetic-result-fixture";
+      const queued = "Use the other fixture.";
+      const submitted = "Inspect the submitted fixture.";
+      const waiting = gate();
+      const requested = gate();
+      const answer = scriptedModel([
+        { text: JSON.stringify({ status: "done", summary: fixtureValue }) },
+        { text: DONE },
+      ]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (options) => {
+          requested.open();
+          await waiting.waiting;
+          return answer.doGenerate(options);
+        },
+      });
+      const f = fixture(model, {
+        role: "explore",
+        spec: { writesBranch: false },
+        journalReadWorkers,
+        maskCredential: exactCredentialMask(fixtureValue),
+      });
+      await f.workers.prompt(f.row.id, submitted);
+      await f.start();
+      await requested.waiting;
+      try {
+        await f.workers.prompt(f.row.id, queued);
+      } finally {
+        waiting.open();
+      }
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(firstWorkerInput(model)).not.toContain(queued);
+      expect(JSON.stringify(model.doGenerateCalls[0]?.prompt)).toContain(submitted);
+      const rows = instructionRows(f);
+      expectInstructionIds(rows, 2);
+      expect(rows.map(({ disposition }) => disposition)).toEqual([
+        "submitted_result_blocked",
+        "queued_result_blocked",
+      ]);
+      expect(JSON.stringify(rows)).not.toContain(queued);
+      expect(JSON.stringify(rows)).not.toContain(submitted);
+      await expect(f.workers.prompt(f.row.id, queued)).rejects.toBeInstanceOf(WorkerPromptRejected);
+      await f.start();
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+      if (!journalReadWorkers) {
+        expect(f.activities().filter(({ type }) => type === "error")).toEqual([
+          expect.objectContaining({
+            body: "Worker result blocked because sensitive content was redacted. One or more queued instructions were not processed.",
+          }),
+        ]);
+      }
+      const next = f.engine.board.createSession(
+        {
+          issueId: f.row.issueId,
+          workerId: f.row.workerId,
+          roleId: f.request.role,
+          model: f.request.model,
+          effort: f.request.effort,
+          directiveCommentId: null,
+          trigger: "worker_call",
+          writes: false,
+          branch: null,
+          state: "pending",
+        },
+        {
+          actor: { kind: "orchestrator", id: f.orchestrator.id },
+          trust: "relay",
+          threadId: f.issue.threadId,
+        },
+      );
+      await f.workers.start({ ...f.request, sessionId: next.id, directive: "A different run." });
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(2));
+      const nextInput = JSON.stringify(model.doGenerateCalls[1]?.prompt);
+      expect(nextInput).not.toContain(queued);
+      expect(nextInput).not.toContain(submitted);
+      await vi.waitFor(() => expect(f.engine.board.getSession(next.id)?.state).toBe("complete"));
+    },
+  );
 
   it("still completes when the Worker result needs no redaction", async () => {
     const f = fixture(scriptedModel([{ text: DONE }]).model);
@@ -2237,9 +2306,32 @@ describe("BuiltinWorkers", () => {
       }
       return append(event);
     });
+    const board = f.engine.board;
+    const attemptId = "fixture-delegation-attempt";
+    const post = f.matching("comment.created").at(-1);
+    if (!post || !f.row.directiveCommentId) throw new Error("Missing directive comment evidence.");
+    const delivery = board.reserveBoardDispatch({
+      postId: f.row.directiveCommentId,
+      postEventId: post.id,
+      sessionId: f.row.id,
+      roleId: f.row.roleId,
+      source: "delegate",
+      recipe: { kind: "prompt", attemptId },
+    });
+    expect(board.claimBoardDispatch(delivery.id)).toBe(true);
+    await f.workers.prompt(f.row.id, "First instruction.");
+    await f.workers.prompt(f.row.id, "Delegated instruction.", { attemptId });
+    expect(
+      board.settleBoardDispatch(delivery.id, "sending", {
+        status: "prompted",
+        sessionId: f.row.id,
+      }),
+    ).toBe(true);
+    const receipt = board.getBoardDispatch(delivery.id);
     await f.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(writes).toBe(1);
+    expect(instructionRows(f)).toEqual([]);
     expect(f.rowNow()?.finalizedAt).toBeNull();
     expect(f.activities().some(({ type }) => type === "response")).toBe(false);
     await vi.advanceTimersByTimeAsync(9);
@@ -2248,6 +2340,13 @@ describe("BuiltinWorkers", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(writes).toBe(2);
     expect(f.state()).toBe("complete");
+    expect(board.getBoardDispatch(delivery.id)).toEqual(receipt);
+    const rows = instructionRows(f);
+    expectInstructionIds(rows, 2);
+    expect(rows).toEqual([
+      { id: expect.any(String), disposition: "processed" },
+      { id: expect.any(String), attemptId, disposition: "processed" },
+    ]);
     expect(f.matching("session.canceled")).toHaveLength(0);
     expect(f.workspace.order).toEqual(["stopAll", "finalize:done"]);
     expect(f.activities().filter(({ type }) => type === "response")).toHaveLength(1);
@@ -2889,6 +2988,11 @@ describe("read Worker send journal", () => {
     await f.until("error");
     await expect(f.workers.prompt(f.row.id, next)).rejects.toBeInstanceOf(WorkerPromptRejected);
     expect(model.doGenerateCalls).toHaveLength(1);
+    const outcomes = instructionRows(f);
+    expectInstructionIds(outcomes, 2);
+    expect(outcomes.map(({ disposition }) => disposition)).toEqual(["not_sent", "not_sent"]);
+    expect(JSON.stringify(outcomes)).not.toContain(first);
+    expect(JSON.stringify(outcomes)).not.toContain(second);
     expect(rows(f)).toHaveLength(1);
     const wakes = f.matching(WORKER_FAILED);
     expect(wakes).toHaveLength(1);
@@ -2995,6 +3099,64 @@ describe("read Worker send journal", () => {
     },
   );
 
+  it("keeps proved unsent when the Worker deadline abort races the journal preflight", async () => {
+    vi.useFakeTimers();
+    const runMinutes = 1;
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, {
+      ...reader,
+      spec: {
+        ...reader.spec,
+        limits: { ...testRole("explore").limits, maxRunMinutes: runMinutes },
+      },
+    });
+    const setTimeout = globalThis.setTimeout;
+    let expire: (() => void) | undefined;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
+      if (delay === 60_000) expire = () => callback(...args);
+      return setTimeout(callback, delay, ...args);
+    });
+    const original = ResumeStore.prototype.startAttempt;
+    vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const started = original.apply(this, args);
+      f.clock.advance(60_000);
+      if (!expire) throw new Error("Missing Worker deadline");
+      expire();
+      return started;
+    });
+    await f.workers.prompt(f.row.id, "Check the first fixture.");
+    await f.workers.prompt(f.row.id, "Check the second fixture.");
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.state()).toBe("error");
+    expect(f.matching("session.run_limit")).toHaveLength(1);
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(rows(f)).toMatchObject([
+      { result_json: '{"disposition":"not_sent_deadline_or_abort"}' },
+    ]);
+    const outcomes = instructionRows(f);
+    expectInstructionIds(outcomes, 2);
+    expect(outcomes.map(({ disposition }) => disposition)).toEqual(["not_sent", "not_sent"]);
+    expect(f.matching(WORKER_FAILED)).toMatchObject([{ payload: { journalUnsent: 2 } }]);
+  });
+
+  it("does not infer redaction when journaling a safe result fails", async () => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model, reader);
+    vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(() => {
+      throw new Error("Synthetic result storage failure.");
+    });
+    await f.workers.prompt(f.row.id, "Check the fixture.");
+    await f.start();
+    await f.until("error");
+    expect(instructionRows(f)).toEqual([]);
+    expect(f.activities()).toContainEqual(
+      expect.objectContaining({ type: "error", body: expect.stringMatching(/journal blocked/i) }),
+    );
+  });
+
   it("classifies a caller abort after recordIntent as definitively unsent at the connector", async () => {
     const model = scriptedModel([{ text: DONE }]).model;
     const f = fixture(model, reader);
@@ -3074,35 +3236,48 @@ describe("read Worker send journal", () => {
     },
   );
 
-  it("closes a late provider response after cancellation without storing its content or running tools", async () => {
-    const reached = gate();
-    const release = gate();
-    const scripted = scriptedModel([{ calls: mockTools }]).model;
-    const model = new MockLanguageModelV4({
-      doGenerate: async (opts) => {
-        reached.open();
-        await release.waiting;
-        return scripted.doGenerate(opts);
-      },
-    });
-    const f = fixture(model, reader);
-    await f.start();
-    await reached.waiting;
-    try {
-      await f.workers.cancel(f.row.id, "Stop the fixture.");
-      await f.until("canceled");
-    } finally {
-      release.open();
-    }
-    await vi.waitFor(() =>
+  it.each(["cancellation", "deadline"] as const)(
+    "does not infer unsent from a late provider response after %s",
+    async (ending) => {
+      vi.useFakeTimers();
+      const reached = gate();
+      const release = gate();
+      const scripted = scriptedModel([{ calls: mockTools }]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          reached.open();
+          await release.waiting;
+          return scripted.doGenerate(opts);
+        },
+      });
+      const f = fixture(model, {
+        ...reader,
+        spec: { ...reader.spec, limits: { ...testRole("explore").limits, maxRunMinutes: 1 } },
+      });
+      await f.workers.prompt(f.row.id, "Check this fixture.");
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await reached.waiting;
+      try {
+        if (ending === "cancellation") await f.workers.cancel(f.row.id, "Stop the fixture.");
+        else {
+          f.clock.advance(60_000);
+          await vi.advanceTimersByTimeAsync(60_000);
+        }
+        expect(f.state()).toBe(ending === "deadline" ? "error" : "canceled");
+        expect(instructionRows(f)).toEqual([]);
+      } finally {
+        release.open();
+      }
+      await vi.advanceTimersByTimeAsync(0);
       expect(rows(f)).toMatchObject([
         { outcome: "failed", usage_json: null, result_json: '{"disposition":"late_after_abort"}' },
-      ]),
-    );
-    expect(model.doGenerateCalls).toHaveLength(1);
-    expect(f.workspace.calls).toEqual([]);
-    expect(f.state()).toBe("canceled");
-  });
+      ]);
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toEqual([]);
+      expect(instructionRows(f)).toEqual([]);
+    },
+  );
 
   it.each(["anthropic", "minimax-anthropic"] as const)(
     "journals redacted reasoning and direct caller through the real %s adapter and mock transport",

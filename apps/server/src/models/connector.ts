@@ -118,6 +118,7 @@ export interface ModelRun {
   /** ID from a server-owned read Worker session row, never from model input. */
   readWorkerSessionId?: string;
   checkWorkerTime?: () => void;
+  observeWorkerPreflight?: (notSent: Promise<boolean>) => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
@@ -278,6 +279,7 @@ export class ModelConnector {
               request.role,
               entry.maskCredential,
               request.checkWorkerTime,
+              request.observeWorkerPreflight,
             )
           : undefined;
       const modelAtBoundary = (journal && entry.journalModel?.(journal.middleware)) ?? entry.model;
@@ -395,7 +397,8 @@ export class ModelConnector {
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||
         cause instanceof PlanPresetDisabled ||
-        cause instanceof ReadWorkerJournalUnsent
+        cause instanceof ReadWorkerJournalUnsent ||
+        (cause instanceof ReadWorkerJournalResultRejected && cause.resultRedacted)
       )
         throw cause;
       // SDK errors can carry whole upstream responses and request metadata.

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   type Activity,
@@ -27,7 +28,10 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
-import { ReadWorkerJournalUnsent } from "../models/send-journal.js";
+import {
+  ReadWorkerJournalResultRejected,
+  ReadWorkerJournalUnsent,
+} from "../models/send-journal.js";
 import {
   type WorkerGateway,
   WorkerPromptRejected,
@@ -112,7 +116,13 @@ interface WorkerDeps {
 
 type Outcome =
   | { kind: "done"; result: WorkerResult }
-  | { kind: "error"; message: string; retainOnly?: true; journalUnsent?: number }
+  | {
+      kind: "error";
+      message: string;
+      retainOnly?: true;
+      journalUnsent?: number;
+      acceptedResult?: true;
+    }
   | { kind: "canceled"; reason: string };
 
 type ActivityBody<T = Activity> = T extends Activity
@@ -144,7 +154,10 @@ interface Deadline {
   clear: () => void;
 }
 
+type AdmittedInstruction = { id: string; attemptId?: string };
+
 interface QueuedPrompt {
+  instruction?: AdmittedInstruction;
   message: ModelMessage;
   fingerprint?: string;
   attemptId?: string;
@@ -162,6 +175,7 @@ interface Runtime {
   deadline?: Deadline;
   runLimitReached?: true;
   resultRedacted?: true;
+  journalResultRedacted?: true;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -172,6 +186,9 @@ interface Runtime {
   history: ModelMessage[];
   prompts: QueuedPrompt[];
   repairPrompt?: QueuedPrompt;
+  submittedInstructions: Map<string, AdmittedInstruction>;
+  acceptedInstructions: Set<string>;
+  unsentInstructions: AdmittedInstruction[];
   activeFingerprint: string | null;
   denied: Map<string, WorkerToolFailure>;
   actions: Map<string, Action>;
@@ -240,6 +257,9 @@ export class BuiltinWorkers implements WorkerGateway {
       startedAt: this.#deps.clock.now(),
       history: [],
       prompts: this.#waitingPrompts.get(row.id) ?? [],
+      submittedInstructions: new Map(),
+      acceptedInstructions: new Set(),
+      unsentInstructions: [],
       activeFingerprint: request.fingerprint ?? null,
       denied: new Map(),
       actions: new Map(),
@@ -285,6 +305,10 @@ export class BuiltinWorkers implements WorkerGateway {
     const body = mask(text, Number.MAX_SAFE_INTEGER);
     const pending: QueuedPrompt = {
       message: { role: "user", content: text },
+      instruction: {
+        id: randomUUID(),
+        ...(options?.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+      },
       ...(options?.attemptId === undefined ? {} : { attemptId: options.attemptId }),
       ...(options?.fingerprint === undefined
         ? {}
@@ -561,11 +585,12 @@ export class BuiltinWorkers implements WorkerGateway {
             questions: result.questions?.slice(0, 5).map((question) => mask(question, 1024)) ?? [],
           },
         );
+        for (const id of session.submittedInstructions.keys()) session.acceptedInstructions.add(id);
         return;
       }
       outcome =
         result.status === "failed"
-          ? { kind: "error", message: result.summary, retainOnly: true }
+          ? { kind: "error", message: result.summary, retainOnly: true, acceptedResult: true }
           : { kind: "done", result };
     } catch (error) {
       session.acceptingPrompts = false;
@@ -834,6 +859,7 @@ export class BuiltinWorkers implements WorkerGateway {
       let lastRequest = session.history;
       const conversation = session.history;
       let unsent: QueuedPrompt[] = [];
+      let preflight: Promise<boolean> | undefined;
       const run = connector.run({
         role: request.role,
         model: request.model,
@@ -847,6 +873,9 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {}
           : {
               readWorkerSessionId: row.id,
+              observeWorkerPreflight: (notSent) => {
+                preflight = notSent;
+              },
               checkWorkerTime: () => {
                 // Let the journal classify a definitely unsent attempt before
                 // the generic abort race can replace it with an untyped timeout.
@@ -886,6 +915,7 @@ export class BuiltinWorkers implements WorkerGateway {
             prepareStep: async ({ messages, stepNumber }) => {
               checkTime();
               if (remaining === 0) throw stepLimit();
+              preflight = undefined;
               const priorMessages = stepNumber === 0 ? conversation : messages;
               remaining--;
               // The last step includes everything previously accepted. Refuse
@@ -972,6 +1002,9 @@ export class BuiltinWorkers implements WorkerGateway {
               });
               const submitted = pending.filter((entry) => entry !== session.repairPrompt);
               unsent = submitted;
+              for (const { instruction } of submitted) {
+                if (instruction) session.submittedInstructions.set(instruction.id, instruction);
+              }
               if (submitted.length > 0) {
                 // Use the directive(s) consumed by this request, never a later
                 // queued submission. A mixed batch cannot prove one identity.
@@ -1034,12 +1067,28 @@ export class BuiltinWorkers implements WorkerGateway {
       try {
         await abortable(run, signal);
       } catch (error) {
-        if (error instanceof ReadWorkerJournalUnsent) {
+        if (
+          error instanceof ReadWorkerJournalUnsent ||
+          (session.runLimitReached && session.canceled === undefined && (await preflight))
+        ) {
           session.acceptingPrompts = false;
+          for (const { instruction } of unsent) {
+            if (!instruction) continue;
+            session.submittedInstructions.delete(instruction.id);
+            session.unsentInstructions.push(instruction);
+          }
           throw new ReadWorkerJournalUnsent(
             unsent.length +
               session.prompts.filter((entry) => entry !== session.repairPrompt).length,
           );
+        }
+        if (
+          error instanceof ReadWorkerJournalResultRejected &&
+          error.resultRedacted &&
+          !signal.aborted
+        ) {
+          session.journalResultRedacted = true;
+          session.acceptingPrompts = false;
         }
         throw error;
       }
@@ -1578,6 +1627,31 @@ export class BuiltinWorkers implements WorkerGateway {
     const { board, log } = this.#deps;
     const { outcome, stopped, finalized, finalizerFailure, verified } = terminal;
     log.transaction(() => {
+      const record = (
+        instruction: AdmittedInstruction,
+        disposition: Parameters<Board["recordWorkerInstructionOutcome"]>[2],
+      ) =>
+        board.recordWorkerInstructionOutcome(
+          { projectId: session.projectId, sessionId: session.row.id },
+          instruction,
+          disposition,
+        );
+      const recordNewlyProcessed = () => {
+        for (const instruction of session.submittedInstructions.values()) {
+          if (!session.acceptedInstructions.has(instruction.id)) record(instruction, "processed");
+        }
+      };
+      const resultBlocked = session.resultRedacted || session.journalResultRedacted;
+      for (const instruction of session.unsentInstructions) record(instruction, "not_sent");
+      for (const instruction of session.submittedInstructions.values()) {
+        if (session.acceptedInstructions.has(instruction.id)) record(instruction, "processed");
+        else if (resultBlocked) record(instruction, "submitted_result_blocked");
+      }
+      if (resultBlocked) {
+        for (const { instruction } of session.prompts) {
+          if (instruction) record(instruction, "queued_result_blocked");
+        }
+      }
       for (const action of terminal.actions) this.#emit(session, action, "active");
       if (session.runLimitReached) {
         recordWorkerWatchdog(log, session.row, session.issue, WORKER_RUN_LIMIT);
@@ -1656,6 +1730,7 @@ export class BuiltinWorkers implements WorkerGateway {
           "error",
         );
       } else if (outcome.kind === "error" || !stopped) {
+        if (outcome.kind === "error" && outcome.acceptedResult) recordNewlyProcessed();
         const body =
           outcome.kind === "error"
             ? outcome.message
@@ -1695,6 +1770,7 @@ export class BuiltinWorkers implements WorkerGateway {
             ? ["Checked changes are retained locally; the push was not confirmed."]
             : []),
         ];
+        recordNewlyProcessed();
         this.#emit(
           session,
           { type: "response", body: risks.length === 0 ? result : { ...result, risks } },
