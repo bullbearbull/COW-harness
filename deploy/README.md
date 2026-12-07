@@ -369,14 +369,20 @@ Do not create a seal as proof of a prior retirement or edit the database to unlo
    Set the confirmation only after the independent volume check. Do not include
    tokens, fingerprints, or storage paths in the body or operational logs.
 3. HTTP 201 means the one-use approval is stored, not that the branch is unlocked.
-   Restart the upgraded server with the same new configuration and original
-   volume, keeping dispatch paused. Startup independently checks the stored
-   exact seal and process/marker absence again. Only a successful check
-   consumes approval and records the discard in the same transaction. If the
-   replacement credential is revoked before recovery, repeat these steps and
-   approve again under the newest credential. Startup cannot consume the earlier
-   approval under a different credential. Upgrading from the previous approval
-   format also requires a new approval before recovery.
+   If the response was lost or unclear (including a conflict after a retry),
+   do not assume the approval failed or send it again yet. In either case,
+   restart the upgraded server with the same verified replacement configuration
+   and original volume, keeping dispatch paused. Startup checks whether the exact
+   approval was stored and independently verifies the Runner's seal and
+   process/marker absence. Only when both checks succeed does startup consume
+   approval and record the discard in the same transaction. Otherwise the
+   branch stays locked. Request approval again only after that check shows
+   no matching approval and the required Runner evidence is verified; a new
+   request cannot replace missing Runner evidence.
+   If the replacement credential is revoked before recovery, repeat these
+   steps and approve again under the newest credential. Startup cannot consume
+   the earlier approval under a different credential. Upgrading from the previous
+   approval format also requires a new approval before recovery.
 4. If the selection or seal is missing, the Runner cannot verify it, or any
    identity changed, leave the branch locked. The recovery endpoint cannot prove
    physical volume identity by itself, mint a seal or use the old Runner fallback.
