@@ -498,7 +498,16 @@ it("creates a durable decision thread on demand for a threadless issue without w
   expect(f.engine.log.list({ types: ["message.thread.open"] })).toHaveLength(1);
 });
 
-function seedInterruptedRead(f: Awaited<ReturnType<typeof fixture>>) {
+function seedInterruptedRead(
+  f: Awaited<ReturnType<typeof fixture>>,
+  evidence:
+    | "session.started"
+    | "session.preparing"
+    | "session.prepared"
+    | "active"
+    | null = "session.preparing",
+  fenced = true,
+) {
   const { engine, projectId, issue, clock } = f;
   const worker = engine.addWorker(testRole("explore"));
   const read = engine.board.createSession(
@@ -508,7 +517,7 @@ function seedInterruptedRead(f: Awaited<ReturnType<typeof fixture>>) {
       roleId: "explore",
       model: "test-model",
       effort: null,
-      state: "pending",
+      state: evidence === "active" ? "active" : "pending",
       trigger: "delegate",
       directiveCommentId: null,
       branch: null,
@@ -529,9 +538,10 @@ function seedInterruptedRead(f: Awaited<ReturnType<typeof fixture>>) {
   const owned = engine.log.append({
     ...meta,
     type: "session.read_runtime_owned",
-    payload: { ...payload, workspaceEntryFenced: true },
+    payload: { ...payload, workspaceEntryFenced: fenced },
   });
-  engine.log.append({ ...meta, type: "session.preparing", payload, causedBy: owned.id });
+  if (evidence !== null && evidence !== "active")
+    engine.log.append({ ...meta, type: evidence, payload, causedBy: owned.id });
   return { payload, key: { sessionId: read.id, generation: 2, checkpoint: 0 }, worker };
 }
 
@@ -625,29 +635,47 @@ it("stages Runner recovery before closing ephemeral reads and only accepts conti
   expect(f.workers.started).toEqual([]);
 });
 
-it("without an authenticated stop handler, releases the ephemeral slot without confirming stop", async () => {
-  const f = await fixture({ threadless: true });
-  const { key, worker } = seedInterruptedRead(f);
-  const open = ["pending", "active", "awaitingInput"] as const;
-  expect(f.engine.board.countSessions(worker.id, [...open])).toBe(1);
-  const engine = f.restart({ connect: false, recoverEphemeralReadRuntime: true });
-  await engine.idle();
-  expect(engine.board.getSession(key.sessionId)?.state).toBe("error");
-  expect(engine.board.countSessions(worker.id, [...open])).toBe(0);
-  expect(
-    engine.log.list({
+it.each([
+  [null, true, true],
+  [null, false, false],
+  ["session.started", true, false],
+  ["session.preparing", true, false],
+  ["session.prepared", true, false],
+  ["active", true, false],
+] as const)(
+  "without an authenticated handler, evidence %s and fence %s confirm non-entry: %s",
+  async (evidence, fenced, confirmed) => {
+    const f = await fixture({ threadless: true });
+    const { key, worker } = seedInterruptedRead(f, evidence, fenced);
+    const open = ["pending", "active", "awaitingInput"] as const;
+    expect(f.engine.board.countSessions(worker.id, [...open])).toBe(1);
+    const engine = f.restart({ connect: false, recoverEphemeralReadRuntime: true });
+    await engine.idle();
+    expect(engine.board.getSession(key.sessionId)?.state).toBe("error");
+    expect(engine.board.countSessions(worker.id, [...open])).toBe(0);
+    const events = engine.log.list({
       projectId: f.projectId,
       sessionId: key.sessionId,
-      types: ["session.read_stop_pending", "session.read_runtime_lost"],
-    }),
-  ).toEqual([]);
-  const request = readRecoveryRequest(f, engine);
-  expect(await (await request.get()).json()).toMatchObject({
-    batches: [{ tickets: [{ ...key, status: "awaiting_approval", stopConfirmed: false }] }],
-  });
-  expect((await request.choose(key)).status).toBe(409);
-  expect(f.workers.started).toEqual([]);
-});
+      types: [
+        "session.read_runtime_lost",
+        "session.read_runtime_interrupted",
+        "session.read_stop_blocked_no_stop_handler",
+      ],
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.line).toMatchObject(
+      confirmed
+        ? { type: "session.read_runtime_lost", payload: { confirmedBy: "workspace_not_entered" } }
+        : { type: "session.read_runtime_interrupted" },
+    );
+    const request = readRecoveryRequest(f, engine);
+    expect(await (await request.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ ...key, status: "awaiting_approval", stopConfirmed: confirmed }] }],
+    });
+    expect((await request.choose(key)).status).toBe(confirmed ? 200 : 409);
+    expect(f.workers.started).toEqual([]);
+  },
+);
 
 it("omits pending and completed discard receipts from new write-session checkpoints, not the retry list", async () => {
   const f = await fixture();
