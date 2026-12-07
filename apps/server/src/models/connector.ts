@@ -22,6 +22,7 @@ import {
   maskExactCredentials,
   redactText,
 } from "../redaction.js";
+import { WorkerBudgetHeld } from "../workers/budget-hold.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
@@ -128,6 +129,7 @@ export interface ModelRun {
   /** Model calls in this run. */
   maxSteps: number;
   workerGenerate?: typeof generateText<ToolSet>;
+  assertWorkerBudget?: () => void;
   captureInput?: boolean;
   /** ID from a server-owned read Worker session row, never from model input. */
   readWorkerSessionId?: string;
@@ -339,6 +341,7 @@ export class ModelConnector {
 
   async run(request: ModelRun): Promise<void> {
     request.assertWorkerOwner?.();
+    request.assertWorkerBudget?.();
     const entry = this.has(request.model) ? this.#entries[request.model] : undefined;
     if (entry === undefined) {
       const error = `The ${request.role} model "${request.model}" is not registered with the model connector.`;
@@ -395,6 +398,7 @@ export class ModelConnector {
               request.assertWorkerOwner,
               journalRoute(entry, request.model, effort),
               request.readWorkerLimits,
+              request.assertWorkerBudget,
             )
           : undefined;
       takeTurnAttempt = journal?.takeTurnAttempt;
@@ -404,14 +408,15 @@ export class ModelConnector {
       );
       const modelAtBoundary =
         (journal && entry.journalModel?.(journal.middleware)) ??
-        (assertOwner
+        (assertOwner || request.assertWorkerBudget
           ? wrapLanguageModel({
               model: entry.model,
               middleware: {
                 wrapGenerate: async ({ doGenerate }) => {
-                  assertOwner();
+                  assertOwner?.();
+                  request.assertWorkerBudget?.();
                   const result = await doGenerate();
-                  assertOwner();
+                  assertOwner?.();
                   return result;
                 },
               },
@@ -497,8 +502,9 @@ export class ModelConnector {
       });
     } catch (error) {
       if (turnLinkFailed) throw error;
-      const failure = describeError(error, mask);
       const cause = RetryError.isInstance(error) ? error.lastError : error;
+      if (cause instanceof WorkerBudgetHeld) throw cause;
+      const failure = describeError(error, mask);
       const rejectedUsage =
         cause instanceof ReadWorkerJournalResultRejected ? cause.usage : undefined;
       const omitSnapshot =

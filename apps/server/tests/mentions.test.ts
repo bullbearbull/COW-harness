@@ -17,7 +17,10 @@ import {
   WorkerPromptRejected,
   WorkerStartRejected,
 } from "../src/ports.js";
-import { recoverInterruptedBoardDispatches } from "../src/tools/board-dispatch.js";
+import {
+  recoverInterruptedBoardDispatches,
+  recoverReservedBoardDispatches,
+} from "../src/tools/board-dispatch.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
@@ -33,6 +36,7 @@ import {
   openThread,
   scriptedModel,
   setup,
+  stopProjectBudget,
   testRole,
 } from "./helpers.js";
 
@@ -2495,3 +2499,264 @@ describe("session inactivity at read time", () => {
     });
   });
 });
+
+it.each(["lookup", "claim", "gateway"] as const)(
+  "holds a reserved Worker start when stop lands at %s",
+  async (point) => {
+    const s = fixture();
+    const issue = s.issue();
+    const realClaim = s.board.claimBoardDispatch.bind(s.board);
+    const claim = vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+      const won = realClaim(...args);
+      if (won && point === "claim") stopProjectBudget(s.engine, s.projectId);
+      return won;
+    });
+    vi.spyOn(s.engine, "boardCalls", "get").mockReturnValue({
+      ...s.engine.boardCalls,
+      resumeWorker: async () => {
+        if (point === "lookup") stopProjectBudget(s.engine, s.projectId);
+        return {};
+      },
+    });
+    const stopAtGateway = s.engine.log.subscribe(({ line }) => {
+      if (point === "gateway" && line.type === "session.call_identity")
+        stopProjectBudget(s.engine, s.projectId);
+    });
+    const post = await json(
+      s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+      201,
+    );
+    stopAtGateway();
+    expect(s.workers.started).toEqual([]);
+    expect(claim).toHaveBeenCalledTimes(point === "lookup" ? 0 : 1);
+    expect(post.mentionDispatches).toMatchObject([{ status: "pending" }]);
+    expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+      { phase: "reserved", outcome: null, sendingBootId: null },
+    ]);
+    expect(s.board.listSessions(issue.id)).toMatchObject([{ state: "pending", finalizedAt: null }]);
+    expect(s.engine.log.list({ types: ["session.budget_send_held"] })).toMatchObject([
+      { line: { payload: { issueId: issue.id, reason: "budget_stop_requested" } } },
+    ]);
+  },
+);
+
+it("starts the same reserved session after a transient budget lookup failure", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  const realBudget = s.board.workerBudgetBlock.bind(s.board);
+  let unavailable = false;
+  const claimSpy = vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const won = claim(...args);
+    if (won) unavailable = true;
+    return won;
+  });
+  vi.spyOn(s.board, "workerBudgetBlock").mockImplementation((id) =>
+    unavailable ? "budget_stop_unconfirmed" : realBudget(id),
+  );
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  expect(post.mentionDispatches).toMatchObject([{ status: "pending" }]);
+  const [held] = s.board.listBoardDispatches(post.comment.id);
+  expect(held?.phase).toBe("reserved");
+  expect(s.engine.log.list({ types: ["session.budget_send_held"] })).toMatchObject([
+    { line: { payload: { reason: "budget_stop_unconfirmed" } } },
+  ]);
+  expect(s.workers.started).toEqual([]);
+  unavailable = false;
+  claimSpy.mockRestore();
+  await recoverReservedBoardDispatches(s.engine.boardCalls);
+  expect(s.workers.started).toMatchObject([{ sessionId: held?.sessionId }]);
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "settled", outcome: { status: "started" } },
+  ]);
+});
+
+it("holds a stopped project's reserved start across startup while another project drains", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-budget-reserved-"));
+  const db = join(dir, "board.sqlite");
+  const s = fixture(setup({ databasePath: db }));
+  let engine = s.engine;
+  try {
+    const { first, pending } = await twoSearchIssues(s);
+    const other = engine.createProject({ ownerId: s.ownerId, key: "NEXT", name: "Other project" });
+    const otherPost = await json(
+      s.request(`/projects/${other.id}/issues`, "POST", {
+        title: "Other",
+        description: "@search other",
+      }),
+      201,
+    );
+    stopProjectBudget(engine, s.projectId);
+    const gateway = new FakeWorkers();
+    engine = reopen(s, db, gateway);
+    engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
+      ...s.meta,
+      projectId: s.projectId,
+    });
+    await engine.recoverBoardDispatches();
+    await engine.idle();
+    expect(engine.board.listBoardDispatches(pending.issue.id)).toMatchObject([
+      { phase: "reserved", outcome: null },
+    ]);
+    expect(gateway.started).toMatchObject([{ issueId: otherPost.issue.id }]);
+    expect(engine.log.list({ types: ["session.budget_send_held"] })).toMatchObject([
+      { line: { payload: { issueId: pending.issue.id, reason: "budget_stop_requested" } } },
+    ]);
+  } finally {
+    closeFixture(engine);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(["stopped", "unconfirmed"] as const)(
+  "denies a new Worker start but persists the human post (%s)",
+  async (state) => {
+    const s = fixture();
+    const issue = s.issue();
+    if (state === "stopped") stopProjectBudget(s.engine, s.projectId);
+    else
+      s.engine.database.sqlite.exec(
+        "ALTER TABLE project_budget_stop RENAME TO fixture_unavailable",
+      );
+    const created = await json(
+      s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+      201,
+    );
+    expect(created.mentionDispatches).toMatchObject([{ status: "denied" }]);
+    expect(s.board.listComments(issue.id)).toHaveLength(1);
+    expect(s.board.listSessions(issue.id)).toEqual([]);
+    expect(s.workers.started).toEqual([]);
+    const { call, thread } = await openThread(s);
+    const owned = s.issue({ threadId: thread.id });
+    const denied = await fails(s, call, "worker_call", {
+      issueId: owned.id,
+      role: "worker",
+      directive: "Inspect.",
+      reason: "Fixture needs a Worker.",
+    });
+    expect(denied.message).toBe(
+      state === "stopped" ? "budget_stop_requested" : "budget_stop_unconfirmed",
+    );
+    expect(s.workers.started).toEqual([]);
+  },
+);
+
+it("keeps upper-layer chat active but blocks an allowed Worker fallback", async () => {
+  const coordinator = scriptedModel([{ text: "Acknowledged coordinator." }]).model;
+  const orchestrator = scriptedModel([{ text: "Acknowledged orchestrator." }]).model;
+  const model = scriptedModel([]).model;
+  const s = fixture(
+    setup({
+      models: {
+        coordinator: { model: coordinator },
+        orchestrator: { model: orchestrator },
+        "test-model": { model },
+        "test-model-small": { model },
+      },
+    }),
+  );
+  stopProjectBudget(s.engine, s.projectId);
+  const { thread, call } = await openThread(s);
+  s.engine.postThreadMessage(thread.id, s.ownerId, "Continue discussing the plan.");
+  await s.engine.idle();
+  expect(coordinator.doGenerateCalls.length).toBeGreaterThan(0);
+  expect(orchestrator.doGenerateCalls.length).toBeGreaterThan(0);
+  const issue = s.issue({ threadId: thread.id });
+  const refusal = await fails(s, call, "worker_call", {
+    issueId: issue.id,
+    role: "worker",
+    model: "test-model-small",
+    directive: "Use the allowed fallback.",
+    reason: "Fixture needs a Worker.",
+  });
+  expect(refusal.message).toBe("budget_stop_requested");
+  expect(s.workers.started).toEqual([]);
+});
+
+it("keeps the boot-owned reservation known unsent when its budget hold write fails", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const winner = claim(...args);
+    if (winner) stopProjectBudget(s.engine, s.projectId);
+    return winner;
+  });
+  const append = s.engine.log.append.bind(s.engine.log);
+  const failed = vi.fn(() => {
+    throw new Error("Synthetic hold storage failure");
+  });
+  vi.spyOn(s.engine.log, "append").mockImplementation((entry) =>
+    entry.type === "session.budget_send_held" ? failed() : append(entry),
+  );
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  expect(failed).toHaveBeenCalledOnce();
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "reserved", sendingBootId: null, outcome: null },
+  ]);
+  expect(s.workers.started).toEqual([]);
+});
+
+it("settles a closed budget-held reservation and never sends its queued start", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const winner = claim(...args);
+    if (winner) stopProjectBudget(s.engine, s.projectId);
+    return winner;
+  });
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  const [reservation] = s.board.listBoardDispatches(post.comment.id);
+  if (!reservation) throw new Error("Missing held start");
+  expect(reservation.phase).toBe("reserved");
+  s.board.setSessionState(reservation.sessionId, "canceled", { ...s.meta, projectId: s.projectId });
+  await recoverReservedBoardDispatches(s.engine.boardCalls);
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "settled", outcome: { status: "failed" } },
+  ]);
+  expect(s.workers.started).toEqual([]);
+});
+
+it.each(["budget before start", "gateway ambiguous"] as const)(
+  "only cancels a direct dispatch when its exact non-send is confirmed (%s)",
+  async (mode) => {
+    const s = fixture();
+    const { call, thread } = await openThread(s);
+    const issue = s.issue({ threadId: thread.id });
+    const gateway = vi.spyOn(s.workers, "start");
+    if (mode === "gateway ambiguous")
+      gateway.mockRejectedValue(new Error("Unknown gateway result"));
+    const off = s.engine.log.subscribe(({ line }) => {
+      if (mode === "budget before start" && line.type === "session.dispatching")
+        stopProjectBudget(s.engine, s.projectId);
+    });
+    await fails(s, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      directive: "Inspect the requested files",
+      reason: "Fixture",
+    });
+    off();
+    const [row] = s.board.listSessions(issue.id);
+    if (!row) throw new Error("Missing direct dispatch");
+    expect(gateway).toHaveBeenCalledTimes(mode === "budget before start" ? 0 : 1);
+    const payload = { sessionId: row.id, reason: "Explicit owner cancellation" };
+    if (mode === "budget before start") {
+      expect(await ok(s, call, "worker_cancel", payload)).toMatchObject({ state: "canceled" });
+      expect(s.board.getSession(row.id)?.finalizedAt).not.toBeNull();
+    } else {
+      await fails(s, call, "worker_cancel", payload);
+      expect(s.board.getSession(row.id)).toMatchObject({ state: "pending", finalizedAt: null });
+    }
+  },
+);

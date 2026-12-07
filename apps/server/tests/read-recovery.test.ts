@@ -11,7 +11,7 @@ import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
-import { scriptedModel, setup, testRole } from "./helpers.js";
+import { scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
 
 const owner = "test-owner-token";
 const other = "test-other-token";
@@ -1353,4 +1353,18 @@ it("reports policy rejection without persisting rejected data or replaying again
     result: { disposition: "recovery_result_rejected" },
   });
   expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([]);
+});
+
+it("holds B1 Continue under a project stop without consuming its reservation", async () => {
+  const f = fixture({ replay: true });
+  const j = replaySeed(f);
+  await stopBeforeReplay(f);
+  stopProjectBudget(f.engine, f.projectId);
+  for (let i = 0; i < 2; i++) expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+  expect(await (await f.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ recovery: { state: "held", reason: "budget_stop_requested" } }] }],
+  });
+  expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+  expect(j.store.readAttempt(j.key, 2)).toBeUndefined();
+  await f.noDispatch();
 });

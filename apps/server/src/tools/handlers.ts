@@ -30,6 +30,7 @@ import {
   type IssueRow,
   issueView,
   type ProjectRow,
+  type SessionRow,
   type ThreadRow,
 } from "../board.js";
 import type { EventLog } from "../events/log.js";
@@ -98,6 +99,7 @@ export interface HandlerDeps {
   dispatchCanSend?: () => boolean;
   dispatchPaused?: boolean;
   dispatchBootId?: string;
+  cancelHeld?: ((row: SessionRow) => Promise<boolean>) | undefined;
   workerReady?: ((issueId: string) => Promise<void>) | undefined;
   legacyWriteWorkspaceAbsent?: LegacyWriteWorkspaceAbsent | undefined;
   repo: RepoHost;
@@ -1092,6 +1094,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       await deps.workerReady?.(session.issueId);
       session = ownSession(input.sessionId, call);
       if (isReadStopPending(log, call.projectId, session.id)) {
+        if (await deps.cancelHeld?.(session)) return { sessionId: session.id, state: "canceled" };
         throw new ToolFailure(
           "conflict",
           "The interrupted read Worker is waiting for runner cleanup.",
@@ -1113,10 +1116,11 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           true,
         ))
       ) {
-        throw new ToolFailure(
-          "upstream",
-          "The Worker runner could not verify this session can be canceled.",
-        );
+        if (!(await deps.cancelHeld?.(session)))
+          throw new ToolFailure(
+            "upstream",
+            "The Worker runner could not verify this session can be canceled.",
+          );
       }
       return { sessionId: session.id, state: board.getSession(session.id)?.state ?? session.state };
     },

@@ -378,3 +378,17 @@ export async function fails(
   if (result.ok) throw new Error(`${tool} unexpectedly succeeded`);
   return result.error;
 }
+
+export function stopProjectBudget(engine: Engine, projectId: string) {
+  engine.log.appendModelTurn({
+    projectId,
+    threadId: null,
+    actor: { kind: "coordinator", id: engine.system.id },
+    trust: "relay",
+    payload: { costUsd: 1 },
+  });
+  const db = engine.database.sqlite;
+  db.prepare(
+    "INSERT INTO project_budget_stop SELECT ?, MAX(seq), 'hard', ?, NULL, '{}', '{}' FROM event WHERE project_id=? AND type='model.turn'",
+  ).run(projectId, engine.clock.iso(), projectId);
+}

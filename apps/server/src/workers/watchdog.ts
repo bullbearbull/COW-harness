@@ -2,6 +2,7 @@ import { WORKER_STALE, type WorkerWakeType, workerWakeReason } from "../agents/w
 import { type Board, type IssueRow, type SessionRow, WORKER_STALE_MS } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
+import { isBudgetHeld } from "./budget-hold.js";
 
 function recorded(log: EventLog, session: SessionRow, issue: IssueRow, type: WorkerWakeType) {
   return (
@@ -81,7 +82,8 @@ export function attachStaleWorkerMonitoring(board: Board, log: EventLog, clock: 
           return;
         }
         const issue = board.getIssue(session.issueId);
-        if (issue !== undefined) recordWorkerWatchdog(log, session, issue, WORKER_STALE);
+        if (issue && !isBudgetHeld(log, issue.projectId, session.id, issue.id))
+          recordWorkerWatchdog(log, session, issue, WORKER_STALE);
       });
     } catch {
       console.warn("Could not record a stale Worker session.");

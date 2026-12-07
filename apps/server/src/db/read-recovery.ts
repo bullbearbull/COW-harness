@@ -232,6 +232,8 @@ function preflight(engine: Engine, project: string, t: Ticket) {
   )
     return hold("scope_changed");
   if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
+  const budgetBlock = engine.board.workerBudgetBlock(project);
+  if (budgetBlock) return hold(budgetBlock);
   if (
     db
       .prepare(`SELECT 1 FROM read_worker_receipt WHERE project_id = ? AND session_id = ?
@@ -280,7 +282,7 @@ function preflight(engine: Engine, project: string, t: Ticket) {
         LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
         WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
           AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
-            IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent'), 0)
+            IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent', 'not_sent_budget_stop'), 0)
           AND (? IS NULL OR a.started_at >= ? OR (a.outcome IS NOT NULL AND a.finished_at >= ?) OR a.outcome IS NULL)`)
         .iterate(project, t.roleId, cycle, cycle, cycle) as Iterable<
         ResumeAttemptKey & { startedAt: string; finishedAt: string | null }

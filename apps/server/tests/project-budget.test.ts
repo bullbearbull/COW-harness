@@ -14,7 +14,7 @@ import { projectBudgetView } from "../src/workers/project-budget.js";
 import {
   counterRandom,
   FakeRepo,
-  ok,
+  fails,
   openThread,
   scriptedModel,
   setup,
@@ -329,7 +329,7 @@ it("does not erase a requested stop after a new cycle, a larger allowance, or an
   }
 });
 
-it("records a stop request without changing Worker dispatch or emitting a public event", async () => {
+it("records a stop request without a public event and denies new Worker dispatch", async () => {
   const s = setup();
   const { engine } = s;
   try {
@@ -350,13 +350,14 @@ it("records a stop request without changing Worker dispatch or emitting a public
         .map((stored) => stored.line.type),
     ).toEqual(["model.turn"]);
     expect(view(engine, p.id).status).toBe("stop_requested");
-    const { sessionId } = await ok(local, call, "worker_call", {
+    const denial = await fails(local, call, "worker_call", {
       issueId: issue.id,
       role: "explore",
       directive: "Inspect fixture.",
       reason: "Synthetic read only.",
     });
-    expect(s.workers.started.map((entry) => entry.sessionId)).toContain(sessionId);
+    expect(denial).toMatchObject({ code: "conflict", message: "budget_stop_requested" });
+    expect(s.workers.started).toEqual([]);
   } finally {
     await engine.close();
   }

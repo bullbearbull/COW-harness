@@ -12,6 +12,7 @@ import {
   WorkerStartRejected,
 } from "../ports.js";
 import { branchName, projectSettings, roleSpec } from "../settings.js";
+import { assertWorkerBudget, recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
 import { mask } from "../workers/records.js";
 import {
   assertWorkerCallNotRepeated,
@@ -168,6 +169,7 @@ export function prepareWorkerCall(
   if (deps.dispatchPaused)
     throw new ToolFailure("forbidden", "Worker dispatch is paused for operator recovery.");
   const { log, board, ids } = deps;
+  assertWorkerBudget(board, row.id);
   const persistQueued = (
     sessionId: string,
     roleId: WorkerStart["role"],
@@ -507,7 +509,9 @@ async function sendWorkerStart(
   const { board, log, workers } = deps;
   const { sessionId, issueId } = request;
   let dispatched = false;
+  let dispatchId: string | undefined;
   try {
+    assertWorkerBudget(board, meta.projectId);
     const pendingResume =
       lookup === undefined
         ? undefined
@@ -529,13 +533,14 @@ async function sendWorkerStart(
     if (source === "worker_call") {
       if (board.getSession(sessionId)?.state !== "pending")
         throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
-      log.append({
+      dispatchId = log.append({
         ...meta,
         type: "session.dispatching",
         payload: { sessionId, issueId, external: workers.durableStartEvents !== true },
-      });
+      }).id;
     }
     recordCallIdentity(log, meta, issueId, sessionId, fingerprint);
+    assertWorkerBudget(board, meta.projectId);
     dispatched = true;
     await workers.start({
       ...request,
@@ -543,6 +548,11 @@ async function sendWorkerStart(
       ...(fingerprint === undefined ? {} : { fingerprint }),
     });
   } catch (error) {
+    if (!dispatched && error instanceof WorkerBudgetHeld) {
+      if (dispatchId) meta = { ...meta, causedBy: dispatchId };
+      if (preflight === undefined) recordBudgetHold(log, meta, sessionId, issueId, error.reason);
+      throw error;
+    }
     const rejected = !dispatched || error instanceof WorkerStartRejected;
     const payload = { issueId, sessionId };
     try {
@@ -675,6 +685,7 @@ export async function sendBoardWorkerCall(
     return { status: "prompted", sessionId };
   } catch (error) {
     if (error instanceof DelegateDispatchFailure) return error.outcome;
+    if (error instanceof WorkerBudgetHeld) throw error;
     return unconfirmedDispatch(sessionId);
   }
 }

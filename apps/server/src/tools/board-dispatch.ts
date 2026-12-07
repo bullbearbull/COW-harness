@@ -4,6 +4,7 @@ import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
 import { roleSpec } from "../settings.js";
+import { isBudgetHeld, recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
 import {
   assertWorkerCallNotRepeated,
   callFingerprint,
@@ -390,6 +391,8 @@ async function processReserved(
     finish(deps, row, "reserved", { status: "started", sessionId: row.sessionId }, post);
     return;
   }
+  const reason = unavailable(deps, row, post, mode);
+  if (reason !== "closed" && holdStart(deps, row, post)) return;
   if (post.directive === null) {
     finish(
       deps,
@@ -408,7 +411,6 @@ async function processReserved(
     );
     return;
   }
-  const reason = unavailable(deps, row, post, mode);
   if (reason === "wait") return;
   if (reason === "start_unknown") {
     finish(deps, row, "reserved", undeliveredStartPrompt(row.sessionId, "unknown"), post, reason);
@@ -492,8 +494,25 @@ async function processReserved(
     row.source,
     resume,
     preflight,
-  );
-  finish(deps, row, "sending", outcome, post);
+  ).catch((error: unknown) => {
+    if (!(error instanceof WorkerBudgetHeld)) throw error;
+    const returned = deps.log.transaction(() =>
+      deps.board.returnUnsentBoardDispatch(row.id, deps.dispatchBootId),
+    );
+    if (returned) recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
+  });
+  if (outcome) finish(deps, row, "sending", outcome, post);
+}
+
+function holdStart(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+) {
+  const reason = row.recipe.kind === "start" && deps.board.workerBudgetBlock(post.issue.projectId);
+  if (!reason) return false;
+  recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, reason);
+  return true;
 }
 
 async function claim(
@@ -520,6 +539,7 @@ async function claim(
           unavailable(deps, row, latest, mode) !== undefined
         )
           return false;
+        if (holdStart(deps, row, latest)) return false;
         const fingerprint = callFingerprint(
           log,
           latest.issue.projectId,
@@ -726,6 +746,18 @@ function postIssue(deps: WorkerCallDeps, rows: readonly BoardDispatchRow[]): Iss
   return session === undefined ? undefined : deps.board.getIssue(session.issueId);
 }
 
+function waitsForDispatch(deps: WorkerCallDeps, row: BoardDispatchRow): boolean {
+  if (deps.dispatchCanSend?.() === false || deps.board.isQueuedWorkerPrompt(row)) return true;
+  if (row.recipe.kind === "prompt") return deps.board.hasUnconfirmedWorkerStart(row.sessionId);
+  if (row.phase !== "reserved") return false;
+  const issue = postIssue(deps, [row]);
+  return (
+    issue !== undefined &&
+    (Boolean(deps.board.workerBudgetBlock(issue.projectId)) ||
+      isBudgetHeld(deps.log, issue.projectId, row.sessionId, issue.id))
+  );
+}
+
 export function finalizedPostResult<T extends Record<string, unknown>>(
   deps: WorkerCallDeps,
   rows: readonly BoardDispatchRow[],
@@ -753,13 +785,7 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
   }
   const delegate = rows.find(({ source }) => source === "delegate");
   if (delegate !== undefined)
-    result.dispatch = boardDispatchOutcome(
-      delegate,
-      deps.dispatchCanSend?.() === false ||
-        deps.board.isQueuedWorkerPrompt(delegate) ||
-        (delegate.recipe.kind === "prompt" &&
-          deps.board.hasUnconfirmedWorkerStart(delegate.sessionId)),
-    );
+    result.dispatch = boardDispatchOutcome(delegate, waitsForDispatch(deps, delegate));
   if (Array.isArray(result.mentionDispatches)) {
     const byMention = new Map(rows.map((row) => [row.mentionId, row]));
     result.mentionDispatches = (
@@ -771,13 +797,7 @@ export function finalizedPostResult<T extends Record<string, unknown>>(
         : {
             mentionId: entry.mentionId,
             role: entry.role,
-            ...boardDispatchOutcome(
-              row,
-              deps.dispatchCanSend?.() === false ||
-                deps.board.isQueuedWorkerPrompt(row) ||
-                (row.recipe.kind === "prompt" &&
-                  deps.board.hasUnconfirmedWorkerStart(row.sessionId)),
-            ),
+            ...boardDispatchOutcome(row, waitsForDispatch(deps, row)),
           };
     });
   }

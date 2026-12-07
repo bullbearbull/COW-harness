@@ -44,6 +44,13 @@ import { redactText } from "../redaction.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import {
+  assertWorkerBudget,
+  flushPendingBudgetHolds,
+  isBudgetHeld,
+  recordRuntimeBudgetHold,
+  WorkerBudgetHeld,
+} from "./budget-hold.js";
+import {
   correctionPrompt,
   readWorkerResult,
   workerPrompt,
@@ -106,6 +113,7 @@ interface WorkerDeps {
   readOwnership?: ReadOwnership;
   legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
+  cancelHeld?: (row: SessionRow) => Promise<boolean>;
   limits?: {
     firstActivityMs?: number;
     formatRetries?: number;
@@ -179,6 +187,7 @@ interface Runtime {
   startedAt: number;
   deadline?: Deadline;
   runLimitReached?: true;
+  budgetHeld?: true;
   resultRedacted?: true;
   journalResultRedacted?: true;
   terminal?: TerminalRecord;
@@ -243,10 +252,22 @@ export class BuiltinWorkers implements WorkerGateway {
 
   /** Cancel and await every in-process session, within Engine’s shared shutdown budget. */
   shutdown(): Promise<void> | undefined {
+    if (!this.#shutdown.signal.aborted) flushPendingBudgetHolds(this.#deps.log);
     this.#shutdown.abort(new Error("The engine is shutting down."));
     if (this.#runs.size === 0) return undefined;
     return Promise.allSettled(
-      [...this.#runs.keys()].map((id) => this.cancel(id, "The engine is shutting down.")),
+      [...this.#runs.values()]
+        .filter((s) => {
+          try {
+            return !isBudgetHeld(this.#deps.log, s.projectId, s.row.id, s.issue.id);
+          } catch {
+            console.error(
+              "Could not confirm Worker budget hold at shutdown; cancellation skipped.",
+            );
+            return false;
+          }
+        })
+        .map((s) => this.cancel(s.row.id, "The engine is shutting down.")),
     ).then(() => undefined);
   }
 
@@ -429,6 +450,7 @@ export class BuiltinWorkers implements WorkerGateway {
         this.#waitingPrompts.delete(row.id);
         return;
       }
+      if (!CLOSED.has(row.state) && (await this.#deps.cancelHeld?.(row))) return;
     }
     if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
@@ -443,6 +465,7 @@ export class BuiltinWorkers implements WorkerGateway {
     if (
       session.canceled === undefined &&
       !session.controller?.signal.aborted &&
+      !session.budgetHeld &&
       session.deadline !== undefined &&
       this.#deps.clock.now() >= session.deadline.at
     ) {
@@ -489,6 +512,21 @@ export class BuiltinWorkers implements WorkerGateway {
     } else if (!session.closing && session.prompts.length > 0) {
       this.#startTurn(session, false);
     }
+  }
+
+  #holdForBudget(session: Runtime, error: WorkerBudgetHeld): void {
+    session.budgetHeld = true;
+    session.closing = true;
+    session.acceptingPrompts = false;
+    session.deadline?.clear();
+    recordRuntimeBudgetHold(
+      this.#deps.log,
+      this.#meta(session),
+      session.row.id,
+      session.issue.id,
+      error.reason,
+      this.#shutdown.signal,
+    );
   }
 
   async #run(session: Runtime, first: boolean): Promise<void> {
@@ -644,6 +682,10 @@ export class BuiltinWorkers implements WorkerGateway {
         session.deadline?.clear();
         this.#runs.delete(row.id);
         if (session.canceled !== undefined) throw lost;
+        return;
+      }
+      if (error instanceof WorkerBudgetHeld && session.canceled === undefined) {
+        this.#holdForBudget(session, error);
         return;
       }
       // A provider may reject after the wall-clock limit, but before the
@@ -934,6 +976,7 @@ export class BuiltinWorkers implements WorkerGateway {
       let preflight: Promise<boolean> | undefined;
       const run = connector.run({
         role: request.role,
+        assertWorkerBudget: () => assertWorkerBudget(this.#deps.board, projectId),
         model: request.model,
         effort: request.effort,
         system: workerSystem(spec),
@@ -1154,6 +1197,7 @@ export class BuiltinWorkers implements WorkerGateway {
       try {
         await abortable(run, signal);
       } catch (error) {
+        if (error instanceof WorkerBudgetHeld) throw error;
         if (
           error instanceof ReadWorkerJournalUnsent ||
           (session.runLimitReached && session.canceled === undefined && (await preflight))
@@ -1472,6 +1516,7 @@ export class BuiltinWorkers implements WorkerGateway {
       }
     } catch (cause) {
       // Keep the original failed disposition even if audit storage is down.
+      if (cause instanceof WorkerBudgetHeld) throw cause;
       failure = { cause };
       try {
         if (session.resultRedacted) {
@@ -1538,6 +1583,7 @@ export class BuiltinWorkers implements WorkerGateway {
         })
         .catch((error: unknown) => {
           if (error instanceof ReadOwnershipLost) this.#runs.delete(session.row.id);
+          if (error instanceof WorkerBudgetHeld) return this.#holdForBudget(session, error);
           else if (session.readPreparationDiscarded) this.#scheduleReadTerminal(session);
           throw error;
         })
@@ -1688,6 +1734,7 @@ export class BuiltinWorkers implements WorkerGateway {
           );
           finalized = true;
         } catch (error) {
+          if (error instanceof WorkerBudgetHeld) throw error;
           checkpointMissing = error instanceof CheckpointMissing;
           if (error === timeout || error instanceof RepairCleanupFailure) {
             stopped = false;

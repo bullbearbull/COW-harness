@@ -60,6 +60,7 @@ import {
   type WorkerCallDeps,
   type WorkerResume,
 } from "./tools/worker-dispatch.js";
+import { isBudgetHeld } from "./workers/budget-hold.js";
 import { attachBudgetMonitoring } from "./workers/budgets.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
@@ -287,7 +288,11 @@ export class Engine {
         this.system.id,
         options.stopRecoveredRead,
       );
-      this.registerRecoveredReadStop = readRecovery.registerStop;
+      let recoveredReadStop = options.stopRecoveredRead;
+      this.registerRecoveredReadStop = (stop) => {
+        recoveredReadStop = stop;
+        readRecovery.registerStop(stop);
+      };
       startupCleanup.push(readRecovery.close);
       recoverInterruptedDispatches(this.board, this.log, this.system.id);
       const finalizationRecovery = finish?.recover().catch(() => {
@@ -306,6 +311,21 @@ export class Engine {
         writableWorkspace === undefined ? readOnly?.workspace(this.board) : undefined;
       const workspace =
         writableWorkspace ?? (borrowedWorkspace && fenceWorkspace(borrowedWorkspace, lifetime));
+      const cancelHeld = async (row: NonNullable<ReturnType<Board["getSession"]>>) => {
+        const issue = this.board.getIssue(row.issueId);
+        if (!issue || !isBudgetHeld(this.log, issue.projectId, row.id, row.issueId)) return false;
+        if (row.writes) {
+          await finish?.issueReady(row.issueId);
+          await finish?.recover(row.id);
+        } else {
+          const stop = recoveredReadStop;
+          if (options.recoverEphemeralReadRuntime)
+            recoverEphemeralReads(this.board, this.log, this.system.id, Boolean(stop), row.id);
+          const read = recoverLostReadRuntimes(this.board, this.log, this.system.id, stop, row.id);
+          await read.firstPass.finally(read.close);
+        }
+        return this.board.getSession(row.id)?.state === "canceled";
+      };
       const builtin =
         workspace === undefined
           ? undefined
@@ -317,6 +337,7 @@ export class Engine {
               connector: this.connector,
               workspace,
               readOwnership,
+              cancelHeld,
               ...(legacyWriteWorkspaceAbsent === undefined ? {} : { legacyWriteWorkspaceAbsent }),
               ...(finish === undefined ? {} : { finalizer: finish }),
             });
@@ -389,6 +410,7 @@ export class Engine {
           dispatchCanSend: this.#dispatchCanSend,
           dispatchPaused: this.#dispatchPaused,
           dispatchBootId: this.#dispatchBootId,
+          cancelHeld,
           workerReady: finish === undefined ? undefined : (issueId) => finish.issueReady(issueId),
           repo: options.repo,
           external: options.external,

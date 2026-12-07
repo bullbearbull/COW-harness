@@ -286,6 +286,20 @@ export class Board extends BoardData {
     return this.#db.select().from(t.project).where(eq(t.project.id, id)).get();
   }
 
+  workerBudgetBlock(projectId: string) {
+    try {
+      return this.#db
+        .select({ projectId: t.projectBudgetStop.projectId })
+        .from(t.projectBudgetStop)
+        .where(eq(t.projectBudgetStop.projectId, projectId))
+        .get()
+        ? ("budget_stop_requested" as const)
+        : undefined;
+    } catch {
+      return "budget_stop_unconfirmed" as const;
+    }
+  }
+
   setProjectRepository(
     id: string,
     repository: { repo: string; baseBranch: string; baseHead?: string },
@@ -1950,6 +1964,7 @@ export class Board extends BoardData {
         | "checkpointsPending"
         | "retainOnly"
         | "publicationRefusal"
+        | "outcome"
       >
     >,
   ): void {
@@ -2921,6 +2936,24 @@ export class Board extends BoardData {
         .update(t.boardDispatch)
         .set({ phase: "sending", sendingBootId: bootId })
         .where(and(eq(t.boardDispatch.id, id), eq(t.boardDispatch.phase, "reserved")))
+        .run().changes === 1
+    );
+  }
+
+  returnUnsentBoardDispatch(id: string, bootId: string | null = null): boolean {
+    return (
+      this.#db
+        .update(t.boardDispatch)
+        .set({ phase: "reserved", sendingBootId: null })
+        .where(
+          and(
+            eq(t.boardDispatch.id, id),
+            eq(t.boardDispatch.phase, "sending"),
+            bootId === null
+              ? isNull(t.boardDispatch.sendingBootId)
+              : eq(t.boardDispatch.sendingBootId, bootId),
+          ),
+        )
         .run().changes === 1
     );
   }
