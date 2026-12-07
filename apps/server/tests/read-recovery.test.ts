@@ -910,12 +910,13 @@ describe("COW-263 approved read recovery", () => {
     "not_sent",
     "previous_cycle",
     "old_unknown",
+    "crossed_unknown",
     "completed",
   ] as const)("shares the role budget with another recovery ticket (%s)", async (state) => {
     const f = fixture({ replay: true, budget: roleBudget });
     const first = replaySeed(f, "unsent");
     const second = replaySeed(f, "unsent");
-    if (state === "previous_cycle" || state === "old_unknown") {
+    if (state === "previous_cycle" || state === "old_unknown" || state === "crossed_unknown") {
       f.clock.advance(86_400_000 - (f.clock.now() % 86_400_000) - 1_000);
     }
     await stopBeforeReplay(f);
@@ -941,18 +942,24 @@ describe("COW-263 approved read recovery", () => {
         f.db
           .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
           .get(first.key.sessionId);
-      if (state === "unknown" || state === "old_unknown") release();
+      if (state === "crossed_unknown") f.clock.advance(2_000);
+      if (state === "unknown" || state === "old_unknown" || state === "crossed_unknown") release();
       const settled =
         state === "pending" || state === "previous_cycle"
           ? null
-          : state === "old_unknown"
+          : state === "old_unknown" || state === "crossed_unknown"
             ? "unknown"
             : state;
       await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
       if (state === "previous_cycle" || state === "old_unknown") f.clock.advance(2_000);
       const calls = invoke.mock.calls.length;
       expect((await f.choose(second.session.key, "continue")).status).toBe(200);
-      if (state === "unknown" || state === "pending" || state === "previous_cycle") {
+      if (
+        state === "unknown" ||
+        state === "pending" ||
+        state === "previous_cycle" ||
+        state === "crossed_unknown"
+      ) {
         expect(await (await f.get()).json()).toMatchObject({
           batches: [
             {
@@ -1008,6 +1015,22 @@ describe("COW-263 approved read recovery", () => {
       await f.noDispatch();
     },
   );
+
+  it("allows the selected original that ended unknown in the previous budget cycle", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    const original = replaySeed(f, "unknown");
+    f.clock.advance(86_400_000);
+    await stopBeforeReplay(f);
+    expect((await f.choose(original.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() =>
+      expect(
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(original.key.sessionId),
+      ).toEqual({ outcome: "completed" }),
+    );
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
 
   it("does not carry a prior process's unsettled origin into a new budget cycle", async () => {
     const f = fixture({ replay: true, budget: roleBudget });

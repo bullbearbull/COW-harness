@@ -63,7 +63,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   const active = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState<
-    "rejected" | { key: string; choice: ReadRecoveryChoice } | false
+    "rejected" | { key: string; choice: ReadRecoveryChoice; retryReason?: string } | false
   >(false);
   const [receipts, setReceipts] = useState<ReadonlyMap<string, ReadRecoveryReceipt>>(new Map());
   const [, updateTime] = useState(0);
@@ -87,8 +87,31 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
     return () => clearTimeout(timer);
   }, [nextExpiry]);
 
+  const dispatching =
+    read.error === undefined &&
+    read.data?.some((batch) => batch.tickets.some((t) => t.recovery?.state === "dispatching"));
+  useEffect(() => {
+    if (!dispatching || read.loading) return;
+    const timer = setTimeout(read.reload, 5_000);
+    return () => clearTimeout(timer);
+  }, [dispatching, read.loading, read.reload]);
+
+  const retryUnconfirmed =
+    typeof saveFailed === "object" &&
+    saveFailed.retryReason !== undefined &&
+    read.data?.some((batch) =>
+      batch.tickets.some(
+        (t) =>
+          ticketKey(t) === saveFailed.key &&
+          t.status === "approved_waiting" &&
+          t.choice === "continue" &&
+          t.recovery?.state === "held" &&
+          t.recovery.reason === saveFailed.retryReason,
+      ),
+    );
   const unconfirmed =
     typeof saveFailed === "object" &&
+    saveFailed.retryReason === undefined &&
     (read.data === undefined ||
       read.data.some((batch) =>
         batch.tickets.some(
@@ -152,7 +175,13 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
             error.status !== 408 &&
             error.code !== "upstream"
             ? "rejected"
-            : { key: ticketKey(ticket), choice },
+            : {
+                key: ticketKey(ticket),
+                choice,
+                ...(ticket.status === "approved_waiting" && ticket.recovery?.state === "held"
+                  ? { retryReason: ticket.recovery.reason }
+                  : {}),
+              },
         );
     } finally {
       if (!controller.signal.aborted) {
@@ -171,6 +200,9 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
       )}
       {unconfirmed && (
         <p role="alert">Choice not confirmed. Refresh, then retry only the same choice.</p>
+      )}
+      {retryUnconfirmed && (
+        <p role="alert">Continue retry not confirmed. Refresh to check its status.</p>
       )}
       {(unconfirmed || Boolean(read.data?.length)) && (
         <button type="button" onClick={read.reload} disabled={read.loading}>

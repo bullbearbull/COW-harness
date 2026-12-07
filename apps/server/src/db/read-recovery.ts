@@ -274,18 +274,25 @@ function preflight(engine: Engine, project: string, t: Ticket) {
       const active = activeReadAttempts(db);
       const candidates = db
         .prepare(`SELECT a.project_id AS projectId, a.session_id AS sessionId,
-          a.generation, a.request_key AS requestKey, a.attempt, a.started_at AS startedAt
+          a.generation, a.request_key AS requestKey, a.attempt, a.started_at AS startedAt,
+          CASE WHEN a.outcome IS NOT NULL THEN a.finished_at END AS finishedAt
         FROM resume_model_attempt a JOIN agent_session s ON s.id = a.session_id
         LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
         WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
           AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
             IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent'), 0)
-          AND (? IS NULL OR a.started_at >= ? OR a.outcome IS NULL)`)
-        .iterate(project, t.roleId, cycle, cycle) as Iterable<
-        ResumeAttemptKey & { attempt: number; startedAt: string }
+          AND (? IS NULL OR a.started_at >= ? OR (a.outcome IS NOT NULL AND a.finished_at >= ?) OR a.outcome IS NULL)`)
+        .iterate(project, t.roleId, cycle, cycle, cycle) as Iterable<
+        ResumeAttemptKey & { startedAt: string; finishedAt: string | null }
       >;
       for (const a of candidates) {
-        if (cycle === null || a.startedAt >= cycle || active.has(readAttemptIdentity(a))) return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
+        if (
+          cycle === null ||
+          a.startedAt >= cycle ||
+          (a.finishedAt !== null && a.finishedAt >= cycle) ||
+          active.has(readAttemptIdentity(a))
+        )
+          return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
       }
       return 0;
     },

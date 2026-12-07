@@ -331,3 +331,76 @@ it.each([
     await waitFor(() => expect(f.posted).toMatchObject([{ choice: "continue" }]));
   }
 });
+
+it("reports an unconfirmed retry that reloads unchanged without locking other tickets", async () => {
+  const f = server([
+    ticket({
+      status: "approved_waiting",
+      choice: "continue",
+      recovery: { state: "held", reason: "dispatch_stopped" },
+    }),
+    ticket({ sessionId: "ses_other" }),
+  ]);
+  f.post.mockImplementationOnce(() => {
+    throw new TypeError("Synthetic network failure.");
+  });
+  openInbox(f.api);
+  await openCard();
+  const button = row("ses_first").getByRole("button", { name: "Continue" });
+  await waitFor(() => expect(disabled(button)).toBe(false));
+  const before = f.get.mock.calls.length;
+  fireEvent.click(button);
+  expect(await screen.findByText(/Continue retry not confirmed/)).toBeTruthy();
+  await waitFor(() => expect(f.get.mock.calls.length).toBeGreaterThan(before));
+  await waitFor(() =>
+    expect(disabled(row("ses_other").getByRole("button", { name: "Continue" }))).toBe(false),
+  );
+  expect(disabled(row("ses_first").getByRole("button", { name: "Do not send" }))).toBe(true);
+  expect(disabled(button)).toBe(false);
+  expect(f.post).toHaveBeenCalledTimes(1);
+});
+
+it("polls only while dispatching is visible and cancels its timer on unmount", async () => {
+  vi.useFakeTimers();
+  try {
+    const first = ticket({
+      status: "approved_waiting",
+      choice: "continue",
+      recovery: { state: "dispatching" },
+    });
+    const f = server([first]);
+    const props = { api: f.api, revision: 0, onThread: vi.fn(), onIssue: vi.fn() };
+    const card = render(<ReadRecoveryInbox {...props} />);
+    const tick = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    await tick(0);
+    fireEvent.click(screen.getByRole("button", { name: /Restart read recovery/ }));
+    await tick(0);
+    expect(screen.getByText(/Sending · Not yet confirmed/)).toBeTruthy();
+    const { batches } = await f.get().json();
+    f.get.mockImplementation(() => Response.json({ batches }));
+    const count = f.get.mock.calls.length;
+    await tick(4_999);
+    expect(f.get).toHaveBeenCalledTimes(count);
+    await tick(1);
+    expect(f.get).toHaveBeenCalledTimes(count + 1);
+    expect(screen.getByText(/Sending · Not yet confirmed/)).toBeTruthy();
+    batches[0].tickets[0] = { ...first, recovery: { state: "unknown" } };
+    await tick(5_000);
+    expect(f.get).toHaveBeenCalledTimes(count + 2);
+    expect(screen.getByText(/On hold · Send result unknown/)).toBeTruthy();
+    await tick(10_000);
+    expect(f.get).toHaveBeenCalledTimes(count + 2);
+    batches[0].tickets[0] = first;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await tick(0);
+    expect(screen.getByText(/Sending · Not yet confirmed/)).toBeTruthy();
+    card.unmount();
+    await tick(10_000);
+    expect(f.get).toHaveBeenCalledTimes(count + 3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
