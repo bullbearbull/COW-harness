@@ -33,6 +33,7 @@ import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finaliza
 import type { SessionFinalizer } from "../src/workers/loop.js";
 import { inputSummary } from "../src/workers/records.js";
 import type { WorkerToolName } from "../src/workers/tools.js";
+import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
 import {
   unconnectedWorkspace,
   type WorkerWorkspace,
@@ -98,6 +99,7 @@ interface FixtureOptions {
   cleanupRetryMs?: number;
   finalizationMs?: number;
   terminalRetryMs?: number;
+  readTerminalMaxRetryMs?: number;
   description?: string;
   finalizer?: SessionFinalizer | false;
   journalReadWorkers?: boolean;
@@ -235,6 +237,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       cleanupRetryMs: options.cleanupRetryMs,
       finalizationMs: options.finalizationMs,
       terminalRetryMs: options.terminalRetryMs,
+      readTerminalMaxRetryMs: options.readTerminalMaxRetryMs,
     },
   });
   const matching = (type: string) =>
@@ -3556,7 +3559,7 @@ describe("read Worker send journal", () => {
       expect(discard).toHaveBeenCalledOnce();
       expect(remaining).toBe(mode === "exhausted" ? 2 : 0);
       expect(f.matching("session.prepare_discarded")).toEqual([]);
-      await vi.advanceTimersByTimeAsync(3);
+      await vi.advanceTimersByTimeAsync(mode === "exhausted" ? 2 : 3);
       if (mode === "lost") {
         expect(f.matching(WORKER_FAILED)).toEqual([]);
         expect(f.matching("session.prepare_discarded")).toEqual([]);
@@ -3577,6 +3580,226 @@ describe("read Worker send journal", () => {
       }
       expect(discard).toHaveBeenCalledOnce();
       expect(f.matching("session.cleanup_failed")).toEqual([]);
+    },
+  );
+
+  it.each(["recover", "lost", "exhausted"] as const)(
+    "backs off after exhausted discard audit reads without another cancel (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const f = fixture(scriptedModel([]).model, {
+        ...reader,
+        terminalRetryMs: 1,
+        readTerminalMaxRetryMs: 4,
+      });
+      f.workspace.prepareError = new Error("Original preparation error.");
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      const began = Date.now();
+      const failedAt: number[] = [];
+      beforeOwnershipRead((cleanup) => {
+        if (
+          cleanup &&
+          discard.mock.calls.length > 0 &&
+          (failedAt.length < 15 || mode === "exhausted")
+        ) {
+          failedAt.push(Date.now() - began);
+          throw new Error("Synthetic discard audit storage outage.");
+        }
+      });
+      const open = ["pending", "active", "awaitingInput"] as const;
+      await f.start();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(failedAt).toEqual([0, 1, 2]);
+      expect(discard).toHaveBeenCalledOnce();
+      expect(f.engine.board.countSessions(f.row.workerId, open)).toBe(1);
+      expect(f.matching("session.prepare_discarded")).toEqual([]);
+
+      if (mode === "lost")
+        new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(discard).toHaveBeenCalledOnce();
+      expect(f.matching("session.cleanup_failed")).toEqual([]);
+      if (mode !== "lost") {
+        expect(failedAt.slice(0, 15)).toEqual([0, 1, 2, 3, 4, 5, 7, 8, 9, 13, 14, 15, 19, 20, 21]);
+      }
+      if (mode !== "recover") {
+        if (mode === "lost") expect(failedAt).toEqual([0, 1, 2]);
+        else {
+          expect(failedAt.length).toBeGreaterThan(15);
+          expect(
+            failedAt.slice(1).every((at, i) => at - (failedAt[i] ?? Number.NEGATIVE_INFINITY) <= 4),
+          ).toBe(true);
+        }
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+        expect(f.matching(WORKER_FAILED)).toEqual([]);
+        expect(f.engine.board.countSessions(f.row.workerId, open)).toBe(1);
+      } else {
+        expect(failedAt).toHaveLength(15);
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+        expect(f.matching(WORKER_FAILED)).toHaveLength(1);
+        expect(f.activities()).toContainEqual(
+          expect.objectContaining({ type: "error", body: "Original preparation error." }),
+        );
+        expect(f.engine.board.countSessions(f.row.workerId, open)).toBe(0);
+      }
+      expect(errorLog).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["shutdown", "shutdown during retry", "cancel", "log close"] as const)(
+    "does not retry a waiting read terminal after %s",
+    async (mode) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const f = fixture(scriptedModel([]).model, { ...reader, terminalRetryMs: 1 });
+      f.workspace.prepareError = new Error("Original preparation error.");
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      const active = mode === "shutdown during retry";
+      let remaining = active ? 5 : 3;
+      const ownershipRead = vi.fn();
+      beforeOwnershipRead((cleanup) => {
+        ownershipRead();
+        if (cleanup && discard.mock.calls.length > 0 && remaining > 0) {
+          remaining--;
+          throw new Error("Synthetic discard audit storage outage.");
+        }
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(active ? 3 : 2);
+      expect(remaining).toBe(active ? 1 : 0);
+      expect(f.state()).toBe("pending");
+      const append = vi.spyOn(f.engine.log, "append");
+      const before = ownershipRead.mock.calls.length;
+      if (mode === "shutdown" || active) await f.workers.shutdown();
+      else if (mode === "cancel") {
+        await expect(
+          f.workers.cancel(f.row.id, "Do not replace the original outcome."),
+        ).rejects.toMatchObject({
+          error: { code: "conflict" },
+        });
+      } else vi.spyOn(f.engine.log, "isOpen", "get").mockReturnValue(false);
+      const after = ownershipRead.mock.calls.length;
+      const terminalWrites = () =>
+        append.mock.calls.filter(
+          ([event]) =>
+            event.payload.sessionId === f.row.id &&
+            [
+              WORKER_FAILED,
+              "session.prepare_discarded",
+              "session.cleanup_failed",
+              "session.canceled",
+            ].includes(event.type),
+        ).length;
+      const writes = terminalWrites();
+      if (mode !== "cancel") {
+        expect(after).toBe(before);
+        expect(writes).toBe(0);
+      }
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(ownershipRead).toHaveBeenCalledTimes(after);
+      expect(terminalWrites()).toBe(writes);
+      expect(discard).toHaveBeenCalledOnce();
+      if (mode === "cancel") {
+        expect(f.state()).toBe("error");
+        expect(f.matching(WORKER_FAILED)).toHaveLength(1);
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+      } else expect(f.matching(WORKER_FAILED)).toEqual([]);
+    },
+  );
+
+  it("retains the discard audit when terminal writes fail past the previous cap", async () => {
+    vi.useFakeTimers();
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const f = fixture(scriptedModel([]).model, {
+      ...reader,
+      terminalRetryMs: 1,
+      readTerminalMaxRetryMs: 4,
+    });
+    f.workspace.prepareError = new Error("Original preparation error.");
+    const discard = vi.spyOn(f.workspace, "discardPreparation");
+    const append = f.engine.log.append.bind(f.engine.log);
+    let failures = 15;
+    vi.spyOn(f.engine.log, "append").mockImplementation((event) => {
+      if (event.type === WORKER_FAILED && failures > 0) {
+        failures--;
+        throw new Error("Synthetic terminal store outage.");
+      }
+      if (event.type === "session.terminal_record_failed")
+        throw new Error("Synthetic failure audit outage.");
+      return append(event);
+    });
+    await f.start();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(failures).toBe(0);
+    expect(errorLog).toHaveBeenCalledOnce();
+    expect(discard).toHaveBeenCalledOnce();
+    expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+    expect(f.matching(WORKER_FAILED)).toHaveLength(1);
+    expect(
+      f.engine.board.countSessions(f.row.workerId, ["pending", "active", "awaitingInput"]),
+    ).toBe(0);
+  });
+
+  it.each([false, true])(
+    "distinguishes a never-attempted stop from adapter failure on recovery (attempted=%s)",
+    async (attempted) => {
+      const f = fixture(
+        scriptedModel([
+          {
+            text: JSON.stringify({
+              status: "needs_input",
+              summary: "Need a choice.",
+              questions: ["Which option?"],
+            }),
+          },
+        ]).model,
+        { ...reader, cleanupRetryMs: 1 },
+      );
+      let checks: number | undefined;
+      beforeOwnershipRead(() => {
+        if (checks === undefined || attempted) return;
+        checks++;
+        if (checks >= 2 && checks <= 4) throw new Error("Synthetic stop ownership outage.");
+      });
+      if (attempted) f.workspace.stopError = new Error("Synthetic stop adapter failure.");
+      const stop = vi.spyOn(f.workspace, "stopAll");
+      await f.start();
+      await f.until("awaitingInput");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      checks = 0;
+      const cancel = expect(f.workers.cancel(f.row.id, "Stop fixture.")).rejects.toMatchObject({
+        error: { code: "upstream" },
+      });
+      await vi.advanceTimersByTimeAsync(4);
+      await cancel;
+      vi.useRealTimers();
+      expect(stop).toHaveBeenCalledTimes(attempted ? 1 : 0);
+      expect(f.state()).toBe("canceled");
+      expect(f.matching("session.cleanup_failed")).toHaveLength(1);
+      expect(f.matching("session.read_stop_pending")).toHaveLength(attempted ? 0 : 1);
+      const open = ["pending", "active", "awaitingInput"] as const;
+      expect(f.engine.board.countSessions(f.row.workerId, open)).toBe(1);
+
+      const recoveredStop = vi.fn(async () => {});
+      const recovery = recoverLostReadRuntimes(
+        f.engine.board,
+        f.engine.log,
+        f.engine.system.id,
+        recoveredStop,
+      );
+      try {
+        await recovery.firstPass;
+        expect(recoveredStop).toHaveBeenCalledExactlyOnceWith(
+          f.row.id,
+          f.issue.id,
+          expect.any(AbortSignal),
+        );
+        expect(f.matching("session.read_runtime_lost")).toHaveLength(1);
+        expect(f.engine.board.countSessions(f.row.workerId, open)).toBe(0);
+      } finally {
+        recovery.close();
+      }
     },
   );
 
