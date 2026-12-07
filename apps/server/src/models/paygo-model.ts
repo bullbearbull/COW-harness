@@ -175,6 +175,7 @@ export function paygoModel(options: PaygoModelOptions) {
     model: preset(),
     ...(name === "minimax-anthropic"
       ? {
+          replayModel: model,
           journalModel: (middleware: LanguageModelMiddleware) =>
             preset(wrapLanguageModel({ model, middleware })),
         }

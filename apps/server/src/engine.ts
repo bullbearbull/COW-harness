@@ -584,6 +584,10 @@ export class Engine {
     };
   }
 
+  get readRecoverySignal(): AbortSignal {
+    return this.#dispatchRecoveryAbort.signal;
+  }
+
   /** Snapshot for public health; does not probe the runner or start recovery. */
   get workerDispatchState(): "paused" | "waiting_runner" | "recovering" | "ready" | "closed" {
     if (this.#dispatchClosed) return "closed";

@@ -1,9 +1,13 @@
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import type { RoleSpec } from "@cow-harness/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { migrate } from "../src/db/migrations.js";
 import { ReadOwnership } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import type { Engine } from "../src/engine.js";
+import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
@@ -16,15 +20,34 @@ afterEach(async () => {
   for (const engine of engines.splice(0)) await engine.close();
 });
 
-function fixture() {
-  const model = scriptedModel([]).model;
+const route = "fixture-route";
+function fixture(
+  options: {
+    replay?: boolean;
+    paused?: boolean;
+    budget?: RoleSpec["limits"]["budget"];
+    steps?: Parameters<typeof scriptedModel>[0];
+  } = {},
+) {
+  const model = scriptedModel(options.steps ?? []).model;
   const { engine, projectId, ownerId, clock, workers } = setup({
-    models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+    models: {
+      coordinator: { model },
+      orchestrator: { model },
+      "test-model": { model, replayModel: model, resumeRouteFingerprint: route },
+    },
+    journalReadWorkers: options.replay,
+    pauseWorkerDispatch: options.paused,
   });
   engines.push(engine);
   const person = engine.addPerson({ handle: "fixture-other", displayName: "Other" });
   const foreign = engine.createProject({ key: "OTHER", name: "Other", ownerId: person.id });
-  const worker = engine.addWorker(testRole("explore"));
+  const spec = testRole("explore");
+  const worker = engine.addWorker({
+    ...spec,
+    tools: ["read_file"],
+    limits: { ...spec.limits, ...(options.budget ? { budget: options.budget } : {}) },
+  });
   const app = createApi(engine, {
     tokens: [
       { token: owner, personId: ownerId },
@@ -75,7 +98,7 @@ function fixture() {
         ...(fenced ? { workspaceEntryFenced: true } : {}),
       },
     });
-    return { row, issue, key, claim };
+    return { row, issue, key, claim, meta };
   }
   const path = (project: string) => `/api/projects/${project}/read-recovery`;
   const get = (project = projectId, token = owner) =>
@@ -110,6 +133,8 @@ function fixture() {
     boot,
     clock,
     noDispatch,
+    model,
+    workers,
   };
 }
 
@@ -673,4 +698,609 @@ describe("v27 replay foundation, no dispatch", () => {
     ]);
     await f.noDispatch();
   });
+});
+
+const roleBudget = { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 } as const;
+function replaySeed(
+  f: ReturnType<typeof fixture>,
+  kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
+) {
+  const j = journal(f);
+  j.key.requestKey = `retained-${j.key.sessionId}`;
+  const { model } = f;
+  const hash = createHash("sha256")
+    .update(
+      JSON.stringify([
+        route,
+        "test-model",
+        model.specificationVersion,
+        model.provider,
+        model.modelId,
+        null,
+      ]),
+    )
+    .digest("hex");
+  const { version } = createRequire(import.meta.url)("ai/package.json") as { version: string };
+  const settingsFingerprint = readJournalSettingsFingerprint(hash, {
+    "user-agent": `ai/${version}`,
+  });
+  const input = { ...j.input, provider: model.provider, model: model.modelId };
+  j.store.startJournalAttempt(
+    j.key,
+    { roleId: "explore", settingsFingerprint },
+    input,
+    1,
+    f.clock.iso(),
+  );
+  if (kind !== "unsettled")
+    j.store.finishAttempt(
+      j.key,
+      1,
+      kind === "unsent" ? "failed" : kind,
+      null,
+      f.clock.iso(),
+      kind === "unsent" ? { disposition: "not_sent_deadline_or_abort" } : undefined,
+    );
+  return { ...j, input };
+}
+
+async function stopBeforeReplay(f: ReturnType<typeof fixture>) {
+  f.boot("restart").recover();
+  const stop = recoverLostReadRuntimes(
+    f.engine.board,
+    f.engine.log,
+    f.engine.system.id,
+    vi.fn(async () => {}),
+  );
+  await stop.firstPass;
+  stop.close();
+}
+
+describe("COW-263 approved read recovery", () => {
+  it("sends exact stored input once, saves a tool-bearing result without executing it, and links usage once", async () => {
+    const f = fixture({
+      replay: true,
+      steps: [{ calls: [{ name: "read_file", input: { path: "README.md" } }] }],
+    });
+    const j = replaySeed(f);
+    f.engine.board.updateIssue(j.session.issue.id, { title: "new title" }, j.session.meta);
+    await stopBeforeReplay(f);
+    const responses = await Promise.all([
+      f.choose(j.session.key, "continue"),
+      f.choose(j.session.key, "continue"),
+    ]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200]);
+    await vi.waitFor(() =>
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: "completed",
+      }),
+    );
+    const saved = j.store.readIntent(j.key)?.input as typeof j.input;
+    const { provider: _provider, model: _model, ...expected } = saved;
+    const [call] = f.model.doGenerateCalls;
+    const { headers: _headers, abortSignal: _signal, ...sent } = call ?? {};
+    expect(JSON.stringify(sent)).toBe(JSON.stringify(expected));
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+    expect(j.store.readAttempt(j.key, 1)).toMatchObject({ outcome: "unknown", usage: null });
+    expect(j.store.readAttempt(j.key, 2)).toMatchObject({
+      outcome: "completed",
+      usage: { inputTokens: 10, outputTokens: 5 },
+      result: { content: [{ type: "tool-call", toolName: "read_file", slot: 0 }] },
+    });
+    expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([
+      { attempt: 2 },
+    ]);
+    expect(f.db.prepare("SELECT type FROM event WHERE type = 'model.turn'").all()).toHaveLength(1);
+    expect(f.db.prepare("SELECT * FROM read_worker_receipt").all()).toEqual([]);
+    expect(f.workers.started).toEqual([]);
+    expect(f.engine.board.getSession(j.session.row.id)?.state).toBe("error");
+    f.boot("next").recover();
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: expect.arrayContaining([
+        expect.objectContaining({
+          tickets: [expect.objectContaining({ recovery: { state: "recovered" } })],
+        }),
+      ]),
+    });
+    await f.choose(j.session.key, "continue");
+    await f.choose({ ...j.session.key, generation: 3 }, "continue");
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it.each([
+    "stop_unconfirmed",
+    "tool_unknown",
+    "boundary_missing",
+    "boundary_mismatch",
+    "already_completed",
+    "stale_ticket",
+    "dispatch_stopped",
+    "replay_settings",
+    "budget_unproven",
+    "budget_unlinked",
+    "budget_invalid",
+    "budget_below",
+  ] as const)("never sends with %s", async (reason) => {
+    const f = fixture({
+      replay: true,
+      paused: reason === "dispatch_stopped",
+      ...(reason.startsWith("budget")
+        ? {
+            budget:
+              reason === "budget_invalid"
+                ? { ...roleBudget, resetCron: "invalid" }
+                : reason === "budget_below"
+                  ? { ...roleBudget, alertBelow: 200 }
+                  : roleBudget,
+          }
+        : {}),
+    });
+    if (reason === "budget_unlinked") replaySeed(f, "completed");
+    const j =
+      reason === "boundary_missing"
+        ? journal(f)
+        : replaySeed(
+            f,
+            reason === "already_completed"
+              ? "completed"
+              : reason.startsWith("budget") && reason !== "budget_unproven"
+                ? "unsent"
+                : "unknown",
+          );
+    if (reason === "boundary_mismatch")
+      f.db
+        .prepare("UPDATE read_worker_owner SET checkpoint = 1 WHERE session_id = ?")
+        .run(j.session.row.id);
+    if (reason === "tool_unknown")
+      j.store.startToolReceipt(
+        { ...j.key, roleId: "explore", attempt: 1, slot: 0 },
+        "e".repeat(64),
+      );
+    if (reason === "replay_settings")
+      vi.spyOn(f.engine.connector, "prepareReadReplay").mockReturnValue({ kind: "settings" });
+    if (reason === "stop_unconfirmed") f.boot("restart").recover();
+    else await stopBeforeReplay(f);
+    if (reason === "stale_ticket")
+      f.db
+        .prepare("UPDATE read_worker_owner SET generation = 3 WHERE session_id = ?")
+        .run(j.session.row.id);
+    const key = { ...j.session.key, checkpoint: reason === "boundary_mismatch" ? 1 : 0 };
+    const refused = reason === "stop_unconfirmed" || reason === "stale_ticket";
+    expect((await f.choose(key, "continue")).status).toBe(refused ? 409 : 200);
+    if (!refused)
+      expect(await (await f.get()).json()).toMatchObject({
+        batches: [
+          {
+            tickets: expect.arrayContaining([
+              expect.objectContaining({
+                ...key,
+                recovery: {
+                  state: "held",
+                  reason: reason.startsWith("boundary")
+                    ? "boundary_unverified"
+                    : reason.startsWith("budget")
+                      ? "budget_unproven"
+                      : reason,
+                },
+              }),
+            ]),
+          },
+        ],
+      });
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    await f.noDispatch();
+  });
+
+  it("allows a budgeted retry only when previously unsent and the role balance is proven", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    const j = replaySeed(f, "unsent");
+    await stopBeforeReplay(f);
+    expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() =>
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: "completed",
+      }),
+    );
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it.each([
+    "pending",
+    "unknown",
+    "not_sent",
+    "previous_cycle",
+    "old_unknown",
+    "crossed_unknown",
+    "completed",
+  ] as const)("shares the role budget with another recovery ticket (%s)", async (state) => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    const first = replaySeed(f, "unsent");
+    const second = replaySeed(f, "unsent");
+    if (state === "previous_cycle" || state === "old_unknown" || state === "crossed_unknown") {
+      f.clock.advance(86_400_000 - (f.clock.now() % 86_400_000) - 1_000);
+    }
+    await stopBeforeReplay(f);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const invoke = vi.spyOn(f.model, "doGenerate");
+    if (state === "not_sent") {
+      f.db.exec(`CREATE TEMP TRIGGER change_first_owner AFTER INSERT ON read_recovery_send
+          WHEN NEW.session_id = '${first.key.sessionId}' BEGIN
+            UPDATE read_worker_owner SET generation=generation+1 WHERE session_id=NEW.session_id;
+          END;`);
+    } else if (state !== "completed") {
+      invoke.mockImplementationOnce(async () => {
+        await pending;
+        throw new Error("Synthetic unknown.");
+      });
+    }
+    try {
+      expect((await f.choose(first.session.key, "continue")).status).toBe(200);
+      const outcome = () =>
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(first.key.sessionId);
+      if (state === "crossed_unknown") f.clock.advance(2_000);
+      if (state === "unknown" || state === "old_unknown" || state === "crossed_unknown") release();
+      const settled =
+        state === "pending" || state === "previous_cycle"
+          ? null
+          : state === "old_unknown" || state === "crossed_unknown"
+            ? "unknown"
+            : state;
+      await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
+      if (state === "previous_cycle" || state === "old_unknown") f.clock.advance(2_000);
+      const calls = invoke.mock.calls.length;
+      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+      if (
+        state === "unknown" ||
+        state === "pending" ||
+        state === "previous_cycle" ||
+        state === "crossed_unknown"
+      ) {
+        expect(await (await f.get()).json()).toMatchObject({
+          batches: [
+            {
+              tickets: expect.arrayContaining([
+                expect.objectContaining({
+                  sessionId: second.key.sessionId,
+                  recovery: { state: "held", reason: "budget_unproven" },
+                }),
+              ]),
+            },
+          ],
+        });
+        expect(invoke).toHaveBeenCalledTimes(calls);
+      } else {
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(calls + 1));
+        await vi.waitFor(() =>
+          expect(
+            f.db
+              .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+              .get(second.key.sessionId),
+          ).toEqual({ outcome: "completed" }),
+        );
+      }
+    } finally {
+      release();
+    }
+  });
+
+  it.each(["unsettled", "unknown"] as const)(
+    "holds another ticket against a distinct original attempt with no reservation (%s)",
+    async (state) => {
+      const f = fixture({ replay: true, budget: roleBudget });
+      const original = replaySeed(f, state);
+      const second = replaySeed(f, "unsent");
+      await stopBeforeReplay(f);
+      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+      expect(await (await f.get()).json()).toMatchObject({
+        batches: [
+          {
+            tickets: expect.arrayContaining([
+              expect.objectContaining({
+                sessionId: second.key.sessionId,
+                recovery: { state: "held", reason: "budget_unproven" },
+              }),
+            ]),
+          },
+        ],
+      });
+      expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+      expect(original.store.readAttempt(original.key, 1)?.outcome).toBe(
+        state === "unsettled" ? null : "unknown",
+      );
+      await f.noDispatch();
+    },
+  );
+
+  it("allows the selected original that ended unknown in the previous budget cycle", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    const original = replaySeed(f, "unknown");
+    f.clock.advance(86_400_000);
+    await stopBeforeReplay(f);
+    expect((await f.choose(original.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() =>
+      expect(
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(original.key.sessionId),
+      ).toEqual({ outcome: "completed" }),
+    );
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it("does not carry a prior process's unsettled origin into a new budget cycle", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    replaySeed(f, "unsettled");
+    const second = replaySeed(f, "unsent");
+    f.clock.advance(86_400_000);
+    await stopBeforeReplay(f);
+    expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() =>
+      expect(
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(second.key.sessionId),
+      ).toEqual({ outcome: "completed" }),
+    );
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it("rechecks an unreserved approval, returning one receipt without resending a reservation", async () => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    const gate = vi.spyOn(f.engine, "workerDispatchState", "get").mockReturnValue("recovering");
+    const blocked = await f.choose(j.session.key, "continue");
+    expect(blocked.status).toBe(200);
+    const receipt = await blocked.json();
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ recovery: { state: "held", reason: "dispatch_stopped" } }] }],
+    });
+    await f.noDispatch();
+    f.clock.advance(1000);
+    gate.mockReturnValue("ready");
+    expect((await f.choose(j.session.key, "do_not_send")).status).toBe(409);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async () => {
+      await pending;
+      throw new Error("unknown mock result");
+    });
+    try {
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      release();
+      await vi.waitFor(() =>
+        expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+          outcome: "unknown",
+        }),
+      );
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+  });
+
+  it("shows only active reservations as sending when neither settlement write worked", async () => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = f.model.doGenerate.bind(f.model);
+    const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async (params) => {
+      await pending;
+      return original(params);
+    });
+    f.db.exec(`CREATE TEMP TRIGGER reject_settlement BEFORE UPDATE ON read_recovery_send
+      BEGIN SELECT RAISE(ABORT, 'fixture settlement error'); END;`);
+    try {
+      await f.choose(j.session.key, "continue");
+      const expectState = async (state: string) =>
+        expect(await (await f.get()).json()).toMatchObject({
+          batches: [{ tickets: [{ recovery: { state } }] }],
+        });
+      await expectState("dispatching");
+      release();
+      await vi.waitFor(() => expectState("unknown"));
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: null,
+      });
+      await f.choose(j.session.key, "continue");
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+  });
+
+  it("recovers neither a reserved-only ticket nor an in-flight ticket by sending again", async () => {
+    for (const entered of [false, true]) {
+      const f = fixture({ replay: true });
+      const j = replaySeed(f);
+      await stopBeforeReplay(f);
+      // Represent the last durable state at process death. Never run a real provider.
+      f.db
+        .prepare(
+          "UPDATE read_recovery_ticket SET choice='continue', chosen_by=?, chosen_at=? WHERE session_id=?",
+        )
+        .run(j.session.meta.actor.id, f.clock.now(), j.key.sessionId);
+      f.db
+        .prepare("INSERT INTO read_recovery_send VALUES (?, ?, 2, 0, 1, ?, 1, NULL)")
+        .run(f.projectId, j.key.sessionId, j.key.requestKey);
+      if (entered) expect(j.store.startAttempt(j.key, 2, f.clock.iso())).toBe(true);
+      f.boot("next").recover();
+      expect(await (await f.get()).json()).toMatchObject({
+        batches: expect.arrayContaining([
+          expect.objectContaining({
+            tickets: [expect.objectContaining({ recovery: { state: "unknown" } })],
+          }),
+        ]),
+      });
+      await f.choose(j.session.key, "continue");
+      await f.choose({ ...j.session.key, generation: 3 }, "continue");
+      await f.noDispatch();
+    }
+  });
+
+  it("leaves an ambiguous fake adapter result held and never retries it", async () => {
+    const f = fixture({
+      replay: true,
+      steps: [
+        () => {
+          throw new Error("synthetic ambiguous failure");
+        },
+      ],
+    });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    await f.choose(j.session.key, "continue");
+    await vi.waitFor(() =>
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: "unknown",
+      }),
+    );
+    await f.choose(j.session.key, "continue");
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+    expect(f.db.prepare("SELECT * FROM resume_attempt_usage").all()).toEqual([]);
+  });
+
+  it("rolls back response and charge together when linking usage fails", async () => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    f.db.exec(`CREATE TEMP TRIGGER reject_usage BEFORE INSERT ON resume_attempt_usage
+      BEGIN SELECT RAISE(ABORT, 'fixture link error'); END;`);
+    await f.choose(j.session.key, "continue");
+    await vi.waitFor(() =>
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: "unknown",
+      }),
+    );
+    expect(j.store.readAttempt(j.key, 2)).toMatchObject({ outcome: "unknown", usage: null });
+    expect(f.db.prepare("SELECT * FROM event WHERE type='model.turn'").all()).toEqual([]);
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+});
+
+it.each([
+  "missing",
+  "size",
+  "reference",
+  "format",
+  "unsafe",
+  "integrity",
+  "model",
+  "settings",
+  "input",
+] as const)(
+  "projects verifier failure %s without reserving or calling the adapter",
+  async (kind) => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    vi.spyOn(f.engine.connector, "prepareReadReplay").mockReturnValue({ kind });
+    await f.choose(j.session.key, "continue");
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [
+        {
+          tickets: [
+            {
+              recovery: { state: "held", reason: `replay_${kind}` },
+            },
+          ],
+        },
+      ],
+    });
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    await f.noDispatch();
+  },
+);
+
+it("fences a change of ownership after the reservation and before adapter entry", async () => {
+  const f = fixture({ replay: true });
+  const j = replaySeed(f);
+  await stopBeforeReplay(f);
+  f.db.exec(`CREATE TEMP TRIGGER change_owner AFTER INSERT ON read_recovery_send BEGIN
+    UPDATE read_worker_owner SET generation=generation+1 WHERE session_id=NEW.session_id;
+  END;`);
+  await f.choose(j.session.key, "continue");
+  expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+    outcome: "not_sent",
+  });
+  expect(j.store.readAttempt(j.key, 2)).toMatchObject({ outcome: "failed", usage: null });
+  expect(await (await f.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ recovery: { state: "held", reason: "preflight_changed" } }] }],
+  });
+  await f.noDispatch();
+});
+
+it("withholds a late response across takeover without a second adapter invocation", async () => {
+  const f = fixture({ replay: true });
+  const j = replaySeed(f);
+  await stopBeforeReplay(f);
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const original = f.model.doGenerate.bind(f.model);
+  const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async (options) => {
+    await pending;
+    return original(options);
+  });
+  await f.choose(j.session.key, "continue");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  f.boot("next").recover();
+  await f.choose({ ...j.session.key, generation: 3 }, "continue");
+  release();
+  await vi.waitFor(() =>
+    expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+      outcome: "unknown",
+    }),
+  );
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([]);
+});
+
+it("reports policy rejection without persisting rejected data or replaying again", async () => {
+  const f = fixture({ replay: true });
+  const j = replaySeed(f);
+  await stopBeforeReplay(f);
+  const original = f.model.doGenerate.bind(f.model);
+  const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async (options) => ({
+    ...(await original(options)),
+    content: [{ type: "text", text: "fixture", providerMetadata: { fixture: { refused: true } } }],
+  }));
+  await f.choose(j.session.key, "continue");
+  await vi.waitFor(async () =>
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [
+        {
+          tickets: [
+            {
+              recovery: { state: "held", reason: "result_rejected" },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  await f.choose(j.session.key, "continue");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(j.store.readAttempt(j.key, 2)).toMatchObject({
+    outcome: "unknown",
+    usage: null,
+    result: { disposition: "recovery_result_rejected" },
+  });
+  expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([]);
 });
