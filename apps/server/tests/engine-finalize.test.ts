@@ -1658,11 +1658,181 @@ describe("Worker finalization", () => {
         expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
         expect(events.some((e) => e.type === "session.prepare_discarded")).toBe(false);
         expect(events.find((e) => e.type === "session.finalize_failed")?.payload.error).toBe(
-          "Worker preparation remains locked: restore its original Runner configuration.",
+          "Worker preparation remains locked. Use the original safe Runner configuration or a verified handoff. Never restore a compromised credential.",
         );
       }
     },
   );
+
+  it("gates a one-use Runner handoff on owner, same-volume attestation, and the persisted exact seal", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-handoff-fixture-"));
+    scratch.push(dir);
+    const databasePath = path.join(dir, "cow.db");
+    const f = await fixture(undefined, undefined, databasePath);
+    const { board, log } = f.engine;
+    const row = board.getSession(f.session);
+    if (row === undefined) throw new Error("Missing fixture session.");
+    const generation = "1f99852b-7e36-44e3-9fbd-b2a73c556591";
+    const otherGeneration = "1f99852b-7e36-44e3-9fbd-b2a73c556592";
+    const originalOwner = "a".repeat(64);
+    const newOwner = "b".repeat(64);
+    const rawToken = "new-credential-fixture-for-test-only";
+    const rawPath = "fixture-runner-volume-path";
+    let configuredOwner = newOwner;
+    let seal = false;
+    const proof = vi.fn(async (session: string, gen: string) => {
+      if (!seal) throw new Error(`${rawToken} ${rawPath}`);
+      return session === row.id && gen === generation;
+    });
+    const oldCleanup = vi.fn(async () => true);
+    Object.assign(f.workspace, {
+      preparationOwner: () => configuredOwner,
+      verifyHandoffSeal: proof,
+      recoverInterruptedPreparation: oldCleanup,
+    });
+    f.workspace.missing = true;
+    board.beginFinish(f.session, "canceled");
+    const meta = {
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      trust: "relay" as const,
+    };
+    const preparing = log.append({
+      ...meta,
+      actor: { kind: "worker", id: row.workerId },
+      type: "session.preparing",
+      payload: { sessionId: row.id, issueId: row.issueId, runnerOwnerFingerprint: originalOwner },
+    });
+    const preparingSeq = log.list({ sessionId: row.id, types: ["session.preparing"] }).at(-1)?.seq;
+    log.append({
+      ...meta,
+      actor: { kind: "system", id: f.engine.system.id },
+      type: "session.prepare_retirement_selected",
+      payload: { sessionId: row.id, issueId: row.issueId, generation },
+    });
+    expect(preparing.id).toBeDefined();
+    const key = `runner-token-handoff:${f.projectId}:${row.issueId}:${row.id}:${preparingSeq}`;
+    await f.finalizer.recover();
+    expect(board.getSession(row.id)?.finalizedAt).toBeNull();
+    expect(proof).not.toHaveBeenCalled();
+
+    const outsider = f.engine.addPerson({ handle: "outsider", displayName: "Not the owner" });
+    Object.defineProperty(f.engine, "approveRunnerHandoff", {
+      value: f.finalizer.approveRunnerHandoff.bind(f.finalizer),
+    });
+    const api = createApi(f.engine, {
+      tokens: [
+        { token: "owner-api-fixture", personId: f.ownerId },
+        { token: "outsider-api-fixture", personId: outsider.id },
+      ],
+    });
+    const request = (overrides: Record<string, unknown> = {}, token = "owner-api-fixture") =>
+      api.request(`/api/projects/${f.projectId}/runner-handoffs`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          issueId: row.issueId,
+          sessionId: row.id,
+          generation,
+          sameVolumeConfirmed: true,
+          ...overrides,
+        }),
+      });
+    expect((await request({}, "outsider-api-fixture")).status).toBe(403);
+    const extraField = await request({ [rawToken]: rawPath });
+    expect(extraField.status).toBe(400);
+    expect(await extraField.text()).not.toMatch(/new-credential|volume-path/);
+    const wrongProject = await api.request(`/api/projects/${rawToken}/runner-handoffs`, {
+      method: "POST",
+      headers: { authorization: "Bearer owner-api-fixture" },
+    });
+    expect(wrongProject.status).toBe(403);
+    expect(await wrongProject.text()).not.toContain(rawToken);
+    expect((await request({ sameVolumeConfirmed: false })).status).toBe(400);
+    expect((await request({ sessionId: "ses_other" })).status).toBe(409);
+    expect((await request({ issueId: "iss_other" })).status).toBe(409);
+    expect((await request({ generation: otherGeneration })).status).toBe(409);
+    expect(proof).not.toHaveBeenCalled();
+    const wrongVolume = await request();
+    expect(wrongVolume.status).toBe(409);
+    expect(await wrongVolume.text()).not.toMatch(/new-credential|volume-path|bbbbbb/);
+    expect(board.getExternal(key)).toBeUndefined();
+
+    seal = true;
+    const approved = await request();
+    expect(approved.status).toBe(201);
+    expect(await approved.json()).toEqual({ state: "approved" });
+    const receipt = board.getExternal(key);
+    expect(receipt?.result).toEqual({ phase: "approved" });
+    expect(receipt?.inputHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(receipt)).not.toMatch(/new-credential|volume-path|bbbbbb|aaaaaa/);
+    expect((await request()).status).toBe(409);
+    const beforeRestart = log.list().at(-1)?.seq;
+    await f.engine.close();
+
+    const quiet = scriptedModel([]).model;
+    const reopened = new Engine({
+      databasePath,
+      clock: f.clock,
+      repo: f.repo,
+      workers: new FakeWorkers(),
+      models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    try {
+      const recovery = new WorkerFinalizer({
+        board: reopened.board,
+        log: reopened.log,
+        ids: reopened.ids,
+        systemActorId: reopened.system.id,
+        repo: f.repo,
+        workspace: f.workspace,
+        git: f.git,
+      });
+      configuredOwner = "c".repeat(64);
+      await recovery.recover();
+      expect(reopened.board.getSession(row.id)?.finalizedAt).toBeNull();
+      configuredOwner = newOwner;
+      seal = false;
+      await recovery.recover();
+      expect(reopened.board.getSession(row.id)?.finalizedAt).toBeNull();
+      expect(reopened.board.getExternal(key)?.result).toEqual({ phase: "approved" });
+
+      seal = true;
+      const append = reopened.log.append.bind(reopened.log);
+      const write = vi.spyOn(reopened.log, "append").mockImplementation((event) => {
+        if (event.type === "session.prepare_discarded")
+          throw new Error("Synthetic transaction failure.");
+        return append(event);
+      });
+      await recovery.recover();
+      expect(reopened.board.getExternal(key)?.result).toEqual({ phase: "approved" });
+      expect(reopened.board.getSession(row.id)?.finalizedAt).toBeNull();
+      write.mockRestore();
+
+      await recovery.recover();
+      await recovery.recover();
+      expect(reopened.board.getSession(row.id)?.finalizedAt).toEqual(expect.any(String));
+      expect(reopened.board.getExternal(key)?.result).toEqual({ phase: "consumed" });
+      expect(
+        reopened.log.list({ sessionId: row.id, types: ["session.prepare_discarded"] }),
+      ).toHaveLength(1);
+      expect(JSON.stringify(reopened.log.list({ afterSeq: beforeRestart }))).not.toMatch(
+        /runner-token-handoff|new-credential|volume-path|bbbbbb|aaaaaa/,
+      );
+      await expect(
+        recovery.approveRunnerHandoff(f.projectId, row.issueId, row.id, generation),
+      ).rejects.toMatchObject({
+        error: { code: "conflict" },
+      });
+      expect(oldCleanup).not.toHaveBeenCalled();
+      expect(proof).toHaveBeenCalledTimes(5);
+      expect(proof).toHaveBeenLastCalledWith(row.id, generation);
+      expect(f.git.pushes).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  });
 
   it("recovers an interrupted Worker preparation with the same stable Runner identifier", async () => {
     const f = await fixture();

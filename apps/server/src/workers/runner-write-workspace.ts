@@ -1,6 +1,6 @@
 import { checkpointAlias, MAX_CHECKPOINTS } from "../../../runner/src/bundles.js";
 import type { RunnerClient } from "../../../runner/src/client.js";
-import { RunnerError } from "../../../runner/src/errors.js";
+import { RunnerError, RunnerRouteUnsupported } from "../../../runner/src/errors.js";
 import type { SessionGeneration } from "../../../runner/src/generation.js";
 import type { WorkspaceStatus } from "../../../runner/src/workspaces.js";
 import type { Board } from "../board.js";
@@ -413,6 +413,13 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     return (await checked(() => this.deps.client.preparationStatus(scope))).state === "absent";
   }
 
+  async verifyHandoffSeal(sessionId: string, generation: string) {
+    const { issue, session } = this.#load(sessionId);
+    if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;
+    const scope = { issueId: issue.id, sessionId, generation };
+    return (await checked(() => this.deps.client.verifyPreparationSeal(scope))).state === "sealed";
+  }
+
   async recoverInterruptedPreparation(sessionId: string, recovery: PreparationRecovery) {
     const { issue, session } = this.#load(sessionId);
     if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;
@@ -433,9 +440,14 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         // Looking back at an absent legacy workspace cannot mint new evidence.
         const scope = generation === undefined ? identity : { ...identity, generation };
         try {
-          return (await checked(() => client.verifyPreparationSeal(scope))).state === "sealed";
-        } catch {
-          return false;
+          return (await client.verifyPreparationSeal(scope)).state === "sealed";
+        } catch (error) {
+          if (!(error instanceof RunnerRouteUnsupported) || generation === undefined) return false;
+          // Old Runner admits an absent, exact-generation call only for a saved seal.
+          return (
+            (await checked(() => client.sealInterruptedPreparation({ ...identity, generation })))
+              .state === "sealed"
+          );
         }
       }
     }

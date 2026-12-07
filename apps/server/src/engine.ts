@@ -153,6 +153,7 @@ export class Engine {
   readonly refreshIssuePulls: ReturnType<typeof createIssuePullRefresh>;
   readonly #decisionMemoryNameDetector: NameDetector | undefined;
   readonly preservedRefs: PreservedRefs;
+  readonly approveRunnerHandoff?: WorkerFinalizer["approveRunnerHandoff"];
   readonly #dispatchBootId = randomUUID();
   readonly #dispatchPaused: boolean;
   readonly #dispatchCanSend = () =>
@@ -265,6 +266,7 @@ export class Engine {
               systemActorId: this.system.id,
               git,
             });
+      this.approveRunnerHandoff = finish?.approveRunnerHandoff.bind(finish);
       if (options.recoverEphemeralReadRuntime)
         recoverEphemeralReads(this.board, this.log, this.system.id);
       const readRecovery = recoverLostReadRuntimes(

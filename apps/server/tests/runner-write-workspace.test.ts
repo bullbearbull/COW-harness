@@ -8,7 +8,7 @@ import process from "node:process";
 import { expect, it, vi } from "vitest";
 import { checkpointAlias } from "../../runner/src/bundles.js";
 import { RunnerClient } from "../../runner/src/client.js";
-import { RunnerError } from "../../runner/src/errors.js";
+import { RunnerError, RunnerRouteUnsupported } from "../../runner/src/errors.js";
 import { createRunnerHandler } from "../../runner/src/server.js";
 import { Workspaces } from "../../runner/src/workspaces.js";
 import { fixtureRuntime } from "../../runner/tests/fixture-runtime.js";
@@ -1024,6 +1024,49 @@ it.each(["existing generation", "existing null", "unsupported Runner", "bare abs
     });
     expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
     expect(recordGeneration).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["sealed", "missing seal", "unknown", "auth failure"] as const)(
+  "uses the old exact-generation retry only for an unsupported seal route (%s)",
+  async (kind) => {
+    const f = adapterFixture();
+    const generation = (await f.client.status()).generation;
+    f.client.inspectInterruptedPreparation.mockResolvedValue({ state: "absent" });
+    if (kind === "unknown") f.client.verifyPreparationSeal.mockResolvedValue({ state: "unknown" });
+    else
+      f.client.verifyPreparationSeal.mockRejectedValue(
+        kind === "auth failure"
+          ? new RunnerError("forbidden", "Fixture refusal.")
+          : new RunnerRouteUnsupported(),
+      );
+    if (kind === "missing seal")
+      f.client.sealInterruptedPreparation.mockRejectedValue(
+        new RunnerError("conflict", "Fixture seal missing."),
+      );
+    const recordGeneration = vi.fn();
+    const recovery = { generation, requirePositiveEvidence: true, recordGeneration };
+    if (kind === "missing seal")
+      await expect(
+        f.adapter.recoverInterruptedPreparation(f.session.id, recovery),
+      ).rejects.toMatchObject({ error: { code: "conflict" } });
+    else
+      await expect(f.adapter.recoverInterruptedPreparation(f.session.id, recovery)).resolves.toBe(
+        kind === "sealed",
+      );
+    if (kind === "sealed" || kind === "missing seal")
+      expect(f.client.sealInterruptedPreparation).toHaveBeenCalledExactlyOnceWith({
+        issueId: f.issue.id,
+        sessionId: f.session.id,
+        generation,
+      });
+    else expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
+    expect(recordGeneration).not.toHaveBeenCalled();
+    f.client.sealInterruptedPreparation.mockClear();
+    const strictProof = expect(f.adapter.verifyHandoffSeal(f.session.id, generation));
+    if (kind === "unknown") await strictProof.resolves.toBe(false);
+    else await strictProof.rejects.toThrow();
+    expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
   },
 );
 

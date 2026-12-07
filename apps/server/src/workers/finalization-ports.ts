@@ -33,6 +33,8 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
   /** An authenticated generation-aware check; status/404 alone is not proof. */
   preparationAbsent?(sessionId: string): Promise<boolean>;
+  /** Read-only positive evidence; never retire work on a newly trusted Runner. */
+  verifyHandoffSeal?(sessionId: string, generation: string): Promise<boolean>;
   /** Retire this preparation scope, without canceling a completed preparation. */
   recoverInterruptedPreparation?(
     sessionId: string,

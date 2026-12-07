@@ -11,7 +11,7 @@ import {
   PREPARE_BUNDLE,
 } from "./bundles.js";
 import type { CommandRule } from "./commands.js";
-import { RunnerError, type RunnerErrorCode } from "./errors.js";
+import { RunnerError, type RunnerErrorCode, RunnerRouteUnsupported } from "./errors.js";
 import {
   CANCEL_PREPARATION,
   GUARDED_PREPARE,
@@ -407,6 +407,13 @@ export class RunnerClient {
           "upstream",
           "The runner does not support this workspace operation; no mutation was made.",
         );
+      if (
+        route === VERIFY_PREPARATION_SEAL &&
+        response.status === 404 &&
+        failure?.error.code === "not_found" &&
+        failure.error.message === "The route does not exist."
+      )
+        throw new RunnerRouteUnsupported();
       if (failure?.error.code === "timeout") throw timeout();
       throw failure ?? invalidResponse();
     }

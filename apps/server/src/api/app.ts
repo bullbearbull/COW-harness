@@ -189,6 +189,27 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   registerSetupRoutes(app, engine, options.setup ?? {});
   registerUsageRoutes(app, engine);
 
+  app.post("/api/projects/:projectId/runner-handoffs", async (c) => {
+    const projectId = c.req.param("projectId");
+    if (engine.board.getProject(projectId)?.ownerId !== c.get("personId"))
+      throw new ToolFailure("forbidden", "Only the project's owner can approve a Runner handoff.");
+    const input = z
+      .strictObject({
+        issueId: z.string().max(100),
+        sessionId: z.string().max(100),
+        generation: z.string().length(36),
+        sameVolumeConfirmed: z.literal(true),
+      })
+      .safeParse(await readJson(c.req.raw, { maxBytes: 1024 }));
+    if (!input.success)
+      throw new ToolFailure("invalid_input", "The Runner handoff input is invalid.");
+    if (!engine.approveRunnerHandoff)
+      throw new ToolFailure("conflict", "Runner handoff is not available.");
+    const { issueId, sessionId, generation } = input.data;
+    await engine.approveRunnerHandoff(projectId, issueId, sessionId, generation);
+    return c.json({ state: "approved" }, 201);
+  });
+
   app.get("/api/projects/:projectId/role-budgets", (c) => {
     const project = engine.requireMember(c.req.param("projectId"), c.get("personId"));
     c.header("Cache-Control", "no-store");
