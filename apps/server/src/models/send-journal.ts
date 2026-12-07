@@ -194,7 +194,10 @@ export function readWorkerSendJournal(
             };
           if (part.type !== "tool-call" || part.providerExecuted) throw refused();
           // Check the source tokens too: JSON.parse would drop duplicate keys.
-          if (workerResultJsonNeedsRedaction(part.input, redact)) throw refused();
+          if (workerResultJsonNeedsRedaction(part.input, redact)) {
+            resultRedacted = true;
+            throw refused();
+          }
           return {
             type: part.type,
             toolCallId: part.toolCallId,

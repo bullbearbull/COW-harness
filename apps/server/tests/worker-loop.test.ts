@@ -1516,6 +1516,10 @@ describe("BuiltinWorkers", () => {
       }
       await f.until("complete");
       expect(JSON.stringify(prompts).split("allowed queued directive")).toHaveLength(2);
+      const outcomes = instructionRows(f);
+      expectInstructionIds(outcomes, 1);
+      expect(outcomes[0]).toMatchObject({ disposition: "processed" });
+      expect(outcomes[0]?.attemptId).toBeUndefined();
       expect(JSON.stringify(prompts)).not.toContain("blocked queued directive");
       expect(
         f.matching("model.turn").findLast(({ actor }) => actor.kind === "worker")?.payload
@@ -1581,6 +1585,19 @@ describe("BuiltinWorkers", () => {
     const stored = f.engine.board.listActivities(f.row.id).filter(({ type }) => type === "prompt");
     expect(stored).toMatchObject([{ type: "prompt", body: f.request.directive }]);
     expect(prompts[0]?.match(/Inspect this implementation\./g)).toHaveLength(1);
+    expect(instructionRows(f)).toEqual([]);
+  });
+
+  it("discards pre-start canceled prompts without runtime outcome rows", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, { role: "explore" });
+    await f.workers.prompt(f.row.id, "Check the canceled fixture.");
+    expect(f.activities()).toContainEqual(expect.objectContaining({ type: "prompt" }));
+    await f.workers.cancel(f.row.id, "Cancel before start.");
+    await f.start();
+    expect(f.engine.board.getSession(f.row.id)?.state).toBe("canceled");
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(instructionRows(f)).toEqual([]);
   });
 
   it("has waiting prompts queued before listeners start the worker", async () => {
@@ -3017,6 +3034,39 @@ describe("read Worker send journal", () => {
     expect(f.workspace.calls).toHaveLength(1);
   });
 
+  it("records not_sent for steering admitted during a retry after the snapshot", async () => {
+    const gateRetry = gate();
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    await f.workers.prompt(f.row.id, "First queued fixture task.", { fingerprint: "a".repeat(64) });
+    const list = f.engine.log.list.bind(f.engine.log);
+    let failed = false;
+    vi.spyOn(f.engine.log, "list").mockImplementation((query) => {
+      if (
+        !failed &&
+        query?.issueId === f.issue.id &&
+        query.types?.includes("session.failure_clear")
+      ) {
+        failed = true;
+        gateRetry.open();
+        throw new Error("Synthetic transient gate lookup failure.");
+      }
+      return list(query);
+    });
+    vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementationOnce(() => {
+      throw new Error("Synthetic intent persistence failure.");
+    });
+    await f.start();
+    await gateRetry.waiting;
+    await f.workers.prompt(f.row.id, "Arrived during the gate retry.");
+    await f.until("error");
+    expect(model.doGenerateCalls).toEqual([]);
+    const outcomes = instructionRows(f);
+    expectInstructionIds(outcomes, 2);
+    expect(outcomes.map(({ disposition }) => disposition)).toEqual(["not_sent", "not_sent"]);
+    expect(f.matching(WORKER_FAILED)).toMatchObject([{ payload: { journalUnsent: 2 } }]);
+  });
+
   it.each([false, true])("leaves unsupported adapters unchanged with flag=%s", async (enabled) => {
     const model = scriptedModel([{ text: DONE }]).model;
     const f = fixture(model, {
@@ -3142,6 +3192,37 @@ describe("read Worker send journal", () => {
     expect(outcomes.map(({ disposition }) => disposition)).toEqual(["not_sent", "not_sent"]);
     expect(f.matching(WORKER_FAILED)).toMatchObject([{ payload: { journalUnsent: 2 } }]);
   });
+
+  it.each([true, false])(
+    "distinguishes masked tool arguments from storage failure (%s)",
+    async (redacted) => {
+      const fixtureSecret = "synthetic masking sentinel";
+      const model = scriptedModel([
+        {
+          calls: [{ name: "read_file", input: { path: redacted ? fixtureSecret : "sample.txt" } }],
+        },
+      ]).model;
+      const f = fixture(model, {
+        ...reader,
+        spec: { ...reader.spec, tools: ["read_file"] },
+        maskCredential: exactCredentialMask(fixtureSecret),
+      });
+      if (!redacted) {
+        vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(() => {
+          throw new Error("Synthetic result storage failure.");
+        });
+      }
+      await f.workers.prompt(f.row.id, "Check the fixture.");
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toEqual([]);
+      const outcomes = instructionRows(f);
+      expectInstructionIds(outcomes, redacted ? 1 : 0);
+      if (redacted) expect(outcomes[0]).toMatchObject({ disposition: "submitted_result_blocked" });
+      expect(JSON.stringify(rows(f))).not.toContain(fixtureSecret);
+    },
+  );
 
   it("does not infer redaction when journaling a safe result fails", async () => {
     const f = fixture(scriptedModel([{ text: DONE }]).model, reader);

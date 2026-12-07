@@ -256,6 +256,7 @@ export class BuiltinWorkers implements WorkerGateway {
       writes: row.writes,
       startedAt: this.#deps.clock.now(),
       history: [],
+      // The dispatch directive is initial context, not a separately admitted steering prompt.
       prompts: this.#waitingPrompts.get(row.id) ?? [],
       submittedInstructions: new Map(),
       acceptedInstructions: new Set(),
@@ -393,6 +394,7 @@ export class BuiltinWorkers implements WorkerGateway {
           this.#deps.legacyWriteWorkspaceAbsent,
         ))
       ) {
+        // Pre-start cancellation drops the buffer outside the runtime outcome ledger.
         this.#waitingPrompts.delete(row.id);
         return;
       }
@@ -969,6 +971,8 @@ export class BuiltinWorkers implements WorkerGateway {
                   }
                   return true;
                 }
+                // Gate refusals are outside the outcome ledger: the directive never
+                // enters the request batch, and the refusal has its own audit path.
                 if (entry.attemptId !== undefined) {
                   // Persist mechanically scoped delegate retry evidence
                   // independently of the optional denial audit and UI note.
@@ -1077,10 +1081,11 @@ export class BuiltinWorkers implements WorkerGateway {
             session.submittedInstructions.delete(instruction.id);
             session.unsentInstructions.push(instruction);
           }
-          throw new ReadWorkerJournalUnsent(
-            unsent.length +
-              session.prompts.filter((entry) => entry !== session.repairPrompt).length,
-          );
+          const queued = session.prompts.filter((entry) => entry !== session.repairPrompt);
+          for (const { instruction } of queued) {
+            if (instruction) session.unsentInstructions.push(instruction);
+          }
+          throw new ReadWorkerJournalUnsent(unsent.length + queued.length);
         }
         if (
           error instanceof ReadWorkerJournalResultRejected &&
