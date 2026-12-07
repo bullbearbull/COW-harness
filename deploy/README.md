@@ -381,6 +381,19 @@ backup and server image together. Do not remove the hold marker, alter the
 finish row, or manually release the branch to make it readable by the old
 image; these records prevent unverified publication.
 
+Before a code-only rollback that retains the database, stop the upgraded server
+and wait for it to exit. Run this check from the upgraded checkout with Node.js 24
+or newer against the actual stopped SQLite database:
+
+```sh
+node scripts/check-server-redaction-rollback.mjs /path/to/stopped/cow.db
+```
+
+A pending redaction hold or an unreadable check blocks rollback. Reconcile it
+using the upgraded server and repeat the stopped check, or use the matching
+pre-upgrade database and image. A successful check does not replace the other
+rollback checks below.
+
 After rolling back, reload any browser tabs that were already open before
 retrying a write. Before reloading, copy any unsent text you want to keep,
 such as a new issue's title and description or an unsaved message or edit,

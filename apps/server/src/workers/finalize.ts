@@ -33,7 +33,12 @@ import {
   RepositoryIdentityMismatch,
   type TerminalOutcome,
 } from "./finalization-ports.js";
-import { REDACTED_RESULT_NOTICE, REDACTED_RESULT_REASON } from "./result-protection.js";
+import {
+  PRESERVATION_BLOCKED_NOTICE,
+  REDACTED_RESULT_NOTICE,
+  REDACTED_RESULT_REASON,
+  UNKNOWN_RESULT_HOLD_NOTICE,
+} from "./result-protection.js";
 import { isPreparationOwner } from "./workspace.js";
 
 export interface FinalizerOptions {
@@ -256,7 +261,36 @@ export class WorkerFinalizer {
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
-    if (Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined) return;
+    const redacted =
+      finish?.retainOnly === true && finish.proposal?.holdReason === REDACTED_RESULT_REASON;
+    const preservationBlocked =
+      Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined;
+    const unknownHold =
+      finish === null &&
+      started !== undefined &&
+      prepare?.phase === "session.prepared" &&
+      prepare.actor.kind === "worker" &&
+      prepare.actor.id === session.workerId &&
+      prepare.trust === "relay" &&
+      prepare.issueId === session.issueId &&
+      session.state !== "canceled" &&
+      session.state !== "complete" &&
+      session.state !== "error";
+    const notice = redacted
+      ? REDACTED_RESULT_NOTICE
+      : preservationBlocked
+        ? PRESERVATION_BLOCKED_NOTICE
+        : unknownHold
+          ? UNKNOWN_RESULT_HOLD_NOTICE
+          : undefined;
+    signal.throwIfAborted();
+    const noticeEvidence =
+      notice !== undefined
+        ? log.transaction(() => this.#recordRecoveryNotice(session.id, notice))
+        : finish?.retainOnly === true && finish.outcome === "error"
+          ? this.#recordRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false)
+          : undefined;
+    if (preservationBlocked) return;
     let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
       const { workspace } = this.#deps;
@@ -348,8 +382,6 @@ export class WorkerFinalizer {
         return;
       }
     }
-    const redacted =
-      finish?.retainOnly === true && finish.proposal?.holdReason === REDACTED_RESULT_REASON;
     const outcome =
       finish?.outcome ??
       (prepare?.phase === "session.prepare_discarded" && prepare.outcome === "canceled"
@@ -379,7 +411,6 @@ export class WorkerFinalizer {
           ]);
         }
         const current = board.getSession(session.id);
-        if (redacted) this.#recordTerminalRedactionNotice(session.id);
         if (
           current !== undefined &&
           current.state !== "canceled" &&
@@ -425,18 +456,24 @@ export class WorkerFinalizer {
                 }),
           });
           const stored =
-            activity.type === "error"
+            activity.type === "error" && noticeEvidence === undefined
               ? board.addActivity(activity, this.#meta(target), "flat")
               : activity;
           const evidence =
             activity.type === "error"
-              ? log.list({ sessionId: session.id, types: ["activity.created"], latest: 1 })[0]?.line
+              ? (noticeEvidence ??
+                log.list({ sessionId: session.id, types: ["activity.created"], latest: 1 })[0]
+                  ?.line)
               : log.append({
                   ...this.#meta(target),
                   type: "activity.created",
                   payload: { ...activity },
                 });
-          if (evidence?.payload.id !== stored.id) {
+          if (
+            evidence === undefined ||
+            ((activity.type !== "error" || noticeEvidence === undefined) &&
+              evidence.payload.id !== stored.id)
+          ) {
             throw new Error("The recovered Worker activity has no matching audit event.");
           }
           board.setSessionState(session.id, state, this.#meta(target));
@@ -461,7 +498,6 @@ export class WorkerFinalizer {
     } catch (error) {
       signal.throwIfAborted();
       log.transaction(() => {
-        if (redacted) this.#recordTerminalRedactionNotice(session.id);
         this.#eventForSession(session, "session.finalize_failed", {
           error:
             error instanceof ToolFailure
@@ -472,10 +508,10 @@ export class WorkerFinalizer {
     }
   }
 
-  #recordTerminalRedactionNotice(sessionId: string): void {
+  #recordRecoveryNotice(sessionId: string, notice: string, create = true) {
     const { board, log, systemActorId } = this.#deps;
     const row = board.getSession(sessionId);
-    if (row?.state !== "canceled" && row?.state !== "error") return;
+    if (row === undefined) return;
     const issue = board.getIssue(row.issueId);
     if (issue === undefined) return;
     // Include existing log-only notices from earlier server versions when
@@ -489,29 +525,34 @@ export class WorkerFinalizer {
         ...(afterSeq === undefined ? {} : { afterSeq }),
         limit: 100,
       });
-      if (
-        page.some(
-          ({ line }) =>
-            line.payload.type === "error" &&
-            typeof line.payload.body === "string" &&
-            line.payload.body.startsWith(REDACTED_RESULT_NOTICE),
-        )
-      )
-        return;
+      const existing = page.find(
+        ({ line }) =>
+          (line.actor.kind === "worker" || line.actor.kind === "system") &&
+          line.trust === "relay" &&
+          line.payload.type === "error" &&
+          typeof line.payload.body === "string" &&
+          line.payload.body.startsWith(notice),
+      );
+      if (existing !== undefined) return existing.line;
       const last = page.at(-1);
       if (!last || page.length < 100) break;
       afterSeq = last.seq;
     }
-    board.addActivity(
-      {
-        sessionId,
-        authorId: systemActorId,
-        type: "error",
-        body: REDACTED_RESULT_NOTICE,
-      },
+    if (!create) return;
+    const activity = board.addActivity(
+      { sessionId, authorId: systemActorId, type: "error", body: notice },
       this.#meta({ issue, project: { id: issue.projectId } }),
       "flat",
     );
+    const evidence = log.list({
+      projectId: issue.projectId,
+      sessionId,
+      types: ["activity.created"],
+      latest: 1,
+    })[0]?.line;
+    if (evidence?.payload.id !== activity.id)
+      throw new Error("The recovered Worker activity has no matching audit event.");
+    return evidence;
   }
 
   async cleanupClosed(issueId: string, parent?: AbortSignal): Promise<void> {

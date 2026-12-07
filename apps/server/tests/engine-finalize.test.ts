@@ -35,8 +35,10 @@ import {
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
 import {
+  PRESERVATION_BLOCKED_NOTICE,
   REDACTED_HOLD_STORAGE_NOTICE,
   REDACTED_RESULT_NOTICE,
+  UNKNOWN_RESULT_HOLD_NOTICE,
 } from "../src/workers/result-protection.js";
 import { warnInterruptedCustomRunnerPreparation } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
@@ -752,6 +754,15 @@ describe("Worker finalization", () => {
           finalizedAt: expect.any(String),
         });
         expect(reopened.board.getFinish(f.session)?.retainOnly).toBe(blocked);
+        if (storageFailure === "persistent" && terminalFailure) {
+          const read = () =>
+            reopened.board
+              .pageActivities(f.session, { includeEphemeral: false, limit: 100 })
+              .rows.filter((activity) => activity.type === "error");
+          expect(read()).toEqual([expect.objectContaining({ body: UNKNOWN_RESULT_HOLD_NOTICE })]);
+          await recovery.recover();
+          expect(read()).toEqual([expect.objectContaining({ body: UNKNOWN_RESULT_HOLD_NOTICE })]);
+        }
         if (blocked && storageFailure !== "persistent") {
           const notices = () =>
             reopened.log
@@ -777,14 +788,46 @@ describe("Worker finalization", () => {
     },
   );
 
-  it.each(["canceled", "error"] as const)(
-    "persists exactly one redaction notice for terminal state %s when recovery cleanup fails",
+  it("reports a preserved interruption with no durable reason without claiming redaction", async () => {
+    const f = await fixture();
+    const session = f.engine.board.getSession(f.session);
+    if (session === undefined) throw new Error("Missing test session.");
+    f.engine.board.setSessionState(f.session, "active", {
+      ...boardMeta(f),
+      projectId: f.projectId,
+    });
+    for (const type of ["session.started", "session.prepared"] as const) {
+      f.engine.log.append({
+        actor: { kind: "worker", id: session.workerId },
+        trust: "relay",
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        type,
+        payload: { sessionId: f.session, issueId: f.issueId },
+      });
+    }
+    expect(f.engine.board.getFinish(f.session)).toBeUndefined();
+    await f.finalizer.recover();
+    await f.finalizer.recover();
+    expect(f.git.pushes).toEqual([]);
+    expect(f.engine.board.getFinish(f.session)?.retainOnly).toBe(true);
+    const errors = f.engine.board
+      .pageActivities(f.session, {
+        includeEphemeral: false,
+        limit: 100,
+      })
+      .rows.filter((activity) => activity.type === "error");
+    expect(errors).toEqual([expect.objectContaining({ body: UNKNOWN_RESULT_HOLD_NOTICE })]);
+  });
+
+  it.each(["canceled", "error", "active"] as const)(
+    "persists exactly one redaction notice for state %s when recovery cleanup fails",
     async (state) => {
       const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-notice-"));
       scratch.push(dir);
       const databasePath = path.join(dir, "notice.sqlite");
       const f = await fixture(undefined, undefined, databasePath);
-      f.engine.board.beginFinish(f.session, state, [], true);
+      f.engine.board.beginFinish(f.session, state === "active" ? "error" : state, [], true);
       f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
       f.engine.board.setSessionState(f.session, state, { ...boardMeta(f), projectId: f.projectId });
       await f.engine.close();
@@ -3765,19 +3808,37 @@ describe("engine-owned Git", () => {
   });
 });
 
-it("blocks release and does not retry a durable full-seed preservation limit", async () => {
-  const f = await fixture();
-  const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
-  await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
-  expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
-    preservationBlockedHead: CLEAN,
-  });
-  expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
-  expect(f.workspace.head).toBe(CLEAN);
-  expect(f.git.pushes).toEqual([]);
-  await f.finalizer.recover();
-  await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
-  expect(bundle).toHaveBeenCalledOnce();
-  expect(f.workspace.operations).not.toContain("discard-preparation");
-  expect(f.engine.log.list({ types: ["session.preservation_blocked"] })).toHaveLength(1);
-});
+it.each([false, true])(
+  "blocks release and does not retry a durable full-seed preservation limit (redacted: %s)",
+  async (redacted) => {
+    const f = await fixture();
+    const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
+    await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
+    expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
+      preservationBlockedHead: CLEAN,
+    });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.workspace.head).toBe(CLEAN);
+    expect(f.git.pushes).toEqual([]);
+    if (redacted) {
+      f.engine.board.updateFinish(f.session, {
+        retainOnly: true,
+        proposal: { holdReason: "result_redacted" },
+      });
+    }
+    await f.finalizer.recover();
+    await f.finalizer.recover();
+    const body = redacted ? REDACTED_RESULT_NOTICE : PRESERVATION_BLOCKED_NOTICE;
+    const activities = f.engine.board.pageActivities(f.session, {
+      includeEphemeral: false,
+      limit: 100,
+    }).rows;
+    expect(
+      activities.filter((activity) => activity.type === "error" && activity.body === body),
+    ).toHaveLength(1);
+    await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(PreservationLimit);
+    expect(bundle).toHaveBeenCalledOnce();
+    expect(f.workspace.operations).not.toContain("discard-preparation");
+    expect(f.engine.log.list({ types: ["session.preservation_blocked"] })).toHaveLength(1);
+  },
+);
