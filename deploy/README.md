@@ -264,6 +264,15 @@ image recorded when that backup was taken. Do not downgrade the schema in place
 or point the old image at the upgraded database. Restoring the backup loses
 database writes made after it was taken.
 
+A schema-compatible database can still contain Worker publication-hold records
+that an older server cannot read. A pending redacted result can have a
+marker-only proposal in `worker_finish`; older recovery code may reject it
+and leave the associated branch locked. When rolling back to an image that
+does not support these records, restore the matching pre-upgrade database
+backup and server image together. Do not remove the hold marker, alter the
+finish row, or manually release the branch to make it readable by the old
+image; these records prevent unverified publication.
+
 After rolling back, reload any browser tabs that were already open before
 retrying a write. Before reloading, copy any unsent text you want to keep,
 such as a new issue's title and description or an unsaved message or edit,

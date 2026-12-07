@@ -338,28 +338,7 @@ export class WorkerFinalizer {
           ]);
         }
         const current = board.getSession(session.id);
-        if (
-          redacted &&
-          (current?.state === "canceled" || current?.state === "error") &&
-          !log
-            .list({ sessionId: session.id, types: ["activity.created"] })
-            .some(
-              ({ line }) =>
-                line.payload.type === "error" &&
-                typeof line.payload.body === "string" &&
-                line.payload.body.startsWith(REDACTED_RESULT_NOTICE),
-            )
-        ) {
-          const target = this.#target(session.id);
-          const activity = Activity.parse({
-            id: this.#deps.ids.next("acv"),
-            sessionId: session.id,
-            authorId: this.#deps.systemActorId,
-            type: "error",
-            body: REDACTED_RESULT_NOTICE,
-          });
-          log.append({ ...this.#meta(target), type: "activity.created", payload: { ...activity } });
-        }
+        if (redacted) this.#recordTerminalRedactionNotice(session.id);
         if (
           current !== undefined &&
           current.state !== "canceled" &&
@@ -404,11 +383,21 @@ export class WorkerFinalizer {
                       : "Worker finalization recovered after an interrupted engine run.",
                 }),
           });
-          const evidence = log.append({
-            ...this.#meta(target),
-            type: "activity.created",
-            payload: { ...activity },
-          });
+          const stored =
+            activity.type === "error"
+              ? board.addActivity(activity, this.#meta(target), "flat")
+              : activity;
+          const evidence =
+            activity.type === "error"
+              ? log.list({ sessionId: session.id, types: ["activity.created"], latest: 1 })[0]?.line
+              : log.append({
+                  ...this.#meta(target),
+                  type: "activity.created",
+                  payload: { ...activity },
+                });
+          if (evidence?.payload.id !== stored.id) {
+            throw new Error("The recovered Worker activity has no matching audit event.");
+          }
           board.setSessionState(session.id, state, this.#meta(target));
           const type =
             state === "complete" ? WORKER_COMPLETED : state === "error" ? WORKER_FAILED : undefined;
@@ -430,13 +419,58 @@ export class WorkerFinalizer {
       });
     } catch (error) {
       signal.throwIfAborted();
-      this.#eventForSession(session, "session.finalize_failed", {
-        error:
-          error instanceof ToolFailure
-            ? redactSecrets(error.error.message).text
-            : "Worker finalization could not resume.",
+      log.transaction(() => {
+        if (redacted) this.#recordTerminalRedactionNotice(session.id);
+        this.#eventForSession(session, "session.finalize_failed", {
+          error:
+            error instanceof ToolFailure
+              ? redactSecrets(error.error.message).text
+              : "Worker finalization could not resume.",
+        });
       });
     }
+  }
+
+  #recordTerminalRedactionNotice(sessionId: string): void {
+    const { board, log, systemActorId } = this.#deps;
+    const row = board.getSession(sessionId);
+    if (row?.state !== "canceled" && row?.state !== "error") return;
+    const issue = board.getIssue(row.issueId);
+    if (issue === undefined) return;
+    // Include existing log-only notices from earlier server versions when
+    // deduplicating. Scan in small pages to account for long session histories.
+    let afterSeq: number | undefined;
+    for (;;) {
+      const page = log.list({
+        projectId: issue.projectId,
+        sessionId,
+        types: ["activity.created"],
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+        limit: 100,
+      });
+      if (
+        page.some(
+          ({ line }) =>
+            line.payload.type === "error" &&
+            typeof line.payload.body === "string" &&
+            line.payload.body.startsWith(REDACTED_RESULT_NOTICE),
+        )
+      )
+        return;
+      const last = page.at(-1);
+      if (!last || page.length < 100) break;
+      afterSeq = last.seq;
+    }
+    board.addActivity(
+      {
+        sessionId,
+        authorId: systemActorId,
+        type: "error",
+        body: REDACTED_RESULT_NOTICE,
+      },
+      this.#meta({ issue, project: { id: issue.projectId } }),
+      "flat",
+    );
   }
 
   async cleanupClosed(issueId: string, parent?: AbortSignal): Promise<void> {
@@ -1341,7 +1375,7 @@ export class WorkerFinalizer {
     };
   }
 
-  #meta(target: Target) {
+  #meta(target: { issue: Pick<IssueRow, "threadId">; project: Pick<ProjectRow, "id"> }) {
     return {
       actor: { kind: "system" as const, id: this.#deps.systemActorId },
       trust: "relay" as const,

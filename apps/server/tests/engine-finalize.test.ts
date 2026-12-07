@@ -758,11 +758,91 @@ describe("Worker finalization", () => {
                   line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
               );
           expect(notices()).toHaveLength(1);
+          const activities = reopened.board.pageActivities(f.session, {
+            includeEphemeral: false,
+            limit: 100,
+          }).rows;
+          expect(activities.filter(({ id }) => id === notices()[0]?.line.payload.id)).toEqual([
+            expect.objectContaining({ type: "error", body: REDACTED_RESULT_NOTICE }),
+          ]);
           await recovery.recover();
           expect(notices()).toHaveLength(1);
         }
       } finally {
         await reopened.close();
+      }
+    },
+  );
+
+  it.each(["canceled", "error"] as const)(
+    "persists exactly one redaction notice for terminal state %s when recovery cleanup fails",
+    async (state) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-notice-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "notice.sqlite");
+      const f = await fixture(undefined, undefined, databasePath);
+      f.engine.board.beginFinish(f.session, state, [], true);
+      f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+      f.engine.board.setSessionState(f.session, state, { ...boardMeta(f), projectId: f.projectId });
+      await f.engine.close();
+
+      const quiet = scriptedModel([]).model;
+      const open = () =>
+        new Engine({
+          databasePath,
+          clock: f.clock,
+          repo: f.repo,
+          workers: new FakeWorkers(),
+          models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+          defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+        });
+      const reopened = open();
+      const stop = vi
+        .spyOn(f.workspace, "stopAll")
+        .mockRejectedValue(new Error("Fixture stop failure."));
+      try {
+        const recovery = new WorkerFinalizer({
+          board: reopened.board,
+          log: reopened.log,
+          ids: reopened.ids,
+          systemActorId: reopened.system.id,
+          repo: f.repo,
+          workspace: f.workspace,
+          git: f.git,
+        });
+        await recovery.recover();
+        await recovery.recover();
+        expect(stop).toHaveBeenCalledTimes(2);
+        expect(reopened.board.getSession(f.session)).toMatchObject({
+          state,
+          finalizedAt: null,
+        });
+        expect(f.git.pushes).toEqual([]);
+      } finally {
+        await reopened.close();
+      }
+      const again = open();
+      try {
+        const notices = again.log
+          .list({ sessionId: f.session, types: ["activity.created"] })
+          .filter(
+            ({ line }) =>
+              line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
+          );
+        expect(notices).toHaveLength(1);
+        expect(
+          again.board
+            .pageActivities(f.session, { includeEphemeral: false, limit: 100 })
+            .rows.filter((activity) => activity.type === "error"),
+        ).toEqual([
+          expect.objectContaining({
+            id: notices[0]?.line.payload.id,
+            type: "error",
+            body: REDACTED_RESULT_NOTICE,
+          }),
+        ]);
+      } finally {
+        await again.close();
       }
     },
   );
