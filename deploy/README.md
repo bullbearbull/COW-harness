@@ -341,12 +341,14 @@ the existing endpoint/credential pair to different storage. While recovering wor
 keep the original endpoint, credential, and workspace volume. Legacy preparations
 without this binding stay locked on a bare absence response; recovery can still
 reconcile positive evidence for the exact issue, session, and generation.
-If an old server stopped after sealing an absent preparation but before
-recording the response, the Runner's read-only status cannot distinguish an
-existing retirement from ordinary absence. Keep the reservation locked for
-operator-assisted release: verify the existing scoped retirement record and
-workspace and process state on the original Runner volume first. Do not
-create a seal as proof of a prior retirement or edit the database to unlock it.
+If an old server stopped after sealing a preparation but before recording the
+response, use the upgraded Runner on the original volume and keep its full
+credential configured. Recovery can verify an existing seal for the exact issue
+and session, including its generation when previously selected. It also checks
+that processes have stopped and the preparation marker is gone. A bare absence
+response, an unsupported Runner, or inconclusive evidence leaves the reservation
+locked. Do not create a seal as proof of a prior retirement or edit the database
+to unlock it.
 
 ## Roll back an upgrade
 

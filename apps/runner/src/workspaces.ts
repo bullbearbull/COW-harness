@@ -804,6 +804,19 @@ export class Workspaces {
     }
   }
 
+  /** Existing evidence only; an absent or another session's marker is not a seal. */
+  async retiredPreparationSeal(issueId: string, sessionId: string, generation?: string) {
+    const seal = await this.readPreparationSeal(issueId, sessionId);
+    if (seal === undefined || (generation !== undefined && seal.generation !== generation))
+      return undefined;
+    if (
+      (await this.readGeneration(issueId)) !== undefined ||
+      (await this.inspectInterruptedPreparation(issueId, sessionId)).state !== "absent"
+    )
+      return undefined;
+    return seal;
+  }
+
   async isPreparationSealed(issueId: string, sessionId: string, generation?: string) {
     if (generation !== undefined) validateGeneration(generation);
     const seal = await this.readPreparationSeal(issueId, sessionId);

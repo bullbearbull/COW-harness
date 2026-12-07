@@ -25,6 +25,7 @@ import {
   SEAL_INTERRUPTED_PREPARATION,
   type SessionGeneration,
   TERMINATION_STATUS,
+  VERIFY_PREPARATION_SEAL,
 } from "./generation.js";
 import { isLoopbackHost, privateRunnerHost } from "./network.js";
 import type { TerminationResult } from "./processes.js";
@@ -569,6 +570,18 @@ export class RunnerClient {
         ((body.state === "pending" && isGeneration(body.generation)) ||
           ((body.state === "absent" || body.state === "complete" || body.state === "unknown") &&
             body.generation === undefined)),
+    );
+  }
+
+  verifyPreparationSeal(scope: Omit<SessionGeneration, "generation"> & { generation?: string }) {
+    return this.request<{ state: "sealed" | "unknown" }>(
+      VERIFY_PREPARATION_SEAL,
+      "write",
+      scope,
+      (body) =>
+        record(body) &&
+        Object.keys(body).length === 1 &&
+        (body.state === "sealed" || body.state === "unknown"),
     );
   }
 

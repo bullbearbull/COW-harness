@@ -41,6 +41,7 @@ import {
   PREPARATION_STATUS,
   SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
+  VERIFY_PREPARATION_SEAL,
   validateGeneration,
 } from "./generation.js";
 import { gitCommit, gitDiff, gitLog, gitStatus } from "./git-tools.js";
@@ -104,6 +105,7 @@ const paths = new Set([
   PREPARATION_STATUS,
   SEAL_INTERRUPTED_PREPARATION,
   TERMINATION_STATUS,
+  VERIFY_PREPARATION_SEAL,
   "/v1/sessions/stop",
 ]);
 
@@ -555,6 +557,29 @@ export function createRunnerHandler({
               ),
             ),
           );
+        });
+      }
+      case VERIFY_PREPARATION_SEAL: {
+        const session = sessionId(data.sessionId);
+        const generation = optionalString(data.generation);
+        if (generation !== undefined) validateGeneration(generation);
+        return queue(issueId, async () => {
+          requireNotRemoving(issueId);
+          const busy = () => runningChildren.has(issueId) || pendingUploads.has(issueId);
+          if (busy()) return { state: "unknown" };
+          const seal = await workspaces.retiredPreparationSeal(issueId, session, generation);
+          if (seal === undefined) return { state: "unknown" };
+          const result = await tracker.terminationResult(
+            session,
+            work,
+            seal.generation ?? undefined,
+            false,
+          );
+          if (result.state !== "gone") return { state: "unknown" };
+          // The saved seal predates cleanup, so verify that marker removal is durable.
+          await workspaces.confirmPreparationRetirement(issueId, session);
+          requireNotRemoving(issueId);
+          return { state: busy() ? "unknown" : "sealed" };
         });
       }
       case INSPECT_INTERRUPTED_PREPARATION:

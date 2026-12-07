@@ -30,6 +30,7 @@ type Client = Pick<
   | "cancelPreparation"
   | "inspectInterruptedPreparation"
   | "sealInterruptedPreparation"
+  | "verifyPreparationSeal"
   | "preparationStatus"
   | "terminationStatus"
   | "discard"
@@ -418,13 +419,24 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     const identity = { issueId: issue.id, sessionId };
     const { client } = this.deps;
     let generation = recovery.generation;
-    if (generation === undefined) {
+    if (generation === undefined || recovery.requirePositiveEvidence) {
       const state = await checked(() => client.inspectInterruptedPreparation(identity));
       if (state.state === "pending") {
-        generation = state.generation;
-        recovery.recordGeneration(generation);
-      } else if (state.state !== "absent" || recovery.requirePositiveEvidence) {
+        if (generation !== undefined && generation !== state.generation) return false;
+        if (generation === undefined) {
+          generation = state.generation;
+          recovery.recordGeneration(generation);
+        }
+      } else if (state.state !== "absent") {
         return false;
+      } else if (recovery.requirePositiveEvidence) {
+        // Looking back at an absent legacy workspace cannot mint new evidence.
+        const scope = generation === undefined ? identity : { ...identity, generation };
+        try {
+          return (await checked(() => client.verifyPreparationSeal(scope))).state === "sealed";
+        } catch {
+          return false;
+        }
       }
     }
     // Reuse a previously selected exact generation without probing or
