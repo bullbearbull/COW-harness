@@ -494,6 +494,130 @@ describe("v27 replay foundation, no dispatch", () => {
     },
   );
 
+  it.each(["generation", "checkpoint"])(
+    "does not reserve a ticket behind the current %s",
+    async (kind) => {
+      const f = fixture();
+      const j = journal(f);
+      j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso());
+      f.boot("restart").recover();
+      const approve = f.db.prepare(
+        "UPDATE read_recovery_ticket SET choice = 'continue', chosen_by = ?, chosen_at = ?",
+      );
+      const actor = f.engine.board.getProject(f.projectId)?.ownerId;
+      approve.run(actor, f.clock.now());
+      if (kind === "generation") f.boot("new-restart").recover();
+      else
+        f.db
+          .prepare("UPDATE read_worker_owner SET checkpoint = 1 WHERE session_id = ?")
+          .run(j.key.sessionId);
+      const reserve = f.db.prepare(
+        "INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+      );
+      expect(() => reserve.run(f.projectId, j.key.sessionId, 2, 0, 1, j.key.requestKey, 1)).toThrow(
+        /wrong recovery boundary/,
+      );
+      expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+      if (kind === "generation") {
+        approve.run(actor, f.clock.now());
+        expect(
+          reserve.run(f.projectId, j.key.sessionId, 3, 0, 1, j.key.requestKey, 1).changes,
+        ).toBe(1);
+      }
+      await f.noDispatch();
+    },
+  );
+
+  it("rejects an unknown origin attempt if a sibling attempt already completed", async () => {
+    const f = fixture();
+    const j = journal(f);
+    j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso());
+    j.store.finishAttempt(j.key, 1, "unknown", null, f.clock.iso());
+    j.store.startJournalAttempt(j.key, j.binding, j.input, 2, f.clock.iso());
+    j.store.finishAttempt(j.key, 2, "completed", null, f.clock.iso(), { fixture: true });
+    f.boot("restart").recover();
+    f.db
+      .prepare("UPDATE read_recovery_ticket SET choice = 'continue', chosen_by = ?, chosen_at = ?")
+      .run(f.engine.board.getProject(f.projectId)?.ownerId, f.clock.now());
+    expect(() =>
+      f.db
+        .prepare("INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)")
+        .run(f.projectId, j.key.sessionId, 2, 0, 1, j.key.requestKey, 1),
+    ).toThrow(/wrong recovery boundary/);
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    await f.noDispatch();
+  });
+
+  it.each([
+    ["system with non-string content", [{ role: "system", content: [] }]],
+    ["null message", [null]],
+    ["unknown role", [{ role: "fake", content: [] }]],
+    ["non-array content", [{ role: "user", content: "fixture" }]],
+    ["null part", [{ role: "assistant", content: [null] }]],
+    ["bad text", [{ role: "assistant", content: [{ type: "text", text: 123 }] }]],
+    ["unsupported part", [{ role: "user", content: [{ type: "file" }] }]],
+    [
+      "bad call",
+      [{ role: "assistant", content: [{ type: "tool-call", toolName: "read_file", input: {} }] }],
+    ],
+    [
+      "bad result",
+      [
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call",
+              toolName: "read_file",
+              output: { type: "content", value: [] },
+            },
+          ],
+        },
+      ],
+    ],
+  ] as const)("rejects hash-valid but malformed replay input (%s)", (_description, prompt) => {
+    const f = fixture();
+    const j = journal(f);
+    j.store.startJournalAttempt(j.key, j.binding, { ...j.input, prompt }, 1, f.clock.iso());
+    expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "format" });
+  });
+
+  it("continues to accept a standard tool result in a normalized saved prompt", () => {
+    const f = fixture();
+    const j = journal(f);
+    const input = {
+      ...j.input,
+      prompt: [
+        ...j.input.prompt,
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "call",
+              toolName: "read_file",
+              input: { path: "fixture" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call",
+              toolName: "read_file",
+              output: { type: "json", value: { text: "fixture" } },
+            },
+          ],
+        },
+      ],
+    };
+    j.store.startJournalAttempt(j.key, j.binding, input, 1, f.clock.iso());
+    expect(j.store.verifyReplay(j.key, 1, j.config)).toEqual({ kind: "verified", input });
+  });
+
   it("fences reservations and atomically rejects duplicate or foreign model turns", async () => {
     const f = fixture();
     const j = journal(f);
@@ -528,6 +652,16 @@ describe("v27 replay foundation, no dispatch", () => {
       log.appendModelTurn({ ...turn, projectId: f.foreign }, undefined, false, attempt),
     ).toThrow(/invalid resume usage event/);
     const published = log.appendModelTurn(turn, undefined, false, attempt);
+    expect(() =>
+      f.db.prepare("UPDATE resume_attempt_usage SET event_seq = event_seq").run(),
+    ).toThrow(/immutable resume attempt usage/);
+    expect(
+      f.db
+        .prepare(`SELECT e.id FROM resume_attempt_usage u JOIN event e ON e.seq = u.event_seq`)
+        .pluck()
+        .all(),
+    ).toEqual([published.id]);
+
     log.transaction(() => {
       expect(() => log.appendModelTurn(turn, undefined, false, attempt)).toThrow(/UNIQUE/);
     });

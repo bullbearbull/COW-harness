@@ -4,7 +4,7 @@ import { asLanguageModelUsage } from "ai/internal";
 import type Database from "better-sqlite3";
 import type { Clock } from "../clock.js";
 import { ReadOwnershipLost } from "../db/read-ownership.js";
-import { type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
+import { isReadJournalPrompt, type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
 import { type CredentialMask, exactCredentialMask, redactText } from "../redaction.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
 
@@ -101,6 +101,7 @@ export function readWorkerSendJournal(
   let turnAttempt: ResumeAttemptKey | undefined;
   const middleware: LanguageModelMiddleware = {
     wrapGenerate: async ({ doGenerate, params, model }) => {
+      turnAttempt = undefined;
       assertOwner?.();
       const current = step;
       if (current.blocked) throw refused();
@@ -117,18 +118,7 @@ export function readWorkerSendJournal(
       }
       try {
         abortSignal?.throwIfAborted();
-        for (const message of input.prompt) {
-          if (message.role === "system") continue;
-          for (const part of message.content) {
-            if (
-              part.type !== "text" &&
-              part.type !== "reasoning" &&
-              part.type !== "tool-call" &&
-              (part.type !== "tool-result" || part.output.type === "content")
-            )
-              throw refused();
-          }
-        }
+        if (!isReadJournalPrompt(input.prompt)) throw refused();
         if (settingsFingerprint === null && assertOwner !== undefined) throw refused();
         const binding =
           settingsFingerprint == null || assertOwner === undefined

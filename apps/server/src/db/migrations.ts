@@ -699,10 +699,17 @@ CREATE TABLE IF NOT EXISTS read_recovery_send (
 CREATE TRIGGER IF NOT EXISTS read_recovery_send_exact BEFORE INSERT ON read_recovery_send
 WHEN NOT EXISTS (SELECT 1 FROM resume_model_boundary b JOIN read_recovery_ticket t
   ON t.project_id = b.project_id AND t.session_id = b.session_id AND t.checkpoint = b.checkpoint
+  JOIN read_worker_owner o ON o.project_id = t.project_id AND o.role_id = t.role_id
+    AND o.session_id = t.session_id AND o.boot_id = t.boot_id
+    AND o.generation = t.generation AND o.checkpoint = t.checkpoint
   WHERE t.project_id = NEW.project_id AND t.session_id = NEW.session_id
     AND t.generation = NEW.generation AND t.checkpoint = NEW.checkpoint AND t.choice = 'continue'
     AND b.owner_generation < t.generation AND b.generation = NEW.origin_generation
-    AND b.request_key = NEW.request_key AND b.attempt = NEW.origin_attempt)
+    AND b.request_key = NEW.request_key AND b.attempt = NEW.origin_attempt
+    AND NOT EXISTS (SELECT 1 FROM resume_model_attempt a
+      WHERE a.project_id = b.project_id AND a.session_id = b.session_id
+        AND a.generation = b.generation AND a.request_key = b.request_key
+        AND a.outcome = 'completed'))
 BEGIN SELECT RAISE(ABORT, 'wrong recovery boundary'); END;
 CREATE TRIGGER IF NOT EXISTS read_recovery_send_final BEFORE UPDATE ON read_recovery_send
 WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL OR NEW.project_id IS NOT OLD.project_id
@@ -729,6 +736,8 @@ WHEN NOT EXISTS (SELECT 1 FROM event e JOIN agent_session s ON s.id = NEW.sessio
     AND json_extract(e.payload, '$.refs.issueId') = s.issue_id
     AND json_extract(e.payload, '$.role') = s.role_id)
 BEGIN SELECT RAISE(ABORT, 'invalid resume usage event'); END;
+CREATE TRIGGER IF NOT EXISTS resume_attempt_usage_immutable BEFORE UPDATE ON resume_attempt_usage
+BEGIN SELECT RAISE(ABORT, 'immutable resume attempt usage'); END;
 `,
 ];
 

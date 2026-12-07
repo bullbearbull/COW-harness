@@ -2897,6 +2897,38 @@ describe("read Worker send journal", () => {
     expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_generation").all()).toEqual([]);
   });
 
+  it("does not link a rejected retry error turn to an earlier transport attempt", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new APICallError({
+          message: "synthetic retryable transport failure",
+          url: "https://example.invalid",
+          requestBodyValues: {},
+          isRetryable: true,
+        });
+      },
+    });
+    const f = fixture(model, { ...reader, firstActivityMs: 9_000 });
+    const reserve = ResumeStore.prototype.startJournalAttempt;
+    const starts = vi
+      .spyOn(ResumeStore.prototype, "startJournalAttempt")
+      .mockImplementation(function (this: ResumeStore, ...args) {
+        if (args[3] > 1) throw new Error("synthetic admission refusal");
+        return reserve.apply(this, args);
+      });
+    await f.start();
+    await vi.waitFor(() => expect(f.state()).toBe("error"), { timeout: 8_000 });
+    expect(starts.mock.calls.map((args) => args[3])).toEqual([1, 2]);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toMatchObject([{ attempt: 1, outcome: "unknown", usage_json: null }]);
+    expect(
+      f.matching("model.turn").filter(({ payload }) => payload.role === f.request.role),
+    ).toHaveLength(1);
+    expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_attempt_usage").all()).toEqual(
+      [],
+    );
+  }, 10_000);
+
   it("commits ordered tool slots and only completed usage across SDK retry", async () => {
     const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
     let calls = 0;

@@ -71,6 +71,35 @@ function ownData(value: unknown, key: string): unknown {
   return descriptor?.enumerable && "value" in descriptor ? descriptor.value : undefined;
 }
 
+/** Shared normalized SDK input boundary for admission and stored replay. */
+export function isReadJournalPrompt(prompt: unknown): boolean {
+  if (!Array.isArray(prompt)) return false;
+  return prompt.every((message: unknown) => {
+    const role = ownData(message, "role");
+    const content = ownData(message, "content");
+    if (role === "system") return typeof content === "string";
+    if ((role !== "user" && role !== "assistant" && role !== "tool") || !Array.isArray(content))
+      return false;
+    return content.every((part: unknown) => {
+      const type = ownData(part, "type");
+      if (type === "text" || type === "reasoning") return typeof ownData(part, "text") === "string";
+      if (type !== "tool-call" && type !== "tool-result") return false;
+      if (
+        typeof ownData(part, "toolCallId") !== "string" ||
+        typeof ownData(part, "toolName") !== "string"
+      )
+        return false;
+      if (type === "tool-call") return ownData(part, "input") !== undefined;
+      const output = ownData(part, "output");
+      const kind = ownData(output, "type");
+      const value = ownData(output, "value");
+      if (kind === "text" || kind === "error-text") return typeof value === "string";
+      if (kind === "json" || kind === "error-json") return value !== undefined;
+      return kind === "execution-denied";
+    });
+  });
+}
+
 function onlyField(value: unknown, key: string): unknown {
   const field = ownData(value, key);
   if (field === undefined || Reflect.ownKeys(value as object).length !== 1)
@@ -668,7 +697,7 @@ export class ResumeStore {
       if (
         typeof provider !== "string" ||
         typeof ownData(input, "model") !== "string" ||
-        !Array.isArray(ownData(input, "prompt"))
+        !isReadJournalPrompt(ownData(input, "prompt"))
       )
         return { kind: "format" };
       canonical = serialize(input, this.mask, "sdk-input", provider);
