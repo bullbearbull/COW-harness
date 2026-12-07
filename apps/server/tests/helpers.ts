@@ -343,7 +343,7 @@ export function linkMergeFixture(
     meta,
   );
   const { url } = fakePullStatus(repo, pr, {});
-  s.engine.board.linkPull(
+  return s.engine.board.linkPull(
     { issueId: issue.id, repo, pr, url, relation, state: "open", headSha },
     meta,
   );

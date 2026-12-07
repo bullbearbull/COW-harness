@@ -700,7 +700,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         if (action?.type === "pr.merge") {
           const links = board.listPullLinks(action.repo, action.pr).flatMap((link) => {
             const issue = board.getIssue(link.issueId);
-            return issue?.projectId === call.projectId ? [{ link, issue }] : [];
+            if (issue?.projectId !== call.projectId) return [];
+            // An earlier repository association is eligible only while its board link matches.
+            const liveLink = board.findIssueLink(link.issueId, link.url);
+            return liveLink?.kind === "pull_request" && liveLink.relation === link.relation
+              ? [{ link, issue }]
+              : [];
           });
           const closes = links.filter(({ link }) => link.relation === "closes");
           const ownerLinks = closes.length > 0 ? closes : links;
@@ -708,9 +713,18 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             ownerLinks.length === 0 ||
             ownerLinks.some(({ issue }) => issue.threadId !== thread.id)
           ) {
+            const remedy =
+              closes.length === 0 &&
+              links.some(
+                ({ link, issue }) =>
+                  link.relation === "contributes" && issue.threadId !== thread.id,
+              )
+                ? " The owning thread can add a closes link after branch provenance checks, or a person can remove the conflicting link and retry."
+                : "";
             throw new ToolFailure(
               "forbidden",
-              "The pull request must be linked to an issue in this thread and all ownership links in this project must belong to this thread.",
+              "The pull request must be linked to an issue in this thread and all ownership links in this project must belong to this thread." +
+                remedy,
             );
           }
         }
