@@ -108,6 +108,7 @@ export class WorkerFinalizer {
   readonly #deps: FinalizerOptions;
   readonly #inFlight = new Map<string, Promise<FinishResult>>();
   readonly #recovering = new Map<string, Promise<void>>();
+  readonly #missingNotices = new Map<string, Map<string, { id: string; notice: string }>>();
 
   constructor(deps: FinalizerOptions) {
     this.#deps = deps;
@@ -222,48 +223,70 @@ export class WorkerFinalizer {
   async issueReady(issueId: string): Promise<void> {
     const existing = this.#recovering.get(issueId);
     if (existing !== undefined) return existing;
-    this.#retryTerminalNotices(issueId);
+    const pending = this.#missingNotices.get(issueId);
+    if (!pending?.size) return;
     const { board } = this.#deps;
-    const pending = board.listSessions(issueId).flatMap((session) => {
-      if (
-        !session.writes ||
-        session.finalizedAt === null ||
-        !OPEN_SESSION_STATES.some((state) => state === session.state)
-      )
-        return [];
-      const finish = board.getFinish(session.id);
-      return finish !== undefined && resultHoldNotice(finish) !== undefined
-        ? [{ session, finish }]
-        : [];
-    });
-    if (pending.length === 0) return;
-    // Existing Worker actions can reconcile durable notices after cleanup
-    // without waiting for a restart, a scheduler, or another Runner operation.
     const task = Promise.resolve()
       .then(() =>
         withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (budget) => {
           const signal = this.#signal(budget) ?? budget;
-          for (const { session, finish } of pending)
-            await this.#recoverSession(session, finish, undefined, undefined, signal, true);
+          for (const [key, { id, notice }] of [...pending]) {
+            signal.throwIfAborted();
+            const session = board.getSession(id);
+            if (session?.issueId !== issueId) {
+              pending.delete(key);
+              continue;
+            }
+            const finish = board.getFinish(id);
+            const resultHold = resultHoldNotice(finish) === notice;
+            if (
+              !resultHold &&
+              (notice !== PRESERVATION_BLOCKED_NOTICE ||
+                Plan.safeParse(finish?.plan).data?.preservationBlockedHead === undefined)
+            ) {
+              this.#trackRecoveryNotice(session, notice, false);
+              continue;
+            }
+            if (
+              resultHold &&
+              finish !== undefined &&
+              session.finalizedAt !== null &&
+              OPEN_SESSION_STATES.some((state) => state === session.state)
+            ) {
+              // Complete the original deferred state/wake once, without redoing cleanup.
+              await this.#recoverSession(session, finish, undefined, undefined, signal, true);
+              const current = board.getSession(id);
+              if (current && OPEN_SESSION_STATES.some((state) => state === current.state))
+                this.#trackRecoveryNotice(session, notice, true);
+            } else {
+              // Pure advisory retries, including unfinalized preservation holds.
+              this.#tryRecoveryNotice(session, notice);
+            }
+          }
         }),
       )
       .catch((error: unknown) => this.#issueRecoveryFailure(issueId, error))
-      .finally(() => this.#recovering.delete(issueId));
+      .finally(() => {
+        if (pending.size === 0 && this.#missingNotices.get(issueId) === pending)
+          this.#missingNotices.delete(issueId);
+        this.#recovering.delete(issueId);
+      });
     this.#recovering.set(issueId, task);
     return task;
   }
 
-  #retryTerminalNotices(issueId?: string): void {
+  #retryTerminalNotices(): void {
     try {
-      const finishes = this.#deps.board.finalizedWorkerHolds(
-        [REDACTED_RESULT_REASON, UNKNOWN_RESULT_HOLD_REASON],
-        issueId,
-      );
+      const finishes = this.#deps.board.finalizedWorkerHolds([
+        REDACTED_RESULT_REASON,
+        UNKNOWN_RESULT_HOLD_REASON,
+      ]);
       for (const finish of finishes) {
         if (this.#deps.lifetime?.aborted) return;
         const notice = resultHoldNotice(finish);
         // Deduplicate against the durable audit record. Never reenter finalization.
-        if (notice !== undefined) this.#tryRecoveryNotice(finish.sessionId, notice);
+        const session = this.#deps.board.getSession(finish.sessionId);
+        if (notice !== undefined && session !== undefined) this.#tryRecoveryNotice(session, notice);
       }
     } catch {
       console.warn("Could not check finalized Worker recovery notices.");
@@ -343,14 +366,14 @@ export class WorkerFinalizer {
     signal.throwIfAborted();
     const readNotice = () =>
       notice !== undefined
-        ? this.#tryRecoveryNotice(session.id, notice)
+        ? this.#tryRecoveryNotice(session, notice)
         : finish?.retainOnly === true && finish.outcome === "error"
-          ? (this.#tryRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false) ?? undefined)
+          ? (this.#tryRecoveryNotice(session, UNKNOWN_RESULT_HOLD_NOTICE, false) ?? undefined)
           : undefined;
     let noticeEvidence = readNotice();
     if (preservationBlocked) {
       if (notice !== PRESERVATION_BLOCKED_NOTICE)
-        this.#tryRecoveryNotice(session.id, PRESERVATION_BLOCKED_NOTICE);
+        this.#tryRecoveryNotice(session, PRESERVATION_BLOCKED_NOTICE);
       return;
     }
     let confirmedAbsent = false;
@@ -581,7 +604,7 @@ export class WorkerFinalizer {
         Plan.safeParse(board.getFinish(session.id)?.plan).data?.preservationBlockedHead !==
         undefined
       ) {
-        this.#tryRecoveryNotice(session.id, PRESERVATION_BLOCKED_NOTICE);
+        this.#tryRecoveryNotice(session, PRESERVATION_BLOCKED_NOTICE);
         if (redacted && noticeEvidence === null) readNotice();
       }
       signal.throwIfAborted();
@@ -596,12 +619,28 @@ export class WorkerFinalizer {
     }
   }
 
-  #tryRecoveryNotice(sessionId: string, notice: string, create = true) {
+  #trackRecoveryNotice(session: SessionRow, notice: string, missing: boolean): void {
+    const key = `${session.id}:${notice}`;
+    const previous = this.#missingNotices.get(session.issueId);
+    if (missing) {
+      const pending = previous ?? new Map();
+      pending.set(key, { id: session.id, notice });
+      this.#missingNotices.set(session.issueId, pending);
+    } else if (previous) {
+      previous.delete(key);
+      if (previous.size === 0) this.#missingNotices.delete(session.issueId);
+    }
+  }
+
+  #tryRecoveryNotice(session: SessionRow, notice: string, create = true) {
     try {
-      return this.#deps.log.transaction(() =>
-        this.#recordRecoveryNotice(sessionId, notice, create),
+      const evidence = this.#deps.log.transaction(() =>
+        this.#recordRecoveryNotice(session.id, notice, create),
       );
+      if (create) this.#trackRecoveryNotice(session, notice, false);
+      return evidence;
     } catch {
+      if (create) this.#trackRecoveryNotice(session, notice, true);
       console.warn("Could not record a Worker recovery notice.");
       return null;
     }

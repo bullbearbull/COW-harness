@@ -1904,7 +1904,7 @@ export class Board extends BoardData {
       .all();
   }
 
-  finalizedWorkerHolds(reasons: string[], issueId?: string): FinishRow[] {
+  finalizedWorkerHolds(reasons: string[]): FinishRow[] {
     return this.#db
       .select({ finish: t.workerFinish })
       .from(t.workerFinish)
@@ -1916,7 +1916,6 @@ export class Board extends BoardData {
           inArray(t.agentSession.state, ["canceled", "error"]),
           eq(t.workerFinish.retainOnly, true),
           inArray(sql<string>`json_extract(${t.workerFinish.proposal}, '$.holdReason')`, reasons),
-          issueId === undefined ? undefined : eq(t.agentSession.issueId, issueId),
         ),
       )
       .all()

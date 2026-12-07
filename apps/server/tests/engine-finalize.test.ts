@@ -4229,8 +4229,17 @@ it.each([
   expect(notices()).toHaveLength(0);
   const operations = [...f.workspace.operations];
   const knownStops = stop.mock.calls.length;
+  const newFinalizer = new WorkerFinalizer({
+    board,
+    log,
+    ids: f.engine.ids,
+    systemActorId: f.engine.system.id,
+    repo: f.repo,
+    workspace: f.workspace,
+    git: f.git,
+  });
   const retry = () =>
-    via === "startup" ? f.finalizer.recover() : f.finalizer.issueReady(f.issueId);
+    via === "startup" ? newFinalizer.recover() : f.finalizer.issueReady(f.issueId);
   await retry();
   expect(notices()).toHaveLength(1);
   await retry();
@@ -4258,4 +4267,80 @@ it("does not add an advisory for a finalized legacy retain-only error", async ()
   await f.finalizer.issueReady(f.issueId);
   expect(write).not.toHaveBeenCalled();
   expect(f.workspace.operations).toEqual(operations);
+});
+
+it("does not read activity history for completed hold notices on Worker entry", async () => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const first = board.getSession(f.session);
+  if (!first) throw new Error("Missing fixture session");
+  const meta = { ...boardMeta(f), projectId: f.projectId };
+  const siblings = [first.id];
+  for (let i = 0; i < 2; i++) {
+    siblings.push(
+      board.createSession(
+        {
+          issueId: first.issueId,
+          workerId: first.workerId,
+          roleId: "worker",
+          model: "test-model",
+          effort: "medium",
+          trigger: "worker_call",
+          directiveCommentId: null,
+          writes: true,
+          state: "pending",
+          branch: BRANCH,
+        },
+        meta,
+      ).id,
+    );
+  }
+  for (const id of siblings) {
+    board.beginFinish(id, "canceled", [], true);
+    board.updateFinish(id, { proposal: { holdReason: "result_redacted" } });
+    board.setSessionState(id, "canceled", meta);
+    board.finalizeSession(id, meta, { headSha: null, filesChanged: [] });
+  }
+  await f.finalizer.recover();
+  const list = vi.spyOn(log, "list");
+  const write = vi.spyOn(board, "addActivity");
+  await f.finalizer.issueReady(f.issueId);
+  expect(
+    list.mock.calls.filter(([query]) => query?.types?.includes("activity.created")),
+  ).toHaveLength(0);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("retries a missing preservation notice on Worker entry without touching the branch", async () => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
+  await expect(f.finalizer.finalize(f.session, "error")).rejects.toBeInstanceOf(PreservationLimit);
+  const durable = board.getFinish(f.session);
+  expect(durable?.plan).toMatchObject({ preservationBlockedHead: CLEAN });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const write = vi.spyOn(board, "addActivity").mockImplementationOnce(() => {
+    throw new Error("Fixture advisory write failed.");
+  });
+  await f.finalizer.recover();
+  expect(write).toHaveBeenCalledTimes(1);
+  const operations = [...f.workspace.operations];
+  const before = board.getSession(f.session);
+  expect(before?.finalizedAt).toBeNull();
+  await f.finalizer.issueReady(f.issueId);
+  await f.finalizer.issueReady(f.issueId);
+  const notices = log
+    .list({ sessionId: f.session, types: ["activity.created"] })
+    .filter(
+      ({ line }) =>
+        line.payload.type === "error" && line.payload.body === PRESERVATION_BLOCKED_NOTICE,
+    );
+  expect(notices).toHaveLength(1);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(f.workspace.operations).toEqual(operations);
+  expect(board.getFinish(f.session)).toEqual(durable);
+  expect(board.getSession(f.session)).toEqual(before);
+  expect(bundle).toHaveBeenCalledOnce();
+  expect(log.list({ sessionId: f.session, types: ["session.worker_failed"] })).toHaveLength(0);
+  expect(f.git.pushes).toEqual([]);
 });
