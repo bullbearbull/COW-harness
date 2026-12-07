@@ -38,6 +38,7 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 | [08-model-adapters.md](08-model-adapters.md) | 모델 공급자 어댑터, 구독 플랜과 검증 범위 |
 | [09-environment.md](09-environment.md) | 운영 환경 변수와 런타임 설정 |
 | [10-session-resume.md](10-session-resume.md) | 재시작 후 세션 복원, 모델 결과 재조회, 자동 문맥 압축 |
+| [11-role-setup.md](11-role-setup.md) | Worker 시작 전 역할 준비, 격리·캐시·실패와 운영 한도 |
 
 ## 핵심 결정
 
