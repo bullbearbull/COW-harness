@@ -1337,6 +1337,20 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
+    const { board, log } = this.#deps;
+    if (session.writes && session.resultRedacted && log.isOpen) {
+      // Recovery must inherit this disposition even if the runner cannot
+      // confirm cleanup. Never persist a canceled terminal state without it.
+      log.transaction(() => {
+        const finish = board.beginFinish(
+          session.row.id,
+          outcome.kind,
+          session.request.unpushedRefs ?? [],
+          true,
+        );
+        if (!finish.retainOnly) board.updateFinish(session.row.id, { retainOnly: true });
+      });
+    }
     const abandoned = session.abandonedPreparation;
     const preparationNotStarted = !session.preparationStarted;
     let stopped = false;

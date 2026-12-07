@@ -606,6 +606,108 @@ describe("Worker finalization", () => {
     expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
   });
 
+  it.each([
+    { blocked: true, storageFailure: false },
+    { blocked: false, storageFailure: false },
+    { blocked: true, storageFailure: true },
+  ])(
+    "recovers interrupted Worker cancellation (result blocked: $blocked, storage failure: $storageFailure)",
+    async ({ blocked, storageFailure }) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-finalize-cancel-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "cancel.sqlite");
+      const summary = "Ordinary result policy fixture.";
+      const f = await fixture(undefined, JSON.stringify({ status: "done", summary }), databasePath);
+      const request = f.workers.started[0];
+      if (!request) throw new Error("Fixture start missing.");
+      if (blocked) {
+        vi.spyOn(f.engine.connector, "redactOutputText").mockImplementation((_name, text) =>
+          text.replace(summary, "[withheld]"),
+        );
+      }
+      if (storageFailure) {
+        vi.spyOn(f.engine.board, "beginFinish").mockImplementation(() => {
+          throw new Error("Fixture storage is unavailable.");
+        });
+      }
+      let beforeCleanup: ReturnType<Engine["board"]["getFinish"]>;
+      const stop = vi.spyOn(f.workspace, "stopAll").mockImplementationOnce(async () => {
+        beforeCleanup = f.engine.board.getFinish(f.session);
+        throw new Error("Fixture cleanup is unavailable.");
+      });
+      const worker = new BuiltinWorkers({
+        board: f.engine.board,
+        log: f.engine.log,
+        ids: f.engine.ids,
+        clock: f.engine.clock,
+        connector: f.engine.connector,
+        workspace: f.workspace,
+        finalizer: f.finalizer,
+      });
+      let cancel: Promise<unknown> | undefined;
+      const unlisten = f.engine.log.subscribe(({ line }) => {
+        if (line.type === "model.turn" && line.actor.kind === "worker") {
+          cancel ??= worker.cancel(f.session, "Fixture cancellation.").catch((error) => error);
+        }
+      });
+      try {
+        await worker.start(request);
+        await vi.waitFor(() => expect(cancel).toBeDefined());
+        const failure = await cancel;
+        if (storageFailure) {
+          expect(failure).toMatchObject({ message: "Fixture storage is unavailable." });
+          expect(stop).not.toHaveBeenCalled();
+          expect(f.engine.board.getFinish(f.session)).toBeUndefined();
+          expect(f.engine.board.getSession(f.session)?.state).toBe("pending");
+        } else {
+          expect(failure).toBeInstanceOf(ToolFailure);
+          expect(stop).toHaveBeenCalledOnce();
+          expect(f.engine.board.getSession(f.session)?.state).toBe("canceled");
+          if (blocked)
+            expect(beforeCleanup).toMatchObject({ outcome: "canceled", retainOnly: true });
+          else expect(beforeCleanup).toBeUndefined();
+        }
+        expect(f.git.pushes).toEqual([]);
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+      } finally {
+        unlisten();
+        if (storageFailure) stop.mockRestore();
+        await f.engine.close();
+      }
+      const quiet = scriptedModel([]).model;
+      const reopened = new Engine({
+        databasePath,
+        clock: f.clock,
+        repo: f.repo,
+        workers: new FakeWorkers(),
+        models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+      try {
+        const recovery = new WorkerFinalizer({
+          board: reopened.board,
+          log: reopened.log,
+          ids: reopened.ids,
+          systemActorId: reopened.system.id,
+          repo: f.repo,
+          workspace: f.workspace,
+          git: f.git,
+          attempts: 2,
+          retryDelayMs: 0,
+        });
+        await recovery.recover();
+        expect(f.git.pushes).toEqual(blocked ? [] : [CLEAN]);
+        expect(reopened.board.getSession(f.session)).toMatchObject({
+          state: storageFailure ? "error" : "canceled",
+          finalizedAt: expect.any(String),
+        });
+        expect(reopened.board.getFinish(f.session)?.retainOnly).toBe(blocked);
+      } finally {
+        await reopened.close();
+      }
+    },
+  );
+
   it("shows a typed publication refusal instead of reporting a completed push after an unknown outcome", async () => {
     const f = await fixture(
       undefined,
