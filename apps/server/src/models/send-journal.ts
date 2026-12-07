@@ -25,6 +25,19 @@ export class ReadWorkerJournalResultRejected extends Error {
 
 const rejected = { disposition: "completed_result_rejected" };
 
+function validatedUsage(raw: Parameters<typeof asLanguageModelUsage>[0]) {
+  const { inputTokens, outputTokens } = raw;
+  const { total, noCache, cacheRead, cacheWrite } = inputTokens;
+  const counts = [total, outputTokens.total, noCache, cacheRead, cacheWrite];
+  const valid = counts.every(
+    (n) => n === undefined || (Number.isSafeInteger(n) && n >= 0 && n <= 1e15),
+  );
+  const accounted = (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  return valid && (total === undefined || accounted <= total)
+    ? asLanguageModelUsage({ inputTokens, outputTokens })
+    : undefined;
+}
+
 export function readWorkerSendJournal(
   sqlite: Database.Database,
   clock: Clock,
@@ -90,17 +103,24 @@ export function readWorkerSendJournal(
           try {
             checkTime?.();
             abortSignal?.throwIfAborted();
-          } catch (error) {
+          } catch {
             current.blocked = true;
-            store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
-              disposition: "not_sent_deadline_or_abort",
-            });
-            throw error;
+            try {
+              store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
+                disposition: "not_sent_deadline_or_abort",
+              });
+            } catch {
+              // A storage failure cannot make a step safe to send.
+            }
+            throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
           }
           return doGenerate();
         })
         .catch((error: unknown) => {
-          if (current.blocked) throw refused();
+          if (current.blocked) {
+            if (error instanceof ReadWorkerJournalUnsent) throw error;
+            throw refused();
+          }
           try {
             if (!store.finishAttempt(current.key, attempt, "unknown", null, clock.iso()))
               throw refused();
@@ -112,7 +132,19 @@ export function readWorkerSendJournal(
           throw error;
         });
       current.blocked = true;
+      if (abortSignal?.aborted) {
+        try {
+          store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
+            disposition: "late_after_abort",
+          });
+        } catch {
+          // Leave the durable attempt fenced if the marker cannot be committed.
+        }
+        throw refused();
+      }
+      const usage = validatedUsage(response.usage);
       try {
+        if (usage === undefined) throw refused();
         const text = response.content
           .flatMap((part) => (part.type === "text" ? [part.text] : []))
           .join("");
@@ -158,17 +190,16 @@ export function readWorkerSendJournal(
           id && /^[A-Za-z0-9._:-]{1,128}$/.test(id) && redact(id) === id && !mask.ranges(id).length
             ? { providerId: id }
             : {};
-        const { inputTokens, outputTokens } = response.usage;
         if (
           !store.finishAttempt(
             current.key,
             attempt,
             "completed",
             {
-              inputTokens: inputTokens.total ?? null,
-              outputTokens: outputTokens.total ?? null,
-              cacheReadTokens: inputTokens.cacheRead ?? null,
-              cacheWriteTokens: inputTokens.cacheWrite ?? null,
+              inputTokens: usage.inputTokens ?? null,
+              outputTokens: usage.outputTokens ?? null,
+              cacheReadTokens: usage.inputTokenDetails.cacheReadTokens ?? null,
+              cacheWriteTokens: usage.inputTokenDetails.cacheWriteTokens ?? null,
             },
             clock.iso(),
             { content, finishReason: response.finishReason.unified, ...providerId },
@@ -182,17 +213,6 @@ export function readWorkerSendJournal(
         } catch {
           // If even the marker cannot commit, do not unblock the started attempt.
         }
-        const { inputTokens, outputTokens } = response.usage;
-        const { total, noCache, cacheRead, cacheWrite } = inputTokens;
-        const counts = [total, outputTokens.total, noCache, cacheRead, cacheWrite];
-        const valid = counts.every(
-          (n) => n === undefined || (Number.isSafeInteger(n) && n >= 0 && n <= 1e15),
-        );
-        const accounted = (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
-        const usage =
-          valid && (total === undefined || accounted <= total)
-            ? asLanguageModelUsage({ inputTokens, outputTokens })
-            : undefined;
         throw new ReadWorkerJournalResultRejected(usage);
       }
       return response;

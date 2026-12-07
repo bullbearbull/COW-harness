@@ -2926,30 +2926,182 @@ describe("read Worker send journal", () => {
     expect(rows(f)).toEqual([]);
   });
 
-  it("does not send when the synchronous journal crosses the Worker deadline", async () => {
+  it.each(["intent refusal", "deadline after start"] as const)(
+    "records zero usage and the same unsent wake (%s)",
+    async (kind) => {
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, reader);
+      if (kind === "intent refusal") {
+        vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementationOnce(() => {
+          throw new Error("fixture write failed");
+        });
+      } else {
+        const original = ResumeStore.prototype.startAttempt;
+        vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+          this: ResumeStore,
+          ...args
+        ) {
+          const started = original.apply(this, args);
+          f.clock.advance(31 * 60_000);
+          return started;
+        });
+      }
+      await f.workers.prompt(f.row.id, "First queued fixture task.");
+      await f.workers.prompt(f.row.id, "Second queued fixture task.");
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(0);
+      expect(f.workspace.calls).toEqual([]);
+      expect(rows(f)).toMatchObject(
+        kind === "intent refusal"
+          ? []
+          : [
+              {
+                outcome: "failed",
+                usage_json: null,
+                result_json: '{"disposition":"not_sent_deadline_or_abort"}',
+              },
+            ],
+      );
+      expect(f.matching(WORKER_FAILED)).toMatchObject([
+        { payload: { reason: "worker_failed", journalUnsent: 2 } },
+      ]);
+      const turns = f.matching("model.turn").filter(({ payload }) => payload.role === "explore");
+      expect(turns).toMatchObject([
+        {
+          payload: {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0,
+          },
+        },
+      ]);
+      const spec = testRole("explore");
+      const budget = roleBudgetStatus(
+        f.engine.database.db,
+        f.project.id,
+        {
+          ...spec,
+          limits: {
+            ...spec.limits,
+            budget: { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 },
+          },
+        },
+        f.clock.now(),
+      );
+      expect(budget).toMatchObject({ used: 0, unknownCalls: 0, remaining: 100 });
+    },
+  );
+
+  it("classifies a caller abort after recordIntent as definitively unsent at the connector", async () => {
     const model = scriptedModel([{ text: DONE }]).model;
     const f = fixture(model, reader);
     const original = ResumeStore.prototype.startAttempt;
+    const controller = new AbortController();
     vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
       this: ResumeStore,
       ...args
     ) {
       const started = original.apply(this, args);
-      f.clock.advance(31 * 60_000);
+      controller.abort(new Error("Fixture canceled before transport."));
       return started;
     });
-    await f.start();
-    await f.until("error");
+    const record = vi.fn();
+    await expect(
+      f.engine.connector.run({
+        role: f.request.role,
+        model: f.request.model,
+        effort: null,
+        system: "",
+        prompt: "Fixture message.",
+        tools: {},
+        maxSteps: 1,
+        readWorkerSessionId: f.row.id,
+        signal: controller.signal,
+        record,
+      }),
+    ).rejects.toMatchObject({ unsentInstructions: 0 });
     expect(model.doGenerateCalls).toHaveLength(0);
-    expect(f.workspace.calls).toEqual([]);
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+      }),
+    );
     expect(rows(f)).toMatchObject([
-      {
-        outcome: "failed",
-        usage_json: null,
-        result_json: '{"disposition":"not_sent_deadline_or_abort"}',
-      },
+      { outcome: "failed", result_json: '{"disposition":"not_sent_deadline_or_abort"}' },
     ]);
-    expect(f.matching(WORKER_FAILED)).toHaveLength(1);
+  });
+
+  it.each([true, false])(
+    "checks usage before an otherwise successful result (%s)",
+    async (valid) => {
+      const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            usage: {
+              inputTokens: { total: 10, noCache: 4, cacheRead: valid ? 5 : 12, cacheWrite: 1 },
+              outputTokens: { total: 2, text: 2, reasoning: undefined },
+            },
+          };
+        },
+      });
+      const f = fixture(model, reader);
+      await f.start();
+      await f.until(valid ? "complete" : "error");
+      expect(model.doGenerateCalls).toHaveLength(valid ? 2 : 1);
+      expect(f.workspace.calls).toHaveLength(valid ? 1 : 0);
+      expect(rows(f)[0]).toMatchObject(
+        valid
+          ? { outcome: "completed" }
+          : {
+              outcome: "failed",
+              usage_json: null,
+              result_json: '{"disposition":"completed_result_rejected"}',
+            },
+      );
+      if (!valid) {
+        const turns = f.matching("model.turn").filter(({ payload }) => payload.role === "explore");
+        expect(turns).toHaveLength(1);
+        expect(turns[0]?.payload).not.toHaveProperty("inputTokens");
+      }
+    },
+  );
+
+  it("closes a late provider response after cancellation without storing its content or running tools", async () => {
+    const reached = gate();
+    const release = gate();
+    const scripted = scriptedModel([{ calls: mockTools }]).model;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (opts) => {
+        reached.open();
+        await release.waiting;
+        return scripted.doGenerate(opts);
+      },
+    });
+    const f = fixture(model, reader);
+    await f.start();
+    await reached.waiting;
+    try {
+      await f.workers.cancel(f.row.id, "Stop the fixture.");
+      await f.until("canceled");
+    } finally {
+      release.open();
+    }
+    await vi.waitFor(() =>
+      expect(rows(f)).toMatchObject([
+        { outcome: "failed", usage_json: null, result_json: '{"disposition":"late_after_abort"}' },
+      ]),
+    );
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.workspace.calls).toEqual([]);
+    expect(f.state()).toBe("canceled");
   });
 
   it.each(["anthropic", "minimax-anthropic"] as const)(

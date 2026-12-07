@@ -843,7 +843,17 @@ export class BuiltinWorkers implements WorkerGateway {
         tools,
         maxSteps: remaining,
         captureInput: true,
-        ...(row.writes ? {} : { readWorkerSessionId: row.id, checkWorkerTime: checkTime }),
+        ...(row.writes
+          ? {}
+          : {
+              readWorkerSessionId: row.id,
+              checkWorkerTime: () => {
+                // Let the journal classify a definitely unsent attempt before
+                // the generic abort race can replace it with an untyped timeout.
+                const deadline = session.deadline;
+                if (deadline && this.#deps.clock.now() >= deadline.at) throw deadline.failure;
+              },
+            }),
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;

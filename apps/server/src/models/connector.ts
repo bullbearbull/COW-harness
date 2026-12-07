@@ -376,9 +376,17 @@ export class ModelConnector {
           modelName: request.model,
           effort,
           ...failure,
-          ...(rejectedUsage === undefined
-            ? {}
-            : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
+          ...(cause instanceof ReadWorkerJournalUnsent
+            ? {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                costUsd: 0,
+              }
+            : rejectedUsage === undefined
+              ? {}
+              : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
         },
         omitSnapshot ? undefined : snapshot,
         !omitSnapshot && captureFailed,
