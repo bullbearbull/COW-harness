@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   Activity,
   AliasTable,
@@ -13,6 +16,7 @@ import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { openDatabase } from "../src/db/open.js";
 import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
@@ -111,6 +115,7 @@ interface FixtureOptions {
   unsupportedJournalAdapter?: boolean;
   providerEntry?: ModelEntry;
   readyDispatch?: boolean;
+  databasePath?: string;
 }
 
 const engines: Engine[] = [];
@@ -124,7 +129,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
   const clock = new ManualClock("2026-01-01T00:00:00Z");
   const modelName = "assigned-model";
   const engine = new Engine({
-    databasePath: ":memory:",
+    databasePath: options.databasePath ?? ":memory:",
     models: {
       quiet: { model: scriptedModel([]).model },
       [modelName]: {
@@ -3064,7 +3069,9 @@ describe("read Worker send journal", () => {
     const accepted = kind === "signed" || kind === "redacted reasoning";
     await f.until(accepted ? "complete" : "error");
     const snapshots = f.engine.database.sqlite
-      .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+      .prepare(
+        "SELECT input_json FROM resume_request_snapshot WHERE snapshot_id NOT LIKE 'read-reentry-v1:%' ORDER BY rowid",
+      )
       .all() as { input_json: string }[];
     expect(model.doGenerateCalls).toHaveLength(accepted ? 2 : 1);
     if (accepted) {
@@ -4059,6 +4066,124 @@ describe("read Worker send journal", () => {
     }[];
   }
 
+  it("binds remaining limits and exact tool lineage to each request across a DB reopen", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-reentry-"));
+    const databasePath = join(dir, "fixture.sqlite");
+    const model = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+    const f = fixture(model, { ...reader, databasePath });
+    try {
+      const invoke = model.doGenerate.bind(model);
+      vi.spyOn(model, "doGenerate").mockImplementation(async (params) => {
+        f.clock.advance(100);
+        return invoke(params);
+      });
+      f.workspace.run = () => {
+        f.clock.advance(400);
+        return { ok: true };
+      };
+      await f.start();
+      await f.until("complete");
+      const db = f.engine.database.sqlite;
+      const bindings = db
+        .prepare(`SELECT generation, request_key AS requestKey, attempt
+        FROM resume_model_boundary ORDER BY checkpoint`)
+        .all() as {
+        generation: number;
+        requestKey: string;
+        attempt: number;
+      }[];
+      expect(bindings).toHaveLength(2);
+      const keys = bindings.map((key) => ({
+        ...key,
+        projectId: f.project.id,
+        sessionId: f.row.id,
+      }));
+      const [first, second] = keys;
+      if (!first || !second) throw new Error("Missing boundaries.");
+      const mask = exactCredentialMask("");
+      const store = new ResumeStore(db, mask);
+      const one = store.readReentryEvidence(first);
+      const two = store.readReentryEvidence(second);
+      const tool = model.doGenerateCalls[0]?.tools?.[0];
+      if (tool?.type !== "function") throw new Error("Missing tool.");
+      const recorded = db
+        .prepare(`SELECT r.fingerprint, s.input_json AS json
+        FROM resume_model_request r JOIN resume_request_snapshot s USING (project_id,snapshot_id)
+        WHERE r.request_key=?`)
+        .get(first.requestKey) as { fingerprint: string; json: string };
+      expect(recorded.fingerprint).toBe(
+        createHash("sha256")
+          .update(JSON.stringify([recorded.json, "[]"]))
+          .digest("hex"),
+      );
+      const call = JSON.parse(rows(f)[0]?.result_json ?? "null").content[0];
+      expect(one).toMatchObject({
+        kind: "found",
+        checkpoint: 1,
+        outcome: "completed",
+        limits: { steps: 19, millis: 1_799_900 },
+        requestFingerprint: recorded.fingerprint,
+        calls: [
+          {
+            logicalId: [f.row.id, 1, 0],
+            providerCallId: call.toolCallId,
+            toolName: "read_file",
+            schemaHash: store.toolInputDigest(
+              "read_file",
+              JSON.parse(recorded.json).tools[0].inputSchema,
+            ),
+            argumentHash: store.toolInputDigest("read_file", mockTools[0]?.input),
+            resultRef: { ...first, roleId: "explore", generation: 1, slot: 0 },
+          },
+        ],
+      });
+      if (one.kind !== "found" || !one.calls?.[0]?.resultRef) throw new Error("Missing proof.");
+      expect(store.readToolReceipt(one.calls[0].resultRef, one.calls[0].argumentHash)).toEqual({
+        kind: "candidate",
+        result: { ok: true },
+      });
+      expect(two).toMatchObject({
+        kind: "found",
+        checkpoint: 2,
+        outcome: "completed",
+        limits: { steps: 18, millis: 1_799_400 },
+        calls: [],
+      });
+      expect(model.doGenerateCalls).toHaveLength(2);
+      expect(f.workspace.calls).toHaveLength(1);
+      db.prepare("UPDATE actor SET worker_spec=? WHERE id=?").run(
+        JSON.stringify(
+          testRole("explore", { limits: { maxRunMinutes: 1, maxSteps: 2, maxConcurrent: 1 } }),
+        ),
+        f.row.workerId,
+      );
+      await f.engine.close();
+      f.clock.advance(86_400_000);
+      const reopened = openDatabase(databasePath);
+      try {
+        const after = new ResumeStore(reopened.sqlite, mask);
+        expect(after.readReentryEvidence(first)).toEqual(one);
+        expect(after.readReentryEvidence(second)).toEqual(two);
+        expect(after.readReentryEvidence({ ...first, projectId: "other-project" })).toEqual({
+          kind: "no_evidence",
+        });
+        reopened.sqlite.exec(`DROP TRIGGER resume_snapshot_immutable;
+          UPDATE resume_request_snapshot SET input_json=json_set(input_json,'$[0][2]',99)
+          WHERE snapshot_id LIKE 'read-reentry-v1:%';`);
+        expect(after.readReentryEvidence(first)).toEqual({ kind: "no_evidence" });
+        reopened.sqlite.exec(
+          "DELETE FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-reentry-v1:%'",
+        );
+        expect(after.readReentryEvidence(second)).toEqual({ kind: "no_evidence" });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("records exact started and confirmed tool receipts without replay", async () => {
     const model = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
     const f = fixture(model, reader);
@@ -4591,7 +4716,9 @@ describe("read Worker send journal", () => {
         expect(wire).toHaveLength(2);
       }
       const saved = f.engine.database.sqlite
-        .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+        .prepare(
+          "SELECT input_json FROM resume_request_snapshot WHERE snapshot_id NOT LIKE 'read-reentry-v1:%' ORDER BY rowid",
+        )
         .all() as { input_json: string }[];
       expect(saved).toHaveLength(2);
       const db = f.engine.database.sqlite;
@@ -4615,6 +4742,13 @@ describe("read Worker send journal", () => {
             settingsFingerprint,
           }),
         ).toEqual({ kind: "verified", input });
+      }
+      if (recover) {
+        const boundary = bindings[1];
+        if (!boundary) throw new Error("Missing recovery boundary.");
+        expect(
+          store.readReentryEvidence({ ...boundary, projectId: f.project.id, sessionId: f.row.id }),
+        ).toMatchObject({ kind: "found", checkpoint: 2, outcome: "completed", calls: [] });
       }
       const providerOptions = { anthropic: { effort: "high", thinking: { type: "adaptive" } } };
       for (const [index, request] of wire.slice(0, 2).entries()) {

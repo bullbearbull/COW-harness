@@ -27,6 +27,16 @@ function timestamp(at: string): string {
 type Scope = { projectId: string; sessionId: string; generation: number };
 type Request = Scope & { requestKey: string };
 export type ResumeAttemptKey = Request & { attempt: number };
+const ReentryLimits = z.object({
+  steps: z.number().int().nonnegative(),
+  millis: z.number().int().nonnegative(),
+});
+export type ReentryLimits = z.infer<typeof ReentryLimits>;
+const reentryId = (key: ResumeAttemptKey) =>
+  `read-reentry-v1:${digest(JSON.stringify([...request(key), key.attempt]))}`;
+const reentryDigest = (key: ResumeAttemptKey, hash: string, payload: unknown) =>
+  digest(JSON.stringify([reentryId(key), hash, payload]));
+
 type Outcome = "completed" | "failed" | "unknown";
 type ToolReceipt = Request & { roleId: string; attempt: number; slot: number };
 const toolReceiptWhere = `project_id = ? AND session_id = ? AND generation = ?
@@ -440,6 +450,121 @@ export class ResumeStore {
     return { kind: "candidate", result: JSON.parse(row.json) as unknown } as const;
   }
 
+  #reentryBoundary(key: ResumeAttemptKey) {
+    return this.sqlite
+      .prepare(`SELECT b.role_id AS roleId, b.owner_generation AS ownerGeneration,
+      b.checkpoint, b.settings_fingerprint AS settingsFingerprint, r.fingerprint,
+      json_extract(s.input_json, '$.provider') AS provider, json_extract(s.input_json, '$.model') AS model
+      FROM resume_model_boundary b JOIN resume_model_request r USING (project_id, session_id, generation, request_key)
+      JOIN resume_request_snapshot s USING (project_id, snapshot_id)
+      WHERE b.project_id=? AND b.session_id=? AND b.generation=? AND b.request_key=? AND b.attempt=?`)
+      .get(...request(key), positive(key.attempt)) as
+      | {
+          roleId: string;
+          ownerGeneration: number;
+          checkpoint: number;
+          settingsFingerprint: string;
+          fingerprint: string;
+          provider: string;
+          model: string;
+        }
+      | undefined;
+  }
+
+  #saveReentry(key: ResumeAttemptKey, counters: ReentryLimits, at: string) {
+    const boundary = this.#reentryBoundary(key);
+    const limits = ReentryLimits.safeParse(counters);
+    if (!boundary || !limits.success) return;
+    const payload = [
+      boundary.ownerGeneration,
+      boundary.checkpoint,
+      limits.data.steps,
+      limits.data.millis,
+    ];
+    const json = JSON.stringify([payload, reentryDigest(key, boundary.fingerprint, payload)]);
+    this.sqlite
+      .prepare(`INSERT INTO resume_request_snapshot
+      (project_id, snapshot_id, input_json, verified_bytes, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(key.projectId, reentryId(key), json, Buffer.byteLength(json), at);
+  }
+
+  /** Private evidence, not authorization to replay a model call or tool. */
+  readReentryEvidence(key: ResumeAttemptKey) {
+    const none = { kind: "no_evidence" } as const;
+    try {
+      const boundary = this.#reentryBoundary(key);
+      if (!boundary) return none;
+      const row = this.sqlite
+        .prepare(`SELECT input_json AS json FROM resume_request_snapshot
+        WHERE project_id=? AND snapshot_id=? AND format_version=1
+        AND verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=512`)
+        .get(key.projectId, reentryId(key)) as { json: string } | undefined;
+      if (!row) return none;
+      const [payload, hash] = JSON.parse(row.json);
+      const [generation, checkpoint, steps, millis] = payload;
+      const limits = ReentryLimits.safeParse({ steps, millis });
+      if (
+        !limits.success ||
+        generation !== boundary.ownerGeneration ||
+        checkpoint !== boundary.checkpoint ||
+        hash !== reentryDigest(key, boundary.fingerprint, payload)
+      )
+        return none;
+      const replay = this.verifyReplay(key, key.attempt, boundary);
+      if (replay.kind !== "verified") return none;
+      const recovered = this.sqlite
+        .prepare(`SELECT origin_attempt+1 AS attempt FROM read_recovery_send
+        WHERE project_id=? AND session_id=? AND origin_generation=? AND request_key=?
+        AND origin_attempt=? AND outcome='completed'`)
+        .get(...request(key), key.attempt) as { attempt: number } | undefined;
+      const attempt = recovered?.attempt ?? key.attempt;
+      const model = this.readAttempt(key, attempt);
+      const calls = [];
+      if (model?.outcome === "completed") {
+        const slots = ownData(model.result, "content");
+        const tools = ownData(replay.input, "tools");
+        if (!Array.isArray(slots)) return none;
+        for (const part of slots) {
+          if (part.type !== "tool-call") continue;
+          const [tool, extra] = Array.isArray(tools)
+            ? tools.filter((t) => t.type === "function" && t.name === part.toolName)
+            : [];
+          if (!tool || extra || typeof part.toolCallId !== "string" || part.slot !== calls.length)
+            return none;
+          const logicalId = [key.sessionId, checkpoint, part.slot] as const;
+          const schemaHash = this.toolInputDigest(part.toolName, tool.inputSchema);
+          const argumentHash = this.toolInputDigest(part.toolName, part.input);
+          const receipt = { ...key, generation, roleId: boundary.roleId, attempt, slot: part.slot };
+          const outcome = this.readToolReceipt(receipt, argumentHash).kind;
+          if (outcome === "conflict") return none;
+          calls.push({
+            logicalId,
+            providerCallId: part.toolCallId,
+            toolName: part.toolName as string,
+            schemaHash,
+            argumentHash,
+            resultRef: outcome === "candidate" ? receipt : null,
+          });
+        }
+      }
+      // Charge only durations with both ends recorded by the same runtime, never wall-clock downtime.
+      const elapsed = (a: ReturnType<ResumeStore["readAttempt"]>) =>
+        a?.finishedAt ? Math.max(0, Date.parse(a.finishedAt) - Date.parse(a.startedAt)) : 0;
+      const spent = elapsed(model) + (recovered ? elapsed(this.readAttempt(key, key.attempt)) : 0);
+      if (!Number.isSafeInteger(spent)) return none;
+      return {
+        kind: "found",
+        limits: { steps, millis: Math.max(0, millis - spent) },
+        requestFingerprint: boundary.fingerprint,
+        checkpoint,
+        outcome: model?.outcome ?? null,
+        calls: model?.outcome === "completed" ? calls : null,
+      } as const;
+    } catch {
+      return none;
+    }
+  }
+
   startToolReceipt(key: ToolReceipt, inputDigest: string): boolean {
     if (!this.#runningToolOwner(key)) return false;
     return (
@@ -586,6 +711,7 @@ export class ResumeStore {
     input: unknown,
     attempt: number,
     at: string,
+    limits?: ReentryLimits,
   ): void {
     this.sqlite
       .transaction(() => {
@@ -616,6 +742,7 @@ export class ResumeStore {
               attempt,
               binding.settingsFingerprint,
             );
+          if (limits) this.#saveReentry({ ...key, attempt }, limits, at);
         }
       })
       .immediate();

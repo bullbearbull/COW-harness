@@ -4,7 +4,12 @@ import { asLanguageModelUsage } from "ai/internal";
 import type Database from "better-sqlite3";
 import type { Clock } from "../clock.js";
 import { ReadOwnershipLost } from "../db/read-ownership.js";
-import { isReadJournalPrompt, type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
+import {
+  isReadJournalPrompt,
+  type ReentryLimits,
+  type ResumeAttemptKey,
+  ResumeStore,
+} from "../db/resume-store.js";
 import { type CredentialMask, exactCredentialMask, redactText } from "../redaction.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
 
@@ -162,6 +167,7 @@ export function readWorkerSendJournal(
   observePreflight?: (notSent: Promise<boolean>) => void,
   assertOwner?: (settleAborted?: boolean) => void,
   settingsFingerprint?: string | null,
+  readLimits?: () => ReentryLimits | undefined,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -213,6 +219,7 @@ export function readWorkerSendJournal(
           { ...input, provider: model.provider, model: model.modelId },
           attempt,
           clock.iso(),
+          readLimits?.(),
         );
         if (binding) turnAttempt = { ...current.key, attempt };
       } catch {

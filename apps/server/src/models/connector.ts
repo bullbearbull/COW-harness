@@ -15,7 +15,7 @@ import {
 } from "ai";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import { type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
+import { type ReentryLimits, type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
 import {
   type CredentialMask,
   exactCredentialMask,
@@ -132,6 +132,7 @@ export interface ModelRun {
   /** ID from a server-owned read Worker session row, never from model input. */
   readWorkerSessionId?: string;
   checkWorkerTime?: () => void;
+  readWorkerLimits?: () => ReentryLimits | undefined;
   assertWorkerOwner?: (settleAborted?: boolean) => void;
   observeWorkerPreflight?: (notSent: Promise<boolean>) => void;
   bindWorkerToolReceipt?: (begin: BeginReadToolReceipt | undefined) => void;
@@ -393,6 +394,7 @@ export class ModelConnector {
               request.observeWorkerPreflight,
               request.assertWorkerOwner,
               journalRoute(entry, request.model, effort),
+              request.readWorkerLimits,
             )
           : undefined;
       takeTurnAttempt = journal?.takeTurnAttempt;
