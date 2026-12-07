@@ -45,6 +45,14 @@ export function fenceFinalizationWorkspace(
           preparationAbsent: (sessionId: string) =>
             run(() => workspace.preparationAbsent?.(sessionId) ?? Promise.resolve(false)),
         }),
+    ...(workspace.verifyHandoffSeal === undefined
+      ? {}
+      : {
+          verifyHandoffSeal: (sessionId: string, generation: string) =>
+            run(
+              () => workspace.verifyHandoffSeal?.(sessionId, generation) ?? Promise.resolve(false),
+            ),
+        }),
     ...(workspace.recoverInterruptedPreparation === undefined
       ? {}
       : {

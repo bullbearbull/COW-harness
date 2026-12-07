@@ -4,6 +4,7 @@ import { Activity } from "@cow-harness/protocol";
 import { z } from "zod";
 import { RepoHostError } from "../../../../packages/repo-host/src/errors.js";
 import type { RepositoryIdentity } from "../../../../packages/repo-host/src/types.js";
+import { isGeneration } from "../../../runner/src/generation.js";
 import { WORKER_COMPLETED, WORKER_FAILED, workerWakeReason } from "../agents/wakes.js";
 import type { Board, FinishRow, IssueRow, ProjectRow, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
@@ -129,6 +130,80 @@ export class WorkerFinalizer {
     ).finally(() => this.#inFlight.delete(sessionId));
     this.#inFlight.set(sessionId, started);
     return started;
+  }
+
+  #handoff(projectId: string, issueId: string, sessionId: string) {
+    const { board, log, workspace, systemActorId } = this.#deps;
+    const session = board.getSession(sessionId);
+    if (
+      !session?.writes ||
+      session.finalizedAt !== null ||
+      session.issueId !== issueId ||
+      board.getIssue(issueId)?.projectId !== projectId
+    )
+      return;
+    const scope = { projectId, issueId, sessionId };
+    const preparing = log
+      .list({
+        ...scope,
+        types: ["session.preparing", "session.prepared", "session.prepare_discarded"],
+        latest: 1,
+      })
+      .at(-1);
+    const selection =
+      preparing &&
+      log
+        .list({
+          ...scope,
+          types: ["session.prepare_retirement_selected"],
+          afterSeq: preparing.seq,
+          latest: 1,
+        })
+        .at(-1)?.line;
+    const generation = selection?.payload.generation;
+    const owner = workspace.preparationOwner?.();
+    const old = preparing?.line.payload.runnerOwnerFingerprint;
+    if (
+      preparing?.line.type !== "session.preparing" ||
+      preparing.line.actor.kind !== "worker" ||
+      preparing.line.actor.id !== session.workerId ||
+      preparing.line.trust !== "relay" ||
+      selection?.actor.kind !== "system" ||
+      selection.actor.id !== systemActorId ||
+      selection.trust !== "relay" ||
+      !isGeneration(generation) ||
+      !isPreparationOwner(old) ||
+      !isPreparationOwner(owner) ||
+      owner === old
+    )
+      return;
+    const scopeKey = `runner-token-handoff:${projectId}:${issueId}:${sessionId}:${preparing.seq}`;
+    const digest = log.workerMonitorDigest([scopeKey, generation, owner]);
+    // The one-use record is only discoverable by the currently configured credential.
+    if (digest) return { key: `${scopeKey}:${digest}`, digest, generation };
+  }
+
+  async approveRunnerHandoff(
+    projectId: string,
+    issueId: string,
+    sessionId: string,
+    generation: string,
+  ) {
+    const { board, log, workspace } = this.#deps;
+    const handoff = this.#handoff(projectId, issueId, sessionId);
+    const invalid = () =>
+      new ToolFailure("conflict", "The exact Runner handoff could not be approved.");
+    if (handoff?.generation !== generation || board.getExternal(handoff.key)) throw invalid();
+    if (!(await workspace.verifyHandoffSeal?.(sessionId, generation).catch(() => false)))
+      throw invalid();
+    log.transaction(() => {
+      if (
+        this.#handoff(projectId, issueId, sessionId)?.digest !== handoff.digest ||
+        !board.claimExternal(handoff.key, handoff.digest).fresh
+      )
+        throw invalid();
+      board.finishExternal(handoff.key, { phase: "approved" });
+    });
   }
 
   /** Resume durable finalization, never restart a model or a never-started queue entry. */
@@ -377,12 +452,18 @@ export class WorkerFinalizer {
       return;
     }
     let confirmedAbsent = false;
+    let handoffKey: string | undefined;
     if (prepare?.phase === "session.preparing") {
       const { workspace } = this.#deps;
       try {
         signal.throwIfAborted();
-        const bound = workspace.preparationOwner !== undefined;
         const recordedOwner = prepare.owner;
+        const issue = board.getIssue(session.issueId);
+        if (issue === undefined) throw new Error("Missing recovery issue.");
+        const changed =
+          recordedOwner !== undefined && recordedOwner !== workspace.preparationOwner?.();
+        const approved = changed ? this.#handoff(issue.projectId, issue.id, session.id) : undefined;
+        const receipt = approved && board.getExternal(approved.key);
         if (
           recordedOwner !== undefined &&
           (!isPreparationOwner(recordedOwner) ||
@@ -390,17 +471,27 @@ export class WorkerFinalizer {
             prepare.actor.id !== session.workerId ||
             prepare.trust !== "relay" ||
             prepare.issueId !== session.issueId ||
-            recordedOwner !== workspace.preparationOwner?.())
+            (changed &&
+              (receipt?.result?.phase !== "approved" || receipt.inputHash !== approved?.digest)))
         ) {
           this.#eventForSession(session, "session.finalize_failed", {
-            error: "Worker preparation remains locked: restore its original Runner configuration.",
+            error:
+              "Worker preparation remains locked. Use the original safe Runner configuration or a verified handoff. Never restore a compromised credential.",
           });
           return;
         }
-        const requirePositiveEvidence = bound && recordedOwner === undefined;
-        if (workspace.recoverInterruptedPreparation !== undefined) {
-          const issue = board.getIssue(session.issueId);
-          if (issue === undefined) throw new Error("Missing recovery issue.");
+        const requirePositiveEvidence =
+          workspace.preparationOwner !== undefined && recordedOwner === undefined;
+        if (approved) {
+          confirmedAbsent =
+            (await untilAborted(
+              workspace.verifyHandoffSeal?.(session.id, approved.generation) ??
+                Promise.resolve(false),
+              signal,
+            )) === true &&
+            this.#handoff(issue.projectId, issue.id, session.id)?.digest === approved.digest;
+          if (confirmedAbsent) handoffKey = approved.key;
+        } else if (workspace.recoverInterruptedPreparation !== undefined) {
           const query = {
             projectId: issue.projectId,
             sessionId: session.id,
@@ -487,7 +578,14 @@ export class WorkerFinalizer {
         });
       }
       if (confirmedAbsent) {
-        this.#eventForSession(session, "session.prepare_discarded", { outcome, recovered: true });
+        log.transaction(() => {
+          if (handoffKey !== undefined) {
+            if (board.getExternal(handoffKey)?.result?.phase !== "approved")
+              throw new Error("Runner handoff is not available.");
+            board.finishExternal(handoffKey, { phase: "consumed" });
+          }
+          this.#eventForSession(session, "session.prepare_discarded", { outcome, recovered: true });
+        });
       }
       const result = await this.finalize(session.id, outcome, {
         unpushedRefs: started?.refs ?? [],

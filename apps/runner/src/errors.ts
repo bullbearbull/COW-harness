@@ -20,6 +20,12 @@ export class RunnerError extends Error {
   }
 }
 
+export class RunnerRouteUnsupported extends RunnerError {
+  constructor() {
+    super("not_found", "The route does not exist.");
+  }
+}
+
 export function errorCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
   return typeof error.code === "string" ? error.code : undefined;
