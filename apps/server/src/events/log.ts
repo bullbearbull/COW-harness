@@ -116,13 +116,16 @@ export class EventLog {
    * Events appended inside are announced once the outer transaction commits,
    * and dropped if it rolls back.
    */
-  transaction<T>(fn: () => T): T {
-    if (this.#pending !== null) return fn();
+  transaction<T>(fn: () => T, mode: "deferred" | "immediate" = "deferred"): T {
+    if (this.#pending !== null) {
+      if (mode === "immediate") throw new Error("An immediate event transaction cannot be nested.");
+      return fn();
+    }
     const pending: StoredEvent[] = [];
     this.#pending = pending;
     let result: T;
     try {
-      result = this.#database.sqlite.transaction(() => {
+      const transaction = this.#database.sqlite.transaction(() => {
         const value = fn();
         // At this point associated rows (for example a newly opened thread)
         // exist, but neither the events nor work derived from them have committed.
@@ -130,7 +133,8 @@ export class EventLog {
           for (const prepare of this.#beforeCommit) prepare(stored);
         }
         return value;
-      })();
+      });
+      result = transaction[mode]();
     } finally {
       this.#pending = null;
     }

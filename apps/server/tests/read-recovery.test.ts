@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { RoleSpec } from "@cow-harness/protocol";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
@@ -9,6 +13,7 @@ import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import type { Engine } from "../src/engine.js";
 import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
+import { isBudgetHeld } from "../src/workers/budget-hold.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
 import { scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
@@ -27,10 +32,12 @@ function fixture(
     paused?: boolean;
     budget?: RoleSpec["limits"]["budget"];
     steps?: Parameters<typeof scriptedModel>[0];
+    databasePath?: string;
   } = {},
 ) {
   const model = scriptedModel(options.steps ?? []).model;
   const { engine, projectId, ownerId, clock, workers } = setup({
+    ...(options.databasePath === undefined ? {} : { databasePath: options.databasePath }),
     models: {
       coordinator: { model },
       orchestrator: { model },
@@ -105,6 +112,10 @@ function fixture(
     app.request(path(project), {
       headers: { Authorization: `Bearer ${token}` },
     });
+  const roleBalances = () =>
+    app.request(`/api/projects/${projectId}/role-budgets`, {
+      headers: { Authorization: `Bearer ${owner}` },
+    });
   const choose = (
     key: { sessionId: string; generation: number; checkpoint: number },
     choice: "continue" | "do_not_send",
@@ -126,6 +137,7 @@ function fixture(
     engine,
     db,
     get,
+    roleBalances,
     choose,
     read,
     projectId,
@@ -754,6 +766,7 @@ const roleBudget = { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 } as
 function replaySeed(
   f: ReturnType<typeof fixture>,
   kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
+  unsentDisposition = "not_sent_deadline_or_abort",
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -789,7 +802,7 @@ function replaySeed(
       kind === "unsent" ? "failed" : kind,
       null,
       f.clock.iso(),
-      kind === "unsent" ? { disposition: "not_sent_deadline_or_abort" } : undefined,
+      kind === "unsent" ? { disposition: unsentDisposition } : undefined,
     );
   return { ...j, input };
 }
@@ -943,7 +956,10 @@ describe("COW-263 approved read recovery", () => {
 
   it("allows a budgeted retry only when previously unsent and the role balance is proven", async () => {
     const f = fixture({ replay: true, budget: roleBudget });
-    const j = replaySeed(f, "unsent");
+    const j = replaySeed(f, "unsent", "not_sent_budget_stop");
+    expect(await (await f.roleBalances()).json()).toMatchObject({
+      budgets: [{ role: "explore", status: "ok", unknownCalls: 0 }],
+    });
     await stopBeforeReplay(f);
     expect((await f.choose(j.session.key, "continue")).status).toBe(200);
     await vi.waitFor(() =>
@@ -1002,14 +1018,19 @@ describe("COW-263 approved read recovery", () => {
             : state;
       await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
       if (state === "previous_cycle" || state === "old_unknown") f.clock.advance(2_000);
-      const calls = invoke.mock.calls.length;
-      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
-      if (
+      const blocked =
         state === "unknown" ||
         state === "pending" ||
         state === "previous_cycle" ||
-        state === "crossed_unknown"
-      ) {
+        state === "crossed_unknown";
+      expect(await (await f.roleBalances()).json()).toMatchObject({
+        budgets: [
+          { role: "explore", status: blocked ? "unknown" : "ok", unknownCalls: blocked ? 1 : 0 },
+        ],
+      });
+      const calls = invoke.mock.calls.length;
+      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+      if (blocked) {
         expect(await (await f.get()).json()).toMatchObject({
           batches: [
             {
@@ -1065,6 +1086,32 @@ describe("COW-263 approved read recovery", () => {
       await f.noDispatch();
     },
   );
+
+  it("counts every current-cycle unlinked attempt and still holds B1 Continue", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    replaySeed(f, "unknown");
+    replaySeed(f, "unknown");
+    const candidate = replaySeed(f, "unsent", "not_sent_budget_stop");
+    await stopBeforeReplay(f);
+    expect((await f.choose(candidate.session.key, "continue")).status).toBe(200);
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [
+        {
+          tickets: expect.arrayContaining([
+            expect.objectContaining({
+              sessionId: candidate.key.sessionId,
+              recovery: { state: "held", reason: "budget_unproven" },
+            }),
+          ]),
+        },
+      ],
+    });
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    expect(await (await f.roleBalances()).json()).toMatchObject({
+      budgets: [{ role: "explore", status: "unknown", remaining: null, unknownCalls: 2 }],
+    });
+    await f.noDispatch();
+  });
 
   it("allows the selected original that ended unknown in the previous budget cycle", async () => {
     const f = fixture({ replay: true, budget: roleBudget });
@@ -1367,4 +1414,133 @@ it("holds B1 Continue under a project stop without consuming its reservation", a
   expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
   expect(j.store.readAttempt(j.key, 2)).toBeUndefined();
   await f.noDispatch();
+});
+
+it.each(["stop", "lookup_failure"] as const)(
+  "audits a %s after replay preparation without consuming the next attempt",
+  async (kind) => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    const prep = f.engine.connector.prepareReadReplay.bind(f.engine.connector);
+    const realPrepare = f.db.prepare.bind(f.db);
+    let faultArmed = false;
+    let failures = 0;
+    const lookup = vi.spyOn(f.db, "prepare").mockImplementation((sql) => {
+      if (faultArmed && sql.includes('from "project_budget_stop"')) {
+        failures++;
+        throw new Error("fixture lookup failure");
+      }
+      return realPrepare(sql);
+    });
+    vi.spyOn(f.engine.connector, "prepareReadReplay").mockImplementationOnce((...params) => {
+      const ready = prep(...params);
+      expect(f.db.inTransaction).toBe(true);
+      if (kind === "stop") stopProjectBudget(f.engine, f.projectId);
+      else faultArmed = true;
+      return ready;
+    });
+    expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+    lookup.mockRestore();
+    expect(failures).toBe(kind === "lookup_failure" ? 1 : 0);
+    await f.noDispatch();
+    const expectHeld = async () =>
+      expect(await (await f.get()).json()).toMatchObject({
+        batches: [{ tickets: [{ recovery: { state: "held", reason: "budget_stop_requested" } }] }],
+      });
+    await expectHeld();
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    expect(j.store.readAttempt(j.key, 2)).toBeUndefined();
+    expect(f.db.prepare("SELECT * FROM resume_attempt_usage").all()).toEqual([]);
+    expect(f.db.prepare("SELECT actor_kind FROM event WHERE type = 'model.turn'").all()).toEqual(
+      kind === "stop" ? [{ actor_kind: "coordinator" }] : [],
+    );
+    expect(f.engine.log.list({ types: ["session.budget_send_held"] })).toMatchObject([
+      {
+        line: {
+          payload: {
+            recoverySessionId: j.key.sessionId,
+            generation: j.session.key.generation,
+            checkpoint: j.session.key.checkpoint,
+            disposition: "not_sent_budget_stop",
+            reason: kind === "stop" ? "budget_stop_requested" : "budget_stop_unconfirmed",
+          },
+        },
+      },
+    ]);
+    expect(isBudgetHeld(f.engine.log, f.projectId, j.key.sessionId, j.session.issue.id)).toBe(
+      false,
+    );
+    f.db.prepare("DELETE FROM project_budget_stop WHERE project_id = ?").run(f.projectId);
+    await expectHeld();
+    expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() => expect(j.store.readAttempt(j.key, 2)?.outcome).toBe("completed"));
+    expect(j.store.readAttempt(j.key, 3)).toBeUndefined();
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+    expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([
+      { attempt: 2 },
+    ]);
+  },
+);
+
+it("locks out another writer between the last budget check and the reservation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-b1-budget-"));
+  const databasePath = join(dir, "board.sqlite");
+  const f = fixture({ replay: true, databasePath });
+  const rival = new Database(databasePath, { timeout: 0 });
+  try {
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    const gate = f.engine.board.workerBudgetBlock.bind(f.engine.board);
+    const prepare = f.engine.connector.prepareReadReplay.bind(f.engine.connector);
+    const model = f.model.doGenerate.bind(f.model);
+    let checked = false;
+    let attemptedReservation = false;
+    let entered = false;
+    let prepared = false;
+    vi.spyOn(f.engine.board, "workerBudgetBlock").mockImplementation((project) => {
+      const result = gate(project);
+      if (prepared) {
+        expect(f.db.inTransaction).toBe(true);
+        expect(rival.prepare("SELECT COUNT(*) AS n FROM read_recovery_send").get()).toEqual({
+          n: 0,
+        });
+        expect(() => rival.exec("BEGIN IMMEDIATE")).toThrow(/database is locked/);
+        checked = true;
+      }
+      return result;
+    });
+    vi.spyOn(f.engine.connector, "prepareReadReplay").mockImplementationOnce((...args) => {
+      const replay = prepare(...args);
+      if (replay.kind !== "ready") return replay;
+      prepared = true;
+      const start = replay.store.startAttempt.bind(replay.store);
+      vi.spyOn(replay.store, "startAttempt").mockImplementation((...input) => {
+        expect(checked).toBe(true);
+        expect(f.db.inTransaction).toBe(true);
+        expect(() => rival.exec("BEGIN IMMEDIATE")).toThrow(/database is locked/);
+        attemptedReservation = true;
+        return start(...input);
+      });
+      return replay;
+    });
+    vi.spyOn(f.model, "doGenerate").mockImplementationOnce(async (input) => {
+      expect(attemptedReservation).toBe(true);
+      expect(f.db.inTransaction).toBe(false);
+      expect(rival.prepare("SELECT origin_attempt FROM read_recovery_send").get()).toEqual({
+        origin_attempt: 1,
+      });
+      stopProjectBudget(f.engine, f.projectId);
+      entered = true;
+      return model(input);
+    });
+    expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() => expect(j.store.readAttempt(j.key, 2)?.outcome).toBe("completed"));
+    expect(entered).toBe(true);
+    expect(gate(f.projectId)).toBe("budget_stop_requested");
+  } finally {
+    rival.close();
+    await f.engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

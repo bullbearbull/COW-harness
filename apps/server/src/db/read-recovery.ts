@@ -9,6 +9,7 @@ import {
 } from "../models/send-journal.js";
 import { roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
 import { workerToolNames } from "../workers/tools.js";
 import type { ResumeAttemptKey } from "./resume-store.js";
@@ -73,12 +74,33 @@ export function recordReadRecovery(
 
 const keyWhere = "t.project_id = ? AND t.session_id = ? AND t.generation = ? AND t.checkpoint = ?";
 const activeSends = new WeakMap<Engine, Set<string>>();
+const BUDGET_NOT_SENT = "not_sent_budget_stop";
+const RECOVERY_BUDGET_HOLD = "budget_stop_requested";
 const args = (project: string, key: TicketKey) => [
   project,
   key.sessionId,
   key.generation,
   key.checkpoint,
 ];
+// B1's audit is ticket-scoped, not a 2A runtime hold for the original session.
+function readBudgetDenial(engine: Engine, project: string, key: TicketKey) {
+  return engine.database.sqlite
+    .prepare(`SELECT 1 FROM event WHERE project_id = ? AND type = ? AND actor_kind = 'system'
+      AND actor_id = ? AND trust = 'relay' AND json_extract(payload, '$.disposition') = ?
+      AND json_extract(payload, '$.recoverySessionId') = ?
+      AND json_extract(payload, '$.generation') = ? AND json_extract(payload, '$.checkpoint') = ?
+      LIMIT 1`)
+    .get(
+      project,
+      BUDGET_SEND_HELD,
+      engine.system.id,
+      BUDGET_NOT_SENT,
+      key.sessionId,
+      key.generation,
+      key.checkpoint,
+    );
+}
+
 // Only the latest trusted, causally linked stop proof can clear the Runner gate.
 const select = `SELECT t.session_id AS sessionId, t.role_id AS roleId, t.generation, t.checkpoint,
   t.expires_at AS expiresAt, t.boot_id AS bootId, s.issue_id AS issueId, i.thread_id AS threadId,
@@ -267,38 +289,7 @@ function preflight(engine: Engine, project: string, t: Ticket) {
   )
     return hold("already_reserved");
 
-  const budget = roleBudgetStatus(
-    engine.database.db,
-    project,
-    spec,
-    engine.clock.now(),
-    (cycle) => {
-      const active = activeReadAttempts(db);
-      const candidates = db
-        .prepare(`SELECT a.project_id AS projectId, a.session_id AS sessionId,
-          a.generation, a.request_key AS requestKey, a.attempt, a.started_at AS startedAt,
-          CASE WHEN a.outcome IS NOT NULL THEN a.finished_at END AS finishedAt
-        FROM resume_model_attempt a JOIN agent_session s ON s.id = a.session_id
-        LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
-        WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
-          AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
-            IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent', 'not_sent_budget_stop'), 0)
-          AND (? IS NULL OR a.started_at >= ? OR (a.outcome IS NOT NULL AND a.finished_at >= ?) OR a.outcome IS NULL)`)
-        .iterate(project, t.roleId, cycle, cycle, cycle) as Iterable<
-        ResumeAttemptKey & { startedAt: string; finishedAt: string | null }
-      >;
-      for (const a of candidates) {
-        if (
-          cycle === null ||
-          a.startedAt >= cycle ||
-          (a.finishedAt !== null && a.finishedAt >= cycle) ||
-          active.has(readAttemptIdentity(a))
-        )
-          return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
-      }
-      return 0;
-    },
-  );
+  const budget = roleBudgetStatus(engine.database.db, project, spec, engine.clock.now());
   if (budget && (budget.status !== "ok" || budget.remaining === null || budget.remaining <= 0))
     return hold("budget_unproven");
   const replay = engine.connector.prepareReadReplay(origin, row.model, row.effort);
@@ -331,6 +322,11 @@ function recoveryView(engine: Engine, project: string, t: Ticket) {
   if (!engine.connector.readReplayEnabled) return undefined;
   try {
     const check = preflight(engine, project, t);
+    if (
+      (check.kind === "ready" || check.reason === "budget_stop_unconfirmed") &&
+      readBudgetDenial(engine, project, t)
+    )
+      return { state: "held", reason: RECOVERY_BUDGET_HOLD };
     return { state: "held", reason: check.kind === "hold" ? check.reason : "not_dispatched" };
   } catch {
     return { state: "held", reason: "storage_unconfirmed" };
@@ -349,12 +345,31 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
     )
       throw new Error("recovery settlement conflict");
   };
-  const claimed = db.transaction(() => {
+  const claim = () => {
     const t = getTicket(engine, project, key);
     if (t?.choice !== "continue" || t.reserved) return;
     const check = preflight(engine, project, t);
     if (check.kind === "hold") return;
     const { origin, replay } = check;
+    // Keep the last gate and the attempt reservation under the same write lock.
+    const block = engine.board.workerBudgetBlock(project);
+    if (block) {
+      engine.log.append({
+        projectId: project,
+        threadId: null,
+        actor: { kind: "system", id: engine.system.id },
+        trust: "relay",
+        type: BUDGET_SEND_HELD,
+        payload: {
+          recoverySessionId: key.sessionId,
+          generation: key.generation,
+          checkpoint: key.checkpoint,
+          disposition: BUDGET_NOT_SENT,
+          reason: block,
+        },
+      });
+      return;
+    }
     const original = [origin.generation, origin.requestKey, origin.attempt] as const;
     db.prepare("INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)").run(
       ...ticketKey,
@@ -365,11 +380,11 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
       throw new Error("recovery attempt conflict");
     // The v27 reservation binds the original boundary to this sole next attempt.
     return { ...check, next };
-  });
+  };
   // A failed reservation never reaches the adapter.
   const admitted = (() => {
     try {
-      return claimed.immediate();
+      return engine.log.transaction(claim, "immediate");
     } catch {
       return undefined;
     }
