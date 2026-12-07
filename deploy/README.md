@@ -346,9 +346,41 @@ response, use the upgraded Runner on the original volume and keep its full
 credential configured. Recovery can verify an existing seal for the exact issue
 and session, including its generation when previously selected. It also checks
 that processes have stopped and the preparation marker is gone. A bare absence
-response, an unsupported Runner, or inconclusive evidence leaves the reservation
-locked. Do not create a seal as proof of a prior retirement or edit the database
-to unlock it.
+response or inconclusive evidence leaves the reservation locked. If only the new
+verification route is unsupported, the old Runner can retry a previously
+selected exact generation on the original configuration. Its absent-state check
+accepts only an already saved matching seal; there is no generationless fallback.
+Do not create a seal as proof of a prior retirement or edit the database to unlock it.
+
+### Emergency rotation of a compromised full Runner token
+
+1. Stop the affected Runner immediately to revoke the compromised token. A
+   running Runner reads its token at startup, so editing `.env` or pausing
+   dispatch does not revoke it. Never restore the compromised token. Stop new
+   work and independently verify the original Runner volume and the exact
+   previously selected preparation generation for the project, issue and
+   session. An unchanged URL is not a volume check.
+2. With Compose, recreate the affected Runner container with the replacement full
+   credential, retaining the original workspace volume. Do not remove the volume.
+   Configure the server with the replacement credential and start it with
+   `COW_PAUSE_WORKER_DISPATCH=1`. Use the project
+   owner's bearer to POST to `/api/projects/:projectId/runner-handoffs`. The body
+   takes `issueId`, `sessionId`, `generation` and `sameVolumeConfirmed: true`.
+   Set the confirmation only after the independent volume check. Do not include
+   tokens, fingerprints, or storage paths in the body or operational logs.
+3. HTTP 201 means the one-use approval is stored, not that the branch is unlocked.
+   Restart the upgraded server with the same new configuration and original
+   volume, keeping dispatch paused. Startup independently checks the stored
+   exact seal and process/marker absence again. Only a successful check
+   consumes approval and records the discard in the same transaction. If the
+   replacement credential is revoked before recovery, repeat these steps and
+   approve again under the newest credential. Startup cannot consume the earlier
+   approval under a different credential. Upgrading from the previous approval
+   format also requires a new approval before recovery.
+4. If the selection or seal is missing, the Runner cannot verify it, or any
+   identity changed, leave the branch locked. The recovery endpoint cannot prove
+   physical volume identity by itself, mint a seal or use the old Runner fallback.
+   Resume dispatch only after verifying recovery; do not edit the database.
 
 ## Roll back an upgrade
 
