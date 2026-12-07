@@ -10,7 +10,7 @@ import type { EventLog, StoredEvent } from "../events/log.js";
 import type { ModelAssignments } from "../models/assignments.js";
 import { roleSpec } from "../settings.js";
 import { coordinatorSystem, orchestratorSystem, PROMPT_VERSIONS } from "./prompts.js";
-import { isWorkerWake, workerWakeReason } from "./wakes.js";
+import { isWorkerWake, WORKER_FAILED, workerWakeReason } from "./wakes.js";
 
 const MESSAGE_TYPES = MessageKind.options.map((kind) => `message.${kind}`);
 
@@ -215,8 +215,17 @@ function renderer(board: Board, aliases: AliasTable, selfId: string) {
     const level = Trust.safeParse(line.trust);
     const head = `[${aliases.alias(line.id)}]${level.success ? ` [trust=${level.data}]` : ""}`;
     if (isWorkerWake(line.type)) {
-      const { sessionId, issueId } = line.payload;
-      return `${head} ${line.type}: ${JSON.stringify(aliases.aliasDeep({ sessionId, issueId, reason: workerWakeReason(line.type) }))}`;
+      const { sessionId, issueId, journalUnsent } = line.payload;
+      const journal =
+        line.type === WORKER_FAILED &&
+        line.actor.kind === "worker" &&
+        line.trust === "relay" &&
+        typeof journalUnsent === "number" &&
+        Number.isSafeInteger(journalUnsent) &&
+        journalUnsent >= 0
+          ? { disposition: "journal_refused_before_send", unsentInstructions: journalUnsent }
+          : {};
+      return `${head} ${line.type}: ${JSON.stringify(aliases.aliasDeep({ sessionId, issueId, reason: workerWakeReason(line.type), ...journal }))}`;
     }
     if (!line.type.startsWith("message.")) {
       return `${head} ${line.type} by ${who(line.actor)}: ${JSON.stringify(aliases.aliasDeep(line.payload))}`;

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { getAdapter } from "../models/adapters.js";
+import { z } from "zod";
 import {
   type CredentialMask,
   reasoningSignatureHasCredential,
@@ -72,7 +72,9 @@ function onlyField(value: unknown, key: string): unknown {
 }
 
 function serializeReasoningSignature(options: unknown, mask: CredentialMask): string {
-  const signature = onlyField(onlyField(options, "anthropic"), "signature");
+  const anthropic = onlyField(options, "anthropic");
+  const key = ownData(anthropic, "redactedData") === undefined ? "signature" : "redactedData";
+  const signature = onlyField(anthropic, key);
   if (
     typeof signature !== "string" ||
     signature.length > 32 * 1024 ||
@@ -81,8 +83,16 @@ function serializeReasoningSignature(options: unknown, mask: CredentialMask): st
     reasoningSignatureHasCredential(signature, mask)
   )
     throw new Error("unsafe resume snapshot");
-  return JSON.stringify({ anthropic: { signature } });
+  return JSON.stringify({ anthropic: { [key]: signature } });
 }
+
+const MiniMaxMessagesOptions = z.strictObject({
+  anthropic: z.strictObject({
+    effort: z.enum(["low", "medium", "high", "max"]).optional(),
+    thinking: z.strictObject({ type: z.literal("adaptive") }).optional(),
+    structuredOutputMode: z.literal("outputFormat").optional(),
+  }),
+});
 
 function serialize(
   input: unknown,
@@ -92,8 +102,7 @@ function serialize(
 ): string {
   const sdkInput = mode === "sdk-input";
   const messagesAdapter =
-    provider?.endsWith(".messages") === true &&
-    getAdapter(provider.slice(0, -".messages".length))?.protocol === "anthropic";
+    provider === "anthropic.messages" || provider === "minimax-anthropic.messages";
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -154,6 +163,18 @@ function serialize(
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
       if (sdkInput && descriptor.value === undefined) continue;
+      if (
+        sdkInput &&
+        path.length === 0 &&
+        key === "providerOptions" &&
+        provider === "minimax-anthropic.messages"
+      ) {
+        if (emitted) push(",");
+        emitted = true;
+        push('"providerOptions":');
+        visit(MiniMaxMessagesOptions.parse(descriptor.value), [key]);
+        continue;
+      }
       if (
         messagesAdapter &&
         ownData(value, "type") === "reasoning" &&

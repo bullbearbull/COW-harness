@@ -1,7 +1,7 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { Effort } from "@cow-harness/protocol";
-import { UnsupportedFunctionalityError, wrapLanguageModel } from "ai";
+import { type LanguageModelMiddleware, UnsupportedFunctionalityError, wrapLanguageModel } from "ai";
 import type { ProviderAdapter } from "./adapters.js";
 import { effortMap, outputMode, type PaygoProvider, stepReasoningFormat } from "./paygo.js";
 import { checkPaygoResponse } from "./paygo-errors.js";
@@ -88,10 +88,9 @@ export function paygoModel(options: PaygoModelOptions) {
         }),
       })(modelId);
 
-  return {
-    effort: levels !== undefined,
-    model: wrapLanguageModel({
-      model,
+  const preset = (inner = model) =>
+    wrapLanguageModel({
+      model: inner,
       middleware: {
         transformParams: async ({ params, type }) => {
           if (adapter.plan !== undefined) {
@@ -170,6 +169,15 @@ export function paygoModel(options: PaygoModelOptions) {
           };
         },
       },
-    }),
+    });
+  return {
+    effort: levels !== undefined,
+    model: preset(),
+    ...(name === "minimax-anthropic"
+      ? {
+          journalModel: (middleware: LanguageModelMiddleware) =>
+            preset(wrapLanguageModel({ model, middleware })),
+        }
+      : {}),
   };
 }

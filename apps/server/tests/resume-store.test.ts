@@ -182,6 +182,29 @@ describe("private resume journal", () => {
       );
     }));
 
+  it.each([
+    { anthropic: { unknown: "value" } },
+    { anthropic: { thinking: { type: "enabled", budgetTokens: 500 } } },
+    { anthropic: { effort: "arbitrary" } },
+    { anthropic: { effort: "high" }, other: { enabled: true } },
+  ])("rejects options outside the MiniMax Messages journal allowlist (%j)", (providerOptions) =>
+    fixture((store, sqlite) => {
+      expect(() =>
+        store.recordIntent(
+          key,
+          {
+            provider: "minimax-anthropic.messages",
+            providerOptions,
+          },
+          [],
+          NOW,
+          "sdk-input",
+        ),
+      ).toThrow();
+      expect(count(sqlite, "resume_request_snapshot")).toBe(0);
+    }),
+  );
+
   it("journals payload and references once, resolves exact replay and seals live snapshots", () =>
     fixture((store, sqlite) => {
       const ref = event(sqlite, 1, key.projectId, { note: "한글" });

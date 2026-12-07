@@ -5,6 +5,7 @@ import {
   generateText,
   isStepCount,
   type LanguageModel,
+  type LanguageModelMiddleware,
   type LanguageModelUsage,
   RetryError,
   type ToolSet,
@@ -30,6 +31,8 @@ export interface ModelPrice {
 
 export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
+  /** Opt-in for adapters whose normalized options and continuation metadata are tested. */
+  journalModel?: (middleware: LanguageModelMiddleware) => Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
   unavailableReason?: "missing_api_key" | "plan_preset_disabled";
@@ -109,6 +112,7 @@ export interface ModelRun {
   captureInput?: boolean;
   /** ID from a server-owned read Worker session row, never from model input. */
   readWorkerSessionId?: string;
+  checkWorkerTime?: () => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
@@ -258,6 +262,7 @@ export class ModelConnector {
         throw new PlanPresetDisabled(entry.plan);
       const journal =
         this.journalDb &&
+        entry.journalModel &&
         request.readWorkerSessionId !== undefined &&
         request.role !== "coordinator" &&
         request.role !== "orchestrator"
@@ -267,12 +272,14 @@ export class ModelConnector {
               request.readWorkerSessionId,
               request.role,
               entry.maskCredential,
+              request.checkWorkerTime,
             )
           : undefined;
-      const captured = !request.captureInput
-        ? entry.model
+      const modelAtBoundary = (journal && entry.journalModel?.(journal.middleware)) ?? entry.model;
+      const model = !request.captureInput
+        ? modelAtBoundary
         : wrapLanguageModel({
-            model: entry.model,
+            model: modelAtBoundary,
             middleware: {
               transformParams: async ({ params }) => {
                 // At this boundary SDK preparation (including any Worker override)
@@ -308,9 +315,6 @@ export class ModelConnector {
               },
             },
           });
-      const model = journal
-        ? wrapLanguageModel({ model: captured, middleware: journal.middleware })
-        : captured;
       await (request.workerGenerate ?? generateText)({
         model,
         ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
@@ -353,8 +357,10 @@ export class ModelConnector {
     } catch (error) {
       const failure = describeError(error, mask);
       const cause = RetryError.isInstance(error) ? error.lastError : error;
-      const canceled =
-        request.signal?.aborted || (cause instanceof Error && cause.name === "AbortError");
+      const omitSnapshot =
+        request.signal?.aborted ||
+        cause instanceof ReadWorkerJournalUnsent ||
+        (cause instanceof Error && cause.name === "AbortError");
       recordTurn(
         {
           provider: entry.model.provider,
@@ -363,8 +369,8 @@ export class ModelConnector {
           effort,
           ...failure,
         },
-        canceled ? undefined : snapshot,
-        !canceled && captureFailed,
+        omitSnapshot ? undefined : snapshot,
+        !omitSnapshot && captureFailed,
       );
       if (
         cause instanceof PaygoFailure ||

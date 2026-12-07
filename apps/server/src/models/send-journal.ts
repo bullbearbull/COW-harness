@@ -9,8 +9,10 @@ import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/con
 const refused = () => new Error("The read Worker model journal blocked this step.");
 // Only a refusal before the first adapter invocation can prove nothing was sent.
 export class ReadWorkerJournalUnsent extends Error {
-  constructor() {
-    super("The read Worker model journal blocked this step before sending.");
+  constructor(readonly unsentInstructions = 0) {
+    super(
+      `The read Worker model journal refused the step before sending. Unsent queued instructions: ${unsentInstructions}.`,
+    );
   }
 }
 
@@ -22,6 +24,7 @@ export function readWorkerSendJournal(
   sessionId: string,
   role: string,
   mask: CredentialMask = exactCredentialMask(""),
+  checkTime?: () => void,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -76,8 +79,21 @@ export function readWorkerSendJournal(
         throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
       }
       const response = await Promise.resolve()
-        .then(doGenerate)
+        .then(() => {
+          try {
+            checkTime?.();
+            abortSignal?.throwIfAborted();
+          } catch (error) {
+            current.blocked = true;
+            store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
+              disposition: "not_sent_deadline_or_abort",
+            });
+            throw error;
+          }
+          return doGenerate();
+        })
         .catch((error: unknown) => {
+          if (current.blocked) throw refused();
           try {
             if (!store.finishAttempt(current.key, attempt, "unknown", null, clock.iso()))
               throw refused();
@@ -101,12 +117,14 @@ export function readWorkerSendJournal(
         });
         let slot = 0;
         const content = response.content.map((part) => {
+          if (part.type !== "reasoning" && Object.keys(part.providerMetadata ?? {}).length > 0)
+            throw refused();
           if (part.type === "text") return { type: part.type, text: part.text };
           if (part.type === "reasoning")
             return {
               type: part.type,
               text: part.text,
-              ...(part.providerMetadata?.anthropic?.signature === undefined
+              ...(Object.keys(part.providerMetadata ?? {}).length === 0
                 ? {}
                 : { providerMetadata: part.providerMetadata }),
             };

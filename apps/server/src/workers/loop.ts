@@ -112,7 +112,7 @@ interface WorkerDeps {
 
 type Outcome =
   | { kind: "done"; result: WorkerResult }
-  | { kind: "error"; message: string; retainOnly?: true }
+  | { kind: "error"; message: string; retainOnly?: true; journalUnsent?: number }
   | { kind: "canceled"; reason: string };
 
 type ActivityBody<T = Activity> = T extends Activity
@@ -162,7 +162,6 @@ interface Runtime {
   deadline?: Deadline;
   runLimitReached?: true;
   resultRedacted?: true;
-  journalWaiting?: boolean;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -412,7 +411,6 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   #startTurn(session: Runtime, first: boolean): void {
-    session.journalWaiting = false;
     const run = Promise.resolve().then(() => this.#run(session, first));
     // Observe failures in the background without replacing the promise awaited by cancel().
     session.running = run;
@@ -431,7 +429,7 @@ export class BuiltinWorkers implements WorkerGateway {
       void this.#finish(session, { kind: "canceled", reason: session.canceled }).catch(() => {
         console.error("Could not finish Worker session cancellation.");
       });
-    } else if (!session.closing && !session.journalWaiting && session.prompts.length > 0) {
+    } else if (!session.closing && session.prompts.length > 0) {
       this.#startTurn(session, false);
     }
   }
@@ -570,7 +568,6 @@ export class BuiltinWorkers implements WorkerGateway {
           ? { kind: "error", message: result.summary, retainOnly: true }
           : { kind: "done", result };
     } catch (error) {
-      if (session.journalWaiting && error instanceof ReadWorkerJournalUnsent) return;
       session.acceptingPrompts = false;
       // A provider may reject after the wall-clock limit, but before the
       // deadline callback runs. Keep normal cleanup and the original outcome.
@@ -590,8 +587,12 @@ export class BuiltinWorkers implements WorkerGateway {
               message: toolFailure(signal.aborted ? signal.reason : error).error.message,
             }
           : { kind: "canceled", reason: session.canceled };
+      if (outcome.kind === "error" && error instanceof ReadWorkerJournalUnsent) {
+        outcome.message = error.message;
+        outcome.journalUnsent = error.unsentInstructions;
+      }
       // Keep the useful, redacted error from a model provider.
-      if (
+      else if (
         outcome.kind === "error" &&
         !signal.aborted &&
         error instanceof Error &&
@@ -833,8 +834,6 @@ export class BuiltinWorkers implements WorkerGateway {
       let lastRequest = session.history;
       const conversation = session.history;
       let unsent: QueuedPrompt[] = [];
-      let beforeSend = conversation;
-      let previousFingerprint = session.activeFingerprint;
       const run = connector.run({
         role: request.role,
         model: request.model,
@@ -844,7 +843,7 @@ export class BuiltinWorkers implements WorkerGateway {
         tools,
         maxSteps: remaining,
         captureInput: true,
-        ...(row.writes ? {} : { readWorkerSessionId: row.id }),
+        ...(row.writes ? {} : { readWorkerSessionId: row.id, checkWorkerTime: checkTime }),
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
@@ -878,8 +877,6 @@ export class BuiltinWorkers implements WorkerGateway {
               checkTime();
               if (remaining === 0) throw stepLimit();
               const priorMessages = stepNumber === 0 ? conversation : messages;
-              beforeSend = priorMessages;
-              previousFingerprint = session.activeFingerprint;
               remaining--;
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
@@ -926,7 +923,6 @@ export class BuiltinWorkers implements WorkerGateway {
                   if (entry.deferredActivity !== undefined) {
                     try {
                       this.#emit(session, { type: "prompt", body: entry.deferredActivity });
-                      delete entry.deferredActivity;
                     } catch {
                       console.warn("The Worker could not record an accepted queued directive.");
                     }
@@ -1028,29 +1024,12 @@ export class BuiltinWorkers implements WorkerGateway {
       try {
         await abortable(run, signal);
       } catch (error) {
-        if (
-          error instanceof ReadWorkerJournalUnsent &&
-          !signal.aborted &&
-          !session.closing &&
-          unsent.length > 0
-        ) {
-          session.prompts.unshift(...unsent);
-          session.history = this.#rewriteDenied(beforeSend, session.denied);
-          session.activeFingerprint = previousFingerprint;
-          session.acceptingPrompts = true;
-          session.journalWaiting = true;
-          try {
-            this.#emit(
-              session,
-              {
-                type: "error",
-                body: `The model journal did not send ${unsent.length} queued instruction(s). They remain queued for the next Worker prompt.`,
-              },
-              "awaitingInput",
-            );
-          } catch {
-            console.warn("Could not record the Worker journal refusal notice.");
-          }
+        if (error instanceof ReadWorkerJournalUnsent) {
+          session.acceptingPrompts = false;
+          throw new ReadWorkerJournalUnsent(
+            unsent.length +
+              session.prompts.filter((entry) => entry !== session.repairPrompt).length,
+          );
         }
         throw error;
       }
@@ -1668,7 +1647,13 @@ export class BuiltinWorkers implements WorkerGateway {
           outcome.kind === "error"
             ? outcome.message
             : (finalizerFailure ?? "Worker cleanup failed.");
-        this.#emit(session, { type: "error", body: body || "The Worker run failed." }, "error");
+        this.#emit(
+          session,
+          { type: "error", body: body || "The Worker run failed." },
+          "error",
+          undefined,
+          outcome.kind === "error" ? outcome.journalUnsent : undefined,
+        );
       } else {
         let result = outcome.result;
         if (session.writes || verified !== undefined) {
@@ -1734,6 +1719,7 @@ export class BuiltinWorkers implements WorkerGateway {
     body: ActivityBody,
     state?: SessionState,
     questionResult?: Record<string, unknown>,
+    journalUnsent?: number,
   ): void {
     const { board, log } = this.#deps;
     const meta = this.#meta(session);
@@ -1761,7 +1747,11 @@ export class BuiltinWorkers implements WorkerGateway {
             : state === "awaitingInput" && body.type === "elicitation"
               ? WORKER_QUESTION
               : undefined;
-      if (type !== undefined) this.#event(session, type, { reason: workerWakeReason(type) });
+      if (type !== undefined)
+        this.#event(session, type, {
+          reason: workerWakeReason(type),
+          ...(journalUnsent === undefined ? {} : { journalUnsent }),
+        });
     });
   }
 }

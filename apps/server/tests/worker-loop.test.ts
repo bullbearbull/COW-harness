@@ -1,14 +1,23 @@
 import { createHash } from "node:crypto";
-import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
-import { APICallError } from "ai";
+import {
+  Activity,
+  AliasTable,
+  type RoleId,
+  type RoleSpec,
+  type SessionState,
+} from "@cow-harness/protocol";
+import { APICallError, wrapLanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
+import type { ModelEntry } from "../src/models/connector.js";
+import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 import {
   unconnectedRepo,
   unconnectedWorkers,
@@ -89,6 +98,8 @@ interface FixtureOptions {
   description?: string;
   finalizer?: SessionFinalizer | false;
   journalReadWorkers?: boolean;
+  unsupportedJournalAdapter?: boolean;
+  providerEntry?: ModelEntry;
 }
 
 const engines: Engine[] = [];
@@ -108,6 +119,12 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       [modelName]: {
         model,
         effort: true,
+        ...(options.unsupportedJournalAdapter
+          ? {}
+          : {
+              journalModel: (middleware) => wrapLanguageModel({ model, middleware }),
+            }),
+        ...options.providerEntry,
         ...(options.maskCredential === undefined ? {} : { maskCredential: options.maskCredential }),
       },
     },
@@ -2712,6 +2729,8 @@ describe("read Worker send journal", () => {
 
   it.each([
     "signed",
+    "redacted reasoning",
+    "redacted credential",
     "unsupported option",
     "extra signature fields",
     "unsupported provider",
@@ -2733,11 +2752,14 @@ describe("read Worker send journal", () => {
           ? "ABCD".repeat(8193)
           : kind === "raw credential"
             ? secret
-            : kind === "encoded credential"
+            : kind === "encoded credential" || kind === "redacted credential"
               ? Buffer.from(secret).toString("base64")
               : fixtureSignature;
     const providerMetadata = {
-      anthropic: { signature, ...(kind === "extra signature fields" ? { other: true } : {}) },
+      anthropic: {
+        [kind.startsWith("redacted") ? "redactedData" : "signature"]: signature,
+        ...(kind === "extra signature fields" ? { other: true } : {}),
+      },
     };
     const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
     const model = new MockLanguageModelV4({
@@ -2748,7 +2770,11 @@ describe("read Worker send journal", () => {
         return {
           ...result,
           content: [
-            { type: "reasoning", text: "Check the named file.", providerMetadata },
+            {
+              type: "reasoning",
+              text: kind.startsWith("redacted") ? "" : "Check the named file.",
+              providerMetadata,
+            },
             ...(kind === "unsupported option"
               ? [
                   {
@@ -2765,12 +2791,13 @@ describe("read Worker send journal", () => {
     });
     const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(secret) });
     await f.start();
-    await f.until(kind === "signed" ? "complete" : "error");
+    const accepted = kind === "signed" || kind === "redacted reasoning";
+    await f.until(accepted ? "complete" : "error");
     const snapshots = f.engine.database.sqlite
       .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
       .all() as { input_json: string }[];
-    expect(model.doGenerateCalls).toHaveLength(kind === "signed" ? 2 : 1);
-    if (kind === "signed") {
+    expect(model.doGenerateCalls).toHaveLength(accepted ? 2 : 1);
+    if (accepted) {
       expect(model.doGenerateCalls[1]?.prompt).toEqual(
         JSON.parse(snapshots[1]?.input_json ?? "null").prompt,
       );
@@ -2781,14 +2808,10 @@ describe("read Worker send journal", () => {
       expect(f.workspace.calls).toHaveLength(1);
     } else {
       expect(snapshots).toHaveLength(1);
-      if (kind === "unsupported option") {
-        expect(snapshots[0]?.input_json).not.toContain("unknown");
-      } else {
-        expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toEqual({
-          disposition: "completed_result_rejected",
-        });
-      }
-      expect(f.workspace.calls).toHaveLength(kind === "unsupported option" ? 1 : 0);
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toEqual({
+        disposition: "completed_result_rejected",
+      });
+      expect(f.workspace.calls).toHaveLength(0);
     }
   });
 
@@ -2826,7 +2849,7 @@ describe("read Worker send journal", () => {
     },
   );
 
-  it("retains drained instructions for a later prompt without automatic send or repeating a tool", async () => {
+  it("ends the refused Worker with one origin wake and no replay, extra step or resumed prompts", async () => {
     const entered = gate();
     const release = gate();
     const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
@@ -2842,6 +2865,7 @@ describe("read Worker send journal", () => {
     });
     const f = fixture(model, {
       ...reader,
+      spec: { ...reader.spec, limits: { ...testRole("explore").limits, maxSteps: 2 } },
       maskCredential: exactCredentialMask("dummy configured credential"),
     });
     const original = ResumeStore.prototype.recordIntent;
@@ -2861,31 +2885,140 @@ describe("read Worker send journal", () => {
     await f.workers.prompt(f.row.id, first);
     await f.workers.prompt(f.row.id, second);
     release.open();
-    await f.until("awaitingInput");
+    await f.until("error");
+    await expect(f.workers.prompt(f.row.id, next)).rejects.toBeInstanceOf(WorkerPromptRejected);
     expect(model.doGenerateCalls).toHaveLength(1);
     expect(rows(f)).toHaveLength(1);
-    expect(f.matching(WORKER_FAILED)).toEqual([]);
+    const wakes = f.matching(WORKER_FAILED);
+    expect(wakes).toHaveLength(1);
+    expect(f.engine.database.db.select().from(agentWake).all()).toContainEqual(
+      expect.objectContaining({ agentId: f.orchestrator.id, triggerId: wakes[0]?.id }),
+    );
+    expect(wakes[0]?.payload).toMatchObject({ reason: "worker_failed", journalUnsent: 2 });
+    expect(JSON.stringify(wakes)).not.toContain(first);
+    expect(JSON.stringify(wakes)).not.toContain(second);
+    const trigger = f.engine.log.get(wakes[0]?.id ?? "");
+    const thread = f.engine.board.getThread(f.issue.threadId ?? "");
+    if (!thread || !trigger) throw new Error("Missing Worker wake fixture.");
+    const input = orchestratorInput(f.engine, thread, f.orchestrator.id, trigger, new AliasTable());
+    expect(input.prompt).toContain(
+      '"disposition":"journal_refused_before_send","unsentInstructions":2',
+    );
     expect(f.activities().filter(({ type }) => type === "error")).toMatchObject([
       {
-        body: "The model journal did not send 2 queued instruction(s). They remain queued for the next Worker prompt.",
+        body: "The read Worker model journal refused the step before sending. Unsent queued instructions: 2.",
       },
     ]);
-    await f.workers.prompt(f.row.id, next);
-    await f.until("complete");
-    expect(model.doGenerateCalls).toHaveLength(2);
-    const resumed = model.doGenerateCalls[1]?.prompt;
-    expect(resumed?.map(({ role }) => role)).toContain("tool");
-    expect(
-      resumed
-        ?.flatMap((message) =>
-          message.role === "user"
-            ? message.content.map((part) => (part.type === "text" ? part.text : ""))
-            : [],
-        )
-        .slice(-3),
-    ).toEqual([first, second, next]);
     expect(f.workspace.calls).toHaveLength(1);
   });
+
+  it.each([false, true])("leaves unsupported adapters unchanged with flag=%s", async (enabled) => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, {
+      ...reader,
+      journalReadWorkers: enabled,
+      unsupportedJournalAdapter: true,
+    });
+    await f.start();
+    await f.until("complete");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toEqual([]);
+  });
+
+  it("does not send when the synchronous journal crosses the Worker deadline", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const original = ResumeStore.prototype.startAttempt;
+    vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const started = original.apply(this, args);
+      f.clock.advance(31 * 60_000);
+      return started;
+    });
+    await f.start();
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(f.workspace.calls).toEqual([]);
+    expect(rows(f)).toMatchObject([
+      {
+        outcome: "failed",
+        usage_json: null,
+        result_json: '{"disposition":"not_sent_deadline_or_abort"}',
+      },
+    ]);
+    expect(f.matching(WORKER_FAILED)).toHaveLength(1);
+  });
+
+  it.each(["anthropic", "minimax-anthropic"] as const)(
+    "journals redacted reasoning through the real %s adapter and mock transport",
+    async (adapter) => {
+      const minimax = adapter === "minimax-anthropic";
+      const modelId = minimax ? "MiniMax-M4" : "claude-sonnet-4-6";
+      const credential = "synthetic model credential";
+      const blob = Buffer.from("Synthetic opaque reasoning data").toString("base64");
+      const wire: Record<string, unknown>[] = [];
+      const fakeFetch: typeof fetch = async (input, init) => {
+        const request = new Request(input, init);
+        wire.push((await request.json()) as Record<string, unknown>);
+        return Response.json({
+          id: "msg_journal",
+          type: "message",
+          role: "assistant",
+          model: modelId,
+          usage: { input_tokens: 10, output_tokens: 3 },
+          stop_reason: wire.length === 1 ? "tool_use" : "end_turn",
+          content:
+            wire.length === 1
+              ? [
+                  { type: "redacted_thinking", data: blob },
+                  {
+                    type: "tool_use",
+                    id: "toolu_read",
+                    name: "read_file",
+                    input: { path: "src/a.ts" },
+                  },
+                ]
+              : [{ type: "text", text: DONE }],
+        });
+      };
+      const entries = modelCatalog(
+        { candidate: ModelConfig.parse({ adapter, modelId }) },
+        {
+          fetch: fakeFetch,
+          env: { [minimax ? "MINIMAX_API_KEY" : "ANTHROPIC_API_KEY"]: credential },
+        },
+      );
+      const providerEntry = entries.candidate;
+      expect(providerEntry?.journalModel).toBeTypeOf("function");
+      const f = fixture(new MockLanguageModelV4(), { ...reader, providerEntry });
+      await f.start();
+      await f.until("complete");
+      expect(wire).toHaveLength(2);
+      const saved = f.engine.database.sqlite
+        .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+        .all() as { input_json: string }[];
+      expect(saved).toHaveLength(2);
+      const providerOptions = { anthropic: { effort: "high", thinking: { type: "adaptive" } } };
+      for (const [index, request] of wire.entries()) {
+        const snapshot = JSON.parse(saved[index]?.input_json ?? "null");
+        if (minimax) {
+          expect(request).toMatchObject({
+            thinking: { type: "adaptive" },
+            output_config: { effort: "high" },
+          });
+          expect(snapshot).toMatchObject({ providerOptions });
+        } else {
+          expect(snapshot).not.toHaveProperty("providerOptions");
+        }
+      }
+      expect(JSON.stringify(wire[1])).toContain(blob);
+      expect(saved[1]?.input_json).toContain(blob);
+      expect(JSON.stringify(saved)).not.toContain(credential);
+      expect(f.workspace.calls).toHaveLength(1);
+    },
+  );
 
   it.each(["failed write", "escaped secret", "marker also unavailable"])(
     "never dispatches tools or resends on completion rejection (%s)",
