@@ -37,6 +37,7 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 | [07-stack.md](07-stack.md) | 기술 스택, 저장소 구조, 확인 명령, `docker compose` 배포 |
 | [08-model-adapters.md](08-model-adapters.md) | 모델 공급자 어댑터, 구독 플랜과 검증 범위 |
 | [09-environment.md](09-environment.md) | 운영 환경 변수와 런타임 설정 |
+| [10-session-resume.md](10-session-resume.md) | 재시작 후 세션 복원, 모델 결과 재조회, 자동 문맥 압축 |
 
 ## 핵심 결정
 
