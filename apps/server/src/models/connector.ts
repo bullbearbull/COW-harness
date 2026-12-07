@@ -11,11 +11,13 @@ import {
   wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
+import type { OpenedDatabase } from "../db/open.js";
 import { type CredentialMask, maskExactCredentials, redactText } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
+import { readWorkerSendJournal } from "./send-journal.js";
 import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
@@ -105,6 +107,8 @@ export interface ModelRun {
   maxSteps: number;
   workerGenerate?: typeof generateText<ToolSet>;
   captureInput?: boolean;
+  /** ID from a server-owned read Worker session row, never from model input. */
+  readWorkerSessionId?: string;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
@@ -123,7 +127,12 @@ export class ModelConnector {
   readonly #clock: Clock;
   readonly #enabledPlans: ReadonlySet<PlanId>;
 
-  constructor(catalog: ModelCatalog, clock: Clock, enabledPlans: ReadonlySet<PlanId> = new Set()) {
+  constructor(
+    catalog: ModelCatalog,
+    clock: Clock,
+    enabledPlans: ReadonlySet<PlanId> = new Set(),
+    private readonly journalDb?: () => OpenedDatabase["sqlite"],
+  ) {
     this.#entries = catalog;
     this.#clock = clock;
     this.#enabledPlans = new Set(enabledPlans);
@@ -247,7 +256,20 @@ export class ModelConnector {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
         throw new PlanPresetDisabled(entry.plan);
-      const model = !request.captureInput
+      const journal =
+        this.journalDb &&
+        request.readWorkerSessionId !== undefined &&
+        request.role !== "coordinator" &&
+        request.role !== "orchestrator"
+          ? readWorkerSendJournal(
+              this.journalDb(),
+              this.#clock,
+              request.readWorkerSessionId,
+              request.role,
+              entry.maskCredential,
+            )
+          : undefined;
+      const captured = !request.captureInput
         ? entry.model
         : wrapLanguageModel({
             model: entry.model,
@@ -286,6 +308,9 @@ export class ModelConnector {
               },
             },
           });
+      const model = journal
+        ? wrapLanguageModel({ model: captured, middleware: journal.middleware })
+        : captured;
       await (request.workerGenerate ?? generateText)({
         model,
         ...(request.signal === undefined ? {} : { abortSignal: request.signal }),
@@ -295,6 +320,7 @@ export class ModelConnector {
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
         onStepStart: () => {
+          journal?.nextStep();
           snapshot = undefined;
           captureFailed = false;
           started = this.#clock.now();

@@ -1,9 +1,11 @@
 import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
+import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
 import {
@@ -85,6 +87,7 @@ interface FixtureOptions {
   terminalRetryMs?: number;
   description?: string;
   finalizer?: SessionFinalizer | false;
+  journalReadWorkers?: boolean;
 }
 
 const engines: Engine[] = [];
@@ -108,6 +111,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       },
     },
     defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    ...(options.journalReadWorkers ? { journalReadWorkers: true } : {}),
     workers: unconnectedWorkers,
     repo: unconnectedRepo,
     clock,
@@ -2558,4 +2562,207 @@ it("wakes a real built-in Worker question once and reads the bounded structured 
       trust: "external",
     },
   });
+});
+
+describe("read Worker send journal", () => {
+  const reader = {
+    journalReadWorkers: true,
+    role: "explore" as const,
+    spec: { writesBranch: false, tools: ["read_file"] as WorkerToolName[] },
+  };
+  const rows = (f: ReturnType<typeof fixture>) =>
+    f.engine.database.sqlite
+      .prepare(
+        "SELECT request_key, attempt, outcome, usage_json, result_json FROM resume_model_attempt ORDER BY rowid",
+      )
+      .all() as {
+      request_key: string;
+      attempt: number;
+      outcome: string | null;
+      usage_json: string | null;
+      result_json: string | null;
+    }[];
+  const mockTools = [
+    { name: "read_file", input: { path: "src/a.ts" } },
+    { name: "read_file", input: { path: "src/b.ts" } },
+  ];
+
+  it.each([false, true])(
+    "leaves the existing path unchanged without a journaled read (%s)",
+    async (writesBranch) => {
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, {
+        journalReadWorkers: writesBranch,
+        role: writesBranch ? "worker" : "explore",
+        spec: { writesBranch },
+      });
+      await f.start();
+      await f.until("complete");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(rows(f)).toEqual([]);
+      expect(
+        f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(["oversize", "store error", "secret"])(
+    "does not send an unavailable input (%s)",
+    async (kind) => {
+      const sentinel = "private credential fixture";
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(sentinel) });
+      if (kind === "store error") {
+        vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementationOnce(() => {
+          throw new Error("fixture");
+        });
+        await f.start();
+        await f.until("error");
+      } else {
+        await expect(
+          f.engine.connector.run({
+            role: f.request.role,
+            model: f.request.model,
+            effort: null,
+            system: "",
+            prompt: kind === "secret" ? sentinel : "x".repeat(RESUME_MAX_BYTES + 1),
+            tools: {},
+            maxSteps: 1,
+            readWorkerSessionId: f.row.id,
+            record: () => {},
+          }),
+        ).rejects.toThrow();
+      }
+      expect(model.doGenerateCalls).toHaveLength(0);
+      expect(rows(f)).toEqual([]);
+      expect(
+        f.engine.database.sqlite.prepare("SELECT * FROM resume_request_snapshot").all(),
+      ).toEqual([]);
+    },
+  );
+
+  it("rejects a non-server session identifier before a provider call", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const sentinel = "private fixture offered as an id";
+    await expect(
+      f.engine.connector.run({
+        role: f.request.role,
+        model: f.request.model,
+        effort: null,
+        system: "",
+        prompt: "test",
+        tools: {},
+        maxSteps: 1,
+        readWorkerSessionId: sentinel,
+        record: () => {},
+      }),
+    ).rejects.toThrow();
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(rows(f)).toEqual([]);
+    expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_generation").all()).toEqual([]);
+  });
+
+  it("commits ordered tool slots and only completed usage across SDK retry", async () => {
+    const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+    let calls = 0;
+    const model = new MockLanguageModelV4({
+      provider: "test",
+      modelId: "retry",
+      doGenerate: async (opts) => {
+        if (++calls === 1)
+          throw new APICallError({
+            message: "synthetic connection failure",
+            url: "https://example.invalid",
+            requestBodyValues: {},
+            isRetryable: true,
+          });
+        const result = await scripted.doGenerate(opts);
+        return { ...result, response: { id: "safe-provider-id" } };
+      },
+    });
+    const f = fixture(model, { ...reader, firstActivityMs: 9_000 });
+    const beforeTools: ReturnType<typeof rows>[] = [];
+    f.workspace.run = () => {
+      beforeTools.push(rows(f));
+      return { ok: true };
+    };
+    await f.start();
+    await vi.waitFor(() => expect(f.state()).toBe("complete"), { timeout: 8_000 });
+    expect(model.doGenerateCalls).toHaveLength(3);
+    expect(f.workspace.calls).toHaveLength(2);
+    expect(beforeTools).toHaveLength(2);
+    for (const saved of beforeTools) {
+      expect(saved).toMatchObject([
+        { attempt: 1, outcome: "unknown", usage_json: null },
+        { attempt: 2, outcome: "completed" },
+      ]);
+      expect(saved[0]?.request_key).toBe(saved[1]?.request_key);
+      expect(JSON.parse(saved[1]?.result_json ?? "null")).toMatchObject({
+        providerId: "safe-provider-id",
+        content: mockTools.map((tool, slot) => ({ toolName: tool.name, input: tool.input, slot })),
+      });
+    }
+    expect(rows(f).filter((row) => row.usage_json !== null)).toHaveLength(2);
+    expect(
+      f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
+    ).toHaveLength(2);
+  }, 11_000);
+
+  it.each(["failed write", "escaped secret", "marker also unavailable"])(
+    "never dispatches tools or resends on completion rejection (%s)",
+    async (kind) => {
+      const sentinel = "private credential fixture";
+      const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+      const model = new MockLanguageModelV4({
+        provider: "test",
+        modelId: "reject",
+        doGenerate: async (opts) => {
+          const result = await scripted.doGenerate(opts);
+          if (kind !== "escaped secret") return result;
+          return {
+            ...result,
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "test",
+                toolName: "read_file",
+                input: '{"path":"\\u0070rivate credential fixture"}',
+              },
+            ],
+          };
+        },
+      });
+      const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(sentinel) });
+      if (kind !== "escaped secret") {
+        const write = vi
+          .spyOn(ResumeStore.prototype, "finishAttempt")
+          .mockImplementationOnce(() => {
+            throw new Error("fixture");
+          });
+        if (kind === "marker also unavailable")
+          write.mockImplementationOnce(() => {
+            throw new Error("fixture marker");
+          });
+      }
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toEqual([]);
+      const saved = rows(f);
+      expect(saved).toMatchObject([
+        {
+          outcome: kind === "marker also unavailable" ? null : "failed",
+          usage_json: null,
+          result_json:
+            kind === "marker also unavailable"
+              ? null
+              : '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+      expect(JSON.stringify(saved)).not.toContain(sentinel);
+      const input = f.engine.database.sqlite.prepare("SELECT * FROM resume_request_snapshot").all();
+      expect(JSON.stringify(input)).not.toContain(sentinel);
+    },
+  );
 });

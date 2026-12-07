@@ -47,7 +47,7 @@ function request(key: Request) {
   return [...scope(key), key.requestKey] as const;
 }
 
-function serialize(input: unknown, mask: CredentialMask): string {
+function serialize(input: unknown, mask: CredentialMask, sdkInput = false): string {
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -94,11 +94,20 @@ function serialize(input: unknown, mask: CredentialMask): string {
     if (prototype !== Object.prototype && prototype !== null)
       throw new Error("invalid resume snapshot");
     const keys = Object.keys(value).sort();
-    if (keys.length !== Reflect.ownKeys(value).length) throw new Error("invalid resume snapshot");
+    if (
+      Reflect.ownKeys(value).length !==
+      keys.length +
+        (sdkInput && Object.getOwnPropertyDescriptor(value, "~standard")?.enumerable === false
+          ? 1
+          : 0)
+    )
+      throw new Error("invalid resume snapshot");
     push("{");
-    for (const [i, key] of keys.entries()) {
+    let emitted = false;
+    for (const key of keys) {
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
+      if (sdkInput && descriptor.value === undefined) continue;
       const isCounter =
         USAGE_COUNTERS.has(key) &&
         (descriptor.value === null ||
@@ -108,7 +117,8 @@ function serialize(input: unknown, mask: CredentialMask): string {
         /^(?:auth|apikey|privatekey)$/i.test(key.replace(/[^a-z]/gi, ""))
       )
         throw new Error("unsafe resume snapshot");
-      if (i) push(",");
+      if (emitted) push(",");
+      emitted = true;
       safeString(key);
       push(":");
       visit(descriptor.value, depth + 1);
@@ -238,10 +248,11 @@ export class ResumeStore {
     input: unknown,
     eventSeqs: readonly number[],
     at: string,
+    mode?: "sdk-input",
   ): { snapshotId: string; replay: boolean } {
     const args = this.#writeRequest(key);
     if (eventSeqs.length > MAX_REFS) throw new Error("too many resume references");
-    const inputJson = serialize(input, this.mask);
+    const inputJson = serialize(input, this.mask, mode === "sdk-input");
     return this.sqlite
       .transaction(() => {
         const readSize = this.sqlite.prepare(

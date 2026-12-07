@@ -138,6 +138,7 @@ const engine = new Engine({
   databasePath: env.COW_DATABASE,
   models,
   enabledPlans,
+  journalReadWorkers: process.env.COW_JOURNAL_READ_WORKERS === "1",
   maxSteps: turnMaxSteps,
   defaults: {
     coordinator: env.COW_COORDINATOR_MODEL,

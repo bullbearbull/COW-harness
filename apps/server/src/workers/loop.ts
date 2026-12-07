@@ -837,6 +837,7 @@ export class BuiltinWorkers implements WorkerGateway {
         tools,
         maxSteps: remaining,
         captureInput: true,
+        ...(row.writes ? {} : { readWorkerSessionId: row.id }),
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
