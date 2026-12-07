@@ -436,3 +436,90 @@ export const issueUnpushed = sqliteTable("issue_unpushed", {
   ref: text("ref").primaryKey(),
   sha: text("sha").notNull(),
 });
+
+export const resumeGeneration = sqliteTable(
+  "resume_generation",
+  {
+    projectId: text("project_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    generation: integer("generation").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.sessionId, t.generation] })],
+);
+
+export const resumeCheckpoint = sqliteTable(
+  "resume_checkpoint",
+  {
+    projectId: text("project_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    generation: integer("generation").notNull(),
+    version: integer("version").notNull(),
+    eventSeq: integer("event_seq").notNull(),
+    summaryVersion: integer("summary_version"),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.sessionId, t.generation, t.version] })],
+);
+
+export const resumeRequestSnapshot = sqliteTable(
+  "resume_request_snapshot",
+  {
+    projectId: text("project_id").notNull(),
+    snapshotId: text("snapshot_id").notNull(),
+    inputJson: text("input_json").notNull(),
+    verifiedBytes: integer("verified_bytes").notNull(),
+    formatVersion: integer("format_version").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.snapshotId] })],
+);
+
+export const resumeSnapshotRef = sqliteTable(
+  "resume_snapshot_ref",
+  {
+    projectId: text("project_id").notNull(),
+    snapshotId: text("snapshot_id").notNull(),
+    ordinal: integer("ordinal").notNull(),
+    eventSeq: integer("event_seq").notNull(),
+    digest: text("digest").notNull(),
+    contentBytes: integer("content_bytes").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.projectId, t.snapshotId, t.ordinal] })],
+);
+
+export const resumeModelRequest = sqliteTable(
+  "resume_model_request",
+  {
+    projectId: text("project_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    generation: integer("generation").notNull(),
+    requestKey: text("request_key").notNull(),
+    snapshotId: text("snapshot_id").notNull(),
+    fingerprint: text("fingerprint").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.projectId, t.sessionId, t.generation, t.requestKey] }),
+    unique().on(t.projectId, t.requestKey),
+    unique().on(t.projectId, t.snapshotId),
+  ],
+);
+
+export const resumeModelAttempt = sqliteTable(
+  "resume_model_attempt",
+  {
+    projectId: text("project_id").notNull(),
+    sessionId: text("session_id").notNull(),
+    generation: integer("generation").notNull(),
+    requestKey: text("request_key").notNull(),
+    attempt: integer("attempt").notNull(),
+    startedAt: text("started_at").notNull(),
+    outcome: text("outcome"),
+    usageJson: text("usage_json"),
+    resultJson: text("result_json"),
+    finishedAt: text("finished_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.projectId, t.sessionId, t.generation, t.requestKey, t.attempt] }),
+  ],
+);
