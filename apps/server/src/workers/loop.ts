@@ -27,6 +27,7 @@ import type { Clock } from "../clock.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
+import { ReadWorkerJournalUnsent } from "../models/send-journal.js";
 import {
   type WorkerGateway,
   WorkerPromptRejected,
@@ -111,7 +112,7 @@ interface WorkerDeps {
 
 type Outcome =
   | { kind: "done"; result: WorkerResult }
-  | { kind: "error"; message: string; retainOnly?: true }
+  | { kind: "error"; message: string; retainOnly?: true; journalUnsent?: number }
   | { kind: "canceled"; reason: string };
 
 type ActivityBody<T = Activity> = T extends Activity
@@ -586,8 +587,12 @@ export class BuiltinWorkers implements WorkerGateway {
               message: toolFailure(signal.aborted ? signal.reason : error).error.message,
             }
           : { kind: "canceled", reason: session.canceled };
+      if (outcome.kind === "error" && error instanceof ReadWorkerJournalUnsent) {
+        outcome.message = error.message;
+        outcome.journalUnsent = error.unsentInstructions;
+      }
       // Keep the useful, redacted error from a model provider.
-      if (
+      else if (
         outcome.kind === "error" &&
         !signal.aborted &&
         error instanceof Error &&
@@ -828,6 +833,7 @@ export class BuiltinWorkers implements WorkerGateway {
       let result: WorkerResult | undefined;
       let lastRequest = session.history;
       const conversation = session.history;
+      let unsent: QueuedPrompt[] = [];
       const run = connector.run({
         role: request.role,
         model: request.model,
@@ -837,6 +843,17 @@ export class BuiltinWorkers implements WorkerGateway {
         tools,
         maxSteps: remaining,
         captureInput: true,
+        ...(row.writes
+          ? {}
+          : {
+              readWorkerSessionId: row.id,
+              checkWorkerTime: () => {
+                // Let the journal classify a definitely unsent attempt before
+                // the generic abort race can replace it with an untyped timeout.
+                const deadline = session.deadline;
+                if (deadline && this.#deps.clock.now() >= deadline.at) throw deadline.failure;
+              },
+            }),
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
@@ -869,6 +886,7 @@ export class BuiltinWorkers implements WorkerGateway {
             prepareStep: async ({ messages, stepNumber }) => {
               checkTime();
               if (remaining === 0) throw stepLimit();
+              const priorMessages = stepNumber === 0 ? conversation : messages;
               remaining--;
               // The last step includes everything previously accepted. Refuse
               // new prompts until a further turn is known to be possible.
@@ -953,6 +971,7 @@ export class BuiltinWorkers implements WorkerGateway {
                 return false;
               });
               const submitted = pending.filter((entry) => entry !== session.repairPrompt);
+              unsent = submitted;
               if (submitted.length > 0) {
                 // Use the directive(s) consumed by this request, never a later
                 // queued submission. A mixed batch cannot prove one identity.
@@ -976,10 +995,7 @@ export class BuiltinWorkers implements WorkerGateway {
                 }
               }
               lastRequest = this.#rewriteDenied(
-                [
-                  ...(stepNumber === 0 ? conversation : messages),
-                  ...pending.map(({ message }) => message),
-                ],
+                [...priorMessages, ...pending.map(({ message }) => message)],
                 session.denied,
               );
               return { messages: lastRequest, ...(correcting ? { activeTools: [] } : {}) };
@@ -1015,7 +1031,18 @@ export class BuiltinWorkers implements WorkerGateway {
             },
           }),
       });
-      await abortable(run, signal);
+      try {
+        await abortable(run, signal);
+      } catch (error) {
+        if (error instanceof ReadWorkerJournalUnsent) {
+          session.acceptingPrompts = false;
+          throw new ReadWorkerJournalUnsent(
+            unsent.length +
+              session.prompts.filter((entry) => entry !== session.repairPrompt).length,
+          );
+        }
+        throw error;
+      }
       if (session.resultRedacted) throw new ToolFailure("forbidden", REDACTED_RESULT_NOTICE);
       checkTime();
       const step = last as ModelStep | undefined;
@@ -1633,7 +1660,13 @@ export class BuiltinWorkers implements WorkerGateway {
           outcome.kind === "error"
             ? outcome.message
             : (finalizerFailure ?? "Worker cleanup failed.");
-        this.#emit(session, { type: "error", body: body || "The Worker run failed." }, "error");
+        this.#emit(
+          session,
+          { type: "error", body: body || "The Worker run failed." },
+          "error",
+          undefined,
+          outcome.kind === "error" ? outcome.journalUnsent : undefined,
+        );
       } else {
         let result = outcome.result;
         if (session.writes || verified !== undefined) {
@@ -1699,6 +1732,7 @@ export class BuiltinWorkers implements WorkerGateway {
     body: ActivityBody,
     state?: SessionState,
     questionResult?: Record<string, unknown>,
+    journalUnsent?: number,
   ): void {
     const { board, log } = this.#deps;
     const meta = this.#meta(session);
@@ -1726,7 +1760,11 @@ export class BuiltinWorkers implements WorkerGateway {
             : state === "awaitingInput" && body.type === "elicitation"
               ? WORKER_QUESTION
               : undefined;
-      if (type !== undefined) this.#event(session, type, { reason: workerWakeReason(type) });
+      if (type !== undefined)
+        this.#event(session, type, {
+          reason: workerWakeReason(type),
+          ...(journalUnsent === undefined ? {} : { journalUnsent }),
+        });
     });
   }
 }

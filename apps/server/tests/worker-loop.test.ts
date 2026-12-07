@@ -1,11 +1,23 @@
-import { Activity, type RoleId, type RoleSpec, type SessionState } from "@cow-harness/protocol";
+import { createHash } from "node:crypto";
+import {
+  Activity,
+  AliasTable,
+  type RoleId,
+  type RoleSpec,
+  type SessionState,
+} from "@cow-harness/protocol";
+import { APICallError, wrapLanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
+import type { ModelEntry } from "../src/models/connector.js";
+import { ModelConfig, modelCatalog } from "../src/models/providers.js";
 import {
   unconnectedRepo,
   unconnectedWorkers,
@@ -13,6 +25,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
+import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
@@ -85,6 +98,9 @@ interface FixtureOptions {
   terminalRetryMs?: number;
   description?: string;
   finalizer?: SessionFinalizer | false;
+  journalReadWorkers?: boolean;
+  unsupportedJournalAdapter?: boolean;
+  providerEntry?: ModelEntry;
 }
 
 const engines: Engine[] = [];
@@ -104,10 +120,17 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       [modelName]: {
         model,
         effort: true,
+        ...(options.unsupportedJournalAdapter
+          ? {}
+          : {
+              journalModel: (middleware) => wrapLanguageModel({ model, middleware }),
+            }),
+        ...options.providerEntry,
         ...(options.maskCredential === undefined ? {} : { maskCredential: options.maskCredential }),
       },
     },
     defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    ...(options.journalReadWorkers ? { journalReadWorkers: true } : {}),
     workers: unconnectedWorkers,
     repo: unconnectedRepo,
     clock,
@@ -2558,4 +2581,779 @@ it("wakes a real built-in Worker question once and reads the bounded structured 
       trust: "external",
     },
   });
+});
+
+describe("read Worker send journal", () => {
+  const reader = {
+    journalReadWorkers: true,
+    role: "explore" as const,
+    spec: { writesBranch: false, tools: ["read_file"] as WorkerToolName[] },
+  };
+  const rows = (f: ReturnType<typeof fixture>) =>
+    f.engine.database.sqlite
+      .prepare(
+        "SELECT request_key, attempt, outcome, usage_json, result_json FROM resume_model_attempt ORDER BY rowid",
+      )
+      .all() as {
+      request_key: string;
+      attempt: number;
+      outcome: string | null;
+      usage_json: string | null;
+      result_json: string | null;
+    }[];
+  const mockTools = [
+    { name: "read_file", input: { path: "src/a.ts" } },
+    { name: "read_file", input: { path: "src/b.ts" } },
+  ];
+
+  it.each([false, true])(
+    "leaves the existing path unchanged without a journaled read (%s)",
+    async (writesBranch) => {
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, {
+        journalReadWorkers: writesBranch,
+        role: writesBranch ? "worker" : "explore",
+        spec: { writesBranch },
+      });
+      await f.start();
+      await f.until("complete");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(rows(f)).toEqual([]);
+      expect(
+        f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(["oversize", "store error", "secret"])(
+    "does not send an unavailable input (%s)",
+    async (kind) => {
+      const sentinel = "private credential fixture";
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(sentinel) });
+      if (kind === "store error") {
+        vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementationOnce(() => {
+          throw new Error("fixture");
+        });
+        await f.start();
+        await f.until("error");
+      } else {
+        await expect(
+          f.engine.connector.run({
+            role: f.request.role,
+            model: f.request.model,
+            effort: null,
+            system: "",
+            prompt: kind === "secret" ? sentinel : "x".repeat(RESUME_MAX_BYTES + 1),
+            tools: {},
+            maxSteps: 1,
+            readWorkerSessionId: f.row.id,
+            record: () => {},
+          }),
+        ).rejects.toThrow();
+      }
+      expect(model.doGenerateCalls).toHaveLength(0);
+      expect(rows(f)).toEqual([]);
+      expect(
+        f.engine.database.sqlite.prepare("SELECT * FROM resume_request_snapshot").all(),
+      ).toEqual([]);
+    },
+  );
+
+  it("rejects a non-server session identifier before a provider call", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const sentinel = "private fixture offered as an id";
+    await expect(
+      f.engine.connector.run({
+        role: f.request.role,
+        model: f.request.model,
+        effort: null,
+        system: "",
+        prompt: "test",
+        tools: {},
+        maxSteps: 1,
+        readWorkerSessionId: sentinel,
+        record: () => {},
+      }),
+    ).rejects.toThrow();
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(rows(f)).toEqual([]);
+    expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_generation").all()).toEqual([]);
+  });
+
+  it("commits ordered tool slots and only completed usage across SDK retry", async () => {
+    const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+    let calls = 0;
+    const model = new MockLanguageModelV4({
+      provider: "test",
+      modelId: "retry",
+      doGenerate: async (opts) => {
+        if (++calls === 1)
+          throw new APICallError({
+            message: "synthetic connection failure",
+            url: "https://example.invalid",
+            requestBodyValues: {},
+            isRetryable: true,
+          });
+        const result = await scripted.doGenerate(opts);
+        return { ...result, response: { id: "safe-provider-id" } };
+      },
+    });
+    const f = fixture(model, { ...reader, firstActivityMs: 9_000 });
+    const beforeTools: ReturnType<typeof rows>[] = [];
+    f.workspace.run = () => {
+      beforeTools.push(rows(f));
+      return { ok: true };
+    };
+    await f.start();
+    await vi.waitFor(() => expect(f.state()).toBe("complete"), { timeout: 8_000 });
+    expect(model.doGenerateCalls).toHaveLength(3);
+    expect(f.workspace.calls).toHaveLength(2);
+    expect(beforeTools).toHaveLength(2);
+    for (const saved of beforeTools) {
+      expect(saved).toMatchObject([
+        { attempt: 1, outcome: "unknown", usage_json: null },
+        { attempt: 2, outcome: "completed" },
+      ]);
+      expect(saved[0]?.request_key).toBe(saved[1]?.request_key);
+      expect(JSON.parse(saved[1]?.result_json ?? "null")).toMatchObject({
+        providerId: "safe-provider-id",
+        content: mockTools.map((tool, slot) => ({ toolName: tool.name, input: tool.input, slot })),
+      });
+    }
+    expect(rows(f).filter((row) => row.usage_json !== null)).toHaveLength(2);
+    expect(
+      f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
+    ).toHaveLength(2);
+  }, 11_000);
+
+  it.each([
+    "signed",
+    "redacted reasoning",
+    "redacted credential",
+    "unsupported option",
+    "extra signature fields",
+    "unsupported provider",
+    "invalid type",
+    "oversize",
+    "raw credential",
+    "encoded credential",
+  ])("preserves only bounded safe Anthropic reasoning signatures (%s)", async (kind) => {
+    const secret = "private signature test credential";
+    const fixtureSignature = Buffer.concat(
+      Array.from({ length: 9 }, (_, index) =>
+        createHash("sha512").update(`reasoning fixture ${index}`).digest(),
+      ),
+    ).toString("base64");
+    const signature =
+      kind === "invalid type"
+        ? 5
+        : kind === "oversize"
+          ? "ABCD".repeat(8193)
+          : kind === "raw credential"
+            ? secret
+            : kind === "encoded credential" || kind === "redacted credential"
+              ? Buffer.from(secret).toString("base64")
+              : fixtureSignature;
+    const providerMetadata = {
+      anthropic: {
+        [kind.startsWith("redacted") ? "redactedData" : "signature"]: signature,
+        ...(kind === "extra signature fields" ? { other: true } : {}),
+      },
+    };
+    const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+    const model = new MockLanguageModelV4({
+      provider: kind === "unsupported provider" ? "compatible.messages" : "anthropic.messages",
+      doGenerate: async (opts) => {
+        const result = await scripted.doGenerate(opts);
+        if (opts.prompt.some((message) => message.role === "tool")) return result;
+        return {
+          ...result,
+          content: [
+            {
+              type: "reasoning",
+              text: kind.startsWith("redacted") ? "" : "Check the named file.",
+              providerMetadata,
+            },
+            ...(kind === "unsupported option"
+              ? [
+                  {
+                    type: "text" as const,
+                    text: "Extra option.",
+                    providerMetadata: { anthropic: { unknown: true } },
+                  },
+                ]
+              : []),
+            ...result.content,
+          ],
+        };
+      },
+    });
+    const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(secret) });
+    await f.start();
+    const accepted = kind === "signed" || kind === "redacted reasoning";
+    await f.until(accepted ? "complete" : "error");
+    const snapshots = f.engine.database.sqlite
+      .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+      .all() as { input_json: string }[];
+    expect(model.doGenerateCalls).toHaveLength(accepted ? 2 : 1);
+    if (accepted) {
+      expect(model.doGenerateCalls[1]?.prompt).toEqual(
+        JSON.parse(snapshots[1]?.input_json ?? "null").prompt,
+      );
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject({
+        content: [{ type: "reasoning", providerMetadata }, { type: "tool-call" }],
+      });
+      expect(snapshots[1]?.input_json).toContain(fixtureSignature);
+      expect(f.workspace.calls).toHaveLength(1);
+    } else {
+      expect(snapshots).toHaveLength(1);
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toEqual({
+        disposition: "completed_result_rejected",
+      });
+      expect(f.workspace.calls).toHaveLength(0);
+    }
+  });
+
+  it.each(["", " \t\n", "{invalid"])(
+    "journals only blank tool arguments as an empty object (%j)",
+    async (input) => {
+      const scripted = scriptedModel([
+        { calls: [{ name: "git_status", input: {} }] },
+        { text: DONE },
+      ]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const result = await scripted.doGenerate(opts);
+          return {
+            ...result,
+            content: result.content.map((part) =>
+              part.type === "tool-call" ? { ...part, input } : part,
+            ),
+          };
+        },
+      });
+      const f = fixture(model, { ...reader, spec: { writesBranch: false, tools: ["git_status"] } });
+      const blank = input.trim() === "";
+      await f.start();
+      await f.until(blank ? "complete" : "error");
+      expect(model.doGenerateCalls).toHaveLength(blank ? 2 : 1);
+      expect(f.workspace.calls.map(({ tool, input }) => ({ tool, input }))).toEqual(
+        blank ? [{ tool: "git_status", input: {} }] : [],
+      );
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject(
+        blank
+          ? { content: [{ toolName: "git_status", input: {}, slot: 0 }] }
+          : { disposition: "completed_result_rejected" },
+      );
+    },
+  );
+
+  it("ends the refused Worker with one origin wake and no replay, extra step or resumed prompts", async () => {
+    const entered = gate();
+    const release = gate();
+    const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+    let call = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (opts) => {
+        if (++call === 1) {
+          entered.open();
+          await release.waiting;
+        }
+        return scripted.doGenerate(opts);
+      },
+    });
+    const f = fixture(model, {
+      ...reader,
+      spec: { ...reader.spec, limits: { ...testRole("explore").limits, maxSteps: 2 } },
+      maskCredential: exactCredentialMask("dummy configured credential"),
+    });
+    const original = ResumeStore.prototype.recordIntent;
+    let writes = 0;
+    vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementation(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      if (++writes === 2) throw new Error("synthetic storage refusal");
+      return original.apply(this, args);
+    });
+    const first = "Check the first queued item.";
+    const second = "Then check the second queued item.";
+    const next = "Continue after the store is ready.";
+    await f.start();
+    await entered.waiting;
+    await f.workers.prompt(f.row.id, first);
+    await f.workers.prompt(f.row.id, second);
+    release.open();
+    await f.until("error");
+    await expect(f.workers.prompt(f.row.id, next)).rejects.toBeInstanceOf(WorkerPromptRejected);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toHaveLength(1);
+    const wakes = f.matching(WORKER_FAILED);
+    expect(wakes).toHaveLength(1);
+    expect(f.engine.database.db.select().from(agentWake).all()).toContainEqual(
+      expect.objectContaining({ agentId: f.orchestrator.id, triggerId: wakes[0]?.id }),
+    );
+    expect(wakes[0]?.payload).toMatchObject({ reason: "worker_failed", journalUnsent: 2 });
+    expect(JSON.stringify(wakes)).not.toContain(first);
+    expect(JSON.stringify(wakes)).not.toContain(second);
+    const trigger = f.engine.log.get(wakes[0]?.id ?? "");
+    const thread = f.engine.board.getThread(f.issue.threadId ?? "");
+    if (!thread || !trigger) throw new Error("Missing Worker wake fixture.");
+    const input = orchestratorInput(f.engine, thread, f.orchestrator.id, trigger, new AliasTable());
+    expect(input.prompt).toContain(
+      '"disposition":"journal_refused_before_send","unsentInstructions":2',
+    );
+    expect(f.activities().filter(({ type }) => type === "error")).toMatchObject([
+      {
+        body: "The read Worker model journal refused the step before sending. Unsent queued instructions: 2.",
+      },
+    ]);
+    expect(f.workspace.calls).toHaveLength(1);
+  });
+
+  it.each([false, true])("leaves unsupported adapters unchanged with flag=%s", async (enabled) => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, {
+      ...reader,
+      journalReadWorkers: enabled,
+      unsupportedJournalAdapter: true,
+    });
+    await f.start();
+    await f.until("complete");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toEqual([]);
+  });
+
+  it.each(["intent refusal", "deadline after start"] as const)(
+    "records zero usage and the same unsent wake (%s)",
+    async (kind) => {
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, reader);
+      if (kind === "intent refusal") {
+        vi.spyOn(ResumeStore.prototype, "recordIntent").mockImplementationOnce(() => {
+          throw new Error("fixture write failed");
+        });
+      } else {
+        const original = ResumeStore.prototype.startAttempt;
+        vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+          this: ResumeStore,
+          ...args
+        ) {
+          const started = original.apply(this, args);
+          f.clock.advance(31 * 60_000);
+          return started;
+        });
+      }
+      await f.workers.prompt(f.row.id, "First queued fixture task.");
+      await f.workers.prompt(f.row.id, "Second queued fixture task.");
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(0);
+      expect(f.workspace.calls).toEqual([]);
+      expect(rows(f)).toMatchObject(
+        kind === "intent refusal"
+          ? []
+          : [
+              {
+                outcome: "failed",
+                usage_json: null,
+                result_json: '{"disposition":"not_sent_deadline_or_abort"}',
+              },
+            ],
+      );
+      expect(f.matching(WORKER_FAILED)).toMatchObject([
+        { payload: { reason: "worker_failed", journalUnsent: 2 } },
+      ]);
+      const turns = f.matching("model.turn").filter(({ payload }) => payload.role === "explore");
+      expect(turns).toMatchObject([
+        {
+          payload: {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0,
+          },
+        },
+      ]);
+      const spec = testRole("explore");
+      const budget = roleBudgetStatus(
+        f.engine.database.db,
+        f.project.id,
+        {
+          ...spec,
+          limits: {
+            ...spec.limits,
+            budget: { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 },
+          },
+        },
+        f.clock.now(),
+      );
+      expect(budget).toMatchObject({ used: 0, unknownCalls: 0, remaining: 100 });
+    },
+  );
+
+  it("classifies a caller abort after recordIntent as definitively unsent at the connector", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const original = ResumeStore.prototype.startAttempt;
+    const controller = new AbortController();
+    vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const started = original.apply(this, args);
+      controller.abort(new Error("Fixture canceled before transport."));
+      return started;
+    });
+    const record = vi.fn();
+    await expect(
+      f.engine.connector.run({
+        role: f.request.role,
+        model: f.request.model,
+        effort: null,
+        system: "",
+        prompt: "Fixture message.",
+        tools: {},
+        maxSteps: 1,
+        readWorkerSessionId: f.row.id,
+        signal: controller.signal,
+        record,
+      }),
+    ).rejects.toMatchObject({ unsentInstructions: 0 });
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+      }),
+    );
+    expect(rows(f)).toMatchObject([
+      { outcome: "failed", result_json: '{"disposition":"not_sent_deadline_or_abort"}' },
+    ]);
+  });
+
+  it.each([true, false])(
+    "checks usage before an otherwise successful result (%s)",
+    async (valid) => {
+      const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }, { text: DONE }]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            usage: {
+              inputTokens: { total: 10, noCache: 4, cacheRead: valid ? 5 : 12, cacheWrite: 1 },
+              outputTokens: { total: 2, text: 2, reasoning: undefined },
+            },
+          };
+        },
+      });
+      const f = fixture(model, reader);
+      await f.start();
+      await f.until(valid ? "complete" : "error");
+      expect(model.doGenerateCalls).toHaveLength(valid ? 2 : 1);
+      expect(f.workspace.calls).toHaveLength(valid ? 1 : 0);
+      expect(rows(f)[0]).toMatchObject(
+        valid
+          ? { outcome: "completed" }
+          : {
+              outcome: "failed",
+              usage_json: null,
+              result_json: '{"disposition":"completed_result_rejected"}',
+            },
+      );
+      if (!valid) {
+        const turns = f.matching("model.turn").filter(({ payload }) => payload.role === "explore");
+        expect(turns).toHaveLength(1);
+        expect(turns[0]?.payload).not.toHaveProperty("inputTokens");
+      }
+    },
+  );
+
+  it("closes a late provider response after cancellation without storing its content or running tools", async () => {
+    const reached = gate();
+    const release = gate();
+    const scripted = scriptedModel([{ calls: mockTools }]).model;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (opts) => {
+        reached.open();
+        await release.waiting;
+        return scripted.doGenerate(opts);
+      },
+    });
+    const f = fixture(model, reader);
+    await f.start();
+    await reached.waiting;
+    try {
+      await f.workers.cancel(f.row.id, "Stop the fixture.");
+      await f.until("canceled");
+    } finally {
+      release.open();
+    }
+    await vi.waitFor(() =>
+      expect(rows(f)).toMatchObject([
+        { outcome: "failed", usage_json: null, result_json: '{"disposition":"late_after_abort"}' },
+      ]),
+    );
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.workspace.calls).toEqual([]);
+    expect(f.state()).toBe("canceled");
+  });
+
+  it.each(["anthropic", "minimax-anthropic"] as const)(
+    "journals redacted reasoning and direct caller through the real %s adapter and mock transport",
+    async (adapter) => {
+      const minimax = adapter === "minimax-anthropic";
+      const modelId = minimax ? "MiniMax-M4" : "claude-sonnet-4-6";
+      const credential = "synthetic model credential";
+      const blob = Buffer.from("Synthetic opaque reasoning data").toString("base64");
+      const wire: Record<string, unknown>[] = [];
+      const fakeFetch: typeof fetch = async (input, init) => {
+        const request = new Request(input, init);
+        wire.push((await request.json()) as Record<string, unknown>);
+        return Response.json({
+          id: "msg_journal",
+          type: "message",
+          role: "assistant",
+          model: modelId,
+          usage: { input_tokens: 10, output_tokens: 3 },
+          stop_reason: wire.length === 1 ? "tool_use" : "end_turn",
+          content:
+            wire.length === 1
+              ? [
+                  { type: "redacted_thinking", data: blob },
+                  {
+                    type: "tool_use",
+                    id: "toolu_read",
+                    name: "read_file",
+                    input: { path: "src/a.ts" },
+                    caller: { type: "direct" },
+                  },
+                ]
+              : [{ type: "text", text: DONE }],
+        });
+      };
+      const entries = modelCatalog(
+        { candidate: ModelConfig.parse({ adapter, modelId }) },
+        {
+          fetch: fakeFetch,
+          env: { [minimax ? "MINIMAX_API_KEY" : "ANTHROPIC_API_KEY"]: credential },
+        },
+      );
+      const providerEntry = entries.candidate;
+      expect(providerEntry?.journalModel).toBeTypeOf("function");
+      const f = fixture(new MockLanguageModelV4(), { ...reader, providerEntry });
+      await f.start();
+      await f.until("complete");
+      expect(wire).toHaveLength(2);
+      const saved = f.engine.database.sqlite
+        .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
+        .all() as { input_json: string }[];
+      expect(saved).toHaveLength(2);
+      const providerOptions = { anthropic: { effort: "high", thinking: { type: "adaptive" } } };
+      for (const [index, request] of wire.entries()) {
+        const snapshot = JSON.parse(saved[index]?.input_json ?? "null");
+        if (minimax) {
+          expect(request).toMatchObject({
+            thinking: { type: "adaptive" },
+            output_config: { effort: "high" },
+          });
+          expect(snapshot).toMatchObject({ providerOptions });
+        } else {
+          expect(snapshot).not.toHaveProperty("providerOptions");
+        }
+      }
+      expect(JSON.stringify(wire[1])).toContain(blob);
+      expect(saved[1]?.input_json).toContain(blob);
+      const caller = { anthropic: { caller: { type: "direct" } } };
+      expect(JSON.parse(rows(f)[0]?.result_json ?? "null")).toMatchObject({
+        content: [{ type: "reasoning" }, { type: "tool-call", providerMetadata: caller }],
+      });
+      const parts = JSON.parse(saved[1]?.input_json ?? "null")
+        .prompt.filter(
+          (message: { role: string }) => message.role === "assistant" || message.role === "tool",
+        )
+        .flatMap((message: { content: unknown[] }) => message.content);
+      expect(parts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "tool-call", providerOptions: caller }),
+        ]),
+      );
+      expect(
+        parts.find((part: { type: string }) => part.type === "tool-result"),
+      ).not.toHaveProperty("providerOptions");
+      expect(JSON.stringify(wire[1])).toContain('"caller":{"type":"direct"}');
+      expect(JSON.stringify(saved)).not.toContain(credential);
+      expect(f.workspace.calls).toHaveLength(1);
+    },
+  );
+
+  const invalidCallers: NonNullable<
+    Extract<RawAnswer["content"][number], { type: "tool-call" }>["providerMetadata"]
+  >[] = [
+    { anthropic: { caller: { type: "code_execution_20260120", toolId: "toolu_fixture" } } },
+    { anthropic: { caller: { type: "direct", toolId: "unexpected" } } },
+    { anthropic: { caller: { type: "direct", toolId: undefined }, extra: "unexpected" } },
+    { other: { caller: { type: "direct" } } },
+  ];
+  it.each(invalidCallers)(
+    "rejects unapproved client tool metadata before tool handoff (%j)",
+    async (providerMetadata) => {
+      const scripted = scriptedModel([{ calls: mockTools.slice(0, 1) }]).model;
+      const model = new MockLanguageModelV4({
+        provider: "anthropic.messages",
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            content: answer.content.map((part) =>
+              part.type === "tool-call" ? { ...part, providerMetadata } : part,
+            ),
+          };
+        },
+      });
+      const f = fixture(model, reader);
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toHaveLength(0);
+      expect(rows(f)).toMatchObject([
+        {
+          outcome: "failed",
+          usage_json: null,
+          result_json: '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+    },
+  );
+
+  it.each([true, false])(
+    "counts only verified rejected-response usage for the Worker budget (%s)",
+    async (valid) => {
+      const sentinel = "private response data";
+      const scripted = scriptedModel([{ text: sentinel }]).model;
+      const model = new MockLanguageModelV4({
+        doGenerate: async (opts) => {
+          const answer = await scripted.doGenerate(opts);
+          return {
+            ...answer,
+            usage: {
+              inputTokens: { total: 10, noCache: 5, cacheRead: valid ? 3 : -3, cacheWrite: 2 },
+              outputTokens: { total: 8, text: 8, reasoning: undefined },
+              raw: { detail: sentinel },
+            },
+          };
+        },
+      });
+      const f = fixture(model, {
+        ...reader,
+        maskCredential: exactCredentialMask(sentinel),
+        providerEntry: { model, price: { inputPerMTok: 2, outputPerMTok: 3 } },
+      });
+      await f.start();
+      await f.until("error");
+      const turns = f.matching("model.turn").filter((turn) => turn.payload.role === "explore");
+      expect(turns).toHaveLength(1);
+      const turn = turns[0]?.payload;
+      expect(turn?.error).toMatch(/journal blocked/i);
+      if (valid) {
+        expect(turn).toMatchObject({
+          inputTokens: 10,
+          outputTokens: 8,
+          cacheReadTokens: 3,
+          cacheWriteTokens: 2,
+          costUsd: 0.000044,
+        });
+      } else {
+        expect(turn).not.toHaveProperty("inputTokens");
+        expect(turn).not.toHaveProperty("costUsd");
+      }
+      expect(turn).not.toHaveProperty("inputSha");
+      expect(JSON.stringify(turns)).not.toContain(sentinel);
+      expect(rows(f)).toMatchObject([
+        {
+          outcome: "failed",
+          usage_json: null,
+          result_json: '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+      const spec = testRole("explore");
+      const budget = roleBudgetStatus(
+        f.engine.database.db,
+        f.project.id,
+        {
+          ...spec,
+          limits: {
+            ...spec.limits,
+            budget: { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 },
+          },
+        },
+        f.clock.now(),
+      );
+      expect(budget).toMatchObject({ used: valid ? 18 : 0, unknownCalls: valid ? 0 : 1 });
+      expect(f.workspace.calls).toEqual([]);
+      expect(model.doGenerateCalls).toHaveLength(1);
+    },
+  );
+
+  it.each(["failed write", "escaped secret", "marker also unavailable"])(
+    "never dispatches tools or resends on completion rejection (%s)",
+    async (kind) => {
+      const sentinel = "private credential fixture";
+      const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+      const model = new MockLanguageModelV4({
+        provider: "test",
+        modelId: "reject",
+        doGenerate: async (opts) => {
+          const result = await scripted.doGenerate(opts);
+          if (kind !== "escaped secret") return result;
+          return {
+            ...result,
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "test",
+                toolName: "read_file",
+                input: '{"path":"\\u0070rivate credential fixture"}',
+              },
+            ],
+          };
+        },
+      });
+      const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(sentinel) });
+      if (kind !== "escaped secret") {
+        const write = vi
+          .spyOn(ResumeStore.prototype, "finishAttempt")
+          .mockImplementationOnce(() => {
+            throw new Error("fixture");
+          });
+        if (kind === "marker also unavailable")
+          write.mockImplementationOnce(() => {
+            throw new Error("fixture marker");
+          });
+      }
+      await f.start();
+      await f.until("error");
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(f.workspace.calls).toEqual([]);
+      const saved = rows(f);
+      expect(saved).toMatchObject([
+        {
+          outcome: kind === "marker also unavailable" ? null : "failed",
+          usage_json: null,
+          result_json:
+            kind === "marker also unavailable"
+              ? null
+              : '{"disposition":"completed_result_rejected"}',
+        },
+      ]);
+      expect(JSON.stringify(saved)).not.toContain(sentinel);
+      const input = f.engine.database.sqlite.prepare("SELECT * FROM resume_request_snapshot").all();
+      expect(JSON.stringify(input)).not.toContain(sentinel);
+    },
+  );
 });

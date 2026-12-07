@@ -86,6 +86,7 @@ export interface EngineOptions {
   /** The model for each role; the engine calls them only through its model connector. */
   models: ModelCatalog;
   enabledPlans?: ReadonlySet<PlanId>;
+  journalReadWorkers?: boolean;
   defaults: AssignmentDefaults;
   workers?: WorkerGateway;
   /** Authenticated runner stop for an owned read session after engine restart. */
@@ -178,7 +179,12 @@ export class Engine {
       now: () => clock.now(),
       random: options.random ?? systemIdSource.random,
     });
-    this.connector = new ModelConnector(options.models, this.clock, options.enabledPlans);
+    this.connector = new ModelConnector(
+      options.models,
+      this.clock,
+      options.enabledPlans,
+      options.journalReadWorkers ? () => this.database.sqlite : undefined,
+    );
     for (const target of ["coordinator", "orchestrator"] as const) {
       if (!this.connector.has(options.defaults[target])) {
         throw new Error(`The default ${target} model is not registered with the model connector.`);

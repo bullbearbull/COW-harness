@@ -1,6 +1,7 @@
 import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { type LanguageModelMiddleware, wrapLanguageModel } from "ai";
 import { z } from "zod";
 import { exactCredentialMask } from "../redaction.js";
 import { getAdapter, providerBaseURL } from "./adapters.js";
@@ -345,6 +346,12 @@ function modelEntry(
   return {
     ...metadata,
     model,
+    ...(adapter.id === "anthropic"
+      ? {
+          journalModel: (middleware: LanguageModelMiddleware) =>
+            wrapLanguageModel({ model, middleware }),
+        }
+      : {}),
     ...(apiKey ? { maskCredential: exactCredentialMask(apiKey) } : {}),
   };
 }

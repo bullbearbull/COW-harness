@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { type CredentialMask, redactText, sensitiveField } from "../redaction.js";
+import { z } from "zod";
+import {
+  type CredentialMask,
+  reasoningSignatureHasCredential,
+  redactText,
+  sensitiveField,
+} from "../redaction.js";
 
 export const RESUME_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_REFS = 4096;
@@ -47,7 +53,74 @@ function request(key: Request) {
   return [...scope(key), key.requestKey] as const;
 }
 
-function serialize(input: unknown, mask: CredentialMask): string {
+type SerializeMode = "sdk-input" | "sdk-result";
+
+function ownData(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  return descriptor?.enumerable && "value" in descriptor ? descriptor.value : undefined;
+}
+
+function onlyField(value: unknown, key: string): unknown {
+  const field = ownData(value, key);
+  if (field === undefined || Reflect.ownKeys(value as object).length !== 1)
+    throw new Error("unsafe resume snapshot");
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null)
+    throw new Error("invalid resume snapshot");
+  return field;
+}
+
+function serializeReasoningSignature(options: unknown, mask: CredentialMask): string {
+  const anthropic = onlyField(options, "anthropic");
+  const key = ownData(anthropic, "redactedData") === undefined ? "signature" : "redactedData";
+  const signature = onlyField(anthropic, key);
+  if (
+    typeof signature !== "string" ||
+    signature.length > 32 * 1024 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(signature) ||
+    Buffer.from(signature, "base64").toString("base64") !== signature ||
+    reasoningSignatureHasCredential(signature, mask)
+  )
+    throw new Error("unsafe resume snapshot");
+  return JSON.stringify({ anthropic: { [key]: signature } });
+}
+
+const DIRECT_CALLER = '{"anthropic":{"caller":{"type":"direct"}}}';
+
+function serializeDirectCaller(options: unknown): string {
+  const caller = onlyField(onlyField(options, "anthropic"), "caller");
+  if (
+    ownData(caller, "type") !== "direct" ||
+    (Object.getPrototypeOf(caller) !== Object.prototype &&
+      Object.getPrototypeOf(caller) !== null) ||
+    Reflect.ownKeys(caller as object).some((key) => key !== "type" && key !== "toolId")
+  )
+    throw new Error("unsafe resume snapshot");
+  const toolId = Object.getOwnPropertyDescriptor(caller, "toolId");
+  if (toolId !== undefined && (!("value" in toolId) || toolId.value !== undefined))
+    throw new Error("unsafe resume snapshot");
+  return DIRECT_CALLER;
+}
+
+const MiniMaxMessagesOptions = z.strictObject({
+  anthropic: z.strictObject({
+    effort: z.enum(["low", "medium", "high", "max"]).optional(),
+    thinking: z.strictObject({ type: z.literal("adaptive") }).optional(),
+    structuredOutputMode: z.literal("outputFormat").optional(),
+  }),
+});
+
+function serialize(
+  input: unknown,
+  mask: CredentialMask,
+  mode?: SerializeMode,
+  provider?: string,
+): string {
+  const sdkInput = mode === "sdk-input";
+  const messagesAdapter =
+    provider === "anthropic.messages" || provider === "minimax-anthropic.messages";
+  const directCalls = new Map<unknown, unknown>();
   let bytes = 0;
   const chunks: string[] = [];
   const push = (chunk: string) => {
@@ -67,8 +140,8 @@ function serialize(input: unknown, mask: CredentialMask): string {
       throw new Error("unsafe resume snapshot");
     push(JSON.stringify(value));
   };
-  const visit = (value: unknown, depth: number) => {
-    if (depth > 64) throw new Error("invalid resume snapshot");
+  const visit = (value: unknown, path: (string | number)[], role?: unknown) => {
+    if (path.length > 64) throw new Error("invalid resume snapshot");
     if (typeof value === "string") return safeString(value);
     if (
       value === null ||
@@ -85,7 +158,7 @@ function serialize(input: unknown, mask: CredentialMask): string {
         if (i) push(",");
         const descriptor = Object.getOwnPropertyDescriptor(value, i);
         if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
-        visit(descriptor.value, depth + 1);
+        visit(descriptor.value, [...path, i], role);
       }
       push("]");
       return;
@@ -94,11 +167,86 @@ function serialize(input: unknown, mask: CredentialMask): string {
     if (prototype !== Object.prototype && prototype !== null)
       throw new Error("invalid resume snapshot");
     const keys = Object.keys(value).sort();
-    if (keys.length !== Reflect.ownKeys(value).length) throw new Error("invalid resume snapshot");
+    if (
+      Reflect.ownKeys(value).length !==
+      keys.length +
+        (sdkInput && Object.getOwnPropertyDescriptor(value, "~standard")?.enumerable === false
+          ? 1
+          : 0)
+    )
+      throw new Error("invalid resume snapshot");
     push("{");
-    for (const [i, key] of keys.entries()) {
+    let emitted = false;
+    for (const key of keys) {
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
+      if (sdkInput && descriptor.value === undefined) continue;
+      if (
+        sdkInput &&
+        path.length === 0 &&
+        key === "providerOptions" &&
+        provider === "minimax-anthropic.messages"
+      ) {
+        if (emitted) push(",");
+        emitted = true;
+        push('"providerOptions":');
+        visit(MiniMaxMessagesOptions.parse(descriptor.value), [key]);
+        continue;
+      }
+      const promptPart =
+        sdkInput &&
+        key === "providerOptions" &&
+        path.length === 4 &&
+        path[0] === "prompt" &&
+        typeof path[1] === "number" &&
+        path[2] === "content" &&
+        typeof path[3] === "number";
+      const resultPart =
+        mode === "sdk-result" &&
+        key === "providerMetadata" &&
+        path.length === 2 &&
+        path[0] === "content" &&
+        typeof path[1] === "number";
+      if (messagesAdapter && (promptPart || resultPart)) {
+        const type = ownData(value, "type");
+        const callId = ownData(value, "toolCallId");
+        const name = ownData(value, "toolName");
+        if (
+          promptPart &&
+          role === "tool" &&
+          type === "tool-result" &&
+          typeof callId === "string" &&
+          typeof name === "string" &&
+          directCalls.get(callId) === name
+        ) {
+          // AI SDK copies caller onto the client result. The Messages adapter
+          // ignores it there; retain the metadata only on the paired tool call.
+          serializeDirectCaller(descriptor.value);
+          continue;
+        }
+        if (
+          (resultPart || role === "assistant") &&
+          (type === "reasoning" || type === "tool-call")
+        ) {
+          const serialized =
+            type === "reasoning"
+              ? serializeReasoningSignature(descriptor.value, mask)
+              : serializeDirectCaller(descriptor.value);
+          if (
+            promptPart &&
+            type === "tool-call" &&
+            typeof callId === "string" &&
+            typeof name === "string"
+          )
+            directCalls.set(callId, name);
+          if (emitted) push(",");
+          emitted = true;
+          push(JSON.stringify(key));
+          push(":");
+          push(serialized);
+          continue;
+        }
+      }
       const isCounter =
         USAGE_COUNTERS.has(key) &&
         (descriptor.value === null ||
@@ -108,14 +256,24 @@ function serialize(input: unknown, mask: CredentialMask): string {
         /^(?:auth|apikey|privatekey)$/i.test(key.replace(/[^a-z]/gi, ""))
       )
         throw new Error("unsafe resume snapshot");
-      if (i) push(",");
+      if (emitted) push(",");
+      emitted = true;
       safeString(key);
       push(":");
-      visit(descriptor.value, depth + 1);
+      visit(
+        descriptor.value,
+        [...path, key],
+        path.length === 2 &&
+          path[0] === "prompt" &&
+          typeof path[1] === "number" &&
+          key === "content"
+          ? ownData(value, "role")
+          : role,
+      );
     }
     push("}");
   };
-  visit(input, 0);
+  visit(input, []);
   return chunks.join("");
 }
 
@@ -238,10 +396,17 @@ export class ResumeStore {
     input: unknown,
     eventSeqs: readonly number[],
     at: string,
+    mode?: "sdk-input",
   ): { snapshotId: string; replay: boolean } {
     const args = this.#writeRequest(key);
     if (eventSeqs.length > MAX_REFS) throw new Error("too many resume references");
-    const inputJson = serialize(input, this.mask);
+    const provider = mode === "sdk-input" ? ownData(input, "provider") : undefined;
+    const inputJson = serialize(
+      input,
+      this.mask,
+      mode,
+      typeof provider === "string" ? provider : undefined,
+    );
     return this.sqlite
       .transaction(() => {
         const readSize = this.sqlite.prepare(
@@ -331,9 +496,18 @@ export class ResumeStore {
     usage: unknown,
     at: string,
     result: unknown = null,
+    sdkResultProvider?: string,
   ): boolean {
     const usageJson = usage === null ? null : serialize(usage, this.mask);
-    const resultJson = result === null ? null : serialize(result, this.mask);
+    const resultJson =
+      result === null
+        ? null
+        : serialize(
+            result,
+            this.mask,
+            sdkResultProvider === undefined ? undefined : "sdk-result",
+            sdkResultProvider,
+          );
     if (Buffer.byteLength(usageJson ?? "") + Buffer.byteLength(resultJson ?? "") > RESUME_MAX_BYTES)
       throw new Error("resume attempt exceeds 8 MiB");
     return (

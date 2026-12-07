@@ -5,17 +5,24 @@ import {
   generateText,
   isStepCount,
   type LanguageModel,
+  type LanguageModelMiddleware,
   type LanguageModelUsage,
   RetryError,
   type ToolSet,
   wrapLanguageModel,
 } from "ai";
 import type { Clock } from "../clock.js";
+import type { OpenedDatabase } from "../db/open.js";
 import { type CredentialMask, maskExactCredentials, redactText } from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
+import {
+  ReadWorkerJournalResultRejected,
+  ReadWorkerJournalUnsent,
+  readWorkerSendJournal,
+} from "./send-journal.js";
 import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
 
 /** US dollars per million tokens. Cached input costs the input price when its own price is absent. */
@@ -28,6 +35,8 @@ export interface ModelPrice {
 
 export interface ModelEntry {
   model: Exclude<LanguageModel, string>;
+  /** Opt-in for adapters whose normalized options and continuation metadata are tested. */
+  journalModel?: (middleware: LanguageModelMiddleware) => Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
   unavailableReason?: "missing_api_key" | "plan_preset_disabled";
@@ -81,7 +90,8 @@ export type ModelErrorKind =
   | "other";
 
 /** A run that ended with an error. The message is shortened and has secrets masked. */
-export interface ModelErrorRecord {
+export interface ModelErrorRecord extends Partial<ReturnType<typeof tokens>> {
+  costUsd?: number | null;
   provider: string;
   model: string;
   modelName: string;
@@ -105,6 +115,9 @@ export interface ModelRun {
   maxSteps: number;
   workerGenerate?: typeof generateText<ToolSet>;
   captureInput?: boolean;
+  /** ID from a server-owned read Worker session row, never from model input. */
+  readWorkerSessionId?: string;
+  checkWorkerTime?: () => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
@@ -123,7 +136,12 @@ export class ModelConnector {
   readonly #clock: Clock;
   readonly #enabledPlans: ReadonlySet<PlanId>;
 
-  constructor(catalog: ModelCatalog, clock: Clock, enabledPlans: ReadonlySet<PlanId> = new Set()) {
+  constructor(
+    catalog: ModelCatalog,
+    clock: Clock,
+    enabledPlans: ReadonlySet<PlanId> = new Set(),
+    private readonly journalDb?: () => OpenedDatabase["sqlite"],
+  ) {
     this.#entries = catalog;
     this.#clock = clock;
     this.#enabledPlans = new Set(enabledPlans);
@@ -247,10 +265,26 @@ export class ModelConnector {
       if (entry.unavailableReason === "missing_api_key") throw missingProviderKeyError();
       if (entry.unavailableReason === "plan_preset_disabled" && entry.plan !== undefined)
         throw new PlanPresetDisabled(entry.plan);
+      const journal =
+        this.journalDb &&
+        entry.journalModel &&
+        request.readWorkerSessionId !== undefined &&
+        request.role !== "coordinator" &&
+        request.role !== "orchestrator"
+          ? readWorkerSendJournal(
+              this.journalDb(),
+              this.#clock,
+              request.readWorkerSessionId,
+              request.role,
+              entry.maskCredential,
+              request.checkWorkerTime,
+            )
+          : undefined;
+      const modelAtBoundary = (journal && entry.journalModel?.(journal.middleware)) ?? entry.model;
       const model = !request.captureInput
-        ? entry.model
+        ? modelAtBoundary
         : wrapLanguageModel({
-            model: entry.model,
+            model: modelAtBoundary,
             middleware: {
               transformParams: async ({ params }) => {
                 // At this boundary SDK preparation (including any Worker override)
@@ -295,6 +329,7 @@ export class ModelConnector {
         tools: request.tools,
         stopWhen: isStepCount(request.maxSteps),
         onStepStart: () => {
+          journal?.nextStep();
           snapshot = undefined;
           captureFailed = false;
           started = this.#clock.now();
@@ -327,8 +362,13 @@ export class ModelConnector {
     } catch (error) {
       const failure = describeError(error, mask);
       const cause = RetryError.isInstance(error) ? error.lastError : error;
-      const canceled =
-        request.signal?.aborted || (cause instanceof Error && cause.name === "AbortError");
+      const rejectedUsage =
+        cause instanceof ReadWorkerJournalResultRejected ? cause.usage : undefined;
+      const omitSnapshot =
+        request.signal?.aborted ||
+        cause instanceof ReadWorkerJournalResultRejected ||
+        cause instanceof ReadWorkerJournalUnsent ||
+        (cause instanceof Error && cause.name === "AbortError");
       recordTurn(
         {
           provider: entry.model.provider,
@@ -336,14 +376,26 @@ export class ModelConnector {
           modelName: request.model,
           effort,
           ...failure,
+          ...(cause instanceof ReadWorkerJournalUnsent
+            ? {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                costUsd: 0,
+              }
+            : rejectedUsage === undefined
+              ? {}
+              : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
         },
-        canceled ? undefined : snapshot,
-        !canceled && captureFailed,
+        omitSnapshot ? undefined : snapshot,
+        !omitSnapshot && captureFailed,
       );
       if (
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||
-        cause instanceof PlanPresetDisabled
+        cause instanceof PlanPresetDisabled ||
+        cause instanceof ReadWorkerJournalUnsent
       )
         throw cause;
       // SDK errors can carry whole upstream responses and request metadata.
