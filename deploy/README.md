@@ -234,15 +234,25 @@ write Worker still requires the existing full runner credential (distinct
 from the read token), a verified checkout source, a persistent database,
 and a runner that supports cancelable preparation, exact session ownership,
 independent process verification, and bundle finalization.
-Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
-server's existing full runner credential needed for recovery and cleanup.
-For a custom Runner deployment with writes disabled and no write work to
-recover, leave `COW_SERVER_RUNNER_TOKEN` empty or unset. The base Compose
-file uses the bundled full credential for recovery at the bundled URL. For
-a bundled deployment with no write recovery needed, an operator can withhold
-that credential from the server by setting its `COW_RUNNER_TOKEN` environment
-entry to the empty string in a separate Compose override, alongside
-`COW_WORKER_WRITES=0`. Do not unset the bundled runner service's token.
+Setting `COW_WORKER_WRITES=0` stops new writes. It does not remove the
+full runner credential from the server or reduce the credential's permissions.
+Base Compose still passes the bundled full credential for recovery and cleanup.
+If you use the bundled runner and have no write work to recover, append a
+local, server-only Compose override after `deploy/docker-compose.yml`:
+
+```yaml
+services:
+  server:
+    environment:
+      COW_WORKER_WRITES: "0"
+      COW_RUNNER_TOKEN: ""
+```
+
+The explicit empty value overrides the server's base token and its
+`.env` entry. Do not change the bundled runner service's token or the
+separate read-only token. For a custom runner, use the custom runner override
+instead and leave `COW_SERVER_RUNNER_TOKEN` empty or unset only when there
+is no write work to recover.
 Verified results are retained on the server without host publication.
 Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
 `apply_checkpoint` to the intended write Worker's saved role tools. Neither
@@ -312,12 +322,15 @@ Set `COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to the custom runner's own full
 credential for writes or recovery. Leave it empty or unset only if no write
 work needs recovery and the server should not have full runner access.
 
-Before upgrading or restarting a server that has outstanding write work
-on a custom runner, set `COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to the full
-credential of that same runner and use the override above. This applies
-even with `COW_WORKER_WRITES=0`; starting new work and recovering existing
-work are separate. With no full credential, startup preserves interrupted
-preparation and warns without printing the address or credentials. Restore
+### Before restarting during an upgrade
+
+If write work is pending on a custom runner, set
+`COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to that same runner's full
+credential before restarting the upgraded server with the override above.
+Custom runners have the same full-credential recovery requirement as the
+bundled runner, even with `COW_WORKER_WRITES=0`. Without that credential,
+the startup write client cannot recover interrupted preparation; the server
+preserves it and warns without printing the address or credentials. Restore
 the same runner and credential before retrying recovery.
 
 New interrupted preparations are bound to a fingerprint of the configured
