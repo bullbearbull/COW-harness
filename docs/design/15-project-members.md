@@ -301,12 +301,12 @@ action based on old context must still satisfy current actor/effect policy.
 4. Dedicated Members & Permissions UI, credential delivery/rotation and
    migration/rollback operator docs. Update `07-stack.md` setup/migrations,
    `09-environment.md` bootstrap and credential handling, and the design
-   index in `README.md`. After enabling member answers, downgrade to a
-   version that understands their delivery dispositions, or first isolate
-   unconfirmed member answers from the older server’s card, memory and
-   history readers while preserving the original audit records. Roll out
-   after owner regressions, isolation tests, and the authorization/event
-   review all pass.
+   index in `README.md`. After enabling member answers, downgrade only to a
+   version that understands their delivery dispositions. A downgrade to an
+   older owner-only version requires every member answer to be confirmed
+   delivered or explicitly resolved by the owner without adopting its choice,
+   with the audit records preserved. Add a rollback preflight that refuses
+   the downgrade while any member answer is queued, held, started or uncertain.
 
 ### Proposed contract and storage work
 
