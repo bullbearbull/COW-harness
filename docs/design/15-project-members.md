@@ -177,27 +177,42 @@ In one ordered transaction, check current project/card/answer bindings, the
 actual author, the original credential ID and active status, the exact
 membership revision, and current permission for informational decisions only.
 The same transaction records exactly one disposition: start, hold or
-terminal refusal. Serialize membership and credential changes with this
-transaction; a start commits only if the original credential, revision and
-permission are still valid at commit. If revocation commits first, a stale
-earlier read or queue entry cannot start a turn.
+terminal refusal. Serialize membership and credential changes and card
+changes (including withdrawal) with this transaction. A start commits only
+if authorization, card binding and the card's eligible answer state still
+match at commit. A prior revocation or card withdrawal cannot be bypassed
+by a stale read or queue entry.
 
 An unstarted answer from the current revision proceeds if still authorized.
 A revision mismatch (including removal followed by re-add), an unresolved
 binding, or a transient authorization lookup failure holds without dispatch;
 a definitive denial after the revision/binding checks (such as a revoked
 credential or no current informational permission) records a deduplicated
-terminal refusal. Neither a replacement credential nor a later role change
-silently resumes the answer. Preserve the existing owner path for historical
-owner records without a member authorization record.
+terminal refusal. Retry only a hold caused by a transient lookup failure:
+on recovery or the next consumer fence attempt, rerun the entire check
+under a bounded retry policy; on exhaustion leave it for owner resolution.
+Revision/binding holds and terminal refusals go to owner resolution, not
+automatic retry. A replacement credential or role change never resumes the
+answer. Preserve the existing owner path for historical owner records
+without a member authorization record.
+
+The existing Router resets the agent-chain counter when preparing a
+principal wake. For decision answers, keep that reset owner-only:
+accepting, queuing, holding or refusing a member answer does not reset it.
+Any future member reset requires explicit permission and scope and a check
+at authorized consumer commit, never a pre-acceptance reset.
 
 A committed start is an admission boundary, not proof of delivery. On
 restart, handle an existing start before attempting a new authorization
 decision for that answer: if no completion is recorded, record interrupted
 (delivery uncertain) without resending. A later revocation cannot reclassify
-it as never sent. Keep completed dispositions unchanged. Check owner
-authority separately for external-effect execution and preserve existing
-reconciliation and pinned-revision protections.
+it as never sent. A live model failure after start records a distinct
+failed disposition (`decision.answer_processed`, reason `failed`); partial
+tool effects may already exist. Both failed and interrupted require
+outcome reconciliation before replacement or any explicitly authorized
+new attempt, never automatic resend. Keep completed dispositions
+unchanged. Check owner authority separately for external-effect execution
+and preserve existing reconciliation and pinned-revision protections.
 
 ### Accepted answers, visibility and owner resolution
 
@@ -207,13 +222,17 @@ refusing delivery does not undo those writes. Record a separate durable
 delivery disposition, keyed to the accepted answer event, and project it in
 the card, thread history, decision memory and operating UI. Distinguish
 accepted and queued, held (not delivered), refused (not delivered),
-interrupted (delivery uncertain), and confirmed delivered. Do not infer
-delivery from the original choice, an answered card, a memory row, thread
-status or a start marker; require a recorded successful completion.
-Worker and Orchestrator projections must not surface a held or refused
-choice through any later history, card or memory read as a delivered choice
-or operative instruction. If visible for explanation, label it explicitly
-as non-actionable; the audit view retains the original choice and author.
+started (pending completion), interrupted (delivery uncertain), failed
+(delivery uncertain; possible partial effects), and confirmed delivered.
+Require recorded successful completion for confirmed delivery; the
+original choice, card, memory row, thread or start marker is not proof.
+Worker and Orchestrator must not receive an unconfirmed choice as an
+operative instruction via history, card or memory, including in moves
+already ahead of the answer or in any other turn. Only the answer's own
+authorized, fenced turn receives its bound choice as the direct input.
+Any explanatory projection of queued, held, refused, started,
+interrupted or failed choices is non-actionable. Audit retains the
+original choice and author.
 
 The system records hold/refusal and reconciles the thread's current
 decision-blocking projection from durable dispositions, without undoing
@@ -228,8 +247,8 @@ expected card revision, disposition and current thread state before
 committing so that resolution cannot overwrite newer progress. Do not edit
 the old memory row, impersonate the member, adopt the old answer silently,
 or replay it as the owner; append a resolution linked to the original
-author and answer. An interrupted answer requires outcome reconciliation
-before deciding whether to issue a fresh question, not automatic replay.
+author and answer. Reconcile an interrupted or failed answer before
+issuing a fresh question; do not replay it automatically.
 
 Trust is provenance, not capability. Authenticated direct human text keeps
 `principal` with its real author and project at creation. Worker and
