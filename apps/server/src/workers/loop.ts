@@ -952,6 +952,13 @@ export class BuiltinWorkers implements WorkerGateway {
               observeWorkerPreflight: (notSent) => {
                 preflight = notSent;
               },
+              readWorkerLimits: () =>
+                session.deadline === undefined
+                  ? undefined
+                  : {
+                      steps: remaining,
+                      millis: Math.max(0, session.deadline.at - this.#deps.clock.now()),
+                    },
               checkWorkerTime: () => {
                 // Let the journal classify a definitely unsent attempt before
                 // the generic abort race can replace it with an untyped timeout.
