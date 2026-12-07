@@ -307,6 +307,7 @@ action based on old context must still satisfy current actor/effect policy.
    delivered or explicitly resolved by the owner without adopting its choice,
    with the audit records preserved. Add a rollback preflight that refuses
    the downgrade while any member answer is queued, held, started or uncertain.
+   Roll out after owner regressions, isolation tests, and the authorization/event review all pass.
 
 ### Proposed contract and storage work
 
