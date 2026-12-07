@@ -134,6 +134,7 @@ export class WorkerFinalizer {
   async recover(): Promise<void> {
     const { log, board } = this.#deps;
     this.#deps.lifetime?.throwIfAborted();
+    this.#retryTerminalNotices();
     const started = new Map(
       log.list({ types: ["session.started"], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => {
         const refs = z.array(z.string()).safeParse(line.payload.unpushedRefs);
@@ -221,6 +222,7 @@ export class WorkerFinalizer {
   async issueReady(issueId: string): Promise<void> {
     const existing = this.#recovering.get(issueId);
     if (existing !== undefined) return existing;
+    this.#retryTerminalNotices(issueId);
     const { board } = this.#deps;
     const pending = board.listSessions(issueId).flatMap((session) => {
       if (
@@ -249,6 +251,23 @@ export class WorkerFinalizer {
       .finally(() => this.#recovering.delete(issueId));
     this.#recovering.set(issueId, task);
     return task;
+  }
+
+  #retryTerminalNotices(issueId?: string): void {
+    try {
+      const finishes = this.#deps.board.finalizedWorkerHolds(
+        [REDACTED_RESULT_REASON, UNKNOWN_RESULT_HOLD_REASON],
+        issueId,
+      );
+      for (const finish of finishes) {
+        if (this.#deps.lifetime?.aborted) return;
+        const notice = resultHoldNotice(finish);
+        // Deduplicate against the durable audit record. Never reenter finalization.
+        if (notice !== undefined) this.#tryRecoveryNotice(finish.sessionId, notice);
+      }
+    } catch {
+      console.warn("Could not check finalized Worker recovery notices.");
+    }
   }
 
   #signal(signal?: AbortSignal): AbortSignal | undefined {

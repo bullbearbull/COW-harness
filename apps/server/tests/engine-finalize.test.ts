@@ -4193,3 +4193,69 @@ it("reconciles an outstanding recovery notice on demand without redoing Worker c
   ).toMatchObject([{ line: { causedBy: notices[0]?.line.id } }]);
   expect(f.git.pushes).toEqual([]);
 });
+
+it.each([
+  ["canceled", "startup"],
+  ["error", "startup"],
+  ["canceled", "Worker action"],
+  ["error", "Worker action"],
+] as const)("restores an omitted notice for a finalized %s session at %s", async (state, via) => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  board.beginFinish(f.session, state, [], true);
+  board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+  board.setSessionState(f.session, state, { ...boardMeta(f), projectId: f.projectId });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const write = vi
+    .spyOn(board, "addActivity")
+    .mockImplementationOnce(() => {
+      throw new Error("Fixture notice write failed.");
+    })
+    .mockImplementationOnce(() => {
+      throw new Error("Fixture notice retry failed.");
+    });
+  const stop = vi.spyOn(f.workspace, "stopAll");
+  await f.finalizer.recover();
+  const finalized = board.getSession(f.session)?.finalizedAt;
+  expect(finalized).toEqual(expect.any(String));
+  expect(board.getSession(f.session)?.state).toBe(state);
+  expect(write).toHaveBeenCalledTimes(2);
+  const notices = () =>
+    log
+      .list({ sessionId: f.session, types: ["activity.created"] })
+      .filter(
+        ({ line }) => line.payload.type === "error" && line.payload.body === REDACTED_RESULT_NOTICE,
+      );
+  expect(notices()).toHaveLength(0);
+  const operations = [...f.workspace.operations];
+  const knownStops = stop.mock.calls.length;
+  const retry = () =>
+    via === "startup" ? f.finalizer.recover() : f.finalizer.issueReady(f.issueId);
+  await retry();
+  expect(notices()).toHaveLength(1);
+  await retry();
+  await f.finalizer.recover();
+  await f.finalizer.issueReady(f.issueId);
+  expect(notices()).toHaveLength(1);
+  expect(write).toHaveBeenCalledTimes(3);
+  expect(f.workspace.operations).toEqual(operations);
+  expect(stop).toHaveBeenCalledTimes(knownStops);
+  expect(board.getSession(f.session)).toMatchObject({ state, finalizedAt: finalized });
+  expect(log.list({ sessionId: f.session, types: ["session.worker_failed"] })).toHaveLength(0);
+  expect(f.git.pushes).toEqual([]);
+});
+
+it("does not add an advisory for a finalized legacy retain-only error", async () => {
+  const f = await fixture();
+  const { board } = f.engine;
+  board.beginFinish(f.session, "error", [], true);
+  board.setSessionState(f.session, "error", { ...boardMeta(f), projectId: f.projectId });
+  await f.finalizer.recover();
+  expect(board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
+  const write = vi.spyOn(board, "addActivity");
+  const operations = [...f.workspace.operations];
+  await f.finalizer.recover();
+  await f.finalizer.issueReady(f.issueId);
+  expect(write).not.toHaveBeenCalled();
+  expect(f.workspace.operations).toEqual(operations);
+});

@@ -1904,6 +1904,25 @@ export class Board extends BoardData {
       .all();
   }
 
+  finalizedWorkerHolds(reasons: string[], issueId?: string): FinishRow[] {
+    return this.#db
+      .select({ finish: t.workerFinish })
+      .from(t.workerFinish)
+      .innerJoin(t.agentSession, eq(t.agentSession.id, t.workerFinish.sessionId))
+      .where(
+        and(
+          eq(t.agentSession.writes, true),
+          isNotNull(t.agentSession.finalizedAt),
+          inArray(t.agentSession.state, ["canceled", "error"]),
+          eq(t.workerFinish.retainOnly, true),
+          inArray(sql<string>`json_extract(${t.workerFinish.proposal}, '$.holdReason')`, reasons),
+          issueId === undefined ? undefined : eq(t.agentSession.issueId, issueId),
+        ),
+      )
+      .all()
+      .map(({ finish }) => finish);
+  }
+
   listClosedRecoveryIssues(): IssueRow[] {
     return this.#db
       .selectDistinct({ issue: t.issue })
