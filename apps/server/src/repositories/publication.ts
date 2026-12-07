@@ -22,10 +22,13 @@ const Opened = z
   })
   .transform(({ draft, ...value }) => ({ ...value, ...(draft ? { draft } : {}) }));
 const hash = (data: unknown) => createHash("sha256").update(canonicalJson(data)).digest("hex");
-const uncertain = () =>
+const uncertain = (requiresDraft = false) =>
   new ToolFailure(
     "conflict",
-    "The pull request creation outcome is unknown. It was not sent again.",
+    "The pull request creation outcome is unknown. It was not sent again." +
+      (requiresDraft
+        ? " Ask the project owner to verify the original PR and restore it to Draft before retrying this request."
+        : ""),
   );
 const changed = () =>
   new ToolFailure("conflict", "The pull request was already requested with different data.");
@@ -240,7 +243,7 @@ export async function openPublicationPull({
         record.expectedHead,
         record.inputHash === inputHash,
       );
-      if (found === null) throw uncertain();
+      if (found === null) throw uncertain(record.inputHash === inputHash);
       return found;
     }
     // Older empty receipts cannot prove which completed generation they belong to.

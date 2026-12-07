@@ -2530,6 +2530,64 @@ describe("repository tools", () => {
     expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
   });
 
+  it("keeps an uncertain promoted PR fenced until its owner restores the original draft", async () => {
+    const f = await pairedPublicationFixture();
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Publish",
+      body: "Fixture.",
+      idempotencyKey: "draft-recovery",
+    };
+    const open = f.repo.openPullRequest.bind(f.repo);
+    let saved: Awaited<ReturnType<typeof open>> | undefined;
+    let lookupState: "hidden" | "ready" | "draft" = "hidden";
+    const create = vi.spyOn(f.repo, "openPullRequest").mockImplementationOnce(async (request) => {
+      saved = await open(request);
+      throw new Error("Fixture response lost.");
+    });
+    const find = vi.fn(async () => {
+      if (saved === undefined || lookupState === "hidden") return null;
+      const { draft: _draft, ...ordinary } = saved;
+      return lookupState === "ready" ? ordinary : saved;
+    });
+    Object.assign(f.repo, { findOpenPullRequest: find });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "upstream" });
+
+    // The rollback runbook's read-only query must find this pending draft claim.
+    const pending = () =>
+      f.engine.database.sqlite
+        .prepare(
+          "SELECT project_id, attempt, expected_head FROM external_effect WHERE key LIKE 'pull-open:%' AND result IS NULL;",
+        )
+        .all();
+    expect(pending()).toEqual([
+      expect.objectContaining({ project_id: f.projectId, expected_head: saved?.headSha }),
+    ]);
+    lookupState = "ready";
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("restore it to Draft"),
+    });
+    expect(() =>
+      f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "alternate" }),
+    ).toThrow(/Recover an unconfirmed PR opening/u);
+
+    // The owner verified the original PR on the host and restored it to Draft.
+    lookupState = "draft";
+    expect(await ok(f, f.call, "pr_open", input)).toMatchObject({
+      number: saved?.number,
+      draft: true,
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pending()).toEqual([]);
+    expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(1);
+    expect(() =>
+      f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "alternate" }),
+    ).not.toThrow();
+  });
+
   it("does not adopt a lookup whose scoped status disagrees or resend the mutation", async () => {
     const f = await publicationFixture();
     const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };

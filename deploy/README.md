@@ -250,6 +250,32 @@ The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
 
+### Recover an unconfirmed PR opening
+
+If Setup blocks changes to the repository or base branch because a PR opening
+is unconfirmed, leave the repository settings and claim intact. A lost create
+response is not evidence that no PR was opened. Matching head SHA, base, title,
+and body do not distinguish a promoted draft from a separately opened PR.
+
+1. The project owner must independently identify the original PR on the host
+   using its creation and review history and the original COW request. Do not
+   infer authorship solely from matching metadata, and never edit another PR
+   to match the request. If the PR cannot be verified or is already merged,
+   leave the claim unresolved and escalate rather than guessing.
+2. If that verified PR is ready for review, use GitHub’s
+   [Convert to draft](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/changing-the-stage-of-a-pull-request)
+   action.
+   If it is closed and unmerged, reopen that same PR first if the host permits.
+   Its head SHA, head branch/repository, base, title and body must still match
+   the original request. Do not reset the branch or edit the PR to force a match.
+3. From the original COW thread, retry the same `pr_open` request with the same
+   input and idempotency key, if one was supplied. The upgraded server reads
+   the existing open draft and records it without sending another create.
+   Confirm the returned PR number and draft status before retrying the Setup
+   change. If the host does not permit recovery or COW still cannot confirm
+   the result, keep the fence and raise the case for manual review. Do not
+   delete or edit claim rows.
+
 ## Roll back an upgrade
 
 Before upgrading, stop the server and take a consistent backup of its SQLite
@@ -273,6 +299,24 @@ chat message, a decision answer, or a board write. Check the existing result
 before retrying. If a code-only rollback retains the upgraded database, an older
 server may return 409 for a review comment retry with a newer `h1:` receipt,
 even when that comment is already saved.
+
+Before a code-only rollback retaining this SQLite database, resolve every
+pending PR-open claim using the upgraded server. It records a draft-mode
+input hash that older code does not recognize. Stop the upgraded server and
+wait for exit, then check the stopped database read-only:
+
+```sh
+sqlite3 -readonly /path/to/cow.db "SELECT project_id, attempt, expected_head
+FROM external_effect WHERE key LIKE 'pull-open:%' AND result IS NULL;"
+```
+
+The query must succeed and return zero rows before starting the older server.
+This check covers all projects, including older claims with no project ID.
+If it reports any rows, postpone rollback, restart only the upgraded server,
+and follow the PR recovery procedure above. Stop it and repeat the check.
+Do not clear claims in SQLite just to pass. If an unresolved case cannot be
+recovered, keep the upgraded server or evaluate a version-matched backup with
+the external effects explicitly reconciled.
 
 During a code-only rollback, an older server may not recognize Worker result
 or question wakes for the Orchestrator (`session.worker_completed`,
