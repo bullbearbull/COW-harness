@@ -13,7 +13,7 @@ import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
-import { ReadOwnership } from "../src/db/read-ownership.js";
+import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
@@ -3282,6 +3282,193 @@ describe("read Worker send journal", () => {
     expect(f.state()).toBe("awaitingInput");
     expect(f.matching("session.canceled")).toEqual([]);
   });
+
+  function beforeOwnershipRead(observe: (cleanup: boolean | undefined) => void) {
+    const claim = ReadOwnership.prototype.claim;
+    vi.spyOn(ReadOwnership.prototype, "claim").mockImplementation(function (
+      this: ReadOwnership,
+      key,
+    ) {
+      const owner = claim.call(this, key);
+      if (owner === undefined) return;
+      return {
+        ...owner,
+        assert: (cleanup) => {
+          observe(cleanup);
+          owner.assert(cleanup);
+        },
+      };
+    });
+  }
+
+  it("rejects a cancel joining a successful read during stopAll", async () => {
+    const entered = gate();
+    const release = gate();
+    const f = fixture(scriptedModel([{ text: DONE }]).model, reader);
+    vi.spyOn(f.workspace, "stopAll").mockImplementation(async () => {
+      entered.open();
+      await release.waiting;
+      return { stopped: 1 };
+    });
+    await f.start();
+    await entered.waiting;
+    const canceled = expect(f.workers.cancel(f.row.id, "Too late.")).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    release.open();
+    await canceled;
+    expect(f.state()).toBe("complete");
+    expect(f.matching("session.canceled")).toEqual([]);
+  });
+
+  it("preserves the original preparation error across a transient ownership recheck", async () => {
+    const f = fixture(scriptedModel([]).model, reader);
+    let fail = false;
+    const readFailed = vi.fn();
+    beforeOwnershipRead(() => {
+      if (!fail) return;
+      fail = false;
+      readFailed();
+      throw new Error("Synthetic ownership read failure.");
+    });
+    vi.spyOn(f.workspace, "prepare").mockImplementation(async () => {
+      fail = true;
+      throw new Error("Original preparation failure.");
+    });
+    await f.start();
+    await f.until("error");
+    expect(readFailed).toHaveBeenCalledOnce();
+    expect(f.workspace.order).toEqual(["discard:pending"]);
+    expect(f.activities()).toContainEqual(
+      expect.objectContaining({ type: "error", body: "Original preparation failure." }),
+    );
+  });
+
+  it("rejects a cancel waiting on an aborted model when ownership is lost", async () => {
+    const entered = gate();
+    const release = gate();
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        entered.open();
+        await release.waiting;
+        throw new Error("Synthetic interrupted model.");
+      },
+    });
+    const f = fixture(model, reader);
+    await f.start();
+    await entered.waiting;
+    const canceled = expect(
+      f.workers.cancel(f.row.id, "User cancellation."),
+    ).rejects.toBeInstanceOf(ReadOwnershipLost);
+    new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+    release.open();
+    await canceled;
+    expect(f.state()).not.toBe("canceled");
+    expect(f.workspace.order).toEqual([]);
+    expect(f.matching("session.canceled")).toEqual([]);
+    await expect(
+      f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+    ).rejects.toBeInstanceOf(WorkerPromptRejected);
+  });
+
+  it.each([false, true])(
+    "fences or retries the ownership read before stopAll (lost=%s)",
+    async (lost) => {
+      const f = fixture(
+        scriptedModel([
+          {
+            text: JSON.stringify({
+              status: "needs_input",
+              summary: "Need a choice.",
+              questions: ["Which option?"],
+            }),
+          },
+        ]).model,
+        { ...reader, cleanupRetryMs: 1 },
+      );
+      const failedRead = gate();
+      const readFailed = vi.fn(() => failedRead.open());
+      let remaining = 0;
+      let readsAfterLoss = 0;
+      beforeOwnershipRead(() => {
+        if (lost && readFailed.mock.calls.length > 0) readsAfterLoss++;
+        if (remaining === 0 || --remaining !== 0) return;
+        readFailed();
+        if (lost) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+        else throw new Error("Synthetic ownership read before stopAll.");
+      });
+      await f.start();
+      await f.until("awaitingInput");
+      const stop = vi.spyOn(f.workspace, "stopAll");
+      remaining = 2; // #finish preflight, followed by the ownership fence at stopAll.
+      if (!lost) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const cancel = f.workers.cancel(f.row.id, "Original cancellation.");
+      if (lost) {
+        await expect(cancel).rejects.toBeInstanceOf(ReadOwnershipLost);
+        expect(stop).not.toHaveBeenCalled();
+        expect(f.state()).toBe("awaitingInput");
+        expect(f.matching("session.canceled")).toEqual([]);
+        expect(readsAfterLoss).toBe(0);
+      } else {
+        await failedRead.waiting;
+        await vi.advanceTimersByTimeAsync(1);
+        await cancel;
+        vi.useRealTimers();
+        expect(stop).toHaveBeenCalledOnce();
+        expect(f.state()).toBe("canceled");
+        expect(f.matching("session.canceled")).toMatchObject([
+          { payload: { reason: "Original cancellation." } },
+        ]);
+      }
+      expect(readFailed).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    "fences or retries the ownership read before discard (lost=%s)",
+    async (lost) => {
+      const f = fixture(scriptedModel([]).model, { ...reader, cleanupRetryMs: 1 });
+      f.workspace.prepareError = new Error("Original preparation failure.");
+      const failedRead = gate();
+      const readFailed = vi.fn(() => failedRead.open());
+      let first = true;
+      let readsAfterLoss = 0;
+      beforeOwnershipRead((cleanup) => {
+        if (lost && !first) readsAfterLoss++;
+        if (cleanup !== true || !first) return;
+        first = false;
+        readFailed();
+        if (lost) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+        else throw new Error("Synthetic ownership read before discard.");
+      });
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      if (!lost) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await f.start();
+      if (lost) {
+        await vi.waitFor(async () => {
+          await expect(
+            f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+          ).rejects.toBeInstanceOf(WorkerPromptRejected);
+        });
+        expect(discard).not.toHaveBeenCalled();
+        expect(f.matching(WORKER_FAILED)).toEqual([]);
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+        expect(readsAfterLoss).toBe(0);
+      } else {
+        await failedRead.waiting;
+        await vi.advanceTimersByTimeAsync(1);
+        vi.useRealTimers();
+        await f.until("error");
+        expect(discard).toHaveBeenCalledOnce();
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+        expect(f.matching("session.prepare_discarded")[0]?.payload).not.toHaveProperty("late");
+        expect(f.activities()).toContainEqual(
+          expect.objectContaining({ type: "error", body: "Original preparation failure." }),
+        );
+      }
+      expect(readFailed).toHaveBeenCalledOnce();
+    },
+  );
 
   it("retries a transient ownership read while keeping the original terminal outcome", async () => {
     const original = ReadOwnership.prototype.claim;

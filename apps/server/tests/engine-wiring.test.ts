@@ -773,9 +773,18 @@ describe("runner-backed read-only Workspaces", () => {
       const sqlite = engine.database.sqlite;
       const scope = { projectId: project.id, roleId: row.roleId, sessionId: row.id };
       expect(new ReadOwnership(sqlite, "previous", Date.now).claim(scope)).toBeDefined();
-      const current = new ReadOwnership(sqlite, "current", Date.now);
+      const now = Date.now();
+      const current = new ReadOwnership(sqlite, "current", () => now);
       current.recover();
-      expect(current.approve({ ...scope, generation: 2, checkpoint: 0 })).toBe(true);
+      const ticket = { ...scope, generation: 2, checkpoint: 0 };
+      const expired = new ReadOwnership(sqlite, "current", () => now + 15 * 60_000);
+      expect(expired.approve(ticket)).toBe(false);
+      expect(current.approve({ ...ticket, projectId: "foreign" })).toBe(false);
+      expect(current.approve({ ...ticket, roleId: "worker" })).toBe(false);
+      expect(current.approve({ ...ticket, generation: 1 })).toBe(false);
+      expect(current.approve({ ...ticket, checkpoint: 1 })).toBe(false);
+      expect(current.approve(ticket)).toBe(true);
+      expect(current.approve(ticket)).toBe(false);
       expect(engine.board.getSession(row.id)?.state).toBe("pending");
       expect(current.claim(scope)).toBeUndefined();
       await expect(
@@ -910,8 +919,10 @@ describe("runner-backed read-only Workspaces", () => {
       expect(store.approve({ ...ticket, roleId: "worker" })).toBe(false);
       expect(store.approve({ ...ticket, generation: 1 })).toBe(false);
       expect(store.approve({ ...ticket, checkpoint: 0 })).toBe(false);
-      expect(store.approve(ticket)).toBe(true);
       expect(store.approve(ticket)).toBe(false);
+      expect(second.database.sqlite.prepare("SELECT phase FROM read_worker_owner").get()).toEqual({
+        phase: "awaiting_approval",
+      });
       expect(store.claim(key)).toBeUndefined();
       await second.idle();
       expect(quiet.doGenerateCalls).toHaveLength(0);

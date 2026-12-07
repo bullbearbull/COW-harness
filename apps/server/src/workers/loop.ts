@@ -395,6 +395,9 @@ export class BuiltinWorkers implements WorkerGateway {
       // A prior terminal attempt may have failed before or after its one-time
       // effects. Reuse the captured outcome, not this new reason.
       await this.#finish(session, previous);
+      if (session.owner !== undefined && previous.kind !== "canceled") {
+        throw new ToolFailure("conflict", "The Worker session is already finishing.");
+      }
       return;
     }
     if (session === undefined) {
@@ -620,13 +623,20 @@ export class BuiltinWorkers implements WorkerGateway {
           : { kind: "done", result };
     } catch (error) {
       session.acceptingPrompts = false;
-      try {
-        session.owner?.assert();
-      } catch (lost) {
-        if (!(lost instanceof ReadOwnershipLost)) throw lost;
+      let lost = error instanceof ReadOwnershipLost ? error : undefined;
+      if (lost === undefined) {
+        try {
+          session.owner?.assert();
+        } catch (ownershipError) {
+          if (ownershipError instanceof ReadOwnershipLost) lost = ownershipError;
+          // A storage error here is not a lost lease. Let #finish retry the read.
+        }
+      }
+      if (lost !== undefined) {
         session.closing = true;
         session.deadline?.clear();
         this.#runs.delete(row.id);
+        if (session.canceled !== undefined) throw lost;
         return;
       }
       // A provider may reject after the wall-clock limit, but before the
@@ -734,10 +744,9 @@ export class BuiltinWorkers implements WorkerGateway {
     preparation: Preparation,
     outcome: Outcome["kind"],
   ): Promise<void> {
-    const discard = () => {
-      session.owner?.assert(true);
-      return this.#deps.workspace.discardPreparation(session.row.id);
-    };
+    const discard = () => this.#deps.workspace.discardPreparation(session.row.id);
+    const ownedDiscard = (signal: AbortSignal) =>
+      this.#withCleanupOwner(session, signal, discard, true);
     const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
     let postSettlement: Promise<void> | undefined;
     try {
@@ -746,20 +755,28 @@ export class BuiltinWorkers implements WorkerGateway {
         timeout,
         async (signal) => {
           if (!preparation.settled()) {
-            await abortable(discard(), signal);
+            await abortable(ownedDiscard(signal), signal);
             await abortable(preparation.done, signal);
           }
           signal.throwIfAborted();
-          postSettlement = discard();
-          await abortable(postSettlement, signal);
+          await abortable(
+            this.#withCleanupOwner(session, signal, () => (postSettlement = discard()), true),
+            signal,
+          );
         },
       );
     } catch (error) {
+      if (error instanceof ReadOwnershipLost) throw error;
       // A late discard can confirm cleanup only after the old preparation has
       // settled. The runner contract permits it to overlap an earlier discard.
       // The foreground deadline remains bounded; this observer can still
       // record the exact call's eventual success without blocking the Worker.
-      const confirmation = postSettlement ?? preparation.done.then(discard);
+      const confirmation =
+        postSettlement ??
+        preparation.done.then(() => {
+          session.owner?.assert(true);
+          return discard();
+        });
       void confirmation
         .then(async () => {
           session.latePreparationDiscarded = outcome;
@@ -1543,6 +1560,7 @@ export class BuiltinWorkers implements WorkerGateway {
       }
       stopped = true;
     } catch (error) {
+      if (error instanceof ReadOwnershipLost) throw error;
       const subject = abandoned === undefined ? "tools" : "preparation";
       cleanupError =
         error instanceof ToolFailure && error.error.code === "timeout"
@@ -1617,11 +1635,34 @@ export class BuiltinWorkers implements WorkerGateway {
     };
   }
 
+  #withCleanupOwner<T>(
+    session: Runtime,
+    signal: AbortSignal,
+    action: () => Promise<T>,
+    allowFinished = false,
+  ): Promise<T> {
+    if (session.owner === undefined) return action();
+    const owner = session.owner;
+    const delay = this.#deps.limits?.cleanupRetryMs ?? CLEANUP_RETRY_MS;
+    return (async () => {
+      for (let attempt = 1; ; attempt++) {
+        signal.throwIfAborted();
+        try {
+          owner.assert(allowFinished);
+        } catch (error) {
+          if (error instanceof ReadOwnershipLost || attempt >= TERMINAL_ATTEMPTS) throw error;
+          await waitForInterval(delay, signal);
+          continue;
+        }
+        // Retry only the ownership read, never the workspace action.
+        return action();
+      }
+    })();
+  }
+
   async #stopWorkspace(session: Runtime): Promise<void> {
-    const stop = () => {
-      session.owner?.assert();
-      return this.#deps.workspace.stopAll(session.row.id);
-    };
+    const stop = (signal: AbortSignal) =>
+      this.#withCleanupOwner(session, signal, () => this.#deps.workspace.stopAll(session.row.id));
     const timeout = new ToolFailure("timeout", "Could not verify that Worker tools stopped.");
     const callWasRunning = session.inWorkspaceCall;
     const retryMs = this.#deps.limits?.cleanupRetryMs ?? CLEANUP_RETRY_MS;
@@ -1629,19 +1670,19 @@ export class BuiltinWorkers implements WorkerGateway {
       this.#deps.limits?.cleanupMs ?? CLEANUP_MS,
       timeout,
       async (signal) => {
-        await abortable(stop(), signal);
+        await abortable(stop(signal), signal);
         if (callWasRunning) {
           // A call that straddled the first stop can still create processes.
           // Poll while it drains, then require one stop after its settlement.
           while (session.inWorkspaceCall) {
             await waitForInterval(retryMs, signal, session.toolTail);
             signal.throwIfAborted();
-            if (session.inWorkspaceCall) await abortable(stop(), signal);
+            if (session.inWorkspaceCall) await abortable(stop(signal), signal);
           }
         }
         await abortable(session.toolTail, signal);
         signal.throwIfAborted();
-        if (callWasRunning) await abortable(stop(), signal);
+        if (callWasRunning) await abortable(stop(signal), signal);
       },
     );
   }

@@ -88,7 +88,9 @@ export class ReadOwnership {
     return (
       this.db
         .prepare(`UPDATE read_worker_owner SET phase = 'approved', expires_at = NULL
-        WHERE ${holder} AND checkpoint = ? AND phase = 'awaiting_approval' AND expires_at > ?`)
+        WHERE ${holder} AND checkpoint = ? AND phase = 'awaiting_approval' AND expires_at > ?
+          AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = read_worker_owner.session_id
+            AND s.state IN ('pending', 'active', 'awaitingInput'))`)
         .run(...scope(key), this.bootId, key.generation, key.checkpoint, this.now()).changes === 1
     );
   }
