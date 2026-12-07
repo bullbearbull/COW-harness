@@ -798,7 +798,7 @@ describe("decision cards", () => {
         const { call, thread } = await openThread(s);
         const { thread: other } = await openThread(s, "Track the independent fixture.");
         const sha = mergeScopeRequest.action.headSha;
-        linkMergeFixture(s, thread.id, REPO, 7, sha);
+        linkMergeFixture(s, thread.id, REPO, 7, sha, "closes");
         const prior = linkMergeFixture(s, other.id, REPO, 7, sha, "closes");
         const board = s.engine.board;
         const mirror = board.findIssueLink(prior.issueId, prior.url);
@@ -815,7 +815,9 @@ describe("decision cards", () => {
           board.removeLink(mirror.id);
           expect(board.findIssueLink(prior.issueId, prior.url)).toBeUndefined();
         } else {
-          expect(board.pullLink(prior.issueId, REPO, 7)?.relation).toBe("closes");
+          expect(board.pullLink(prior.issueId, REPO, 7)?.relation).toBe(
+            state === "changed relation" ? "contributes" : "closes",
+          );
         }
 
         if (state === "unchanged") {

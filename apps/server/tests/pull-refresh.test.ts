@@ -305,6 +305,85 @@ it("keeps the host-written timestamp through HTTP saves, pr_status changes and p
   });
 });
 
+it("keeps a board downgrade when a waiting pr_status observes a new head", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "closes");
+  const initial = managed(f, issue.id, 1);
+  const next = fakePullStatus(REPO, 1, {
+    headRef: issue.branch ?? "unpaired",
+    headSha: "b".repeat(40),
+  });
+  const hold = deferred<typeof next>();
+  const probe = vi.spyOn(f.host, "pullRequestStatus").mockImplementation(() => hold.promise);
+  const pending = ok(f, call, "pr_status", { repo: REPO, pr: 1 });
+  await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+  const edit = await saveLink(f, issue.id, {
+    kind: "pull_request",
+    relation: "contributes",
+    url: initial.url,
+  });
+  hold.resolve(next);
+  await pending;
+  expect(edit.status).toBe(200);
+  expect(f.board.pullLink(issue.id, REPO, 1)).toMatchObject({
+    relation: "contributes",
+    headSha: next.headSha,
+  });
+  expect(managed(f, issue.id, 1)).toMatchObject({
+    relation: "contributes",
+    externalState: { headSha: next.headSha },
+  });
+});
+
+it.each([
+  { kind: "url", relation: "links" },
+  { kind: "pull_request", relation: "links" },
+] as const)("drops the managed association for $kind with $relation", async (link) => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "closes");
+  const { url } = managed(f, issue.id, 1);
+  const edit = await saveLink(f, issue.id, { ...link, url });
+  expect(edit.status).toBe(200);
+  expect(f.board.pullLink(issue.id, REPO, 1)).toBeUndefined();
+  vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue(
+    fakePullStatus(REPO, 1, { headSha: "b".repeat(40) }),
+  );
+  await ok(f, call, "pr_status", { repo: REPO, pr: 1 });
+  expect(f.board.findIssueLink(issue.id, url)).toMatchObject(link);
+  expect(f.board.pullLink(issue.id, REPO, 1)).toBeUndefined();
+});
+
+it("does not turn a board edit into a branch-verified closes association", async () => {
+  const f = fixture();
+  const { thread, call } = await openThread(f);
+  const issue = f.makeIssue(thread.id);
+  f.link(issue, 1, "contributes");
+  const { url } = managed(f, issue.id, 1);
+  const edit = await saveLink(f, issue.id, { kind: "pull_request", relation: "closes", url });
+  expect(edit.status).toBe(200);
+  const verified = fakePullStatus(REPO, 1, {
+    headRef: issue.branch ?? "unpaired",
+    headSha: "b".repeat(40),
+  });
+  vi.spyOn(f.host, "pullRequestStatus").mockResolvedValue(verified);
+  await ok(f, call, "pr_status", { repo: REPO, pr: 1 });
+  expect(f.board.findIssueLink(issue.id, url)?.relation).toBe("closes");
+  expect(f.board.pullLink(issue.id, REPO, 1)).toMatchObject({
+    relation: "contributes",
+    headSha: "a".repeat(40),
+  });
+
+  await ok(f, call, "pr_link_issue", { issueId: issue.id, repo: REPO, pr: 1, relation: "closes" });
+  expect(f.board.pullLink(issue.id, REPO, 1)).toMatchObject({
+    relation: "closes",
+    headSha: verified.headSha,
+  });
+});
+
 it("shows the current host observation only, even after rechecking at the same timestamp", async () => {
   const f = fixture();
   const issue = f.makeIssue();

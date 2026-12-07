@@ -787,6 +787,18 @@ export abstract class BoardData {
         })
         .returning()
         .get();
+      const managed = and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.url, row.url));
+      if (row.kind !== "pull_request" || row.relation === "links") {
+        this.dataDb.delete(t.issuePull).where(managed).run();
+      } else if (row.relation === "contributes") {
+        // A board edit may relinquish ownership, but only a validated repository
+        // operation can establish a managed closes association.
+        this.dataDb
+          .update(t.issuePull)
+          .set({ relation: "contributes" })
+          .where(and(managed, eq(t.issuePull.relation, "closes")))
+          .run();
+      }
       this.notify(
         issue.projectId,
         "link.upserted",
