@@ -377,8 +377,12 @@ Do not create a seal as proof of a prior retirement or edit the database to unlo
    If the response is lost or unclear, including a conflict after a retry,
    restart under those same conditions before sending another approval request.
    If startup leaves the branch locked, recheck the volume and selected
-   generation, then submit the same approval request once. If it returns 201,
-   restart again as described above. If it returns 409, keep the branch locked
+   generation, then submit the same approval request once. This retry cannot
+   create a duplicate: if the original approval is already stored, the server
+   returns 409 before querying the Runner and changes nothing. There is no
+   separate approval lookup, so use this single retry to check. A 201 means
+   there was no stored matching approval and this request stored one; restart
+   again as described above. If it returns 409, keep the branch locked
    and dispatch paused; check the Runner, original volume, generation, and
    process and marker status. A 409 does not distinguish an existing approval
    from a scope mismatch or missing Runner evidence, and an existing approval
