@@ -6,10 +6,14 @@ import { expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
+import { ResumeStore } from "../src/db/resume-store.js";
 import { Engine } from "../src/engine.js";
+import { activeReadAttempts, readAttemptIdentity } from "../src/models/send-journal.js";
 import { PROJECT_USAGE_ROW_LIMIT } from "../src/models/usage-limits.js";
+import { exactCredentialMask } from "../src/redaction.js";
 import { ProjectBudget } from "../src/settings.js";
 import * as budgetCron from "../src/workers/budget-cron.js";
+import { listRoleBudgets } from "../src/workers/budgets.js";
 import { projectBudgetView } from "../src/workers/project-budget.js";
 import {
   counterRandom,
@@ -782,6 +786,116 @@ it("returns an owner-only no-store 200 for an unresolved runtime cycle and warns
   } finally {
     warning.mockRestore();
     schedule.mockRestore();
+    await engine.close();
+  }
+});
+
+it("counts unlinked attempts across roles without storing them or changing known budget stops", async () => {
+  const s = setup();
+  const { engine, clock } = s;
+  const db = engine.database.sqlite;
+  const active = activeReadAttempts(db);
+  try {
+    const p = project(s, { ...budget, mode: "hard" });
+    const store = new ResumeStore(db, exactCredentialMask(""));
+    const meta = {
+      projectId: p.id,
+      threadId: null,
+      actor: { kind: "human" as const, id: s.ownerId },
+      trust: "principal" as const,
+    };
+    const issue = engine.board.createIssue(
+      { projectId: p.id, threadId: null, title: "Budget fixture" },
+      meta,
+    );
+    const addRole = (role: "explore" | "search") => {
+      const spec = testRole(role);
+      const worker = engine.addWorker({ ...spec, limits: { ...spec.limits, budget } });
+      return { id: worker.id, role };
+    };
+    const explorer = addRole("explore");
+    const searcher = addRole("search");
+    function seed(worker: ReturnType<typeof addRole>, requestKey: string, at = clock.iso()) {
+      const row = engine.board.createSession(
+        {
+          state: "pending",
+          issueId: issue.id,
+          workerId: worker.id,
+          roleId: worker.role,
+          model: "test-model",
+          effort: null,
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes: false,
+          branch: null,
+          runtime: "ephemeral_read",
+        },
+        meta,
+      );
+      const key = { projectId: p.id, sessionId: row.id, generation: 1, requestKey, attempt: 1 };
+      store.createGeneration(key, at);
+      store.recordIntent(key, {}, [], at);
+      expect(store.startAttempt(key, 1, at)).toBe(true);
+      return key;
+    }
+    const previous = new Date(clock.now() - 86_400_000).toISOString();
+    const explorerUnknown = seed(explorer, "explorer-unknown");
+    const searchUnknown = seed(searcher, "search-unknown");
+    for (const key of [explorerUnknown, searchUnknown])
+      expect(store.finishAttempt(key, 1, "unknown", null, clock.iso())).toBe(true);
+    const stale = seed(explorer, "stale", previous);
+    expect(store.finishAttempt(stale, 1, "unknown", null, previous)).toBe(true);
+    const unsent = seed(searcher, "unsent");
+    expect(
+      store.finishAttempt(unsent, 1, "failed", null, clock.iso(), {
+        disposition: "not_sent_budget_stop",
+      }),
+    ).toBe(true);
+    const inFlight = seed(explorer, "in-flight", previous);
+    turn(engine, p.id, { costUsd: 8 }, "coordinator");
+    const readRollup = () =>
+      db.prepare("SELECT state FROM project_budget_usage WHERE project_id = ?").get(p.id);
+    const rollup = readRollup();
+    expect(rollup).toMatchObject({ state: expect.stringContaining('"unknownUsd":0') });
+    expect(view(engine, p.id)).toMatchObject({
+      status: "tracking",
+      stop: null,
+      usage: { knownUsed: "8", unknownCalls: 2, thresholdReached: false },
+    });
+    expect(listRoleBudgets(engine.database.db, engine.board, clock, p.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: "explore", unknownCalls: 1 }),
+        expect.objectContaining({ role: "search", unknownCalls: 1 }),
+      ]),
+    );
+    expect(readRollup()).toEqual(rollup);
+    active.add(readAttemptIdentity(inFlight));
+    expect(view(engine, p.id).usage?.unknownCalls).toBe(3);
+    active.delete(readAttemptIdentity(inFlight));
+    engine.log.appendModelTurn(
+      {
+        projectId: p.id,
+        threadId: null,
+        actor: { kind: "worker", id: explorer.id },
+        trust: "relay",
+        payload: {
+          role: "explore",
+          refs: { sessionId: explorerUnknown.sessionId, issueId: issue.id },
+          costUsd: 2,
+        },
+      },
+      undefined,
+      false,
+      explorerUnknown,
+    );
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      stop: { evidence: { knownUsed: "10", unknownCalls: 0 } },
+      usage: { knownUsed: "10", unknownCalls: 1, thresholdReached: true },
+    });
+    expect(readRollup()).toMatchObject({ state: expect.stringContaining('"unknownUsd":0') });
+  } finally {
+    active.clear();
     await engine.close();
   }
 });

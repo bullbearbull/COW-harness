@@ -52,10 +52,10 @@ function dollars(amount: Decimal): number {
   return Number(`${amount.units}e-${amount.places}`);
 }
 
-function unlinkedAttemptUnknown(
+export function unlinkedAttemptUnknown(
   db: Db["$client"],
   projectId: string,
-  roleId: string,
+  roleId: string | null,
   cycle: string | null,
 ) {
   const active = activeReadAttempts(db);
@@ -65,11 +65,11 @@ function unlinkedAttemptUnknown(
       CASE WHEN a.outcome IS NOT NULL THEN a.finished_at END AS finishedAt
     FROM resume_model_attempt a JOIN agent_session s ON s.id = a.session_id
     LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
-    WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
+    WHERE a.project_id = ? AND (? IS NULL OR s.role_id = ?) AND u.event_seq IS NULL
       AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
         IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent', 'not_sent_budget_stop'), 0)
       AND (? IS NULL OR a.started_at >= ? OR (a.outcome IS NOT NULL AND a.finished_at >= ?) OR a.outcome IS NULL)`)
-    .iterate(projectId, roleId, cycle, cycle, cycle) as Iterable<
+    .iterate(projectId, roleId, roleId, cycle, cycle, cycle) as Iterable<
     ResumeAttemptKey & { startedAt: string; finishedAt: string | null }
   >;
   let count = 0;

@@ -6,6 +6,7 @@ import { projectBudgetStop } from "../db/schema.js";
 import type { EventLog } from "../events/log.js";
 import { ProjectBudget } from "../settings.js";
 import { budgetCycle } from "./budget-cron.js";
+import { unlinkedAttemptUnknown } from "./budgets.js";
 
 const GRACE_MS = 5 * 60_000;
 const contributingLayers = new Set<string>(["coordinator", "orchestrator", "worker"]);
@@ -226,7 +227,15 @@ export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: 
                 : "tracking"
               : "unconfigured",
     config,
-    usage: currentUsage,
+    usage:
+      currentUsage === null
+        ? null
+        : {
+            ...currentUsage,
+            unknownCalls:
+              currentUsage.unknownCalls +
+              unlinkedAttemptUnknown(db.sqlite, project.id, null, currentUsage.cycleStart),
+          },
     stop,
   };
 }
