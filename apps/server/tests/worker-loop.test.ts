@@ -3672,6 +3672,211 @@ describe("read Worker send journal", () => {
     },
   );
 
+  function toolReceiptRows(f: ReturnType<typeof fixture>) {
+    return f.engine.database.sqlite
+      .prepare(`SELECT project_id AS projectId, session_id AS sessionId,
+      role_id AS roleId, generation, request_key AS requestKey, attempt, slot,
+      input_digest AS digest, outcome FROM read_worker_receipt ORDER BY slot`)
+      .all() as {
+      projectId: string;
+      sessionId: string;
+      roleId: string;
+      generation: number;
+      requestKey: string;
+      attempt: number;
+      slot: number;
+      digest: string;
+      outcome: string;
+    }[];
+  }
+
+  it("records exact started and confirmed tool receipts without replay", async () => {
+    const model = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    const inWorkspace: string[] = [];
+    f.workspace.run = (_name, input) => {
+      inWorkspace.push(
+        toolReceiptRows(f)
+          .map((row) => row.outcome)
+          .join(","),
+      );
+      return { value: input };
+    };
+    await f.start();
+    await f.until("complete");
+    expect(inWorkspace).toEqual(["started", "confirmed,started"]);
+    const receipts = toolReceiptRows(f);
+    expect(receipts.map(({ slot, attempt, outcome }) => ({ slot, attempt, outcome }))).toEqual([
+      { slot: 0, attempt: 1, outcome: "confirmed" },
+      { slot: 1, attempt: 1, outcome: "confirmed" },
+    ]);
+    expect(receipts[0]?.requestKey).toBe(receipts[1]?.requestKey);
+    const key = receipts[0]!;
+    const store = new ResumeStore(f.engine.database.sqlite, exactCredentialMask(""));
+    const input = mockTools[0]!.input;
+    const digest = store.toolInputDigest("read_file", input);
+    expect(key.digest).toBe(digest);
+    expect(store.readToolReceipt(key, digest)).toEqual({
+      kind: "candidate",
+      result: { value: input },
+    });
+    expect(
+      store.readToolReceipt(key, store.toolInputDigest("read_file", mockTools[1]!.input)),
+    ).toEqual({ kind: "conflict" });
+    expect(store.readToolReceipt({ ...key, projectId: "elsewhere" }, digest)).toEqual({
+      kind: "missing",
+    });
+    expect(store.readToolReceipt({ ...key, attempt: 2 }, digest)).toEqual({ kind: "missing" });
+    expect(store.readToolReceipt({ ...key, requestKey: "another-request" }, digest)).toEqual({
+      kind: "missing",
+    });
+    expect(f.workspace.calls).toHaveLength(2);
+  });
+
+  it.each(["storage failure", "started", "unknown", "confirmed"] as const)(
+    "fails closed before entering the workspace for %s receipts",
+    async (mode) => {
+      const model = scriptedModel([{ calls: [mockTools[0]!] }, { text: DONE }]).model;
+      const f = fixture(model, reader);
+      const original = ResumeStore.prototype.startToolReceipt;
+      const start = vi
+        .spyOn(ResumeStore.prototype, "startToolReceipt")
+        .mockImplementationOnce(function (this: ResumeStore, key, digest) {
+          if (mode === "storage failure") throw new Error("Fixture receipt storage unavailable.");
+          expect(original.call(this, key, digest)).toBe(true);
+          if (mode === "unknown") expect(this.finishToolReceipt(key, digest)).toBe(true);
+          if (mode === "confirmed")
+            expect(this.finishToolReceipt(key, digest, { result: "Fixture prior result." })).toBe(
+              true,
+            );
+          return original.call(this, key, digest);
+        });
+      await f.start();
+      await f.until("complete");
+      expect(start).toHaveBeenCalledOnce();
+      expect(f.workspace.calls).toEqual([]);
+      const [row] = toolReceiptRows(f);
+      if (mode === "storage failure") expect(row).toBeUndefined();
+      else {
+        expect(row?.outcome).toBe(mode);
+        const store = new ResumeStore(f.engine.database.sqlite, exactCredentialMask(""));
+        expect(store.readToolReceipt(row!, row!.digest)).toEqual(
+          mode === "confirmed"
+            ? { kind: "candidate", result: "Fixture prior result." }
+            : { kind: "hold" },
+        );
+      }
+    },
+  );
+
+  it("keeps an ambiguous workspace failure unknown and does not store the error", async () => {
+    const f = fixture(scriptedModel([{ calls: [mockTools[0]!] }, { text: DONE }]).model, reader);
+    f.workspace.run = () => {
+      throw new Error("Synthetic workspace error.");
+    };
+    await f.start();
+    await f.until("complete");
+    const [row] = toolReceiptRows(f);
+    expect(row?.outcome).toBe("unknown");
+    expect(f.workspace.calls).toHaveLength(1);
+    expect(
+      f.engine.database.sqlite.prepare("SELECT result_json FROM read_worker_receipt").get(),
+    ).toEqual({
+      result_json: null,
+    });
+  });
+
+  it("does not make a sensitive workspace result a receipt candidate", async () => {
+    const secret = "synthetic exact result secret";
+    const model = scriptedModel([{ calls: [mockTools[0]!] }, { text: DONE }]).model;
+    const f = fixture(model, { ...reader, maskCredential: exactCredentialMask(secret) });
+    f.workspace.run = () => ({ value: secret });
+    await f.start();
+    await f.until("complete");
+    const [row] = toolReceiptRows(f);
+    expect(row?.outcome).toBe("started");
+    expect(
+      f.engine.database.sqlite.prepare("SELECT result_json FROM read_worker_receipt").get(),
+    ).toEqual({
+      result_json: null,
+    });
+    expect(JSON.stringify(model.doGenerateCalls)).not.toContain(secret);
+  });
+
+  it("rejects previous-generation receipt writes after a workspace response", async () => {
+    const f = fixture(scriptedModel([{ calls: [mockTools[0]!] }, { text: DONE }]).model, reader);
+    const arrived = gate();
+    const release = gate();
+    f.workspace.run = async () => {
+      arrived.open();
+      await release.waiting;
+      return { value: "Fixture callback." };
+    };
+    await f.start();
+    await arrived.waiting;
+    const [row] = toolReceiptRows(f);
+    expect(row?.outcome).toBe("started");
+    const sqlite = f.engine.database.sqlite;
+    new ReadOwnership(sqlite, "replacement", Date.now).recover();
+    const store = new ResumeStore(sqlite, exactCredentialMask(""));
+    expect(store.finishToolReceipt(row!, row!.digest, { result: "stale" })).toBe(false);
+    expect(store.startToolReceipt({ ...row!, slot: 1 }, row!.digest)).toBe(false);
+    release.open();
+    await vi.waitFor(async () => {
+      await expect(
+        f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+      ).rejects.toBeInstanceOf(WorkerPromptRejected);
+    });
+    expect(toolReceiptRows(f)).toEqual([row]);
+    expect(f.workspace.calls).toHaveLength(1);
+    expect(f.actions()).toEqual([]);
+  });
+
+  it("settles an ownership refusal after intent but before entering the provider as not sent", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const sqlite = f.engine.database.sqlite;
+    const owner = new ReadOwnership(sqlite, "original", Date.now).claim({
+      projectId: f.project.id,
+      roleId: f.row.roleId,
+      sessionId: f.row.id,
+    });
+    if (!owner) throw new Error("Missing fixture ownership.");
+    const original = ResumeStore.prototype.startAttempt;
+    vi.spyOn(ResumeStore.prototype, "startAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const started = original.apply(this, args);
+      new ReadOwnership(sqlite, "replacement", Date.now).recover();
+      return started;
+    });
+    const record = vi.fn();
+    await expect(
+      f.engine.connector.run({
+        role: f.request.role,
+        model: f.request.model,
+        effort: null,
+        system: "",
+        prompt: "Fixture read.",
+        tools: {},
+        maxSteps: 1,
+        readWorkerSessionId: f.row.id,
+        assertWorkerOwner: owner.assert,
+        record,
+      }),
+    ).rejects.toBeInstanceOf(ReadOwnershipLost);
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+    expect(rows(f)).toMatchObject([
+      {
+        outcome: "failed",
+        usage_json: null,
+        result_json: '{"disposition":"not_sent_ownership_lost"}',
+      },
+    ]);
+  });
+
   it("blocks an SDK retry at the model adapter after an ownership change", async () => {
     const model = new MockLanguageModelV4({
       doGenerate: async () => {

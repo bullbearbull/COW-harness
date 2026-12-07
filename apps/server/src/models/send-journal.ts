@@ -3,9 +3,16 @@ import type { LanguageModelMiddleware, LanguageModelUsage } from "ai";
 import { asLanguageModelUsage } from "ai/internal";
 import type Database from "better-sqlite3";
 import type { Clock } from "../clock.js";
+import { ReadOwnershipLost } from "../db/read-ownership.js";
 import { ResumeStore } from "../db/resume-store.js";
 import { type CredentialMask, exactCredentialMask, redactText } from "../redaction.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
+
+export type BeginReadToolReceipt = (
+  callId: string,
+  name: string,
+  input: unknown,
+) => (record?: { result: unknown }) => void;
 
 const refused = () => new Error("The read Worker model journal blocked this step.");
 // Only a refusal before the first adapter invocation can prove nothing was sent.
@@ -65,6 +72,7 @@ export function readWorkerSendJournal(
     blocked: false,
   });
   let step = newStep();
+  let bind: BeginReadToolReceipt | undefined;
   const middleware: LanguageModelMiddleware = {
     wrapGenerate: async ({ doGenerate, params, model }) => {
       assertOwner?.();
@@ -119,7 +127,17 @@ export function readWorkerSendJournal(
           try {
             assertOwner?.();
           } catch (error) {
-            preflight?.(false);
+            if (error instanceof ReadOwnershipLost) {
+              current.blocked = true;
+              try {
+                store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
+                  disposition: "not_sent_ownership_lost",
+                });
+              } catch {
+                // A failed write leaves this exact attempt fenced, never replayable.
+              }
+              preflight?.(true);
+            } else preflight?.(false);
             throw error;
           }
           try {
@@ -141,6 +159,7 @@ export function readWorkerSendJournal(
           return doGenerate();
         })
         .catch((error: unknown) => {
+          if (current.blocked && error instanceof ReadOwnershipLost) throw error;
           assertOwner?.(abortSignal?.aborted);
           if (current.blocked) {
             if (error instanceof ReadWorkerJournalUnsent) throw error;
@@ -241,6 +260,28 @@ export function readWorkerSendJournal(
           )
         )
           throw refused();
+        if (assertOwner !== undefined) {
+          const calls = content.filter((part) => part.type === "tool-call");
+          bind = (callId, name, input) => {
+            const [part, duplicate] = calls.filter((call) => call.toolCallId === callId);
+            if (!part || duplicate || part.toolName !== name) throw refused();
+            const digest = store.toolInputDigest(name, input);
+            if (digest !== store.toolInputDigest(part.toolName, part.input)) throw refused();
+            assertOwner();
+            const owner = sqlite
+              .prepare(`SELECT generation FROM read_worker_owner
+              WHERE project_id = ? AND role_id = ? AND session_id = ?`)
+              .get(row.projectId, role, row.sessionId) as { generation: number } | undefined;
+            if (!owner) throw refused();
+            const key = { ...current.key, ...owner, roleId: role, attempt, slot: part.slot };
+            // Even a confirmed candidate does not authorize live tool replay.
+            if (!store.startToolReceipt(key, digest)) throw refused();
+            return (record) => {
+              assertOwner();
+              if (!store.finishToolReceipt(key, digest, record)) throw refused();
+            };
+          };
+        }
       } catch {
         try {
           store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), rejected);
@@ -254,7 +295,12 @@ export function readWorkerSendJournal(
   };
   return {
     middleware,
+    beginToolReceipt: ((...args) => {
+      if (!bind) throw refused();
+      return bind(...args);
+    }) satisfies BeginReadToolReceipt,
     nextStep: () => {
+      bind = undefined;
       step = newStep();
     },
   };
