@@ -33,6 +33,7 @@ import {
   type WorkerStart,
   WorkerStartRejected,
 } from "../ports.js";
+import { redactText } from "../redaction.js";
 import { type ProjectSettings, projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { correctionPrompt, readWorkerResult, workerPrompt, workerSystem } from "./context.js";
@@ -146,6 +147,7 @@ interface Runtime {
   startedAt: number;
   deadline?: Deadline;
   runLimitReached?: true;
+  resultRedacted?: true;
   terminal?: TerminalRecord;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -175,6 +177,7 @@ interface Runtime {
 }
 
 const CLOSED = new Set(["complete", "canceled", "error"]);
+const REDACTED_RESULT_NOTICE = "Worker result blocked because sensitive content was redacted.";
 const MINUTE = 60_000;
 const CLEANUP_MS = 5_000;
 const CLEANUP_RETRY_MS = 100;
@@ -560,6 +563,7 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {
               kind: "error",
               message: toolFailure(signal.aborted ? signal.reason : error).error.message,
+              ...(session.resultRedacted ? { retainOnly: true } : {}),
             }
           : { kind: "canceled", reason: session.canceled };
       // Keep the useful, redacted error from a model provider.
@@ -784,6 +788,7 @@ export class BuiltinWorkers implements WorkerGateway {
       });
     }
     const { request, row, issue, projectId } = session;
+    const redact = connector.redactOutputText?.bind(connector, request.model) ?? redactText;
     const prompt = session.history[0]?.content;
     if (typeof prompt !== "string") throw new Error("The Worker context is missing.");
     const retries = this.#deps.limits?.formatRetries ?? 2;
@@ -800,6 +805,7 @@ export class BuiltinWorkers implements WorkerGateway {
       checkTime();
       if (remaining === 0) throw stepLimit();
       let last: ModelStep | undefined;
+      let result: WorkerResult | undefined;
       let lastRequest = session.history;
       const conversation = session.history;
       const run = connector.run({
@@ -814,10 +820,11 @@ export class BuiltinWorkers implements WorkerGateway {
         signal,
         record: (entry, snapshot, captureFailed) => {
           if (signal.aborted || (session.closing && !session.repairing)) return;
+          const { text, ...metadata } = entry as typeof entry & { text?: string };
           const payload =
-            "text" in entry && entry.text !== undefined
-              ? { ...entry, text: mask(entry.text, Number.MAX_SAFE_INTEGER) }
-              : { ...entry };
+            text !== undefined && !session.resultRedacted
+              ? { ...metadata, text: mask(text, Number.MAX_SAFE_INTEGER) }
+              : metadata;
           this.#deps.log.appendModelTurn(
             {
               projectId,
@@ -958,6 +965,28 @@ export class BuiltinWorkers implements WorkerGateway {
               return { messages: lastRequest, ...(correcting ? { activeTools: [] } : {}) };
             },
             onStepFinish: async (step) => {
+              if (
+                !signal.aborted &&
+                (!session.closing || session.repairing) &&
+                step.toolCalls.length === 0 &&
+                step.finishReason === "stop"
+              ) {
+                // Inspect both the final text and decoded fields: JSON escaping
+                // can hide a credential from a scan of the serialized response.
+                let changed = redact(step.text) !== step.text;
+                result = readWorkerResult(step.text, spec.writesBranch, (field) => {
+                  const safe = redact(field);
+                  changed ||= safe !== field;
+                  return safe;
+                });
+                // Set the disposition before the connector records model output.
+                // Usage metadata is retained, but the result body is not.
+                if (changed) {
+                  result = undefined;
+                  session.resultRedacted = true;
+                  session.acceptingPrompts = false;
+                }
+              }
               await options.onStepFinish?.(step);
               if (signal.aborted || (session.closing && !session.repairing)) return;
               last = step;
@@ -966,6 +995,7 @@ export class BuiltinWorkers implements WorkerGateway {
           }),
       });
       await abortable(run, signal);
+      if (session.resultRedacted) throw new ToolFailure("forbidden", REDACTED_RESULT_NOTICE);
       checkTime();
       const step = last as ModelStep | undefined;
       if (step === undefined) throw new Error("The model returned no Worker step.");
@@ -983,14 +1013,6 @@ export class BuiltinWorkers implements WorkerGateway {
           `The model did not finish its Worker response: ${step.finishReason}.`,
         );
       }
-      const redactOutputText = connector.redactOutputText?.bind(connector);
-      const result = readWorkerResult(
-        step.text,
-        spec.writesBranch,
-        redactOutputText === undefined
-          ? undefined
-          : (text) => redactOutputText(request.model, text),
-      );
       if (result !== undefined && session.prompts.length === 0) {
         if (result.status !== "needs_input") session.acceptingPrompts = false;
         return result;
@@ -1498,6 +1520,10 @@ export class BuiltinWorkers implements WorkerGateway {
       if (outcome.kind === "canceled") {
         this.#event(session, "session.canceled", { reason: mask(outcome.reason, 500) });
         board.setSessionState(session.row.id, "canceled", this.#meta(session));
+      } else if (session.resultRedacted) {
+        // The session error is visible to people; the normal failure wake
+        // carries only its standard reason and scoped session/issue IDs.
+        this.#emit(session, { type: "error", body: REDACTED_RESULT_NOTICE }, "error");
       } else if (terminal.checkpointMissing) {
         this.#emit(
           session,
