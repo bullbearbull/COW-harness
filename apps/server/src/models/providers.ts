@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import process from "node:process";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { type LanguageModelMiddleware, wrapLanguageModel } from "ai";
 import { z } from "zod";
-import { exactCredentialMask } from "../redaction.js";
+import { exactCredentialMask, redactText } from "../redaction.js";
 import { getAdapter, providerBaseURL } from "./adapters.js";
 import type { ModelCatalog, ModelEntry } from "./connector.js";
 import {
@@ -306,6 +307,21 @@ function modelEntry(
   }
 
   const baseURL = base.href.replace(/\/$/, "");
+  // Bump the routing format if a journal-enabled SDK or adapter changes its wire defaults.
+  const route = JSON.stringify([
+    1,
+    adapter.id,
+    adapter.protocol,
+    modelId,
+    baseURL,
+    keyEnv ?? null,
+    metadata.effort,
+    config.price ?? null,
+  ]);
+  const resumeRoute =
+    redactText(route, exactCredentialMask(apiKey ?? "")) === route
+      ? { resumeRouteFingerprint: createHash("sha256").update(route).digest("hex") }
+      : { resumeRouteFingerprint: null };
   const providerFetch: typeof fetch = async (input, init) => {
     if (apiKey !== undefined) {
       const destination = URL.parse(input instanceof Request ? input.url : input);
@@ -321,6 +337,7 @@ function modelEntry(
   if (dialect !== undefined && apiKey !== undefined) {
     return {
       ...metadata,
+      ...resumeRoute,
       ...paygoModel({
         adapter,
         provider: dialect,
@@ -345,6 +362,7 @@ function modelEntry(
 
   return {
     ...metadata,
+    ...resumeRoute,
     model,
     ...(adapter.id === "anthropic"
       ? {

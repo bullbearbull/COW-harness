@@ -26,6 +26,7 @@ function timestamp(at: string): string {
 
 type Scope = { projectId: string; sessionId: string; generation: number };
 type Request = Scope & { requestKey: string };
+export type ResumeAttemptKey = Request & { attempt: number };
 type Outcome = "completed" | "failed" | "unknown";
 type ToolReceipt = Request & { roleId: string; attempt: number; slot: number };
 const toolReceiptWhere = `project_id = ? AND session_id = ? AND generation = ?
@@ -68,6 +69,35 @@ function ownData(value: unknown, key: string): unknown {
   if (typeof value !== "object" || value === null) return undefined;
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   return descriptor?.enumerable && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/** Shared normalized SDK input boundary for admission and stored replay. */
+export function isReadJournalPrompt(prompt: unknown): boolean {
+  if (!Array.isArray(prompt)) return false;
+  return prompt.every((message: unknown) => {
+    const role = ownData(message, "role");
+    const content = ownData(message, "content");
+    if (role === "system") return typeof content === "string";
+    if ((role !== "user" && role !== "assistant" && role !== "tool") || !Array.isArray(content))
+      return false;
+    return content.every((part: unknown) => {
+      const type = ownData(part, "type");
+      if (type === "text" || type === "reasoning") return typeof ownData(part, "text") === "string";
+      if (type !== "tool-call" && type !== "tool-result") return false;
+      if (
+        typeof ownData(part, "toolCallId") !== "string" ||
+        typeof ownData(part, "toolName") !== "string"
+      )
+        return false;
+      if (type === "tool-call") return ownData(part, "input") !== undefined;
+      const output = ownData(part, "output");
+      const kind = ownData(output, "type");
+      const value = ownData(output, "value");
+      if (kind === "text" || kind === "error-text") return typeof value === "string";
+      if (kind === "json" || kind === "error-json") return value !== undefined;
+      return kind === "execution-denied";
+    });
+  });
 }
 
 function onlyField(value: unknown, key: string): unknown {
@@ -284,6 +314,18 @@ function serialize(
   };
   visit(input, []);
   return chunks.join("");
+}
+
+export function recordResumeAttemptUsage(
+  db: Database.Database,
+  key: ResumeAttemptKey,
+  eventId: string,
+) {
+  const { changes } = db
+    .prepare(`INSERT INTO resume_attempt_usage
+    SELECT ?, ?, ?, ?, ?, seq FROM event WHERE id = ?`)
+    .run(...request(key), positive(key.attempt), eventId);
+  if (changes !== 1) throw new Error("missing model turn for resume attempt");
 }
 
 /** Private durable records only. No writes to the event log and no model dispatch. */
@@ -536,6 +578,149 @@ export class ResumeStore {
         return { snapshotId, replay: false };
       })
       .immediate();
+  }
+
+  startJournalAttempt(
+    key: Request,
+    binding: { roleId: string; settingsFingerprint: string } | undefined,
+    input: unknown,
+    attempt: number,
+    at: string,
+  ): void {
+    this.sqlite
+      .transaction(() => {
+        const owner =
+          binding &&
+          (this.sqlite
+            .prepare(`SELECT generation, checkpoint FROM read_worker_owner
+            WHERE project_id = ? AND role_id = ? AND session_id = ? AND phase = 'running'`)
+            .get(key.projectId, binding.roleId, key.sessionId) as
+            | { generation: number; checkpoint: number }
+            | undefined);
+        if (binding && !owner) throw new Error("missing journal checkpoint");
+        this.createGeneration(key, at);
+        const { replay } = this.recordIntent(key, input, [], at, "sdk-input");
+        if (replay !== attempt > 1 || !this.startAttempt(key, attempt, at))
+          throw new Error("invalid journal attempt");
+        if (binding && owner) {
+          this.sqlite
+            .prepare("INSERT INTO resume_model_boundary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(
+              key.projectId,
+              binding.roleId,
+              key.sessionId,
+              owner.generation,
+              owner.checkpoint,
+              key.generation,
+              key.requestKey,
+              attempt,
+              binding.settingsFingerprint,
+            );
+        }
+      })
+      .immediate();
+  }
+
+  verifyReplay(
+    key: Request,
+    attempt: number,
+    expected: { provider: string; model: string; settingsFingerprint: string; input?: unknown },
+  ):
+    | { kind: "verified"; input: unknown }
+    | {
+        kind:
+          | "missing"
+          | "size"
+          | "reference"
+          | "format"
+          | "unsafe"
+          | "integrity"
+          | "model"
+          | "settings"
+          | "input";
+      } {
+    const row = this.sqlite
+      .prepare(`SELECT s.snapshot_id AS id, s.format_version AS format,
+      s.verified_bytes AS bytes, length(CAST(s.input_json AS BLOB)) AS size,
+      CASE WHEN length(CAST(s.input_json AS BLOB)) <= ? THEN s.input_json END AS json,
+      r.fingerprint, b.settings_fingerprint AS settings
+      FROM resume_model_boundary b
+      JOIN resume_model_request r USING (project_id, session_id, generation, request_key)
+      JOIN resume_request_snapshot s USING (project_id, snapshot_id)
+      WHERE b.project_id = ? AND b.session_id = ? AND b.generation = ?
+        AND b.request_key = ? AND b.attempt = ?`)
+      .get(RESUME_MAX_BYTES, ...request(key), positive(attempt)) as
+      | {
+          id: string;
+          format: number;
+          bytes: number;
+          size: number;
+          json: string | null;
+          fingerprint: string;
+          settings: string;
+        }
+      | undefined;
+    if (!row) return { kind: "missing" };
+    if (row.format !== 1) return { kind: "format" };
+    if (row.json === null || row.size > RESUME_MAX_BYTES || row.bytes > RESUME_MAX_BYTES)
+      return { kind: "size" };
+    const refs = this.sqlite
+      .prepare(`SELECT ordinal, event_seq AS eventSeq, digest,
+      content_bytes AS contentBytes FROM resume_snapshot_ref
+      WHERE project_id = ? AND snapshot_id = ? ORDER BY ordinal LIMIT ?`)
+      .all(key.projectId, row.id, MAX_REFS + 1) as (Ref & { ordinal: number })[];
+    if (refs.length > MAX_REFS) return { kind: "size" };
+    const manifest = JSON.stringify(refs.map(({ ordinal: _, ...ref }) => ref));
+    const size =
+      row.size + Buffer.byteLength(manifest) + refs.reduce((n, r) => n + r.contentBytes, 0);
+    if (size > RESUME_MAX_BYTES) return { kind: "size" };
+    if (row.bytes !== size) return { kind: "integrity" };
+    const resolve = this.sqlite.prepare(`SELECT payload FROM event WHERE project_id = ?
+      AND seq = ? AND length(CAST(payload AS BLOB)) = ?`);
+    for (const [index, ref] of refs.entries()) {
+      const ev = resolve.get(key.projectId, ref.eventSeq, ref.contentBytes) as
+        | { payload: string }
+        | undefined;
+      if (ref.ordinal !== index || !ev || digest(ev.payload) !== ref.digest)
+        return { kind: "reference" };
+      try {
+        serialize(JSON.parse(ev.payload), this.mask);
+      } catch {
+        return { kind: "unsafe" };
+      }
+    }
+    let input: unknown;
+    let canonical: string;
+    try {
+      input = JSON.parse(row.json);
+      const provider = ownData(input, "provider");
+      if (
+        typeof provider !== "string" ||
+        typeof ownData(input, "model") !== "string" ||
+        !isReadJournalPrompt(ownData(input, "prompt"))
+      )
+        return { kind: "format" };
+      canonical = serialize(input, this.mask, "sdk-input", provider);
+    } catch {
+      return { kind: "unsafe" };
+    }
+    if (canonical !== row.json || digest(JSON.stringify([row.json, manifest])) !== row.fingerprint)
+      return { kind: "integrity" };
+    if (
+      ownData(input, "provider") !== expected.provider ||
+      ownData(input, "model") !== expected.model
+    )
+      return { kind: "model" };
+    if (row.settings !== expected.settingsFingerprint) return { kind: "settings" };
+    if (expected.input !== undefined) {
+      try {
+        if (serialize(expected.input, this.mask, "sdk-input", expected.provider) !== row.json)
+          return { kind: "input" };
+      } catch {
+        return { kind: "input" };
+      }
+    }
+    return { kind: "verified", input };
   }
 
   startAttempt(key: Request, attempt: number, at: string): boolean {

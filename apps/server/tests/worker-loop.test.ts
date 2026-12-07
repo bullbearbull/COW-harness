@@ -19,6 +19,7 @@ import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
 import type { ModelEntry } from "../src/models/connector.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
+import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
 import {
   unconnectedRepo,
   unconnectedWorkers,
@@ -127,6 +128,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
         ...(options.unsupportedJournalAdapter
           ? {}
           : {
+              resumeRouteFingerprint: "a".repeat(64),
               journalModel: (middleware) => wrapLanguageModel({ model, middleware }),
             }),
         ...options.providerEntry,
@@ -2783,6 +2785,96 @@ describe("read Worker send journal", () => {
     },
   );
 
+  it("pins normalized routing and SDK versions without retaining a credential", () => {
+    const route = (baseURL: string, secret: string) =>
+      modelCatalog(
+        {
+          candidate: ModelConfig.parse({
+            adapter: "anthropic",
+            modelId: "claude-sonnet-4-6",
+            baseURL,
+          }),
+        },
+        { env: { ANTHROPIC_API_KEY: secret } },
+      ).candidate?.resumeRouteFingerprint;
+    const pinned = route("https://api.anthropic.com/v1", "synthetic first credential");
+    expect(pinned).toMatch(/^[0-9a-f]{64}$/);
+    expect(route("https://api.anthropic.com/v1/", "synthetic second credential")).toBe(pinned);
+    expect(route("https://api.anthropic.com/another", "synthetic first credential")).not.toBe(
+      pinned,
+    );
+    if (!pinned) throw new Error("Missing test route fingerprint.");
+    expect(readJournalSettingsFingerprint(pinned, { "User-Agent": "ai/7.0.1" })).not.toBe(
+      readJournalSettingsFingerprint(pinned, { "User-Agent": "ai/7.0.2" }),
+    );
+    expect(() =>
+      readJournalSettingsFingerprint(pinned, { "x-provider-override": "fixture" }),
+    ).toThrow(/journal blocked/);
+  });
+
+  it("does not publish an unlinked replacement when usage linking fails", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const db = f.engine.database.sqlite;
+    db.exec(`CREATE TRIGGER fixture_no_usage BEFORE INSERT ON resume_attempt_usage
+      BEGIN SELECT RAISE(ABORT, 'fixture usage link refused'); END;`);
+    await f.start();
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toMatchObject([{ outcome: "completed" }]);
+    expect(
+      f.matching("model.turn").filter(({ payload }) => payload.role === f.request.role),
+    ).toEqual([]);
+    expect(db.prepare("SELECT * FROM resume_attempt_usage").all()).toEqual([]);
+  });
+
+  it("rolls back snapshot, intent and attempt if the owned checkpoint link cannot commit", async () => {
+    const model = scriptedModel([{ text: DONE }]).model;
+    const f = fixture(model, reader);
+    const db = f.engine.database.sqlite;
+    db.exec(`CREATE TRIGGER fixture_no_boundary BEFORE INSERT ON resume_model_boundary
+      BEGIN SELECT RAISE(ABORT, 'fixture boundary admission failed'); END;`);
+    await f.start();
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(0);
+    for (const table of [
+      "resume_generation",
+      "resume_request_snapshot",
+      "resume_model_request",
+      "resume_model_attempt",
+      "resume_model_boundary",
+      "resume_attempt_usage",
+    ]) {
+      expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+    }
+    const turn = f.matching("model.turn").find(({ payload }) => payload.role === f.request.role);
+    expect(turn?.payload).toMatchObject({ costUsd: 0, inputTokens: 0, outputTokens: 0 });
+  });
+
+  it("links one existing usage event to a failed send with unknown tokens and cost", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new Error("synthetic transport settlement unknown");
+      },
+    });
+    const f = fixture(model, reader);
+    await f.start();
+    await f.until("error");
+    expect(model.doGenerateCalls).toHaveLength(1);
+    const db = f.engine.database.sqlite;
+    const usage = db
+      .prepare(`SELECT a.outcome, a.usage_json, e.payload
+      FROM resume_attempt_usage u JOIN resume_model_attempt a
+      USING (project_id, session_id, generation, request_key, attempt)
+      JOIN event e ON e.seq = u.event_seq`)
+      .all() as { outcome: string; usage_json: string | null; payload: string }[];
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({ outcome: "unknown", usage_json: null });
+    const payload = JSON.parse(usage[0]?.payload ?? "null");
+    for (const counter of ["inputTokens", "outputTokens", "costUsd"])
+      expect(payload[counter]).toBeUndefined();
+  });
+
   it("rejects a non-server session identifier before a provider call", async () => {
     const model = scriptedModel([{ text: DONE }]).model;
     const f = fixture(model, reader);
@@ -2804,6 +2896,38 @@ describe("read Worker send journal", () => {
     expect(rows(f)).toEqual([]);
     expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_generation").all()).toEqual([]);
   });
+
+  it("does not link a rejected retry error turn to an earlier transport attempt", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new APICallError({
+          message: "synthetic retryable transport failure",
+          url: "https://example.invalid",
+          requestBodyValues: {},
+          isRetryable: true,
+        });
+      },
+    });
+    const f = fixture(model, { ...reader, firstActivityMs: 9_000 });
+    const reserve = ResumeStore.prototype.startJournalAttempt;
+    const starts = vi
+      .spyOn(ResumeStore.prototype, "startJournalAttempt")
+      .mockImplementation(function (this: ResumeStore, ...args) {
+        if (args[3] > 1) throw new Error("synthetic admission refusal");
+        return reserve.apply(this, args);
+      });
+    await f.start();
+    await vi.waitFor(() => expect(f.state()).toBe("error"), { timeout: 8_000 });
+    expect(starts.mock.calls.map((args) => args[3])).toEqual([1, 2]);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toMatchObject([{ attempt: 1, outcome: "unknown", usage_json: null }]);
+    expect(
+      f.matching("model.turn").filter(({ payload }) => payload.role === f.request.role),
+    ).toHaveLength(1);
+    expect(f.engine.database.sqlite.prepare("SELECT * FROM resume_attempt_usage").all()).toEqual(
+      [],
+    );
+  }, 10_000);
 
   it("commits ordered tool slots and only completed usage across SDK retry", async () => {
     const scripted = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
@@ -2846,6 +2970,23 @@ describe("read Worker send journal", () => {
       });
     }
     expect(rows(f).filter((row) => row.usage_json !== null)).toHaveLength(2);
+    const db = f.engine.database.sqlite;
+    expect(
+      db
+        .prepare(`SELECT b.owner_generation, b.checkpoint, b.attempt, a.outcome
+      FROM resume_model_boundary b JOIN resume_model_attempt a
+      USING (project_id, session_id, generation, request_key, attempt)
+      ORDER BY b.checkpoint, b.attempt`)
+        .all(),
+    ).toEqual([
+      { owner_generation: 1, checkpoint: 1, attempt: 1, outcome: "unknown" },
+      { owner_generation: 1, checkpoint: 1, attempt: 2, outcome: "completed" },
+      { owner_generation: 1, checkpoint: 2, attempt: 1, outcome: "completed" },
+    ]);
+    expect(
+      db.prepare("SELECT attempt FROM resume_attempt_usage ORDER BY event_seq").pluck().all(),
+    ).toEqual([2, 1]);
+
     expect(
       f.matching("model.turn").filter((turn) => turn.payload.role === f.request.role),
     ).toHaveLength(2);
@@ -4340,6 +4481,7 @@ describe("read Worker send journal", () => {
       );
       const providerEntry = entries.candidate;
       expect(providerEntry?.journalModel).toBeTypeOf("function");
+      expect(providerEntry?.resumeRouteFingerprint).toMatch(/^[a-f0-9]{64}$/);
       const f = fixture(new MockLanguageModelV4(), { ...reader, providerEntry });
       await f.start();
       await f.until("complete");
@@ -4348,6 +4490,28 @@ describe("read Worker send journal", () => {
         .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
         .all() as { input_json: string }[];
       expect(saved).toHaveLength(2);
+      const db = f.engine.database.sqlite;
+      const bindings = db
+        .prepare(`SELECT request_key AS requestKey, generation, attempt,
+        settings_fingerprint AS settingsFingerprint FROM resume_model_boundary ORDER BY checkpoint`)
+        .all() as {
+        requestKey: string;
+        generation: number;
+        attempt: number;
+        settingsFingerprint: string;
+      }[];
+      expect(bindings).toHaveLength(2);
+      const store = new ResumeStore(db, exactCredentialMask(credential));
+      for (const [index, { settingsFingerprint, attempt, ...key }] of bindings.entries()) {
+        const input = JSON.parse(saved[index]?.input_json ?? "null");
+        expect(
+          store.verifyReplay({ ...key, projectId: f.project.id, sessionId: f.row.id }, attempt, {
+            provider: input.provider,
+            model: modelId,
+            settingsFingerprint,
+          }),
+        ).toEqual({ kind: "verified", input });
+      }
       const providerOptions = { anthropic: { effort: "high", thinking: { type: "adaptive" } } };
       for (const [index, request] of wire.entries()) {
         const snapshot = JSON.parse(saved[index]?.input_json ?? "null");

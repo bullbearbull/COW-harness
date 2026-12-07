@@ -53,7 +53,7 @@ function count(sqlite: Database.Database, table: string) {
 }
 
 describe("private resume journal", () => {
-  it("adds the private v24 through v26 tables without changing populated v23 data or backfilling", () => {
+  it("adds the private v24 through v27 tables without changing populated v23 data or backfilling", () => {
     const sqlite = new Database(":memory:");
     try {
       sqlite.pragma("foreign_keys = ON");
@@ -66,7 +66,7 @@ describe("private resume journal", () => {
       const prior = sqlite.prepare("SELECT * FROM event").all();
       migrate(sqlite);
       migrate(sqlite);
-      expect(sqlite.pragma("user_version", { simple: true })).toBe(26);
+      expect(sqlite.pragma("user_version", { simple: true })).toBe(27);
       expect(sqlite.prepare("SELECT * FROM event").all()).toEqual(prior);
       expect(count(sqlite, "project")).toBe(2);
       expect(count(sqlite, "resume_generation")).toBe(0);
@@ -74,6 +74,9 @@ describe("private resume journal", () => {
       expect(count(sqlite, "read_worker_receipt")).toBe(0);
       expect(count(sqlite, "read_recovery_batch")).toBe(0);
       expect(count(sqlite, "read_recovery_ticket")).toBe(0);
+      expect(count(sqlite, "resume_model_boundary")).toBe(0);
+      expect(count(sqlite, "read_recovery_send")).toBe(0);
+      expect(count(sqlite, "resume_attempt_usage")).toBe(0);
       expect(sqlite.pragma("foreign_key_check")).toEqual([]);
     } finally {
       sqlite.close();

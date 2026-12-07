@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { LanguageModelMiddleware, LanguageModelUsage } from "ai";
 import { asLanguageModelUsage } from "ai/internal";
 import type Database from "better-sqlite3";
 import type { Clock } from "../clock.js";
 import { ReadOwnershipLost } from "../db/read-ownership.js";
-import { ResumeStore } from "../db/resume-store.js";
+import { isReadJournalPrompt, type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
 import { type CredentialMask, exactCredentialMask, redactText } from "../redaction.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
 
@@ -48,6 +48,30 @@ function validatedUsage(raw: Parameters<typeof asLanguageModelUsage>[0]) {
     : undefined;
 }
 
+export function readJournalSettingsFingerprint(
+  route: string,
+  headers: Record<string, string | undefined> | undefined,
+): string {
+  // The pinned SDK adds only its versioned user agent here. The adapter adds
+  // credentials later. Do not silently discard a routing or provider override.
+  const pairs = Object.entries(headers ?? {});
+  if (pairs.length === 0)
+    return createHash("sha256")
+      .update(JSON.stringify([route, null]))
+      .digest("hex");
+  const [name, value] = pairs[0] ?? [];
+  if (
+    pairs.length !== 1 ||
+    name?.toLowerCase() !== "user-agent" ||
+    typeof value !== "string" ||
+    !/^ai\/[A-Za-z0-9.-]{1,48}$/.test(value)
+  )
+    throw refused();
+  return createHash("sha256")
+    .update(JSON.stringify([route, value]))
+    .digest("hex");
+}
+
 export function readWorkerSendJournal(
   sqlite: Database.Database,
   clock: Clock,
@@ -57,6 +81,7 @@ export function readWorkerSendJournal(
   checkTime?: () => void,
   observePreflight?: (notSent: Promise<boolean>) => void,
   assertOwner?: (settleAborted?: boolean) => void,
+  settingsFingerprint?: string | null,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -73,13 +98,15 @@ export function readWorkerSendJournal(
   });
   let step = newStep();
   let bind: BeginReadToolReceipt | undefined;
+  let turnAttempt: ResumeAttemptKey | undefined;
   const middleware: LanguageModelMiddleware = {
     wrapGenerate: async ({ doGenerate, params, model }) => {
+      turnAttempt = undefined;
       assertOwner?.();
       const current = step;
       if (current.blocked) throw refused();
       const attempt = ++current.attempts;
-      const { headers: _headers, abortSignal, ...input } = params;
+      const { headers, abortSignal, ...input } = params;
       // Resolve before entering the adapter, never from the adapter's settlement.
       let preflight: ((notSent: boolean) => void) | undefined;
       if (attempt === 1 && observePreflight) {
@@ -91,32 +118,23 @@ export function readWorkerSendJournal(
       }
       try {
         abortSignal?.throwIfAborted();
-        for (const message of input.prompt) {
-          if (message.role === "system") continue;
-          for (const part of message.content) {
-            if (
-              part.type !== "text" &&
-              part.type !== "reasoning" &&
-              part.type !== "tool-call" &&
-              (part.type !== "tool-result" || part.output.type === "content")
-            )
-              throw refused();
-          }
-        }
-        store.createGeneration(scope, clock.iso());
-        const { replay } = store.recordIntent(
+        if (!isReadJournalPrompt(input.prompt)) throw refused();
+        if (settingsFingerprint === null && assertOwner !== undefined) throw refused();
+        const binding =
+          settingsFingerprint == null || assertOwner === undefined
+            ? undefined
+            : {
+                roleId: role,
+                settingsFingerprint: readJournalSettingsFingerprint(settingsFingerprint, headers),
+              };
+        store.startJournalAttempt(
           current.key,
-          {
-            ...input,
-            provider: model.provider,
-            model: model.modelId,
-          },
-          [],
+          binding,
+          { ...input, provider: model.provider, model: model.modelId },
+          attempt,
           clock.iso(),
-          "sdk-input",
         );
-        if (replay !== attempt > 1 || !store.startAttempt(current.key, attempt, clock.iso()))
-          throw refused();
+        if (binding) turnAttempt = { ...current.key, attempt };
       } catch {
         current.blocked = true;
         preflight?.(true);
@@ -299,8 +317,14 @@ export function readWorkerSendJournal(
       if (!bind) throw refused();
       return bind(...args);
     }) satisfies BeginReadToolReceipt,
+    takeTurnAttempt: () => {
+      const key = turnAttempt;
+      turnAttempt = undefined;
+      return key;
+    },
     nextStep: () => {
       bind = undefined;
+      turnAttempt = undefined;
       step = newStep();
     },
   };
