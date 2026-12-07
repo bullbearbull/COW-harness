@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
@@ -38,6 +38,7 @@ function turn(
   projectId: string,
   fields: Record<string, unknown>,
   kind: Layer = "worker",
+  ts?: string,
 ) {
   return engine.log.appendModelTurn({
     projectId,
@@ -45,6 +46,7 @@ function turn(
     actor: { kind, id: engine.system.id },
     trust: "relay",
     payload: fields,
+    ...(ts === undefined ? {} : { ts }),
   });
 }
 
@@ -158,7 +160,7 @@ it.each([
   },
 );
 
-it("uses the lower bound with missing, invalid, or capped token and cost records separately", async () => {
+it("uses the lower bound with missing or invalid token and cost records separately", async () => {
   const s = setup();
   const { engine, clock } = s;
   try {
@@ -174,12 +176,12 @@ it("uses the lower bound with missing, invalid, or capped token and cost records
     turn(engine, p.id, { inputTokens: 97, outputTokens: true }, "coordinator");
     expect(view(engine, p.id)).toMatchObject({
       status: "tracking",
-      usage: { knownUsed: "97", unknownCalls: 1, truncated: true },
+      usage: { knownUsed: "97", unknownCalls: 1, truncated: false },
     });
     turn(engine, p.id, { inputTokens: null, outputTokens: 1 }, "orchestrator");
     expect(view(engine, p.id)).toMatchObject({
       status: "stop_requested",
-      stop: { evidence: { knownUsed: "98", unknownCalls: 2, truncated: true } },
+      stop: { evidence: { knownUsed: "98", unknownCalls: 2, truncated: false } },
     });
     const costs = project(s, budget, "COSTS");
     turn(engine, costs.id, { costUsd: null });
@@ -366,6 +368,7 @@ it("does not roll back a legacy model turn if the observation cannot be saved", 
       BEGIN SELECT RAISE(ABORT, 'fixture read/write failure'); END;`);
     expect(turn(engine, p.id, { costUsd: 9.8 }).type).toBe("model.turn");
     expect(view(engine, p.id)).toMatchObject({
+      status: "threshold_reached_unrecorded",
       usage: { knownUsed: "9.8", thresholdReached: true },
       stop: null,
     });
@@ -374,5 +377,134 @@ it("does not roll back a legacy model turn if the observation cannot be saved", 
     expect(view(engine, p.id).stop).toMatchObject({ evidence: { knownUsed: "9.8" } });
   } finally {
     await engine.close();
+  }
+});
+
+it("records a stop when older small turns outside the former row cap prove a crossing", async () => {
+  const s = setup();
+  const { engine, clock } = s;
+  try {
+    const p = project(s, { ...budget, mode: "hard", allowance: 20.51 });
+    const db = engine.database.sqlite;
+    const insert =
+      db.prepare(`INSERT INTO event (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES (?,?,'model.turn','worker',?,'relay',5,?,'{"costUsd":0.01}')`);
+    db.transaction(() => {
+      for (let i = 0; i < PROJECT_USAGE_ROW_LIMIT + 2; i++)
+        insert.run(`small-${i}`, p.id, engine.system.id, clock.iso());
+    })();
+    expect(view(engine, p.id)).toMatchObject({ status: "tracking", usage: { knownUsed: "20.5" } });
+    turn(engine, p.id, { costUsd: 0.01 });
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      stop: { evidence: { knownUsed: "20.51", thresholdReached: true } },
+    });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("monitors a real Coordinator move committing while scheduler shutdown drains", async () => {
+  const model = scriptedModel([]).model;
+  let markStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const doGenerate = model.doGenerate.bind(model);
+  const modelCall = vi.spyOn(model, "doGenerate").mockImplementation(async (options) => {
+    markStarted();
+    await released;
+    return doGenerate(options);
+  });
+  const s = setup({ models: { coordinator: { model }, orchestrator: { model } } });
+  const { engine } = s;
+  try {
+    const p = project(s, { ...budget, unit: "tokens", allowance: 15, mode: "hard" });
+    engine.postChat(p.id, s.ownerId, "Start the test move.");
+    await started;
+    const observed = vi.fn();
+    const closeDatabase = engine.database.close.bind(engine.database);
+    vi.spyOn(engine.database, "close").mockImplementation(() => {
+      observed(view(engine, p.id));
+      closeDatabase();
+    });
+    const closing = engine.close();
+    expect(engine.database.sqlite.open).toBe(true);
+    release();
+    await closing;
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "stop_requested",
+        stop: expect.objectContaining({ evidence: expect.objectContaining({ knownUsed: "15" }) }),
+      }),
+    );
+    expect(modelCall).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    await engine.close();
+  }
+});
+
+it("uses the turn's cycle across reset but timestamps the stop and grace at recording time", async () => {
+  const clock = new ManualClock("2026-12-04T23:59:59.000Z");
+  const s = setup({ clock });
+  const { engine } = s;
+  try {
+    const p = project(s);
+    turn(engine, p.id, { costUsd: 9.79 });
+    clock.advance(999);
+    const priorCycleTurnAt = clock.iso();
+    clock.advance(2);
+    turn(engine, p.id, { costUsd: 0.01 }, "coordinator", priorCycleTurnAt);
+    expect(view(engine, p.id)).toMatchObject({
+      usage: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "0" },
+      stop: {
+        requestedAt: clock.iso(),
+        graceUntil: new Date(clock.now() + 300_000).toISOString(),
+        evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+      },
+    });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("only recovers unrecorded evidence for the current cycle on startup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-project-budget-r2-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T23:59:59.000Z");
+  const s = setup({ databasePath, clock });
+  let engine = s.engine;
+  try {
+    const old = project(s, budget, "OLD");
+    const current = project(s, budget, "CURRENT");
+    engine.database.sqlite.exec(`CREATE TEMP TRIGGER fixture_no_budget_stop
+      BEFORE INSERT ON project_budget_stop BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;`);
+    turn(engine, old.id, { costUsd: 10 });
+    clock.advance(1_000);
+    turn(engine, current.id, { costUsd: 9.8 });
+    expect(view(engine, current.id).status).toBe("threshold_reached_unrecorded");
+    await engine.close();
+    const model = scriptedModel([]).model;
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    expect(view(engine, old.id)).toMatchObject({ status: "tracking", stop: null });
+    expect(view(engine, current.id)).toMatchObject({
+      status: "stop_requested",
+      stop: { evidence: { knownUsed: "9.8", cycleStart: "2026-12-05T00:00:00.000Z" } },
+    });
+  } finally {
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

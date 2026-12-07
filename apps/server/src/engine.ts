@@ -145,6 +145,7 @@ export class Engine {
   readonly system: ActorRow;
   readonly #detach: () => void;
   readonly #detachWakePreparation: () => void;
+  readonly #detachProjectBudget: () => void;
   readonly #builtin: BuiltinWorkers | undefined;
   readonly #recovery: Promise<void>;
   readonly #cleanup = new Set<Promise<void>>();
@@ -437,13 +438,13 @@ export class Engine {
         messages: this.messages,
         systemId: this.system.id,
       });
-      const detachProjectBudget = attachProjectBudgetMonitoring(
+      this.#detachProjectBudget = attachProjectBudgetMonitoring(
         this.board,
         this.database,
         this.log,
         this.clock,
       );
-      startupCleanup.push(detachProjectBudget);
+      startupCleanup.push(this.#detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({
         board: this.board,
         log: this.log,
@@ -502,7 +503,6 @@ export class Engine {
         detachWorkerReady?.();
         detachDispatch();
         detachBudgetMonitoring();
-        detachProjectBudget();
         detachFailureMonitoring();
         detachStaleWorkers();
         routerHooks.dispatch();
@@ -1021,6 +1021,7 @@ export class Engine {
     const closeDatabase = () => {
       this.#finalizationFence.abort(new Error("The engine no longer owns Worker workspaces."));
       this.#detachWakePreparation();
+      this.#detachProjectBudget();
       this.database.close();
     };
     if (draining === undefined) {

@@ -4,7 +4,6 @@ import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
 import { projectBudgetStop } from "../db/schema.js";
 import type { EventLog } from "../events/log.js";
-import { PROJECT_USAGE_ROW_LIMIT } from "../models/usage-limits.js";
 import { ProjectBudget } from "../settings.js";
 import { budgetCycle } from "./budget-cron.js";
 
@@ -61,12 +60,12 @@ function usage(
   config: ProjectBudget,
   at: number,
   through = Number.MAX_SAFE_INTEGER,
-): ProjectBudgetUsage {
+): { evidence: ProjectBudgetUsage; latestSeq: number } {
   const cycleStart = budgetCycle(config.resetCron, at);
   if (cycleStart === null) throw new Error("Invalid project budget schedule.");
-  // Read only the counters. Keep the same indexed, bounded history window as the existing ledger.
+  // Stream the entire cycle: known usage is a lower bound only because of unknown calls.
   const entries = db.sqlite
-    .prepare(`SELECT
+    .prepare(`SELECT seq,
     json_type(payload, '$.costUsd') AS costType,
     json_extract(payload, '$.costUsd') AS cost,
     json_type(payload, '$.inputTokens') AS inputType,
@@ -75,27 +74,21 @@ function usage(
     json_extract(payload, '$.outputTokens') AS output
   FROM event WHERE project_id = ? AND type = 'model.turn' AND trust = 'relay'
     AND actor_kind IN ('coordinator','orchestrator','worker') AND seq <= ?
-    AND unixepoch(ts, 'subsec') BETWEEN ? AND ?
-  ORDER BY unixepoch(ts, 'subsec') DESC, seq DESC LIMIT ?`)
-    .all(
-      projectId,
-      through,
-      Date.parse(cycleStart) / 1000,
-      at / 1000,
-      PROJECT_USAGE_ROW_LIMIT + 1,
-    ) as {
+    AND unixepoch(ts, 'subsec') BETWEEN ? AND ?`)
+    .iterate(projectId, through, Date.parse(cycleStart) / 1000, at / 1000) as Iterable<{
+    seq: number;
     costType: string | null;
     cost: unknown;
     inputType: string | null;
     input: unknown;
     outputType: string | null;
     output: unknown;
-  }[];
-  const truncated = entries.length > PROJECT_USAGE_ROW_LIMIT;
-  if (truncated) entries.pop();
+  }>;
+  let latestSeq = 0;
   let total: Decimal = { units: 0n, scale: 0 };
   let unknownCalls = 0;
   for (const row of entries) {
+    latestSeq = Math.max(latestSeq, row.seq);
     let partial = false;
     const values =
       config.unit === "usd"
@@ -120,13 +113,16 @@ function usage(
   // A partial ledger can prove a breach, but never a remaining balance.
   const thresholdPercent = config.mode === "soft" ? config.maxPercent : 100;
   return {
-    cycleStart,
-    unit: config.unit,
-    knownUsed: asText(total),
-    unknownCalls,
-    truncated,
-    thresholdPercent,
-    thresholdReached: crosses(total, config.allowance, thresholdPercent),
+    latestSeq,
+    evidence: {
+      cycleStart,
+      unit: config.unit,
+      knownUsed: asText(total),
+      unknownCalls,
+      truncated: false,
+      thresholdPercent,
+      thresholdReached: crosses(total, config.allowance, thresholdPercent),
+    },
   };
 }
 
@@ -152,6 +148,7 @@ export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: 
           settings: recorded.settings,
           evidence: recorded.evidence,
         };
+  const currentUsage = config === null ? null : usage(db, project.id, config, now).evidence;
   return {
     status:
       stop !== null
@@ -159,10 +156,12 @@ export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: 
         : !parsed.success
           ? "invalid_settings"
           : config
-            ? "tracking"
+            ? currentUsage?.thresholdReached
+              ? "threshold_reached_unrecorded"
+              : "tracking"
             : "unconfigured",
     config,
-    usage: config === null ? null : usage(db, project.id, config, now),
+    usage: currentUsage,
     stop,
   };
 }
@@ -173,28 +172,20 @@ export function attachProjectBudgetMonitoring(
   log: EventLog,
   clock: Clock,
 ): () => void {
-  return log.subscribeBeforeCommit(({ line, seq }) => {
-    if (
-      line.type !== "model.turn" ||
-      line.trust !== "relay" ||
-      !contributingLayers.has(line.actor.kind)
-    )
-      return;
+  const evaluate = (projectId: string, at: number, through?: number) => {
     try {
       log.savepoint(() => {
-        const raw = board.getProject(line.project)?.settings.budget;
-        if (raw === undefined) return;
-        const parsed = ProjectBudget.safeParse(raw);
-        if (!parsed.success || stopRow(db, line.project)) return;
+        const parsed = ProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
+        if (!parsed.success || stopRow(db, projectId)) return;
         const config = parsed.data;
-        const now = clock.now();
-        const evidence = usage(db, line.project, config, now, seq);
+        const { evidence, latestSeq } = usage(db, projectId, config, at, through);
         if (!evidence.thresholdReached) return;
+        const now = clock.now();
         db.db
           .insert(projectBudgetStop)
           .values({
-            projectId: line.project,
-            causeSeq: seq,
+            projectId,
+            causeSeq: through ?? latestSeq,
             mode: config.mode,
             requestedAt: new Date(now).toISOString(),
             graceUntil: config.mode === "soft" ? new Date(now + GRACE_MS).toISOString() : null,
@@ -208,5 +199,18 @@ export function attachProjectBudgetMonitoring(
       // Observe-only phase: never fail a legacy model turn because a derived row cannot be recorded.
       console.warn("The engine could not record project budget stop evidence.");
     }
+  };
+  const startedAt = clock.now();
+  for (const project of board.listProjects()) {
+    if (project.settings.budget !== undefined) evaluate(project.id, startedAt);
+  }
+  return log.subscribeBeforeCommit(({ line, seq }) => {
+    if (
+      line.type !== "model.turn" ||
+      line.trust !== "relay" ||
+      !contributingLayers.has(line.actor.kind)
+    )
+      return;
+    evaluate(line.project, Date.parse(line.ts), seq);
   });
 }
