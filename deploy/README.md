@@ -369,14 +369,31 @@ Do not create a seal as proof of a prior retirement or edit the database to unlo
    Set the confirmation only after the independent volume check. Do not include
    tokens, fingerprints, or storage paths in the body or operational logs.
 3. HTTP 201 means the one-use approval is stored, not that the branch is unlocked.
-   Restart the upgraded server with the same new configuration and original
-   volume, keeping dispatch paused. Startup independently checks the stored
-   exact seal and process/marker absence again. Only a successful check
-   consumes approval and records the discard in the same transaction. If the
-   replacement credential is revoked before recovery, repeat these steps and
-   approve again under the newest credential. Startup cannot consume the earlier
-   approval under a different credential. Upgrading from the previous approval
-   format also requires a new approval before recovery.
+   After a 201, restart the upgraded server with the same verified replacement
+   configuration and original volume, keeping dispatch paused. Startup consumes
+   the approval and records the discard together only after confirming both the
+   stored approval and the Runner seal, including process and marker absence.
+
+   If the response is lost or unclear, including a conflict after a retry,
+   restart under those same conditions before sending another approval request.
+   If startup leaves the branch locked, recheck the volume and selected
+   generation, then submit the same approval request once. This retry cannot
+   create a duplicate: if the original approval is already stored, the server
+   returns 409 before querying the Runner and changes nothing. There is no
+   separate approval lookup, so use this single retry to check. A 201 means
+   there was no stored matching approval and this request stored one; restart
+   again as described above. If it returns 409, keep the branch locked
+   and dispatch paused; check the Runner, original volume, generation, and
+   process and marker status. A 409 does not distinguish an existing approval
+   from a scope mismatch or missing Runner evidence, and an existing approval
+   can cause a 409 before the Runner is queried. Do not repeat the request
+   blindly. If the Runner check is restored, restart with the same verified
+   configuration so startup can recheck any stored approval.
+
+   If the replacement credential is revoked before recovery, repeat these
+   steps and approve again under the newest credential. Startup cannot consume
+   the earlier approval under a different credential. Upgrading from the previous
+   approval format also requires a new approval before recovery.
 4. If the selection or seal is missing, the Runner cannot verify it, or any
    identity changed, leave the branch locked. The recovery endpoint cannot prove
    physical volume identity by itself, mint a seal or use the old Runner fallback.
