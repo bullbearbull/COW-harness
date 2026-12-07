@@ -45,7 +45,7 @@ export const ProjectBudget = z
         message: "Must exceed every alert threshold.",
       });
     try {
-      budgetCycle(config.resetCron, Date.UTC(2026, 0, 1));
+      budgetCycle(config.resetCron, Date.UTC(2026, 0, 1), true);
     } catch {
       ctx.addIssue({ code: "custom", path: ["resetCron"], message: "Invalid UTC reset schedule." });
     }

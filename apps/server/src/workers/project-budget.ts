@@ -55,23 +55,32 @@ export interface ProjectBudgetUsage {
   causeKind?: "last_seen";
 }
 
-type Rollup = { settingsKey: string; lastAt: number; firstCross: number | null } & Record<
-  "usd" | "tokens",
-  string
-> &
+type Rollup = {
+  settingsKey: string;
+  lastAt: number;
+  firstCross: number | null;
+  futureAt?: number;
+} & Record<"usd" | "tokens", string> &
   Record<"unknownUsd" | "unknownTokens", number>;
+
+function projectCycle(config: ProjectBudget, at: number): string | null {
+  try {
+    return budgetCycle(config.resetCron, at, true);
+  } catch {
+    return null;
+  }
+}
 
 function usage(
   db: OpenedDatabase,
   projectId: string,
   config: ProjectBudget,
+  cycleStart: string,
   at: number,
   through = Number.MAX_SAFE_INTEGER,
   write = false,
   rebuild = false,
 ): { latestSeq: number; firstCross: number | null; evidence: ProjectBudgetUsage } {
-  const cycleStart = budgetCycle(config.resetCron, at);
-  if (cycleStart === null) throw new Error("Invalid project budget schedule.");
   const thresholdPercent = config.mode === "soft" ? config.maxPercent : 100;
   const settingsKey = JSON.stringify(config);
   const cached = db.sqlite
@@ -79,10 +88,15 @@ function usage(
     WHERE project_id=? AND cycle_start=?`)
     .get(projectId, cycleStart) as { seq: number; state: string } | undefined;
   const previous = cached === undefined ? undefined : (JSON.parse(cached.state) as Rollup);
-  const canSave =
-    previous === undefined || (at >= previous.lastAt && through >= (cached?.seq ?? 0));
+  const canSave = through >= (cached?.seq ?? 0);
   const resume =
-    !rebuild && canSave && previous?.settingsKey === settingsKey ? previous : undefined;
+    !rebuild &&
+    canSave &&
+    previous?.settingsKey === settingsKey &&
+    at >= previous.lastAt &&
+    at < (previous.futureAt ?? Infinity)
+      ? previous
+      : undefined;
   let latestSeq = resume === undefined ? 0 : (cached?.seq ?? 0);
   let {
     firstCross = null,
@@ -107,10 +121,13 @@ function usage(
   }>;
   const known = (value: unknown): value is number =>
     typeof value === "number" && value >= 0 && value <= 1e15;
+  let needsRefold = false;
   for (const row of entries) {
     const turnAt = Date.parse(row.ts);
-    if (turnAt < lastAt && resume !== undefined)
-      return usage(db, projectId, config, at, through, write, true);
+    if (turnAt < lastAt && resume !== undefined) {
+      needsRefold = true;
+      break;
+    }
     lastAt = turnAt;
     latestSeq = Math.max(latestSeq, row.seq);
     const { costUsd, inputTokens, outputTokens } = JSON.parse(row.payload) ?? {};
@@ -125,8 +142,19 @@ function usage(
     if (firstCross === null && crosses(subtotal, config.allowance, thresholdPercent))
       firstCross = row.seq;
   }
+  if (needsRefold) return usage(db, projectId, config, cycleStart, at, through, write, true);
   if (write && canSave && latestSeq !== 0 && (resume === undefined || latestSeq !== cached?.seq)) {
+    // Track only future turns skipped by this cursor in the same configured cycle.
+    const future = db.sqlite
+      .prepare(`SELECT ts FROM event INDEXED BY event_model_usage_history WHERE project_id=? AND type='model.turn'
+      AND trust='relay' AND actor_kind IN ('coordinator','orchestrator','worker')
+      AND unixepoch(ts,'subsec')>? AND seq<=? ORDER BY unixepoch(ts,'subsec'),seq LIMIT 1`)
+      .get(projectId, at / 1000, latestSeq) as { ts: string } | undefined;
+    const futureAt = future === undefined ? undefined : Date.parse(future.ts);
     const state: Rollup = {
+      ...(futureAt !== undefined && projectCycle(config, futureAt) === cycleStart
+        ? { futureAt }
+        : {}),
       settingsKey,
       firstCross,
       lastAt,
@@ -135,13 +163,10 @@ function usage(
       unknownUsd,
       unknownTokens,
     };
-    const bind = { projectId, cycleStart, latestSeq, state: JSON.stringify(state), at: at / 1000 };
     db.sqlite
-      .prepare(`INSERT INTO project_budget_usage SELECT @projectId,@cycleStart,@latestSeq,@state WHERE NOT EXISTS
-      (SELECT 1 FROM event WHERE type='model.turn' AND project_id=@projectId
-        AND unixepoch(ts,'subsec')>@at AND seq<=@latestSeq)
+      .prepare(`INSERT INTO project_budget_usage VALUES (?,?,?,?)
       ON CONFLICT (project_id, cycle_start) DO UPDATE SET latest_seq=excluded.latest_seq,state=excluded.state`)
-      .run(bind);
+      .run(projectId, cycleStart, latestSeq, JSON.stringify(state));
   }
   const total = config.unit === "usd" ? usd : tokens;
   return {
@@ -175,24 +200,31 @@ export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: 
     recorded === undefined
       ? null
       : {
+          causeSeq: recorded.causeSeq,
           mode: recorded.mode,
           requestedAt: recorded.requestedAt,
           graceUntil: recorded.graceUntil,
           settings: recorded.settings,
           evidence: recorded.evidence,
         };
-  const currentUsage = config === null ? null : usage(db, project.id, config, now).evidence;
+  const cycleStart = config === null ? null : projectCycle(config, now);
+  const currentUsage =
+    config === null || cycleStart === null
+      ? null
+      : usage(db, project.id, config, cycleStart, now).evidence;
   return {
     status:
-      stop !== null
-        ? "stop_requested"
-        : !parsed.success
-          ? "invalid_settings"
-          : config
-            ? currentUsage?.thresholdReached
-              ? "threshold_reached_unrecorded"
-              : "tracking"
-            : "unconfigured",
+      config !== null && cycleStart === null
+        ? "invalid_settings"
+        : stop !== null
+          ? "stop_requested"
+          : !parsed.success
+            ? "invalid_settings"
+            : config
+              ? currentUsage?.thresholdReached
+                ? "threshold_reached_unrecorded"
+                : "tracking"
+              : "unconfigured",
     config,
     usage: currentUsage,
     stop,
@@ -205,13 +237,22 @@ export function attachProjectBudgetMonitoring(
   log: EventLog,
   clock: Clock,
 ): () => void {
+  const invalidSchedules = new Set<string>();
   const evaluate = (projectId: string, at: number, through?: number) => {
     try {
       const parsed = ProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
       if (!parsed.success) return;
       const config = parsed.data;
+      const cycleStart = projectCycle(config, at);
+      if (cycleStart === null) {
+        if (!invalidSchedules.has(projectId)) {
+          invalidSchedules.add(projectId);
+          console.warn("The engine could not resolve a project budget cycle.", projectId);
+        }
+        return;
+      }
       const { evidence, latestSeq, firstCross } = log.savepoint(() =>
-        usage(db, projectId, config, at, through, true),
+        usage(db, projectId, config, cycleStart, at, through, true),
       );
       if (!evidence.thresholdReached || stopRow(db, projectId)) return;
       log.savepoint(() => {

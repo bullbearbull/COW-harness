@@ -9,6 +9,7 @@ import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { Engine } from "../src/engine.js";
 import { PROJECT_USAGE_ROW_LIMIT } from "../src/models/usage-limits.js";
 import { ProjectBudget } from "../src/settings.js";
+import * as budgetCron from "../src/workers/budget-cron.js";
 import { projectBudgetView } from "../src/workers/project-budget.js";
 import {
   counterRandom,
@@ -109,6 +110,8 @@ it("validates project settings and keeps all omitted policy defaults temporary",
       { maxPercent: 90, alertPercents: [92, 20] },
       { allowance: 0 },
       { resetCron: "0 0 31 feb *" },
+      { resetCron: "0 0 29 feb sat,sun" },
+      { resetCron: "0 0 */2 * mon" },
       { unit: "credits" },
       { mode: "other" },
     ]) {
@@ -246,7 +249,8 @@ it("limits the no-store read to the owner and isolates projects", async () => {
       name: "Other",
       settings: { budget },
     });
-    for (const role of layers) turn(engine, p.id, { costUsd: 3.3 }, role);
+    const crossing = layers.map((role) => turn(engine, p.id, { costUsd: 3.3 }, role)).at(-1);
+    if (!crossing) throw new Error("Missing fixture crossing.");
     turn(engine, q.id, { costUsd: 0.1 });
     const app = createApi(engine, {
       tokens: [
@@ -262,7 +266,7 @@ it("limits the no-store read to the owner and isolates projects", async () => {
     expect(authorized.headers.get("Cache-Control")).toBe("no-store");
     expect(await authorized.json()).toMatchObject({
       status: "stop_requested",
-      stop: { evidence: { knownUsed: "9.9" } },
+      stop: { causeSeq: engine.log.get(crossing.id)?.seq, evidence: { knownUsed: "9.9" } },
     });
     expect((await get(p.id, "foreign-budget")).status).toBe(403);
     expect((await get(q.id, "owner-budget")).status).toBe(403);
@@ -548,7 +552,9 @@ it("persists exact dual-unit rollups; steady turns and owner reads never refold 
     turn(engine, p.id, { costUsd: null, inputTokens: 1, outputTokens: true });
     const rolledUp = view(engine, p.id);
     expect(rolledUp.usage).toMatchObject({ knownUsed: "0.3", unknownCalls: 1 });
-    const stmt = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes("INDEXED BY"));
+    const stmt = prepare.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes("SELECT seq, ts, payload"));
     expect(stmt.length).toBeGreaterThan(0);
     expect(
       stmt.every((sql) => sql.includes("event_model_budget_seq") && sql.includes("seq > ?")),
@@ -606,7 +612,9 @@ it("keeps a normal rollup across restart and refreshes unit and settings indepen
     turn(engine, p.id, { costUsd: 0.2, inputTokens: 4 });
     expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "0.3", unknownCalls: 0 });
     expect(
-      prepare.mock.calls.some(([sql]) => sql.includes("INDEXED BY event_model_usage_history")),
+      prepare.mock.calls.some(([sql]) =>
+        sql.includes("SELECT seq, ts, payload FROM event INDEXED BY event_model_usage_history"),
+      ),
     ).toBe(false);
     db.prepare("UPDATE project SET settings=? WHERE id=?").run(
       JSON.stringify({ budget: { ...budget, unit: "tokens", allowance: 9 } }),
@@ -624,7 +632,7 @@ it("keeps a normal rollup across restart and refreshes unit and settings indepen
   }
 });
 
-it("does not advance a watermark past a lower-sequence turn still in the future", async () => {
+it("advances the watermark before the marked future turn and folds it once at its time", async () => {
   const s = setup();
   const { engine, clock } = s;
   try {
@@ -636,9 +644,37 @@ it("does not advance a watermark past a lower-sequence turn still in the future"
       engine.system.id,
       new Date(clock.now() + 1_000).toISOString(),
     );
-    turn(engine, p.id, { costUsd: 4 });
-    expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "4" });
-    clock.advance(1_000);
+    const futureAt = clock.now() + 1_000;
+    const query = db.prepare(
+      "SELECT latest_seq,state FROM project_budget_usage WHERE project_id=?",
+    );
+    const prepare = vi.spyOn(db, "prepare");
+    try {
+      for (const [added, total] of [
+        [2, "2"],
+        [1, "3"],
+        [1, "4"],
+      ] as const) {
+        const entry = turn(engine, p.id, { costUsd: added });
+        expect(query.get(p.id)).toMatchObject({
+          latest_seq: engine.log.get(entry.id)?.seq,
+        });
+        expect(JSON.parse((query.get(p.id) as { state: string }).state)).toMatchObject({
+          usd: total,
+          futureAt,
+        });
+        expect(view(engine, p.id).usage).toMatchObject({ knownUsed: total });
+        clock.advance(1);
+      }
+      expect(
+        prepare.mock.calls.filter(([sql]) =>
+          sql.includes("SELECT seq, ts, payload FROM event INDEXED BY event_model_usage_history"),
+        ),
+      ).toHaveLength(1);
+    } finally {
+      prepare.mockRestore();
+    }
+    clock.advance(futureAt - clock.now());
     expect(view(engine, p.id)).toMatchObject({
       status: "threshold_reached_unrecorded",
       usage: { knownUsed: "9.8" },
@@ -650,7 +686,101 @@ it("does not advance a watermark past a lower-sequence turn still in the future"
       WHERE s.project_id=?`)
         .get(p.id),
     ).toEqual({ id: "future-low-seq" });
+    expect(JSON.parse((query.get(p.id) as { state: string }).state)).not.toHaveProperty("futureAt");
+    turn(engine, p.id, { costUsd: 0.2 });
+    expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "10" });
   } finally {
+    await engine.close();
+  }
+});
+
+it("closes the suffix iterator before refolding and records the chronological crossing", async () => {
+  const s = setup();
+  const { engine, clock } = s;
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const p = project(s);
+    const db = engine.database.sqlite;
+    const older = clock.iso();
+    clock.advance(1_000);
+    const crossing = turn(engine, p.id, { costUsd: 6 });
+    db.prepare(`INSERT INTO event (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES ('older-high-seq',?,'model.turn','worker',?,'relay',5,?,'{"costUsd":4}')`).run(
+      p.id,
+      engine.system.id,
+      older,
+    );
+    clock.advance(1);
+    const observed = turn(engine, p.id, { costUsd: 0 });
+    const rollup = db
+      .prepare("SELECT latest_seq,state FROM project_budget_usage WHERE project_id=?")
+      .get(p.id);
+    expect(rollup).toMatchObject({ latest_seq: engine.log.get(observed.id)?.seq });
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      stop: { causeSeq: engine.log.get(crossing.id)?.seq, evidence: { knownUsed: "10" } },
+    });
+    expect(warning).not.toHaveBeenCalled();
+  } finally {
+    warning.mockRestore();
+    await engine.close();
+  }
+});
+
+it("does not carry a same-sequence future marker into another cycle", async () => {
+  const s = setup();
+  const { engine } = s;
+  try {
+    const p = project(s);
+    const db = engine.database.sqlite;
+    db.prepare(`INSERT INTO event (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES ('next-cycle',?,'model.turn','worker',?,'relay',5,'2026-12-05T00:00:00.000Z','{"costUsd":5}')`).run(
+      p.id,
+      engine.system.id,
+    );
+    const entry = turn(engine, p.id, { costUsd: 1 });
+    const rollup = db
+      .prepare("SELECT latest_seq,state FROM project_budget_usage WHERE project_id=?")
+      .get(p.id) as { latest_seq: number; state: string };
+    expect(rollup.latest_seq).toBe(engine.log.get(entry.id)?.seq);
+    expect(JSON.parse(rollup.state)).not.toHaveProperty("futureAt");
+  } finally {
+    await engine.close();
+  }
+});
+
+it("returns an owner-only no-store 200 for an unresolved runtime cycle and warns once per project", async () => {
+  const s = setup();
+  const { engine } = s;
+  const actualCycle = budgetCron.budgetCycle;
+  const schedule = vi
+    .spyOn(budgetCron, "budgetCycle")
+    .mockImplementation((cron, at, project) =>
+      project && at !== Date.UTC(2026, 0, 1) ? null : actualCycle(cron, at, project),
+    );
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const p = project(s);
+    const q = project(s, budget, "OTHER");
+    for (const target of [p, p, q, q]) turn(engine, target.id, { costUsd: 10 });
+    expect(warning.mock.calls).toEqual([
+      ["The engine could not resolve a project budget cycle.", p.id],
+      ["The engine could not resolve a project budget cycle.", q.id],
+    ]);
+    const app = createApi(engine, { tokens: [{ token: "owner-budget", personId: s.ownerId }] });
+    const response = await app.request(`/api/projects/${p.id}/budget`, {
+      headers: { Authorization: "Bearer owner-budget" },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.json()).toMatchObject({
+      status: "invalid_settings",
+      usage: null,
+      stop: null,
+    });
+  } finally {
+    warning.mockRestore();
+    schedule.mockRestore();
     await engine.close();
   }
 });
