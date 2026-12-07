@@ -284,12 +284,13 @@ export class WorkerFinalizer {
           ? UNKNOWN_RESULT_HOLD_NOTICE
           : undefined;
     signal.throwIfAborted();
-    const noticeEvidence =
+    const readNotice = () =>
       notice !== undefined
-        ? log.transaction(() => this.#recordRecoveryNotice(session.id, notice))
+        ? this.#tryRecoveryNotice(session.id, notice)
         : finish?.retainOnly === true && finish.outcome === "error"
-          ? this.#recordRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false)
+          ? this.#tryRecoveryNotice(session.id, UNKNOWN_RESULT_HOLD_NOTICE, false)
           : undefined;
+    let noticeEvidence = readNotice();
     if (preservationBlocked) return;
     let confirmedAbsent = false;
     if (prepare?.phase === "session.preparing") {
@@ -403,6 +404,7 @@ export class WorkerFinalizer {
         ...(started?.beforePrepare && prepare === undefined ? { preparationNotStarted: true } : {}),
       });
       signal.throwIfAborted();
+      if (noticeEvidence === null) noticeEvidence = readNotice();
       log.transaction(() => {
         if (result.unpushedRef !== undefined && result.headSha === null) {
           const target = this.#target(session.id);
@@ -424,6 +426,9 @@ export class WorkerFinalizer {
               : outcome === "done"
                 ? "complete"
                 : outcome;
+          // A narrow notice is the causal evidence for this failure. Leave
+          // the state eligible for recovery if both advisory writes failed.
+          if (state === "error" && noticeEvidence === null) return;
           const activity = Activity.parse({
             id: this.#deps.ids.next("acv"),
             sessionId: session.id,
@@ -456,7 +461,7 @@ export class WorkerFinalizer {
                 }),
           });
           const stored =
-            activity.type === "error" && noticeEvidence === undefined
+            activity.type === "error" && noticeEvidence == null
               ? board.addActivity(activity, this.#meta(target), "flat")
               : activity;
           const evidence =
@@ -471,7 +476,7 @@ export class WorkerFinalizer {
                 });
           if (
             evidence === undefined ||
-            ((activity.type !== "error" || noticeEvidence === undefined) &&
+            ((activity.type !== "error" || noticeEvidence == null) &&
               evidence.payload.id !== stored.id)
           ) {
             throw new Error("The recovered Worker activity has no matching audit event.");
@@ -497,6 +502,13 @@ export class WorkerFinalizer {
       });
     } catch (error) {
       signal.throwIfAborted();
+      if (
+        Plan.safeParse(board.getFinish(session.id)?.plan).data?.preservationBlockedHead !==
+        undefined
+      ) {
+        this.#tryRecoveryNotice(session.id, PRESERVATION_BLOCKED_NOTICE);
+        if (redacted && noticeEvidence === null) readNotice();
+      }
       log.transaction(() => {
         this.#eventForSession(session, "session.finalize_failed", {
           error:
@@ -505,6 +517,17 @@ export class WorkerFinalizer {
               : "Worker finalization could not resume.",
         });
       });
+    }
+  }
+
+  #tryRecoveryNotice(sessionId: string, notice: string, create = true) {
+    try {
+      return this.#deps.log.transaction(() =>
+        this.#recordRecoveryNotice(sessionId, notice, create),
+      );
+    } catch {
+      console.warn("Could not record a Worker recovery notice.");
+      return null;
     }
   }
 

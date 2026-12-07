@@ -3842,3 +3842,113 @@ it.each([false, true])(
     expect(f.engine.log.list({ types: ["session.preservation_blocked"] })).toHaveLength(1);
   },
 );
+
+it.each([false, true])(
+  "records a newly discovered recovery preservation limit immediately (redacted: %s)",
+  async (redacted) => {
+    const f = await fixture();
+    f.engine.board.beginFinish(f.session, "error", [], true);
+    if (redacted) {
+      f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+    }
+    const bundle = vi.spyOn(f.workspace, "bundle").mockRejectedValue(new PreservationLimit());
+    const notices = () =>
+      f.engine.board
+        .pageActivities(f.session, { includeEphemeral: false, limit: 100 })
+        .rows.flatMap((row) => (row.type === "error" ? [row.body] : []));
+    await f.finalizer.recover();
+    expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({
+      preservationBlockedHead: CLEAN,
+    });
+    const expected = redacted
+      ? [REDACTED_RESULT_NOTICE, PRESERVATION_BLOCKED_NOTICE]
+      : [PRESERVATION_BLOCKED_NOTICE];
+    expect(notices().sort()).toEqual(expected.sort());
+    await f.finalizer.recover();
+    expect(notices().sort()).toEqual(expected.sort());
+    expect(bundle).toHaveBeenCalledOnce();
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.git.pushes).toEqual([]);
+  },
+);
+
+it("continues same-issue recovery after an advisory write fails and retries on the next pass", async () => {
+  const f = await fixture();
+  const first = f.engine.board.getSession(f.session);
+  if (first === undefined) throw new Error("Missing test session.");
+  f.engine.board.beginFinish(first.id, "error", [], true);
+  f.engine.board.updateFinish(first.id, { proposal: { holdReason: "result_redacted" } });
+  const second = f.engine.board.createSession(
+    {
+      issueId: first.issueId,
+      workerId: first.workerId,
+      roleId: "worker",
+      model: "test-model",
+      effort: "medium",
+      trigger: "worker_call",
+      directiveCommentId: null,
+      writes: true,
+      state: "pending",
+      branch: BRANCH,
+    },
+    boardMeta(f),
+  );
+  f.engine.log.append({
+    ...boardMeta(f),
+    projectId: f.projectId,
+    type: "session.started",
+    payload: { sessionId: second.id, phase: "before_prepare" },
+  });
+  vi.spyOn(f.workspace, "stopAll").mockRejectedValueOnce(new Error("Fixture stop failure."));
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const write = vi.spyOn(f.engine.board, "addActivity").mockImplementationOnce(() => {
+    throw new Error("Fixture notice write failure.");
+  });
+  expect(first.id < second.id).toBe(true);
+  await f.finalizer.recover();
+  expect(write.mock.calls[0]?.[0]).toMatchObject({
+    sessionId: first.id,
+    body: REDACTED_RESULT_NOTICE,
+  });
+  expect(warn).toHaveBeenCalledOnce();
+  expect(f.engine.board.getSession(first.id)?.finalizedAt).toBeNull();
+  expect(f.engine.board.getSession(second.id)).toMatchObject({
+    finalizedAt: expect.any(String),
+    state: "error",
+  });
+  await f.finalizer.recover();
+  await f.finalizer.recover();
+  expect(
+    f.engine.board
+      .pageActivities(first.id, { includeEphemeral: false, limit: 100 })
+      .rows.filter(({ type }) => type === "error"),
+  ).toEqual([expect.objectContaining({ body: REDACTED_RESULT_NOTICE })]);
+  expect(f.git.pushes).toEqual([]);
+});
+
+it("retries the advisory notice before closing out a recovered Worker failure", async () => {
+  const f = await fixture();
+  f.engine.board.beginFinish(f.session, "error", [], true);
+  f.engine.board.updateFinish(f.session, { proposal: { holdReason: "result_redacted" } });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(f.engine.board, "addActivity").mockImplementationOnce(() => {
+    throw new Error("Fixture notice write failure.");
+  });
+  await f.finalizer.recover();
+  await f.finalizer.recover();
+  const notices = f.engine.log
+    .list({ sessionId: f.session, types: ["activity.created"] })
+    .filter(({ line }) => line.payload.type === "error");
+  expect(notices.map(({ line }) => line.payload.body)).toEqual([REDACTED_RESULT_NOTICE]);
+  const wakes = f.engine.log.list({ sessionId: f.session, types: ["session.worker_failed"] });
+  expect(wakes).toEqual([
+    expect.objectContaining({
+      line: expect.objectContaining({ causedBy: notices[0]?.line.id }),
+    }),
+  ]);
+  expect(f.engine.board.getSession(f.session)).toMatchObject({
+    finalizedAt: expect.any(String),
+    state: "error",
+  });
+  expect(f.git.pushes).toEqual([]);
+});
