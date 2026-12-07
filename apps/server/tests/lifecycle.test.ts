@@ -18,6 +18,7 @@ import {
   FakeRepo,
   FakeWorkers,
   fails,
+  linkMergeFixture,
   ok,
   openThread,
   scriptedModel,
@@ -822,6 +823,7 @@ describe("decision answer outbox", () => {
     const f = await durable();
     const { call, thread } = await openThread(f);
     await f.engine.idle();
+    linkMergeFixture(f, thread.id, "acme/app", 1, "a".repeat(40));
     const card = await ok(f, call, "decision_request", {
       question: "Merge the reviewed branch?",
       options: [
@@ -860,6 +862,7 @@ describe("decision answer outbox", () => {
     const f = await durable();
     const { call, thread } = await openThread(f);
     await f.engine.idle();
+    linkMergeFixture(f, thread.id, "acme/app", 1, "a".repeat(40));
     const card = await ok(f, call, "decision_request", {
       question: "Merge the reviewed branch?",
       options: [

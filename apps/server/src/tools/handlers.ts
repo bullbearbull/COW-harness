@@ -696,6 +696,19 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
           );
           if (!method.ok) throw ToolFailure.fromDenial(method);
         }
+        const action = request.action;
+        if (
+          action?.type === "pr.merge" &&
+          !board.listPullLinks(action.repo, action.pr).some((link) => {
+            const issue = board.getIssue(link.issueId);
+            return issue?.projectId === call.projectId && issue.threadId === thread.id;
+          })
+        ) {
+          throw new ToolFailure(
+            "forbidden",
+            "The pull request must be linked to an issue in this thread before requesting a merge.",
+          );
+        }
         const decisionId = ids.next("dec");
         const envelope = messages.post({
           projectId: call.projectId,

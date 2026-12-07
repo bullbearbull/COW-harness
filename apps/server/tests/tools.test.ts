@@ -14,6 +14,7 @@ import {
   coordinatorCall,
   fails,
   fakePullStatus,
+  linkMergeFixture,
   ok,
   openThread,
   type Setup,
@@ -480,7 +481,7 @@ describe("issues", () => {
 
 describe("decision cards", () => {
   async function mergeCard(s: Setup, call: Call) {
-    await pairPrIssue(s, call, "coder/fix-export");
+    const issue = await pairPrIssue(s, call, "coder/fix-export");
     s.repo.branches.set(`${REPO}:coder/fix-export`, "a".repeat(40));
     const pr = await ok(s, call, "pr_open", {
       repo: REPO,
@@ -488,6 +489,12 @@ describe("decision cards", () => {
       base: "main",
       title: "Fix the export button",
       body: "The button now saves the file.",
+    });
+    await ok(s, call, "pr_link_issue", {
+      issueId: issue.id,
+      repo: REPO,
+      pr: pr.number,
+      relation: "contributes",
     });
     const card = await ok(s, call, "decision_request", {
       question: "Merge the export fix?",
@@ -646,6 +653,48 @@ describe("decision cards", () => {
     expect(twice.code).toBe("conflict");
     expect(s.repo.merged).toHaveLength(1);
   });
+
+  it.each(["another thread", "unlinked"] as const)(
+    "does not create a merge card for a pull request %s",
+    async (scope) => {
+      const s = setup();
+      try {
+        const { call, thread } = await openThread(s);
+        if (scope === "another thread") {
+          const { thread: other } = await openThread(s, "Prepare the archive.");
+          linkMergeFixture(s, other.id, REPO, 7, "a".repeat(40));
+        }
+        const error = await fails(s, call, "decision_request", {
+          question: "Merge the reviewed fixture?",
+          options: [
+            { label: "Merge", consequence: "Merge the prepared revision.", executes: true },
+            { label: "Wait", consequence: "Leave it open." },
+          ],
+          recommended: 1,
+          action: {
+            type: "pr.merge",
+            repo: REPO,
+            pr: 7,
+            headSha: "a".repeat(40),
+            method: "squash",
+          },
+        });
+        expect(error).toMatchObject({
+          code: "forbidden",
+          message: expect.stringContaining("linked to an issue in this thread"),
+        });
+        expect(s.engine.board.listDecisions(thread.id)).toEqual([]);
+        expect(s.engine.log.list({ types: ["message.decision.request"] })).toEqual([]);
+        expect(s.engine.log.list({ types: ["tool.result"] }).at(-1)?.line.payload).toMatchObject({
+          tool: "decision_request",
+          result: { ok: false, error },
+        });
+        expect(s.repo.merged).toEqual([]);
+      } finally {
+        s.engine.close();
+      }
+    },
+  );
 
   it("refuses a card whose merge method the project does not allow", async () => {
     const s = setup();
@@ -2067,6 +2116,7 @@ async function pairPrIssue(s: Setup, call: Call, branch: string) {
     meta,
   );
   s.engine.board.updateIssue(issue.id, { branch }, meta);
+  return issue;
 }
 
 describe("pr_open", () => {

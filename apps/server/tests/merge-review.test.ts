@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { agentWake } from "../src/db/schema.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import { fails, fakePullStatus, ok, openThread, setup } from "./helpers.js";
+import { fails, fakePullStatus, linkMergeFixture, ok, openThread, setup } from "./helpers.js";
 
 const repo = "acme/app";
 const approved = "a".repeat(40);
@@ -35,6 +35,7 @@ async function fixture() {
     { label: "Merge", consequence: "Merge this revision.", executes: true },
     { label: "Wait", consequence: "Leave it open." },
   ];
+  linkMergeFixture(s, thread.thread.id, repo, 5, approved);
   const card = await ok(s, thread.call, "decision_request", {
     question: "Merge the reviewed revision?",
     options,
