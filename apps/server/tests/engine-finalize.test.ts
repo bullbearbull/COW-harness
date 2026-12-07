@@ -32,6 +32,7 @@ import {
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
+import { warnInterruptedCustomRunnerPreparation } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
 import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
 import {
@@ -999,6 +1000,53 @@ describe("Worker finalization", () => {
     await f.finalizer.recover();
     expect(f.engine.board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
     expect(proof).toHaveBeenCalledTimes(3);
+  });
+
+  it("warns only about retained custom-runner preparation without a full credential", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("Missing fixture session.");
+    const { board, log } = f.engine;
+    const env = { COW_RUNNER_URL: "https://custom-fixture.invalid" };
+    const warn = vi.fn();
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn).not.toHaveBeenCalled();
+    board.beginFinish(f.session, "canceled");
+    const preparing = {
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker" as const, id: row.workerId },
+      trust: "relay" as const,
+      payload: { sessionId: row.id },
+    };
+    log.append(preparing);
+    warnInterruptedCustomRunnerPreparation(
+      { COW_RUNNER_URL: "http://runner:8788" },
+      board,
+      log,
+      warn,
+    );
+    warnInterruptedCustomRunnerPreparation(
+      { ...env, COW_RUNNER_TOKEN: "fixture-full-token-for-test" },
+      board,
+      log,
+      warn,
+    );
+    expect(warn).not.toHaveBeenCalled();
+    const before = board.getSession(f.session);
+    const events = log.list({ projectId: f.projectId, sessionId: row.id });
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn.mock.calls).toEqual([
+      [
+        "Interrupted Worker preparation is retained. Configure the same custom runner's full credential before restarting to recover it.",
+      ],
+    ]);
+    expect(board.getSession(f.session)).toEqual(before);
+    expect(log.list({ projectId: f.projectId, sessionId: row.id })).toEqual(events);
+    log.append({ ...preparing, type: "session.prepare_discarded" });
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn).toHaveBeenCalledOnce();
   });
 
   it("journals a selected retirement generation before release, without falling back on missing status", async () => {

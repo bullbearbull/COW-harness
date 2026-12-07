@@ -23,6 +23,8 @@ import {
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
+  validateBundledComposeRunner,
+  warnInterruptedCustomRunnerPreparation,
   writeRunnerReason,
 } from "./workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "./workers/runner-write-workspace.js";
@@ -105,6 +107,7 @@ if (
   console.error("COW_MCP_READ_TOKEN must differ from the owner token.");
   process.exit(1);
 }
+validateBundledComposeRunner(process.env);
 const { repo, repository, checkoutSource } = configuredRepoHost(process.env);
 const { client, probe, writes } = configureRunner(process.env);
 const writeRunner = configureWriteRunner(
@@ -189,6 +192,10 @@ const engine = new Engine({
           },
         }),
 });
+
+if (writeClient === undefined) {
+  warnInterruptedCustomRunnerPreparation(process.env, engine.board, engine.log, console.warn);
+}
 
 function initializeProject() {
   const known = engine.board.getActorByHandle(env.COW_OWNER_HANDLE);

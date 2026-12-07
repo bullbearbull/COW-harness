@@ -14,6 +14,7 @@ import { effectKey } from "../src/repositories/tools.js";
 import { ActorHandleConflict } from "../src/tools/errors.js";
 import {
   configureRunner,
+  configureWriteRunner,
   missingRunnerCredentialGateway,
   observeRunnerHealth,
   probeRunner,
@@ -21,6 +22,7 @@ import {
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
+  validateBundledComposeRunner,
 } from "../src/workers/runner-workspace.js";
 import { FakeRepo, openThread, scriptedModel, setup, testRole } from "./helpers.js";
 
@@ -1070,6 +1072,39 @@ describe("runner-backed read-only Workspaces", () => {
       headSha: null,
     });
   });
+});
+
+it("requires the custom Compose override without disclosing the requested runner", () => {
+  const candidate = "https://custom-fixture.invalid";
+  expect(() =>
+    validateBundledComposeRunner({ COW_COMPOSE_REQUESTED_RUNNER_URL: candidate }),
+  ).toThrow(
+    /^Add deploy\/docker-compose.custom-runner.yml after the base Compose file for a custom runner\.$/u,
+  );
+  expect(() =>
+    validateBundledComposeRunner({
+      COW_COMPOSE_REQUESTED_RUNNER_URL: "http://runner:8788",
+    }),
+  ).not.toThrow();
+  const custom = {
+    COW_RUNNER_URL: candidate,
+    COW_RUNNER_TOKEN: "",
+    COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+  };
+  expect(() => validateBundledComposeRunner(custom)).not.toThrow();
+  expect(configureWriteRunner(custom, true).status()).toBe("missing_runner_credential");
+  const bundled = configureWriteRunner(
+    {
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_TOKEN: RUNNER_TOKEN,
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+      COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
+    },
+    true,
+  );
+  expect(bundled.client).toBeDefined();
+  expect(bundled.status()).toBe("checking");
 });
 
 it("warns about customized plaintext runner configuration without logging its contents", () => {

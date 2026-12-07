@@ -2,6 +2,7 @@ import { validateBranch, validateSha } from "../../../../packages/repo-host/src/
 import { RunnerClient, validatedRunnerUrl } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { Board } from "../board.js";
+import type { EventLog } from "../events/log.js";
 import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.js";
 import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
@@ -35,6 +36,46 @@ export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
   runner_unavailable: "Worker writes cannot start: the runner did not confirm its capabilities.",
   ready: "Worker writes are available. Work is retained without publication.",
 };
+
+export function validateBundledComposeRunner(env: Environment): void {
+  const requested = env.COW_COMPOSE_REQUESTED_RUNNER_URL;
+  if (requested && requested !== BUNDLED_RUNNER_URL) {
+    throw new Error(
+      "Add deploy/docker-compose.custom-runner.yml after the base Compose file for a custom runner.",
+    );
+  }
+}
+
+export function warnInterruptedCustomRunnerPreparation(
+  env: Environment,
+  board: Pick<Board, "unfinished" | "getIssue">,
+  log: Pick<EventLog, "list">,
+  warn: (message: string) => void,
+): void {
+  const url = env.COW_RUNNER_URL;
+  const explicit = env.COW_RUNNER_TOKEN_IS_EXPLICIT;
+  if (!url || url === BUNDLED_RUNNER_URL) return;
+  if ((explicit === undefined || explicit === "1") && env.COW_RUNNER_TOKEN) return;
+  const interrupted = board.unfinished().some(({ session }) => {
+    const issue = board.getIssue(session.issueId);
+    return (
+      issue !== undefined &&
+      log
+        .list({
+          projectId: issue.projectId,
+          sessionId: session.id,
+          types: ["session.preparing", "session.prepared", "session.prepare_discarded"],
+          latest: 1,
+        })
+        .at(-1)?.line.type === "session.preparing"
+    );
+  });
+  if (interrupted) {
+    warn(
+      "Interrupted Worker preparation is retained. Configure the same custom runner's full credential before restarting to recover it.",
+    );
+  }
+}
 
 export function configureWriteRunner(
   env: Environment,

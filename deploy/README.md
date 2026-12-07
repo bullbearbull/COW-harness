@@ -7,8 +7,8 @@
    with `openssl rand -hex 32`. Keep values and provider credentials out of
    version control. Compose enables plaintext for the default isolated
    `http://runner:8788` link with no published runner port. When using a trusted
-   HTTPS runner endpoint, set `COW_RUNNER_URL` to that endpoint and set
-   `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0`.
+   HTTPS runner endpoint, set `COW_RUNNER_URL` to that endpoint and use the
+   [custom runner override](#connect-a-custom-runner).
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -181,17 +181,15 @@ plaintext over the isolated Compose network. Never let them cross an
 untrusted network. With explicit opt-in, plaintext is limited to loopback,
 single-label hosts, and private IP literals; use HTTPS for any other host.
 By default, Compose gives the server the bundled runner's full credential for
-the exact URL `http://runner:8788`. The server will not use that inherited
-credential for any other URL. To enable writes with a custom runner, set
-`COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to that runner's own full credential.
-This override does not change the bundled runner's token or network.
+the fixed URL `http://runner:8788`. Use the custom runner override to configure
+a different endpoint without exposing the bundled credential to the server.
 A standalone server uses an explicitly configured `COW_RUNNER_TOKEN` instead.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
 Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides and defaults
 the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
-`http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
-`COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
+`http://runner:8788` link only. The custom runner override defaults plaintext
+to off (the runner itself does not terminate TLS).
 Outside Compose, plaintext defaults to off. Configure the runner URL and
 read token together to enable guarded reads. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
@@ -258,6 +256,34 @@ than changing the default internal link.
 The server's `data` volume holds SQLite at `/data/cow.db`. Stop the server
 before backing up that volume so the SQLite files are consistent. Stop the
 runner before backing up workspace files.
+
+## Connect a custom runner
+
+Run from the repository root with both Compose files, in this order:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.custom-runner.yml up -d
+```
+
+Use the same file pair for subsequent Compose commands. The base file alone
+fixes the URL to the bundled runner and rejects a different configured URL at
+startup. Compose interpolation cannot select a credential based on the value
+of the URL. The explicit override keeps the bundled default unchanged and
+overrides the server's environment entry even when the custom token is unset
+or empty. The bundled runner retains its own full credential.
+
+Set `COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to the custom runner's own full
+credential for writes or recovery. Leave it empty or unset only if no write
+work needs recovery and the server should not have full runner access.
+
+Before upgrading or restarting a server that has outstanding write work
+on a custom runner, set `COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to the full
+credential of that same runner and use the override above. This applies
+even with `COW_WORKER_WRITES=0`; starting new work and recovering existing
+work are separate. With no full credential, startup preserves interrupted
+preparation and warns without printing the address or credentials. Restore
+the same runner and credential before retrying recovery.
 
 ## Roll back an upgrade
 
