@@ -208,10 +208,10 @@ export class WorkerFinalizer {
   }
 
   /** Resume durable finalization, never restart a model or a never-started queue entry. */
-  async recover(): Promise<void> {
+  async recover(cancelId?: string): Promise<void> {
     const { log, board } = this.#deps;
     this.#deps.lifetime?.throwIfAborted();
-    this.#retryTerminalNotices();
+    if (!cancelId) this.#retryTerminalNotices();
     const started = new Map(
       log.list({ types: ["session.started"], limit: Number.MAX_SAFE_INTEGER }).map(({ line }) => {
         const refs = z.array(z.string()).safeParse(line.payload.unpushedRefs);
@@ -245,14 +245,16 @@ export class WorkerFinalizer {
             ] as const,
         ),
     );
-    const sessions = board.unfinished();
-    const checkpoints = board.pendingCheckpointCleanups();
+    const sessions = board
+      .unfinished()
+      .filter(({ session }) => !cancelId || session.id === cancelId);
+    const checkpoints = cancelId ? [] : board.pendingCheckpointCleanups();
     const issues = new Set(sessions.map(({ session }) => session.issueId));
     for (const id of checkpoints) {
       const session = board.getSession(id);
       if (session !== undefined) issues.add(session.issueId);
     }
-    for (const issue of board.listClosedRecoveryIssues()) issues.add(issue.id);
+    if (!cancelId) for (const issue of board.listClosedRecoveryIssues()) issues.add(issue.id);
 
     const tasks = [...issues].map((id) => {
       const existing = this.#recovering.get(id);
@@ -270,11 +272,13 @@ export class WorkerFinalizer {
                   started.get(session.id),
                   preparation.get(session.id),
                   signal,
+                  false,
+                  session.id === cancelId,
                 );
               }
             }
             signal.throwIfAborted();
-            await this.cleanupClosed(id, signal);
+            if (!cancelId) await this.cleanupClosed(id, signal);
           }).then(() =>
             withRecoveryBudget(this.#deps.recoveryMs ?? 30_000, async (budget) => {
               const signal = this.#signal(budget) ?? budget;
@@ -414,6 +418,7 @@ export class WorkerFinalizer {
       | undefined,
     signal: AbortSignal,
     noticeOnly = false,
+    cancelHeld = false,
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
@@ -421,7 +426,9 @@ export class WorkerFinalizer {
     if (
       budgetIssue &&
       OPEN_SESSION_STATES.some((state) => state === session.state) &&
-      isBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId)
+      isBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId) &&
+      !cancelHeld &&
+      finish?.outcome !== "canceled"
     )
       return;
     const holdNotice = resultHoldNotice(finish);
@@ -430,6 +437,7 @@ export class WorkerFinalizer {
       Plan.safeParse(finish?.plan).data?.preservationBlockedHead !== undefined;
     const newUnknownHold =
       finish === null &&
+      !cancelHeld &&
       started !== undefined &&
       prepare?.phase === "session.prepared" &&
       prepare.actor.kind === "worker" &&
@@ -566,8 +574,12 @@ export class WorkerFinalizer {
         return;
       }
     }
+    if (cancelHeld && finish?.outcome !== "canceled") {
+      if (finish?.plan || finish?.proposal) return; // An existing effect may require reconciliation.
+      if (finish) board.updateFinish(session.id, { outcome: "canceled", retainOnly: true });
+    }
     const outcome =
-      finish?.outcome ??
+      (cancelHeld ? "canceled" : finish?.outcome) ??
       (prepare?.phase === "session.prepare_discarded" && prepare.outcome === "canceled"
         ? "canceled"
         : undefined) ??
@@ -599,7 +611,7 @@ export class WorkerFinalizer {
         unpushedRefs: started?.refs ?? [],
         signal,
         ...(prepare === undefined && started?.beforePrepare ? { preparationNotStarted: true } : {}),
-        ...(finish === null && outcome === "error" ? { retainOnly: true } : {}),
+        ...(cancelHeld || (finish === null && outcome === "error") ? { retainOnly: true } : {}),
         ...(confirmedAbsent || prepare?.phase === "session.prepare_discarded"
           ? { preparationDiscarded: true }
           : {}),

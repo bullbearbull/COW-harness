@@ -51,6 +51,7 @@ export function recoverEphemeralReads(
   log: EventLog,
   systemActorId: string,
   hasAuthenticatedStop = false,
+  cancelId?: string,
 ): void {
   let afterSeq = 0;
   for (;;) {
@@ -60,6 +61,7 @@ export function recoverEphemeralReads(
       afterSeq = seq;
       const { sessionId, issueId, workerId, runtime } = line.payload;
       if (
+        (cancelId !== undefined && sessionId !== cancelId) ||
         runtime !== "ephemeral_read" ||
         typeof sessionId !== "string" ||
         line.payload.writes !== false ||
@@ -88,7 +90,7 @@ export function recoverEphemeralReads(
         // A previously staged or failed cleanup requires the authenticated
         // recovery path, not the no-process borrowed checkout shortcut.
         if (
-          isBudgetHeld(log, line.project, sessionId, row.issueId) ||
+          (sessionId !== cancelId && isBudgetHeld(log, line.project, sessionId, row.issueId)) ||
           isReadStopPending(log, line.project, sessionId) ||
           log.list({
             projectId: line.project,
@@ -131,7 +133,7 @@ export function recoverEphemeralReads(
           trust: "relay" as const,
           causedBy: line.id,
         };
-        board.setSessionState(sessionId, "error", meta);
+        board.setSessionState(sessionId, sessionId === cancelId ? "canceled" : "error", meta);
         board.addActivity(
           {
             sessionId,

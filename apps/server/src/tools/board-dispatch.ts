@@ -391,7 +391,8 @@ async function processReserved(
     finish(deps, row, "reserved", { status: "started", sessionId: row.sessionId }, post);
     return;
   }
-  if (holdStart(deps, row, post)) return;
+  const reason = unavailable(deps, row, post, mode);
+  if (reason !== "closed" && holdStart(deps, row, post)) return;
   if (post.directive === null) {
     finish(
       deps,
@@ -410,7 +411,6 @@ async function processReserved(
     );
     return;
   }
-  const reason = unavailable(deps, row, post, mode);
   if (reason === "wait") return;
   if (reason === "start_unknown") {
     finish(deps, row, "reserved", undeliveredStartPrompt(row.sessionId, "unknown"), post, reason);

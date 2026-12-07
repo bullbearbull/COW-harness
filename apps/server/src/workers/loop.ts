@@ -46,7 +46,7 @@ import { notFound, ToolFailure } from "../tools/errors.js";
 import {
   assertWorkerBudget,
   isBudgetHeld,
-  recordBudgetHold,
+  recordRuntimeBudgetHold,
   WorkerBudgetHeld,
 } from "./budget-hold.js";
 import {
@@ -112,6 +112,7 @@ interface WorkerDeps {
   readOwnership?: ReadOwnership;
   legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
   finalizer?: SessionFinalizer;
+  cancelHeld?: (row: SessionRow) => Promise<boolean>;
   limits?: {
     firstActivityMs?: number;
     formatRetries?: number;
@@ -437,6 +438,7 @@ export class BuiltinWorkers implements WorkerGateway {
         this.#waitingPrompts.delete(row.id);
         return;
       }
+      if (!CLOSED.has(row.state) && (await this.#deps.cancelHeld?.(row))) return;
     }
     if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
@@ -503,12 +505,13 @@ export class BuiltinWorkers implements WorkerGateway {
     session.closing = true;
     session.acceptingPrompts = false;
     session.deadline?.clear();
-    recordBudgetHold(
+    recordRuntimeBudgetHold(
       this.#deps.log,
       this.#meta(session),
       session.row.id,
       session.issue.id,
       error.reason,
+      this.#shutdown.signal,
     );
   }
 

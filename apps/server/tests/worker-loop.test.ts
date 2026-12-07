@@ -5135,3 +5135,46 @@ it("keeps the write session nonterminal when its finalization correction hits th
   await f.workers.shutdown();
   expect(f.workspace.order).toEqual(["stopAll"]);
 });
+
+it.each(["retry", "shutdown"] as const)(
+  "retains the in-memory hold after storage failure (%s)",
+  async (mode) => {
+    vi.useFakeTimers();
+    const answer = scriptedModel([{ text: "format must be repaired" }]).model;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        stopProjectBudget(f.engine, f.project.id);
+        return answer.doGenerate(options);
+      },
+    });
+    const f = fixture(model, { role: "explore", journalReadWorkers: true });
+    const append = f.engine.log.append.bind(f.engine.log);
+    let broken = true;
+    let attempts = 0;
+    vi.spyOn(f.engine.log, "append").mockImplementation((entry) => {
+      if (entry.type === "session.budget_send_held") {
+        attempts++;
+        if (broken) throw new Error("Synthetic hold storage failure");
+      }
+      return append(entry);
+    });
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(1);
+    expect(f.matching("session.budget_send_held")).toEqual([]);
+    f.clock.advance(31 * 60_000);
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    expect(f.matching(WORKER_STALE)).toEqual([]);
+    expect(f.state()).toBe("active");
+    expect(attempts).toBeGreaterThan(1);
+    if (mode === "retry") {
+      broken = false;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.matching("session.budget_send_held")).toHaveLength(1);
+    }
+    await f.workers.shutdown();
+    expect(f.state()).toBe("active");
+    expect(f.workspace.order).toEqual([]);
+    expect(model.doGenerateCalls).toHaveLength(1);
+  },
+);

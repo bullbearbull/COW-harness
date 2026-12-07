@@ -1964,6 +1964,7 @@ export class Board extends BoardData {
         | "checkpointsPending"
         | "retainOnly"
         | "publicationRefusal"
+        | "outcome"
       >
     >,
   ): void {

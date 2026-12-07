@@ -4908,3 +4908,110 @@ it("retries a missing preservation notice on Worker entry without touching the b
   expect(log.list({ sessionId: f.session, types: ["session.worker_failed"] })).toHaveLength(0);
   expect(f.git.pushes).toEqual([]);
 });
+
+it.each([
+  "write",
+  "write-correction",
+  "owned-read",
+  "owned-read-late-stop",
+  "ephemeral-read",
+  "ephemeral-read-unowned",
+] as const)(
+  "explicitly cancels a restarted budget-held %s without sending to a model",
+  async (kind) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-explicit-budget-cancel-"));
+    scratch.push(dir);
+    const databasePath = path.join(dir, "held.sqlite");
+    const f = await fixture(undefined, undefined, databasePath);
+    const { board, log } = f.engine;
+    const writes = kind.startsWith("write");
+    const role = writes ? "worker" : "explore";
+    const worker = writes ? board.getWorkerByRole("worker") : f.engine.addWorker(testRole(role));
+    if (!worker) throw new Error("Missing fixture Worker");
+    const meta = {
+      ...boardMeta(f),
+      projectId: f.projectId,
+      actor: { kind: "worker" as const, id: worker.id },
+      trust: "relay" as const,
+    };
+    const id = writes
+      ? f.session
+      : board.createSession(
+          {
+            issueId: f.issueId,
+            workerId: worker.id,
+            roleId: role,
+            model: "test-model",
+            effort: null,
+            trigger: "worker_call",
+            directiveCommentId: null,
+            writes,
+            branch: null,
+            state: "active",
+            runtime: "ephemeral_read",
+          },
+          meta,
+        ).id;
+    const payload = { sessionId: id, issueId: f.issueId };
+    log.append({
+      ...meta,
+      type: "session.started",
+      payload: { ...payload, phase: "before_prepare" },
+    });
+    if (kind !== "ephemeral-read-unowned")
+      log.append({ ...meta, type: "session.prepared", payload });
+    if (kind.startsWith("owned-read") || kind === "ephemeral-read")
+      log.append({
+        ...meta,
+        type: "session.read_runtime_owned",
+        payload: { ...payload, workspaceEntryFenced: true },
+      });
+    board.setSessionState(id, "active", meta);
+    if (kind === "write-correction") board.beginFinish(id, "done");
+    recordBudgetHold(log, meta, id, f.issueId, "budget_stop_requested");
+    await f.engine.close();
+    const model = scriptedModel([]).model;
+    const stop = vi.fn(async () => {});
+    const engine = new Engine({
+      databasePath,
+      models: { quiet: { model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      repo: f.repo,
+      finalization: { workspace: f.workspace, git: f.git },
+      ...(kind === "ephemeral-read-unowned"
+        ? {
+            workers: {
+              start: async () => {
+                throw new Error("No start expected");
+              },
+              prompt: async () => {},
+            },
+          }
+        : {}),
+      recoverEphemeralReadRuntime: true,
+      ...(kind === "owned-read" ? { stopRecoveredRead: stop } : {}),
+    });
+    databases.push(engine);
+    await engine.recoverBoardDispatches();
+    if (kind === "owned-read-late-stop") engine.registerRecoveredReadStop(stop);
+    expect(engine.board.getSession(id)?.state).toBe("active");
+    expect(
+      await ok({ ...f, engine }, f.call, "worker_cancel", {
+        sessionId: id,
+        reason: "Owner canceled hold",
+      }),
+    ).toMatchObject({ state: "canceled" });
+    expect(
+      engine.board.countSessions(worker.id, ["active", "pending", "awaitingInput", "stale"]),
+    ).toBe(0);
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(stop).toHaveBeenCalledTimes(kind.startsWith("owned-read") ? 1 : 0);
+    if (writes) {
+      expect(engine.board.getSession(id)?.finalizedAt).not.toBeNull();
+      expect(f.workspace.operations).toContain("stop");
+      expect(f.workspace.operations).toContain("running");
+      expect(engine.board.getFinish(id)?.outcome).toBe("canceled");
+      expect(f.workspace.operations).not.toContain("push");
+    }
+  },
+);

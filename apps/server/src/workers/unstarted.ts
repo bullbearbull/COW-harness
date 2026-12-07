@@ -1,7 +1,7 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board, ChangeMeta, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
-import { isBudgetHeld } from "./budget-hold.js";
+import { BUDGET_SEND_HELD, isBudgetHeld } from "./budget-hold.js";
 
 type SessionMeta = ChangeMeta & { projectId: string };
 
@@ -9,6 +9,15 @@ export type LegacyWriteWorkspaceAbsent = (sessionId: string) => Promise<boolean>
 
 function pendingProof(log: EventLog, sessionId: string, projectId: string) {
   const query = { projectId, sessionId, latest: 1 };
+  const external = { ...query, externalDispatch: true as const };
+  const dispatch = log.list({ ...external, types: ["session.dispatching"] })[0];
+  const unsafeDispatch =
+    dispatch &&
+    !log.list({
+      ...query,
+      types: [BUDGET_SEND_HELD],
+      causedBy: dispatch.line.id,
+    }).length;
   return {
     legacy:
       log.list({ ...query, types: ["session.dispatch_reserved", "session.dispatch_queued"] })
@@ -23,8 +32,7 @@ function pendingProof(log: EventLog, sessionId: string, projectId: string) {
           "session.start_unknown",
           "session.read_runtime_owned",
         ],
-      }).length > 0 ||
-      log.list({ ...query, types: ["session.dispatching"], externalDispatch: true }).length > 0,
+      }).length > 0 || unsafeDispatch === true,
   };
 }
 
@@ -162,10 +170,16 @@ interface PendingRead {
 }
 
 /** Record the cleanup barrier durably before attempting the authenticated stop port. */
-function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: string): PendingRead[] {
+function stageLostReadRuntimes(
+  board: Board,
+  log: EventLog,
+  systemActorId: string,
+  cancelId?: string,
+): PendingRead[] {
   const pending = new Map<string, PendingRead>();
   for (const { line } of log.list({
     types: ["session.read_runtime_owned"],
+    ...(cancelId ? { sessionId: cancelId } : {}),
     limit: Number.MAX_SAFE_INTEGER,
   })) {
     if (typeof line.payload.sessionId !== "string") continue;
@@ -184,6 +198,7 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
       const issue = board.getIssue(row.issueId);
       if (issue?.projectId !== line.project || issue.threadId !== line.thread) return;
       if (
+        row.id !== cancelId &&
         OPEN_SESSION_STATES.some((state) => state === row.state) &&
         isBudgetHeld(log, line.project, row.id, row.issueId)
       )
@@ -282,12 +297,13 @@ export function recoverLostReadRuntimes(
   log: EventLog,
   systemActorId: string,
   initialStop: RecoveredReadStop | undefined,
+  cancelId?: string,
 ): {
   firstPass: Promise<void>;
   registerStop: (stop: RecoveredReadStop) => void;
   close: () => void;
 } {
-  const pending = stageLostReadRuntimes(board, log, systemActorId);
+  const pending = stageLostReadRuntimes(board, log, systemActorId, cancelId);
   const failures = new Map<string, number>();
   const confirmed = new Set<string>();
   const lifetime = new AbortController();
@@ -354,7 +370,7 @@ export function recoverLostReadRuntimes(
           )
             return;
           if (!isReadStopPending(log, meta.projectId, sessionId)) return;
-          if (open) board.setSessionState(row.id, "error", meta);
+          if (open) board.setSessionState(row.id, row.id === cancelId ? "canceled" : "error", meta);
           board.addActivity(
             {
               sessionId,

@@ -509,6 +509,7 @@ async function sendWorkerStart(
   const { board, log, workers } = deps;
   const { sessionId, issueId } = request;
   let dispatched = false;
+  let dispatchId: string | undefined;
   try {
     assertWorkerBudget(board, meta.projectId);
     const pendingResume =
@@ -532,11 +533,11 @@ async function sendWorkerStart(
     if (source === "worker_call") {
       if (board.getSession(sessionId)?.state !== "pending")
         throw new ToolFailure("conflict", "The Worker reservation is no longer pending.");
-      log.append({
+      dispatchId = log.append({
         ...meta,
         type: "session.dispatching",
         payload: { sessionId, issueId, external: workers.durableStartEvents !== true },
-      });
+      }).id;
     }
     recordCallIdentity(log, meta, issueId, sessionId, fingerprint);
     assertWorkerBudget(board, meta.projectId);
@@ -548,6 +549,7 @@ async function sendWorkerStart(
     });
   } catch (error) {
     if (!dispatched && error instanceof WorkerBudgetHeld) {
+      if (dispatchId) meta = { ...meta, causedBy: dispatchId };
       if (preflight === undefined) recordBudgetHold(log, meta, sessionId, issueId, error.reason);
       throw error;
     }

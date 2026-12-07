@@ -17,7 +17,10 @@ import {
   WorkerPromptRejected,
   WorkerStartRejected,
 } from "../src/ports.js";
-import { recoverInterruptedBoardDispatches } from "../src/tools/board-dispatch.js";
+import {
+  recoverInterruptedBoardDispatches,
+  recoverReservedBoardDispatches,
+} from "../src/tools/board-dispatch.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
 import { canonicalJson, ToolRunner } from "../src/tools/runner.js";
@@ -2637,3 +2640,61 @@ it("keeps upper-layer chat active but blocks an allowed Worker fallback", async 
   expect(refusal.message).toBe("budget_stop_requested");
   expect(s.workers.started).toEqual([]);
 });
+
+it("settles a closed budget-held reservation and never sends its queued start", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = s.board.claimBoardDispatch.bind(s.board);
+  vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((...args) => {
+    const winner = claim(...args);
+    if (winner) stopProjectBudget(s.engine, s.projectId);
+    return winner;
+  });
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker do work" }),
+    201,
+  );
+  const [reservation] = s.board.listBoardDispatches(post.comment.id);
+  if (!reservation) throw new Error("Missing held start");
+  expect(reservation.phase).toBe("reserved");
+  s.board.setSessionState(reservation.sessionId, "canceled", { ...s.meta, projectId: s.projectId });
+  await recoverReservedBoardDispatches(s.engine.boardCalls);
+  expect(s.board.listBoardDispatches(post.comment.id)).toMatchObject([
+    { phase: "settled", outcome: { status: "failed" } },
+  ]);
+  expect(s.workers.started).toEqual([]);
+});
+
+it.each(["budget before start", "gateway ambiguous"] as const)(
+  "only cancels a direct dispatch when its exact non-send is confirmed (%s)",
+  async (mode) => {
+    const s = fixture();
+    const { call, thread } = await openThread(s);
+    const issue = s.issue({ threadId: thread.id });
+    const gateway = vi.spyOn(s.workers, "start");
+    if (mode === "gateway ambiguous")
+      gateway.mockRejectedValue(new Error("Unknown gateway result"));
+    const off = s.engine.log.subscribe(({ line }) => {
+      if (mode === "budget before start" && line.type === "session.dispatching")
+        stopProjectBudget(s.engine, s.projectId);
+    });
+    await fails(s, call, "worker_call", {
+      issueId: issue.id,
+      role: "worker",
+      directive: "Inspect the requested files",
+      reason: "Fixture",
+    });
+    off();
+    const [row] = s.board.listSessions(issue.id);
+    if (!row) throw new Error("Missing direct dispatch");
+    expect(gateway).toHaveBeenCalledTimes(mode === "budget before start" ? 0 : 1);
+    const payload = { sessionId: row.id, reason: "Explicit owner cancellation" };
+    if (mode === "budget before start") {
+      expect(await ok(s, call, "worker_cancel", payload)).toMatchObject({ state: "canceled" });
+      expect(s.board.getSession(row.id)?.finalizedAt).not.toBeNull();
+    } else {
+      await fails(s, call, "worker_cancel", payload);
+      expect(s.board.getSession(row.id)).toMatchObject({ state: "pending", finalizedAt: null });
+    }
+  },
+);
