@@ -4,6 +4,7 @@ import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
 import { roleSpec } from "../settings.js";
+import { recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
 import {
   assertWorkerCallNotRepeated,
   callFingerprint,
@@ -390,6 +391,7 @@ async function processReserved(
     finish(deps, row, "reserved", { status: "started", sessionId: row.sessionId }, post);
     return;
   }
+  if (holdStart(deps, row, post)) return;
   if (post.directive === null) {
     finish(
       deps,
@@ -492,8 +494,25 @@ async function processReserved(
     row.source,
     resume,
     preflight,
-  );
-  finish(deps, row, "sending", outcome, post);
+  ).catch((error: unknown) => {
+    if (!(error instanceof WorkerBudgetHeld)) throw error;
+    deps.log.transaction(() => {
+      if (deps.board.returnUnsentBoardDispatch(row.id, deps.dispatchBootId))
+        recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
+    });
+  });
+  if (outcome) finish(deps, row, "sending", outcome, post);
+}
+
+function holdStart(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+) {
+  const reason = row.recipe.kind === "start" && deps.board.workerBudgetBlock(post.issue.projectId);
+  if (!reason) return false;
+  recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, reason);
+  return true;
 }
 
 async function claim(
@@ -520,6 +539,7 @@ async function claim(
           unavailable(deps, row, latest, mode) !== undefined
         )
           return false;
+        if (holdStart(deps, row, latest)) return false;
         const fingerprint = callFingerprint(
           log,
           latest.issue.projectId,

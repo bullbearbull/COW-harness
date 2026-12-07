@@ -30,6 +30,7 @@ import { ToolFailure } from "../src/tools/errors.js";
 import { checkOutbound } from "../src/tools/outbound.js";
 import { canonicalJson } from "../src/tools/runner.js";
 import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-dispatch.js";
+import { recordBudgetHold, WorkerBudgetHeld } from "../src/workers/budget-hold.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
 import {
   type CommitScan,
@@ -749,6 +750,44 @@ describe("Worker finalization", () => {
     expect(result).toMatchObject({ correctionFailed: true, headSha: null });
     expect(f.git.pushes).toHaveLength(0);
     expect(f.engine.log.list({ types: ["session.correction_failed"] })).toHaveLength(1);
+  });
+
+  it("bubbles a budget denial from repair and does not recover its held write finalization", async () => {
+    const f = await fixture();
+    f.engine.board.setSessionState(f.session, "active", {
+      ...boardMeta(f),
+      projectId: f.projectId,
+    });
+    f.git.commits = [
+      { ...safeCommit(CLEAN), files: [{ path: "outside/fixture.ts", contents: ["fixture"] }] },
+    ];
+    const error = new WorkerBudgetHeld("budget_stop_requested");
+    let atHold: string[] = [];
+    const correction = vi.fn(async () => {
+      atHold = [...f.workspace.operations];
+      const row = f.engine.board.getSession(f.session);
+      if (!row) throw new Error("Missing write fixture.");
+      recordBudgetHold(
+        f.engine.log,
+        { ...boardMeta(f), projectId: f.projectId },
+        row.id,
+        row.issueId,
+        error.reason,
+      );
+      throw error;
+    });
+    await expect(f.finalizer.finalize(f.session, "done", { repair: correction })).rejects.toBe(
+      error,
+    );
+    expect(correction).toHaveBeenCalledTimes(1);
+    expect(f.workspace.operations).toEqual(atHold);
+    expect(f.git.pushes).toEqual([]);
+    await f.finalizer.recover();
+    expect(f.workspace.operations).toEqual(atHold);
+    expect(f.engine.board.getSession(f.session)).toMatchObject({
+      state: "active",
+      finalizedAt: null,
+    });
   });
 
   it("holds the branch lease until process quiescence is verified", async () => {

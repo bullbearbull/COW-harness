@@ -21,6 +21,7 @@ import { browserSecurityHeaders } from "../security-headers.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { maskValue } from "../tools/redact.js";
 import type { WebUiHealth } from "../web-static.js";
+import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
 import { listRoleBudgets } from "../workers/budgets.js";
 import type { RunnerHealth } from "../workers/runner-workspace.js";
 import { registerBoardApi } from "./board.js";
@@ -544,6 +545,10 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
       });
       const send = async (stored: StoredEvent) => {
         if (stored.seq <= after) return;
+        if (stored.line.type === BUDGET_SEND_HELD) {
+          after = stored.seq;
+          return;
+        }
         const payload = stored.line.payload;
         const activity = payload.activity;
         const sessionId =

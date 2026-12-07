@@ -11,6 +11,7 @@ import {
   ResumeStore,
 } from "../db/resume-store.js";
 import { type CredentialMask, exactCredentialMask, redactText } from "../redaction.js";
+import { WorkerBudgetHeld } from "../workers/budget-hold.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../workers/context.js";
 
 export type BeginReadToolReceipt = (
@@ -168,6 +169,7 @@ export function readWorkerSendJournal(
   assertOwner?: (settleAborted?: boolean) => void,
   settingsFingerprint?: string | null,
   readLimits?: () => ReentryLimits | undefined,
+  assertBudget?: () => void,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -191,6 +193,7 @@ export function readWorkerSendJournal(
       assertOwner?.();
       const current = step;
       if (current.blocked) throw refused();
+      assertBudget?.();
       const attempt = ++current.attempts;
       const { headers, abortSignal, ...input } = params;
       // Resolve before entering the adapter, never from the adapter's settlement.
@@ -260,6 +263,20 @@ export function readWorkerSendJournal(
             preflight?.(true);
             throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
           }
+          try {
+            assertBudget?.();
+          } catch (error) {
+            current.blocked = true;
+            preflight?.(true);
+            try {
+              store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), {
+                disposition: "not_sent_budget_stop",
+              });
+            } catch {
+              // Failing to record refusal must not send or authorize replay.
+            }
+            throw error;
+          }
           preflight?.(false);
           const active = activeReadAttempts(sqlite);
           const id = readAttemptIdentity({ ...current.key, attempt });
@@ -271,6 +288,7 @@ export function readWorkerSendJournal(
           }
         })
         .catch((error: unknown) => {
+          if (error instanceof WorkerBudgetHeld) throw error;
           if (current.blocked && error instanceof ReadOwnershipLost) throw error;
           assertOwner?.(abortSignal?.aborted);
           if (current.blocked) {

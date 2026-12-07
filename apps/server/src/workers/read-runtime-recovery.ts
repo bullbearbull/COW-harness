@@ -1,6 +1,7 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
+import { isBudgetHeld } from "./budget-hold.js";
 import { isReadStopPending } from "./unstarted.js";
 
 /** A durable reserved board recipe is replayable only until any start was claimed. */
@@ -87,6 +88,7 @@ export function recoverEphemeralReads(
         // A previously staged or failed cleanup requires the authenticated
         // recovery path, not the no-process borrowed checkout shortcut.
         if (
+          isBudgetHeld(log, line.project, sessionId, row.issueId) ||
           isReadStopPending(log, line.project, sessionId) ||
           log.list({
             projectId: line.project,

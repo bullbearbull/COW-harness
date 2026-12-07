@@ -13,7 +13,7 @@ import { APICallError, wrapLanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { orchestratorInput } from "../src/agents/context.js";
-import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
+import { WORKER_COMPLETED, WORKER_FAILED, WORKER_STALE } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { openDatabase } from "../src/db/open.js";
@@ -48,7 +48,13 @@ import {
   type WorkerWorkspace,
   type WorkspacePrepare,
 } from "../src/workers/workspace.js";
-import { counterRandom, FakeWorkers, scriptedModel, testRole } from "./helpers.js";
+import {
+  counterRandom,
+  FakeWorkers,
+  scriptedModel,
+  stopProjectBudget,
+  testRole,
+} from "./helpers.js";
 
 const DONE = JSON.stringify({ status: "done", summary: "Checked the project." });
 const WRITER_BRANCH = "cow/sample";
@@ -115,6 +121,7 @@ interface FixtureOptions {
   unsupportedJournalAdapter?: boolean;
   providerEntry?: ModelEntry;
   readyDispatch?: boolean;
+  ephemeralReadRuntime?: boolean;
   databasePath?: string;
 }
 
@@ -207,6 +214,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
       writes: spec.writesBranch,
       branch,
       state: "pending",
+      ...(options.ephemeralReadRuntime ? { runtime: "ephemeral_read" as const } : {}),
     },
     meta,
   );
@@ -4952,4 +4960,178 @@ describe("read Worker send journal", () => {
       expect(JSON.stringify(input)).not.toContain(sentinel);
     },
   );
+});
+
+it.each([
+  ["worker", false, "format"],
+  ["worker", false, "retry"],
+  ["explore", true, "retry"],
+] as const)(
+  "holds %s Worker without terminal effects on a blocked %s %s",
+  async (role, journal, path) => {
+    vi.useFakeTimers();
+    const answer = scriptedModel([{ text: "not a Worker result" }]).model;
+    const complete = scriptedModel([{ text: DONE }]).model;
+    let sent = 0;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        if (++sent > 1) return complete.doGenerate(options);
+        stopProjectBudget(f.engine, f.project.id);
+        if (path === "retry")
+          throw new APICallError({
+            message: "fixture retry",
+            url: "https://example.test",
+            requestBodyValues: {},
+            statusCode: 429,
+            isRetryable: true,
+            responseHeaders: { "retry-after-ms": "1" },
+          });
+        return answer.doGenerate(options);
+      },
+    });
+    const f = fixture(model, { role, journalReadWorkers: journal, firstActivityMs: 9_000 });
+    await f.start();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(f.matching("session.budget_send_held")).toMatchObject([
+      { payload: { reason: "budget_stop_requested", sessionId: f.row.id } },
+    ]);
+    expect(sent).toBe(1);
+    if (journal) {
+      expect(
+        f.engine.database.sqlite
+          .prepare("SELECT outcome FROM resume_model_attempt ORDER BY attempt")
+          .all(),
+      ).toEqual([{ outcome: "unknown" }]);
+    }
+    expect(f.matching("model.turn").filter((line) => line.actor.kind === "worker")).toHaveLength(
+      path === "format" ? 1 : 0,
+    );
+    expect(f.state()).toBe(path === "format" ? "active" : "pending");
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.workspace.order).toEqual([]);
+    expect(f.matching(WORKER_FAILED)).toEqual([]);
+    await expect(f.workers.prompt(f.row.id, "Do not admit this prompt")).rejects.toBeInstanceOf(
+      WorkerPromptRejected,
+    );
+    if (role === "worker" && path === "format") {
+      await f.workers.cancel(f.row.id, "Explicitly canceled");
+      expect(f.state()).toBe("canceled");
+    } else {
+      await f.workers.shutdown();
+      expect(f.workspace.order).toEqual([]);
+      expect(f.state()).toBe("pending");
+    }
+  },
+);
+
+it("records definite non-send when the budget stops after journal reservation", async () => {
+  const model = scriptedModel([{ text: DONE }]).model;
+  const f = fixture(model, { role: "explore", journalReadWorkers: true });
+  const reserve = ResumeStore.prototype.startJournalAttempt;
+  vi.spyOn(ResumeStore.prototype, "startJournalAttempt").mockImplementation(function (
+    this: ResumeStore,
+    ...args
+  ) {
+    reserve.apply(this, args);
+    stopProjectBudget(f.engine, f.project.id);
+  });
+  await f.start();
+  await vi.waitFor(() => expect(f.matching("session.budget_send_held")).toHaveLength(1));
+  expect(model.doGenerateCalls).toEqual([]);
+  expect(
+    f.engine.database.sqlite.prepare("SELECT outcome, result_json FROM resume_model_attempt").all(),
+  ).toMatchObject([
+    { outcome: "failed", result_json: JSON.stringify({ disposition: "not_sent_budget_stop" }) },
+  ]);
+  expect(f.matching("model.turn").filter((line) => line.actor.kind === "worker")).toEqual([]);
+  await f.workers.shutdown();
+  expect(f.workspace.order).toEqual([]);
+});
+
+it("preserves the recorded nonterminal hold across deadline, stale watchdog, shutdown and DB reopen", async () => {
+  vi.useFakeTimers();
+  const dir = mkdtempSync(join(tmpdir(), "cow-budget-held-"));
+  const databasePath = join(dir, "held.sqlite");
+  const answer = scriptedModel([{ text: "format must be repaired" }]).model;
+  const model = new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      stopProjectBudget(f.engine, f.project.id);
+      return answer.doGenerate(options);
+    },
+  });
+  const f = fixture(model, {
+    role: "explore",
+    journalReadWorkers: true,
+    ephemeralReadRuntime: true,
+    databasePath,
+    spec: { limits: { ...testRole("explore").limits, maxRunMinutes: 1 } },
+  });
+  try {
+    await f.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.matching("session.budget_send_held")).toHaveLength(1);
+    f.clock.advance(31 * 60_000);
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    expect(f.matching(WORKER_STALE)).toEqual([]);
+    expect(f.state()).toBe("active");
+    await f.workers.shutdown();
+    expect(f.workspace.order).toEqual([]);
+    await f.engine.close();
+    const reopened = new Engine({
+      databasePath,
+      workers: new FakeWorkers(),
+      repo: unconnectedRepo,
+      recoverEphemeralReadRuntime: true,
+      clock: f.clock,
+      models: { quiet: { model: scriptedModel([]).model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    });
+    try {
+      await reopened.recoverBoardDispatches();
+      expect(reopened.board.getSession(f.row.id)).toMatchObject({
+        state: "active",
+        finalizedAt: null,
+      });
+      expect(
+        reopened.log.list({ sessionId: f.row.id, types: ["session.budget_send_held"] }),
+      ).toHaveLength(1);
+      expect(
+        reopened.log.list({
+          sessionId: f.row.id,
+          types: ["session.read_stop_pending", "session.read_runtime_interrupted"],
+        }),
+      ).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await f.engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps the write session nonterminal when its finalization correction hits the budget stop", async () => {
+  const model = scriptedModel([{ text: DONE }]).model;
+  const afterCorrection = vi.fn();
+  const f = fixture(model, {
+    finalizer: {
+      finalize: async (_id, _outcome, control) => {
+        stopProjectBudget(f.engine, f.project.id);
+        if (!control?.repair) throw new Error("Missing fixture correction");
+        await control.repair("Correct the file.");
+        afterCorrection();
+        return { branch: WRITER_BRANCH, headSha: "e".repeat(40), filesChanged: ["checked.txt"] };
+      },
+    },
+  });
+  await f.start();
+  await vi.waitFor(() => expect(f.matching("session.budget_send_held")).toHaveLength(1));
+  expect(afterCorrection).not.toHaveBeenCalled();
+  expect(model.doGenerateCalls).toHaveLength(1);
+  expect(f.workspace.order).toEqual(["stopAll"]);
+  expect(f.rowNow()?.finalizedAt).toBeNull();
+  expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+  expect(f.matching(WORKER_FAILED)).toEqual([]);
+  await f.workers.shutdown();
+  expect(f.workspace.order).toEqual(["stopAll"]);
 });

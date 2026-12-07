@@ -20,6 +20,7 @@ import {
 } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { isBudgetHeld, WorkerBudgetHeld } from "./budget-hold.js";
 import {
   CheckpointMissing,
   type FinalizationGit,
@@ -416,6 +417,13 @@ export class WorkerFinalizer {
   ): Promise<void> {
     const { log, board } = this.#deps;
     if (finish === null && session.state === "pending" && started === undefined) return;
+    const budgetIssue = board.getIssue(session.issueId);
+    if (
+      budgetIssue &&
+      OPEN_SESSION_STATES.some((state) => state === session.state) &&
+      isBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId)
+    )
+      return;
     const holdNotice = resultHoldNotice(finish);
     const redacted = holdNotice === REDACTED_RESULT_NOTICE;
     const preservationBlocked =
@@ -1683,7 +1691,7 @@ export class WorkerFinalizer {
       retainOnly = (await control.repair?.(instruction)) === "retain_only";
     } catch (error) {
       control.signal?.throwIfAborted();
-      if (error instanceof RepairCleanupFailure) throw error;
+      if (error instanceof RepairCleanupFailure || error instanceof WorkerBudgetHeld) throw error;
       retainOnly = true;
       this.#activity(target, "repair_stopped", [
         "The Worker did not finish the requested correction.",

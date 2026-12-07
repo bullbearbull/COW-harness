@@ -1,6 +1,7 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board, ChangeMeta, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
+import { isBudgetHeld } from "./budget-hold.js";
 
 type SessionMeta = ChangeMeta & { projectId: string };
 
@@ -116,6 +117,7 @@ export function recoverInterruptedDispatches(board: Board, log: EventLog, system
     if (typeof line.payload.sessionId !== "string") continue;
     const row = board.getSession(line.payload.sessionId);
     if (row === undefined || row.state !== "pending") continue;
+    if (isBudgetHeld(log, line.project, row.id, row.issueId)) continue;
     releaseUnstartedWorker(
       board,
       log,
@@ -181,6 +183,11 @@ function stageLostReadRuntimes(board: Board, log: EventLog, systemActorId: strin
         return;
       const issue = board.getIssue(row.issueId);
       if (issue?.projectId !== line.project || issue.threadId !== line.thread) return;
+      if (
+        OPEN_SESSION_STATES.some((state) => state === row.state) &&
+        isBudgetHeld(log, line.project, row.id, row.issueId)
+      )
+        return;
       const lastCleanup = log
         .list({
           projectId: line.project,
