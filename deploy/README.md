@@ -254,8 +254,13 @@ runner before backing up workspace files.
 
 If Setup blocks changes to the repository or base branch because a PR opening
 is unconfirmed, leave the repository settings and claim intact. A lost create
-response is not evidence that no PR was opened. Matching head SHA, base, title,
-and body do not distinguish a promoted draft from a separately opened PR.
+response is not evidence that no PR was opened. For a pending request from
+before draft-only creation, the server still uses the earlier matching rules:
+a uniquely matching open PR on the recorded head can resolve the claim even
+when the host reports it as non-draft. COW labels that result and linked PR
+card as non-draft from a pre-upgrade request. New requests require confirmed
+draft status: matching head SHA, base, title, and body do not distinguish a
+promoted draft from a separately opened PR. For these new requests:
 
 1. The project owner must independently identify the original PR on the host
    using its creation and review history and the original COW request. Do not
@@ -317,6 +322,15 @@ and follow the PR recovery procedure above. Stop it and repeat the check.
 Do not clear claims in SQLite just to pass. If an unresolved case cannot be
 recovered, keep the upgraded server or evaluate a version-matched backup with
 the external effects explicitly reconciled.
+
+Zero pending PR-open claims does not guarantee that completed requests are
+replayable. Older code may reject a completed request recorded with the new
+draft-mode hash, without opening a duplicate PR. When reverting the image,
+either restore the version-matched database backup taken immediately before
+the upgrade (reconcile external effects first and account for later writes),
+or retain a schema-compatible database and accept that completed PR-open
+replays can be rejected. In the latter case, inspect the existing PR and do
+not submit a new request to compensate for a rejected replay.
 
 During a code-only rollback, an older server may not recognize Worker result
 or question wakes for the Orchestrator (`session.worker_completed`,

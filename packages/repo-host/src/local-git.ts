@@ -639,7 +639,7 @@ export class LocalGitRepoHost implements RepoHost {
               number: index + 1,
               url: pullUrl(input.repo, index + 1),
               headSha: pull.headSha,
-              ...(pull.draft ? { draft: true as const } : {}),
+              draft: pull.draft === true,
             },
           ]
         : [],

@@ -107,6 +107,7 @@ export interface BoardLink {
   refreshable?: boolean;
   checkedAt?: string;
   completionBlocked?: "issue_status_changed";
+  legacyNonDraft?: true;
   kind: "pull_request" | "url";
   url: string;
   relation: "closes" | "contributes" | "links";

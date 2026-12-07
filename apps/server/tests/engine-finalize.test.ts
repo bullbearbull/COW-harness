@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
 import { RunnerClient } from "../../runner/src/client.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
+import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
 import { agentWake } from "../src/db/schema.js";
@@ -20,6 +21,7 @@ import {
 } from "../src/engine.js";
 import type { ModelRun } from "../src/models/connector.js";
 import { openPublicationPull } from "../src/repositories/publication.js";
+import { effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { checkOutbound } from "../src/tools/outbound.js";
 import { canonicalJson } from "../src/tools/runner.js";
@@ -2518,15 +2520,65 @@ describe("repository tools", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("settles a pending pre-upgrade ordinary PR and shows its origin on replay and the card", async () => {
+    const f = await pairedPublicationFixture();
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const ordinary = { ...(await f.repo.openPullRequest(input)), draft: false };
+    const create = vi.spyOn(f.repo, "openPullRequest");
+    const find = vi.fn(async () => ordinary);
+    Object.assign(f.repo, { findOpenPullRequest: find });
+    const key = effectKey("pull-open", f.projectId, REPO, BRANCH, "main");
+    const inputHash = createHash("sha256")
+      .update(canonicalJson({ title: input.title, body: input.body }))
+      .digest("hex");
+    f.engine.board.claimExternal(key, inputHash, {
+      projectId: f.projectId,
+      repo: REPO,
+      baseBranch: "main",
+      attempt: f.engine.ids.next("evt"),
+      expectedHead: CLEAN,
+    });
+
+    const keyed = { ...input, idempotencyKey: "legacy-open" };
+    const result = await ok(f, f.call, "pr_open", keyed);
+    const publicResult = {
+      ...ordinary,
+      legacyNonDraft: true,
+      note: "Non-draft PR (pre-upgrade request).",
+    };
+    expect(result).toEqual(publicResult);
+    expect(f.engine.board.getExternal(key)?.result).toEqual({ ...ordinary, legacyNonDraft: true });
+    expect(await ok(f, f.call, "pr_open", keyed)).toEqual(publicResult);
+    expect(find).toHaveBeenCalledExactlyOnceWith(input);
+    expect(create).not.toHaveBeenCalled();
+
+    const api = createApi(f.engine, { tokens: [{ token: "api-fixture", personId: f.ownerId }] });
+    await ok(f, f.call, "pr_link_issue", {
+      repo: REPO,
+      pr: ordinary.number,
+      relation: "closes",
+      issueId: f.issueId,
+    });
+    const response = await api.request(`/api/issues/${f.issueId}/links`, {
+      headers: { authorization: "Bearer api-fixture" },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      links: [{ url: ordinary.url, legacyNonDraft: true }],
+    });
+  });
+
   it("does not accept an ordinary pull as a new draft claim or attempt creation again", async () => {
     const f = await publicationFixture();
     const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
-    const existing = await f.repo.openPullRequest(input);
+    const existing = { ...(await f.repo.openPullRequest(input)), draft: false };
     const create = vi.spyOn(f.repo, "openPullRequest").mockResolvedValue(existing);
     Object.assign(f.repo, { findOpenPullRequest: vi.fn(async () => existing) });
     expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
     expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
     expect(create).toHaveBeenCalledExactlyOnceWith({ ...input, draft: true });
+    const key = effectKey("pull-open", f.projectId, REPO, BRANCH, "main");
+    expect(f.engine.board.getExternal(key)?.result).toBeNull();
     expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
   });
 

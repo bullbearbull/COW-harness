@@ -4,8 +4,8 @@ export interface PullRequestOpened {
   number: number;
   url: string;
   headSha: string;
-  /** Present only when the host confirmed draft status. */
-  draft?: true;
+  /** Present only when the host confirmed draft status, including non-draft. */
+  draft?: boolean;
 }
 
 export interface BranchComparison {

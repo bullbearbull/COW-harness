@@ -1218,7 +1218,9 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       });
       return opened.draft === true
         ? { ...opened, note: "Opened as a draft. Verified-head promotion is not available." }
-        : opened;
+        : opened.legacyNonDraft
+          ? { ...opened, note: "Non-draft PR (pre-upgrade request)." }
+          : opened;
     },
 
     pr_link_issue: async (input, call) => {

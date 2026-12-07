@@ -18,9 +18,18 @@ const Opened = z
     number: z.number().int().positive(),
     url: z.string(),
     headSha: GitSha,
-    draft: z.literal(true).optional(),
+    draft: z.boolean().optional(),
+    legacyNonDraft: z.literal(true).optional(),
   })
-  .transform(({ draft, ...value }) => ({ ...value, ...(draft ? { draft } : {}) }));
+  .transform(({ draft, legacyNonDraft, ...value }) => ({
+    ...value,
+    ...(draft === undefined ? {} : { draft }),
+    ...(legacyNonDraft && draft === false ? { legacyNonDraft } : {}),
+  }));
+type ClaimMode = "legacy" | "draft";
+type PublicationPullOpened = PullRequestOpened & { legacyNonDraft?: true };
+const acceptsDraftState = (mode: ClaimMode, draft: boolean | undefined) =>
+  mode === "legacy" || draft === true;
 const hash = (data: unknown) => createHash("sha256").update(canonicalJson(data)).digest("hex");
 const uncertain = (requiresDraft = false) =>
   new ToolFailure(
@@ -51,7 +60,7 @@ export async function openPublicationPull({
   projectId: string;
   issueId: string;
   legacyRepo?: string;
-}): Promise<PullRequestOpened> {
+}): Promise<PublicationPullOpened> {
   const { repo, head, base, title, body, idempotencyKey } = input;
   const payload = { repo, head, base, title, body };
   // Retain the legacy pair key so an unresolved pre-upgrade claim still fences
@@ -61,7 +70,10 @@ export async function openPublicationPull({
   // Bind pending claims to the requested creation mode without changing the
   // pair key or breaking replay of receipts written before drafts were required.
   const inputHash = hash({ title, body, draft: true });
-  const matchesInput = (recorded: string) => recorded === inputHash || recorded === legacyInputHash;
+  // A pending claim's stored hash is the sole source of its creation mode.
+  // Pre-upgrade attempts keep the older matching rule; fresh ones need draft proof.
+  const inputMode = (recorded: string): ClaimMode | undefined =>
+    recorded === inputHash ? "draft" : recorded === legacyInputHash ? "legacy" : undefined;
   const draftPayload = { ...payload, draft: true as const };
   const retryHash = hash({ ...payload, issueId });
   const receiptScope = effectKey("pull-open-key", projectId, call.threadId ?? "");
@@ -128,13 +140,13 @@ export async function openPublicationPull({
         // A key from a closed generation never authorizes another create.
         if (
           receipt !== undefined ||
-          ((before === undefined || !matchesInput(before.inputHash)) &&
+          ((before === undefined || inputMode(before.inputHash) === undefined) &&
             idempotencyKey === undefined)
         )
           throw changed();
         if (!board.replaceClosedPullClaim(key, closed)) throw uncertain();
         audit("issue.pull_closed", closed);
-      } else if (before !== undefined && !matchesInput(before.inputHash)) {
+      } else if (before !== undefined && inputMode(before.inputHash) === undefined) {
         throw changed();
       }
       // The remote read happened outside this transaction. claimExternal
@@ -161,14 +173,18 @@ export async function openPublicationPull({
       throw new ToolFailure("not_found", "The publication head could not be confirmed.");
     return sha.data;
   };
-  const settle = (attempt: string | null, result: unknown, reconciled: boolean) =>
+  const settle = (attempt: string | null, result: unknown, reconciled: boolean, mode: ClaimMode) =>
     log.transaction(() => {
       const verified = Opened.safeParse(result);
       if (!verified.success) throw uncertain();
       const current = board.getExternal(key);
-      if (current === undefined || !matchesInput(current.inputHash) || current.attempt !== attempt)
+      if (
+        current === undefined ||
+        inputMode(current.inputHash) !== mode ||
+        current.attempt !== attempt ||
+        !acceptsDraftState(mode, verified.data.draft)
+      )
         throw uncertain();
-      if (current.inputHash === inputHash && verified.data.draft !== true) throw uncertain();
       if (current.result !== null) {
         const prior = Opened.parse(current.result);
         remember(prior);
@@ -179,9 +195,12 @@ export async function openPublicationPull({
       // Only the direct create response proves which PR was created when
       // the branch moved. Never adopt a different head through readback.
       if (headChanged && reconciled) throw uncertain();
-      board.finishExternal(key, verified.data);
-      if (attempt !== null) board.settlePullOpenReceipts(receiptScope, attempt, verified.data);
-      remember(verified.data);
+      const { legacyNonDraft: _discardUntrustedMark, ...observed } = verified.data;
+      const legacyNonDraft = mode === "legacy" && observed.draft === false;
+      const final = { ...observed, ...(legacyNonDraft ? { legacyNonDraft: true as const } : {}) };
+      board.finishExternal(key, final);
+      if (attempt !== null) board.settlePullOpenReceipts(receiptScope, attempt, final);
+      remember(final);
       if (headChanged) {
         audit("issue.pull_open_head_changed", verified.data.number, {
           expectedHead: current.expectedHead,
@@ -189,9 +208,13 @@ export async function openPublicationPull({
           message: "The pull request branch head changed after verification.",
         });
       } else if (reconciled) {
-        audit("issue.pull_open_reconciled", verified.data.number);
+        audit(
+          "issue.pull_open_reconciled",
+          final.number,
+          legacyNonDraft ? { repo, draft: false, legacyNonDraft: true } : {},
+        );
       }
-      return verified.data;
+      return final;
     });
   const matches = (number: number, status: PullRequestIdentity) =>
     status.number === number &&
@@ -203,17 +226,13 @@ export async function openPublicationPull({
   const reconcile = async (
     attempt: string | null,
     expectedHead: string | null,
-    requiresDraft: boolean,
+    mode: ClaimMode,
   ) => {
     // A legacy attempt without an immutable head proof remains unresolved.
     if (expectedHead === null) return null;
     try {
-      const found = await host.findOpenPullRequest?.(requiresDraft ? draftPayload : payload);
-      if (
-        found == null ||
-        found.headSha !== expectedHead ||
-        (requiresDraft && found.draft !== true)
-      )
+      const found = await host.findOpenPullRequest?.(mode === "draft" ? draftPayload : payload);
+      if (found == null || found.headSha !== expectedHead || !acceptsDraftState(mode, found.draft))
         return null;
       const status = await host.pullRequestIdentity(repo, found.number);
       if (
@@ -222,7 +241,7 @@ export async function openPublicationPull({
         status.headSha !== found.headSha
       )
         return null;
-      return settle(attempt, found, true);
+      return settle(attempt, found, true, mode);
     } catch {
       return null;
     }
@@ -235,28 +254,28 @@ export async function openPublicationPull({
     const receipt = receiptFor();
     if (receipt !== undefined && receipt.inputHash !== retryHash) throw changed();
     if (record.result === null) {
-      if (!matchesInput(record.inputHash)) throw changed();
+      const mode = inputMode(record.inputHash);
+      if (mode === undefined) throw changed();
       if (receipt?.result.attempt !== undefined && receipt.result.attempt !== record.attempt)
         throw uncertain();
-      const found = await reconcile(
-        record.attempt,
-        record.expectedHead,
-        record.inputHash === inputHash,
-      );
-      if (found === null) throw uncertain(record.inputHash === inputHash);
+      const found = await reconcile(record.attempt, record.expectedHead, mode);
+      if (found === null) throw uncertain(mode === "draft");
       return found;
     }
     // Older empty receipts cannot prove which completed generation they belong to.
     if (receipt !== undefined && typeof receipt.result.attempt !== "string") throw uncertain();
     // A changed request with an existing key cannot replace any generation;
     // a new key can change metadata only after the host proves closure.
-    if (!matchesInput(record.inputHash) && (receipt !== undefined || idempotencyKey === undefined))
+    if (
+      inputMode(record.inputHash) === undefined &&
+      (receipt !== undefined || idempotencyKey === undefined)
+    )
       throw changed();
     const prior = Opened.parse(record.result);
     const status = await hostCall(() => host.pullRequestIdentity(repo, prior.number));
     if (!matches(prior.number, status)) throw uncertain();
     if (status.state !== "closed") {
-      if (!matchesInput(record.inputHash)) throw changed();
+      if (inputMode(record.inputHash) === undefined) throw changed();
       return log.transaction(() => {
         const current = board.getExternal(key);
         if (current?.attempt !== record.attempt || current?.result?.number !== prior.number)
@@ -271,7 +290,7 @@ export async function openPublicationPull({
     if (!record.fresh) throw uncertain();
   }
   try {
-    return settle(record.attempt, await host.openPullRequest(draftPayload), false);
+    return settle(record.attempt, await host.openPullRequest(draftPayload), false, "draft");
   } catch (error) {
     if (error instanceof PullOpenNoEffectError) {
       log.transaction(() => {
@@ -285,11 +304,7 @@ export async function openPublicationPull({
       });
       throw safeHostError(error);
     }
-    const found = await reconcile(
-      record.attempt,
-      record.expectedHead,
-      record.inputHash === inputHash,
-    );
+    const found = await reconcile(record.attempt, record.expectedHead, "draft");
     if (found !== null) return found;
     audit("issue.pull_open_unknown");
     throw safeHostError(error);

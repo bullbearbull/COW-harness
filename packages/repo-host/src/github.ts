@@ -407,7 +407,7 @@ export class GitHubRepoHost implements RepoHost {
           number: num(row.number),
           url: str(row.html_url),
           headSha: str(obj(row.head).sha),
-          ...(row.draft === true ? { draft: true as const } : {}),
+          ...(typeof row.draft === "boolean" ? { draft: row.draft } : {}),
         };
   }
 
