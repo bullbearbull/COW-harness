@@ -143,7 +143,7 @@ export function updateLinkedIssue(
   }
   const changed = board.updateIssue(issue.id, { statusId: id }, meta);
   const nextBasis = board.issueStatusRevision(changed);
-  if (link.relation === "closes")
-    board.advanceClosesPullStatusBases(issue.id, link.repo, expected, nextBasis);
+  // Only paired closes transitions may carry forward the basis of other links.
+  if (link.relation === "closes") board.advanceIssuePullStatusBases(issue.id, expected, nextBasis);
   board.setPullStatusBasis(issue.id, link.repo, link.pr, nextBasis);
 }

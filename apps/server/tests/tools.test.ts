@@ -791,6 +791,96 @@ describe("decision cards", () => {
     }
   });
 
+  it.each([
+    "none",
+    "before Review",
+    "after Review",
+    "repository switch",
+    "tracking reopen",
+  ] as const)(
+    "promotes an observed merged tracking PR after a paired Review transition (%s)",
+    async (intervening) => {
+      const s = setup();
+      try {
+        const { call } = await openThread(s);
+        const branch = "coder/paired-fixture";
+        const issue = await pairPrIssue(s, call, branch);
+        const board = s.engine.board;
+        const team = issue.teamId ?? undefined;
+        const review = board.statusOfType(s.projectId, "review", team);
+        const completed = board.statusOfType(s.projectId, "completed", team);
+        const manual = board.statusOfType(s.projectId, "started", team);
+        if (!review || !completed || !manual) throw new Error("Missing fixture statuses.");
+        const human = {
+          actor: { kind: "human" as const, id: s.ownerId },
+          trust: "principal" as const,
+          threadId: call.threadId,
+        };
+        const repoB = intervening === "repository switch" ? "acme/replacement" : REPO;
+        const a = fakePullStatus(REPO, 7, { headRef: branch });
+        const mergedA = { ...a, state: "merged" as const };
+        const b = fakePullStatus(repoB, 8, { headRef: branch, headSha: "e".repeat(40) });
+        const trackingReopen = intervening === "tracking reopen";
+        const host = vi
+          .spyOn(s.repo, "pullRequestStatus")
+          .mockResolvedValueOnce(a)
+          .mockResolvedValueOnce(mergedA)
+          .mockResolvedValueOnce(trackingReopen ? { ...b, state: "closed" } : b);
+        if (trackingReopen) host.mockResolvedValueOnce(b);
+        host.mockResolvedValueOnce(mergedA);
+        const linkA = { issueId: issue.id, repo: REPO, pr: a.number };
+        const originalBasis = board.issueStatusRevision(issue);
+        await ok(s, call, "pr_link_issue", { ...linkA, relation: "contributes" });
+        expect(board.getIssue(issue.id)?.statusId).toBe(issue.statusId);
+        await ok(s, call, "pr_status", { repo: REPO, pr: a.number });
+        expect(board.pullLink(issue.id, REPO, a.number)).toMatchObject({
+          relation: "contributes",
+          state: "merged",
+          statusBasis: originalBasis,
+        });
+        expect(board.getIssue(issue.id)?.statusId).toBe(issue.statusId);
+        if (intervening === "before Review")
+          board.updateIssue(issue.id, { statusId: manual.id }, human);
+        if (repoB !== REPO)
+          board.setProjectRepository(s.projectId, { repo: repoB, baseBranch: "main" });
+        await ok(s, call, "pr_link_issue", {
+          issueId: issue.id,
+          repo: repoB,
+          pr: b.number,
+          relation: trackingReopen ? "contributes" : "closes",
+        });
+        if (trackingReopen) await ok(s, call, "pr_status", { repo: repoB, pr: b.number });
+        expect(board.getIssue(issue.id)?.statusId).toBe(review.id);
+        if (intervening === "after Review")
+          board.updateIssue(issue.id, { statusId: manual.id }, human);
+        if (repoB !== REPO) {
+          expect(board.pullLink(issue.id, REPO, a.number)?.state).toBe("merged");
+          expect(board.pullLink(issue.id, repoB, b.number)?.state).toBe("open");
+          board.setProjectRepository(s.projectId, { repo: REPO, baseBranch: "main" });
+        }
+        await ok(s, call, "pr_link_issue", { ...linkA, relation: "closes" });
+        expect(host).toHaveBeenCalledTimes(trackingReopen ? 5 : 4);
+        expect(board.pullLink(issue.id, REPO, a.number)).toMatchObject({
+          relation: "closes",
+          state: "merged",
+          headSha: a.headSha,
+        });
+        const blocked = s.engine.log.list({ types: ["link.completion_blocked"] });
+        if (intervening === "before Review" || intervening === "after Review" || trackingReopen) {
+          expect(board.getIssue(issue.id)?.statusId).toBe(
+            intervening === "after Review" ? manual.id : review.id,
+          );
+          expect(blocked).toHaveLength(1);
+        } else {
+          expect(board.getIssue(issue.id)?.statusId).toBe(completed.id);
+          expect(blocked).toHaveLength(0);
+        }
+      } finally {
+        await s.engine.close();
+      }
+    },
+  );
+
   it("explains a conflicting tracking link without disclosing the other thread or issue", async () => {
     const s = setup();
     try {

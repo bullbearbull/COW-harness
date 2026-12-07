@@ -1545,23 +1545,12 @@ export class Board extends BoardData {
       .run();
   }
 
-  advanceClosesPullStatusBases(
-    issueId: string,
-    repo: string,
-    expected: string,
-    next: string,
-  ): void {
+  /** An issue status revision covers all its managed PR links, including retained links after a repository switch. */
+  advanceIssuePullStatusBases(issueId: string, expected: string, next: string): void {
     this.#db
       .update(t.issuePull)
       .set({ statusBasis: next })
-      .where(
-        and(
-          eq(t.issuePull.issueId, issueId),
-          eq(t.issuePull.repo, repo),
-          eq(t.issuePull.relation, "closes"),
-          eq(t.issuePull.statusBasis, expected),
-        ),
-      )
+      .where(and(eq(t.issuePull.issueId, issueId), eq(t.issuePull.statusBasis, expected)))
       .run();
   }
 
