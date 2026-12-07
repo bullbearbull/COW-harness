@@ -9,7 +9,7 @@ import { createApi } from "../src/api/app.js";
 import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { Engine, type EngineOptions } from "../src/engine.js";
 import { credentialEnvError } from "../src/models/credentials.js";
-import { unconnectedRepo } from "../src/ports.js";
+import { unconnectedRepo, WorkerStartRejected } from "../src/ports.js";
 import { configuredRepoHost } from "../src/repositories/configured-host.js";
 import { effectKey } from "../src/repositories/tools.js";
 import { ActorHandleConflict } from "../src/tools/errors.js";
@@ -688,6 +688,130 @@ function workspaceFixture(fetch: typeof globalThis.fetch) {
 }
 
 describe("runner-backed read-only Workspaces", () => {
+  const ownedFixture = () => {
+    const model = scriptedModel([
+      { text: JSON.stringify({ status: "done", summary: "Read." }) },
+    ]).model;
+    const prepare = vi.fn(async () => ({ head: HEAD }));
+    const engine = new Engine({
+      databasePath: ":memory:",
+      models: { quiet: { model: scriptedModel([]).model }, "test-model": { model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      repo: new FakeRepo(),
+      readOnlyWorkers: {
+        workspace: () => ({
+          prepare,
+          call: async () => ({}),
+          discardPreparation: async () => {},
+          stopAll: async () => ({ stopped: 0 }),
+        }),
+        requireStart: (writes) => requireReadOnlyWorker(writes, false),
+      },
+    });
+    const owner = engine.addPerson({ handle: "fixture", displayName: "Fixture" });
+    const project = engine.createProject({ key: "APP", name: "Fixture", ownerId: owner.id });
+    const worker = engine.addWorker(
+      testRole("explore", {
+        limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 5 },
+      }),
+    );
+    const meta = {
+      actor: { kind: "human" as const, id: owner.id },
+      trust: "principal" as const,
+      threadId: null,
+    };
+    const issue = (title: string) =>
+      engine.board.createIssue({ projectId: project.id, threadId: null, title }, meta);
+    return { engine, prepare, project, worker, issue, meta, model };
+  };
+
+  it("classifies a rolled-back ownership claim as a confirmed refused start", async () => {
+    const { engine, prepare, worker, issue, meta, model } = ownedFixture();
+    try {
+      const target = issue("Read reservation.");
+      const claim = ReadOwnership.prototype.claim;
+      vi.spyOn(ReadOwnership.prototype, "claim").mockImplementationOnce(function (
+        this: ReadOwnership,
+        key,
+      ) {
+        if (!claim.call(this, key)) throw new Error("Missing temporary claim.");
+        throw new Error("Synthetic post-insert claim failure.");
+      });
+      await expect(engine.prepareIssueDelegate(target, worker.id, meta).run()).rejects.toThrow();
+      const [row] = engine.board.listSessions(target.id);
+      expect(row?.state).toBe("error");
+      expect(
+        engine.log.list({ types: ["session.start_unknown", "session.read_runtime_owned"] }),
+      ).toEqual([]);
+      expect(engine.database.sqlite.prepare("SELECT * FROM read_worker_owner").all()).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(0);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it("cannot use approval to start or reclaim a still-pending read Worker", async () => {
+    const { engine, prepare, project, worker, issue, meta, model } = ownedFixture();
+    try {
+      const target = issue("Restarted read reservation.");
+      const row = engine.board.createSession(
+        {
+          issueId: target.id,
+          workerId: worker.id,
+          roleId: "explore",
+          model: "test-model",
+          effort: "medium",
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes: false,
+          branch: null,
+          state: "pending",
+        },
+        meta,
+      );
+      const sqlite = engine.database.sqlite;
+      const scope = { projectId: project.id, roleId: row.roleId, sessionId: row.id };
+      expect(new ReadOwnership(sqlite, "previous", Date.now).claim(scope)).toBeDefined();
+      const current = new ReadOwnership(sqlite, "current", Date.now);
+      current.recover();
+      expect(current.approve({ ...scope, generation: 2, checkpoint: 0 })).toBe(true);
+      expect(engine.board.getSession(row.id)?.state).toBe("pending");
+      expect(current.claim(scope)).toBeUndefined();
+      await expect(
+        engine.boardCalls.workers.start({
+          sessionId: row.id,
+          issueId: target.id,
+          workerId: worker.id,
+          role: "explore",
+          model: "test-model",
+          effort: "medium",
+          directive: "Fixture read.",
+          branch: null,
+          baseRef: "main",
+        }),
+      ).rejects.toBeInstanceOf(WorkerStartRejected);
+      await engine.idle();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(0);
+
+      const fresh = await engine
+        .prepareIssueDelegate(issue("New read reservation."), worker.id, meta)
+        .run();
+      expect(fresh).toMatchObject({ kind: "open", queued: false });
+      await vi.waitFor(() =>
+        expect(engine.board.getSession(fresh.sessionId)?.state).toBe("complete"),
+      );
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: fresh.sessionId }),
+        expect.any(AbortSignal),
+      );
+      expect(model.doGenerateCalls).toHaveLength(1);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("refuses a second Engine before recovering persisted ephemeral read runtimes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cow-wire-lease-recovery-"));
     const databasePath = join(dir, "engine.sqlite");

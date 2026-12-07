@@ -26,6 +26,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
+import { ToolFailure } from "../src/tools/errors.js";
 import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
@@ -3278,37 +3279,101 @@ describe("read Worker send journal", () => {
     );
     expect(model.doGenerateCalls).toHaveLength(1);
     expect(instructionRows(f)).toEqual([]);
+    expect(f.state()).toBe("awaitingInput");
+    expect(f.matching("session.canceled")).toEqual([]);
   });
 
-  it("ignores workspace results that settle after the generation changes", async () => {
-    const entered = gate();
-    const release = gate();
-    const returned = gate();
-    const model = scriptedModel([
-      { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
-      { text: DONE },
-    ]).model;
-    const f = fixture(model, reader);
-    f.workspace.run = async () => {
-      entered.open();
-      await release.waiting;
-      returned.open();
-      return { text: "old callback" };
-    };
-    await f.start();
-    await entered.waiting;
-    const before = f.state();
-    new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
-    release.open();
-    await returned.waiting;
-    await vi.waitFor(async () => {
-      await expect(f.workers.cancel(f.row.id, "Old runtime")).rejects.toThrow(/cannot be canceled/);
+  it("retries a transient ownership read while keeping the original terminal outcome", async () => {
+    const original = ReadOwnership.prototype.claim;
+    const failedOnce = gate();
+    let failOnce = false;
+    vi.spyOn(ReadOwnership.prototype, "claim").mockImplementation(function (
+      this: ReadOwnership,
+      key,
+    ) {
+      const token = original.call(this, key);
+      if (!token) return;
+      return {
+        ...token,
+        assert: (cleanup) => {
+          if (failOnce) {
+            failOnce = false;
+            failedOnce.open();
+            throw new Error("Synthetic transient ownership read.");
+          }
+          token.assert(cleanup);
+        },
+      };
     });
-    expect(model.doGenerateCalls).toHaveLength(1);
-    expect(f.actions()).toEqual([]);
-    expect(f.state()).toBe(before);
-    expect(instructionRows(f)).toEqual([]);
-  });
+    const needsInput = JSON.stringify({
+      status: "needs_input",
+      summary: "Need a choice.",
+      questions: ["Which option?"],
+    });
+    const f = fixture(scriptedModel([{ text: needsInput }]).model, {
+      ...reader,
+      terminalRetryMs: 1,
+    });
+    await f.start();
+    await f.until("awaitingInput");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    failOnce = true;
+    const originalCancel = f.workers.cancel(f.row.id, "Original cancellation.");
+    await failedOnce.waiting;
+    const repeat = f.workers.cancel(f.row.id, "Do not replace it.");
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([originalCancel, repeat]);
+    vi.useRealTimers();
+    expect(failOnce).toBe(false);
+    expect(f.state()).toBe("canceled");
+    expect(f.matching("session.canceled")).toMatchObject([
+      { payload: { reason: "Original cancellation." } },
+    ]);
+  }, 10_000);
+
+  it.each([
+    { stale: true, fails: false },
+    { stale: true, fails: true },
+    { stale: false, fails: true },
+  ])(
+    "fences late workspace observations (stale=$stale, fails=$fails)",
+    async ({ stale, fails }) => {
+      const entered = gate();
+      const release = gate();
+      const model = scriptedModel([
+        { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+        { text: DONE },
+      ]).model;
+      const f = fixture(model, reader);
+      f.workspace.run = async () => {
+        entered.open();
+        await release.waiting;
+        if (fails) throw new ToolFailure("timeout", "Synthetic read timeout.");
+        return { text: "fixture callback" };
+      };
+      await f.start();
+      await entered.waiting;
+      const before = f.state();
+      if (stale) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+      release.open();
+      if (stale) {
+        await vi.waitFor(async () => {
+          // A runtime-required prompt is rejected before admission once the old run is removed.
+          await expect(
+            f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+          ).rejects.toBeInstanceOf(WorkerPromptRejected);
+        });
+        expect(model.doGenerateCalls).toHaveLength(1);
+        expect(f.actions()).toEqual([]);
+        expect(f.state()).toBe(before);
+        expect(instructionRows(f)).toEqual([]);
+      } else {
+        await f.until("complete");
+        expect(model.doGenerateCalls).toHaveLength(2);
+      }
+      expect(f.matching("session.tool_failure_observed")).toHaveLength(stale ? 0 : 1);
+    },
+  );
 
   it("blocks an SDK retry at the model adapter after an ownership change", async () => {
     const model = new MockLanguageModelV4({

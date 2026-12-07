@@ -179,6 +179,7 @@ interface Runtime {
   resultRedacted?: true;
   journalResultRedacted?: true;
   terminal?: TerminalRecord;
+  readTerminalIntent?: Outcome;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
   latePreparationDiscarded?: Outcome["kind"];
@@ -278,18 +279,23 @@ export class BuiltinWorkers implements WorkerGateway {
     if (!row.writes) {
       // This evidence belongs to the in-process Worker, even if a gateway
       // wrapper (for example the read-only runner binding) delegates to it.
-      this.#deps.log.transaction(() => {
-        if (this.#deps.readOwnership !== undefined) {
-          const owner = this.#deps.readOwnership.claim({
-            projectId: issue.projectId,
-            roleId: row.roleId,
-            sessionId: row.id,
-          });
-          if (!owner) throw new WorkerStartRejected();
-          session.owner = owner;
-        }
-        this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
-      });
+      try {
+        this.#deps.log.savepoint(() => {
+          if (this.#deps.readOwnership !== undefined) {
+            const owner = this.#deps.readOwnership.claim({
+              projectId: issue.projectId,
+              roleId: row.roleId,
+              sessionId: row.id,
+            });
+            if (!owner) throw new WorkerStartRejected();
+            session.owner = owner;
+          }
+          this.#event(session, "session.read_runtime_owned", { workspaceEntryFenced: true });
+        });
+      } catch {
+        // This transaction rolled back before registering a runtime or entering the workspace.
+        throw new WorkerStartRejected();
+      }
     }
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
@@ -384,10 +390,11 @@ export class BuiltinWorkers implements WorkerGateway {
     const row = this.#deps.board.getSession(sessionId);
     if (row === undefined) throw notFound("The Worker session");
     const session = this.#runs.get(sessionId);
-    if (session?.terminal !== undefined) {
-      // A prior terminal transaction may have rolled back after its one-time
-      // effects succeeded. Reuse the captured outcome, not this new reason.
-      await this.#finish(session, session.terminal.outcome);
+    const previous = session?.terminal?.outcome ?? session?.readTerminalIntent;
+    if (session !== undefined && previous !== undefined) {
+      // A prior terminal attempt may have failed before or after its one-time
+      // effects. Reuse the captured outcome, not this new reason.
+      await this.#finish(session, previous);
       return;
     }
     if (session === undefined) {
@@ -785,7 +792,7 @@ export class BuiltinWorkers implements WorkerGateway {
         operation();
         return;
       } catch (error) {
-        if (attempt >= TERMINAL_ATTEMPTS) throw error;
+        if (error instanceof ReadOwnershipLost || attempt >= TERMINAL_ATTEMPTS) throw error;
         await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
       }
     }
@@ -1461,11 +1468,21 @@ export class BuiltinWorkers implements WorkerGateway {
     if (session.finishing === undefined) {
       session.closing = true;
       session.deadline?.clear();
+      if (session.owner !== undefined) session.readTerminalIntent ??= outcome;
       session.finishing = Promise.resolve()
         .then(async () => {
-          session.owner?.assert();
-          session.terminal ??= await this.#collectTerminal(session, outcome);
+          if (session.owner !== undefined) {
+            await this.#retryTerminalStorage(() => session.owner?.assert());
+          }
+          session.terminal ??= await this.#collectTerminal(
+            session,
+            session.readTerminalIntent ?? outcome,
+          );
           await this.#recordTerminal(session, session.terminal);
+        })
+        .catch((error: unknown) => {
+          if (error instanceof ReadOwnershipLost) this.#runs.delete(session.row.id);
+          throw error;
         })
         .finally(() => {
           session.finishing = undefined;
