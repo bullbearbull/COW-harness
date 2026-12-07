@@ -118,6 +118,7 @@ export interface ModelRun {
   /** ID from a server-owned read Worker session row, never from model input. */
   readWorkerSessionId?: string;
   checkWorkerTime?: () => void;
+  assertWorkerOwner?: (settleAborted?: boolean) => void;
   observeWorkerPreflight?: (notSent: Promise<boolean>) => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
@@ -239,6 +240,7 @@ export class ModelConnector {
   }
 
   async run(request: ModelRun): Promise<void> {
+    request.assertWorkerOwner?.();
     const entry = this.has(request.model) ? this.#entries[request.model] : undefined;
     if (entry === undefined) {
       const error = `The ${request.role} model "${request.model}" is not registered with the model connector.`;
@@ -259,6 +261,7 @@ export class ModelConnector {
     let captureFailed = false;
     // When there is no snapshot metadata, retain the established single-argument callback.
     const recordTurn = (entry: ModelRecord, input?: StoredTurnInput, failed = false) => {
+      request.assertWorkerOwner?.();
       if (input !== undefined || failed) request.record(entry, input, failed);
       else request.record(entry);
     };
@@ -280,9 +283,25 @@ export class ModelConnector {
               entry.maskCredential,
               request.checkWorkerTime,
               request.observeWorkerPreflight,
+              request.assertWorkerOwner,
             )
           : undefined;
-      const modelAtBoundary = (journal && entry.journalModel?.(journal.middleware)) ?? entry.model;
+      const assertOwner = request.assertWorkerOwner;
+      const modelAtBoundary =
+        (journal && entry.journalModel?.(journal.middleware)) ??
+        (assertOwner
+          ? wrapLanguageModel({
+              model: entry.model,
+              middleware: {
+                wrapGenerate: async ({ doGenerate }) => {
+                  assertOwner();
+                  const result = await doGenerate();
+                  assertOwner();
+                  return result;
+                },
+              },
+            })
+          : entry.model);
       const model = !request.captureInput
         ? modelAtBoundary
         : wrapLanguageModel({
@@ -371,28 +390,33 @@ export class ModelConnector {
         cause instanceof ReadWorkerJournalResultRejected ||
         cause instanceof ReadWorkerJournalUnsent ||
         (cause instanceof Error && cause.name === "AbortError");
-      recordTurn(
-        {
-          provider: entry.model.provider,
-          model: entry.model.modelId,
-          modelName: request.model,
-          effort,
-          ...failure,
-          ...(cause instanceof ReadWorkerJournalUnsent
-            ? {
-                inputTokens: 0,
-                outputTokens: 0,
-                cacheReadTokens: 0,
-                cacheWriteTokens: 0,
-                costUsd: 0,
-              }
-            : rejectedUsage === undefined
-              ? {}
-              : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
-        },
-        omitSnapshot ? undefined : snapshot,
-        !omitSnapshot && captureFailed,
-      );
+      try {
+        recordTurn(
+          {
+            provider: entry.model.provider,
+            model: entry.model.modelId,
+            modelName: request.model,
+            effort,
+            ...failure,
+            ...(cause instanceof ReadWorkerJournalUnsent
+              ? {
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                  costUsd: 0,
+                }
+              : rejectedUsage === undefined
+                ? {}
+                : { ...tokens(rejectedUsage), costUsd: costUsd(rejectedUsage, entry.price) }),
+          },
+          omitSnapshot ? undefined : snapshot,
+          !omitSnapshot && captureFailed,
+        );
+      } catch (recordError) {
+        if (cause instanceof ReadWorkerJournalResultRejected && cause.resultRedacted) throw cause;
+        throw recordError;
+      }
       if (
         cause instanceof PaygoFailure ||
         cause instanceof PlanQuotaFailure ||

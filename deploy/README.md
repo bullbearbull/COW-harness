@@ -421,7 +421,9 @@ consistent pre-upgrade SQLite backup and its matching server image before
 restarting. In this example, restore the v22 backup with the v22-compatible
 image recorded when that backup was taken. Do not downgrade the schema in place
 or point the old image at the upgraded database. Restoring the backup loses
-database writes made after it was taken.
+database writes made after it was taken. The same rule applies to the read Worker
+ownership migration from v24 to v25: a v24 engine cannot open a v25 database.
+For that rollback, use the pre-v25 backup and its matching v24 engine.
 
 A schema-compatible database can still contain Worker publication-hold records
 that an older server cannot read. A pending redacted result can have a

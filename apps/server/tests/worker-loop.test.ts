@@ -13,6 +13,7 @@ import { orchestratorInput } from "../src/agents/context.js";
 import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
+import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
@@ -25,6 +26,7 @@ import {
   type WorkerStart,
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
+import { ToolFailure } from "../src/tools/errors.js";
 import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
@@ -215,6 +217,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
             workspace.order.push(`finalize:${outcome}`);
           },
         });
+  const firstBoot = new ReadOwnership(engine.database.sqlite, "fixture-boot", () => clock.now());
   const workers = new BuiltinWorkers({
     board,
     log,
@@ -222,6 +225,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
     clock,
     connector: engine.connector,
     workspace,
+    ...(options.role === "explore" ? { readOwnership: firstBoot } : {}),
     finalizer,
     limits: {
       firstActivityMs: options.firstActivityMs ?? 1_000,
@@ -3223,6 +3227,512 @@ describe("read Worker send journal", () => {
       expect(JSON.stringify(rows(f))).not.toContain(fixtureSecret);
     },
   );
+
+  it.each([true, false])(
+    "preserves only proven journal redaction if error-turn recording fails (%s)",
+    async (redacted) => {
+      const sentinel = "synthetic masking sentinel";
+      const f = fixture(scriptedModel([{ text: redacted ? sentinel : DONE }]).model, {
+        ...reader,
+        maskCredential: exactCredentialMask(sentinel),
+      });
+      if (!redacted) {
+        vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(() => {
+          throw new Error("Synthetic safe result storage failure.");
+        });
+      }
+      const append = f.engine.log.appendModelTurn.bind(f.engine.log);
+      const failedTurns = vi.fn();
+      vi.spyOn(f.engine.log, "appendModelTurn").mockImplementation((...args) => {
+        if (args[0].payload.role === "explore" && "error" in args[0].payload) {
+          failedTurns();
+          throw new Error("Synthetic error-turn storage failure.");
+        }
+        return append(...args);
+      });
+      await f.workers.prompt(f.row.id, "Check the fixture.");
+      await f.start();
+      await f.until("error");
+      expect(failedTurns).toHaveBeenCalledOnce();
+      expect(instructionRows(f).map(({ disposition }) => disposition)).toEqual(
+        redacted ? ["submitted_result_blocked"] : [],
+      );
+    },
+  );
+
+  it("does not backfill accepted steering when its original runtime never commits a terminal", async () => {
+    const needsInput = JSON.stringify({
+      status: "needs_input",
+      summary: "Need a choice.",
+      questions: ["Which option?"],
+    });
+    const model = scriptedModel([{ text: needsInput }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    await f.workers.prompt(f.row.id, "Ask before proceeding.");
+    await f.start();
+    await f.until("awaitingInput");
+    expect(f.activities()).toContainEqual(expect.objectContaining({ type: "elicitation" }));
+    const replacement = new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now);
+    replacement.recover();
+    await expect(f.workers.cancel(f.row.id, "Cannot finish from old generation.")).rejects.toThrow(
+      /no longer owns/,
+    );
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(instructionRows(f)).toEqual([]);
+    expect(f.state()).toBe("awaitingInput");
+    expect(f.matching("session.canceled")).toEqual([]);
+  });
+
+  function beforeOwnershipRead(observe: (cleanup: boolean | undefined) => void) {
+    const claim = ReadOwnership.prototype.claim;
+    vi.spyOn(ReadOwnership.prototype, "claim").mockImplementation(function (
+      this: ReadOwnership,
+      key,
+    ) {
+      const owner = claim.call(this, key);
+      if (owner === undefined) return;
+      return {
+        ...owner,
+        assert: (cleanup) => {
+          observe(cleanup);
+          owner.assert(cleanup);
+        },
+      };
+    });
+  }
+
+  it("rejects a cancel joining a successful read during stopAll", async () => {
+    const entered = gate();
+    const release = gate();
+    const f = fixture(scriptedModel([{ text: DONE }]).model, reader);
+    vi.spyOn(f.workspace, "stopAll").mockImplementation(async () => {
+      entered.open();
+      await release.waiting;
+      return { stopped: 1 };
+    });
+    await f.start();
+    await entered.waiting;
+    const canceled = expect(f.workers.cancel(f.row.id, "Too late.")).rejects.toMatchObject({
+      error: { code: "conflict" },
+    });
+    release.open();
+    await canceled;
+    expect(f.state()).toBe("complete");
+    expect(f.matching("session.canceled")).toEqual([]);
+  });
+
+  it("preserves the original preparation error across a transient ownership recheck", async () => {
+    const f = fixture(scriptedModel([]).model, reader);
+    let fail = false;
+    const readFailed = vi.fn();
+    beforeOwnershipRead(() => {
+      if (!fail) return;
+      fail = false;
+      readFailed();
+      throw new Error("Synthetic ownership read failure.");
+    });
+    vi.spyOn(f.workspace, "prepare").mockImplementation(async () => {
+      fail = true;
+      throw new Error("Original preparation failure.");
+    });
+    await f.start();
+    await f.until("error");
+    expect(readFailed).toHaveBeenCalledOnce();
+    expect(f.workspace.order).toEqual(["discard:pending"]);
+    expect(f.activities()).toContainEqual(
+      expect.objectContaining({ type: "error", body: "Original preparation failure." }),
+    );
+  });
+
+  it("rejects a cancel waiting on an aborted model when ownership is lost", async () => {
+    const entered = gate();
+    const release = gate();
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        entered.open();
+        await release.waiting;
+        throw new Error("Synthetic interrupted model.");
+      },
+    });
+    const f = fixture(model, reader);
+    await f.start();
+    await entered.waiting;
+    const canceled = expect(
+      f.workers.cancel(f.row.id, "User cancellation."),
+    ).rejects.toBeInstanceOf(ReadOwnershipLost);
+    new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+    release.open();
+    await canceled;
+    expect(f.state()).not.toBe("canceled");
+    expect(f.workspace.order).toEqual([]);
+    expect(f.matching("session.canceled")).toEqual([]);
+    await expect(
+      f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+    ).rejects.toBeInstanceOf(WorkerPromptRejected);
+  });
+
+  it.each([false, true])(
+    "fences or retries the ownership read before stopAll (lost=%s)",
+    async (lost) => {
+      const f = fixture(
+        scriptedModel([
+          {
+            text: JSON.stringify({
+              status: "needs_input",
+              summary: "Need a choice.",
+              questions: ["Which option?"],
+            }),
+          },
+        ]).model,
+        { ...reader, cleanupRetryMs: 1 },
+      );
+      const failedRead = gate();
+      const readFailed = vi.fn(() => failedRead.open());
+      let remaining = 0;
+      let readsAfterLoss = 0;
+      beforeOwnershipRead(() => {
+        if (lost && readFailed.mock.calls.length > 0) readsAfterLoss++;
+        if (remaining === 0 || --remaining !== 0) return;
+        readFailed();
+        if (lost) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+        else throw new Error("Synthetic ownership read before stopAll.");
+      });
+      await f.start();
+      await f.until("awaitingInput");
+      const stop = vi.spyOn(f.workspace, "stopAll");
+      remaining = 2; // #finish preflight, followed by the ownership fence at stopAll.
+      if (!lost) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const cancel = f.workers.cancel(f.row.id, "Original cancellation.");
+      if (lost) {
+        await expect(cancel).rejects.toBeInstanceOf(ReadOwnershipLost);
+        expect(stop).not.toHaveBeenCalled();
+        expect(f.state()).toBe("awaitingInput");
+        expect(f.matching("session.canceled")).toEqual([]);
+        expect(readsAfterLoss).toBe(0);
+      } else {
+        await failedRead.waiting;
+        await vi.advanceTimersByTimeAsync(1);
+        await cancel;
+        vi.useRealTimers();
+        expect(stop).toHaveBeenCalledOnce();
+        expect(f.state()).toBe("canceled");
+        expect(f.matching("session.canceled")).toMatchObject([
+          { payload: { reason: "Original cancellation." } },
+        ]);
+      }
+      expect(readFailed).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    "fences or retries the ownership read before discard (lost=%s)",
+    async (lost) => {
+      const f = fixture(scriptedModel([]).model, { ...reader, cleanupRetryMs: 1 });
+      f.workspace.prepareError = new Error("Original preparation failure.");
+      const failedRead = gate();
+      const readFailed = vi.fn(() => failedRead.open());
+      let first = true;
+      let readsAfterLoss = 0;
+      beforeOwnershipRead((cleanup) => {
+        if (lost && !first) readsAfterLoss++;
+        if (cleanup !== true || !first) return;
+        first = false;
+        readFailed();
+        if (lost) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+        else throw new Error("Synthetic ownership read before discard.");
+      });
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      if (!lost) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await f.start();
+      if (lost) {
+        await vi.waitFor(async () => {
+          await expect(
+            f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+          ).rejects.toBeInstanceOf(WorkerPromptRejected);
+        });
+        expect(discard).not.toHaveBeenCalled();
+        expect(f.matching(WORKER_FAILED)).toEqual([]);
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+        expect(readsAfterLoss).toBe(0);
+      } else {
+        await failedRead.waiting;
+        await vi.advanceTimersByTimeAsync(1);
+        vi.useRealTimers();
+        await f.until("error");
+        expect(discard).toHaveBeenCalledOnce();
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+        expect(f.matching("session.prepare_discarded")[0]?.payload).not.toHaveProperty("late");
+        expect(f.activities()).toContainEqual(
+          expect.objectContaining({ type: "error", body: "Original preparation failure." }),
+        );
+      }
+      expect(readFailed).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["transient", "lost", "deadline"] as const)(
+    "bounds a separate ownership read window for late preparation discard (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const prep = gate();
+      const model = scriptedModel([{ text: DONE }]).model;
+      const f = fixture(model, {
+        ...reader,
+        prepareCleanupMs: 15,
+        cleanupRetryMs: mode === "deadline" ? 30 : 1,
+      });
+      f.workspace.waitPreparation = prep.waiting;
+      const discard = vi.spyOn(f.workspace, "discardPreparation");
+      let late = false;
+      const check = vi.fn();
+      beforeOwnershipRead((cleanup) => {
+        if (!late || cleanup !== true) return;
+        check();
+        if (mode === "lost") throw new ReadOwnershipLost();
+        if (mode === "deadline" || check.mock.calls.length === 1)
+          throw new Error("Fixture late ownership read failed.");
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.workspace.prepared).toHaveLength(1);
+      const cancel = expect(f.workers.cancel(f.row.id, "Stop fixture.")).rejects.toMatchObject({
+        error: { code: "timeout" },
+      });
+      await vi.advanceTimersByTimeAsync(15);
+      await cancel;
+      expect(f.state()).toBe("canceled");
+      expect(f.engine.database.sqlite.prepare("SELECT phase FROM read_worker_owner").get()).toEqual(
+        {
+          phase: "finished",
+        },
+      );
+      expect(discard).toHaveBeenCalledOnce();
+
+      late = true;
+      prep.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.workspace.preparedCheckout).toBe(true);
+      expect(discard).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(15);
+      if (mode === "transient") {
+        expect(discard).toHaveBeenCalledTimes(2);
+        expect(f.workspace.preparedCheckout).toBe(false);
+        expect(f.matching("session.prepare_discarded").map(({ payload }) => payload)).toEqual([
+          expect.objectContaining({ sessionId: f.row.id, outcome: "canceled", late: true }),
+        ]);
+      } else {
+        expect(check).toHaveBeenCalledOnce();
+        expect(discard).toHaveBeenCalledOnce();
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+      }
+      expect(model.doGenerateCalls).toHaveLength(0);
+    },
+  );
+
+  it.each(["transient", "exhausted", "lost"] as const)(
+    "keeps confirmed discard while recording its audit separately (%s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const f = fixture(scriptedModel([]).model, { ...reader, terminalRetryMs: 1 });
+      f.workspace.prepareError = new Error("Original fixture preparation error.");
+      let fail = false;
+      let remaining = mode === "exhausted" ? 3 : 1;
+      const injected = new Error("Fixture discard audit ownership read failed.");
+      const base = f.workspace.discardPreparation.bind(f.workspace);
+      const discard = vi.spyOn(f.workspace, "discardPreparation").mockImplementation(async () => {
+        await base();
+        fail = true;
+      });
+      beforeOwnershipRead((cleanup) => {
+        if (!fail || cleanup !== true || remaining === 0) return;
+        remaining--;
+        if (mode === "lost") throw new ReadOwnershipLost();
+        throw injected;
+      });
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(discard).toHaveBeenCalledOnce();
+      expect(remaining).toBe(mode === "exhausted" ? 2 : 0);
+      expect(f.matching("session.prepare_discarded")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(3);
+      if (mode === "lost") {
+        expect(f.matching(WORKER_FAILED)).toEqual([]);
+        expect(f.matching("session.prepare_discarded")).toEqual([]);
+      } else {
+        if (mode === "exhausted") {
+          expect(f.state()).toBe("pending");
+          await expect(
+            f.workers.cancel(f.row.id, "Do not replace the original outcome."),
+          ).rejects.toMatchObject({
+            error: { code: "conflict" },
+          });
+        }
+        expect(f.state()).toBe("error");
+        expect(f.matching("session.prepare_discarded")).toHaveLength(1);
+        expect(f.activities()).toContainEqual(
+          expect.objectContaining({ type: "error", body: "Original fixture preparation error." }),
+        );
+      }
+      expect(discard).toHaveBeenCalledOnce();
+      expect(f.matching("session.cleanup_failed")).toEqual([]);
+    },
+  );
+
+  it("retries a transient ownership read while keeping the original terminal outcome", async () => {
+    const original = ReadOwnership.prototype.claim;
+    const failedOnce = gate();
+    let failOnce = false;
+    vi.spyOn(ReadOwnership.prototype, "claim").mockImplementation(function (
+      this: ReadOwnership,
+      key,
+    ) {
+      const token = original.call(this, key);
+      if (!token) return;
+      return {
+        ...token,
+        assert: (cleanup) => {
+          if (failOnce) {
+            failOnce = false;
+            failedOnce.open();
+            throw new Error("Synthetic transient ownership read.");
+          }
+          token.assert(cleanup);
+        },
+      };
+    });
+    const needsInput = JSON.stringify({
+      status: "needs_input",
+      summary: "Need a choice.",
+      questions: ["Which option?"],
+    });
+    const f = fixture(scriptedModel([{ text: needsInput }]).model, {
+      ...reader,
+      terminalRetryMs: 1,
+    });
+    await f.start();
+    await f.until("awaitingInput");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    failOnce = true;
+    const originalCancel = f.workers.cancel(f.row.id, "Original cancellation.");
+    await failedOnce.waiting;
+    const repeat = f.workers.cancel(f.row.id, "Do not replace it.");
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([originalCancel, repeat]);
+    vi.useRealTimers();
+    expect(failOnce).toBe(false);
+    expect(f.state()).toBe("canceled");
+    expect(f.matching("session.canceled")).toMatchObject([
+      { payload: { reason: "Original cancellation." } },
+    ]);
+  }, 10_000);
+
+  it.each([
+    { stale: true, fails: false },
+    { stale: true, fails: true },
+    { stale: false, fails: true },
+  ])(
+    "fences late workspace observations (stale=$stale, fails=$fails)",
+    async ({ stale, fails }) => {
+      const entered = gate();
+      const release = gate();
+      const model = scriptedModel([
+        { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+        { text: DONE },
+      ]).model;
+      const f = fixture(model, reader);
+      f.workspace.run = async () => {
+        entered.open();
+        await release.waiting;
+        if (fails) throw new ToolFailure("timeout", "Synthetic read timeout.");
+        return { text: "fixture callback" };
+      };
+      await f.start();
+      await entered.waiting;
+      const before = f.state();
+      if (stale) new ReadOwnership(f.engine.database.sqlite, "replacement", Date.now).recover();
+      release.open();
+      if (stale) {
+        await vi.waitFor(async () => {
+          // A runtime-required prompt is rejected before admission once the old run is removed.
+          await expect(
+            f.workers.prompt(f.row.id, "Admission probe.", { requireRuntime: true }),
+          ).rejects.toBeInstanceOf(WorkerPromptRejected);
+        });
+        expect(model.doGenerateCalls).toHaveLength(1);
+        expect(f.actions()).toEqual([]);
+        expect(f.state()).toBe(before);
+        expect(instructionRows(f)).toEqual([]);
+      } else {
+        await f.until("complete");
+        expect(model.doGenerateCalls).toHaveLength(2);
+      }
+      expect(f.matching("session.tool_failure_observed")).toHaveLength(stale ? 0 : 1);
+    },
+  );
+
+  it("blocks an SDK retry at the model adapter after an ownership change", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new APICallError({
+          message: "Synthetic retryable provider error",
+          url: "https://example.test",
+          requestBodyValues: {},
+          statusCode: 503,
+          isRetryable: true,
+        });
+      },
+    });
+    const f = fixture(model, reader);
+    const sqlite = f.engine.database.sqlite;
+    const owner = new ReadOwnership(sqlite, "original", Date.now).claim({
+      projectId: f.project.id,
+      roleId: f.row.roleId,
+      sessionId: f.row.id,
+    });
+    if (!owner) throw new Error("Missing fixture ownership.");
+    const replacement = new ReadOwnership(sqlite, "replacement", Date.now);
+    const finish = ResumeStore.prototype.finishAttempt;
+    vi.spyOn(ResumeStore.prototype, "finishAttempt").mockImplementationOnce(function (
+      this: ResumeStore,
+      ...args
+    ) {
+      const wrote = finish.apply(this, args);
+      replacement.recover();
+      return wrote;
+    });
+    const assert = vi.fn(owner.assert);
+    const record = vi.fn();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const rejection = expect(
+        f.engine.connector.run({
+          role: f.request.role,
+          model: f.request.model,
+          effort: null,
+          system: "",
+          prompt: "Fixture read.",
+          tools: {},
+          maxSteps: 1,
+          readWorkerSessionId: f.row.id,
+          assertWorkerOwner: assert,
+          record,
+        }),
+      ).rejects.toThrow(/no longer owns/);
+      await vi.runAllTimersAsync();
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(
+      assert.mock.results.filter(({ type }) => type === "throw").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(rows(f)).toMatchObject([{ attempt: 1, outcome: "unknown" }]);
+    expect(record).not.toHaveBeenCalled();
+    expect(instructionRows(f)).toEqual([]);
+  });
 
   it("does not infer redaction when journaling a safe result fails", async () => {
     const f = fixture(scriptedModel([{ text: DONE }]).model, reader);

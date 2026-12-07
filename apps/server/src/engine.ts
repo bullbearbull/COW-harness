@@ -21,6 +21,7 @@ import {
 } from "./board.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
+import { ReadOwnership } from "./db/read-ownership.js";
 import { appendDecisionMemory } from "./decision-memory.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
@@ -267,6 +268,10 @@ export class Engine {
               git,
             });
       this.approveRunnerHandoff = finish?.approveRunnerHandoff.bind(finish);
+      const readOwnership = new ReadOwnership(this.database.sqlite, this.#dispatchBootId, () =>
+        clock.now(),
+      );
+      readOwnership.recover();
       if (options.recoverEphemeralReadRuntime)
         recoverEphemeralReads(this.board, this.log, this.system.id);
       const readRecovery = recoverLostReadRuntimes(
@@ -304,6 +309,7 @@ export class Engine {
               clock: this.clock,
               connector: this.connector,
               workspace,
+              readOwnership,
               ...(legacyWriteWorkspaceAbsent === undefined ? {} : { legacyWriteWorkspaceAbsent }),
               ...(finish === undefined ? {} : { finalizer: finish }),
             });
