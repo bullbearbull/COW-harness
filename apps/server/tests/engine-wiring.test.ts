@@ -1095,6 +1095,34 @@ it("binds Runner preparation to the normalized endpoint and full credential", as
   }
 });
 
+it("rejects a custom credential marker without a custom address before any Runner request", async () => {
+  vi.resetModules();
+  const previous = process.env;
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  try {
+    process.env = {
+      COW_DATABASE: ":memory:",
+      COW_COORDINATOR_MODEL: "fixture",
+      COW_MODELS: JSON.stringify({ fixture: { adapter: "anthropic", modelId: "fixture" } }),
+      COW_OWNER_TOKEN: "fixture-placeholder-never-used",
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_TOKEN: RUNNER_TOKEN,
+      COW_RUNNER_READ_TOKEN: READ_TOKEN,
+      COW_COMPOSE_REQUESTED_RUNNER_URL: "",
+      COW_COMPOSE_CUSTOM_TOKEN_WITHOUT_OVERRIDE: "1",
+    };
+    await expect(import("../src/main.js")).rejects.toThrow(
+      /^A custom Runner credential requires its URL and the custom Runner Compose override\.$/u,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    process.env = previous;
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});
+
 it("requires the custom Compose override without disclosing the requested runner", () => {
   const candidate = "https://custom-fixture.invalid";
   expect(() =>
@@ -1107,7 +1135,14 @@ it("requires the custom Compose override without disclosing the requested runner
       COW_COMPOSE_REQUESTED_RUNNER_URL: "http://runner:8788",
     }),
   ).not.toThrow();
+  expect(() =>
+    validateBundledComposeRunner({
+      COW_COMPOSE_CUSTOM_RUNNER: "1",
+      COW_RUNNER_URL: "http://Runner.:8788/",
+    }),
+  ).toThrow(/^The custom Compose runner requires a different valid runner address\.$/u);
   const custom = {
+    COW_COMPOSE_CUSTOM_RUNNER: "1",
     COW_RUNNER_URL: candidate,
     COW_RUNNER_TOKEN: "",
     COW_RUNNER_TOKEN_IS_EXPLICIT: "",

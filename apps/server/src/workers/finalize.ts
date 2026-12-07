@@ -33,6 +33,7 @@ import {
   RepositoryIdentityMismatch,
   type TerminalOutcome,
 } from "./finalization-ports.js";
+import { isPreparationOwner } from "./workspace.js";
 
 export interface FinalizerOptions {
   board: Board;
@@ -264,8 +265,7 @@ export class WorkerFinalizer {
         const recordedOwner = prepare.owner;
         if (
           recordedOwner !== undefined &&
-          (typeof recordedOwner !== "string" ||
-            !/^[0-9a-f]{64}$/u.test(recordedOwner) ||
+          (!isPreparationOwner(recordedOwner) ||
             prepare.actor.kind !== "worker" ||
             prepare.actor.id !== session.workerId ||
             prepare.trust !== "relay" ||

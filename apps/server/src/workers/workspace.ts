@@ -11,6 +11,11 @@ export interface WorkspacePrepare {
   readBranch?: string;
 }
 
+/** Keep persisted owner evidence bounded and free of whitespace or URL syntax. */
+export function isPreparationOwner(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value);
+}
+
 export interface WorkerWorkspace {
   /** Durable equality evidence for the configured write Runner, if supported. */
   preparationOwner?: () => string | undefined;

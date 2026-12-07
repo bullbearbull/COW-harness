@@ -38,6 +38,22 @@ export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
 };
 
 export function validateBundledComposeRunner(env: Environment): void {
+  if (env.COW_COMPOSE_CUSTOM_RUNNER === "1") {
+    const url = URL.parse(env.COW_RUNNER_URL ?? "");
+    // The custom credential must never be paired with the Compose runner service.
+    if (
+      !url ||
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.hostname.toLowerCase().replace(/\.$/u, "") === "runner"
+    ) {
+      throw new Error("The custom Compose runner requires a different valid runner address.");
+    }
+  }
+  if (env.COW_COMPOSE_CUSTOM_TOKEN_WITHOUT_OVERRIDE === "1") {
+    throw new Error(
+      "A custom Runner credential requires its URL and the custom Runner Compose override.",
+    );
+  }
   const requested = env.COW_COMPOSE_REQUESTED_RUNNER_URL;
   if (requested && requested !== BUNDLED_RUNNER_URL) {
     throw new Error(

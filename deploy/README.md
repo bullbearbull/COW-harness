@@ -236,10 +236,13 @@ and a runner that supports cancelable preparation, exact session ownership,
 independent process verification, and bundle finalization.
 Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
 server's existing full runner credential needed for recovery and cleanup.
-For a Compose deployment with writes disabled and no write work to recover,
-set `COW_SERVER_RUNNER_TOKEN=` (present but empty) in `deploy/.env` too.
-This withholds the full runner credential from the server; leaving the
-variable unset preserves the bundled fallback for recovery at the bundled URL.
+For a custom Runner deployment with writes disabled and no write work to
+recover, leave `COW_SERVER_RUNNER_TOKEN` empty or unset. The base Compose
+file uses the bundled full credential for recovery at the bundled URL. For
+a bundled deployment with no write recovery needed, an operator can withhold
+that credential from the server by setting its `COW_RUNNER_TOKEN` environment
+entry to the empty string in a separate Compose override, alongside
+`COW_WORKER_WRITES=0`. Do not unset the bundled runner service's token.
 Verified results are retained on the server without host publication.
 Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
 `apply_checkpoint` to the intended write Worker's saved role tools. Neither
@@ -267,8 +270,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
 ```
 
 Use the same file pair for subsequent Compose commands. The base file alone
-fixes the URL to the bundled runner and rejects a different configured URL at
-startup. Compose interpolation cannot select a credential based on the value
+fixes the URL and credential to the bundled runner. Before contacting a
+Runner, startup rejects a custom URL or nonempty custom credential supplied
+without the override. Compose interpolation cannot select a credential based on the value
 of the URL. The explicit override keeps the bundled default unchanged and
 overrides the server's environment entry even when the custom token is unset
 or empty. The bundled runner retains its own full credential.
@@ -293,6 +297,12 @@ the existing endpoint/credential pair to different storage. While recovering wor
 keep the original endpoint, credential, and workspace volume. Legacy preparations
 without this binding stay locked on a bare absence response; recovery can still
 reconcile positive evidence for the exact issue, session, and generation.
+If an old server stopped after sealing an absent preparation but before
+recording the response, the Runner's read-only status cannot distinguish an
+existing retirement from ordinary absence. Keep the reservation locked for
+operator-assisted release: verify the existing scoped retirement record and
+workspace and process state on the original Runner volume first. Do not
+create a seal as proof of a prior retirement or edit the database to unlock it.
 
 ## Roll back an upgrade
 

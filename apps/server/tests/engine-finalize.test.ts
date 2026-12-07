@@ -1089,6 +1089,71 @@ describe("Worker finalization", () => {
     },
   );
 
+  it("recovers an interrupted Worker preparation with the same stable Runner identifier", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const id = "runner-A";
+    let entered = () => {};
+    const preparation = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    Object.assign(f.workspace, { preparationOwner: () => id });
+    vi.spyOn(f.workspace as FinalizationWorkspace, "prepare").mockImplementation(
+      async (_input, signal) => {
+        entered();
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    );
+    vi.spyOn(f.workspace, "discardPreparation").mockRejectedValue(
+      new ToolFailure("upstream", "Fixture cleanup cannot confirm preparation absence."),
+    );
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await preparation;
+    await expect(worker.cancel(f.session, "Stop the fixture.")).rejects.toThrow(
+      "The engine could not verify that Worker preparation stopped.",
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.preparing"] })[0]?.line.payload).toMatchObject({
+      runnerOwnerFingerprint: id,
+      sessionId: f.session,
+      issueId: f.issueId,
+    });
+
+    const recover = vi.fn(async () => true);
+    const restarted = new WorkerFinalizer({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      repo: f.repo,
+      workspace: Object.assign(new TestWorkspace(), {
+        preparationOwner: () => id,
+        recoverInterruptedPreparation: recover,
+      }),
+      git: f.git,
+      attempts: 2,
+      retryDelayMs: 0,
+    });
+    await restarted.recover();
+    expect(recover).toHaveBeenCalledExactlyOnceWith(f.session, {
+      recordGeneration: expect.any(Function),
+    });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    expect(f.engine.log.list({ types: ["session.prepare_discarded"] })).toHaveLength(1);
+  });
+
   it("journals a selected retirement generation before release, without falling back on missing status", async () => {
     const f = await fixture();
     const row = f.engine.board.getSession(f.session);

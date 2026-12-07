@@ -256,15 +256,18 @@ it("durably records the configured Runner fingerprint before starting write prep
   ]);
 });
 
-it("does not start bound write preparation if owner evidence cannot be recorded", async () => {
-  const f = fixture(scriptedModel([{ text: DONE }]).model);
-  Object.assign(f.workspace, { preparationOwner: () => undefined });
-  const prepare = vi.spyOn(f.workspace, "prepare");
-  await f.start();
-  await f.until("error");
-  expect(prepare).not.toHaveBeenCalled();
-  expect(f.matching("session.preparing")).toEqual([]);
-});
+it.each([undefined, "", "a".repeat(129), "bad owner", "bad\nowner"])(
+  "does not start bound write preparation if owner evidence cannot be recorded (%#)",
+  async (owner) => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model);
+    Object.assign(f.workspace, { preparationOwner: () => owner });
+    const prepare = vi.spyOn(f.workspace, "prepare");
+    await f.start();
+    await f.until("error");
+    expect(prepare).not.toHaveBeenCalled();
+    expect(f.matching("session.preparing")).toEqual([]);
+  },
+);
 
 function firstWorkerInput(model: Model): string {
   const user = model.doGenerateCalls[0]?.prompt.find(({ role }) => role === "user");
