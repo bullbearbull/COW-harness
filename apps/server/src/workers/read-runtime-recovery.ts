@@ -99,24 +99,27 @@ export function recoverEphemeralReads(
         // Let the board's dispatch recovery own known-unsent requests. It can
         // leave them reserved while paused or send them after readiness.
         if (isUnsentBoardRead(board, log, row, line.project)) return;
-        // Defer newly detected obligations only to an installed authenticated stop handler.
-        // An interruption recorded by the fallback is not evidence that the Runner stopped.
+        // Keep the session open for an authenticated stop or a provable non-entry.
         const query = { projectId: line.project, sessionId, latest: 1 };
-        const owned = hasAuthenticatedStop
-          ? log.list({ ...query, types: ["session.read_runtime_owned"] })[0]?.line
-          : undefined;
+        const owned = log.list({ ...query, types: ["session.read_runtime_owned"] })[0]?.line;
+        const startObserved = () =>
+          log.list({
+            ...query,
+            types: ["session.started", "session.preparing", "session.prepared"],
+          }).length > 0;
         if (
           owned?.thread === line.thread &&
           owned.payload.issueId === row.issueId &&
           owned.trust === "relay" &&
           owned.actor.kind === "worker" &&
           owned.actor.id === row.workerId &&
-          (owned.payload.workspaceEntryFenced === true ||
-            row.state !== "pending" ||
-            log.list({
-              ...query,
-              types: ["session.started", "session.preparing", "session.prepared"],
-            }).length > 0)
+          (hasAuthenticatedStop
+            ? owned.payload.workspaceEntryFenced === true ||
+              row.state !== "pending" ||
+              startObserved()
+            : owned.payload.workspaceEntryFenced === true &&
+              row.state === "pending" &&
+              !startObserved())
         )
           return;
         const meta = {
