@@ -1357,3 +1357,56 @@ describe("decision answer outbox", () => {
     expect(f.repo.merged).toEqual([]);
   });
 });
+
+it("routes committed owner decisions ahead of pending messages on the same Orchestrator", async () => {
+  const f = await durable();
+  const { call, thread } = await openThread(f);
+  const request = {
+    question: "Proceed?",
+    recommended: 0,
+    options: [
+      { label: "Proceed", consequence: "Continue." },
+      { label: "Wait", consequence: "Stop." },
+    ],
+  };
+  const firstCard = await ok(f, call, "decision_request", request);
+  const secondCard = await ok(f, call, "decision_request", { ...request, question: "Review?" });
+  await f.engine.idle();
+  let release!: () => void;
+  let enter!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  vi.spyOn(f.engine.connector, "run").mockImplementationOnce(async () => {
+    enter();
+    await held;
+  });
+  f.engine.postThreadMessage(thread.id, f.ownerId, "Hold the current model move.");
+  await entered;
+  try {
+    const normal1 = f.engine.postThreadMessage(thread.id, f.ownerId, "Normal one.");
+    const normal2 = f.engine.postThreadMessage(thread.id, f.ownerId, "Normal two.");
+    const id = String(firstCard.decisionId);
+    const answer1 = f.engine.answerDecision(id, f.ownerId, 0, "priority-fixture-one");
+    expect(f.engine.answerDecision(id, f.ownerId, 0, "priority-fixture-one").id).toBe(answer1.id);
+    const answer2 = f.engine.answerDecision(String(secondCard.decisionId), f.ownerId, 0);
+    const types = ["decision.answer_started", "model.turn"];
+    expect(
+      f.engine.log.list({ threadId: thread.id, types: ["decision.answer_started"] }),
+    ).toHaveLength(0);
+    release();
+    await f.engine.idle();
+    expect(
+      f.engine.log.list({ threadId: thread.id, types }).flatMap(({ line }) => {
+        if (line.type === "decision.answer_started") return [line.causedBy];
+        if (line.causedBy === normal1.id || line.causedBy === normal2.id) return [line.causedBy];
+        return [];
+      }),
+    ).toEqual([answer1.id, answer2.id, normal1.id, normal2.id]);
+  } finally {
+    release();
+  }
+});

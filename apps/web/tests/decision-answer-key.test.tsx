@@ -120,3 +120,20 @@ it("uses a different key for a different choice after a definite rejection", asy
   expect(request(1).body).toBe(JSON.stringify({ chosen: 1 }));
   expect(accepted).toHaveBeenCalledTimes(1);
 });
+
+it("shows a receipt, not execution or a resend, after a 201 decision answer", async () => {
+  const { user, accepted, remount, fetchImpl } = setup(async () =>
+    Response.json({ id: "receipt-1" }, { status: 201 }),
+  );
+  const receipt = "답변을 저장했어요. 현재 작업이 끝나면 처리합니다";
+  expect(screen.queryByText(receipt)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Choose Alpha" }));
+  expect((await screen.findByRole("status")).textContent).toBe(receipt);
+  expect(screen.getByText("Answered")).toBeDefined();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.queryByRole("button", { name: /retry|choose/i })).toBeNull();
+  expect(accepted).toHaveBeenCalledOnce();
+  remount();
+  expect(screen.getByRole("status").textContent).toBe(receipt);
+  expect(fetchImpl).toHaveBeenCalledOnce();
+});

@@ -1741,3 +1741,53 @@ it.each(["human", "decision-only", "stopped", "failed", "wrong-cause"] as const)
     expect(quiet.prompts).toEqual([]);
   },
 );
+
+it("runs each actor's answer FIFO first without interrupting its move or starving normal FIFO", async () => {
+  let release!: () => void;
+  let entered!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const order: string[] = [];
+  const running = new Set<string>();
+  const scheduler = new Scheduler(async (agent, trigger) => {
+    expect(running.has(agent)).toBe(false);
+    running.add(agent);
+    order.push(trigger);
+    if (trigger === "first") {
+      entered();
+      await held;
+    }
+    if (trigger === "other") expect(running.has("actor")).toBe(true);
+    running.delete(agent);
+  });
+  scheduler.enqueue("actor", "first");
+  await started;
+  try {
+    scheduler.enqueue("actor", "normal-1");
+    scheduler.enqueue("actor", "normal-2");
+    scheduler.enqueue("actor", "answer-1", false, true);
+    scheduler.enqueue("actor", "answer-2", false, true);
+    scheduler.enqueue("actor", "answer-1", false, true);
+    scheduler.enqueue("actor", "answer-3", false, true);
+    scheduler.enqueue("actor", "answer-4", false, true);
+    scheduler.enqueue("other-actor", "other");
+    await vi.waitFor(() => expect(order).toEqual(["first", "other"]));
+  } finally {
+    release();
+  }
+  await scheduler.idle();
+  expect(order).toEqual([
+    "first",
+    "other",
+    "answer-1",
+    "answer-2",
+    "answer-3",
+    "normal-1",
+    "answer-4",
+    "normal-2",
+  ]);
+});
