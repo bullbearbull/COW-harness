@@ -504,6 +504,105 @@ CREATE INDEX IF NOT EXISTS event_worker_failure_history
 CREATE INDEX IF NOT EXISTS event_decision_memory_evidence
   ON event(project_id, type, json_extract(payload, '$.memoryId'), seq);
 `,
+  `
+CREATE TABLE IF NOT EXISTS resume_generation (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, session_id, generation)
+);
+CREATE TABLE IF NOT EXISTS resume_checkpoint (
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  version INTEGER NOT NULL CHECK (version > 0),
+  event_seq INTEGER NOT NULL REFERENCES event(seq),
+  summary_version INTEGER CHECK (summary_version > 0),
+  PRIMARY KEY (project_id, session_id, generation, version),
+  FOREIGN KEY (project_id, session_id, generation)
+    REFERENCES resume_generation(project_id, session_id, generation)
+);
+CREATE TABLE IF NOT EXISTS resume_request_snapshot (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  snapshot_id TEXT NOT NULL,
+  input_json TEXT NOT NULL CHECK (json_valid(input_json)),
+  verified_bytes INTEGER NOT NULL CHECK (verified_bytes BETWEEN 1 AND 8388608),
+  created_at TEXT NOT NULL,
+  format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1),
+  PRIMARY KEY (project_id, snapshot_id)
+);
+CREATE TABLE IF NOT EXISTS resume_snapshot_ref (
+  project_id TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  event_seq INTEGER NOT NULL REFERENCES event(seq),
+  digest TEXT NOT NULL CHECK (length(digest) = 64),
+  content_bytes INTEGER NOT NULL CHECK (content_bytes > 0),
+  PRIMARY KEY (project_id, snapshot_id, ordinal),
+  FOREIGN KEY (project_id, snapshot_id)
+    REFERENCES resume_request_snapshot(project_id, snapshot_id)
+);
+CREATE TABLE IF NOT EXISTS resume_model_request (
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  request_key TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, session_id, generation, request_key),
+  UNIQUE (project_id, snapshot_id),
+  UNIQUE (project_id, request_key),
+  FOREIGN KEY (project_id, session_id, generation)
+    REFERENCES resume_generation(project_id, session_id, generation),
+  FOREIGN KEY (project_id, snapshot_id)
+    REFERENCES resume_request_snapshot(project_id, snapshot_id)
+);
+CREATE TABLE IF NOT EXISTS resume_model_attempt (
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  request_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  started_at TEXT NOT NULL,
+  outcome TEXT CHECK (outcome IN ('completed', 'failed', 'unknown')),
+  usage_json TEXT CHECK (usage_json IS NULL OR (outcome IS NOT NULL AND json_valid(usage_json))),
+  result_json TEXT CHECK (result_json IS NULL OR (outcome IS NOT NULL AND json_valid(result_json))),
+  finished_at TEXT,
+  CHECK ((outcome IS NULL AND finished_at IS NULL) OR
+    (outcome IS NOT NULL AND finished_at IS NOT NULL)),
+  PRIMARY KEY (project_id, session_id, generation, request_key, attempt),
+  FOREIGN KEY (project_id, session_id, generation, request_key)
+    REFERENCES resume_model_request(project_id, session_id, generation, request_key)
+);
+CREATE TRIGGER IF NOT EXISTS resume_checkpoint_project BEFORE INSERT ON resume_checkpoint
+WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.event_seq AND project_id = NEW.project_id)
+BEGIN SELECT RAISE(ABORT, 'invalid checkpoint event scope'); END;
+CREATE TRIGGER IF NOT EXISTS resume_checkpoint_immutable BEFORE UPDATE ON resume_checkpoint
+BEGIN SELECT RAISE(ABORT, 'immutable resume checkpoint'); END;
+CREATE TRIGGER IF NOT EXISTS resume_ref_project BEFORE INSERT ON resume_snapshot_ref
+WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.event_seq AND project_id = NEW.project_id)
+  OR EXISTS (SELECT 1 FROM resume_model_request
+    WHERE project_id = NEW.project_id AND snapshot_id = NEW.snapshot_id)
+BEGIN SELECT RAISE(ABORT, 'invalid or sealed resume reference'); END;
+CREATE TRIGGER IF NOT EXISTS resume_snapshot_immutable BEFORE UPDATE ON resume_request_snapshot
+BEGIN SELECT RAISE(ABORT, 'immutable resume snapshot'); END;
+CREATE TRIGGER IF NOT EXISTS resume_ref_immutable BEFORE UPDATE ON resume_snapshot_ref
+BEGIN SELECT RAISE(ABORT, 'immutable resume reference'); END;
+CREATE TRIGGER IF NOT EXISTS resume_ref_live BEFORE DELETE ON resume_snapshot_ref
+WHEN EXISTS (SELECT 1 FROM resume_model_request
+    WHERE project_id = OLD.project_id AND snapshot_id = OLD.snapshot_id)
+BEGIN SELECT RAISE(ABORT, 'live resume reference'); END;
+CREATE TRIGGER IF NOT EXISTS resume_request_immutable BEFORE UPDATE ON resume_model_request
+BEGIN SELECT RAISE(ABORT, 'immutable resume request'); END;
+CREATE TRIGGER IF NOT EXISTS resume_attempt_final BEFORE UPDATE ON resume_model_attempt
+WHEN OLD.outcome IS NOT NULL OR NEW.outcome IS NULL OR NEW.started_at IS NOT OLD.started_at
+  OR NEW.project_id IS NOT OLD.project_id OR NEW.session_id IS NOT OLD.session_id
+  OR NEW.generation IS NOT OLD.generation OR NEW.request_key IS NOT OLD.request_key
+  OR NEW.attempt IS NOT OLD.attempt
+BEGIN SELECT RAISE(ABORT, 'invalid attempt transition'); END;
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

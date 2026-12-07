@@ -1,0 +1,353 @@
+import { createHash, randomUUID } from "node:crypto";
+import type Database from "better-sqlite3";
+import { type CredentialMask, redactText, sensitiveField } from "../redaction.js";
+
+export const RESUME_MAX_BYTES = 8 * 1024 * 1024;
+const MAX_REFS = 4096;
+const USAGE_COUNTERS = new Set([
+  "inputTokens",
+  "outputTokens",
+  "cacheReadTokens",
+  "cacheWriteTokens",
+]);
+const OPAQUE_RUN = /[A-Za-z0-9+./=_-]{512}/;
+
+function timestamp(at: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(at) || !Number.isFinite(Date.parse(at)))
+    throw new Error("invalid resume timestamp");
+  return at;
+}
+
+type Scope = { projectId: string; sessionId: string; generation: number };
+type Request = Scope & { requestKey: string };
+type Outcome = "completed" | "failed" | "unknown";
+type Ref = { eventSeq: number; digest: string; contentBytes: number };
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function positive(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error("invalid resume sequence");
+  return value;
+}
+
+function scope(key: Scope) {
+  if (!key.projectId || !key.sessionId) throw new Error("invalid resume scope");
+  return [key.projectId, key.sessionId, positive(key.generation)] as const;
+}
+
+function request(key: Request) {
+  if (
+    !key.requestKey ||
+    key.requestKey.length > 256 ||
+    redactText(key.requestKey) !== key.requestKey
+  )
+    throw new Error("invalid resume request key");
+  return [...scope(key), key.requestKey] as const;
+}
+
+function serialize(input: unknown, mask: CredentialMask): string {
+  let bytes = 0;
+  const chunks: string[] = [];
+  const push = (chunk: string) => {
+    bytes += Buffer.byteLength(chunk);
+    if (bytes > RESUME_MAX_BYTES) throw new Error("resume snapshot exceeds 8 MiB");
+    chunks.push(chunk);
+  };
+  const safeString = (value: string) => {
+    if (Buffer.byteLength(value) > RESUME_MAX_BYTES)
+      throw new Error("resume snapshot exceeds 8 MiB");
+    // Reject opaque blobs before invoking scanners with URL and entropy patterns.
+    if (
+      OPAQUE_RUN.test(value) ||
+      mask.ranges(value).length !== 0 ||
+      redactText(value, mask) !== value
+    )
+      throw new Error("unsafe resume snapshot");
+    push(JSON.stringify(value));
+  };
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 64) throw new Error("invalid resume snapshot");
+    if (typeof value === "string") return safeString(value);
+    if (
+      value === null ||
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value))
+    )
+      return push(JSON.stringify(value));
+    if (typeof value !== "object") throw new Error("invalid resume snapshot");
+    if (Array.isArray(value)) {
+      if (value.length > RESUME_MAX_BYTES || Reflect.ownKeys(value).length !== value.length + 1)
+        throw new Error("invalid resume snapshot");
+      push("[");
+      for (let i = 0; i < value.length; i++) {
+        if (i) push(",");
+        const descriptor = Object.getOwnPropertyDescriptor(value, i);
+        if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
+        visit(descriptor.value, depth + 1);
+      }
+      push("]");
+      return;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null)
+      throw new Error("invalid resume snapshot");
+    const keys = Object.keys(value).sort();
+    if (keys.length !== Reflect.ownKeys(value).length) throw new Error("invalid resume snapshot");
+    push("{");
+    for (const [i, key] of keys.entries()) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) throw new Error("invalid resume snapshot");
+      const isCounter =
+        USAGE_COUNTERS.has(key) &&
+        (descriptor.value === null ||
+          (Number.isSafeInteger(descriptor.value) && descriptor.value >= 0));
+      if (
+        (!isCounter && sensitiveField(key, descriptor.value, "audit")) ||
+        /^(?:auth|apikey|privatekey)$/i.test(key.replace(/[^a-z]/gi, ""))
+      )
+        throw new Error("unsafe resume snapshot");
+      if (i) push(",");
+      safeString(key);
+      push(":");
+      visit(descriptor.value, depth + 1);
+    }
+    push("}");
+  };
+  visit(input, 0);
+  return chunks.join("");
+}
+
+/** Private durable records only. No writes to the event log and no model dispatch. */
+export class ResumeStore {
+  constructor(
+    private readonly sqlite: Database.Database,
+    private readonly mask: CredentialMask,
+  ) {
+    if (typeof mask?.ranges !== "function") throw new Error("resume credential mask is required");
+  }
+
+  #writeRequest(key: Request) {
+    const args = request(key);
+    if (
+      this.mask.ranges(key.requestKey).length !== 0 ||
+      redactText(key.requestKey, this.mask) !== key.requestKey
+    )
+      throw new Error("invalid resume request key");
+    return args;
+  }
+
+  latestCheckpoint(
+    key: Scope,
+  ): { version: number; eventSeq: number; summaryVersion: number | null } | undefined {
+    return this.sqlite
+      .prepare(`SELECT version, event_seq AS eventSeq, summary_version AS summaryVersion
+      FROM resume_checkpoint WHERE project_id = ? AND session_id = ? AND generation = ?
+      ORDER BY version DESC LIMIT 1`)
+      .get(...scope(key)) as ReturnType<ResumeStore["latestCheckpoint"]>;
+  }
+
+  readIntent(key: Request):
+    | {
+        snapshotId: string;
+        input: unknown;
+        refs: Ref[];
+        verifiedBytes: number;
+        formatVersion: number;
+      }
+    | undefined {
+    const row = this.sqlite
+      .prepare(`SELECT s.snapshot_id AS snapshotId, s.input_json AS inputJson, s.verified_bytes AS verifiedBytes, s.format_version AS formatVersion
+      FROM resume_model_request r JOIN resume_request_snapshot s USING (project_id, snapshot_id)
+      WHERE r.project_id = ? AND r.session_id = ? AND r.generation = ? AND r.request_key = ?`)
+      .get(...request(key)) as
+      | { snapshotId: string; inputJson: string; verifiedBytes: number; formatVersion: number }
+      | undefined;
+    if (!row) return undefined;
+    const refs = this.sqlite
+      .prepare(`SELECT event_seq AS eventSeq, digest, content_bytes AS contentBytes
+      FROM resume_snapshot_ref WHERE project_id = ? AND snapshot_id = ? ORDER BY ordinal`)
+      .all(key.projectId, row.snapshotId) as Ref[];
+    return {
+      snapshotId: row.snapshotId,
+      input: JSON.parse(row.inputJson),
+      refs,
+      verifiedBytes: row.verifiedBytes,
+      formatVersion: row.formatVersion,
+    };
+  }
+
+  readAttempt(
+    key: Request,
+    attempt: number,
+  ):
+    | {
+        startedAt: string;
+        outcome: Outcome | null;
+        usage: unknown;
+        result: unknown;
+        finishedAt: string | null;
+      }
+    | undefined {
+    const row = this.sqlite
+      .prepare(`SELECT started_at AS startedAt, outcome, usage_json AS usageJson, result_json AS resultJson,
+        finished_at AS finishedAt FROM resume_model_attempt
+      WHERE project_id = ? AND session_id = ? AND generation = ? AND request_key = ? AND attempt = ?`)
+      .get(...request(key), positive(attempt)) as
+      | {
+          startedAt: string;
+          outcome: Outcome | null;
+          usageJson: string | null;
+          resultJson: string | null;
+          finishedAt: string | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      startedAt: row.startedAt,
+      outcome: row.outcome,
+      usage: row.usageJson === null ? null : JSON.parse(row.usageJson),
+      result: row.resultJson === null ? null : JSON.parse(row.resultJson),
+      finishedAt: row.finishedAt,
+    };
+  }
+
+  createGeneration(key: Scope, at: string): boolean {
+    return (
+      this.sqlite
+        .prepare(`INSERT INTO resume_generation VALUES (?, ?, ?, ?)
+      ON CONFLICT (project_id, session_id, generation) DO NOTHING`)
+        .run(...scope(key), timestamp(at)).changes === 1
+    );
+  }
+
+  checkpoint(key: Scope, version: number, eventSeq: number, summaryVersion?: number): void {
+    this.sqlite
+      .prepare("INSERT INTO resume_checkpoint VALUES (?, ?, ?, ?, ?, ?)")
+      .run(
+        ...scope(key),
+        positive(version),
+        positive(eventSeq),
+        summaryVersion === undefined ? null : positive(summaryVersion),
+      );
+  }
+
+  recordIntent(
+    key: Request,
+    input: unknown,
+    eventSeqs: readonly number[],
+    at: string,
+  ): { snapshotId: string; replay: boolean } {
+    const args = this.#writeRequest(key);
+    if (eventSeqs.length > MAX_REFS) throw new Error("too many resume references");
+    const inputJson = serialize(input, this.mask);
+    return this.sqlite
+      .transaction(() => {
+        const readSize = this.sqlite.prepare(
+          "SELECT length(CAST(payload AS BLOB)) bytes FROM event WHERE project_id = ? AND seq = ?",
+        );
+        const readPayload = this.sqlite.prepare(
+          "SELECT payload FROM event WHERE project_id = ? AND seq = ?",
+        );
+        let total = Buffer.byteLength(inputJson);
+        const refs: Ref[] = [];
+        for (const eventSeq of eventSeqs) {
+          positive(eventSeq);
+          const row = readSize.get(key.projectId, eventSeq) as { bytes: number } | undefined;
+          if (!row || row.bytes < 1) throw new Error("invalid resume reference");
+          total += row.bytes;
+          if (total > RESUME_MAX_BYTES) throw new Error("resume snapshot exceeds 8 MiB");
+          const { payload } = readPayload.get(key.projectId, eventSeq) as { payload: string };
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            throw new Error("invalid resume reference");
+          }
+          serialize(parsed, this.mask);
+          refs.push({ eventSeq, digest: digest(payload), contentBytes: row.bytes });
+        }
+        const manifest = JSON.stringify(refs);
+        total += Buffer.byteLength(manifest);
+        if (total > RESUME_MAX_BYTES) throw new Error("resume snapshot exceeds 8 MiB");
+        const fingerprint = digest(JSON.stringify([inputJson, manifest]));
+        const existing = this.sqlite
+          .prepare(`SELECT snapshot_id, fingerprint, session_id, generation FROM resume_model_request
+        WHERE project_id = ? AND request_key = ?`)
+          .get(key.projectId, key.requestKey) as
+          | { snapshot_id: string; fingerprint: string; session_id: string; generation: number }
+          | undefined;
+        if (existing) {
+          if (
+            existing.fingerprint !== fingerprint ||
+            existing.session_id !== key.sessionId ||
+            existing.generation !== key.generation
+          )
+            throw new Error("resume request key conflict");
+          return { snapshotId: existing.snapshot_id, replay: true };
+        }
+        const snapshotId = randomUUID();
+        this.sqlite
+          .prepare(
+            "INSERT INTO resume_request_snapshot (project_id, snapshot_id, input_json, verified_bytes, created_at) VALUES (?, ?, ?, ?, ?)",
+          )
+          .run(key.projectId, snapshotId, inputJson, total, timestamp(at));
+        const insert = this.sqlite.prepare(
+          "INSERT INTO resume_snapshot_ref VALUES (?, ?, ?, ?, ?, ?)",
+        );
+        for (const [ordinal, ref] of refs.entries()) {
+          insert.run(
+            key.projectId,
+            snapshotId,
+            ordinal,
+            ref.eventSeq,
+            ref.digest,
+            ref.contentBytes,
+          );
+        }
+        this.sqlite
+          .prepare("INSERT INTO resume_model_request VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(...args, snapshotId, fingerprint, timestamp(at));
+        return { snapshotId, replay: false };
+      })
+      .immediate();
+  }
+
+  startAttempt(key: Request, attempt: number, at: string): boolean {
+    return (
+      this.sqlite
+        .prepare(`INSERT INTO resume_model_attempt
+      (project_id, session_id, generation, request_key, attempt, started_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (project_id, session_id, generation, request_key, attempt) DO NOTHING`)
+        .run(...this.#writeRequest(key), positive(attempt), timestamp(at)).changes === 1
+    );
+  }
+
+  finishAttempt(
+    key: Request,
+    attempt: number,
+    outcome: Outcome,
+    usage: unknown,
+    at: string,
+    result: unknown = null,
+  ): boolean {
+    const usageJson = usage === null ? null : serialize(usage, this.mask);
+    const resultJson = result === null ? null : serialize(result, this.mask);
+    if (Buffer.byteLength(usageJson ?? "") + Buffer.byteLength(resultJson ?? "") > RESUME_MAX_BYTES)
+      throw new Error("resume attempt exceeds 8 MiB");
+    return (
+      this.sqlite
+        .prepare(`UPDATE resume_model_attempt SET outcome = ?, usage_json = ?, result_json = ?, finished_at = ?
+      WHERE project_id = ? AND session_id = ? AND generation = ? AND request_key = ? AND attempt = ? AND outcome IS NULL`)
+        .run(
+          outcome,
+          usageJson,
+          resultJson,
+          timestamp(at),
+          ...this.#writeRequest(key),
+          positive(attempt),
+        ).changes === 1
+    );
+  }
+}

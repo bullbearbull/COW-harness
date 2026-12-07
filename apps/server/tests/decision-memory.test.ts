@@ -2,7 +2,7 @@ import * as policy from "@cow-harness/policy";
 import { AliasTable, MemoryWriteInput } from "@cow-harness/protocol";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { migrate } from "../src/db/migrations.js";
+import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { memory, project } from "../src/db/schema.js";
 import { aliasDecisionMemoryResult } from "../src/decision-memory.js";
 import {
@@ -59,12 +59,12 @@ it("uses the v23 index for the actual scoped decision-memory evidence lookup on 
   const read = () => ok(f, call, "memory_read", { subject: "decisions" });
   const before = await read();
   migrate(sqlite);
-  expect(sqlite.pragma("user_version", { simple: true })).toBe(23);
+  expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
   // Simulate a preexisting index with a v22 schema marker as well as a normal reopen.
   sqlite.pragma("user_version = 22");
   migrate(sqlite);
   migrate(sqlite);
-  expect(sqlite.pragma("user_version", { simple: true })).toBe(23);
+  expect(sqlite.pragma("user_version", { simple: true })).toBe(MIGRATIONS.length);
 
   const prepare = vi.spyOn(sqlite, "prepare");
   let query: string | undefined;
