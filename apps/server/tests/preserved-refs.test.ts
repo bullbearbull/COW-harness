@@ -6,9 +6,11 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import type { ChangeMeta } from "../src/board.js";
+import { ReadOwnership } from "../src/db/read-ownership.js";
 import {
   Engine,
   EngineGit,
+  type EngineOptions,
   type FinalizationGit,
   type FinalizationWorkspace,
   WorkerFinalizer,
@@ -16,7 +18,7 @@ import {
 import { effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { assertPreservedDiscardRollbackReady } from "../src/workers/discard-rollback.js";
-import { ok, openThread, scriptedModel, setup } from "./helpers.js";
+import { ok, openThread, scriptedModel, setup, testRole } from "./helpers.js";
 
 const COMMIT = "a".repeat(40);
 const MOVED = "b".repeat(40);
@@ -164,12 +166,21 @@ async function fixture({
     return `/decisions/${decisionId}`;
   }
 
-  function restart({ connect = true }: { connect?: boolean } = {}) {
+  function restart({
+    connect = true,
+    recoverEphemeralReadRuntime,
+    stopRecoveredRead,
+  }: { connect?: boolean } & Pick<
+    EngineOptions,
+    "recoverEphemeralReadRuntime" | "stopRecoveredRead"
+  > = {}) {
     s.engine.close();
     engines.splice(engines.indexOf(s.engine), 1);
     const quiet = scriptedModel([]).model;
     const engine = new Engine({
       databasePath,
+      recoverEphemeralReadRuntime,
+      stopRecoveredRead,
       ...(connect ? { finalization: { workspace, git } } : {}),
       repo: s.repo,
       workers: s.workers,
@@ -194,6 +205,8 @@ async function fixture({
   return {
     ...s,
     call,
+    apiFor,
+    ownerToken,
     meta,
     databasePath,
     retained,
@@ -483,6 +496,157 @@ it("creates a durable decision thread on demand for a threadless issue without w
   expect((await f.request(`${card}/answer`, { chosen: 1 })).status).toBe(200);
   expect(await (await f.request(`${card}/execute`, {})).json()).toEqual({ discarded: true });
   expect(f.engine.log.list({ types: ["message.thread.open"] })).toHaveLength(1);
+});
+
+function seedInterruptedRead(f: Awaited<ReturnType<typeof fixture>>) {
+  const { engine, projectId, issue, clock } = f;
+  const worker = engine.addWorker(testRole("explore"));
+  const read = engine.board.createSession(
+    {
+      issueId: issue.id,
+      workerId: worker.id,
+      roleId: "explore",
+      model: "test-model",
+      effort: null,
+      state: "pending",
+      trigger: "delegate",
+      directiveCommentId: null,
+      branch: null,
+      writes: false,
+      runtime: "ephemeral_read",
+    },
+    { ...f.meta, threadId: null },
+  );
+  const original = new ReadOwnership(engine.database.sqlite, "original-fixture", () => clock.now());
+  expect(original.claim({ projectId, roleId: read.roleId, sessionId: read.id })).toBeDefined();
+  const payload = { issueId: issue.id, sessionId: read.id };
+  const meta = {
+    projectId,
+    threadId: null,
+    actor: { kind: "worker" as const, id: worker.id },
+    trust: "relay" as const,
+  };
+  const owned = engine.log.append({
+    ...meta,
+    type: "session.read_runtime_owned",
+    payload: { ...payload, workspaceEntryFenced: true },
+  });
+  engine.log.append({ ...meta, type: "session.preparing", payload, causedBy: owned.id });
+  return { payload, key: { sessionId: read.id, generation: 2, checkpoint: 0 }, worker };
+}
+
+function readRecoveryRequest(f: Awaited<ReturnType<typeof fixture>>, engine: Engine) {
+  const app = f.apiFor(engine);
+  const url = `/api/projects/${f.projectId}/read-recovery`;
+  const headers = { Authorization: `Bearer ${f.ownerToken}`, "Content-Type": "application/json" };
+  return {
+    get: () => app.request(url, { headers }),
+    choose: (key: ReturnType<typeof seedInterruptedRead>["key"]) =>
+      app.request(`${url}/choice`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ...key, choice: "continue" }),
+      }),
+  };
+}
+
+it.each([null, "session.read_stop_pending", "session.cleanup_failed"] as const)(
+  "retains a historical stop after opening the discard thread, unless superseded by %s",
+  async (blocker) => {
+    const f = await fixture({ threadless: true });
+    const { key, payload, worker } = seedInterruptedRead(f);
+    const stop = vi.fn(async () => {});
+    const engine = f.restart({ stopRecoveredRead: stop });
+    await engine.idle();
+    expect(stop).toHaveBeenCalledExactlyOnceWith(
+      key.sessionId,
+      f.issue.id,
+      expect.any(AbortSignal),
+    );
+    const request = readRecoveryRequest(f, engine);
+    expect(await (await request.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ ...key, threadId: null, stopConfirmed: true }] }],
+    });
+    await f.open();
+    const threadId = engine.board.getIssue(f.issue.id)?.threadId;
+    expect(typeof threadId).toBe("string");
+    expect(await (await request.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ ...key, threadId, stopConfirmed: true }] }],
+    });
+    if (blocker !== null) {
+      engine.log.append({
+        projectId: f.projectId,
+        threadId: null,
+        actor:
+          blocker === "session.cleanup_failed"
+            ? { kind: "worker", id: worker.id }
+            : { kind: "system", id: engine.system.id },
+        trust: "relay",
+        type: blocker,
+        payload,
+      });
+      expect(await (await request.get()).json()).toMatchObject({
+        batches: [{ tickets: [{ ...key, stopConfirmed: false }] }],
+      });
+    }
+    expect((await request.choose(key)).status).toBe(blocker === null ? 200 : 409);
+    expect(f.dropExpected).not.toHaveBeenCalled();
+    expect(f.workers.started).toEqual([]);
+  },
+);
+
+it("stages Runner recovery before closing ephemeral reads and only accepts continue after stop", async () => {
+  const f = await fixture({ threadless: true });
+  const { key } = seedInterruptedRead(f);
+  let confirm = () => {};
+  const gate = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  const stop = vi.fn(() => gate);
+  const engine = f.restart({ recoverEphemeralReadRuntime: true, stopRecoveredRead: stop });
+  const request = readRecoveryRequest(f, engine);
+  try {
+    expect(engine.board.getSession(key.sessionId)?.state).toBe("pending");
+    expect((await request.choose(key)).status).toBe(409);
+    expect(stop).toHaveBeenCalledExactlyOnceWith(
+      key.sessionId,
+      f.issue.id,
+      expect.any(AbortSignal),
+    );
+  } finally {
+    confirm();
+  }
+  await engine.idle();
+  expect(engine.board.getSession(key.sessionId)?.state).toBe("error");
+  expect(await (await request.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ ...key, stopConfirmed: true }] }],
+  });
+  expect((await request.choose(key)).status).toBe(200);
+  expect(f.workers.started).toEqual([]);
+});
+
+it("without an authenticated stop handler, releases the ephemeral slot without confirming stop", async () => {
+  const f = await fixture({ threadless: true });
+  const { key, worker } = seedInterruptedRead(f);
+  const open = ["pending", "active", "awaitingInput"] as const;
+  expect(f.engine.board.countSessions(worker.id, [...open])).toBe(1);
+  const engine = f.restart({ connect: false, recoverEphemeralReadRuntime: true });
+  await engine.idle();
+  expect(engine.board.getSession(key.sessionId)?.state).toBe("error");
+  expect(engine.board.countSessions(worker.id, [...open])).toBe(0);
+  expect(
+    engine.log.list({
+      projectId: f.projectId,
+      sessionId: key.sessionId,
+      types: ["session.read_stop_pending", "session.read_runtime_lost"],
+    }),
+  ).toEqual([]);
+  const request = readRecoveryRequest(f, engine);
+  expect(await (await request.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ ...key, status: "awaiting_approval", stopConfirmed: false }] }],
+  });
+  expect((await request.choose(key)).status).toBe(409);
+  expect(f.workers.started).toEqual([]);
 });
 
 it("omits pending and completed discard receipts from new write-session checkpoints, not the retry list", async () => {

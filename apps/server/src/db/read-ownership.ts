@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { type RecoveredRead, recordReadRecovery } from "./read-recovery.js";
 
 interface Scope {
   projectId: string;
@@ -39,11 +40,17 @@ export class ReadOwnership {
   recover(): void {
     // Takeover requires the existing exclusive Engine lease, never just age.
     // Approval is metadata only. Future opt-in may consider proven not-sent only.
-    this.db
-      .prepare(`UPDATE read_worker_owner SET boot_id = ?, generation = generation + 1,
-        phase = 'awaiting_approval', expires_at = ?
-        WHERE boot_id <> ? AND phase <> 'finished'`)
-      .run(this.bootId, this.now() + approvalWindowMs, this.bootId);
+    this.db.transaction(() => {
+      const now = this.now();
+      const recovered = this.db
+        .prepare(`UPDATE read_worker_owner SET boot_id = ?, generation = generation + 1,
+          phase = 'awaiting_approval', expires_at = ?
+          WHERE boot_id <> ? AND phase <> 'finished'
+          RETURNING project_id AS projectId, role_id AS roleId, session_id AS sessionId,
+            generation, checkpoint, expires_at AS expiresAt`)
+        .all(this.bootId, now + approvalWindowMs, this.bootId) as RecoveredRead[];
+      recordReadRecovery(this.db, this.bootId, now, recovered);
+    })();
   }
 
   claim(key: Scope): ReadOwner | undefined {
