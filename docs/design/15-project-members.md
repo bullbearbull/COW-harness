@@ -168,22 +168,68 @@ Revision changes on removal, re-add or permission edit; it never resets for
 the same membership key. Keep this metadata out of public event/review
 payloads and never copy the token secret or digest into the answer record.
 
-At both live delivery and restart recovery, check the actual author, exact
-bindings, active original credential, matching current membership revision
-and current permission for informational decisions only. An unstarted
-answer from the same revision proceeds if still authorized. A revision
-mismatch (including removal followed by re-add) holds the answer without
-dispatch or implicit resumption; a matching revision with a definitive
-denial (such as revoked credential or no current informational permission)
-records a terminal, deduplicated refusal. Do not treat a transient lookup
-failure as authorization or a terminal refusal. Held answers require explicit
-resolution; a new credential or role never silently adopts the old answer.
-Retain the member as author and the system as the actor recording the hold
-or refusal, never replay the answer as the owner. Keep the old owner behavior
-for historical owner records without a member authorization record. Check
-owner authority separately at execution admission; do not retry ambiguous
-in-flight effects or pretend to revoke completed ones. Preserve existing
+### Consumer fence and restart
+
+Router enqueue is not authorization: an answer can wait behind another move.
+Live delivery and restart recovery must use the same durable consumer fence
+when the answer reaches the head of the queue, before starting a model turn.
+In one ordered transaction, check current project/card/answer bindings, the
+actual author, the original credential ID and active status, the exact
+membership revision, and current permission for informational decisions only.
+The same transaction records exactly one disposition: start, hold or
+terminal refusal. Serialize membership and credential changes with this
+transaction; a start commits only if the original credential, revision and
+permission are still valid at commit. If revocation commits first, a stale
+earlier read or queue entry cannot start a turn.
+
+An unstarted answer from the current revision proceeds if still authorized.
+A revision mismatch (including removal followed by re-add), an unresolved
+binding, or a transient authorization lookup failure holds without dispatch;
+a definitive denial after the revision/binding checks (such as a revoked
+credential or no current informational permission) records a deduplicated
+terminal refusal. Neither a replacement credential nor a later role change
+silently resumes the answer. Preserve the existing owner path for historical
+owner records without a member authorization record.
+
+A committed start is an admission boundary, not proof of delivery. On
+restart, handle an existing start before attempting a new authorization
+decision for that answer: if no completion is recorded, record interrupted
+(delivery uncertain) without resending. A later revocation cannot reclassify
+it as never sent. Keep completed dispositions unchanged. Check owner
+authority separately for external-effect execution and preserve existing
 reconciliation and pinned-revision protections.
+
+### Accepted answers, visibility and owner resolution
+
+Today acceptance marks the card answered, appends decision memory, and
+moves a blocked thread to working when no open cards remain. Holding or
+refusing delivery does not undo those writes. Record a separate durable
+delivery disposition, keyed to the accepted answer event, and project it in
+the card, thread history, decision memory and operating UI. Distinguish
+accepted and queued, held (not delivered), refused (not delivered),
+interrupted (delivery uncertain), and confirmed delivered. Do not infer
+delivery from the original choice, an answered card, a memory row, thread
+status or a start marker; require a recorded successful completion.
+Worker and Orchestrator projections must not surface a held or refused
+choice through any later history, card or memory read as a delivered choice
+or operative instruction. If visible for explanation, label it explicitly
+as non-actionable; the audit view retains the original choice and author.
+
+The system records hold/refusal and reconciles the thread's current
+decision-blocking projection from durable dispositions, without undoing
+unrelated progress or reopening a closed thread. The owner resolves held
+or refused answers explicitly: retire the stale answer/card, then either
+close the decision without adopting that choice or issue a fresh card
+revision that asks for a newly authorized answer. Record the owner's
+resolution and reconcile card and thread state together: on an active
+thread, block if a required decision remains unresolved or a replacement
+awaits an answer; resume only when no other blocker remains. Compare the
+expected card revision, disposition and current thread state before
+committing so that resolution cannot overwrite newer progress. Do not edit
+the old memory row, impersonate the member, adopt the old answer silently,
+or replay it as the owner; append a resolution linked to the original
+author and answer. An interrupted answer requires outcome reconciliation
+before deciding whether to issue a fresh question, not automatic replay.
 
 Trust is provenance, not capability. Authenticated direct human text keeps
 `principal` with its real author and project at creation. Worker and
@@ -225,9 +271,12 @@ action based on old context must still satisfy current actor/effect policy.
 ### Proposed contract and storage work
 
 - Add a private, migration-backed member answer authorization record with
-  exact answer-event binding and durable held/terminal disposition; cover
-  queued, resumed, removed/re-added and stale-revision cases. No public
-  decision envelope change is needed for the proposed internal binding.
+  exact answer-event binding and ordered start/hold/refusal dispositions;
+  cover queued work, revocation races, removed/re-added and stale-revision
+  cases, and restart after start without completion. Add owner resolution
+  records and card, thread, history and memory projections with tests
+  separating accepted from delivered. No public decision envelope change
+  is needed for the proposed internal binding.
 - Add token generation and a nonsecret rotation/recovery operation record
   with compare-and-swap; test lost responses, exact recovery, repeated
   recovery and stale requests after another successful rotation.
