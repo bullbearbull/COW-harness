@@ -94,6 +94,24 @@ export function recoverEphemeralReads(board: Board, log: EventLog, systemActorId
         // Let the board's dispatch recovery own known-unsent requests. It can
         // leave them reserved while paused or send them after readiness.
         if (isUnsentBoardRead(board, log, row, line.project)) return;
+        // Keep a known local Runner obligation open for the subsequent stop stage.
+        // A legacy pending reservation with no workspace evidence still uses the fallback.
+        const query = { projectId: line.project, sessionId, latest: 1 };
+        const owned = log.list({ ...query, types: ["session.read_runtime_owned"] })[0]?.line;
+        if (
+          owned?.thread === line.thread &&
+          owned.payload.issueId === row.issueId &&
+          owned.trust === "relay" &&
+          owned.actor.kind === "worker" &&
+          owned.actor.id === row.workerId &&
+          (owned.payload.workspaceEntryFenced === true ||
+            row.state !== "pending" ||
+            log.list({
+              ...query,
+              types: ["session.started", "session.preparing", "session.prepared"],
+            }).length > 0)
+        )
+          return;
         const meta = {
           projectId: line.project,
           threadId: line.thread,

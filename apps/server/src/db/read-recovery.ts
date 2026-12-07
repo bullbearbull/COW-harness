@@ -75,12 +75,12 @@ const select = `SELECT t.session_id AS sessionId, t.role_id AS roleId, t.generat
     AND json_extract(e.payload, '$.confirmedBy') IN ('runner_stop', 'workspace_not_entered')
     AND s.state NOT IN ('complete', 'canceled')
     AND EXISTS (SELECT 1 FROM event source WHERE source.id = e.caused_by AND source.seq < e.seq
-      AND source.project_id = t.project_id AND source.thread_id IS i.thread_id
+      AND source.project_id = e.project_id AND source.thread_id IS e.thread_id
       AND source.type = 'session.read_runtime_owned' AND source.actor_kind = 'worker'
       AND source.actor_id = s.worker_id AND source.trust = 'relay'
       AND json_extract(source.payload, '$.sessionId') = s.id
       AND json_extract(source.payload, '$.issueId') = s.issue_id)
-    FROM event e WHERE e.project_id = t.project_id AND e.thread_id IS i.thread_id
+    FROM event e WHERE e.project_id = t.project_id
       AND json_extract(e.payload, '$.sessionId') = s.id
       AND json_extract(e.payload, '$.issueId') = s.issue_id
       AND e.type IN ('session.read_runtime_lost', 'session.read_stop_pending', 'session.cleanup_failed',
