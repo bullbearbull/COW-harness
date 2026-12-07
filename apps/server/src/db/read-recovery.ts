@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { isClosedThread } from "@cow-harness/protocol";
 import type Database from "better-sqlite3";
 import type { Engine } from "../engine.js";
+import { ReadWorkerJournalResultRejected } from "../models/send-journal.js";
+import { roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
+import { roleBudgetStatus } from "../workers/budgets.js";
+import { workerToolNames } from "../workers/tools.js";
+import type { ResumeAttemptKey } from "./resume-store.js";
 
 export type RecoveredRead = {
   projectId: string;
@@ -23,6 +29,10 @@ type Ticket = TicketKey & {
   stopConfirmed: number;
   choice: Choice | null;
   chosenAt: number | null;
+  chosenBy: string | null;
+  reserved: number | null;
+  resultRejected: number | null;
+  outcome: "completed" | "not_sent" | "unknown" | null;
 };
 type Batch = { id: string; bootId: string; createdAt: number };
 
@@ -69,7 +79,12 @@ const select = `SELECT t.session_id AS sessionId, t.role_id AS roleId, t.generat
   t.expires_at AS expiresAt, t.boot_id AS bootId, s.issue_id AS issueId, i.thread_id AS threadId,
   o.generation = t.generation AND o.checkpoint = t.checkpoint AND o.boot_id = t.boot_id
     AND o.phase = 'awaiting_approval' AND o.expires_at = t.expires_at AS sameOwner,
-  t.choice, t.chosen_at AS chosenAt,
+  t.choice, t.chosen_at AS chosenAt, t.chosen_by AS chosenBy,
+  rs.origin_attempt AS reserved, rs.outcome,
+  (SELECT json_extract(a.result_json, '$.disposition') = 'recovery_result_rejected'
+    FROM resume_model_attempt a WHERE a.project_id = rs.project_id AND a.session_id = rs.session_id
+    AND a.generation = rs.origin_generation AND a.request_key = rs.request_key
+    AND a.attempt = rs.origin_attempt + 1) AS resultRejected,
   COALESCE((SELECT e.type = 'session.read_runtime_lost' AND e.actor_id = ?
     AND e.actor_kind = 'system' AND e.trust = 'relay'
     AND json_extract(e.payload, '$.confirmedBy') IN ('runner_stop', 'workspace_not_entered')
@@ -88,7 +103,9 @@ const select = `SELECT t.session_id AS sessionId, t.role_id AS roleId, t.generat
     ORDER BY e.seq DESC LIMIT 1), 0) AS stopConfirmed
   FROM read_recovery_ticket t JOIN read_worker_owner o USING (project_id, role_id, session_id)
   JOIN agent_session s ON s.id = t.session_id
-  JOIN issue i ON i.id = s.issue_id AND i.project_id = t.project_id`;
+  JOIN issue i ON i.id = s.issue_id AND i.project_id = t.project_id
+  LEFT JOIN read_recovery_send rs ON rs.project_id = t.project_id AND rs.session_id = t.session_id
+    AND rs.generation = t.generation AND rs.checkpoint = t.checkpoint`;
 
 function status(ticket: Ticket, now: number) {
   if (ticket.choice === "do_not_send") return "declined";
@@ -117,8 +134,23 @@ export function listReadRecovery(engine: Engine, project: string) {
     id,
     createdAt,
     tickets: (grouped.get(bootId) ?? []).map((ticket) => {
-      const { bootId: _boot, sameOwner: _owner, stopConfirmed, ...row } = ticket;
-      return { ...row, status: status(ticket, now), stopConfirmed: stopConfirmed === 1 };
+      const {
+        bootId: _boot,
+        sameOwner: _owner,
+        chosenBy: _by,
+        reserved: _reserved,
+        outcome: _outcome,
+        resultRejected: _rejected,
+        stopConfirmed,
+        ...row
+      } = ticket;
+      const recovery = recoveryView(engine, project, ticket);
+      return {
+        ...row,
+        status: status(ticket, now),
+        stopConfirmed: stopConfirmed === 1,
+        ...(recovery === undefined ? {} : { recovery }),
+      };
     }),
   }));
 }
@@ -130,12 +162,10 @@ export function chooseReadRecovery(
   input: TicketKey & { choice: Choice },
 ) {
   const db = engine.database.sqlite;
-  return db.transaction(() => {
+  const { fresh, receipt } = db.transaction(() => {
     const now = engine.clock.now();
     const key = args(project, input);
-    const row = db.prepare(`${select} WHERE ${keyWhere}`).get(engine.system.id, ...key) as
-      | Ticket
-      | undefined;
+    const row = getTicket(engine, project, input);
     if (!row) throw notFound("The read recovery ticket");
     if (
       !row.sameOwner ||
@@ -150,11 +180,234 @@ export function chooseReadRecovery(
         WHERE ${keyWhere} AND t.choice IS NULL`).run(input.choice, person, now, ...key);
     }
     return {
-      sessionId: row.sessionId,
-      generation: row.generation,
-      checkpoint: row.checkpoint,
-      choice: input.choice,
-      chosenAt: row.chosenAt ?? now,
+      fresh: row.choice === null && input.choice === "continue",
+      receipt: {
+        sessionId: row.sessionId,
+        generation: row.generation,
+        checkpoint: row.checkpoint,
+        choice: input.choice,
+        chosenAt: row.chosenAt ?? now,
+      },
     };
   })();
+  if (fresh && engine.connector.readReplayEnabled) void sendRecoveredRead(engine, project, input);
+  return receipt;
+}
+
+type Origin = ResumeAttemptKey & {
+  completed: number;
+  outcome: string | null;
+  result: string | null;
+};
+function getTicket(engine: Engine, project: string, key: TicketKey) {
+  return engine.database.sqlite
+    .prepare(`${select} WHERE ${keyWhere}`)
+    .get(engine.system.id, ...args(project, key)) as Ticket | undefined;
+}
+
+function preflight(engine: Engine, project: string, t: Ticket) {
+  const db = engine.database.sqlite;
+  const hold = (reason: string) => ({ kind: "hold" as const, reason });
+  if (!t.sameOwner || t.expiresAt <= engine.clock.now()) return hold("stale_ticket");
+  if (!t.stopConfirmed) return hold("stop_unconfirmed");
+  const row = engine.board.getSession(t.sessionId);
+  const thread = t.threadId === null ? undefined : engine.board.getThread(t.threadId);
+  const actor = row === undefined ? undefined : engine.board.getActor(row.workerId);
+  const spec = actor?.kind === "worker" && !actor.disabled ? roleSpec(actor) : undefined;
+  if (
+    !row ||
+    row.model === null ||
+    row.writes ||
+    row.branch !== null ||
+    row.roleId !== t.roleId ||
+    !spec ||
+    spec.id !== t.roleId ||
+    spec.writesBranch ||
+    engine.board.getProject(project)?.ownerId !== t.chosenBy ||
+    (t.threadId !== null &&
+      (!thread || thread.projectId !== project || isClosedThread(thread.status)))
+  )
+    return hold("scope_changed");
+  if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
+  if (
+    db
+      .prepare(`SELECT 1 FROM read_worker_receipt WHERE project_id = ? AND session_id = ?
+    AND role_id = ? AND outcome IN ('started','unknown') LIMIT 1`)
+      .get(project, t.sessionId, t.roleId)
+  )
+    return hold("tool_unknown");
+
+  const origins = db
+    .prepare(`SELECT b.project_id AS projectId, b.session_id AS sessionId,
+    b.generation, b.request_key AS requestKey, b.attempt, a.outcome, a.result_json AS result,
+    EXISTS (SELECT 1 FROM resume_model_attempt x WHERE x.project_id = b.project_id
+      AND x.session_id = b.session_id AND x.generation = b.generation AND x.request_key = b.request_key
+      AND x.outcome = 'completed') AS completed
+    FROM resume_model_boundary b JOIN resume_model_attempt a USING
+      (project_id, session_id, generation, request_key, attempt)
+    WHERE b.project_id = ? AND b.session_id = ? AND b.role_id = ? AND b.checkpoint = ?
+      AND b.owner_generation < ? AND b.attempt = (SELECT MAX(x.attempt) FROM resume_model_attempt x
+        WHERE x.project_id = b.project_id AND x.session_id = b.session_id
+        AND x.generation = b.generation AND x.request_key = b.request_key)
+    LIMIT 2`)
+    .all(project, t.sessionId, t.roleId, t.checkpoint, t.generation) as Origin[];
+  const [origin, extra] = origins;
+  if (!origin || extra) return hold("boundary_unverified");
+  if (origin.completed) return hold("already_completed");
+  if (
+    db
+      .prepare(`SELECT 1 FROM read_recovery_send WHERE project_id = ? AND session_id = ?
+    AND origin_generation = ? AND request_key = ?`)
+      .get(project, t.sessionId, origin.generation, origin.requestKey)
+  )
+    return hold("already_reserved");
+
+  const budget = roleBudgetStatus(
+    engine.database.db,
+    project,
+    spec,
+    engine.clock.now(),
+    (cycle) => {
+      const { count } = db
+        .prepare(`SELECT count(*) AS count FROM resume_model_attempt a
+      JOIN agent_session s ON s.id = a.session_id
+      LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
+      WHERE a.project_id = ? AND s.role_id = ? AND a.outcome = 'completed'
+      AND u.event_seq IS NULL AND (? IS NULL OR a.finished_at >= ?)`)
+        .get(project, t.roleId, cycle, cycle) as { count: number };
+      const disposition =
+        origin.result === null ? undefined : JSON.parse(origin.result)?.disposition;
+      const unsent =
+        origin.outcome === "failed" &&
+        (disposition === "not_sent_deadline_or_abort" || disposition === "not_sent_ownership_lost");
+      return count + Number(!unsent);
+    },
+  );
+  if (budget && (budget.status !== "ok" || budget.remaining === null || budget.remaining <= 0))
+    return hold("budget_unproven");
+  const replay = engine.connector.prepareReadReplay(origin, row.model, row.effort);
+  if (replay.kind !== "ready") return hold(`replay_${replay.kind}`);
+  const available = [
+    ...workerToolNames(spec, engine.board.listVerifiedRunnerCheckpoints(row.id).length > 0),
+  ];
+  if (
+    replay.input.tools?.some(
+      (tool) => tool.type !== "function" || !available.some((name) => name === tool.name),
+    )
+  )
+    return hold("tool_scope_changed");
+  return { kind: "ready" as const, replay, origin, row };
+}
+
+function recoveryView(engine: Engine, project: string, t: Ticket) {
+  if (t.choice !== "continue") return undefined;
+  if (t.outcome === "completed") return { state: "recovered" };
+  if (t.resultRejected) return { state: "held", reason: "result_rejected" };
+  if (t.outcome === "unknown" || (t.reserved && !t.sameOwner)) return { state: "unknown" };
+  if (t.outcome === "not_sent") return { state: "held", reason: "preflight_changed" };
+  if (t.reserved) return { state: "dispatching" };
+  if (!engine.connector.readReplayEnabled) return undefined;
+  try {
+    const check = preflight(engine, project, t);
+    return { state: "held", reason: check.kind === "hold" ? check.reason : "not_dispatched" };
+  } catch {
+    return { state: "held", reason: "storage_unconfirmed" };
+  }
+}
+
+async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey) {
+  const db = engine.database.sqlite;
+  const ticketKey = args(project, key);
+  const outcome = (state: "completed" | "unknown" | "not_sent") => {
+    if (
+      db
+        .prepare(`UPDATE read_recovery_send SET outcome = ? WHERE project_id = ?
+      AND session_id = ? AND generation = ? AND checkpoint = ? AND outcome IS NULL`)
+        .run(state, ...ticketKey).changes !== 1
+    )
+      throw new Error("recovery settlement conflict");
+  };
+  const claimed = db.transaction(() => {
+    const t = getTicket(engine, project, key);
+    if (t?.choice !== "continue" || t.reserved) return;
+    const check = preflight(engine, project, t);
+    if (check.kind === "hold") return;
+    const { origin, replay } = check;
+    const original = [origin.generation, origin.requestKey, origin.attempt] as const;
+    db.prepare("INSERT INTO read_recovery_send VALUES (?, ?, ?, ?, ?, ?, ?, NULL)").run(
+      ...ticketKey,
+      ...original,
+    );
+    const next = { ...origin, attempt: origin.attempt + 1 };
+    if (!replay.store.startAttempt(next, next.attempt, engine.clock.iso()))
+      throw new Error("recovery attempt conflict");
+    // The v27 reservation binds the original boundary to this sole next attempt.
+    return { ...check, next };
+  });
+  // A failed reservation never reaches the adapter.
+  const admitted = (() => {
+    try {
+      return claimed.immediate();
+    } catch {
+      return undefined;
+    }
+  })();
+  if (!admitted) return;
+  const { next, row, replay } = admitted;
+  type Outcome = "completed" | "unknown" | "failed";
+  const { store } = replay;
+  const at = () => engine.clock.iso();
+  const finish = (state: Outcome, usage: unknown, result: unknown, provider?: string) => {
+    if (!store.finishAttempt(next, next.attempt, state, usage, at(), result, provider))
+      throw new Error("recovery attempt conflict");
+  };
+  let sent = false;
+  try {
+    const t = getTicket(engine, project, key);
+    const signal = AbortSignal.any([engine.readRecoverySignal, AbortSignal.timeout(30_000)]);
+    if (!t?.sameOwner || !t.stopConfirmed || t.expiresAt <= engine.clock.now() || signal.aborted)
+      throw new Error("recovery blocked");
+    sent = true;
+    const result = await replay.send(signal);
+    engine.log.transaction(() => {
+      if (!getTicket(engine, project, key)?.sameOwner || signal.aborted)
+        throw new Error("recovery settlement fenced");
+      finish("completed", result.counters, result.result, result.provider);
+      engine.log.appendModelTurn(
+        {
+          projectId: project,
+          threadId: t.threadId,
+          actor: { kind: "worker", id: row.workerId },
+          trust: "relay",
+          payload: {
+            role: t.roleId,
+            refs: { sessionId: row.id, issueId: row.issueId },
+            step: t.checkpoint,
+            ...result.turn,
+          },
+        },
+        undefined,
+        false,
+        next,
+      );
+      outcome("completed");
+    });
+  } catch (error) {
+    if (!db.open) return;
+    try {
+      db.transaction(() => {
+        finish(sent ? "unknown" : "failed", null, {
+          disposition:
+            error instanceof ReadWorkerJournalResultRejected
+              ? "recovery_result_rejected"
+              : sent
+                ? "recovery_uncertain"
+                : "recovery_not_sent",
+        });
+        outcome(sent ? "unknown" : "not_sent");
+      }).immediate();
+    } catch {
+      // The durable reservation is never replayed, including after settlement failure.
+    }
+  }
 }

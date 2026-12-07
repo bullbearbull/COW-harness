@@ -7,6 +7,7 @@ import type {
   ReadRecoveryTicket,
 } from "../api/board";
 import { useBoardRead } from "../api/board-read";
+import { ApiError } from "../api/client";
 
 interface Props {
   api: BoardClient;
@@ -23,6 +24,11 @@ const labels: Record<ReadRecoveryTicket["status"], string> = {
   declined: "Declined",
 };
 
+const recoveryLabels = {
+  recovered: "Sent · Result recovered · Waiting to continue",
+  unknown: "On hold · Send result unknown",
+  dispatching: "Sending · Not yet confirmed",
+};
 const choiceLabels: Record<ReadRecoveryChoice, string> = {
   continue: "Continue",
   do_not_send: "Do not send",
@@ -56,7 +62,9 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   const read = useBoardRead(load, revision);
   const active = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [saveFailed, setSaveFailed] = useState<
+    "rejected" | { key: string; choice: ReadRecoveryChoice } | false
+  >(false);
   const [receipts, setReceipts] = useState<ReadonlyMap<string, ReadRecoveryReceipt>>(new Map());
   const [, updateTime] = useState(0);
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -79,9 +87,16 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
     return () => clearTimeout(timer);
   }, [nextExpiry]);
 
+  const unconfirmed =
+    typeof saveFailed === "object" &&
+    !read.data?.some((batch) =>
+      batch.tickets.some((t) => ticketKey(t) === saveFailed.key && t.choice === saveFailed.choice),
+    );
+
   async function choose(ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) {
     if (
       active.current !== null ||
+      unconfirmed ||
       read.loading ||
       read.error !== undefined ||
       ticket.status !== "awaiting_approval" ||
@@ -110,8 +125,16 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
         throw new Error("Unexpected read recovery receipt.");
       if (!controller.signal.aborted)
         setReceipts((previous) => new Map(previous).set(key, receipt));
-    } catch {
-      if (!controller.signal.aborted) setSaveFailed(true);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setSaveFailed(
+          error instanceof ApiError &&
+            error.status < 500 &&
+            error.status !== 408 &&
+            error.code !== "upstream"
+            ? "rejected"
+            : { key: ticketKey(ticket), choice },
+        );
     } finally {
       if (!controller.signal.aborted) {
         read.reload();
@@ -124,7 +147,17 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   if (!saveFailed && read.error === undefined && !read.data?.length) return null;
   return (
     <section aria-label="Read recovery notices">
-      {saveFailed && <p role="alert">Could not record the read recovery choice.</p>}
+      {saveFailed === "rejected" && (
+        <p role="alert">The server rejected the read recovery choice.</p>
+      )}
+      {unconfirmed && (
+        <p role="alert">Choice not confirmed. Refresh to check whether it was recorded.</p>
+      )}
+      {(unconfirmed || Boolean(read.data?.length)) && (
+        <button type="button" onClick={read.reload} disabled={read.loading}>
+          Refresh
+        </button>
+      )}
       {read.error !== undefined ? (
         <>
           <p role="alert">Could not load read recovery notices.</p>
@@ -138,7 +171,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
             key={batch.id}
             batch={batch}
             now={now}
-            busy={saving || read.loading}
+            busy={saving || read.loading || unconfirmed}
             receipts={receipts}
             onOpen={read.reload}
             onChoose={choose}
@@ -208,12 +241,20 @@ function RecoveryCard({
                         : ticket.expiresAt <= now
                           ? "expired"
                           : ticket.status;
+                const { recovery } = ticket;
                 const disabled = busy || choice !== null || status !== "awaiting_approval";
                 return (
                   <li key={key} aria-label={`Read session ${ticket.sessionId}`}>
                     <strong>Session: {ticket.sessionId}</strong>
                     <p>Role: {ticket.roleId}</p>
-                    <p>Status: {labels[status]}</p>
+                    <p>
+                      Status:{" "}
+                      {recovery?.state === "held"
+                        ? `On hold · ${recovery.reason}`
+                        : recovery
+                          ? recoveryLabels[recovery.state]
+                          : labels[status]}
+                    </p>
                     <p>
                       {ticket.stopConfirmed ? "Runner stop confirmed" : "Runner stop not confirmed"}
                     </p>

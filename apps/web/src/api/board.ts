@@ -159,6 +159,7 @@ export interface ReadRecoveryTicket extends ReadRecoveryKey {
   status: "awaiting_approval" | "expired" | "superseded" | "approved_waiting" | "declined";
   choice: ReadRecoveryChoice | null;
   chosenAt: number | null;
+  recovery?: { state: "held" | "dispatching" | "unknown" | "recovered"; reason?: string };
 }
 
 export interface ReadRecoveryBatch {

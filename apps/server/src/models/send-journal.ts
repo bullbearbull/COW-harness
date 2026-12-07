@@ -72,6 +72,77 @@ export function readJournalSettingsFingerprint(
     .digest("hex");
 }
 
+type Generate = Parameters<NonNullable<LanguageModelMiddleware["wrapGenerate"]>>[0]["doGenerate"];
+export function readJournalCompletion(
+  response: Awaited<ReturnType<Generate>>,
+  mask: CredentialMask,
+) {
+  const usage = validatedUsage(response.usage);
+  let resultRedacted = false;
+  try {
+    if (usage === undefined) throw refused();
+    const text = response.content
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("");
+    const redact = (value: string) => redactText(value, mask);
+    resultRedacted = redact(text) !== text;
+    if (resultRedacted) throw refused();
+    readWorkerResult(text, false, redact, (json) => {
+      resultRedacted = workerResultJsonNeedsRedaction(json, redact);
+      if (resultRedacted) throw refused();
+      return false;
+    });
+    let slot = 0;
+    const content = response.content.map((part) => {
+      const metadata =
+        Reflect.ownKeys(part.providerMetadata ?? {}).length === 0
+          ? {}
+          : { providerMetadata: part.providerMetadata };
+      if (part.type !== "reasoning" && part.type !== "tool-call" && "providerMetadata" in metadata)
+        throw refused();
+      if (part.type === "text") return { type: part.type, text: part.text };
+      if (part.type === "reasoning")
+        return {
+          type: part.type,
+          text: part.text,
+          ...metadata,
+        };
+      if (part.type !== "tool-call" || part.providerExecuted) throw refused();
+      // Check the source tokens too: JSON.parse would drop duplicate keys.
+      if (workerResultJsonNeedsRedaction(part.input, redact)) {
+        resultRedacted = true;
+        throw refused();
+      }
+      return {
+        type: part.type,
+        toolCallId: part.toolCallId,
+        toolName: part.toolName,
+        slot: slot++,
+        input: part.input.trim() === "" ? {} : JSON.parse(part.input),
+        ...metadata,
+      };
+    });
+    const id = response.response?.id;
+    const providerId =
+      id && /^[A-Za-z0-9._:-]{1,128}$/.test(id) && redact(id) === id && !mask.ranges(id).length
+        ? { providerId: id }
+        : {};
+    return {
+      usage,
+      content,
+      result: { content, finishReason: response.finishReason.unified, ...providerId },
+      counters: {
+        inputTokens: usage.inputTokens ?? null,
+        outputTokens: usage.outputTokens ?? null,
+        cacheReadTokens: usage.inputTokenDetails.cacheReadTokens ?? null,
+        cacheWriteTokens: usage.inputTokenDetails.cacheWriteTokens ?? null,
+      },
+    };
+  } catch {
+    throw new ReadWorkerJournalResultRejected(usage, resultRedacted);
+  }
+}
+
 export function readWorkerSendJournal(
   sqlite: Database.Database,
   clock: Clock,
@@ -207,73 +278,18 @@ export function readWorkerSendJournal(
         }
         throw refused();
       }
-      const usage = validatedUsage(response.usage);
-      let resultRedacted = false;
+      let completion: ReturnType<typeof readJournalCompletion> | undefined;
       try {
-        if (usage === undefined) throw refused();
-        const text = response.content
-          .flatMap((part) => (part.type === "text" ? [part.text] : []))
-          .join("");
-        const redact = (value: string) => redactText(value, mask);
-        resultRedacted = redact(text) !== text;
-        if (resultRedacted) throw refused();
-        readWorkerResult(text, false, redact, (json) => {
-          resultRedacted = workerResultJsonNeedsRedaction(json, redact);
-          if (resultRedacted) throw refused();
-          return false;
-        });
-        let slot = 0;
-        const content = response.content.map((part) => {
-          const metadata =
-            Reflect.ownKeys(part.providerMetadata ?? {}).length === 0
-              ? {}
-              : { providerMetadata: part.providerMetadata };
-          if (
-            part.type !== "reasoning" &&
-            part.type !== "tool-call" &&
-            "providerMetadata" in metadata
-          )
-            throw refused();
-          if (part.type === "text") return { type: part.type, text: part.text };
-          if (part.type === "reasoning")
-            return {
-              type: part.type,
-              text: part.text,
-              ...metadata,
-            };
-          if (part.type !== "tool-call" || part.providerExecuted) throw refused();
-          // Check the source tokens too: JSON.parse would drop duplicate keys.
-          if (workerResultJsonNeedsRedaction(part.input, redact)) {
-            resultRedacted = true;
-            throw refused();
-          }
-          return {
-            type: part.type,
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            slot: slot++,
-            input: part.input.trim() === "" ? {} : JSON.parse(part.input),
-            ...metadata,
-          };
-        });
-        const id = response.response?.id;
-        const providerId =
-          id && /^[A-Za-z0-9._:-]{1,128}$/.test(id) && redact(id) === id && !mask.ranges(id).length
-            ? { providerId: id }
-            : {};
+        completion = readJournalCompletion(response, mask);
+        const { content, result, counters } = completion;
         if (
           !store.finishAttempt(
             current.key,
             attempt,
             "completed",
-            {
-              inputTokens: usage.inputTokens ?? null,
-              outputTokens: usage.outputTokens ?? null,
-              cacheReadTokens: usage.inputTokenDetails.cacheReadTokens ?? null,
-              cacheWriteTokens: usage.inputTokenDetails.cacheWriteTokens ?? null,
-            },
+            counters,
             clock.iso(),
-            { content, finishReason: response.finishReason.unified, ...providerId },
+            result,
             model.provider,
           )
         )
@@ -300,13 +316,15 @@ export function readWorkerSendJournal(
             };
           };
         }
-      } catch {
+      } catch (error) {
         try {
           store.finishAttempt(current.key, attempt, "failed", null, clock.iso(), rejected);
         } catch {
           // If even the marker cannot commit, do not unblock the started attempt.
         }
-        throw new ReadWorkerJournalResultRejected(usage, resultRedacted);
+        throw error instanceof ReadWorkerJournalResultRejected
+          ? error
+          : new ReadWorkerJournalResultRejected(completion?.usage);
       }
       return response;
     },

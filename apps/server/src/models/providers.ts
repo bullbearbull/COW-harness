@@ -366,6 +366,7 @@ function modelEntry(
     model,
     ...(adapter.id === "anthropic"
       ? {
+          replayModel: model,
           journalModel: (middleware: LanguageModelMiddleware) =>
             wrapLanguageModel({ model, middleware }),
         }

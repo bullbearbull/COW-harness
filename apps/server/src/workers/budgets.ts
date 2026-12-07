@@ -50,7 +50,13 @@ function dollars(amount: Decimal): number {
   return Number(`${amount.units}e-${amount.places}`);
 }
 
-export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now: number) {
+export function roleBudgetStatus(
+  db: Db,
+  projectId: string,
+  spec: RoleSpec,
+  now: number,
+  extraUnknown?: (cycle: string | null) => number,
+) {
   const budget = spec.limits.budget;
   if (budget === undefined) return undefined;
   const base = {
@@ -108,7 +114,7 @@ export function roleBudgetStatus(db: Db, projectId: string, spec: RoleSpec, now:
   if (truncated) candidates.pop();
   let used = 0;
   let usdUsed: Decimal = { units: 0n, places: 0 };
-  let unknownCalls = 0;
+  let unknownCalls = extraUnknown?.(cycleStart) ?? 0;
   for (const row of candidates) {
     if (row.actorKind !== "worker" || row.role !== spec.id) continue;
     if (budget.unit === "usd") usdUsed = combine(usdUsed, decimal(row.known ?? 0));

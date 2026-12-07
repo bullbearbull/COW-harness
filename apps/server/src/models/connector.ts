@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { checkSecrets, redactSecrets } from "@cow-harness/policy";
 import type { Effort, RoleId } from "@cow-harness/protocol";
 import {
@@ -14,8 +15,13 @@ import {
 } from "ai";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import type { ResumeAttemptKey } from "../db/resume-store.js";
-import { type CredentialMask, maskExactCredentials, redactText } from "../redaction.js";
+import { type ResumeAttemptKey, ResumeStore } from "../db/resume-store.js";
+import {
+  type CredentialMask,
+  exactCredentialMask,
+  maskExactCredentials,
+  redactText,
+} from "../redaction.js";
 import { ADAPTERS, providerBaseURL } from "./adapters.js";
 import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
@@ -24,6 +30,8 @@ import {
   type BeginReadToolReceipt,
   ReadWorkerJournalResultRejected,
   ReadWorkerJournalUnsent,
+  readJournalCompletion,
+  readJournalSettingsFingerprint,
   readWorkerSendJournal,
 } from "./send-journal.js";
 import { type StoredTurnInput, turnInputSnapshot } from "./turn-input.js";
@@ -41,6 +49,7 @@ export interface ModelEntry {
   /** Private fingerprint of a verified non-secret routing configuration. */
   resumeRouteFingerprint?: string | null;
   /** Opt-in for adapters whose normalized options and continuation metadata are tested. */
+  replayModel?: Exclude<LanguageModel, string>;
   journalModel?: (middleware: LanguageModelMiddleware) => Exclude<LanguageModel, string>;
   adapter?: string;
   local?: boolean;
@@ -138,6 +147,25 @@ export interface ModelRun {
 
 const ERROR_TEXT_LIMIT = 500;
 
+function journalRoute(entry: ModelEntry, model: string, effort: Effort | null) {
+  return entry.resumeRouteFingerprint == null
+    ? entry.resumeRouteFingerprint
+    : createHash("sha256")
+        .update(
+          JSON.stringify([
+            entry.resumeRouteFingerprint,
+            model,
+            entry.model.specificationVersion,
+            entry.model.provider,
+            entry.model.modelId,
+            effort,
+          ]),
+        )
+        .digest("hex");
+}
+
+type JournalParams = Parameters<NonNullable<LanguageModelMiddleware["wrapGenerate"]>>[0]["params"];
+
 /**
  * The one place where COW calls a model (product direction, option C). Every
  * layer runs its calls through `run`, so each call leaves the same record:
@@ -148,6 +176,7 @@ export class ModelConnector {
   readonly #entries: ModelCatalog;
   readonly #clock: Clock;
   readonly #enabledPlans: ReadonlySet<PlanId>;
+  readonly readReplayEnabled: boolean;
 
   constructor(
     catalog: ModelCatalog,
@@ -156,6 +185,7 @@ export class ModelConnector {
     private readonly journalDb?: () => OpenedDatabase["sqlite"],
   ) {
     this.#entries = catalog;
+    this.readReplayEnabled = journalDb !== undefined;
     this.#clock = clock;
     this.#enabledPlans = new Set(enabledPlans);
   }
@@ -250,6 +280,62 @@ export class ModelConnector {
       }));
   }
 
+  prepareReadReplay(key: ResumeAttemptKey, name: string, assignedEffort: Effort | null) {
+    const entry = this.has(name) ? this.#entries[name] : undefined;
+    const model = entry?.replayModel;
+    if (!this.journalDb) return { kind: "disabled" } as const;
+    if (!entry || model?.specificationVersion !== "v4" || !this.isAvailable(name))
+      return { kind: "model" } as const;
+    const effort = entry.effort === true ? assignedEffort : null;
+    const route = journalRoute(entry, name, effort);
+    if (!route) return { kind: "settings" } as const;
+    const { version } = createRequire(import.meta.url)("ai/package.json") as { version: string };
+    const headers = { "user-agent": `ai/${version}` };
+    const mask = entry.maskCredential ?? exactCredentialMask("");
+    const store = new ResumeStore(this.journalDb(), mask);
+    const replay = store.verifyReplay(key, key.attempt, {
+      provider: model.provider,
+      model: model.modelId,
+      settingsFingerprint: readJournalSettingsFingerprint(route, headers),
+    });
+    if (replay.kind !== "verified") return replay;
+    // verifyReplay checks the canonical SDK input; the adapter adds transport credentials.
+    const normalized = replay.input as JournalParams & Record<"provider" | "model", string>;
+    const { provider, model: modelId, ...input } = normalized;
+    if (Object.hasOwn(input, "headers") || Object.hasOwn(input, "abortSignal"))
+      return { kind: "format" } as const;
+    return {
+      kind: "ready",
+      input,
+      store,
+      send: async (signal: AbortSignal) => {
+        const started = this.#clock.now();
+        signal.throwIfAborted();
+        // The snapshot is already normalized by the adapter preset. No SDK retry or tool loop.
+        const response = await model.doGenerate({ ...input, headers, abortSignal: signal });
+        signal.throwIfAborted();
+        const result = readJournalCompletion(response, mask);
+        return {
+          ...result,
+          provider,
+          turn: {
+            provider,
+            model: modelId,
+            modelName: name,
+            effort,
+            ...tokens(result.usage),
+            costUsd: costUsd(result.usage, entry.price),
+            durationMs: this.#clock.now() - started,
+            finishReason: result.result.finishReason,
+            toolCallIds: result.content.flatMap((part) =>
+              part.type === "tool-call" ? [maskExactCredentials(part.toolCallId, mask)] : [],
+            ),
+          },
+        };
+      },
+    } as const;
+  }
+
   async run(request: ModelRun): Promise<void> {
     request.assertWorkerOwner?.();
     const entry = this.has(request.model) ? this.#entries[request.model] : undefined;
@@ -306,20 +392,7 @@ export class ModelConnector {
               request.checkWorkerTime,
               request.observeWorkerPreflight,
               request.assertWorkerOwner,
-              entry.resumeRouteFingerprint == null
-                ? entry.resumeRouteFingerprint
-                : createHash("sha256")
-                    .update(
-                      JSON.stringify([
-                        entry.resumeRouteFingerprint,
-                        request.model,
-                        entry.model.specificationVersion,
-                        entry.model.provider,
-                        entry.model.modelId,
-                        effort,
-                      ]),
-                    )
-                    .digest("hex"),
+              journalRoute(entry, request.model, effort),
             )
           : undefined;
       takeTurnAttempt = journal?.takeTurnAttempt;

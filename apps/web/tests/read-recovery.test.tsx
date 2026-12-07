@@ -10,7 +10,8 @@ const token = "fixture-owner";
 const recoveryPath = "/api/projects/work%2Fproject/read-recovery";
 const privateError = "Untrusted backend error detail";
 const empty = () => Response.json({ batches: [] });
-const reject = (status: number) => Response.json({ error: { message: privateError } }, { status });
+const reject = (status: number) =>
+  Response.json({ error: { code: "conflict", message: privateError } }, { status });
 
 const ticket = (values: Partial<ReadRecoveryTicket> = {}): ReadRecoveryTicket => ({
   sessionId: "ses_first",
@@ -195,7 +196,7 @@ it.each([403, 409])(
       expect(disabled(row("ses_first").getByRole("button", { name: "Continue" }))).toBe(false),
     );
     fireEvent.click(row("ses_first").getByRole("button", { name: "Continue" }));
-    expect(await screen.findByText("Could not record the read recovery choice.")).toBeTruthy();
+    expect(await screen.findByText("The server rejected the read recovery choice.")).toBeTruthy();
     await waitFor(() => expect(f.get).toHaveBeenCalledTimes(3));
     expect(f.post).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(privateError)).toBeNull();
@@ -228,4 +229,30 @@ it("does not expose a prior connection's recovery card while the new owner read 
   expect(screen.queryByText("Session: ses_first")).toBeNull();
   expect(screen.queryByRole("button", { name: /Restart read recovery/ })).toBeNull();
   await act(async () => release(empty()));
+});
+
+it("distinguishes an unread response, then reconciles the exact choice without a second POST", async () => {
+  const f = server();
+  f.post.mockImplementation(() => new Response("not JSON", { status: 200 }));
+  openInbox(f.api);
+  await openCard();
+  const button = row("ses_first").getByRole("button", { name: "Continue" });
+  await waitFor(() => expect(disabled(button)).toBe(false));
+  fireEvent.click(button);
+  expect(await screen.findByText(/Choice not confirmed/)).toBeTruthy();
+  expect(screen.queryByText(/server rejected/)).toBeNull();
+  const batches = (await f.get().json()).batches;
+  batches[0].tickets[0] = ticket({
+    status: "approved_waiting",
+    choice: "continue",
+    chosenAt: Date.now(),
+    recovery: { state: "recovered" },
+  });
+  f.get.mockImplementation(() => Response.json({ batches }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(
+    await screen.findByText("Status: Sent · Result recovered · Waiting to continue"),
+  ).toBeTruthy();
+  expect(screen.queryByText(/Choice not confirmed/)).toBeNull();
+  expect(f.post).toHaveBeenCalledTimes(1);
 });
