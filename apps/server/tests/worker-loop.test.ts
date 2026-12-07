@@ -676,7 +676,12 @@ describe("BuiltinWorkers", () => {
     "shares one model-step budget across a tool loop and format correction ($state)",
     async ({ reply, state }) => {
       const { model, prompts } = scriptedModel([
-        { calls: [{ name: "read_file", input: { path: "sample.txt" } }] },
+        {
+          calls: [
+            { name: "read_file", input: { path: "sample.txt" } },
+            { name: "read_file", input: { path: "other.txt" } },
+          ],
+        },
         { text: "An invalid result." },
         { text: reply },
         { text: DONE },

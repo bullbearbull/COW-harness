@@ -23,7 +23,7 @@ interface RoleSpec {
   writesBranch: boolean;            // worker만 참(02의 P2)
   limits: {
     maxRunMinutes: number;          // 한 번 실행 한도
-    maxSteps: number;               // 한 턴에 부를 수 있는 도구 호출 수
+    maxSteps: number;               // 한 번 실행에서 모델이 답한 횟수(한 답에 여러 도구를 불러도 1회)
     maxConcurrent: number;          // 동시에 열 수 있는 세션 수
     maxDirectiveChars?: number;     // Worker가 읽는 지시·명세 길이 한도
     budget?: {                      // 비용 한도
@@ -163,6 +163,8 @@ Worker의 보고는 `external` 신뢰 수준이다. Orchestrator는 `branch`, `h
 ## 6. 감시와 한도
 
 먼저 현재 동작을 설명한다. 6.1절부터는 새 프로젝트 예산 기능의 설계이며 아직 동작하지 않는다.
+
+`maxSteps`는 한 번 실행에서 모델이 답한 횟수다. 한 답에서 여러 도구를 불러도 1회로 센다. 새 기본 역할의 한도는 쓰기 Worker 200회, Explore 100회다. 이미 저장된 역할 설정과 시간 한도(`maxRunMinutes`)는 바뀌지 않는다. Coordinator와 Orchestrator의 한 차례 한도는 기본 25회이며 `COW_AGENT_TURN_MAX_STEPS`로 설정한다([환경 변수](09-environment.md)). 이 설정은 Worker 역할에는 적용되지 않는다.
 
 | 상황 | 엔진이 하는 일 |
 | --- | --- |
