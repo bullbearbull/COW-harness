@@ -71,15 +71,19 @@ function settle<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
 
 async function setup({
   commandPath,
+  readToken,
   tracker = new ProcessTracker(),
 }: {
   commandPath?: string;
+  readToken?: string;
   tracker?: ProcessTracker;
 } = {}) {
   const { root } = await temp();
   const token = randomToken();
   const workspaces = new Workspaces({ root });
-  const server = createServer(createRunnerHandler({ workspaces, tracker, token, commandPath }));
+  const server = createServer(
+    createRunnerHandler({ workspaces, tracker, token, commandPath, readToken }),
+  );
   const baseUrl = await opened(server.listen(0, "127.0.0.1"));
   const client = new RunnerClient({ baseUrl, token });
   return { root, token, server, baseUrl, client, workspaces, tracker };
@@ -2080,6 +2084,51 @@ it.runIf(process.platform === "linux")(
   },
 );
 
+it("verifies only an existing null-generation seal with full auth and stopped processes", async () => {
+  const readToken = randomToken();
+  const f = await setup({ readToken });
+  const read = new RunnerClient({ baseUrl: f.baseUrl, token: readToken });
+  const scope = { issueId, sessionId };
+  const termination = vi.spyOn(f.tracker, "terminationResult").mockResolvedValue({ state: "gone" });
+  const sealing = vi.spyOn(f.workspaces, "sealPreparation");
+  const stateDir = path.join(f.root, ".runner-generations");
+  const sealFile = path.join(stateDir, `${issueId}.${sessionId}.sealed.json`);
+  await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "unknown" });
+  await expect(read.verifyPreparationSeal(scope)).rejects.toMatchObject({
+    error: { code: "forbidden" },
+  });
+  await expect(readFile(sealFile)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(termination).not.toHaveBeenCalled();
+  expect(sealing).not.toHaveBeenCalled();
+  await expect(f.client.sealInterruptedPreparation(scope)).resolves.toEqual({ state: "sealed" });
+  const sealed = await readFile(sealFile);
+  termination.mockClear();
+  termination.mockResolvedValueOnce({ state: "live" });
+  await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "unknown" });
+  await expect(
+    f.client.verifyPreparationSeal({ issueId, sessionId: "ses_other" }),
+  ).resolves.toEqual({ state: "unknown" });
+  const dirs = await readdir(stateDir);
+  for (let n = 0; n < 2; n++) {
+    await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "sealed" });
+  }
+  expect(termination).toHaveBeenCalledTimes(3);
+  expect(termination).toHaveBeenLastCalledWith(
+    sessionId,
+    f.workspaces.worktreePath(issueId),
+    undefined,
+    false,
+  );
+  expect(sealing).toHaveBeenCalledOnce();
+  expect(await readFile(sealFile)).toEqual(sealed);
+  expect(await readdir(stateDir)).toEqual(dirs);
+  const { path: repo } = await f.client.ensureRepo(issueId, "sha1");
+  const start = await seedRepo(f.root, repo);
+  await f.client.prepare({ issueId, sessionId: "ses_other", start, branch });
+  await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "unknown" });
+  expect(termination).toHaveBeenCalledTimes(3);
+});
+
 it("retains completed preparations and seals only the exact pending generation", async () => {
   const f = await setup();
   const complete = await prepare(f);
@@ -2110,6 +2159,10 @@ it("retains completed preparations and seals only the exact pending generation",
   ).rejects.toMatchObject({
     error: { code: "conflict" },
   });
+  // Crash boundary: the old writer durably sealed intake but the marker survived.
+  await f.workspaces.sealPreparation(issueId, sessionId, complete.generation);
+  await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "unknown" });
+  expect(await readFile(marker, "utf8")).toContain(complete.generation);
   termination.mockResolvedValue({ state: "unknown" });
   await expect(f.client.sealInterruptedPreparation(scope)).rejects.toMatchObject({
     error: { code: "conflict" },
@@ -2134,6 +2187,24 @@ it("retains completed preparations and seals only the exact pending generation",
   await expect(f.client.inspectInterruptedPreparation({ issueId, sessionId })).resolves.toEqual({
     state: "absent",
   });
+  termination.mockClear();
+  await expect(f.client.verifyPreparationSeal(scope)).resolves.toEqual({ state: "sealed" });
+  await expect(f.client.verifyPreparationSeal({ issueId, sessionId })).resolves.toEqual({
+    state: "sealed",
+  });
+  await expect(
+    f.client.verifyPreparationSeal({
+      ...scope,
+      generation: "00000000-0000-4000-8000-000000000000",
+    }),
+  ).resolves.toEqual({ state: "unknown" });
+  expect(termination).toHaveBeenCalledTimes(2);
+  expect(termination).toHaveBeenLastCalledWith(
+    sessionId,
+    f.workspaces.worktreePath(issueId),
+    complete.generation,
+    false,
+  );
 });
 
 it("does not create a workspace for a prepare upload already in flight when recovery seals it", async () => {

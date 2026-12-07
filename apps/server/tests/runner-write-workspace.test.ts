@@ -509,6 +509,9 @@ function adapterFixture(overrideClient?: RunnerClient) {
     inspectInterruptedPreparation: vi.fn<RunnerClient["inspectInterruptedPreparation"]>(
       async () => ({ state: "complete" }),
     ),
+    verifyPreparationSeal: vi.fn<RunnerClient["verifyPreparationSeal"]>(async () => ({
+      state: "unknown",
+    })),
     sealInterruptedPreparation: vi.fn<RunnerClient["sealInterruptedPreparation"]>(async () => ({
       state: "sealed",
     })),
@@ -987,6 +990,42 @@ it("requires positive generation evidence to reconcile a legacy unbound preparat
     generation,
   });
 });
+
+it.each(["existing generation", "existing null", "unsupported Runner", "bare absence"] as const)(
+  "uses only saved seal evidence for absent legacy preparation (%s)",
+  async (kind) => {
+    const f = adapterFixture();
+    const generation = (await f.client.status()).generation;
+    f.client.inspectInterruptedPreparation.mockResolvedValue({ state: "absent" });
+    const found = kind === "existing generation" || kind === "existing null";
+    if (kind === "unsupported Runner") {
+      f.client.verifyPreparationSeal.mockRejectedValue(
+        new RunnerError("not_found", "Unknown route."),
+      );
+    } else {
+      f.client.verifyPreparationSeal.mockResolvedValue({ state: found ? "sealed" : "unknown" });
+    }
+    const recordGeneration = vi.fn();
+    const scope = kind === "existing generation" ? { generation } : {};
+    for (let n = 0; n < 2; n++) {
+      await expect(
+        f.adapter.recoverInterruptedPreparation(f.session.id, {
+          recordGeneration,
+          requirePositiveEvidence: true,
+          ...scope,
+        }),
+      ).resolves.toBe(found);
+    }
+    expect(f.client.verifyPreparationSeal).toHaveBeenCalledTimes(2);
+    expect(f.client.verifyPreparationSeal).toHaveBeenLastCalledWith({
+      issueId: f.issue.id,
+      sessionId: f.session.id,
+      ...scope,
+    });
+    expect(f.client.sealInterruptedPreparation).not.toHaveBeenCalled();
+    expect(recordGeneration).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["complete", "unknown"] as const)(
   "does not seal when the authenticated recovery probe is %s",

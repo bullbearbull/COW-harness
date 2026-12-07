@@ -1017,6 +1017,7 @@ export class ProcessTracker {
     session: string,
     worktree: string,
     generation: string | undefined,
+    reconcileFailedStarts = true,
   ): Promise<TerminationResult> {
     try {
       await this.ready;
@@ -1024,7 +1025,7 @@ export class ProcessTracker {
       const owner = this.workspaceOwners.get(session);
       if (process.platform !== "linux" || (owner !== undefined && owner !== workspace))
         return { state: "unknown" };
-      if (await this.releaseAbsentStarts(workspace, session))
+      if (reconcileFailedStarts && (await this.releaseAbsentStarts(workspace, session)))
         return { state: "unknown", reason: "absence_unverified" };
       if (
         [...(this.failedStarts.get(workspace) ?? [])].some((failed) => failed.session === session)

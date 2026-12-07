@@ -6,6 +6,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
 import { RunnerClient } from "../../runner/src/client.js";
+import {
+  INSPECT_INTERRUPTED_PREPARATION,
+  VERIFY_PREPARATION_SEAL,
+} from "../../runner/src/generation.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
@@ -419,6 +423,105 @@ it.each(["ordinary", "same Runner recovery", "different Runner recovery"] as con
     expect(result.status).toBe(mode === "different Runner recovery" ? 1 : 0);
     if (mode === "different Runner recovery")
       expect(result.stderr).toContain("write preparation is unresolved");
+  },
+);
+
+it.each([false, true])(
+  "records one scoped legacy discard from an existing seal and passes rollback (selected: %s)",
+  async (selected) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-legacy-seal-finalize-"));
+    scratch.push(dir);
+    const dbPath = path.join(dir, "fixture.sqlite");
+    const f = await fixture(undefined, undefined, dbPath);
+    const { board, log, database } = f.engine;
+    const row = board.getSession(f.session);
+    if (row === undefined) throw new Error("Fixture session missing.");
+    const generation = "10000000-0000-4000-8000-000000000000";
+    const scope = { sessionId: f.session, issueId: f.issueId };
+    const fullToken = "synthetic original Runner credential";
+    const paths: string[] = [];
+    const client = new RunnerClient({
+      baseUrl: "http://127.0.0.1:11234",
+      token: fullToken,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const route = new URL(request.url).pathname;
+        paths.push(route);
+        expect(request.headers.get("authorization")).toBe(`Bearer ${fullToken}`);
+        if (route === INSPECT_INTERRUPTED_PREPARATION) {
+          expect(await request.json()).toEqual(scope);
+          return Response.json({ state: "absent" });
+        }
+        expect(route).toBe(VERIFY_PREPARATION_SEAL);
+        expect(await request.json()).toEqual(selected ? { ...scope, generation } : scope);
+        return Response.json({ state: "sealed" });
+      },
+    });
+    const workspace = new RunnerWriteWorkspace({
+      board,
+      client,
+      repo: f.repo,
+      read: unconnectedWorkspace,
+      git: {
+        checkoutSeed: vi.fn(),
+        retained: f.git.retained.bind(f.git),
+        seed: f.git.seed.bind(f.git),
+      },
+      source: () => ({ source: path.join(dir, "unused-source") }),
+      admit: () => true,
+      preparationOwner: () => "fixture-runner-owner",
+    });
+    const finalizer = new WorkerFinalizer({
+      board,
+      log,
+      repo: f.repo,
+      workspace,
+      git: f.git,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+    });
+    const meta = { projectId: f.projectId, threadId: f.call.threadId, trust: "relay" as const };
+    log.append({
+      ...meta,
+      actor: { kind: "worker", id: row.workerId },
+      type: "session.preparing",
+      payload: scope,
+    });
+    if (selected)
+      log.append({
+        ...meta,
+        actor: { kind: "system", id: f.engine.system.id },
+        type: "session.prepare_retirement_selected",
+        payload: { ...scope, generation },
+      });
+    board.beginFinish(f.session, "error", [], true);
+    const query = {
+      projectId: f.projectId,
+      sessionId: f.session,
+      types: ["session.prepare_discarded"],
+    };
+    expect(log.list(query)).toEqual([]);
+    await finalizer.recover();
+    await finalizer.recover();
+    expect(paths).toEqual([INSPECT_INTERRUPTED_PREPARATION, VERIFY_PREPARATION_SEAL]);
+    expect(board.getSession(f.session)).toMatchObject({
+      finalizedAt: expect.any(String),
+      state: "error",
+    });
+    const discards = log.list(query);
+    expect(discards).toHaveLength(1);
+    expect(discards[0]?.line.payload).toEqual({ ...scope, outcome: "error", recovered: true });
+    const copy = path.join(dir, "stopped.sqlite");
+    await database.sqlite.backup(copy);
+    const script = new URL("../../../scripts/check-server-redaction-rollback.mjs", import.meta.url);
+    const check = spawnSync(process.execPath, [decodeURIComponent(script.pathname), copy], {
+      encoding: "utf8",
+    });
+    expect(check.status).toBe(0);
+    expect(check.stdout).toContain("No unresolved Worker write preparations");
+    expect(JSON.stringify(discards) + check.stdout + check.stderr).not.toMatch(
+      /fixture-runner-owner|synthetic original Runner credential|stopped\.sqlite/,
+    );
   },
 );
 
