@@ -40,7 +40,7 @@ import {
   type WorkerWorkspace,
   type WorkspacePrepare,
 } from "../src/workers/workspace.js";
-import { counterRandom, scriptedModel, testRole } from "./helpers.js";
+import { counterRandom, FakeWorkers, scriptedModel, testRole } from "./helpers.js";
 
 const DONE = JSON.stringify({ status: "done", summary: "Checked the project." });
 const WRITER_BRANCH = "cow/sample";
@@ -106,6 +106,7 @@ interface FixtureOptions {
   journalReadWorkers?: boolean;
   unsupportedJournalAdapter?: boolean;
   providerEntry?: ModelEntry;
+  readyDispatch?: boolean;
 }
 
 const engines: Engine[] = [];
@@ -137,7 +138,7 @@ function fixture(model: Model, options: FixtureOptions = {}) {
     },
     defaults: { coordinator: "quiet", orchestrator: "quiet" },
     ...(options.journalReadWorkers ? { journalReadWorkers: true } : {}),
-    workers: unconnectedWorkers,
+    workers: options.readyDispatch ? new FakeWorkers() : unconnectedWorkers,
     repo: unconnectedRepo,
     clock,
     random: counterRandom(),
@@ -4439,17 +4440,34 @@ describe("read Worker send journal", () => {
     },
   );
 
-  it.each(["anthropic", "minimax-anthropic"] as const)(
-    "journals redacted reasoning and direct caller through the real %s adapter and mock transport",
-    async (adapter) => {
+  it.each([
+    ["anthropic", false],
+    ["minimax-anthropic", false],
+    ["minimax-anthropic", true],
+  ] as const)(
+    "journals redacted reasoning and direct caller through real %s (recovery=%s)",
+    async (adapter, recover) => {
       const minimax = adapter === "minimax-anthropic";
       const modelId = minimax ? "MiniMax-M4" : "claude-sonnet-4-6";
       const credential = "synthetic model credential";
       const blob = Buffer.from("Synthetic opaque reasoning data").toString("base64");
       const wire: Record<string, unknown>[] = [];
+      const bodies: string[] = [];
+      const userAgents: (string | null)[] = [];
+      let release = () => {};
+      const interrupted = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       const fakeFetch: typeof fetch = async (input, init) => {
         const request = new Request(input, init);
-        wire.push((await request.json()) as Record<string, unknown>);
+        const body = await request.text();
+        bodies.push(body);
+        userAgents.push(request.headers.get("user-agent"));
+        wire.push(JSON.parse(body) as Record<string, unknown>);
+        if (recover && wire.length === 2) {
+          await interrupted;
+          throw new Error("Synthetic connection cut after entering transport.");
+        }
         return Response.json({
           id: "msg_journal",
           type: "message",
@@ -4482,10 +4500,77 @@ describe("read Worker send journal", () => {
       const providerEntry = entries.candidate;
       expect(providerEntry?.journalModel).toBeTypeOf("function");
       expect(providerEntry?.resumeRouteFingerprint).toMatch(/^[a-f0-9]{64}$/);
-      const f = fixture(new MockLanguageModelV4(), { ...reader, providerEntry });
+      const f = fixture(new MockLanguageModelV4(), {
+        ...reader,
+        providerEntry,
+        readyDispatch: recover,
+      });
       await f.start();
-      await f.until("complete");
-      expect(wire).toHaveLength(2);
+      if (recover) {
+        try {
+          await vi.waitFor(() => expect(wire).toHaveLength(2));
+          const db = f.engine.database.sqlite;
+          new ReadOwnership(db, "restart-fixture", () => f.clock.now()).recover();
+          const stop = recoverLostReadRuntimes(
+            f.engine.board,
+            f.engine.log,
+            f.engine.system.id,
+            vi.fn(async () => {}),
+          );
+          try {
+            await stop.firstPass;
+          } finally {
+            stop.close();
+          }
+          release();
+          await f.engine.recoverBoardDispatches();
+          expect(f.engine.workerDispatchState).toBe("ready");
+          const app = createApi(f.engine, { tokens: [{ token: "fixture", personId: f.owner.id }] });
+          const path = `/api/projects/${f.project.id}/read-recovery`;
+          const headers = { Authorization: "Bearer fixture", "Content-Type": "application/json" };
+          const { batches } = await (await app.request(path, { headers })).json();
+          const t = batches[0].tickets[0];
+          expect(t).toMatchObject({
+            sessionId: f.row.id,
+            generation: 2,
+            checkpoint: 2,
+            stopConfirmed: true,
+          });
+          const decision = await app.request(`${path}/choice`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              sessionId: t.sessionId,
+              generation: t.generation,
+              checkpoint: t.checkpoint,
+              choice: "continue",
+            }),
+          });
+          expect(decision.status).toBe(200);
+          await vi.waitFor(() =>
+            expect(db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+              outcome: "completed",
+            }),
+          );
+          expect(wire).toHaveLength(3);
+          // Stored JSON canonicalizes object key order. Compare provider-visible fields and array order.
+          expect(wire[2]).toEqual(wire[1]);
+          expect(userAgents[2]).toBe(userAgents[1]);
+          expect(wire[2]).toMatchObject({
+            thinking: { type: "adaptive" },
+            output_config: { effort: "high" },
+          });
+          expect(bodies[2]).toContain('"type":"tool_result"');
+          expect(bodies[2]).toContain(blob);
+          expect(f.workspace.calls).toHaveLength(1);
+          expect(f.workspace.prepared).toHaveLength(1);
+        } finally {
+          release();
+        }
+      } else {
+        await f.until("complete");
+        expect(wire).toHaveLength(2);
+      }
       const saved = f.engine.database.sqlite
         .prepare("SELECT input_json FROM resume_request_snapshot ORDER BY rowid")
         .all() as { input_json: string }[];
@@ -4513,7 +4598,7 @@ describe("read Worker send journal", () => {
         ).toEqual({ kind: "verified", input });
       }
       const providerOptions = { anthropic: { effort: "high", thinking: { type: "adaptive" } } };
-      for (const [index, request] of wire.entries()) {
+      for (const [index, request] of wire.slice(0, 2).entries()) {
         const snapshot = JSON.parse(saved[index]?.input_json ?? "null");
         if (minimax) {
           expect(request).toMatchObject({

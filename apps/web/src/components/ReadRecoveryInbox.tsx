@@ -62,9 +62,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   const read = useBoardRead(load, revision);
   const active = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveFailed, setSaveFailed] = useState<
-    "rejected" | { key: string; choice: ReadRecoveryChoice } | false
-  >(false);
+  const [saveFailed, setSaveFailed] = useState<"rejected" | { key: string } | false>(false);
   const [receipts, setReceipts] = useState<ReadonlyMap<string, ReadRecoveryReceipt>>(new Map());
   const [, updateTime] = useState(0);
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -89,9 +87,16 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
 
   const unconfirmed =
     typeof saveFailed === "object" &&
-    !read.data?.some((batch) =>
-      batch.tickets.some((t) => ticketKey(t) === saveFailed.key && t.choice === saveFailed.choice),
-    );
+    (read.data === undefined ||
+      read.data.some((batch) =>
+        batch.tickets.some(
+          (t) =>
+            ticketKey(t) === saveFailed.key &&
+            t.status === "awaiting_approval" &&
+            t.choice === null &&
+            t.expiresAt > now,
+        ),
+      ));
 
   async function choose(ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) {
     if (
@@ -133,7 +138,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
             error.status !== 408 &&
             error.code !== "upstream"
             ? "rejected"
-            : { key: ticketKey(ticket), choice },
+            : { key: ticketKey(ticket) },
         );
     } finally {
       if (!controller.signal.aborted) {

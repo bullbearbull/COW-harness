@@ -256,3 +256,33 @@ it("distinguishes an unread response, then reconciles the exact choice without a
   expect(screen.queryByText(/Choice not confirmed/)).toBeNull();
   expect(f.post).toHaveBeenCalledTimes(1);
 });
+
+it.each(["expired", "declined", "superseded"] as const)(
+  "unlocks other sessions after an uncertain choice refresh resolves as %s",
+  async (status) => {
+    const second = ticket({ sessionId: "ses_second" });
+    const f = server([ticket(), second]);
+    f.post.mockImplementationOnce(() => new Response("not JSON", { status: 200 }));
+    openInbox(f.api);
+    await openCard();
+    const firstButton = row("ses_first").getByRole("button", { name: "Continue" });
+    const secondButton = row("ses_second").getByRole("button", { name: "Continue" });
+    await waitFor(() => expect(disabled(firstButton)).toBe(false));
+    fireEvent.click(firstButton);
+    expect(await screen.findByText(/Choice not confirmed/)).toBeTruthy();
+    expect(disabled(secondButton)).toBe(true);
+    const { batches } = await f.get().json();
+    batches[0].tickets[0] = ticket({
+      status,
+      ...(status === "expired" ? { expiresAt: Date.now() - 1 } : {}),
+      ...(status === "declined" ? { choice: "do_not_send", chosenAt: Date.now() } : {}),
+    });
+    f.get.mockImplementation(() => Response.json({ batches }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(disabled(secondButton)).toBe(false));
+    expect(screen.queryByText(/Choice not confirmed/)).toBeNull();
+    fireEvent.click(secondButton);
+    await waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    expect(f.posted[1]).toMatchObject({ sessionId: second.sessionId, choice: "continue" });
+  },
+);

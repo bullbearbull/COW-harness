@@ -903,6 +903,108 @@ describe("COW-263 approved read recovery", () => {
     expect(f.model.doGenerateCalls).toHaveLength(1);
   });
 
+  it.each(["pending", "unknown", "not_sent", "previous_cycle", "completed"] as const)(
+    "shares the role budget with another recovery ticket (%s)",
+    async (state) => {
+      const f = fixture({ replay: true, budget: roleBudget });
+      const first = replaySeed(f, "unsent");
+      const second = replaySeed(f, "unsent");
+      if (state === "previous_cycle") {
+        f.clock.advance(86_400_000 - (f.clock.now() % 86_400_000) - 1_000);
+      }
+      await stopBeforeReplay(f);
+      let release = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const invoke = vi.spyOn(f.model, "doGenerate");
+      if (state === "not_sent") {
+        f.db.exec(`CREATE TEMP TRIGGER change_first_owner AFTER INSERT ON read_recovery_send
+          WHEN NEW.session_id = '${first.key.sessionId}' BEGIN
+            UPDATE read_worker_owner SET generation=generation+1 WHERE session_id=NEW.session_id;
+          END;`);
+      } else if (state !== "completed") {
+        invoke.mockImplementationOnce(async () => {
+          await pending;
+          throw new Error("Synthetic unknown.");
+        });
+      }
+      try {
+        expect((await f.choose(first.session.key, "continue")).status).toBe(200);
+        const outcome = () =>
+          f.db
+            .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+            .get(first.key.sessionId);
+        if (state === "unknown") release();
+        if (state === "previous_cycle") f.clock.advance(2_000);
+        const settled = state === "pending" || state === "previous_cycle" ? null : state;
+        await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
+        const calls = invoke.mock.calls.length;
+        expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+        if (state === "unknown" || state === "pending") {
+          expect(await (await f.get()).json()).toMatchObject({
+            batches: [
+              {
+                tickets: expect.arrayContaining([
+                  expect.objectContaining({
+                    sessionId: second.key.sessionId,
+                    recovery: { state: "held", reason: "budget_unproven" },
+                  }),
+                ]),
+              },
+            ],
+          });
+          expect(invoke).toHaveBeenCalledTimes(calls);
+        } else {
+          await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(calls + 1));
+          await vi.waitFor(() =>
+            expect(
+              f.db
+                .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+                .get(second.key.sessionId),
+            ).toEqual({ outcome: "completed" }),
+          );
+        }
+      } finally {
+        release();
+      }
+    },
+  );
+
+  it("shows only active reservations as sending when neither settlement write worked", async () => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = f.model.doGenerate.bind(f.model);
+    const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async (params) => {
+      await pending;
+      return original(params);
+    });
+    f.db.exec(`CREATE TEMP TRIGGER reject_settlement BEFORE UPDATE ON read_recovery_send
+      BEGIN SELECT RAISE(ABORT, 'fixture settlement error'); END;`);
+    try {
+      await f.choose(j.session.key, "continue");
+      const expectState = async (state: string) =>
+        expect(await (await f.get()).json()).toMatchObject({
+          batches: [{ tickets: [{ recovery: { state } }] }],
+        });
+      await expectState("dispatching");
+      release();
+      await vi.waitFor(() => expectState("unknown"));
+      expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: null,
+      });
+      await f.choose(j.session.key, "continue");
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+  });
+
   it("recovers neither a reserved-only ticket nor an in-flight ticket by sending again", async () => {
     for (const entered of [false, true]) {
       const f = fixture({ replay: true });
@@ -1018,6 +1120,9 @@ it("fences a change of ownership after the reservation and before adapter entry"
     outcome: "not_sent",
   });
   expect(j.store.readAttempt(j.key, 2)).toMatchObject({ outcome: "failed", usage: null });
+  expect(await (await f.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ recovery: { state: "held", reason: "preflight_changed" } }] }],
+  });
   await f.noDispatch();
 });
 

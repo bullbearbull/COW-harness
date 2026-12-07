@@ -68,6 +68,7 @@ export function recordReadRecovery(
 }
 
 const keyWhere = "t.project_id = ? AND t.session_id = ? AND t.generation = ? AND t.checkpoint = ?";
+const activeSends = new WeakMap<Engine, Set<string>>();
 const args = (project: string, key: TicketKey) => [
   project,
   key.sessionId,
@@ -275,12 +276,22 @@ function preflight(engine: Engine, project: string, t: Ticket) {
       WHERE a.project_id = ? AND s.role_id = ? AND a.outcome = 'completed'
       AND u.event_seq IS NULL AND (? IS NULL OR a.finished_at >= ?)`)
         .get(project, t.roleId, cycle, cycle) as { count: number };
+      const unsettled = db
+        .prepare(`SELECT count(*) AS count FROM read_recovery_send rs
+      JOIN read_recovery_ticket t USING (project_id, session_id, generation, checkpoint)
+      LEFT JOIN resume_model_attempt a ON a.project_id = rs.project_id
+        AND a.session_id = rs.session_id AND a.generation = rs.origin_generation
+        AND a.request_key = rs.request_key AND a.attempt = rs.origin_attempt + 1
+      WHERE rs.project_id = ? AND t.role_id = ?
+        AND (rs.outcome IS NULL OR rs.outcome = 'unknown')
+        AND (? IS NULL OR a.started_at IS NULL OR a.started_at >= ?)`)
+        .get(project, t.roleId, cycle, cycle) as { count: number };
       const disposition =
         origin.result === null ? undefined : JSON.parse(origin.result)?.disposition;
       const unsent =
         origin.outcome === "failed" &&
         (disposition === "not_sent_deadline_or_abort" || disposition === "not_sent_ownership_lost");
-      return count + Number(!unsent);
+      return count + unsettled.count + Number(!unsent);
     },
   );
   if (budget && (budget.status !== "ok" || budget.remaining === null || budget.remaining <= 0))
@@ -303,9 +314,15 @@ function recoveryView(engine: Engine, project: string, t: Ticket) {
   if (t.choice !== "continue") return undefined;
   if (t.outcome === "completed") return { state: "recovered" };
   if (t.resultRejected) return { state: "held", reason: "result_rejected" };
-  if (t.outcome === "unknown" || (t.reserved && !t.sameOwner)) return { state: "unknown" };
   if (t.outcome === "not_sent") return { state: "held", reason: "preflight_changed" };
-  if (t.reserved) return { state: "dispatching" };
+  if (t.outcome === "unknown") return { state: "unknown" };
+  if (t.reserved)
+    return {
+      state:
+        t.sameOwner && activeSends.get(engine)?.has(JSON.stringify(args(project, t)))
+          ? "dispatching"
+          : "unknown",
+    };
   if (!engine.connector.readReplayEnabled) return undefined;
   try {
     const check = preflight(engine, project, t);
@@ -353,6 +370,10 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
     }
   })();
   if (!admitted) return;
+  const active = activeSends.get(engine) ?? new Set<string>();
+  activeSends.set(engine, active);
+  const activeKey = JSON.stringify(ticketKey);
+  active.add(activeKey);
   const { next, row, replay } = admitted;
   type Outcome = "completed" | "unknown" | "failed";
   const { store } = replay;
@@ -409,5 +430,7 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
     } catch {
       // The durable reservation is never replayed, including after settlement failure.
     }
+  } finally {
+    active.delete(activeKey);
   }
 }
