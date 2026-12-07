@@ -31,6 +31,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 async function newIssue(s: Setup, call: Call, title = "Export button"): Promise<string> {
   return (await ok(s, call, "issue_save", { title })).id as string;
 }
@@ -874,6 +882,96 @@ describe("decision cards", () => {
         } else {
           expect(board.getIssue(issue.id)?.statusId).toBe(completed.id);
           expect(blocked).toHaveLength(0);
+        }
+      } finally {
+        await s.engine.close();
+      }
+    },
+  );
+
+  it.each(["repository", "base branch", "unchanged"] as const)(
+    "revalidates the project PR link scope after a pending host read (%s)",
+    async (change) => {
+      const s = setup();
+      const reached = deferred<void>();
+      const response = deferred<ReturnType<typeof fakePullStatus>>();
+      try {
+        const { call } = await openThread(s);
+        const board = s.engine.board;
+        const branch = "coder/paired-fixture";
+        const issue = await pairPrIssue(s, call, branch);
+        const team = issue.teamId ?? undefined;
+        const review = board.statusOfType(s.projectId, "review", team);
+        const completed = board.statusOfType(s.projectId, "completed", team);
+        if (!review || !completed) throw new Error("Missing fixture statuses.");
+        const a = fakePullStatus(REPO, 7, { headRef: branch });
+        const mergedA = { ...a, state: "merged" as const };
+        const repoB = change === "repository" ? "acme/replacement" : REPO;
+        const baseB = change === "base branch" ? "release" : "main";
+        const b = fakePullStatus(repoB, 8, {
+          headRef: branch,
+          headSha: "e".repeat(40),
+          baseRef: baseB,
+        });
+        vi.spyOn(s.repo, "pullRequestStatus")
+          .mockResolvedValueOnce(a)
+          .mockResolvedValueOnce(mergedA)
+          .mockResolvedValueOnce({ ...b, state: "closed" })
+          .mockImplementationOnce(() => {
+            reached.resolve();
+            return response.promise;
+          });
+        vi.spyOn(s.repo, "pullRequestIdentity").mockImplementation(async (_repo, pr) =>
+          pr === a.number ? { ...mergedA, baseRef: baseB } : b,
+        );
+        const linkA = { issueId: issue.id, repo: REPO, pr: a.number };
+        await ok(s, call, "pr_link_issue", { ...linkA, relation: "contributes" });
+        await ok(s, call, "pr_status", { repo: REPO, pr: a.number });
+        if (change !== "unchanged")
+          board.setProjectRepository(s.projectId, { repo: repoB, baseBranch: baseB });
+        await ok(s, call, "pr_link_issue", {
+          issueId: issue.id,
+          repo: repoB,
+          pr: b.number,
+          relation: "closes",
+        });
+        if (change !== "unchanged")
+          board.setProjectRepository(s.projectId, { repo: REPO, baseBranch: "main" });
+        const pending = s.engine.tools.run(
+          call,
+          "pr_link_issue",
+          { ...linkA, relation: "closes" },
+          "call_pending_pr_link",
+        );
+        await Promise.race([
+          reached.promise,
+          pending.then(() => {
+            throw new Error("Host lookup did not suspend.");
+          }),
+        ]);
+        if (change !== "unchanged")
+          board.setProjectRepository(s.projectId, { repo: repoB, baseBranch: baseB });
+        try {
+          // The same Orchestrator's tools are serialized. The member's refresh
+          // can observe the paired link reopening while its tool awaits the host.
+          await s.engine.refreshIssuePulls(s.projectId, issue.id, s.ownerId);
+          expect(board.getIssue(issue.id)?.statusId).toBe(review.id);
+        } finally {
+          response.resolve(mergedA);
+        }
+        const result = await pending;
+        if (change === "unchanged") {
+          expect(result).toMatchObject({ ok: true });
+          expect(board.getIssue(issue.id)?.statusId).toBe(completed.id);
+          expect(board.pullLink(issue.id, REPO, a.number)?.relation).toBe("closes");
+        } else {
+          expect(board.getIssue(issue.id)?.statusId).toBe(review.id);
+          expect(result).toMatchObject({ ok: false, error: { code: "conflict", retryable: true } });
+          expect(board.pullLink(issue.id, REPO, a.number)).toMatchObject({
+            relation: "contributes",
+            state: "merged",
+          });
+          expect(board.findIssueLink(issue.id, a.url)?.relation).toBe("contributes");
         }
       } finally {
         await s.engine.close();

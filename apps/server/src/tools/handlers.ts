@@ -1259,6 +1259,7 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
       ownThread(call);
       const row = project(call);
       const repo = projectRepo(row, input.repo);
+      const baseBranch = projectSettings(row).baseBranch;
       const startingIssue = ownIssue(input.issueId, call);
       const firstBasis = board.issueStatusRevision(startingIssue);
       const startingLink = board.pullLink(startingIssue.id, repo, input.pr);
@@ -1269,6 +1270,14 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
         assertProjectBase(row, status.baseRef);
         const change = { ...meta(call), projectId: row.id };
         const result = log.transaction(() => {
+          const current = projectSettings(project(call));
+          if (current.repo !== repo || current.baseBranch !== baseBranch) {
+            throw new ToolFailure(
+              "conflict",
+              "The project repository or base branch changed during the read. Try again.",
+              true,
+            );
+          }
           const issue = ownIssue(input.issueId, call);
           const previous = board.pullLink(issue.id, repo, input.pr);
           const refreshed = observation.refreshed.has(issue.id);
