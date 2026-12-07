@@ -1326,15 +1326,21 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
             },
             change,
           );
-          updateLinkedIssue(
-            board,
-            issue,
-            linked,
-            previous,
-            firstBasis,
-            change,
-            startingLink === undefined,
-          );
+          if (linked.relation === "closes") {
+            updateLinkedIssue(
+              board,
+              issue,
+              linked,
+              previous,
+              firstBasis,
+              change,
+              startingLink === undefined,
+            );
+          } else if (previous === undefined && firstBasis !== undefined) {
+            // A tracking link is not a status change. Keep its initial revision
+            // for later, independently observed PR status transitions.
+            board.setPullStatusBasis(issue.id, linked.repo, linked.pr, firstBasis);
+          }
           return { linked, relationEdited };
         });
         observation.applied(startingIssue.id, result.relationEdited ? "relationEdit" : undefined);
