@@ -19,7 +19,11 @@ import { agentWake } from "../src/db/schema.js";
 import { BuiltinWorkers, Engine } from "../src/engine.js";
 import type { ModelEntry } from "../src/models/connector.js";
 import { ModelConfig, modelCatalog } from "../src/models/providers.js";
-import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
+import {
+  activeReadAttempts,
+  readAttemptIdentity,
+  readJournalSettingsFingerprint,
+} from "../src/models/send-journal.js";
 import {
   unconnectedRepo,
   unconnectedWorkers,
@@ -4510,6 +4514,20 @@ describe("read Worker send journal", () => {
         try {
           await vi.waitFor(() => expect(wire).toHaveLength(2));
           const db = f.engine.database.sqlite;
+          const boundary = db
+            .prepare(`SELECT generation, request_key AS requestKey, attempt
+            FROM resume_model_boundary WHERE checkpoint=2`)
+            .get() as {
+            generation: number;
+            requestKey: string;
+            attempt: number;
+          };
+          const originalAttempt = readAttemptIdentity({
+            projectId: f.project.id,
+            sessionId: f.row.id,
+            ...boundary,
+          });
+          expect(activeReadAttempts(db).has(originalAttempt)).toBe(true);
           new ReadOwnership(db, "restart-fixture", () => f.clock.now()).recover();
           const stop = recoverLostReadRuntimes(
             f.engine.board,
@@ -4564,6 +4582,7 @@ describe("read Worker send journal", () => {
           expect(bodies[2]).toContain(blob);
           expect(f.workspace.calls).toHaveLength(1);
           expect(f.workspace.prepared).toHaveLength(1);
+          expect(activeReadAttempts(db).has(originalAttempt)).toBe(false);
         } finally {
           release();
         }

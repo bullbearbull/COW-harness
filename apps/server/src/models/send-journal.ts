@@ -14,6 +14,15 @@ export type BeginReadToolReceipt = (
   input: unknown,
 ) => (record?: { result: unknown }) => void;
 
+const activeAttempts = new WeakMap<Database.Database, Set<string>>();
+export function activeReadAttempts(db: Database.Database) {
+  const active = activeAttempts.get(db) ?? new Set<string>();
+  activeAttempts.set(db, active);
+  return active;
+}
+export const readAttemptIdentity = (key: ResumeAttemptKey) =>
+  JSON.stringify([key.projectId, key.sessionId, key.generation, key.requestKey, key.attempt]);
+
 const refused = () => new Error("The read Worker model journal blocked this step.");
 // Only a refusal before the first adapter invocation can prove nothing was sent.
 export class ReadWorkerJournalUnsent extends Error {
@@ -212,7 +221,7 @@ export function readWorkerSendJournal(
         throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
       }
       const response = await Promise.resolve()
-        .then(() => {
+        .then(async () => {
           try {
             assertOwner?.();
           } catch (error) {
@@ -245,7 +254,14 @@ export function readWorkerSendJournal(
             throw attempt === 1 ? new ReadWorkerJournalUnsent() : refused();
           }
           preflight?.(false);
-          return doGenerate();
+          const active = activeReadAttempts(sqlite);
+          const id = readAttemptIdentity({ ...current.key, attempt });
+          active.add(id);
+          try {
+            return await doGenerate();
+          } finally {
+            active.delete(id);
+          }
         })
         .catch((error: unknown) => {
           if (current.blocked && error instanceof ReadOwnershipLost) throw error;

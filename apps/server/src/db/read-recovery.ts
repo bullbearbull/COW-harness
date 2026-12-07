@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { isClosedThread } from "@cow-harness/protocol";
 import type Database from "better-sqlite3";
 import type { Engine } from "../engine.js";
-import { ReadWorkerJournalResultRejected } from "../models/send-journal.js";
+import {
+  activeReadAttempts,
+  ReadWorkerJournalResultRejected,
+  readAttemptIdentity,
+} from "../models/send-journal.js";
 import { roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
@@ -163,7 +167,7 @@ export function chooseReadRecovery(
   input: TicketKey & { choice: Choice },
 ) {
   const db = engine.database.sqlite;
-  const { fresh, receipt } = db.transaction(() => {
+  const { maySend, receipt } = db.transaction(() => {
     const now = engine.clock.now();
     const key = args(project, input);
     const row = getTicket(engine, project, input);
@@ -181,7 +185,7 @@ export function chooseReadRecovery(
         WHERE ${keyWhere} AND t.choice IS NULL`).run(input.choice, person, now, ...key);
     }
     return {
-      fresh: row.choice === null && input.choice === "continue",
+      maySend: input.choice === "continue" && !row.reserved,
       receipt: {
         sessionId: row.sessionId,
         generation: row.generation,
@@ -191,14 +195,12 @@ export function chooseReadRecovery(
       },
     };
   })();
-  if (fresh && engine.connector.readReplayEnabled) void sendRecoveredRead(engine, project, input);
+  if (maySend && engine.connector.readReplayEnabled) void sendRecoveredRead(engine, project, input);
   return receipt;
 }
 
 type Origin = ResumeAttemptKey & {
   completed: number;
-  outcome: string | null;
-  result: string | null;
 };
 function getTicket(engine: Engine, project: string, key: TicketKey) {
   return engine.database.sqlite
@@ -240,7 +242,7 @@ function preflight(engine: Engine, project: string, t: Ticket) {
 
   const origins = db
     .prepare(`SELECT b.project_id AS projectId, b.session_id AS sessionId,
-    b.generation, b.request_key AS requestKey, b.attempt, a.outcome, a.result_json AS result,
+    b.generation, b.request_key AS requestKey, b.attempt,
     EXISTS (SELECT 1 FROM resume_model_attempt x WHERE x.project_id = b.project_id
       AND x.session_id = b.session_id AND x.generation = b.generation AND x.request_key = b.request_key
       AND x.outcome = 'completed') AS completed
@@ -269,29 +271,23 @@ function preflight(engine: Engine, project: string, t: Ticket) {
     spec,
     engine.clock.now(),
     (cycle) => {
-      const { count } = db
-        .prepare(`SELECT count(*) AS count FROM resume_model_attempt a
-      JOIN agent_session s ON s.id = a.session_id
-      LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
-      WHERE a.project_id = ? AND s.role_id = ? AND a.outcome = 'completed'
-      AND u.event_seq IS NULL AND (? IS NULL OR a.finished_at >= ?)`)
-        .get(project, t.roleId, cycle, cycle) as { count: number };
-      const unsettled = db
-        .prepare(`SELECT count(*) AS count FROM read_recovery_send rs
-      JOIN read_recovery_ticket t USING (project_id, session_id, generation, checkpoint)
-      LEFT JOIN resume_model_attempt a ON a.project_id = rs.project_id
-        AND a.session_id = rs.session_id AND a.generation = rs.origin_generation
-        AND a.request_key = rs.request_key AND a.attempt = rs.origin_attempt + 1
-      WHERE rs.project_id = ? AND t.role_id = ?
-        AND (rs.outcome IS NULL OR rs.outcome = 'unknown')
-        AND (? IS NULL OR a.started_at IS NULL OR a.started_at >= ?)`)
-        .get(project, t.roleId, cycle, cycle) as { count: number };
-      const disposition =
-        origin.result === null ? undefined : JSON.parse(origin.result)?.disposition;
-      const unsent =
-        origin.outcome === "failed" &&
-        (disposition === "not_sent_deadline_or_abort" || disposition === "not_sent_ownership_lost");
-      return count + unsettled.count + Number(!unsent);
+      const active = activeReadAttempts(db);
+      const candidates = db
+        .prepare(`SELECT a.project_id AS projectId, a.session_id AS sessionId,
+          a.generation, a.request_key AS requestKey, a.attempt, a.started_at AS startedAt
+        FROM resume_model_attempt a JOIN agent_session s ON s.id = a.session_id
+        LEFT JOIN resume_attempt_usage u USING (project_id, session_id, generation, request_key, attempt)
+        WHERE a.project_id = ? AND s.role_id = ? AND u.event_seq IS NULL
+          AND NOT COALESCE(a.outcome = 'failed' AND json_extract(a.result_json, '$.disposition')
+            IN ('not_sent_deadline_or_abort', 'not_sent_ownership_lost', 'recovery_not_sent'), 0)
+          AND (? IS NULL OR a.started_at >= ? OR a.outcome IS NULL)`)
+        .iterate(project, t.roleId, cycle, cycle) as Iterable<
+        ResumeAttemptKey & { attempt: number; startedAt: string }
+      >;
+      for (const a of candidates) {
+        if (cycle === null || a.startedAt >= cycle || active.has(readAttemptIdentity(a))) return 1; // One unlinked, potentially billable attempt already prevents proving an ok balance.
+      }
+      return 0;
     },
   );
   if (budget && (budget.status !== "ok" || budget.remaining === null || budget.remaining <= 0))
@@ -375,6 +371,9 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
   const activeKey = JSON.stringify(ticketKey);
   active.add(activeKey);
   const { next, row, replay } = admitted;
+  const running = activeReadAttempts(db);
+  const attemptKey = readAttemptIdentity(next);
+  running.add(attemptKey);
   type Outcome = "completed" | "unknown" | "failed";
   const { store } = replay;
   const at = () => engine.clock.iso();
@@ -432,5 +431,6 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
     }
   } finally {
     active.delete(activeKey);
+    running.delete(attemptKey);
   }
 }

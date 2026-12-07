@@ -62,7 +62,9 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   const read = useBoardRead(load, revision);
   const active = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveFailed, setSaveFailed] = useState<"rejected" | { key: string } | false>(false);
+  const [saveFailed, setSaveFailed] = useState<
+    "rejected" | { key: string; choice: ReadRecoveryChoice } | false
+  >(false);
   const [receipts, setReceipts] = useState<ReadonlyMap<string, ReadRecoveryReceipt>>(new Map());
   const [, updateTime] = useState(0);
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -71,7 +73,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
   let nextExpiry = Infinity;
   for (const batch of read.data ?? []) {
     for (const ticket of batch.tickets) {
-      if (ticket.status === "awaiting_approval" && ticket.expiresAt > now)
+      if (ticket.status !== "declined" && ticket.status !== "superseded" && ticket.expiresAt > now)
         nextExpiry = Math.min(nextExpiry, ticket.expiresAt);
     }
   }
@@ -98,19 +100,31 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
         ),
       ));
 
-  async function choose(ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) {
+  function canChoose(ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice): boolean {
+    const key = ticketKey(ticket);
     if (
-      active.current !== null ||
-      unconfirmed ||
+      saving ||
       read.loading ||
       read.error !== undefined ||
-      ticket.status !== "awaiting_approval" ||
-      ticket.choice !== null ||
-      receipts.has(ticketKey(ticket)) ||
       ticket.expiresAt <= Date.now() ||
       (choice === "continue" && !ticket.stopConfirmed)
     )
-      return;
+      return false;
+    if (unconfirmed && (saveFailed.key !== key || saveFailed.choice !== choice)) return false;
+    if (ticket.status === "awaiting_approval") return ticket.choice === null && !receipts.has(key);
+    const recovery = ticket.recovery;
+    return (
+      choice === "continue" &&
+      ticket.status === "approved_waiting" &&
+      ticket.choice === choice &&
+      recovery?.state === "held" &&
+      recovery.reason !== "preflight_changed" &&
+      recovery.reason !== "result_rejected"
+    );
+  }
+
+  async function choose(ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) {
+    if (active.current !== null || !canChoose(ticket, choice)) return;
     const controller = new AbortController();
     active.current = controller;
     setSaving(true);
@@ -138,7 +152,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
             error.status !== 408 &&
             error.code !== "upstream"
             ? "rejected"
-            : { key: ticketKey(ticket) },
+            : { key: ticketKey(ticket), choice },
         );
     } finally {
       if (!controller.signal.aborted) {
@@ -156,7 +170,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
         <p role="alert">The server rejected the read recovery choice.</p>
       )}
       {unconfirmed && (
-        <p role="alert">Choice not confirmed. Refresh to check whether it was recorded.</p>
+        <p role="alert">Choice not confirmed. Refresh, then retry only the same choice.</p>
       )}
       {(unconfirmed || Boolean(read.data?.length)) && (
         <button type="button" onClick={read.reload} disabled={read.loading}>
@@ -176,7 +190,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
             key={batch.id}
             batch={batch}
             now={now}
-            busy={saving || read.loading || unconfirmed}
+            canChoose={canChoose}
             receipts={receipts}
             onOpen={read.reload}
             onChoose={choose}
@@ -192,7 +206,7 @@ function ScopedReadRecovery({ api, revision, onIssue, onThread }: Props) {
 function RecoveryCard({
   batch,
   now,
-  busy,
+  canChoose,
   receipts,
   onOpen,
   onChoose,
@@ -201,7 +215,7 @@ function RecoveryCard({
 }: {
   batch: ReadRecoveryBatch;
   now: number;
-  busy: boolean;
+  canChoose: (ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) => boolean;
   receipts: ReadonlyMap<string, ReadRecoveryReceipt>;
   onOpen: () => void;
   onChoose: (ticket: ReadRecoveryTicket, choice: ReadRecoveryChoice) => Promise<void>;
@@ -247,7 +261,6 @@ function RecoveryCard({
                           ? "expired"
                           : ticket.status;
                 const { recovery } = ticket;
-                const disabled = busy || choice !== null || status !== "awaiting_approval";
                 return (
                   <li key={key} aria-label={`Read session ${ticket.sessionId}`}>
                     <strong>Session: {ticket.sessionId}</strong>
@@ -290,14 +303,14 @@ function RecoveryCard({
                       )}
                       <button
                         type="button"
-                        disabled={disabled || !ticket.stopConfirmed}
+                        disabled={!canChoose(ticket, "continue")}
                         onClick={() => void onChoose(ticket, "continue")}
                       >
                         Continue
                       </button>
                       <button
                         type="button"
-                        disabled={disabled}
+                        disabled={!canChoose(ticket, "do_not_send")}
                         onClick={() => void onChoose(ticket, "do_not_send")}
                       >
                         Do not send

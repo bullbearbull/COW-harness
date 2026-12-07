@@ -703,7 +703,7 @@ describe("v27 replay foundation, no dispatch", () => {
 const roleBudget = { unit: "tokens", resetCron: "0 0 * * *", allowance: 100 } as const;
 function replaySeed(
   f: ReturnType<typeof fixture>,
-  kind: "unknown" | "unsent" | "completed" = "unknown",
+  kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -732,14 +732,15 @@ function replaySeed(
     1,
     f.clock.iso(),
   );
-  j.store.finishAttempt(
-    j.key,
-    1,
-    kind === "unsent" ? "failed" : kind,
-    null,
-    f.clock.iso(),
-    kind === "unsent" ? { disposition: "not_sent_deadline_or_abort" } : undefined,
-  );
+  if (kind !== "unsettled")
+    j.store.finishAttempt(
+      j.key,
+      1,
+      kind === "unsent" ? "failed" : kind,
+      null,
+      f.clock.iso(),
+      kind === "unsent" ? { disposition: "not_sent_deadline_or_abort" } : undefined,
+    );
   return { ...j, input };
 }
 
@@ -903,73 +904,168 @@ describe("COW-263 approved read recovery", () => {
     expect(f.model.doGenerateCalls).toHaveLength(1);
   });
 
-  it.each(["pending", "unknown", "not_sent", "previous_cycle", "completed"] as const)(
-    "shares the role budget with another recovery ticket (%s)",
-    async (state) => {
-      const f = fixture({ replay: true, budget: roleBudget });
-      const first = replaySeed(f, "unsent");
-      const second = replaySeed(f, "unsent");
-      if (state === "previous_cycle") {
-        f.clock.advance(86_400_000 - (f.clock.now() % 86_400_000) - 1_000);
-      }
-      await stopBeforeReplay(f);
-      let release = () => {};
-      const pending = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const invoke = vi.spyOn(f.model, "doGenerate");
-      if (state === "not_sent") {
-        f.db.exec(`CREATE TEMP TRIGGER change_first_owner AFTER INSERT ON read_recovery_send
+  it.each([
+    "pending",
+    "unknown",
+    "not_sent",
+    "previous_cycle",
+    "old_unknown",
+    "completed",
+  ] as const)("shares the role budget with another recovery ticket (%s)", async (state) => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    const first = replaySeed(f, "unsent");
+    const second = replaySeed(f, "unsent");
+    if (state === "previous_cycle" || state === "old_unknown") {
+      f.clock.advance(86_400_000 - (f.clock.now() % 86_400_000) - 1_000);
+    }
+    await stopBeforeReplay(f);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const invoke = vi.spyOn(f.model, "doGenerate");
+    if (state === "not_sent") {
+      f.db.exec(`CREATE TEMP TRIGGER change_first_owner AFTER INSERT ON read_recovery_send
           WHEN NEW.session_id = '${first.key.sessionId}' BEGIN
             UPDATE read_worker_owner SET generation=generation+1 WHERE session_id=NEW.session_id;
           END;`);
-      } else if (state !== "completed") {
-        invoke.mockImplementationOnce(async () => {
-          await pending;
-          throw new Error("Synthetic unknown.");
+    } else if (state !== "completed") {
+      invoke.mockImplementationOnce(async () => {
+        await pending;
+        throw new Error("Synthetic unknown.");
+      });
+    }
+    try {
+      expect((await f.choose(first.session.key, "continue")).status).toBe(200);
+      const outcome = () =>
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(first.key.sessionId);
+      if (state === "unknown" || state === "old_unknown") release();
+      const settled =
+        state === "pending" || state === "previous_cycle"
+          ? null
+          : state === "old_unknown"
+            ? "unknown"
+            : state;
+      await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
+      if (state === "previous_cycle" || state === "old_unknown") f.clock.advance(2_000);
+      const calls = invoke.mock.calls.length;
+      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+      if (state === "unknown" || state === "pending" || state === "previous_cycle") {
+        expect(await (await f.get()).json()).toMatchObject({
+          batches: [
+            {
+              tickets: expect.arrayContaining([
+                expect.objectContaining({
+                  sessionId: second.key.sessionId,
+                  recovery: { state: "held", reason: "budget_unproven" },
+                }),
+              ]),
+            },
+          ],
         });
+        expect(invoke).toHaveBeenCalledTimes(calls);
+      } else {
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(calls + 1));
+        await vi.waitFor(() =>
+          expect(
+            f.db
+              .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+              .get(second.key.sessionId),
+          ).toEqual({ outcome: "completed" }),
+        );
       }
-      try {
-        expect((await f.choose(first.session.key, "continue")).status).toBe(200);
-        const outcome = () =>
-          f.db
-            .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
-            .get(first.key.sessionId);
-        if (state === "unknown") release();
-        if (state === "previous_cycle") f.clock.advance(2_000);
-        const settled = state === "pending" || state === "previous_cycle" ? null : state;
-        await vi.waitFor(() => expect(outcome()).toEqual({ outcome: settled }));
-        const calls = invoke.mock.calls.length;
-        expect((await f.choose(second.session.key, "continue")).status).toBe(200);
-        if (state === "unknown" || state === "pending") {
-          expect(await (await f.get()).json()).toMatchObject({
-            batches: [
-              {
-                tickets: expect.arrayContaining([
-                  expect.objectContaining({
-                    sessionId: second.key.sessionId,
-                    recovery: { state: "held", reason: "budget_unproven" },
-                  }),
-                ]),
-              },
-            ],
-          });
-          expect(invoke).toHaveBeenCalledTimes(calls);
-        } else {
-          await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(calls + 1));
-          await vi.waitFor(() =>
-            expect(
-              f.db
-                .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
-                .get(second.key.sessionId),
-            ).toEqual({ outcome: "completed" }),
-          );
-        }
-      } finally {
-        release();
-      }
+    } finally {
+      release();
+    }
+  });
+
+  it.each(["unsettled", "unknown"] as const)(
+    "holds another ticket against a distinct original attempt with no reservation (%s)",
+    async (state) => {
+      const f = fixture({ replay: true, budget: roleBudget });
+      const original = replaySeed(f, state);
+      const second = replaySeed(f, "unsent");
+      await stopBeforeReplay(f);
+      expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+      expect(await (await f.get()).json()).toMatchObject({
+        batches: [
+          {
+            tickets: expect.arrayContaining([
+              expect.objectContaining({
+                sessionId: second.key.sessionId,
+                recovery: { state: "held", reason: "budget_unproven" },
+              }),
+            ]),
+          },
+        ],
+      });
+      expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+      expect(original.store.readAttempt(original.key, 1)?.outcome).toBe(
+        state === "unsettled" ? null : "unknown",
+      );
+      await f.noDispatch();
     },
   );
+
+  it("does not carry a prior process's unsettled origin into a new budget cycle", async () => {
+    const f = fixture({ replay: true, budget: roleBudget });
+    replaySeed(f, "unsettled");
+    const second = replaySeed(f, "unsent");
+    f.clock.advance(86_400_000);
+    await stopBeforeReplay(f);
+    expect((await f.choose(second.session.key, "continue")).status).toBe(200);
+    await vi.waitFor(() =>
+      expect(
+        f.db
+          .prepare("SELECT outcome FROM read_recovery_send WHERE session_id=?")
+          .get(second.key.sessionId),
+      ).toEqual({ outcome: "completed" }),
+    );
+    expect(f.model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it("rechecks an unreserved approval, returning one receipt without resending a reservation", async () => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    const gate = vi.spyOn(f.engine, "workerDispatchState", "get").mockReturnValue("recovering");
+    const blocked = await f.choose(j.session.key, "continue");
+    expect(blocked.status).toBe(200);
+    const receipt = await blocked.json();
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ recovery: { state: "held", reason: "dispatch_stopped" } }] }],
+    });
+    await f.noDispatch();
+    f.clock.advance(1000);
+    gate.mockReturnValue("ready");
+    expect((await f.choose(j.session.key, "do_not_send")).status).toBe(409);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const invoke = vi.spyOn(f.model, "doGenerate").mockImplementation(async () => {
+      await pending;
+      throw new Error("unknown mock result");
+    });
+    try {
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      release();
+      await vi.waitFor(() =>
+        expect(f.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+          outcome: "unknown",
+        }),
+      );
+      expect(await (await f.choose(j.session.key, "continue")).json()).toEqual(receipt);
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+  });
 
   it("shows only active reservations as sending when neither settlement write worked", async () => {
     const f = fixture({ replay: true });

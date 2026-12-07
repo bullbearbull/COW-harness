@@ -286,3 +286,48 @@ it.each(["expired", "declined", "superseded"] as const)(
     expect(f.posted[1]).toMatchObject({ sessionId: second.sessionId, choice: "continue" });
   },
 );
+
+it.each(["continue", "do_not_send"] as const)(
+  "only retries the same uncertain %s after refresh still shows awaiting approval",
+  async (choice) => {
+    const f = server([ticket(), ticket({ sessionId: "ses_other" })]);
+    f.post.mockImplementationOnce(() => new Response("not JSON", { status: 200 }));
+    openInbox(f.api);
+    await openCard();
+    const same = choice === "continue" ? "Continue" : "Do not send";
+    const opposite = choice === "continue" ? "Do not send" : "Continue";
+    const select = (id: string, name: string) => row(id).getByRole("button", { name });
+    await waitFor(() => expect(disabled(select("ses_first", same))).toBe(false));
+    fireEvent.click(select("ses_first", same));
+    await screen.findByText(/Choice not confirmed/);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(disabled(select("ses_first", same))).toBe(false));
+    expect(disabled(select("ses_first", opposite))).toBe(true);
+    expect(disabled(select("ses_other", same))).toBe(true);
+    fireEvent.click(select("ses_first", same));
+    await waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    expect(f.posted[0]).toEqual(f.posted[1]);
+  },
+);
+
+it.each([
+  [{ state: "held", reason: "dispatch_stopped" }, false],
+  [{ state: "held", reason: "preflight_changed" }, true],
+  [{ state: "held", reason: "result_rejected" }, true],
+  [{ state: "dispatching" }, true],
+  [{ state: "unknown" }, true],
+] as const)("keeps approved Continue availability in sync with %j", async (recovery, blocked) => {
+  const f = server([ticket({ status: "approved_waiting", choice: "continue", recovery })]);
+  openInbox(f.api);
+  await openCard();
+  await waitFor(() =>
+    expect(disabled(screen.getByRole("button", { name: "Refresh" }))).toBe(false),
+  );
+  expect(disabled(row("ses_first").getByRole("button", { name: "Do not send" }))).toBe(true);
+  const button = row("ses_first").getByRole("button", { name: "Continue" });
+  expect(disabled(button)).toBe(blocked);
+  if (!blocked) {
+    fireEvent.click(button);
+    await waitFor(() => expect(f.posted).toMatchObject([{ choice: "continue" }]));
+  }
+});
