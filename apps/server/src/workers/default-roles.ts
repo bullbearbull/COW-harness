@@ -30,7 +30,7 @@ export function registerDefaultWorkerRoles(
           "run_command",
         ],
         writesBranch: true,
-        limits: { maxRunMinutes: 30, maxSteps: 80, maxConcurrent: 2 },
+        limits: { maxRunMinutes: 30, maxSteps: 200, maxConcurrent: 2 },
         effort: { allowed: ["low", "medium", "high"], default: "medium" },
         rules:
           "Work only in the assigned issue workspace. Commit approved changes. Never publish, push, or open a pull request.",
@@ -55,7 +55,7 @@ export function registerDefaultWorkerRoles(
       fallbackModels: [],
       tools: ["read_file", "list_dir", "search_code", "git_status", "git_diff", "git_log"],
       writesBranch: false,
-      limits: { maxRunMinutes: 20, maxSteps: 40, maxConcurrent: 2 },
+      limits: { maxRunMinutes: 20, maxSteps: 100, maxConcurrent: 2 },
       effort: { allowed: ["low", "medium", "high"], default: "medium" },
       rules:
         "This is read-only exploration. Do not change files, run builds, or call external services. Report evidence with file paths and line numbers. If blocked, say what is blocking you and stop.",

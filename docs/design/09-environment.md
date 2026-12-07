@@ -29,6 +29,7 @@ DB나 로그에 저장하지 않는다. 예외적으로 웹 화면에 직접 입
 | `COW_COORDINATOR_MODEL` | 서버 | 없음 | 필수 | Coordinator 초기 배정 모델의 카탈로그 별칭. |
 | `COW_ORCHESTRATOR_MODEL` | 서버 | Coordinator 모델과 같음 | 선택 | Orchestrator 초기 배정 모델의 카탈로그 별칭. |
 | `COW_ORCHESTRATOR_EFFORT` | 서버 | 미지정 | 선택 | Orchestrator 초기 effort: `low`, `medium`, `high`, `max`. |
+| `COW_AGENT_TURN_MAX_STEPS` | 서버 | `25` | 선택 | Coordinator·Orchestrator 한 차례의 모델 응답 횟수 한도. 공백이나 앞자리 0 없는 10진 정수 1–1000만 허용한다. |
 | `COW_PROVIDER_KEY_ORIGINS` | 서버, 모델 진단 CLI | 추가 허용 목록 없음 | 선택 | 키 변수별 추가 승인 HTTP(S) origin의 JSON 객체. 키 값이나 경로는 넣지 않는다. |
 | `COW_PLAN_PRESETS_ENABLED` | 서버, 라이브 진단 CLI | 전부 비활성 | 선택 | 공급자가 허용한 구독 프리셋의 기본 ID를 쉼표로 구분한다. |
 | `ANTHROPIC_BASE_URL` | 서버 | Anthropic 프리셋 주소 | 선택 | 레거시 `provider: anthropic` 설정의 주소. 명시한 `baseURL`보다 우선하지 않으며 키 전송 권한을 주지 않는다. |

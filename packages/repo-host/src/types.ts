@@ -4,6 +4,8 @@ export interface PullRequestOpened {
   number: number;
   url: string;
   headSha: string;
+  /** Present only when the host confirmed draft status, including non-draft. */
+  draft?: boolean;
 }
 
 export interface BranchComparison {
@@ -110,6 +112,8 @@ export type BranchProtectionStatus =
     };
 
 export interface RepoHost {
+  /** Whether this host can be asked to open a draft pull request. */
+  readonly supportsDraftPullRequests?: true;
   defaultBranchProtection?(repo: string): Promise<BranchProtectionStatus>;
   /** The hosting service behind branch queries, not an address selected by an agent. */
   repositoryIdentity?(repo: string): RepositoryIdentity | undefined;
@@ -121,6 +125,7 @@ export interface RepoHost {
     base: string;
     title: string;
     body: string;
+    draft?: true;
   }): Promise<PullRequestOpened>;
   /** Find only an exact, uniquely matching open pull after a lost create response. */
   findOpenPullRequest?(

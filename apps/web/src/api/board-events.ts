@@ -79,6 +79,8 @@ export function boardScopes(event: EventLogLine): BoardScope[] {
     case "issue.mentions_recorded":
     case "session.mention_linked":
       return ["inbox"];
+    case "issue.pull_open_reconciled":
+      return field(payload, "legacyNonDraft") === true ? scoped("links", issue) : [];
     case "comment.created":
     case "comment.edited":
       return scoped("comments", issue);

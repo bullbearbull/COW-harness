@@ -112,6 +112,7 @@ export interface EngineOptions {
   clock?: Clock;
   /** Randomness for ids; tests pass a fixed source. */
   random?: IdSource["random"];
+  /** Model replies allowed in a single Coordinator or Orchestrator turn. */
   maxSteps?: number;
   maxAgentChain?: number;
   /** Optional P5 detector used before persisting decision memory. */
@@ -378,7 +379,7 @@ export class Engine {
         tools: this.tools,
         models: this.connector,
         assignments: this.assignments,
-        maxSteps: options.maxSteps ?? 8,
+        maxSteps: options.maxSteps ?? 25,
       };
       let decisionRecovery: ReturnType<typeof recoverDecisionOutbox> | undefined;
       const wakes = new WakeStore(this.database.db, this.clock, {

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubRepoHost, PullOpenNoEffectError } from "../../../packages/repo-host/src/index.js";
 import { RunnerClient } from "../../runner/src/client.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
+import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
 import { agentWake } from "../src/db/schema.js";
@@ -20,6 +21,7 @@ import {
 } from "../src/engine.js";
 import type { ModelRun } from "../src/models/connector.js";
 import { openPublicationPull } from "../src/repositories/publication.js";
+import { effectKey } from "../src/repositories/tools.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { checkOutbound } from "../src/tools/outbound.js";
 import { canonicalJson } from "../src/tools/runner.js";
@@ -2341,6 +2343,8 @@ describe("repository tools", () => {
     const f = await publicationFixture();
     const payload = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
     const original = await ok(f, f.call, "pr_open", payload);
+    expect(original).toMatchObject({ draft: true });
+    const oldReceipt = { number: original.number, url: original.url, headSha: original.headSha };
     const status = await f.repo.pullRequestIdentity(REPO, Number(original.number));
     const read = vi
       .spyOn(f.repo, "pullRequestIdentity")
@@ -2355,7 +2359,7 @@ describe("repository tools", () => {
       "pr_open",
       "fixture-legacy",
       hash,
-      JSON.stringify({ data: original }),
+      JSON.stringify({ data: oldReceipt }),
       "2000-01-01T00:00:00Z",
     );
     legacy.run(f.call.agent.id, "pr_open", "fixture-ambiguous", hash, "{}", "2000-01-01T00:00:00Z");
@@ -2365,7 +2369,7 @@ describe("repository tools", () => {
     ).toBe(0);
     expect(
       await ok(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-legacy" }),
-    ).toEqual(original);
+    ).toEqual(oldReceipt);
     expect(
       await fails(f, f.call, "pr_open", { ...payload, idempotencyKey: "fixture-ambiguous" }),
     ).toMatchObject({ code: "conflict" });
@@ -2637,17 +2641,156 @@ describe("repository tools", () => {
     const find = vi.fn(async () => opened ?? null);
     Object.assign(f.repo, { findOpenPullRequest: find });
     const result = await ok(f, f.call, "pr_open", input);
-    expect(result).toMatchObject({ number: 1 });
+    expect(result).toMatchObject({
+      number: 1,
+      draft: true,
+      note: "Opened as a draft. Verified-head promotion is not available.",
+    });
     expect(find).toHaveBeenCalledWith({
       repo: REPO,
       head: BRANCH,
       base: "main",
       title: "Publish",
       body: "Fixture.",
+      draft: true,
     });
     expect(await ok(f, f.call, "pr_open", input)).toEqual(result);
     expect(f.repo.opened).toHaveLength(1);
     expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(1);
+  });
+
+  it("declines a host that does not support drafts before requesting repository effects", async () => {
+    const f = await publicationFixture();
+    Object.defineProperty(f.repo, "supportsDraftPullRequests", { value: undefined });
+    const create = vi.spyOn(f.repo, "openPullRequest");
+    const read = vi.spyOn(f.repo, "branchHead");
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "forbidden",
+      message: "This repository host cannot open draft pull requests.",
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("settles a pending pre-upgrade ordinary PR and shows its origin on replay and the card", async () => {
+    const f = await pairedPublicationFixture();
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const ordinary = { ...(await f.repo.openPullRequest(input)), draft: false };
+    const create = vi.spyOn(f.repo, "openPullRequest");
+    const find = vi.fn(async () => ordinary);
+    Object.assign(f.repo, { findOpenPullRequest: find });
+    const key = effectKey("pull-open", f.projectId, REPO, BRANCH, "main");
+    const inputHash = createHash("sha256")
+      .update(canonicalJson({ title: input.title, body: input.body }))
+      .digest("hex");
+    f.engine.board.claimExternal(key, inputHash, {
+      projectId: f.projectId,
+      repo: REPO,
+      baseBranch: "main",
+      attempt: f.engine.ids.next("evt"),
+      expectedHead: CLEAN,
+    });
+
+    const keyed = { ...input, idempotencyKey: "legacy-open" };
+    const result = await ok(f, f.call, "pr_open", keyed);
+    const publicResult = {
+      ...ordinary,
+      legacyNonDraft: true,
+      note: "Non-draft PR (pre-upgrade request).",
+    };
+    expect(result).toEqual(publicResult);
+    expect(f.engine.board.getExternal(key)?.result).toEqual({ ...ordinary, legacyNonDraft: true });
+    expect(await ok(f, f.call, "pr_open", keyed)).toEqual(publicResult);
+    expect(find).toHaveBeenCalledExactlyOnceWith(input);
+    expect(create).not.toHaveBeenCalled();
+
+    const api = createApi(f.engine, { tokens: [{ token: "api-fixture", personId: f.ownerId }] });
+    await ok(f, f.call, "pr_link_issue", {
+      repo: REPO,
+      pr: ordinary.number,
+      relation: "closes",
+      issueId: f.issueId,
+    });
+    const response = await api.request(`/api/issues/${f.issueId}/links`, {
+      headers: { authorization: "Bearer api-fixture" },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      links: [{ url: ordinary.url, legacyNonDraft: true }],
+    });
+  });
+
+  it("does not accept an ordinary pull as a new draft claim or attempt creation again", async () => {
+    const f = await publicationFixture();
+    const input = { repo: REPO, head: BRANCH, base: "main", title: "Publish", body: "Fixture." };
+    const existing = { ...(await f.repo.openPullRequest(input)), draft: false };
+    const create = vi.spyOn(f.repo, "openPullRequest").mockResolvedValue(existing);
+    Object.assign(f.repo, { findOpenPullRequest: vi.fn(async () => existing) });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "conflict" });
+    expect(create).toHaveBeenCalledExactlyOnceWith({ ...input, draft: true });
+    const key = effectKey("pull-open", f.projectId, REPO, BRANCH, "main");
+    expect(f.engine.board.getExternal(key)?.result).toBeNull();
+    expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(0);
+  });
+
+  it("keeps an uncertain promoted PR fenced until its owner restores the original draft", async () => {
+    const f = await pairedPublicationFixture();
+    const input = {
+      repo: REPO,
+      head: BRANCH,
+      base: "main",
+      title: "Publish",
+      body: "Fixture.",
+      idempotencyKey: "draft-recovery",
+    };
+    const open = f.repo.openPullRequest.bind(f.repo);
+    let saved: Awaited<ReturnType<typeof open>> | undefined;
+    let lookupState: "hidden" | "ready" | "draft" = "hidden";
+    const create = vi.spyOn(f.repo, "openPullRequest").mockImplementationOnce(async (request) => {
+      saved = await open(request);
+      throw new Error("Fixture response lost.");
+    });
+    const find = vi.fn(async () => {
+      if (saved === undefined || lookupState === "hidden") return null;
+      const { draft: _draft, ...ordinary } = saved;
+      return lookupState === "ready" ? ordinary : saved;
+    });
+    Object.assign(f.repo, { findOpenPullRequest: find });
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({ code: "upstream" });
+
+    // The rollback runbook's read-only query must find this pending draft claim.
+    const pending = () =>
+      f.engine.database.sqlite
+        .prepare(
+          "SELECT project_id, attempt, expected_head FROM external_effect WHERE key LIKE 'pull-open:%' AND result IS NULL;",
+        )
+        .all();
+    expect(pending()).toEqual([
+      expect.objectContaining({ project_id: f.projectId, expected_head: saved?.headSha }),
+    ]);
+    lookupState = "ready";
+    expect(await fails(f, f.call, "pr_open", input)).toMatchObject({
+      code: "conflict",
+      message: expect.stringContaining("restore it to Draft"),
+    });
+    expect(() =>
+      f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "alternate" }),
+    ).toThrow(/Recover an unconfirmed PR opening/u);
+
+    // The owner verified the original PR on the host and restored it to Draft.
+    lookupState = "draft";
+    expect(await ok(f, f.call, "pr_open", input)).toMatchObject({
+      number: saved?.number,
+      draft: true,
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pending()).toEqual([]);
+    expect(f.engine.log.list({ types: ["issue.pull_open_reconciled"] })).toHaveLength(1);
+    expect(() =>
+      f.engine.board.setProjectRepository(f.projectId, { repo: REPO, baseBranch: "alternate" }),
+    ).not.toThrow();
   });
 
   it("does not adopt a lookup whose scoped status disagrees or resend the mutation", async () => {

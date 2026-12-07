@@ -1,6 +1,6 @@
 import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { aliasNear, scriptedModel, setup } from "./helpers.js";
 
 /** A real id anywhere in model input would mean the alias table was skipped (06 §2). */
@@ -56,8 +56,13 @@ describe("a request from chat to a Worker", () => {
       },
     });
 
+    const run = vi.spyOn(s.engine.connector, "run");
     const chat = s.engine.postChat(s.projectId, s.ownerId, "The export button does nothing.");
     await s.engine.idle();
+    for (const role of ["coordinator", "orchestrator"]) {
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ role, maxSteps: 25 }));
+    }
+    run.mockRestore();
 
     const [thread] = s.engine.board.listThreads(s.projectId);
     if (thread === undefined) throw new Error("no thread");

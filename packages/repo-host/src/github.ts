@@ -163,6 +163,7 @@ function hasNextPage(link: string | null): boolean {
 }
 
 export class GitHubRepoHost implements RepoHost {
+  readonly supportsDraftPullRequests = true;
   private readonly token: string;
   private readonly apiUrl: string;
   private readonly graphqlUrl: string | undefined;
@@ -338,12 +339,13 @@ export class GitHubRepoHost implements RepoHost {
     const prefix = repoPath(input.repo);
     validateBranch(input.head);
     validateBranch(input.base);
-    const { title, head, base, body } = input;
+    const { title, head, base, body, draft } = input;
     const response = await this.request(`${this.apiUrl}${prefix}/pulls`, "POST", {
       title,
       head,
       base,
       body,
+      ...(draft ? { draft } : {}),
     });
     if (!response.ok) {
       const error = await this.httpError(response, false, [title, body]);
@@ -359,7 +361,12 @@ export class GitHubRepoHost implements RepoHost {
       throw error;
     }
     const data = obj(await tryJson(response));
-    return { number: num(data.number), url: str(data.html_url), headSha: str(obj(data.head).sha) };
+    return {
+      number: num(data.number),
+      url: str(data.html_url),
+      headSha: str(obj(data.head).sha),
+      ...(data.draft === true ? { draft: true } : {}),
+    };
   }
 
   async findOpenPullRequest(input: Parameters<RepoHost["openPullRequest"]>[0]) {
@@ -376,7 +383,12 @@ export class GitHubRepoHost implements RepoHost {
     // An incomplete page cannot prove uniqueness.
     if (data.length >= 100) return null;
     const matches = data.map(obj).filter((pull) => {
-      if (pull.state !== "open" || pull.title !== input.title || (pull.body ?? "") !== input.body)
+      if (
+        pull.state !== "open" ||
+        pull.title !== input.title ||
+        (pull.body ?? "") !== input.body ||
+        (input.draft && pull.draft !== true)
+      )
         return false;
       const head = obj(pull.head);
       const base = obj(pull.base);
@@ -391,7 +403,12 @@ export class GitHubRepoHost implements RepoHost {
     const row = matches.length === 1 ? matches[0] : undefined;
     return row === undefined
       ? null
-      : { number: num(row.number), url: str(row.html_url), headSha: str(obj(row.head).sha) };
+      : {
+          number: num(row.number),
+          url: str(row.html_url),
+          headSha: str(obj(row.head).sha),
+          ...(typeof row.draft === "boolean" ? { draft: row.draft } : {}),
+        };
   }
 
   async pullRequestHead(repo: string, pr: number): Promise<string> {

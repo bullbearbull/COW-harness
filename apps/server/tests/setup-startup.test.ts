@@ -165,7 +165,7 @@ it("seeds explore across real native restarts without replacing existing role se
           fallbackModels: [],
           writesBranch: false,
           tools: ["read_file", "list_dir", "search_code", "git_status", "git_diff", "git_log"],
-          limits: { maxRunMinutes: 20, maxSteps: 40, maxConcurrent: 2 },
+          limits: { maxRunMinutes: 20, maxSteps: 100, maxConcurrent: 2 },
           effort: { default: "medium", allowed: ["low", "medium", "high"] },
         },
       });
@@ -181,6 +181,7 @@ it("seeds explore across real native restarts without replacing existing role se
     const custom = testRole("explore", {
       defaultModel: "changed",
       displayName: "Custom reader",
+      limits: { maxRunMinutes: 20, maxSteps: 40, maxConcurrent: 2 },
       tools: ["git_log"],
       rules: "Report the current branch history.",
     });
@@ -218,6 +219,59 @@ it.each(["", "   "])(
       expect(exit.mock.calls).toEqual([[1]]);
       expect(stderr.mock.calls).toEqual([
         ["COW_COORDINATOR_MODEL is required and must not be blank"],
+      ]);
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it.each([1, 1000])("passes the validated per-turn limit %i to the engine", async (limit) => {
+  const intercepted = new Error("Fixture engine construction");
+  const engine = vi.fn(function FixtureEngine() {
+    throw intercepted;
+  });
+  vi.doMock("../src/engine.js", () => ({ Engine: engine }));
+  vi.stubEnv("COW_COORDINATOR_MODEL", "fixture");
+  vi.stubEnv("COW_OWNER_TOKEN", "fixture-owner-token-not-a-secret");
+  vi.stubEnv("COW_DATABASE", ":memory:");
+  vi.stubEnv("COW_MODELS", "{}");
+  vi.stubEnv("COW_MCP_READ_TOKEN", undefined);
+  vi.stubEnv("COW_REPO_HOST", undefined);
+  vi.stubEnv("COW_RUNNER_URL", undefined);
+  vi.stubEnv("COW_PLAN_PRESETS_ENABLED", undefined);
+  vi.stubEnv("COW_AGENT_TURN_MAX_STEPS", String(limit));
+  try {
+    await expect(vi.importActual(`../src/main.ts?turn-limit-current-${limit}`)).rejects.toBe(
+      intercepted,
+    );
+    expect(engine).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ maxSteps: limit }));
+  } finally {
+    vi.doUnmock("../src/engine.js");
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each(["", "0", "-1", "1001", "0x20", "1.5", "2e1", "001", "25\n", "not-a-number-fixture"])(
+  "rejects an invalid per-turn limit before startup (%#)",
+  async (value) => {
+    const exited = new Error("Fixture process exit");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw exited;
+    });
+    vi.stubEnv("COW_COORDINATOR_MODEL", "fixture");
+    vi.stubEnv("COW_MODELS", "");
+    vi.stubEnv("COW_AGENT_TURN_MAX_STEPS", value);
+    try {
+      await expect(
+        vi.importActual(`../src/main.ts?turn-limit-invalid-${Buffer.from(value).toString("hex")}`),
+      ).rejects.toBe(exited);
+      expect(exit.mock.calls).toEqual([[1]]);
+      expect(stderr.mock.calls).toEqual([
+        ["COW_AGENT_TURN_MAX_STEPS must be a decimal integer from 1 to 1000."],
       ]);
     } finally {
       exit.mockRestore();

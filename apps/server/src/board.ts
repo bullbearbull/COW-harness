@@ -53,10 +53,16 @@ import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
 
 export class RepositoryChangeConflict extends ToolFailure {
-  constructor(readonly pendingRepositoryEffects: number) {
+  constructor(
+    readonly pendingRepositoryEffects: number,
+    hasPendingPullOpen: boolean,
+  ) {
     super(
       "conflict",
-      `The repository or base branch cannot change while ${pendingRepositoryEffects} repository decisions or effect claims remain.`,
+      `The repository or base branch cannot change while ${pendingRepositoryEffects} repository decisions or effect claims remain.` +
+        (hasPendingPullOpen
+          ? " For an unconfirmed PR, verify its origin before returning an open PR to Draft and retrying the original request. See Recover an unconfirmed PR opening in the deployment guide."
+          : ""),
     );
   }
 }
@@ -289,7 +295,11 @@ export class Board extends BoardData {
         (project.settings.baseBranch ?? "main") !== repository.baseBranch
       ) {
         const pending = this.#pendingRepositoryEffects(id);
-        if (pending !== 0) throw new RepositoryChangeConflict(pending);
+        if (pending.size !== 0)
+          throw new RepositoryChangeConflict(
+            pending.size,
+            [...pending].some((key) => key.startsWith("pull-open:")),
+          );
         if (this.#hasRepositoryWork(id)) {
           throw new ToolFailure(
             "conflict",
@@ -305,7 +315,7 @@ export class Board extends BoardData {
     });
   }
 
-  #pendingRepositoryEffects(projectId: string): number {
+  #pendingRepositoryEffects(projectId: string): Set<string> {
     const pending = new Set(
       this.#db
         .select({ key: t.externalEffect.key })
@@ -353,7 +363,7 @@ export class Board extends BoardData {
         pending.add(key);
       }
     }
-    return pending.size;
+    return pending;
   }
 
   #hasRepositoryWork(projectId: string): boolean {

@@ -334,6 +334,22 @@ describe("local git repo host", () => {
     await expect(f.open()).resolves.toMatchObject({ number: 1 });
   });
 
+  it("persists draft proof across local fake host restarts without adopting an ordinary PR", async () => {
+    const f = await fixture();
+    const input = {
+      repo: REPO,
+      base: "main",
+      head: "cow/change",
+      title: "Draft fixture",
+      body: "Details",
+    };
+    await f.adapter.openPullRequest(input);
+    await expect(f.reopen().findOpenPullRequest({ ...input, draft: true })).resolves.toBeNull();
+    const draft = await f.adapter.openPullRequest({ ...input, draft: true });
+    expect(draft).toMatchObject({ number: 2, headSha: f.head, draft: true });
+    await expect(f.reopen().findOpenPullRequest({ ...input, draft: true })).resolves.toEqual(draft);
+  });
+
   it("tracks per-repository PR numbers and follows new branch heads", async () => {
     const f = await fixture();
     await expect(f.open()).resolves.toEqual({
