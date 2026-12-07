@@ -486,10 +486,19 @@ it("only recovers unrecorded evidence for the current cycle on startup", async (
       BEFORE INSERT ON project_budget_stop BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;`);
     turn(engine, old.id, { costUsd: 10 });
     clock.advance(1_000);
-    turn(engine, current.id, { costUsd: 9.8 });
+    const crossing = turn(engine, current.id, { costUsd: 9.8 });
+    clock.advance(1);
+    turn(engine, current.id, { costUsd: 0 });
     expect(view(engine, current.id).status).toBe("threshold_reached_unrecorded");
     await engine.close();
     const model = scriptedModel([]).model;
+    const legacyV28 = new Database(databasePath);
+    try {
+      expect(legacyV28.pragma("user_version", { simple: true })).toBe(28);
+      legacyV28.exec("DROP TABLE project_budget_usage; DROP INDEX event_model_budget_seq");
+    } finally {
+      legacyV28.close();
+    }
     engine = new Engine({
       databasePath,
       clock,
@@ -499,6 +508,14 @@ it("only recovers unrecorded evidence for the current cycle on startup", async (
       defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
     });
     expect(view(engine, old.id)).toMatchObject({ status: "tracking", stop: null });
+    expect(
+      engine.database.sqlite
+        .prepare(`SELECT e.id FROM project_budget_stop s
+      JOIN event e ON s.cause_seq=e.seq WHERE s.project_id=?`)
+        .get(current.id),
+    ).toEqual({
+      id: crossing.id,
+    });
     expect(view(engine, current.id)).toMatchObject({
       status: "stop_requested",
       stop: { evidence: { knownUsed: "9.8", cycleStart: "2026-12-05T00:00:00.000Z" } },
@@ -506,5 +523,134 @@ it("only recovers unrecorded evidence for the current cycle on startup", async (
   } finally {
     await engine.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("persists exact dual-unit rollups; steady turns and owner reads never refold prior history", async () => {
+  const s = setup();
+  const { engine } = s;
+  const db = engine.database.sqlite;
+  try {
+    const p = project(s, { ...budget, allowance: 100 });
+    turn(engine, p.id, { costUsd: 0.1, inputTokens: 7, outputTokens: 2 }, "coordinator");
+    const prepare = vi.spyOn(db, "prepare");
+    const repeated = {
+      id: engine.ids.next("evt"),
+      projectId: p.id,
+      threadId: null,
+      actor: { kind: "orchestrator" as const, id: engine.system.id },
+      type: "model.turn" as const,
+      trust: "relay" as const,
+      payload: { costUsd: 0.2, outputTokens: 3 },
+    };
+    engine.log.append(repeated);
+    expect(() => engine.log.append(repeated)).toThrow();
+    turn(engine, p.id, { costUsd: null, inputTokens: 1, outputTokens: true });
+    const rolledUp = view(engine, p.id);
+    expect(rolledUp.usage).toMatchObject({ knownUsed: "0.3", unknownCalls: 1 });
+    const stmt = prepare.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes("INDEXED BY"));
+    expect(stmt.length).toBeGreaterThan(0);
+    expect(
+      stmt.every((sql) => sql.includes("event_model_budget_seq") && sql.includes("seq > ?")),
+    ).toBe(true);
+    const before = db.prepare(
+      "SELECT state, latest_seq FROM project_budget_usage WHERE project_id=?",
+    );
+    const saved = before.get(p.id) as { state: string; latest_seq: number };
+    expect(JSON.parse(saved.state)).toMatchObject({
+      usd: "0.3",
+      tokens: "13",
+      unknownUsd: 1,
+      unknownTokens: 2,
+    });
+    const detach = engine.log.subscribeBeforeCommit(({ line }) => {
+      if (line.type === "model.turn") throw new Error("abort after derived update");
+    });
+    try {
+      expect(() => turn(engine, p.id, { costUsd: 0.9, inputTokens: 500 })).toThrow(
+        "abort after derived update",
+      );
+    } finally {
+      detach();
+    }
+    expect(before.get(p.id)).toEqual(saved);
+    db.prepare("DELETE FROM project_budget_usage WHERE project_id=?").run(p.id);
+    expect(view(engine, p.id)).toEqual(rolledUp);
+    expect(before.get(p.id)).toBeUndefined(); // GET projection does not write.
+  } finally {
+    await engine.close();
+  }
+});
+
+it("keeps a normal rollup across restart and refreshes unit and settings independently", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-project-budget-rollup-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const s = setup({ databasePath });
+  const { clock } = s;
+  let engine = s.engine;
+  try {
+    const p = project(s, { ...budget, allowance: 100 });
+    turn(engine, p.id, { costUsd: 0.1, inputTokens: 3, outputTokens: 1 });
+    const model = scriptedModel([]).model;
+    await engine.close();
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model }, "test-model": { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    const db = engine.database.sqlite;
+    const prepare = vi.spyOn(db, "prepare");
+    turn(engine, p.id, { costUsd: 0.2, inputTokens: 4 });
+    expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "0.3", unknownCalls: 0 });
+    expect(
+      prepare.mock.calls.some(([sql]) => sql.includes("INDEXED BY event_model_usage_history")),
+    ).toBe(false);
+    db.prepare("UPDATE project SET settings=? WHERE id=?").run(
+      JSON.stringify({ budget: { ...budget, unit: "tokens", allowance: 9 } }),
+      p.id,
+    );
+    expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "8", unknownCalls: 1 });
+    turn(engine, p.id, { costUsd: null, inputTokens: 1, outputTokens: 0 });
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      stop: { evidence: { knownUsed: "9", unknownCalls: 1 } },
+    });
+  } finally {
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("does not advance a watermark past a lower-sequence turn still in the future", async () => {
+  const s = setup();
+  const { engine, clock } = s;
+  try {
+    const p = project(s);
+    const db = engine.database.sqlite;
+    db.prepare(`INSERT INTO event (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES ('future-low-seq',?,'model.turn','worker',?,'relay',5,?,'{"costUsd":5.8}')`).run(
+      p.id,
+      engine.system.id,
+      new Date(clock.now() + 1_000).toISOString(),
+    );
+    turn(engine, p.id, { costUsd: 4 });
+    expect(view(engine, p.id).usage).toMatchObject({ knownUsed: "4" });
+    clock.advance(1_000);
+    expect(view(engine, p.id)).toMatchObject({
+      status: "threshold_reached_unrecorded",
+      usage: { knownUsed: "9.8" },
+    });
+    turn(engine, p.id, { costUsd: 0 });
+    expect(
+      db
+        .prepare(`SELECT e.id FROM project_budget_stop s JOIN event e ON s.cause_seq=e.seq
+      WHERE s.project_id=?`)
+        .get(p.id),
+    ).toEqual({ id: "future-low-seq" });
+  } finally {
+    await engine.close();
   }
 });

@@ -12,7 +12,7 @@ const contributingLayers = new Set<string>(["coordinator", "orchestrator", "work
 
 type Decimal = { units: bigint; scale: number };
 
-function decimal(value: number): Decimal {
+function decimal(value: number | string): Decimal {
   const [mantissa = "0", exponent = "0"] = value.toString().split("e");
   const [whole = "0", fraction = ""] = mantissa.split(".");
   const units = BigInt(whole + fraction);
@@ -52,7 +52,14 @@ export interface ProjectBudgetUsage {
   truncated: boolean;
   thresholdPercent: number;
   thresholdReached: boolean;
+  causeKind?: "last_seen";
 }
+
+type Rollup = { settingsKey: string; lastAt: number; firstCross: number | null } & Record<
+  "usd" | "tokens",
+  string
+> &
+  Record<"unknownUsd" | "unknownTokens", number>;
 
 function usage(
   db: OpenedDatabase,
@@ -60,65 +67,91 @@ function usage(
   config: ProjectBudget,
   at: number,
   through = Number.MAX_SAFE_INTEGER,
-): { evidence: ProjectBudgetUsage; latestSeq: number } {
+  write = false,
+  rebuild = false,
+): { latestSeq: number; firstCross: number | null; evidence: ProjectBudgetUsage } {
   const cycleStart = budgetCycle(config.resetCron, at);
   if (cycleStart === null) throw new Error("Invalid project budget schedule.");
-  // Stream the entire cycle: known usage is a lower bound only because of unknown calls.
-  const entries = db.sqlite
-    .prepare(`SELECT seq,
-    json_type(payload, '$.costUsd') AS costType,
-    json_extract(payload, '$.costUsd') AS cost,
-    json_type(payload, '$.inputTokens') AS inputType,
-    json_extract(payload, '$.inputTokens') AS input,
-    json_type(payload, '$.outputTokens') AS outputType,
-    json_extract(payload, '$.outputTokens') AS output
-  FROM event WHERE project_id = ? AND type = 'model.turn' AND trust = 'relay'
-    AND actor_kind IN ('coordinator','orchestrator','worker') AND seq <= ?
-    AND unixepoch(ts, 'subsec') BETWEEN ? AND ?`)
-    .iterate(projectId, through, Date.parse(cycleStart) / 1000, at / 1000) as Iterable<{
-    seq: number;
-    costType: string | null;
-    cost: unknown;
-    inputType: string | null;
-    input: unknown;
-    outputType: string | null;
-    output: unknown;
-  }>;
-  let latestSeq = 0;
-  let total: Decimal = { units: 0n, scale: 0 };
-  let unknownCalls = 0;
-  for (const row of entries) {
-    latestSeq = Math.max(latestSeq, row.seq);
-    let partial = false;
-    const values =
-      config.unit === "usd"
-        ? [[row.costType, row.cost]]
-        : [
-            [row.inputType, row.input],
-            [row.outputType, row.output],
-          ];
-    for (const [type, value] of values) {
-      if (
-        (type === "integer" || type === "real") &&
-        typeof value === "number" &&
-        value >= 0 &&
-        value <= 1e15 &&
-        (config.unit === "usd" || Number.isInteger(value))
-      )
-        total = add(total, decimal(value));
-      else partial = true;
-    }
-    if (partial) unknownCalls++;
-  }
-  // A partial ledger can prove a breach, but never a remaining balance.
   const thresholdPercent = config.mode === "soft" ? config.maxPercent : 100;
+  const settingsKey = JSON.stringify(config);
+  const cached = db.sqlite
+    .prepare(`SELECT latest_seq AS seq,state FROM project_budget_usage
+    WHERE project_id=? AND cycle_start=?`)
+    .get(projectId, cycleStart) as { seq: number; state: string } | undefined;
+  const previous = cached === undefined ? undefined : (JSON.parse(cached.state) as Rollup);
+  const canSave =
+    previous === undefined || (at >= previous.lastAt && through >= (cached?.seq ?? 0));
+  const resume =
+    !rebuild && canSave && previous?.settingsKey === settingsKey ? previous : undefined;
+  let latestSeq = resume === undefined ? 0 : (cached?.seq ?? 0);
+  let {
+    firstCross = null,
+    lastAt = Date.parse(cycleStart),
+    unknownUsd = 0,
+    unknownTokens = 0,
+  } = resume ?? {};
+  let usd = decimal(resume?.usd ?? "0");
+  let tokens = decimal(resume?.tokens ?? "0");
+  // Full chronological rebuilds use the time index; steady-state reads only see the new suffix.
+  const index = resume === undefined ? "event_model_usage_history" : "event_model_budget_seq";
+  const entries = db.sqlite
+    .prepare(`SELECT seq, ts, payload FROM event INDEXED BY ${index}
+    WHERE project_id=? AND type='model.turn' AND trust='relay'
+      AND actor_kind IN ('coordinator','orchestrator','worker') AND seq > ? AND seq <= ?
+      AND unixepoch(ts, 'subsec') BETWEEN ? AND ?
+    ORDER BY unixepoch(ts, 'subsec'), seq`)
+    .iterate(projectId, latestSeq, through, Date.parse(cycleStart) / 1000, at / 1000) as Iterable<{
+    seq: number;
+    ts: string;
+    payload: string;
+  }>;
+  const known = (value: unknown): value is number =>
+    typeof value === "number" && value >= 0 && value <= 1e15;
+  for (const row of entries) {
+    const turnAt = Date.parse(row.ts);
+    if (turnAt < lastAt && resume !== undefined)
+      return usage(db, projectId, config, at, through, write, true);
+    lastAt = turnAt;
+    latestSeq = Math.max(latestSeq, row.seq);
+    const { costUsd, inputTokens, outputTokens } = JSON.parse(row.payload) ?? {};
+    if (known(costUsd)) usd = add(usd, decimal(costUsd));
+    else unknownUsd++;
+    const inputKnown = known(inputTokens) && Number.isInteger(inputTokens);
+    const outputKnown = known(outputTokens) && Number.isInteger(outputTokens);
+    if (inputKnown) tokens = add(tokens, decimal(inputTokens));
+    if (outputKnown) tokens = add(tokens, decimal(outputTokens));
+    if (!inputKnown || !outputKnown) unknownTokens++;
+    const subtotal = config.unit === "usd" ? usd : tokens;
+    if (firstCross === null && crosses(subtotal, config.allowance, thresholdPercent))
+      firstCross = row.seq;
+  }
+  if (write && canSave && latestSeq !== 0 && (resume === undefined || latestSeq !== cached?.seq)) {
+    const state: Rollup = {
+      settingsKey,
+      firstCross,
+      lastAt,
+      usd: asText(usd),
+      tokens: asText(tokens),
+      unknownUsd,
+      unknownTokens,
+    };
+    const bind = { projectId, cycleStart, latestSeq, state: JSON.stringify(state), at: at / 1000 };
+    db.sqlite
+      .prepare(`INSERT INTO project_budget_usage SELECT @projectId,@cycleStart,@latestSeq,@state WHERE NOT EXISTS
+      (SELECT 1 FROM event WHERE type='model.turn' AND project_id=@projectId
+        AND unixepoch(ts,'subsec')>@at AND seq<=@latestSeq)
+      ON CONFLICT (project_id, cycle_start) DO UPDATE SET latest_seq=excluded.latest_seq,state=excluded.state`)
+      .run(bind);
+  }
+  const total = config.unit === "usd" ? usd : tokens;
   return {
     latestSeq,
+    firstCross,
     evidence: {
       cycleStart,
       unit: config.unit,
       knownUsed: asText(total),
-      unknownCalls,
+      unknownCalls: config.unit === "usd" ? unknownUsd : unknownTokens,
       truncated: false,
       thresholdPercent,
       thresholdReached: crosses(total, config.allowance, thresholdPercent),
@@ -174,23 +207,25 @@ export function attachProjectBudgetMonitoring(
 ): () => void {
   const evaluate = (projectId: string, at: number, through?: number) => {
     try {
+      const parsed = ProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
+      if (!parsed.success) return;
+      const config = parsed.data;
+      const { evidence, latestSeq, firstCross } = log.savepoint(() =>
+        usage(db, projectId, config, at, through, true),
+      );
+      if (!evidence.thresholdReached || stopRow(db, projectId)) return;
       log.savepoint(() => {
-        const parsed = ProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
-        if (!parsed.success || stopRow(db, projectId)) return;
-        const config = parsed.data;
-        const { evidence, latestSeq } = usage(db, projectId, config, at, through);
-        if (!evidence.thresholdReached) return;
         const now = clock.now();
         db.db
           .insert(projectBudgetStop)
           .values({
             projectId,
-            causeSeq: through ?? latestSeq,
+            causeSeq: firstCross ?? latestSeq,
             mode: config.mode,
             requestedAt: new Date(now).toISOString(),
             graceUntil: config.mode === "soft" ? new Date(now + GRACE_MS).toISOString() : null,
             settings: config,
-            evidence,
+            evidence: firstCross === null ? { ...evidence, causeKind: "last_seen" } : evidence,
           })
           .onConflictDoNothing()
           .run();
