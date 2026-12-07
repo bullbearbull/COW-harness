@@ -113,6 +113,7 @@ interface WorkerDeps {
     cleanupRetryMs?: number;
     finalizationMs?: number;
     terminalRetryMs?: number;
+    readTerminalMaxRetryMs?: number;
   };
 }
 
@@ -181,7 +182,7 @@ interface Runtime {
   journalResultRedacted?: true;
   terminal?: TerminalRecord;
   readTerminalIntent?: Outcome;
-  readTerminalRetries?: number;
+  readTerminalRetryDelay?: number;
   readTerminalRetryScheduled?: boolean;
   terminalFailureRecorded?: boolean;
   terminalCommitted?: boolean;
@@ -223,6 +224,7 @@ const FINALIZATION_MS = 120_000;
 const TERMINAL_ATTEMPTS = 3;
 const QUEUED_GATE_ATTEMPTS = 3;
 const TERMINAL_RETRY_MS = 100;
+const READ_TERMINAL_MAX_RETRY_MS = 60_000;
 const FIRST_ACTIVITY_NOTICE_RETRIES = 3;
 const FIRST_ACTIVITY_NOTICE_RETRY_MS = 1_000;
 const TIMER_MAX_MS = 2_147_483_647;
@@ -805,14 +807,15 @@ export class BuiltinWorkers implements WorkerGateway {
     await this.#releaseAfterLateDiscard(session);
   }
 
-  async #retryTerminalStorage(operation: () => void): Promise<void> {
+  async #retryTerminalStorage(operation: () => void, signal?: AbortSignal): Promise<void> {
     for (let attempt = 1; ; attempt++) {
+      signal?.throwIfAborted();
       try {
         operation();
         return;
       } catch (error) {
         if (error instanceof ReadOwnershipLost || attempt >= TERMINAL_ATTEMPTS) throw error;
-        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS, signal);
       }
     }
   }
@@ -1485,13 +1488,19 @@ export class BuiltinWorkers implements WorkerGateway {
     // A cancel awaiting the main turn can resume after that turn committed.
     if (this.#runs.get(session.row.id) !== session) return Promise.resolve();
     if (session.finishing === undefined) {
+      // Shutdown drains active work; it must not restart a sleeping retry.
+      if (session.readTerminalRetryScheduled && this.#shutdown.signal.aborted)
+        return Promise.resolve();
       session.closing = true;
       session.deadline?.clear();
       if (session.owner !== undefined) session.readTerminalIntent ??= outcome;
       session.finishing = Promise.resolve()
         .then(async () => {
           if (session.owner !== undefined) {
-            await this.#retryTerminalStorage(() => session.owner?.assert());
+            await this.#retryTerminalStorage(
+              () => session.owner?.assert(),
+              session.readTerminalRetryDelay === undefined ? undefined : this.#shutdown.signal,
+            );
           }
           session.terminal ??= await this.#collectTerminal(
             session,
@@ -1501,8 +1510,7 @@ export class BuiltinWorkers implements WorkerGateway {
         })
         .catch((error: unknown) => {
           if (error instanceof ReadOwnershipLost) this.#runs.delete(session.row.id);
-          else if (session.readPreparationDiscarded && session.terminal === undefined)
-            this.#scheduleReadTerminal(session);
+          else if (session.readPreparationDiscarded) this.#scheduleReadTerminal(session);
           throw error;
         })
         .finally(() => {
@@ -1515,27 +1523,27 @@ export class BuiltinWorkers implements WorkerGateway {
   #scheduleReadTerminal(session: Runtime): void {
     const signal = this.#shutdown.signal;
     const outcome = session.readTerminalIntent;
-    const retries = session.readTerminalRetries ?? 0;
-    if (
-      outcome === undefined ||
-      signal.aborted ||
-      !this.#deps.log.isOpen ||
-      session.readTerminalRetryScheduled ||
-      retries >= TERMINAL_ATTEMPTS
-    )
-      return;
-    session.readTerminalRetries = retries + 1;
+    const canRetry = () =>
+      !signal.aborted &&
+      this.#deps.log.isOpen &&
+      !session.terminalCommitted &&
+      this.#runs.get(session.row.id) === session;
+    if (outcome === undefined || session.readTerminalRetryScheduled || !canRetry()) return;
+
+    const cap = this.#deps.limits?.readTerminalMaxRetryMs ?? READ_TERMINAL_MAX_RETRY_MS;
+    const delay = Math.min(
+      session.readTerminalRetryDelay ?? this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS,
+      cap,
+    );
+    session.readTerminalRetryDelay = Math.min(delay * 2, cap);
     session.readTerminalRetryScheduled = true;
-    const delay = (this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS) * 2 ** retries;
     void waitForInterval(delay, signal)
       .then(() => {
         session.readTerminalRetryScheduled = false;
-        if (!signal.aborted && this.#deps.log.isOpen) return this.#finish(session, outcome);
+        if (canRetry()) return this.#finish(session, outcome);
       })
-      .catch((error: unknown) => {
-        if (!signal.aborted && !(error instanceof ReadOwnershipLost))
-          console.error("Could not record the retried read Worker terminal.");
-      });
+      // The first failure is observed by the turn or caller, not logged on every retry.
+      .catch(() => {});
   }
 
   async #persistRedactedHold(session: Runtime, outcome: Outcome["kind"]): Promise<boolean> {
@@ -1611,8 +1619,9 @@ export class BuiltinWorkers implements WorkerGateway {
     if (stopped && abandoned !== undefined && session.owner !== undefined) {
       // A failed audit read is not evidence that discard failed. Retain the
       // confirmed result so retrying terminal work cannot re-call the adapter.
-      await this.#retryTerminalStorage(() =>
-        this.#event(session, "session.prepare_discarded", { outcome: outcome.kind }),
+      await this.#retryTerminalStorage(
+        () => this.#event(session, "session.prepare_discarded", { outcome: outcome.kind }),
+        session.readTerminalRetryDelay === undefined ? undefined : this.#shutdown.signal,
       );
     }
     let finalized = false;
@@ -1741,7 +1750,9 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #recordTerminal(session: Runtime, terminal: TerminalRecord): Promise<void> {
+    const signal = session.readTerminalRetryDelay === undefined ? undefined : this.#shutdown.signal;
     for (let attempt = 1; ; attempt++) {
+      signal?.throwIfAborted();
       if (!this.#deps.log.isOpen) return;
       try {
         this.#persistTerminal(session, terminal);
@@ -1759,12 +1770,13 @@ export class BuiltinWorkers implements WorkerGateway {
               session.terminalFailureRecorded = true;
             } catch {
               // If even this stand-alone event is unwritable, fail visibly.
-              console.error("Could not record the Worker terminal write failure.");
+              if (!session.readPreparationDiscarded)
+                console.error("Could not record the Worker terminal write failure.");
             }
           }
           throw error;
         }
-        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS);
+        await waitForInterval(this.#deps.limits?.terminalRetryMs ?? TERMINAL_RETRY_MS, signal);
       }
     }
     session.terminalCommitted = true;
