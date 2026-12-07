@@ -30,6 +30,7 @@ import { type McpOptions, registerMcp } from "./mcp.js";
 import { registerMemoryRoutes } from "./memory.js";
 import { registerMergeLineCommentRoutes } from "./merge-line-comments.js";
 import { registerProjectRoutes } from "./projects.js";
+import { registerReadRecoveryRoutes } from "./read-recovery.js";
 import { registerSetupRoutes, type SetupOptions } from "./setup.js";
 import { registerThreadRoutes, threadView } from "./threads.js";
 import { registerUsageRoutes } from "./usage.js";
@@ -186,6 +187,7 @@ export function createApi(engine: Engine, options: ApiOptions): Hono<ApiEnv> {
   if (options.mcp !== undefined) registerMcp(app, engine, authenticate(true), options.mcp);
 
   registerProjectRoutes(app, engine);
+  registerReadRecoveryRoutes(app, engine);
   registerSetupRoutes(app, engine, options.setup ?? {});
   registerUsageRoutes(app, engine);
 

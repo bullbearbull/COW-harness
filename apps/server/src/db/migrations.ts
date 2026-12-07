@@ -632,6 +632,34 @@ CREATE TABLE IF NOT EXISTS read_worker_receipt (
     REFERENCES read_worker_owner(project_id, role_id, session_id)
 );
 `,
+  `
+CREATE TABLE IF NOT EXISTS read_recovery_batch (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  boot_id TEXT NOT NULL,
+  notice_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, boot_id)
+);
+CREATE TABLE IF NOT EXISTS read_recovery_ticket (
+  project_id TEXT NOT NULL,
+  boot_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  checkpoint INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  choice TEXT CHECK (choice IS NULL OR choice IN ('continue', 'do_not_send')),
+  chosen_by TEXT REFERENCES actor(id),
+  chosen_at INTEGER,
+  CHECK ((choice IS NULL AND chosen_by IS NULL AND chosen_at IS NULL)
+    OR (choice IS NOT NULL AND chosen_by IS NOT NULL AND chosen_at IS NOT NULL)),
+  PRIMARY KEY (project_id, session_id, generation, checkpoint),
+  FOREIGN KEY (project_id, boot_id) REFERENCES read_recovery_batch(project_id, boot_id),
+  FOREIGN KEY (project_id, role_id, session_id)
+    REFERENCES read_worker_owner(project_id, role_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS read_recovery_ticket_batch ON read_recovery_ticket(project_id, boot_id);
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;
