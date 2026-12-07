@@ -38,6 +38,7 @@ import {
   REDACTED_HOLD_STORAGE_NOTICE,
   REDACTED_RESULT_NOTICE,
 } from "../src/workers/result-protection.js";
+import { warnInterruptedCustomRunnerPreparation } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
 import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
 import {
@@ -1242,6 +1243,158 @@ describe("Worker finalization", () => {
     await f.finalizer.recover();
     expect(f.engine.board.getSession(f.session)?.finalizedAt).toEqual(expect.any(String));
     expect(proof).toHaveBeenCalledTimes(3);
+  });
+
+  it("warns only about retained custom-runner preparation without a full credential", async () => {
+    const f = await fixture();
+    const row = f.engine.board.getSession(f.session);
+    if (row === undefined) throw new Error("Missing fixture session.");
+    const { board, log } = f.engine;
+    const env = { COW_RUNNER_URL: "https://custom-fixture.invalid" };
+    const warn = vi.fn();
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn).not.toHaveBeenCalled();
+    board.beginFinish(f.session, "canceled");
+    const preparing = {
+      type: "session.preparing",
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      actor: { kind: "worker" as const, id: row.workerId },
+      trust: "relay" as const,
+      payload: { sessionId: row.id },
+    };
+    log.append(preparing);
+    warnInterruptedCustomRunnerPreparation(
+      { COW_RUNNER_URL: "http://runner:8788" },
+      board,
+      log,
+      warn,
+    );
+    warnInterruptedCustomRunnerPreparation(
+      { ...env, COW_RUNNER_TOKEN: "fixture-full-token-for-test" },
+      board,
+      log,
+      warn,
+    );
+    expect(warn).not.toHaveBeenCalled();
+    const before = board.getSession(f.session);
+    const events = log.list({ projectId: f.projectId, sessionId: row.id });
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn.mock.calls).toEqual([
+      [
+        "Interrupted Worker preparation is retained. Configure the same custom runner's full credential before restarting to recover it.",
+      ],
+    ]);
+    expect(board.getSession(f.session)).toEqual(before);
+    expect(log.list({ projectId: f.projectId, sessionId: row.id })).toEqual(events);
+    log.append({ ...preparing, type: "session.prepare_discarded" });
+    warnInterruptedCustomRunnerPreparation(env, board, log, warn);
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "requires the original Runner configuration before reconciling bare absence (same=%s)",
+    async (same) => {
+      const f = await fixture();
+      const row = f.engine.board.getSession(f.session);
+      if (row === undefined) throw new Error("Missing fixture session.");
+      f.engine.board.beginFinish(f.session, "canceled");
+      const owner = "a".repeat(64);
+      f.engine.log.append({
+        type: "session.preparing",
+        projectId: f.projectId,
+        threadId: f.call.threadId,
+        actor: { kind: "worker", id: row.workerId },
+        trust: "relay",
+        payload: { sessionId: row.id, issueId: row.issueId, runnerOwnerFingerprint: owner },
+      });
+      const recover = vi.fn(async () => true);
+      Object.assign(f.workspace, {
+        preparationOwner: () => (same ? owner : "b".repeat(64)),
+        recoverInterruptedPreparation: recover,
+      });
+      await f.finalizer.recover();
+      const events = f.engine.log.list({ sessionId: row.id }).map(({ line }) => line);
+      if (same) {
+        expect(recover).toHaveBeenCalledExactlyOnceWith(f.session, {
+          recordGeneration: expect.any(Function),
+        });
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+        expect(events.filter((e) => e.type === "session.prepare_discarded")).toHaveLength(1);
+      } else {
+        expect(recover).not.toHaveBeenCalled();
+        expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+        expect(events.some((e) => e.type === "session.prepare_discarded")).toBe(false);
+        expect(events.find((e) => e.type === "session.finalize_failed")?.payload.error).toBe(
+          "Worker preparation remains locked: restore its original Runner configuration.",
+        );
+      }
+    },
+  );
+
+  it("recovers an interrupted Worker preparation with the same stable Runner identifier", async () => {
+    const f = await fixture();
+    const request = f.workers.started[0];
+    if (request === undefined) throw new Error("Fixture start missing.");
+    const id = "runner-A";
+    let entered = () => {};
+    const preparation = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    Object.assign(f.workspace, { preparationOwner: () => id });
+    vi.spyOn(f.workspace as FinalizationWorkspace, "prepare").mockImplementation(
+      async (_input, signal) => {
+        entered();
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    );
+    vi.spyOn(f.workspace, "discardPreparation").mockRejectedValue(
+      new ToolFailure("upstream", "Fixture cleanup cannot confirm preparation absence."),
+    );
+    const worker = new BuiltinWorkers({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      clock: f.engine.clock,
+      connector: f.engine.connector,
+      workspace: f.workspace,
+      finalizer: f.finalizer,
+    });
+    await worker.start(request);
+    await preparation;
+    await expect(worker.cancel(f.session, "Stop the fixture.")).rejects.toThrow(
+      "The engine could not verify that Worker preparation stopped.",
+    );
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).toBeNull();
+    expect(f.engine.log.list({ types: ["session.preparing"] })[0]?.line.payload).toMatchObject({
+      runnerOwnerFingerprint: id,
+      sessionId: f.session,
+      issueId: f.issueId,
+    });
+
+    const recover = vi.fn(async () => true);
+    const restarted = new WorkerFinalizer({
+      board: f.engine.board,
+      log: f.engine.log,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+      repo: f.repo,
+      workspace: Object.assign(new TestWorkspace(), {
+        preparationOwner: () => id,
+        recoverInterruptedPreparation: recover,
+      }),
+      git: f.git,
+      attempts: 2,
+      retryDelayMs: 0,
+    });
+    await restarted.recover();
+    expect(recover).toHaveBeenCalledExactlyOnceWith(f.session, {
+      recordGeneration: expect.any(Function),
+    });
+    expect(f.engine.board.getSession(f.session)?.finalizedAt).not.toBeNull();
+    expect(f.engine.log.list({ types: ["session.prepare_discarded"] })).toHaveLength(1);
   });
 
   it("journals a selected retirement generation before release, without falling back on missing status", async () => {

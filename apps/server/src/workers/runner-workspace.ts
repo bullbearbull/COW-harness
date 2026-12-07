@@ -2,6 +2,7 @@ import { validateBranch, validateSha } from "../../../../packages/repo-host/src/
 import { RunnerClient, validatedRunnerUrl } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { Board } from "../board.js";
+import type { EventLog } from "../events/log.js";
 import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.js";
 import { hostCall, projectRepo } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
@@ -10,6 +11,7 @@ import { isCheckpointTool, type WorkerToolName } from "./tools.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
+const BUNDLED_RUNNER_URL = "http://runner:8788";
 const HEALTH_MS = 2_000;
 const READ_MS = 10_000;
 export type WriteRunnerStatus =
@@ -22,7 +24,7 @@ export type WriteRunnerStatus =
   | "runner_unavailable"
   | "ready";
 export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
-  disabled: "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+  disabled: "Worker writes are disabled (COW_WORKER_WRITES is set to 0 or empty).",
   not_configured: "Worker writes cannot start: no runner address is configured.",
   missing_runner_credential:
     "Worker writes cannot start: the existing full runner credential is not configured.",
@@ -35,14 +37,77 @@ export const writeRunnerReason: Record<WriteRunnerStatus, string> = {
   ready: "Worker writes are available. Work is retained without publication.",
 };
 
+export function validateBundledComposeRunner(env: Environment): void {
+  if (env.COW_COMPOSE_CUSTOM_RUNNER === "1") {
+    const url = URL.parse(env.COW_RUNNER_URL ?? "");
+    // The custom credential must never be paired with the Compose runner service.
+    if (
+      !url ||
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.hostname.toLowerCase().replace(/\.$/u, "") === "runner"
+    ) {
+      throw new Error("The custom Compose runner requires a different valid runner address.");
+    }
+  }
+  if (env.COW_COMPOSE_CUSTOM_TOKEN_WITHOUT_OVERRIDE === "1") {
+    throw new Error(
+      "A custom Runner credential requires its URL and the custom Runner Compose override.",
+    );
+  }
+  const requested = env.COW_COMPOSE_REQUESTED_RUNNER_URL;
+  if (requested && requested !== BUNDLED_RUNNER_URL) {
+    throw new Error(
+      "Add deploy/docker-compose.custom-runner.yml after the base Compose file for a custom runner.",
+    );
+  }
+}
+
+export function warnInterruptedCustomRunnerPreparation(
+  env: Environment,
+  board: Pick<Board, "unfinished" | "getIssue">,
+  log: Pick<EventLog, "list">,
+  warn: (message: string) => void,
+): void {
+  const url = env.COW_RUNNER_URL;
+  const explicit = env.COW_RUNNER_TOKEN_IS_EXPLICIT;
+  if (!url || url === BUNDLED_RUNNER_URL) return;
+  if ((explicit === undefined || explicit === "1") && env.COW_RUNNER_TOKEN) return;
+  const interrupted = board.unfinished().some(({ session }) => {
+    const issue = board.getIssue(session.issueId);
+    return (
+      issue !== undefined &&
+      log
+        .list({
+          projectId: issue.projectId,
+          sessionId: session.id,
+          types: ["session.preparing", "session.prepared", "session.prepare_discarded"],
+          latest: 1,
+        })
+        .at(-1)?.line.type === "session.preparing"
+    );
+  });
+  if (interrupted) {
+    warn(
+      "Interrupted Worker preparation is retained. Configure the same custom runner's full credential before restarting to recover it.",
+    );
+  }
+}
+
 export function configureWriteRunner(
   env: Environment,
   sourceAvailable: boolean,
   fetch?: typeof globalThis.fetch,
 ) {
-  const enabled = flag(env, "COW_WORKER_WRITES");
+  const enabled = flag(env, "COW_WORKER_WRITES", true);
   const baseUrl = env.COW_RUNNER_URL;
-  const token = env.COW_RUNNER_TOKEN;
+  // Compose marks inherited credentials so an upgraded server cannot probe a
+  // separately configured endpoint with the bundled runner's full token.
+  // A standalone server has no marker and must supply its own token.
+  const explicit = env.COW_RUNNER_TOKEN_IS_EXPLICIT;
+  const token =
+    explicit === undefined || explicit === "1" || baseUrl === BUNDLED_RUNNER_URL
+      ? env.COW_RUNNER_TOKEN
+      : undefined;
   const validCredential =
     token !== undefined && /^[!-~]{24,}$/u.test(token) && token !== env.COW_RUNNER_READ_TOKEN;
   const setup = !baseUrl
@@ -69,6 +134,19 @@ export function configureWriteRunner(
   const health = options && new RunnerClient({ ...options, timeoutMs: HEALTH_MS });
   return {
     client,
+    preparationOwner: (log: EventLog): string | undefined => {
+      if (!options) return undefined;
+      const url = validatedRunnerUrl(
+        options.baseUrl,
+        options.allowPrivateNetwork,
+        options.allowPlaintextRunnerTraffic,
+      );
+      return log.workerMonitorDigest([
+        "runner-preparation-owner-v1",
+        url.origin + url.pathname.replace(/\/+$/u, ""),
+        options.token,
+      ]);
+    },
     status: () => state,
     canStart: () => state === "ready",
     requireStart: (writes: boolean) => {
@@ -140,12 +218,12 @@ export function observeRunnerHealth(probe?: () => Promise<RunnerHealth>) {
 }
 
 export function configureRunner(env: Environment, fetch?: typeof globalThis.fetch) {
-  const writes = flag(env, "COW_WORKER_WRITES");
+  const writes = flag(env, "COW_WORKER_WRITES", true);
   const allowPrivateNetwork = flag(env, "COW_RUNNER_ALLOW_PRIVATE_NETWORK");
   const allowPlaintextRunnerTraffic = flag(env, "COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC");
   const baseUrl = env.COW_RUNNER_URL;
   const token = env.COW_RUNNER_READ_TOKEN;
-  if (allowPlaintextRunnerTraffic && baseUrl && baseUrl !== "http://runner:8788") {
+  if (allowPlaintextRunnerTraffic && baseUrl && baseUrl !== BUNDLED_RUNNER_URL) {
     console.warn(
       "The runner URL is customized while plaintext is allowed. Switch the runner URL to HTTPS before setting COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0.",
     );
@@ -177,9 +255,10 @@ export function configureRunner(env: Environment, fetch?: typeof globalThis.fetc
   return { client, probe: () => probeRunner(health), writes };
 }
 
-function flag(env: Environment, key: string): boolean {
+function flag(env: Environment, key: string, defaultValue = false): boolean {
   const value = env[key];
-  if (value === undefined || value === "" || value === "0") return false;
+  if (value === undefined) return defaultValue;
+  if (value === "" || value === "0") return false;
   if (value === "1") return true;
   throw new Error(`${key} must be 0 or 1.`);
 }
@@ -219,7 +298,7 @@ export function requireReadOnlyWorker(writes: boolean, enabled: boolean): void {
       "forbidden",
       enabled
         ? "Worker writes cannot start: the runner does not support cancelable session-owned preparation and verified process and archive finalization."
-        : "Worker writes are disabled (COW_WORKER_WRITES is not set to 1).",
+        : writeRunnerReason.disabled,
     );
   }
 }

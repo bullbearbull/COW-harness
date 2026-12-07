@@ -74,6 +74,7 @@ import {
 import { cancelUnstartedWorker } from "./unstarted.js";
 import { recordWorkerWatchdog } from "./watchdog.js";
 import type { WorkerWorkspace, WorkspacePrepare } from "./workspace.js";
+import { isPreparationOwner } from "./workspace.js";
 
 export interface SessionFinalizer {
   pinPublication?(
@@ -493,7 +494,16 @@ export class BuiltinWorkers implements WorkerGateway {
       if (first) {
         if (row.writes)
           await this.#deps.finalizer?.pinPublication?.(row.id, request.resumeFrom, signal);
-        this.#event(session, "session.preparing", {});
+        const identifyOwner = this.#deps.workspace.preparationOwner;
+        const owner = row.writes ? identifyOwner?.call(this.#deps.workspace) : undefined;
+        if (row.writes && identifyOwner !== undefined && !isPreparationOwner(owner)) {
+          throw new ToolFailure("conflict", "The Runner preparation owner could not be recorded.");
+        }
+        this.#event(
+          session,
+          "session.preparing",
+          owner === undefined ? {} : { runnerOwnerFingerprint: owner },
+        );
         session.preparationStarted = true;
         await this.#prepareWorkspace(
           session,

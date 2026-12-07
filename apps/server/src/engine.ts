@@ -102,7 +102,7 @@ export interface EngineOptions {
     requireStart(writes: boolean): void;
   };
   finalization?: {
-    workspace: FinalizationWorkspace | ((board: Board) => FinalizationWorkspace);
+    workspace: FinalizationWorkspace | ((board: Board, log: EventLog) => FinalizationWorkspace);
     requireStart?(writes: boolean): void;
     publicationEnabled?: boolean;
     git: FinalizationGit | EngineGitOptions;
@@ -230,7 +230,7 @@ export class Engine {
           ? undefined
           : fenceFinalizationWorkspace(
               typeof finalization.workspace === "function"
-                ? finalization.workspace(this.board)
+                ? finalization.workspace(this.board, this.log)
                 : finalization.workspace,
               lifetime,
             );

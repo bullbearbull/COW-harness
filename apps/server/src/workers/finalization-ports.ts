@@ -16,6 +16,8 @@ export type TerminalOutcome = "done" | "error" | "canceled";
 
 export interface PreparationRecovery {
   generation?: string;
+  /** Legacy events cannot use a bare absence response as ownership evidence. */
+  requirePositiveEvidence?: boolean;
   recordGeneration(generation: string): void;
 }
 

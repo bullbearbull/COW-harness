@@ -7,8 +7,8 @@
    with `openssl rand -hex 32`. Keep values and provider credentials out of
    version control. Compose enables plaintext for the default isolated
    `http://runner:8788` link with no published runner port. When using a trusted
-   HTTPS runner endpoint, set `COW_RUNNER_URL` to that endpoint and set
-   `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0`.
+   HTTPS runner endpoint, set `COW_RUNNER_URL` to that endpoint and use the
+   [custom runner override](#connect-a-custom-runner).
 2. From the repository root, run
    `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
    Or run `docker compose up -d` from `deploy/`. Compose reads `.env` for token
@@ -175,21 +175,23 @@ the runner create that subdirectory and its journal. A pre-existing root with
 no journal cannot establish process absence. The runner receives no provider credentials or repository
 tokens; the full and read-only runner tokens are its only secrets.
 
-The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends the read
-bearer token and request bodies (which can include repository contents) in
+The internal endpoint `COW_RUNNER_URL=http://runner:8788` sends runner
+bearer tokens and request bodies (which can include repository contents) in
 plaintext over the isolated Compose network. Never let them cross an
 untrusted network. With explicit opt-in, plaintext is limited to loopback,
 single-label hosts, and private IP literals; use HTTPS for any other host.
-Only the runner gets the full credential in the default Compose deployment.
+By default, Compose gives the server the bundled runner's full credential for
+the fixed URL `http://runner:8788`. Use the custom runner override to configure
+a different endpoint without exposing the bundled credential to the server.
+A standalone server uses an explicitly configured `COW_RUNNER_TOKEN` instead.
 Both services get the same distinct `COW_RUNNER_READ_TOKEN`; that credential
 permits only guarded reads, and health does not require a credential.
 Compose sets `COW_RUNNER_ALLOW_PRIVATE_NETWORK=1` on both sides and defaults
 the server's `COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC` to `1` for the isolated
-`http://runner:8788` link only. For HTTPS, configure `COW_RUNNER_URL` and set
-`COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC=0` (the runner itself does not terminate TLS).
+`http://runner:8788` link only. The custom runner override defaults plaintext
+to off (the runner itself does not terminate TLS).
 Outside Compose, plaintext defaults to off. Configure the runner URL and
-read token together to enable guarded reads. The default Compose server
-is not given the full runner token. A URL without a read
+read token together to enable guarded reads. A URL without a read
 token leaves runner reads disabled with `missing_read_credential` in health.
 Omit the URL and the read token for intentional standalone operation. Prefer HTTPS for a remote link.
 Keep both ports off public interfaces unless a corresponding access design
@@ -222,17 +224,35 @@ alive or the group cannot be verified. Guarded Git subprocesses are timed out
 so a stalled Git operation releases the issue queue. Keep the runner exclusive to the engine and trusted provisioner,
 and do not make administrative changes while an issue is being read. The adapter never creates, resets, or
 removes that checkout. It admits no command, commit, or file-write tools.
-The runner HTTP API does not clone, fetch, or push. The default server
-does not use the runner's full-token bundle routes.
+The runner HTTP API does not clone, fetch, or push. The server uses the
+runner's full-token bundle routes for verified writes and recovery.
 On server restart, the engine closes only sessions recorded as belonging to its
 ephemeral read runtime. Older or unverified reservations are left untouched.
-`COW_WORKER_WRITES` defaults to off. Do not enable it in the default Compose deployment.
-An explicitly approved deployment can opt in by supplying the already
-configured full runner credential to the server, with a verified checkout
-source and a runner that supports cancelable preparation, exact session
-ownership, independent process verification, and bundle finalization.
-Setting `COW_WORKER_WRITES=0` stops new writes. It does not revoke the
-server's existing full runner credential needed for recovery and cleanup.
+`COW_WORKER_WRITES` defaults to on when unset. An explicit `1` enables it,
+`0` or an empty value disables it, and other values are invalid. Starting a
+write Worker still requires the existing full runner credential (distinct
+from the read token), a verified checkout source, a persistent database,
+and a runner that supports cancelable preparation, exact session ownership,
+independent process verification, and bundle finalization.
+Setting `COW_WORKER_WRITES=0` stops new writes. It does not remove the
+full runner credential from the server or reduce the credential's permissions.
+Base Compose still passes the bundled full credential for recovery and cleanup.
+If you use the bundled runner and have no write work to recover, append a
+local, server-only Compose override after `deploy/docker-compose.yml`:
+
+```yaml
+services:
+  server:
+    environment:
+      COW_WORKER_WRITES: "0"
+      COW_RUNNER_TOKEN: ""
+```
+
+The explicit empty value overrides the server's base token and its
+`.env` entry. Do not change the bundled runner service's token or the
+separate read-only token. For a custom runner, use the custom runner override
+instead and leave `COW_SERVER_RUNNER_TOKEN` empty or unset only when there
+is no write work to recover.
 Verified results are retained on the server without host publication.
 Checkpoint tools are separately opt-in: add `inspect_checkpoint` and/or
 `apply_checkpoint` to the intended write Worker's saved role tools. Neither
@@ -281,7 +301,64 @@ promoted draft from a separately opened PR. For these new requests:
    the result, keep the fence and raise the case for manual review. Do not
    delete or edit claim rows.
 
+## Connect a custom runner
+
+Run from the repository root with both Compose files, in this order:
+
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.custom-runner.yml up -d
+```
+
+Use the same file pair for subsequent Compose commands. The base file alone
+fixes the URL and credential to the bundled runner. Before contacting a
+Runner, startup rejects a custom URL or nonempty custom credential supplied
+without the override. Compose interpolation cannot select a credential based on the value
+of the URL. The explicit override keeps the bundled default unchanged and
+overrides the server's environment entry even when the custom token is unset
+or empty. The bundled runner retains its own full credential.
+
+Set `COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to the custom runner's own full
+credential for writes or recovery. Leave it empty or unset only if no write
+work needs recovery and the server should not have full runner access.
+
+### Before restarting during an upgrade
+
+If write work is pending on a custom runner, set
+`COW_SERVER_RUNNER_TOKEN` in `deploy/.env` to that same runner's full
+credential before restarting the upgraded server with the override above.
+Custom runners have the same full-credential recovery requirement as the
+bundled runner, even with `COW_WORKER_WRITES=0`. Without that credential,
+the startup write client cannot recover interrupted preparation; the server
+preserves it and warns without printing the address or credentials. Restore
+the same runner and credential before retrying recovery.
+
+New interrupted preparations are bound to a fingerprint of the configured
+endpoint and full credential. A matching fingerprint is configuration evidence,
+not proof of a physical runner instance. Assign a distinct URL or a new dedicated
+full credential when replacing a runner or its workspace volume. Do not repoint
+the existing endpoint/credential pair to different storage. While recovering work,
+keep the original endpoint, credential, and workspace volume. Legacy preparations
+without this binding stay locked on a bare absence response; recovery can still
+reconcile positive evidence for the exact issue, session, and generation.
+If an old server stopped after sealing an absent preparation but before
+recording the response, the Runner's read-only status cannot distinguish an
+existing retirement from ordinary absence. Keep the reservation locked for
+operator-assisted release: verify the existing scoped retirement record and
+workspace and process state on the original Runner volume first. Do not
+create a seal as proof of a prior retirement or edit the database to unlock it.
+
 ## Roll back an upgrade
+
+Roll back the Compose files and overrides together with the matching server image.
+Do not start an older image under the newer base Compose file alone when using a
+custom runner. The older image does not recognize the missing-override guard and
+can otherwise switch to the bundled runner. Verify the effective runner endpoint
+and the file pair before starting the server. Compose interpolation alone cannot
+require the override only for non-bundled URLs while preserving the bundled
+default.
+
+Starting with this release, Worker writes default to on; set `COW_WORKER_WRITES=0` to keep them off.
 
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.

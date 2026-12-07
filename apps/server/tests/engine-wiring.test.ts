@@ -14,6 +14,7 @@ import { effectKey } from "../src/repositories/tools.js";
 import { ActorHandleConflict } from "../src/tools/errors.js";
 import {
   configureRunner,
+  configureWriteRunner,
   missingRunnerCredentialGateway,
   observeRunnerHealth,
   probeRunner,
@@ -21,6 +22,7 @@ import {
   RunnerReadOnlyWorkspace,
   requireReadOnlyWorker,
   resolveReadHead,
+  validateBundledComposeRunner,
 } from "../src/workers/runner-workspace.js";
 import { FakeRepo, openThread, scriptedModel, setup, testRole } from "./helpers.js";
 
@@ -168,7 +170,9 @@ describe("actor handle conflicts", () => {
 
 describe("runner startup wiring", () => {
   it("allows the absent runner, rejects a partial or invalid pair, and opts into private HTTP explicitly", () => {
-    expect(configureRunner({})).toEqual({ client: undefined, probe: undefined, writes: false });
+    expect(configureRunner({})).toEqual({ client: undefined, probe: undefined, writes: true });
+    expect(configureRunner({ COW_WORKER_WRITES: "0" }).writes).toBe(false);
+    expect(configureRunner({ COW_WORKER_WRITES: "" }).writes).toBe(false);
     const unreadable = Object.defineProperty({}, "COW_RUNNER_TOKEN", {
       get() {
         throw new Error("The API must not read the full credential.");
@@ -954,12 +958,12 @@ describe("runner-backed read-only Workspaces", () => {
   });
 
   it.each([false, true])(
-    "refuses write reservations before changing the Board (write opt-in: %s)",
+    "refuses write reservations before changing the Board (write switch: %s)",
     async (writeFlag) => {
       const readHead = vi.fn(async () => HEAD);
       const fetch = vi.fn<typeof globalThis.fetch>();
-      const { client, probe } = configureRunner(
-        { ...runnerEnv, ...(writeFlag ? { COW_WORKER_WRITES: "1" } : {}) },
+      const { client, probe, writes } = configureRunner(
+        { ...runnerEnv, ...(writeFlag ? {} : { COW_WORKER_WRITES: "0" }) },
         fetch,
       );
       if (client === undefined || probe === undefined) throw new Error("Missing runner fixture.");
@@ -972,7 +976,7 @@ describe("runner-backed read-only Workspaces", () => {
         },
         readOnlyWorkers: {
           workspace: () => new RunnerReadOnlyWorkspace({ client, probe, readHead }),
-          requireStart: (writes) => requireReadOnlyWorker(writes, writeFlag),
+          requireStart: (requestedWrites) => requireReadOnlyWorker(requestedWrites, writes),
         },
       });
       engines.push(engine);
@@ -991,7 +995,7 @@ describe("runner-backed read-only Workspaces", () => {
       expect(body).toContain(
         writeFlag
           ? "does not support cancelable session-owned preparation"
-          : "COW_WORKER_WRITES is not set to 1",
+          : "COW_WORKER_WRITES is set to 0 or empty",
       );
       expect(engine.board.getIssue(issue.id)).toMatchObject({ branch: null, delegateId: null });
       expect(engine.board.listSessions(issue.id)).toEqual([]);
@@ -1068,6 +1072,95 @@ describe("runner-backed read-only Workspaces", () => {
       headSha: null,
     });
   });
+});
+
+it("binds Runner preparation to the normalized endpoint and full credential", async () => {
+  const { engine } = setup();
+  try {
+    const digest = (env: typeof runnerEnv) =>
+      configureWriteRunner(env, true).preparationOwner(engine.log);
+    const configured = digest(runnerEnv);
+    expect(configured).toMatch(/^[0-9a-f]{64}$/u);
+    expect(digest({ ...runnerEnv, COW_RUNNER_URL: `${runnerEnv.COW_RUNNER_URL}/` })).toBe(
+      configured,
+    );
+    expect(digest({ ...runnerEnv, COW_RUNNER_URL: "https://separate-fixture.invalid" })).not.toBe(
+      configured,
+    );
+    expect(digest({ ...runnerEnv, COW_RUNNER_TOKEN: "separate-full-fixture-token" })).not.toBe(
+      configured,
+    );
+  } finally {
+    await engine.close();
+  }
+});
+
+it("rejects a custom credential marker without a custom address before any Runner request", async () => {
+  vi.resetModules();
+  const previous = process.env;
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  try {
+    process.env = {
+      COW_DATABASE: ":memory:",
+      COW_COORDINATOR_MODEL: "fixture",
+      COW_MODELS: JSON.stringify({ fixture: { adapter: "anthropic", modelId: "fixture" } }),
+      COW_OWNER_TOKEN: "fixture-placeholder-never-used",
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_TOKEN: RUNNER_TOKEN,
+      COW_RUNNER_READ_TOKEN: READ_TOKEN,
+      COW_COMPOSE_REQUESTED_RUNNER_URL: "",
+      COW_COMPOSE_CUSTOM_TOKEN_WITHOUT_OVERRIDE: "1",
+    };
+    await expect(import("../src/main.js")).rejects.toThrow(
+      /^A custom Runner credential requires its URL and the custom Runner Compose override\.$/u,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    process.env = previous;
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});
+
+it("requires the custom Compose override without disclosing the requested runner", () => {
+  const candidate = "https://custom-fixture.invalid";
+  expect(() =>
+    validateBundledComposeRunner({ COW_COMPOSE_REQUESTED_RUNNER_URL: candidate }),
+  ).toThrow(
+    /^Add deploy\/docker-compose.custom-runner.yml after the base Compose file for a custom runner\.$/u,
+  );
+  expect(() =>
+    validateBundledComposeRunner({
+      COW_COMPOSE_REQUESTED_RUNNER_URL: "http://runner:8788",
+    }),
+  ).not.toThrow();
+  expect(() =>
+    validateBundledComposeRunner({
+      COW_COMPOSE_CUSTOM_RUNNER: "1",
+      COW_RUNNER_URL: "http://Runner.:8788/",
+    }),
+  ).toThrow(/^The custom Compose runner requires a different valid runner address\.$/u);
+  const custom = {
+    COW_COMPOSE_CUSTOM_RUNNER: "1",
+    COW_RUNNER_URL: candidate,
+    COW_RUNNER_TOKEN: "",
+    COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+  };
+  expect(() => validateBundledComposeRunner(custom)).not.toThrow();
+  expect(configureWriteRunner(custom, true).status()).toBe("missing_runner_credential");
+  const bundled = configureWriteRunner(
+    {
+      COW_RUNNER_URL: "http://runner:8788",
+      COW_RUNNER_TOKEN: RUNNER_TOKEN,
+      COW_RUNNER_TOKEN_IS_EXPLICIT: "",
+      COW_RUNNER_ALLOW_PRIVATE_NETWORK: "1",
+      COW_RUNNER_ALLOW_PLAINTEXT_TRAFFIC: "1",
+    },
+    true,
+  );
+  expect(bundled.client).toBeDefined();
+  expect(bundled.status()).toBe("checking");
 });
 
 it("warns about customized plaintext runner configuration without logging its contents", () => {
