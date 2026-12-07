@@ -354,12 +354,16 @@ Do not create a seal as proof of a prior retirement or edit the database to unlo
 
 ### Emergency rotation of a compromised full Runner token
 
-1. Revoke the compromised token immediately. Never restore it for recovery.
-   Stop new work. Independently verify the original Runner volume is still
-   mounted and identify the exact previously selected preparation generation
-   for the project, issue and session. An unchanged URL is not a volume check.
-2. Update the upgraded Runner and server with the replacement full credential.
-   Start the upgraded server with `COW_PAUSE_WORKER_DISPATCH=1`. Use the project
+1. Stop the affected Runner immediately to revoke the compromised token. A
+   running Runner reads its token at startup, so editing `.env` or pausing
+   dispatch does not revoke it. Never restore the compromised token. Stop new
+   work and independently verify the original Runner volume and the exact
+   previously selected preparation generation for the project, issue and
+   session. An unchanged URL is not a volume check.
+2. With Compose, recreate the affected Runner container with the replacement full
+   credential, retaining the original workspace volume. Do not remove the volume.
+   Configure the server with the replacement credential and start it with
+   `COW_PAUSE_WORKER_DISPATCH=1`. Use the project
    owner's bearer to POST to `/api/projects/:projectId/runner-handoffs`. The body
    takes `issueId`, `sessionId`, `generation` and `sameVolumeConfirmed: true`.
    Set the confirmation only after the independent volume check. Do not include
@@ -368,7 +372,11 @@ Do not create a seal as proof of a prior retirement or edit the database to unlo
    Restart the upgraded server with the same new configuration and original
    volume, keeping dispatch paused. Startup independently checks the stored
    exact seal and process/marker absence again. Only a successful check
-   consumes approval and records the discard in the same transaction.
+   consumes approval and records the discard in the same transaction. If the
+   replacement credential is revoked before recovery, repeat these steps and
+   approve again under the newest credential. Startup cannot consume the earlier
+   approval under a different credential. Upgrading from the previous approval
+   format also requires a new approval before recovery.
 4. If the selection or seal is missing, the Runner cannot verify it, or any
    identity changed, leave the branch locked. The recovery endpoint cannot prove
    physical volume identity by itself, mint a seal or use the old Runner fallback.

@@ -47,6 +47,7 @@ import {
 import { warnInterruptedCustomRunnerPreparation } from "../src/workers/runner-workspace.js";
 import { RunnerWriteWorkspace } from "../src/workers/runner-write-workspace.js";
 import { unconnectedWorkspace, type WorkspacePrepare } from "../src/workers/workspace.js";
+import { fenceFinalizationWorkspace } from "../src/workers/workspace-fence.js";
 import {
   FakeRepo,
   FakeWorkers,
@@ -1711,7 +1712,8 @@ describe("Worker finalization", () => {
       payload: { sessionId: row.id, issueId: row.issueId, generation },
     });
     expect(preparing.id).toBeDefined();
-    const key = `runner-token-handoff:${f.projectId}:${row.issueId}:${row.id}:${preparingSeq}`;
+    const scopeKey = `runner-token-handoff:${f.projectId}:${row.issueId}:${row.id}:${preparingSeq}`;
+    const key = `${scopeKey}:${log.workerMonitorDigest([scopeKey, generation, newOwner])}`;
     await f.finalizer.recover();
     expect(board.getSession(row.id)?.finalizedAt).toBeNull();
     expect(proof).not.toHaveBeenCalled();
@@ -1755,7 +1757,9 @@ describe("Worker finalization", () => {
     expect(proof).not.toHaveBeenCalled();
     const wrongVolume = await request();
     expect(wrongVolume.status).toBe(409);
-    expect(await wrongVolume.text()).not.toMatch(/new-credential|volume-path|bbbbbb/);
+    const wrongVolumeOutput = await wrongVolume.text();
+    for (const sensitive of [rawToken, rawPath, newOwner])
+      expect(wrongVolumeOutput).not.toContain(sensitive);
     expect(board.getExternal(key)).toBeUndefined();
 
     seal = true;
@@ -1765,7 +1769,8 @@ describe("Worker finalization", () => {
     const receipt = board.getExternal(key);
     expect(receipt?.result).toEqual({ phase: "approved" });
     expect(receipt?.inputHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(JSON.stringify(receipt)).not.toMatch(/new-credential|volume-path|bbbbbb|aaaaaa/);
+    for (const sensitive of [rawToken, rawPath, newOwner, originalOwner])
+      expect(JSON.stringify(receipt)).not.toContain(sensitive);
     expect((await request()).status).toBe(409);
     const beforeRestart = log.list().at(-1)?.seq;
     await f.engine.close();
@@ -1817,9 +1822,9 @@ describe("Worker finalization", () => {
       expect(
         reopened.log.list({ sessionId: row.id, types: ["session.prepare_discarded"] }),
       ).toHaveLength(1);
-      expect(JSON.stringify(reopened.log.list({ afterSeq: beforeRestart }))).not.toMatch(
-        /runner-token-handoff|new-credential|volume-path|bbbbbb|aaaaaa/,
-      );
+      const eventOutput = JSON.stringify(reopened.log.list({ afterSeq: beforeRestart }));
+      for (const sensitive of ["runner-token-handoff", rawToken, rawPath, newOwner, originalOwner])
+        expect(eventOutput).not.toContain(sensitive);
       await expect(
         recovery.approveRunnerHandoff(f.projectId, row.issueId, row.id, generation),
       ).rejects.toMatchObject({
@@ -1832,6 +1837,148 @@ describe("Worker finalization", () => {
     } finally {
       await reopened.close();
     }
+  });
+
+  it("uses the actual Engine handoff API and consumes only the latest credential approval on startup", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "cow-handoff-rotation-"));
+    scratch.push(dir);
+    const databasePath = path.join(dir, "cow.db");
+    const f = await fixture(undefined, undefined, databasePath);
+    const row = f.engine.board.getSession(f.session);
+    if (!row) throw new Error("Missing fixture session.");
+    const generation = "1f99852b-7e36-44e3-9fbd-b2a73c556591";
+    const original = "a".repeat(64);
+    const firstOwner = "b".repeat(64);
+    const secondOwner = "c".repeat(64);
+    const meta = {
+      projectId: f.projectId,
+      threadId: f.call.threadId,
+      trust: "relay" as const,
+    };
+    f.engine.board.beginFinish(row.id, "canceled");
+    f.engine.log.append({
+      ...meta,
+      actor: { kind: "worker", id: row.workerId },
+      type: "session.preparing",
+      payload: { sessionId: row.id, issueId: row.issueId, runnerOwnerFingerprint: original },
+    });
+    f.engine.log.append({
+      ...meta,
+      actor: { kind: "system", id: f.engine.system.id },
+      type: "session.prepare_retirement_selected",
+      payload: { sessionId: row.id, issueId: row.issueId, generation },
+    });
+    const preparingSeq = f.engine.log
+      .list({ sessionId: row.id, types: ["session.preparing"] })
+      .at(-1)?.seq;
+    const scope = `runner-token-handoff:${f.projectId}:${row.issueId}:${row.id}:${preparingSeq}`;
+    const firstKey = `${scope}:${f.engine.log.workerMonitorDigest([scope, generation, firstOwner])}`;
+    const secondKey = `${scope}:${f.engine.log.workerMonitorDigest([scope, generation, secondOwner])}`;
+    expect(firstKey).not.toBe(secondKey);
+    await f.engine.close();
+
+    const proof = vi.fn(
+      async (_owner: string, sessionId: string, exactGeneration: string) =>
+        sessionId === row.id && exactGeneration === generation,
+    );
+    const oldCleanup = vi.fn(async () => true);
+    const quiet = scriptedModel([]).model;
+    const open = (owner: string) => {
+      const workspace = Object.assign(new TestWorkspace(), {
+        missing: true,
+        preparationOwner: () => owner,
+        verifyHandoffSeal: (sessionId: string, exactGeneration: string) =>
+          proof(owner, sessionId, exactGeneration),
+        recoverInterruptedPreparation: oldCleanup,
+      });
+      const engine = new Engine({
+        databasePath,
+        clock: f.clock,
+        repo: f.repo,
+        workers: new FakeWorkers(),
+        models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+        pauseWorkerDispatch: true,
+        finalization: { workspace, git: f.git, publicationEnabled: false },
+      });
+      databases.push(engine);
+      return engine;
+    };
+    const approve = (engine: Engine) => {
+      const api = createApi(engine, {
+        tokens: [{ token: "owner-api-fixture", personId: f.ownerId }],
+      });
+      return api.request(`/api/projects/${f.projectId}/runner-handoffs`, {
+        method: "POST",
+        headers: { authorization: "Bearer owner-api-fixture", "content-type": "application/json" },
+        body: JSON.stringify({
+          issueId: row.issueId,
+          sessionId: row.id,
+          generation,
+          sameVolumeConfirmed: true,
+        }),
+      });
+    };
+
+    const first = open(firstOwner);
+    await first.idle();
+    expect(first.board.getSession(row.id)?.finalizedAt).toBeNull();
+    expect((await approve(first)).status).toBe(201);
+    expect(first.board.getExternal(firstKey)?.result).toEqual({ phase: "approved" });
+    await first.close();
+
+    const rotated = open(secondOwner);
+    await rotated.idle();
+    expect(rotated.board.getSession(row.id)?.finalizedAt).toBeNull();
+    expect(rotated.board.getExternal(firstKey)?.result).toEqual({ phase: "approved" });
+    expect(proof.mock.calls).toEqual([[firstOwner, row.id, generation]]);
+    expect((await approve(rotated)).status).toBe(201);
+    expect((await approve(rotated)).status).toBe(409);
+    const receipt = rotated.board.getExternal(secondKey);
+    expect(receipt?.result).toEqual({ phase: "approved" });
+    for (const sensitive of [original, firstOwner, secondOwner, "owner-api-fixture"])
+      expect(JSON.stringify(receipt)).not.toContain(sensitive);
+    await rotated.close();
+
+    const recovered = open(secondOwner);
+    await recovered.idle();
+    expect(recovered.board.getSession(row.id)?.finalizedAt).toEqual(expect.any(String));
+    expect(recovered.board.getExternal(firstKey)?.result).toEqual({ phase: "approved" });
+    expect(recovered.board.getExternal(secondKey)?.result).toEqual({ phase: "consumed" });
+    expect(
+      recovered.log.list({ sessionId: row.id, types: ["session.prepare_discarded"] }),
+    ).toHaveLength(1);
+    expect((await approve(recovered)).status).toBe(409);
+    expect(proof.mock.calls).toEqual([
+      [firstOwner, row.id, generation],
+      [secondOwner, row.id, generation],
+      [secondOwner, row.id, generation],
+    ]);
+    expect(oldCleanup).not.toHaveBeenCalled();
+    expect(f.git.pushes).toEqual([]);
+    await recovered.close();
+  });
+
+  it("ignores a late handoff seal response after the Engine relinquishes its workspace", async () => {
+    const controller = new AbortController();
+    const pending = deferred<boolean>();
+    const verifyHandoffSeal = vi.fn(() => pending.promise);
+    const base = new TestWorkspace();
+    expect(fenceFinalizationWorkspace(base, controller.signal).verifyHandoffSeal).toBeUndefined();
+    const fenced = fenceFinalizationWorkspace(
+      Object.assign(base, { verifyHandoffSeal }),
+      controller.signal,
+    );
+    const check = fenced.verifyHandoffSeal?.("ses_fixture", "generation-fixture");
+    expect(verifyHandoffSeal).toHaveBeenCalledExactlyOnceWith("ses_fixture", "generation-fixture");
+    const stopped = new Error("Fixture Engine stopped");
+    controller.abort(stopped);
+    pending.resolve(true);
+    await expect(check).rejects.toBe(stopped);
+    await expect(fenced.verifyHandoffSeal?.("ses_fixture", "generation-fixture")).rejects.toBe(
+      stopped,
+    );
+    expect(verifyHandoffSeal).toHaveBeenCalledOnce();
   });
 
   it("recovers an interrupted Worker preparation with the same stable Runner identifier", async () => {

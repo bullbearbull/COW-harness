@@ -177,9 +177,10 @@ export class WorkerFinalizer {
       owner === old
     )
       return;
-    const key = `runner-token-handoff:${projectId}:${issueId}:${sessionId}:${preparing.seq}`;
-    const digest = log.workerMonitorDigest([key, generation, owner]);
-    if (digest) return { key, digest, generation };
+    const scopeKey = `runner-token-handoff:${projectId}:${issueId}:${sessionId}:${preparing.seq}`;
+    const digest = log.workerMonitorDigest([scopeKey, generation, owner]);
+    // The one-use record is only discoverable by the currently configured credential.
+    if (digest) return { key: `${scopeKey}:${digest}`, digest, generation };
   }
 
   async approveRunnerHandoff(
