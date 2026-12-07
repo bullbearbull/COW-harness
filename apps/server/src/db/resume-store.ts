@@ -27,6 +27,15 @@ function timestamp(at: string): string {
 type Scope = { projectId: string; sessionId: string; generation: number };
 type Request = Scope & { requestKey: string };
 type Outcome = "completed" | "failed" | "unknown";
+type ToolReceipt = Request & { roleId: string; attempt: number; slot: number };
+const toolReceiptWhere = `project_id = ? AND session_id = ? AND generation = ?
+  AND request_key = ? AND role_id = ? AND attempt = ? AND slot = ?`;
+const receiptKey = (key: ToolReceipt) => [
+  ...request(key),
+  key.roleId,
+  positive(key.attempt),
+  positive(key.slot + 1) - 1,
+];
 type Ref = { eventSeq: number; digest: string; contentBytes: number };
 
 function digest(text: string): string {
@@ -369,6 +378,56 @@ export class ResumeStore {
       result: row.resultJson === null ? null : JSON.parse(row.resultJson),
       finishedAt: row.finishedAt,
     };
+  }
+
+  toolInputDigest(name: string, input: unknown): string {
+    return digest(serialize([name, input], this.mask));
+  }
+
+  /** At most one exact candidate; no replay or consumption is performed here. */
+  readToolReceipt(key: ToolReceipt, inputDigest: string) {
+    const row = this.sqlite
+      .prepare(`SELECT input_digest AS digest, outcome, result_json AS json
+        FROM read_worker_receipt WHERE ${toolReceiptWhere}`)
+      .get(...receiptKey(key)) as
+      | { digest: string; outcome: string; json: string | null }
+      | undefined;
+    if (!row) return { kind: "missing" } as const;
+    if (row.digest !== inputDigest) return { kind: "conflict" } as const;
+    if (row.outcome !== "confirmed" || row.json === null) return { kind: "hold" } as const;
+    return { kind: "candidate", result: JSON.parse(row.json) as unknown } as const;
+  }
+
+  startToolReceipt(key: ToolReceipt, inputDigest: string): boolean {
+    if (!this.#runningToolOwner(key)) return false;
+    return (
+      this.sqlite
+        .prepare(`INSERT INTO read_worker_receipt
+      (project_id, session_id, generation, request_key, role_id, attempt, slot, input_digest, outcome)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started') ON CONFLICT DO NOTHING`)
+        .run(...receiptKey(key), inputDigest).changes === 1
+    );
+  }
+
+  finishToolReceipt(key: ToolReceipt, inputDigest: string, record?: { result: unknown }): boolean {
+    if (!this.#runningToolOwner(key)) return false;
+    const json = record === undefined ? null : serialize(record.result, this.mask);
+    return (
+      this.sqlite
+        .prepare(`UPDATE read_worker_receipt SET outcome = ?, result_json = ?
+      WHERE ${toolReceiptWhere} AND input_digest = ? AND outcome = 'started'`)
+        .run(record === undefined ? "unknown" : "confirmed", json, ...receiptKey(key), inputDigest)
+        .changes === 1
+    );
+  }
+
+  #runningToolOwner(key: ToolReceipt): boolean {
+    return (
+      this.sqlite
+        .prepare(`SELECT 1 FROM read_worker_owner
+      WHERE project_id = ? AND role_id = ? AND session_id = ? AND generation = ? AND phase = 'running'`)
+        .get(key.projectId, key.roleId, key.sessionId, key.generation) !== undefined
+    );
   }
 
   createGeneration(key: Scope, at: string): boolean {

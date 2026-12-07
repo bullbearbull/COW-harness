@@ -19,6 +19,7 @@ import { credentialEnvError, missingProviderKeyError } from "./credentials.js";
 import { PaygoFailure, PlanQuotaFailure } from "./paygo-errors.js";
 import { type PlanId, type PlanPreset, PlanPresetDisabled } from "./plans.js";
 import {
+  type BeginReadToolReceipt,
   ReadWorkerJournalResultRejected,
   ReadWorkerJournalUnsent,
   readWorkerSendJournal,
@@ -120,6 +121,7 @@ export interface ModelRun {
   checkWorkerTime?: () => void;
   assertWorkerOwner?: (settleAborted?: boolean) => void;
   observeWorkerPreflight?: (notSent: Promise<boolean>) => void;
+  bindWorkerToolReceipt?: (begin: BeginReadToolReceipt | undefined) => void;
   signal?: AbortSignal;
   /** Called after each model call, and once more with the error when the run fails. */
   record: (entry: ModelRecord, snapshot?: StoredTurnInput, captureFailed?: boolean) => void;
@@ -287,6 +289,9 @@ export class ModelConnector {
             )
           : undefined;
       const assertOwner = request.assertWorkerOwner;
+      request.bindWorkerToolReceipt?.(
+        assertOwner === undefined ? undefined : journal?.beginToolReceipt,
+      );
       const modelAtBoundary =
         (journal && entry.journalModel?.(journal.middleware)) ??
         (assertOwner

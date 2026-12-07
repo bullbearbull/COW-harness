@@ -30,6 +30,7 @@ import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
 import {
+  type BeginReadToolReceipt,
   ReadWorkerJournalResultRejected,
   ReadWorkerJournalUnsent,
 } from "../models/send-journal.js";
@@ -883,13 +884,23 @@ export class BuiltinWorkers implements WorkerGateway {
     checkTime: () => void,
   ): Promise<WorkerResult> {
     const { connector } = this.#deps;
+    let beginReceipt: BeginReadToolReceipt | undefined;
     const tools: ToolSet = {};
     for (const name of available) {
       tools[name] = tool({
         description: WORKER_TOOL_DESCRIPTIONS[name],
         inputSchema: zodSchema<unknown>(WORKER_INPUTS[name]),
         execute: (raw: unknown, { toolCallId }: { toolCallId: string }) =>
-          this.#queueTool(session, settings, available, name, raw, toolCallId, checkTime),
+          this.#queueTool(
+            session,
+            settings,
+            available,
+            name,
+            raw,
+            toolCallId,
+            checkTime,
+            beginReceipt,
+          ),
       });
     }
     const { request, row, issue, projectId } = session;
@@ -928,6 +939,9 @@ export class BuiltinWorkers implements WorkerGateway {
           ? {}
           : {
               readWorkerSessionId: row.id,
+              bindWorkerToolReceipt: (begin) => {
+                beginReceipt = begin;
+              },
               ...(session.owner === undefined ? {} : { assertWorkerOwner: session.owner.assert }),
               observeWorkerPreflight: (notSent) => {
                 preflight = notSent;
@@ -1251,6 +1265,7 @@ export class BuiltinWorkers implements WorkerGateway {
     raw: unknown,
     callId: string,
     checkTime: () => void,
+    beginReceipt?: BeginReadToolReceipt,
   ): Promise<unknown> {
     this.#firstActivity(session);
     const fingerprint = session.activeFingerprint;
@@ -1261,12 +1276,17 @@ export class BuiltinWorkers implements WorkerGateway {
         if (session.closing && !session.repairing)
           throw new ToolFailure("conflict", "The Worker session is closing.");
         const checked = checkWorkerTool(available, settings.workerCommands, name, raw);
+        const finishReceipt = beginReceipt?.(callId, name, raw);
         session.inWorkspaceCall = true;
         try {
           result = await this.#deps.workspace.call(session.row.id, checked.name, checked.input);
+        } catch (error) {
+          finishReceipt?.();
+          throw error;
         } finally {
           session.inWorkspaceCall = false;
         }
+        finishReceipt?.({ result });
       } catch (error) {
         result = toolFailure(error);
       }
