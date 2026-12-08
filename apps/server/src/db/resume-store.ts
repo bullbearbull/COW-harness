@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { z } from "zod";
 import {
   type CredentialMask,
@@ -489,7 +489,7 @@ export class ResumeStore {
   }
 
   /** Private evidence, not authorization to replay a model call or tool. */
-  readReentryEvidence(key: ResumeAttemptKey) {
+  readReentryEvidence(key: ResumeAttemptKey, reportStorageError = false) {
     const none = { kind: "no_evidence" } as const;
     try {
       const boundary = this.#reentryBoundary(key);
@@ -565,7 +565,9 @@ export class ResumeStore {
         outcome: model?.outcome ?? null,
         calls: model?.outcome === "completed" ? calls : null,
       } as const;
-    } catch {
+    } catch (error) {
+      if (reportStorageError && error instanceof Database.SqliteError)
+        return { kind: "storage_unconfirmed" } as const;
       return none;
     }
   }
