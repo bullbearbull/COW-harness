@@ -4,7 +4,12 @@ import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
 import { roleSpec } from "../settings.js";
-import { isBudgetHeld, recordBudgetHold, WorkerBudgetHeld } from "../workers/budget-hold.js";
+import {
+  isBudgetHeld,
+  isRuntimeBudgetHeld,
+  recordBudgetHold,
+  WorkerBudgetHeld,
+} from "../workers/budget-hold.js";
 import {
   assertWorkerCallNotRepeated,
   callFingerprint,
@@ -23,6 +28,28 @@ import {
 type Mode = "original" | "retry" | "startup" | "drain";
 // Short, bounded retries apply only before a durable send can be observed.
 const CLAIM_BACKOFF_MS = [20, 40] as const;
+
+function bootRecheckCandidate(row: BoardDispatchRow): boolean {
+  return (
+    row.phase === "reserved" &&
+    row.sendingBootId === null &&
+    row.outcome === null &&
+    row.recipe.kind === "start" &&
+    !row.recipe.waits
+  );
+}
+
+function transientLookup(error: unknown): boolean {
+  if (error instanceof WorkerBudgetHeld) return error.reason === "budget_stop_unconfirmed";
+  if (error instanceof ToolFailure) return error.error.retryable;
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code)
+  );
+}
 
 function undeliveredStartPrompt(sessionId: string, start: "unknown" | "failed"): DispatchOutcome {
   return {
@@ -389,7 +416,7 @@ async function processReserved(
     return;
   }
   const reason = unavailable(deps, row, post, mode);
-  if (reason !== "closed" && holdStart(deps, row, post)) return;
+  if (reason !== "closed" && holdStart(deps, row, post, mode)) return;
   if (post.directive === null) {
     finish(
       deps,
@@ -442,6 +469,7 @@ async function processReserved(
     try {
       resume = await resolveStartResume(deps, row.recipe.request, project, post.issue);
     } catch (error) {
+      if (mode === "startup" && bootRecheckCandidate(row) && transientLookup(error)) throw error;
       // Still before the send barrier. Only the owner of the reserved phase
       // may release it; another replay may already have completed its lookup.
       finish(
@@ -496,7 +524,10 @@ async function processReserved(
     const returned = deps.log.transaction(() =>
       deps.board.returnUnsentBoardDispatch(row.id, deps.dispatchBootId),
     );
-    if (returned) recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
+    if (returned) {
+      recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, error.reason);
+      if (mode === "startup" && bootRecheckCandidate(row) && transientLookup(error)) throw error;
+    }
   });
   if (outcome) finish(deps, row, "sending", outcome, post);
 }
@@ -505,11 +536,38 @@ function holdStart(
   deps: WorkerCallDeps,
   row: BoardDispatchRow,
   post: NonNullable<ReturnType<typeof originalPost>>,
+  mode: Mode,
 ) {
-  const reason = row.recipe.kind === "start" && deps.board.workerBudgetBlock(post.issue.projectId);
-  if (!reason) return false;
-  recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, reason);
-  return true;
+  if (row.recipe.kind !== "start") return false;
+  const reason = deps.board.workerBudgetBlock(post.issue.projectId);
+  if (reason) {
+    recordBudgetHold(deps.log, post.meta, row.sessionId, post.issue.id, reason);
+    if (mode === "startup" && reason === "budget_stop_unconfirmed" && bootRecheckCandidate(row))
+      throw new WorkerBudgetHeld(reason);
+    return true;
+  }
+  if (isRuntimeBudgetHeld(deps.log, post.issue.projectId, row.sessionId, post.issue.id))
+    return true;
+  if (mode === "original") return false;
+  // A reserved row is not proof of non-entry if durable runtime evidence exists.
+  return (
+    row.sendingBootId !== null ||
+    row.outcome !== null ||
+    deps.log.list({
+      projectId: post.issue.projectId,
+      issueId: post.issue.id,
+      sessionId: row.sessionId,
+      types: [
+        "session.start_unknown",
+        "session.started",
+        "session.read_runtime_owned",
+        "session.read_stop_pending",
+        "session.preparing",
+        "session.prepared",
+      ],
+      latest: 1,
+    }).length > 0
+  );
 }
 
 async function claim(
@@ -536,7 +594,7 @@ async function claim(
           unavailable(deps, row, latest, mode) !== undefined
         )
           return false;
-        if (holdStart(deps, row, latest)) return false;
+        if (holdStart(deps, row, latest, mode)) return false;
         const fingerprint = callFingerprint(
           log,
           latest.issue.projectId,
@@ -576,6 +634,7 @@ async function claim(
       // A throwing adapter is not proof of rollback. If the barrier exists,
       // do not send through it and do not claim again.
       if (board.getBoardDispatch(row.id)?.phase !== "reserved") return false;
+      if (mode === "startup" && bootRecheckCandidate(row) && transientLookup(error)) throw error;
       const backoff = CLAIM_BACKOFF_MS[attempt];
       if (backoff === undefined) throw error;
       await delay(backoff);
@@ -700,17 +759,29 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
 }
 
 /** Recover known-unsent reservations after the delivery barrier opens. */
-export async function recoverReservedBoardDispatches(deps: WorkerCallDeps): Promise<boolean> {
+export async function recoverReservedBoardDispatches(
+  deps: WorkerCallDeps,
+  rechecks = new Set<string>(),
+): Promise<boolean> {
+  const next = new Set<string>();
   for (const row of deps.board.boardDispatchesToRecover()) {
     if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
-    if (row.phase !== "reserved") continue;
+    if (
+      row.phase !== "reserved" ||
+      (rechecks.size > 0 && (!rechecks.has(row.id) || !bootRecheckCandidate(row)))
+    )
+      continue;
     try {
       await process(deps, row, "startup");
-    } catch {
-      console.error("The engine could not recover a board dispatch.");
+    } catch (error) {
+      if (bootRecheckCandidate(row) && transientLookup(error)) next.add(row.id);
+      else console.error("The engine could not recover a board dispatch.");
     }
   }
-  return deps.workers.isReady?.() !== false;
+  if (deps.workers.isReady?.() === false) return false;
+  rechecks.clear();
+  for (const id of next) rechecks.add(id);
+  return rechecks.size === 0;
 }
 
 /** A drain only attempts known-unsent queued work, never an uncertain send. */
