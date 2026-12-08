@@ -34,6 +34,7 @@ import {
   lt,
   ne,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import { checkpointAlias, MAX_CHECKPOINTS } from "../../runner/src/bundles.js";
@@ -2294,13 +2295,53 @@ export class Board extends BoardData {
       this.setThreadStatus(threadId, "working");
   }
 
+  countWorkerSlots(projectId: string, workerId: string, reservationId?: string): number {
+    const scope = and(
+      sql`EXISTS (SELECT 1 FROM issue i WHERE i.id = agent_session.issue_id AND i.project_id = ${projectId})`,
+      // A pending reservation cannot occupy capacity against itself. Other queued
+      // reservations are demand, not running work, while testing an existing reservation.
+      reservationId === undefined
+        ? undefined
+        : and(ne(t.agentSession.id, reservationId), sql`NOT (${this.#queuedWorkerStart()})`),
+    );
+    try {
+      return this.#countSessions(
+        workerId,
+        OPEN_SESSION_STATES,
+        and(
+          scope,
+          sql`NOT (
+          agent_session.writes = 0 AND agent_session.branch IS NULL
+          AND ${inArray(t.agentSession.state, [...OPEN_SESSION_STATES])}
+          AND EXISTS (
+            SELECT 1 FROM project_budget_session_hold h JOIN read_worker_owner o
+              ON o.project_id = h.project_id AND o.session_id = h.session_id
+              AND o.generation = h.generation
+            WHERE h.project_id = ${projectId} AND h.session_id = agent_session.id
+              AND o.role_id = agent_session.role_id AND o.phase IN ('running', 'finished')
+              AND h.state = 'preserved'
+          )
+        )`,
+        ),
+      );
+    } catch {
+      // Unavailable preservation evidence cannot return a slot.
+      return this.#countSessions(workerId, OPEN_SESSION_STATES, scope);
+    }
+  }
+
   countSessions(workerId: string, states: readonly SessionState[]): number {
+    return this.#countSessions(workerId, states);
+  }
+
+  #countSessions(workerId: string, states: readonly SessionState[], scope?: SQL): number {
     return this.#db
       .select()
       .from(t.agentSession)
       .where(
         and(
           eq(t.agentSession.workerId, workerId),
+          scope,
           or(
             inArray(t.agentSession.state, [...states]),
             and(
@@ -2869,24 +2910,25 @@ export class Board extends BoardData {
       .some((earlier) => this.isQueuedWorkerPrompt(earlier));
   }
 
-  countQueuedWorkerStarts(workerId: string): number {
-    return (
-      this.#db
-        .select({ count: sql<number>`count(*)` })
-        .from(t.agentSession)
-        .where(
-          and(
-            eq(t.agentSession.workerId, workerId),
-            eq(t.agentSession.state, "pending"),
-            eq(t.agentSession.startObserved, false),
-            sql`exists (
+  #queuedWorkerStart() {
+    return and(
+      eq(t.agentSession.state, "pending"),
+      eq(t.agentSession.startObserved, false),
+      sql`exists (
         select 1 from ${t.boardDispatch} where ${t.boardDispatch.sessionId} = ${t.agentSession.id}
         and ${t.boardDispatch.phase} = 'reserved'
         and json_extract(${t.boardDispatch.recipe}, '$.kind') = 'start'
         and json_extract(${t.boardDispatch.recipe}, '$.waits') = 1
       )`,
-          ),
-        )
+    );
+  }
+
+  countQueuedWorkerStarts(workerId: string): number {
+    return (
+      this.#db
+        .select({ count: sql<number>`count(*)` })
+        .from(t.agentSession)
+        .where(and(eq(t.agentSession.workerId, workerId), this.#queuedWorkerStart()))
         .get()?.count ?? 0
     );
   }

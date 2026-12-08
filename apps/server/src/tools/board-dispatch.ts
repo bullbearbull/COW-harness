@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { isOpenSession, OPEN_SESSION_STATES } from "@cow-harness/policy";
+import { isOpenSession } from "@cow-harness/policy";
 import { SessionState } from "@cow-harness/protocol";
 import type { DispatchOutcome } from "../board/dispatch-record.js";
 import type { BoardDispatchRow, ChangeMeta, IssueRow } from "../board.js";
@@ -307,10 +307,7 @@ function unavailable(
   if (mode === "original") return undefined;
   const spec = roleSpec(worker);
   if (spec === undefined) return "missing_worker";
-  const occupying =
-    board.countSessions(worker.id, OPEN_SESSION_STATES) -
-    board.countQueuedWorkerStarts(worker.id) -
-    (row.recipe.waits ? 0 : 1);
+  const occupying = board.countWorkerSlots(issue.projectId, worker.id, session.id);
   if (occupying >= spec.limits.maxConcurrent) return row.recipe.waits ? "wait" : "capacity";
   const request = row.recipe.request;
   if (row.recipe.waits) {

@@ -1,4 +1,4 @@
-import { decideWorkerCall, OPEN_SESSION_STATES } from "@cow-harness/policy";
+import { decideWorkerCall } from "@cow-harness/policy";
 import type { SessionState, WorkerCallInput } from "@cow-harness/protocol";
 import type { DispatchOutcome, DispatchRecipe } from "../board/dispatch-record.js";
 import type { Board, ChangeMeta, IssuePatch, IssueRow, ProjectRow } from "../board.js";
@@ -258,7 +258,7 @@ export function prepareWorkerCall(
     deps.assignments.roleChoices(row.id, spec),
     owners,
     {
-      openSessions: board.countSessions(worker.id, OPEN_SESSION_STATES),
+      openSessions: board.countWorkerSlots(row.id, worker.id),
       maxConcurrent: spec.limits.maxConcurrent,
     },
   );
