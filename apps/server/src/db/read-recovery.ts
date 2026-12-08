@@ -12,6 +12,7 @@ import { notFound, ToolFailure } from "../tools/errors.js";
 import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
 import { workerToolNames } from "../workers/tools.js";
+import type { ReadOwnership } from "./read-ownership.js";
 import type { ResumeAttemptKey } from "./resume-store.js";
 
 export type RecoveredRead = {
@@ -228,6 +229,103 @@ function getTicket(engine: Engine, project: string, key: TicketKey) {
   return engine.database.sqlite
     .prepare(`${select} WHERE ${keyWhere}`)
     .get(engine.system.id, ...args(project, key)) as Ticket | undefined;
+}
+
+type ReentryKey = TicketKey & { projectId: string };
+export type ReadReentryRequest = ReentryKey & {
+  approval?: ReentryKey & { personId: string; chosenAt: number; choice: Choice };
+};
+
+/** Separate from B1 Continue; the reservation never starts a Worker or model. */
+export function reserveReadReentry(
+  engine: Engine,
+  ownership: ReadOwnership,
+  request: ReadReentryRequest,
+) {
+  const hold = (reason: string) => ({ state: "held" as const, reason });
+  const { projectId, sessionId, generation, checkpoint, approval } = request;
+  const db = engine.database.sqlite;
+  try {
+    return engine.log.transaction(() => {
+      const t = getTicket(engine, projectId, request);
+      if (
+        !approval ||
+        approval.projectId !== projectId ||
+        approval.sessionId !== sessionId ||
+        approval.generation !== generation ||
+        approval.checkpoint !== checkpoint ||
+        approval.choice !== "continue" ||
+        t?.choice !== "continue" ||
+        t.chosenBy !== approval.personId ||
+        t.chosenAt !== approval.chosenAt ||
+        engine.board.getProject(projectId)?.ownerId !== approval.personId
+      )
+        return hold("approval_unverified");
+      if (!t.sameOwner || t.expiresAt <= engine.clock.now()) return hold("stale_ticket");
+      if (!t.stopConfirmed) return hold("stop_unconfirmed");
+      if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
+      const block = engine.board.workerBudgetBlock(projectId);
+      if (block) return hold(block);
+      const row = engine.board.getSession(sessionId);
+      const actor = row === undefined ? undefined : engine.board.getActor(row.workerId);
+      const spec = actor?.kind === "worker" && !actor.disabled ? roleSpec(actor) : undefined;
+      const thread = t.threadId === null ? undefined : engine.board.getThread(t.threadId);
+      if (
+        !row ||
+        row.model === null ||
+        row.writes ||
+        row.branch !== null ||
+        row.roleId !== t.roleId ||
+        spec?.id !== t.roleId ||
+        spec.writesBranch ||
+        (t.threadId !== null &&
+          (!thread || thread.projectId !== projectId || isClosedThread(thread.status)))
+      )
+        return hold("scope_changed");
+      const budget = roleBudgetStatus(engine.database.db, projectId, spec, engine.clock.now());
+      if (budget?.status !== "ok" || budget.remaining === null || budget.remaining <= 0)
+        return hold("budget_unproven");
+      if (
+        db
+          .prepare(`SELECT 1 FROM read_recovery_send WHERE project_id=? AND session_id=?
+        AND (outcome IS NULL OR outcome='unknown') LIMIT 1`)
+          .get(projectId, sessionId)
+      )
+        return hold("prior_send_unconfirmed");
+      const origin = db
+        .prepare(`SELECT b.project_id AS projectId, b.session_id AS sessionId,
+        b.generation, b.request_key AS requestKey, b.attempt, r.fingerprint
+        FROM resume_model_boundary b JOIN resume_model_request r USING (project_id, session_id, generation, request_key)
+        WHERE b.project_id=? AND b.session_id=? AND b.role_id=? AND b.checkpoint=?
+          AND b.owner_generation<?
+        ORDER BY b.owner_generation DESC, b.attempt DESC LIMIT 1`)
+        .get(projectId, sessionId, t.roleId, checkpoint, generation) as
+        | (ResumeAttemptKey & { fingerprint: string })
+        | undefined;
+      if (!origin) return hold("reentry_evidence_unverified");
+      const replay = engine.connector.prepareReadReplay(origin, row.model, row.effort);
+      const proof = replay.kind === "ready" ? replay.store.readReentryEvidence(origin) : undefined;
+      if (
+        proof?.kind !== "found" ||
+        proof.requestFingerprint !== origin.fingerprint ||
+        proof.checkpoint !== checkpoint
+      )
+        return hold("reentry_evidence_unverified");
+      if (
+        !ownership.reserveReentry({
+          projectId,
+          sessionId,
+          roleId: t.roleId,
+          generation,
+          checkpoint,
+        })
+      )
+        return hold("stale_ticket");
+      return { state: "reserved" as const, generation: generation + 1 };
+    }, "immediate");
+  } catch {
+    return hold("storage_unconfirmed");
+  }
 }
 
 function preflight(engine: Engine, project: string, t: Ticket) {

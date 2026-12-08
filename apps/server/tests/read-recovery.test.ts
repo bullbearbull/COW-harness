@@ -10,13 +10,13 @@ import { createApi } from "../src/api/app.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { ReadOwnership } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
-import type { Engine } from "../src/engine.js";
+import { Engine } from "../src/engine.js";
 import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
 import { isBudgetHeld } from "../src/workers/budget-hold.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
-import { scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
+import { FakeRepo, scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
 
 const owner = "test-owner-token";
 const other = "test-other-token";
@@ -767,6 +767,7 @@ function replaySeed(
   f: ReturnType<typeof fixture>,
   kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
   unsentDisposition = "not_sent_deadline_or_abort",
+  reentry = false,
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -794,6 +795,7 @@ function replaySeed(
     input,
     1,
     f.clock.iso(),
+    reentry ? { steps: 4, millis: 30_000 } : undefined,
   );
   if (kind !== "unsettled")
     j.store.finishAttempt(
@@ -1543,4 +1545,232 @@ it("locks out another writer between the last budget check and the reservation",
     await f.engine.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+async function reentryFixture(dir: string, failure?: string) {
+  const databasePath = join(dir, "board.sqlite");
+  const f = fixture({ replay: true, budget: roleBudget, databasePath });
+  const j = replaySeed(
+    f,
+    failure === "role_budget" ? "unknown" : "unsent",
+    "not_sent_deadline_or_abort",
+    failure !== "evidence",
+  );
+  const restart = async () => {
+    const stop = vi.fn(async () => {});
+    const engine = new Engine({
+      databasePath,
+      clock: f.clock,
+      workers: f.workers,
+      repo: new FakeRepo(),
+      models: {
+        coordinator: { model: f.model },
+        orchestrator: { model: f.model },
+        "test-model": { model: f.model, replayModel: f.model, resumeRouteFingerprint: route },
+      },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      journalReadWorkers: true,
+      ...(failure === "stop_unconfirmed" ? {} : { stopRecoveredRead: stop }),
+      pauseWorkerDispatch: failure === "dispatch_stopped",
+    });
+    engines.push(engine);
+    await engine.idle();
+    return engine;
+  };
+  await f.engine.close();
+  const e = await restart();
+  const db = e.database.sqlite;
+  const key = { projectId: f.projectId, ...j.session.key };
+  const personId = j.session.meta.actor.id;
+  const chosenAt = f.clock.now();
+  const approval = { ...key, choice: "continue" as const, personId, chosenAt };
+  const approve = () =>
+    db
+      .prepare(`UPDATE read_recovery_ticket SET choice='continue',chosen_at=?,chosen_by=?
+      WHERE project_id=? AND session_id=? AND generation=? AND checkpoint=?`)
+      .run(chosenAt, personId, key.projectId, key.sessionId, key.generation, key.checkpoint);
+  const ownerRow = () => db.prepare("SELECT generation, phase FROM read_worker_owner").get();
+  const noRun = () => {
+    expect(f.workers.started).toEqual([]);
+    expect(f.model.doGenerateCalls).toHaveLength(0);
+    expect(db.prepare("SELECT * FROM read_worker_receipt").all()).toEqual([]);
+  };
+  return { f, j, e, db, databasePath, key, approval, approve, ownerRow, noRun, restart };
+}
+
+describe("COW-263 B2-2 explicit read reentry reservation", () => {
+  const dirs: string[] = [];
+  const makeDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-b22-"));
+    dirs.push(dir);
+    return dir;
+  };
+  afterEach(async () => {
+    for (const engine of engines) await engine.close();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["dispatch_stopped", "dispatch_stopped"],
+    ["project_stop", "budget_stop_requested"],
+    ["project_lookup", "budget_stop_unconfirmed"],
+    ["role_budget", "budget_unproven"],
+    ["evidence", "reentry_evidence_unverified"],
+    ["hash", "reentry_evidence_unverified"],
+    ["proof_checkpoint", "reentry_evidence_unverified"],
+    ["ownership", "stale_ticket"],
+    ["wrong_boot", "stale_ticket"],
+    ["stop_unconfirmed", "stop_unconfirmed"],
+    ["missing_approval", "approval_unverified"],
+    ["missing_approval_argument", "approval_unverified"],
+    ["wrong_session", "approval_unverified"],
+    ["wrong_generation", "approval_unverified"],
+  ] as const)("holds %s without reservation, model, or tool calls", async (failure, reason) => {
+    const x = await reentryFixture(makeDir(), failure);
+    if (failure !== "missing_approval") x.approve();
+    if (failure === "project_stop") stopProjectBudget(x.e, x.key.projectId);
+    if (failure === "project_lookup") {
+      const prepare = x.db.prepare.bind(x.db);
+      vi.spyOn(x.db, "prepare").mockImplementation((sql) => {
+        if (sql.includes('from "project_budget_stop"')) throw new Error("fixture lookup failure");
+        return prepare(sql);
+      });
+    }
+    if (failure === "ownership")
+      x.db.prepare("UPDATE read_worker_owner SET generation=generation+1").run();
+    if (failure === "wrong_boot") {
+      x.db
+        .prepare("INSERT INTO read_recovery_batch VALUES (?, 'stale-boot', 'stale-notice', ?)")
+        .run(x.key.projectId, x.approval.chosenAt);
+      x.db.prepare("UPDATE read_recovery_ticket SET boot_id='stale-boot'").run();
+      x.db.prepare("UPDATE read_worker_owner SET boot_id='stale-boot'").run();
+    }
+    if (failure === "hash" || failure === "proof_checkpoint") {
+      const prepare = x.e.connector.prepareReadReplay.bind(x.e.connector);
+      vi.spyOn(x.e.connector, "prepareReadReplay").mockImplementation((...args) => {
+        const replay = prepare(...args);
+        if (replay.kind === "ready") {
+          const evidence = replay.store.readReentryEvidence.bind(replay.store);
+          vi.spyOn(replay.store, "readReentryEvidence").mockImplementation((key) => {
+            const result = evidence(key);
+            return result.kind === "found"
+              ? {
+                  ...result,
+                  ...(failure === "hash"
+                    ? { requestFingerprint: "0".repeat(64) }
+                    : { checkpoint: result.checkpoint + 1 }),
+                }
+              : result;
+          });
+        }
+        return replay;
+      });
+    }
+    const approval =
+      failure === "wrong_session"
+        ? { ...x.approval, sessionId: "other-session" }
+        : failure === "wrong_generation"
+          ? { ...x.approval, generation: x.approval.generation + 1 }
+          : x.approval;
+    const before = x.ownerRow();
+    const attempts = x.db.prepare("SELECT * FROM resume_model_attempt").all();
+    const request = failure === "missing_approval_argument" ? x.key : { ...x.key, approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "held", reason });
+    expect(x.ownerRow()).toEqual(before);
+    expect(x.db.prepare("SELECT * FROM resume_model_attempt").all()).toEqual(attempts);
+    expect(x.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    x.noRun();
+  });
+
+  it("reserves the next generation once and after reopening asks again without running", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const results = await Promise.all(
+      [1, 2].map(async () => x.e.reserveReadReentry({ ...x.key, approval: x.approval })),
+    );
+    expect(results.filter((r) => r.state === "reserved")).toEqual([
+      { state: "reserved", generation: 3 },
+    ]);
+    expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+    expect(x.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    x.noRun();
+    await x.e.close();
+    const reopened = await x.restart();
+    const db = reopened.database.sqlite;
+    expect(db.prepare("SELECT generation, phase FROM read_worker_owner").get()).toEqual({
+      generation: 4,
+      phase: "awaiting_approval",
+    });
+    expect(
+      db.prepare("SELECT generation, choice FROM read_recovery_ticket ORDER BY generation").all(),
+    ).toEqual([
+      { generation: 2, choice: "continue" },
+      { generation: 4, choice: null },
+    ]);
+    expect(reopened.reserveReadReentry({ ...x.key, generation: 4, approval: x.approval })).toEqual({
+      state: "held",
+      reason: "approval_unverified",
+    });
+    expect(db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM read_worker_receipt").all()).toEqual([]);
+    expect(x.f.model.doGenerateCalls).toHaveLength(0);
+    expect(x.f.workers.started).toEqual([]);
+  });
+
+  it("holds the database write lock from project budget check through reservation", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const rival = new Database(x.databasePath, { timeout: 0 });
+    try {
+      const gate = x.e.board.workerBudgetBlock.bind(x.e.board);
+      let checks = 0;
+      vi.spyOn(x.e.board, "workerBudgetBlock").mockImplementation((project) => {
+        expect(x.db.inTransaction).toBe(true);
+        expect(() => rival.exec("BEGIN IMMEDIATE")).toThrow(/database is locked/);
+        checks++;
+        return gate(project);
+      });
+      expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+        state: "reserved",
+        generation: 3,
+      });
+      expect(checks).toBeGreaterThan(0);
+      expect(rival.prepare("SELECT generation, phase FROM read_worker_owner").get()).toEqual({
+        generation: 3,
+        phase: "approved",
+      });
+      x.noRun();
+    } finally {
+      rival.close();
+    }
+  });
+
+  it("keeps the B1 Continue receipt and exact replay when the B2-2 evidence also exists", async () => {
+    const x = await reentryFixture(makeDir());
+    const app = createApi(x.e, { tokens: [{ token: owner, personId: x.approval.personId }] });
+    const { sessionId, generation, checkpoint } = x.key;
+    const response = await app.request(`/api/projects/${x.key.projectId}/read-recovery/choice`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, generation, checkpoint, choice: "continue" }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      sessionId,
+      generation,
+      checkpoint,
+      choice: "continue",
+      chosenAt: x.approval.chosenAt,
+    });
+    await vi.waitFor(() =>
+      expect(x.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
+        outcome: "completed",
+      }),
+    );
+    expect(x.f.model.doGenerateCalls).toHaveLength(1);
+    const [call] = x.f.model.doGenerateCalls;
+    expect(call?.prompt).toEqual(x.j.input.prompt);
+    expect(x.ownerRow()).toEqual({ generation: 2, phase: "awaiting_approval" });
+    expect(x.f.workers.started).toEqual([]);
+  });
 });

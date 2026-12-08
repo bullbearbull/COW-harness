@@ -94,9 +94,18 @@ export class ReadOwnership {
   // A closed session needs recovery evidence for its latest state change, not merely a
   // previous interruption or a cleanup receipt written after an unrelated failure.
   approve(key: Approval): boolean {
+    return this.#approve(key, 0);
+  }
+
+  reserveReentry(key: Approval): boolean {
+    if (!this.db.inTransaction) return false;
+    return this.#approve(key, 1);
+  }
+
+  #approve(key: Approval, generationIncrement: 0 | 1): boolean {
     return (
       this.db
-        .prepare(`UPDATE read_worker_owner SET phase = 'approved', expires_at = NULL
+        .prepare(`UPDATE read_worker_owner SET phase = 'approved', expires_at = NULL, generation = generation + ?
         WHERE ${holder} AND checkpoint = ? AND phase = 'awaiting_approval' AND expires_at > ?
           AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = read_worker_owner.session_id
             AND (s.state IN ('pending', 'active', 'awaitingInput') OR (s.state = 'error' AND (
@@ -118,7 +127,14 @@ export class ReadOwnership {
                 AND json_extract(terminal.payload, '$.issueId') = s.issue_id
                 AND json_type(terminal.payload, '$.state.to') = 'text'
               ORDER BY terminal.seq DESC LIMIT 1))))`)
-        .run(...scope(key), this.bootId, key.generation, key.checkpoint, this.now()).changes === 1
+        .run(
+          generationIncrement,
+          ...scope(key),
+          this.bootId,
+          key.generation,
+          key.checkpoint,
+          this.now(),
+        ).changes === 1
     );
   }
 }
