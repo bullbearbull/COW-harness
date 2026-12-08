@@ -227,6 +227,7 @@ export const projectBudgetStopPhase = sqliteTable("project_budget_stop_phase", {
     .references(() => projectBudgetStop.projectId, { onDelete: "cascade" }),
   phase: text("phase").notNull().$type<"soft_requested" | "cancel_requested">(),
   reason: text("reason").notNull().$type<"soft_threshold" | "hard_threshold" | "grace_expired">(),
+  hardObserved: integer("hard_observed", { mode: "boolean" }).notNull().default(false),
   changedAt: text("changed_at").notNull(),
 });
 

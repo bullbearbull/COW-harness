@@ -768,6 +768,7 @@ CREATE TABLE IF NOT EXISTS project_budget_stop_phase (
   project_id TEXT PRIMARY KEY NOT NULL REFERENCES project_budget_stop(project_id) ON DELETE CASCADE,
   phase TEXT NOT NULL CHECK (phase IN ('soft_requested','cancel_requested')),
   reason TEXT NOT NULL CHECK (reason IN ('soft_threshold','hard_threshold','grace_expired')),
+  hard_observed INTEGER NOT NULL DEFAULT 0 CHECK (hard_observed IN (0,1)),
   changed_at TEXT NOT NULL,
   CHECK ((phase = 'soft_requested') = (reason = 'soft_threshold'))
 );

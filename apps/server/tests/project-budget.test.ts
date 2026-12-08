@@ -1041,14 +1041,19 @@ it("rechecks an event hidden by a clock step at its UTC cycle without a new mode
     clock.advance(3_000);
     const future = clock.iso();
     clock.advance(-2_000);
-    const event = turn(engine, p.id, { costUsd: 9.8 }, "orchestrator", future);
+    const eventId = "future-ledger-at-start";
+    engine.database.sqlite
+      .prepare(`INSERT INTO event
+      (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES (?,?,'model.turn','orchestrator',?,'relay',5,?,'{"costUsd":9.8}')`)
+      .run(eventId, p.id, engine.system.id, future);
     vi.advanceTimersByTime(5_000);
     expect(view(engine, p.id)).toMatchObject({ status: "tracking", stop: null });
     clock.advance(2_000);
     vi.advanceTimersByTime(5_000);
     expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
     expect(view(engine, p.id).stop).toMatchObject({
-      causeSeq: engine.log.get(event.id)?.seq,
+      causeSeq: engine.log.get(eventId)?.seq,
       evidence: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "9.8" },
     });
   } finally {
@@ -1168,3 +1173,80 @@ it.each(["legacy", "first_phase_write", "promotion_write"] as const)(
     }
   },
 );
+
+it("records a late-cycle future turn even when the first timer check is after reset", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const clock = new ManualClock("2026-12-04T23:59:57.000Z");
+  const f = setup({ clock });
+  const { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.7 });
+    clock.advance(2_999);
+    const recordedAt = clock.iso();
+    clock.advance(-4_000);
+    const crossing = turn(engine, p.id, { costUsd: 0.1 }, "orchestrator", recordedAt);
+    // The clock catches up and the turn's UTC cycle ends before the timer first runs.
+    clock.advance(4_002);
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      usage: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "0" },
+      stop: {
+        causeSeq: engine.log.get(crossing.id)?.seq,
+        evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+      },
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("retains a proven hard crossing after promotion fails and rewind refolds its rollup", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const root = mkdtempSync(join(tmpdir(), "cow-p3a-rewind-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T23:59:57.000Z");
+  const f = setup({ databasePath, clock });
+  let { engine } = f;
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.8 });
+    clock.advance(1_000);
+    engine.database.sqlite.exec(`CREATE TEMP TRIGGER fixture_fail_promotion BEFORE INSERT
+      ON project_budget_stop_phase BEGIN SELECT RAISE(ABORT, 'fixture phase failure'); END`);
+    turn(engine, p.id, { costUsd: 0.2 });
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    clock.advance(-1_000);
+    vi.advanceTimersByTime(5_000);
+    expect(
+      engine.database.sqlite
+        .prepare(`SELECT json_extract(state, '$.usd') AS usd
+      FROM project_budget_usage WHERE project_id=?`)
+        .get(p.id),
+    ).toEqual({ usd: "9.8" });
+    const first = view(engine, p.id).stop;
+    await engine.close();
+    clock.advance(300_001);
+    const model = scriptedModel([]).model;
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    expect(view(engine, p.id)).toMatchObject({ stop: first, usage: { knownUsed: "0" } });
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+  } finally {
+    warn.mockRestore();
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});

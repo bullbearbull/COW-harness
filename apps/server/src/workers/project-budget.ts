@@ -206,6 +206,13 @@ function recordedHardCross(db: OpenedDatabase, stop: ReturnType<typeof stopRow>)
     /^[0-9]+(?:\.[0-9]+)?$/u.test(used) &&
     crosses(decimal(used), config.allowance, PROJECT_HARD_STOP_PERCENT);
   if (hard(stop.evidence.knownUsed)) return true;
+  if (
+    db.sqlite
+      .prepare(`SELECT 1 FROM project_budget_stop_phase
+      WHERE project_id=? AND hard_observed=1`)
+      .get(stop.projectId)
+  )
+    return true;
   // Phase escalation can fail after the rollup committed. Only reuse its original cycle/policy.
   const saved = db.sqlite
     .prepare(`SELECT state FROM project_budget_usage
@@ -333,6 +340,19 @@ export function attachProjectBudgetMonitoring(
             : expired
               ? "grace_expired"
               : "soft_threshold";
+        if (prior && reason === "hard_threshold") {
+          try {
+            // An observed crossing survives a rejected phase promotion and later rollup rewinds.
+            log.savepoint(() =>
+              db.sqlite
+                .prepare(`UPDATE project_budget_stop_phase
+              SET hard_observed=1 WHERE project_id=? AND phase='soft_requested' AND hard_observed=0`)
+                .run(projectId),
+            );
+          } catch {
+            console.warn("The engine could not retain the project hard-stop observation.");
+          }
+        }
         const phase = reason === "soft_threshold" ? "soft_requested" : "cancel_requested";
         const row = {
           phase,
@@ -379,8 +399,7 @@ export function attachProjectBudgetMonitoring(
   recheck();
   const timer = setInterval(recheck, RECHECK_MS).unref();
   const detachPrepare = log.subscribeBeforeCommit((event) => {
-    if (relevant(event))
-      evaluate(event.line.project, Math.min(clock.now(), Date.parse(event.line.ts)), event.seq);
+    if (relevant(event)) evaluate(event.line.project, Date.parse(event.line.ts), event.seq);
   });
   // Runtime grace uses elapsed time; only restart reconstructs it from the saved wall deadline.
   // Arm only after commit, never from a rolled-back crossing.
