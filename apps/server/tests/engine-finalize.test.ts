@@ -11,6 +11,7 @@ import {
   VERIFY_PREPARATION_SEAL,
 } from "../../runner/src/generation.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
+import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
@@ -5273,7 +5274,7 @@ it("refuses worker_cancel after reboot without touching a budget-held write work
   expect(engine.board.getSession(f.session)).toEqual(before);
 });
 
-it("does not restore a held write when the budget stops while recovery waits for its seed", async () => {
+async function pendingWriteRestore() {
   const f = await fixture();
   const { board, log } = f.engine;
   const row = board.getSession(f.session);
@@ -5295,6 +5296,12 @@ it("does not restore a held write when the budget stops while recovery waits for
     plan: { headSha: null, filesChanged: [], resetHead: BASE, unpushedSha: null, consume: false },
   });
   f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+  return f;
+}
+
+it("does not restore a held write when the budget stops while recovery waits for its seed", async () => {
+  const f = await pendingWriteRestore();
+  const { board } = f.engine;
   const seedStarted = deferred<void>();
   const seedReady = deferred<void>();
   const seed = f.git.seed.bind(f.git);
@@ -5315,4 +5322,88 @@ it("does not restore a held write when the budget stops while recovery waits for
   expect(f.workspace.head).toBe(CLEAN);
   expect(f.workspace.operations).not.toContain("purge");
   expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+});
+
+it.each(["restore", "initial quiescence", "final quiescence"] as const)(
+  "does not continue recovered finalization when the project stops during %s",
+  async (boundary) => {
+    const f = await pendingWriteRestore();
+    const { board, log } = f.engine;
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const finalize = vi.spyOn(board, "finalizeSession");
+    const pause = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    if (boundary === "restore") {
+      const restore = f.workspace.restore.bind(f.workspace);
+      vi.spyOn(f.workspace, "restore").mockImplementationOnce(async (input) => {
+        await restore(input);
+        await pause();
+      });
+    } else {
+      const stop = f.workspace.stopAll.bind(f.workspace);
+      const stopCall = boundary === "initial quiescence" ? 1 : 2;
+      let calls = 0;
+      vi.spyOn(f.workspace, "stopAll").mockImplementation(async () => {
+        const result = await stop();
+        if (++calls === stopCall) await pause();
+        return result;
+      });
+    }
+    const recovering = f.finalizer.recover();
+    await entered.promise;
+    const operations = [...f.workspace.operations];
+    try {
+      stopProjectBudget(f.engine, f.projectId);
+      f.finalizer.requestBudgetStop(f.projectId);
+    } finally {
+      release.resolve();
+      await recovering;
+    }
+    expect(finalize).not.toHaveBeenCalled();
+    expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+    expect(
+      log.list({
+        sessionId: f.session,
+        types: ["session.finalized", WORKER_COMPLETED, WORKER_FAILED],
+      }),
+    ).toHaveLength(0);
+    expect(f.workspace.operations).toEqual(operations);
+  },
+);
+
+it("does not release recovered finalization when the durable stop signal was missed", async () => {
+  const f = await pendingWriteRestore();
+  const { board, log } = f.engine;
+  const finalize = vi.spyOn(board, "finalizeSession");
+  const purge = f.git.purge.bind(f.git);
+  vi.spyOn(f.git, "purge").mockImplementationOnce(async () => {
+    await purge();
+    stopProjectBudget(f.engine, f.projectId);
+  });
+  await f.finalizer.recover();
+  expect(finalize).not.toHaveBeenCalled();
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+  expect(
+    log.list({
+      sessionId: f.session,
+      types: ["session.finalized", WORKER_COMPLETED, WORKER_FAILED],
+    }),
+  ).toHaveLength(0);
+});
+
+it("does not record a recovered terminal state when a stop arrives after release", async () => {
+  const f = await pendingWriteRestore();
+  const { board, log } = f.engine;
+  const terminal = vi.spyOn(board, "setSessionState");
+  vi.spyOn(f.finalizer, "cleanupReleasedSession").mockImplementationOnce(async () => {
+    stopProjectBudget(f.engine, f.projectId);
+  });
+  await f.finalizer.recover();
+  expect(board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  expect(board.getSession(f.session)?.state).toBe("active");
+  expect(terminal).not.toHaveBeenCalled();
+  expect(log.list({ types: [WORKER_COMPLETED, WORKER_FAILED] })).toHaveLength(0);
 });

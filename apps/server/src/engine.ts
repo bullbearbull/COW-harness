@@ -489,7 +489,10 @@ export class Engine {
         this.database,
         this.log,
         this.clock,
-        (id, hard) => this.#builtin?.requestBudgetStop(id, hard),
+        (id, hard) => {
+          finish?.requestBudgetStop(id);
+          this.#builtin?.requestBudgetStop(id, hard);
+        },
       );
       startupCleanup.push(this.#detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({

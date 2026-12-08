@@ -110,10 +110,36 @@ export class WorkerFinalizer {
   readonly #deps: FinalizerOptions;
   readonly #inFlight = new Map<string, Promise<FinishResult>>();
   readonly #recovering = new Map<string, Promise<void>>();
+  readonly #recoveryStops = new Map<AbortController, string>();
   readonly #missingNotices = new Map<string, Map<string, { id: string; notice: string }>>();
 
   constructor(deps: FinalizerOptions) {
     this.#deps = deps;
+  }
+
+  requestBudgetStop(projectId: string): void {
+    for (const [controller, project] of this.#recoveryStops) {
+      if (project === projectId) controller.abort(new WorkerBudgetHeld("budget_stop_requested"));
+    }
+  }
+
+  async #withRecoveryStop(
+    session: SessionRow,
+    parent: AbortSignal,
+    work: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    const project = this.#deps.board.getIssue(session.issueId)?.projectId;
+    if (!project || !OPEN_SESSION_STATES.some((state) => state === session.state))
+      return work(parent);
+    const controller = new AbortController();
+    this.#recoveryStops.set(controller, project);
+    try {
+      await work(AbortSignal.any([parent, controller.signal]));
+    } catch (error) {
+      if (!(error instanceof WorkerBudgetHeld)) throw error;
+    } finally {
+      this.#recoveryStops.delete(controller);
+    }
   }
 
   finalize(
@@ -266,14 +292,11 @@ export class WorkerFinalizer {
             for (const { session, finish } of sessions) {
               if (session.issueId === id) {
                 signal.throwIfAborted();
-                await this.#recoverSession(
-                  session,
-                  finish,
-                  started.get(session.id),
-                  preparation.get(session.id),
-                  signal,
-                  false,
-                  session.id === cancelId,
+                const start = started.get(session.id);
+                const prep = preparation.get(session.id);
+                const cancel = session.id === cancelId;
+                await this.#withRecoveryStop(session, signal, (run) =>
+                  this.#recoverSession(session, finish, start, prep, run, false, cancel),
                 );
               }
             }
@@ -334,7 +357,9 @@ export class WorkerFinalizer {
               OPEN_SESSION_STATES.some((state) => state === session.state)
             ) {
               // Complete the original deferred state/wake once, without redoing cleanup.
-              await this.#recoverSession(session, finish, undefined, undefined, signal, true);
+              await this.#withRecoveryStop(session, signal, (signal) =>
+                this.#recoverSession(session, finish, undefined, undefined, signal, true),
+              );
               const current = board.getSession(id);
               if (current && OPEN_SESSION_STATES.some((state) => state === current.state))
                 this.#trackRecoveryNotice(session, notice, true);
@@ -618,6 +643,11 @@ export class WorkerFinalizer {
       signal.throwIfAborted();
       if (noticeEvidence === null) noticeEvidence = readNotice();
       log.transaction(() => {
+        if (
+          budgetIssue &&
+          isRuntimeBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId)
+        )
+          return;
         if (!noticeOnly && result.unpushedRef !== undefined && result.headSha === null) {
           const target = this.#target(session.id);
           this.#activity(target, "recovery_retained", [
@@ -946,13 +976,14 @@ export class WorkerFinalizer {
         consume: false,
       };
       log.transaction(() => {
+        this.#assertRuntimeNotHeld(target);
         board.updateFinish(id, { plan: { ...empty } });
         if (!control.deferRelease)
           board.finalizeSession(id, this.#meta(target), { headSha: null, filesChanged: [] });
       });
       return { branch: target.branch, headSha: null, filesChanged: [] };
     }
-    await this.#quiet(target);
+    await this.#quiet(target, control.signal);
     control.signal?.throwIfAborted();
     let plan: Plan;
     if (start.plan !== null) {
@@ -1089,7 +1120,7 @@ export class WorkerFinalizer {
       }
     }
     control.signal?.throwIfAborted();
-    await this.#quiet(target);
+    await this.#quiet(target, control.signal);
     control.signal?.throwIfAborted();
     const preparingSeq = this.#verifiedRunnerPreparation(target);
     const runnerEvidence =
@@ -1160,6 +1191,7 @@ export class WorkerFinalizer {
     }
     control.signal?.throwIfAborted();
     log.transaction(() => {
+      this.#assertRuntimeNotHeld(target);
       if (plan.unpushedSha !== null)
         board.recordUnpushed(target.issue.id, target.unpushed, plan.unpushedSha);
       if (!control.deferRelease) {
@@ -1709,7 +1741,8 @@ export class WorkerFinalizer {
     }
   }
 
-  async #quiet(target: Target): Promise<void> {
+  async #quiet(target: Target, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const clock = new AbortController();
     const timeout = delay(this.#deps.cleanupMs ?? 5_000, undefined, { signal: clock.signal }).then(
       () => {
@@ -1718,6 +1751,7 @@ export class WorkerFinalizer {
     );
     const cleanup = async () => {
       await this.#deps.workspace.stopAll(target.row.id);
+      signal?.throwIfAborted();
       clock.signal.throwIfAborted();
       if ((await this.#deps.workspace.running(target.row.id)) !== 0) {
         throw new ToolFailure("conflict", "The session still has running processes.");
