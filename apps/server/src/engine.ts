@@ -65,7 +65,7 @@ import {
   type WorkerCallDeps,
   type WorkerResume,
 } from "./tools/worker-dispatch.js";
-import { isBudgetHeld } from "./workers/budget-hold.js";
+import { bindBudgetHolds, isBudgetHeld } from "./workers/budget-hold.js";
 import { attachBudgetMonitoring } from "./workers/budgets.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
@@ -286,6 +286,7 @@ export class Engine {
       const readOwnership = new ReadOwnership(this.database.sqlite, this.#dispatchBootId, () =>
         clock.now(),
       );
+      bindBudgetHolds(this.log, this.database.sqlite);
       readOwnership.recover();
       this.reserveReadReentry = (request) => reserveReadReentry(this, readOwnership, request);
       this.inspectReadReentry = (request, generation) =>
@@ -480,6 +481,7 @@ export class Engine {
         this.database,
         this.log,
         this.clock,
+        (id, hard) => this.#builtin?.requestBudgetStop(id, hard),
       );
       startupCleanup.push(this.#detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({

@@ -1,4 +1,6 @@
+import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board, ChangeMeta } from "../board.js";
+import type { OpenedDatabase } from "../db/open.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
 
@@ -24,8 +26,72 @@ export function flushPendingBudgetHolds(log: EventLog): void {
 }
 const holdKey = (...scope: string[]) => JSON.stringify(scope);
 
-// A later durable start supersedes a reservation hold, but not a runtime hold.
+const budgetDatabases = new WeakMap<EventLog, OpenedDatabase["sqlite"]>();
+
+export function bindBudgetHolds(log: EventLog, db: OpenedDatabase["sqlite"]): void {
+  budgetDatabases.set(log, db);
+}
+
+export function requestRuntimeHold(log: EventLog, projectId: string, sessionId: string) {
+  const db = budgetDatabases.get(log);
+  if (!db) return;
+  const generation = `COALESCE((SELECT generation FROM read_worker_owner
+    WHERE project_id=? AND session_id=?),0)`;
+  try {
+    const requested = db
+      .prepare(`INSERT INTO project_budget_session_hold
+      SELECT ?,?,${generation},'requested'
+      ON CONFLICT (project_id,session_id) DO NOTHING RETURNING generation`)
+      .get(projectId, sessionId, projectId, sessionId) as { generation: number } | undefined;
+    if (!requested) return;
+    return () => {
+      db.prepare(`UPDATE project_budget_session_hold SET state='preserved'
+        WHERE project_id=? AND session_id=? AND state='requested'
+        AND generation=? AND generation=${generation}`).run(
+        projectId,
+        sessionId,
+        requested.generation,
+        projectId,
+        sessionId,
+      );
+    };
+  } catch {
+    // No completion proof. The durable project stop still fences this runtime on restart.
+    return;
+  }
+}
+
 export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string, issueId: string) {
+  const db = budgetDatabases.get(log);
+  try {
+    if (
+      db
+        ?.prepare("SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?")
+        .get(projectId, sessionId)
+    )
+      return true;
+    if (db?.prepare("SELECT 1 FROM project_budget_stop WHERE project_id=?").get(projectId)) {
+      // An abort, crash, or failed hold write cannot cancel durable workspace-entry evidence.
+      return (
+        db
+          .prepare(`SELECT 1 FROM event WHERE project_id=? AND trust='relay'
+        AND type IN ('session.started','session.read_runtime_owned','session.preparing','session.prepared')
+        AND json_extract(payload,'$.sessionId')=? AND json_extract(payload,'$.issueId')=?
+        AND EXISTS (SELECT 1 FROM agent_session WHERE id=?
+          AND state IN (${OPEN_SESSION_STATES.map(() => "?").join(",")}))
+        LIMIT 1`)
+          .get(projectId, sessionId, issueId, sessionId, ...OPEN_SESSION_STATES) !== undefined ||
+        hasBudgetHoldMarker(log, projectId, sessionId, issueId)
+      );
+    }
+  } catch {
+    return true;
+  }
+  return hasBudgetHoldMarker(log, projectId, sessionId, issueId);
+}
+
+// A later durable start supersedes a reservation marker.
+function hasBudgetHoldMarker(log: EventLog, projectId: string, sessionId: string, issueId: string) {
   return (
     pendingHolds.get(log)?.has(holdKey(projectId, sessionId, issueId)) === true ||
     log.list({
@@ -46,7 +112,7 @@ export function recordBudgetHold(
   reason: WorkerBudgetHeld["reason"],
 ): void {
   log.transaction(() => {
-    if (!isBudgetHeld(log, meta.projectId, sessionId, issueId))
+    if (!hasBudgetHoldMarker(log, meta.projectId, sessionId, issueId))
       log.append({
         ...meta,
         trust: "relay",

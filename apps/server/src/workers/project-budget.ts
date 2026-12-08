@@ -274,6 +274,7 @@ export function attachProjectBudgetMonitoring(
   db: OpenedDatabase,
   log: EventLog,
   clock: Clock,
+  requestStop?: (projectId: string, hard: boolean) => void,
 ): () => void {
   const invalidSchedules = new Set<string>();
   const grace = new Map<string, { request: string; deadline: number }>();
@@ -385,12 +386,21 @@ export function attachProjectBudgetMonitoring(
   };
   const relevant = ({ line }: StoredEvent) =>
     line.type === "model.turn" && line.trust === "relay" && contributingLayers.has(line.actor.kind);
+  const signalCommitted = (projectId: string) => {
+    const stop = stopRow(db, projectId);
+    rememberGrace(stop);
+    if (!stop || !requestStop) return;
+    const phase = db.sqlite
+      .prepare("SELECT phase FROM project_budget_stop_phase WHERE project_id=?")
+      .get(projectId) as { phase: string } | undefined;
+    requestStop(projectId, stop.mode === "hard" || phase?.phase === "cancel_requested");
+  };
   const recheck = () => {
     try {
       const now = clock.now();
       for (const { id } of board.listProjects()) {
         evaluate(id, now);
-        rememberGrace(stopRow(db, id));
+        signalCommitted(id);
       }
     } catch {
       console.warn("The engine could not recheck project budgets.");
@@ -404,7 +414,7 @@ export function attachProjectBudgetMonitoring(
   // Runtime grace uses elapsed time; only restart reconstructs it from the saved wall deadline.
   // Arm only after commit, never from a rolled-back crossing.
   const detachCommit = log.subscribe((event) => {
-    if (relevant(event)) rememberGrace(stopRow(db, event.line.project));
+    if (relevant(event)) signalCommitted(event.line.project);
   });
   return () => {
     clearInterval(timer);

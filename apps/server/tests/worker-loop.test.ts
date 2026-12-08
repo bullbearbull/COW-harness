@@ -41,6 +41,7 @@ import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
+import { attachProjectBudgetMonitoring } from "../src/workers/project-budget.js";
 import { inputSummary } from "../src/workers/records.js";
 import type { WorkerToolName } from "../src/workers/tools.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
@@ -5340,3 +5341,168 @@ it.each(["retry", "shutdown"] as const)(
     expect(model.doGenerateCalls).toHaveLength(1);
   },
 );
+
+// COW-264 3B1: real budget commit with mocked Runner and model transports.
+it.each([
+  "soft",
+  "soft-tool",
+  "soft-active-tool",
+  "hard",
+  "grace expiry",
+  "hold-write-failed",
+] as const)("fences Worker runtime at a committed project stop (%s)", async (kind) => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const pending = gate();
+  const toolPending = gate();
+  const toolTurn = kind === "soft-tool" || kind === "soft-active-tool";
+  const answer = scriptedModel([
+    toolTurn ? { calls: [{ name: "read_file", input: { path: "src/a.ts" } }] } : { text: DONE },
+  ]).model;
+  const model = new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      await pending.waiting;
+      return answer.doGenerate(options);
+    },
+  });
+  const startsSoft = kind === "soft" || toolTurn || kind === "grace expiry";
+  const f = fixture(model, { role: "explore", spec: { tools: ["read_file"] } });
+  if (kind === "soft-active-tool")
+    f.workspace.run = () => toolPending.waiting.then(() => ({ ok: true }));
+  const { board, log, database } = f.engine;
+  const db = database.sqlite;
+  const rows = () =>
+    db
+      .prepare(
+        "SELECT state, generation FROM project_budget_session_hold WHERE project_id=? AND session_id=?",
+      )
+      .all(f.project.id, f.row.id);
+  const settings = {
+    ...f.project.settings,
+    budget: {
+      mode: startsSoft ? "soft" : "hard",
+      allowance: 10,
+      unit: "usd",
+      maxPercent: 95,
+      graceMinutes: 1,
+      resetCron: "0 0 * * *",
+    },
+  };
+  db.prepare("UPDATE project SET settings=? WHERE id=?").run(
+    JSON.stringify(settings),
+    f.project.id,
+  );
+  const detach = attachProjectBudgetMonitoring(board, database, log, f.clock, (id, hard) =>
+    f.workers.requestBudgetStop(id, hard),
+  );
+  const aborted = vi.fn(() => rows());
+  if (kind === "hold-write-failed") {
+    db.exec(`CREATE TEMP TRIGGER deny_hold BEFORE INSERT ON project_budget_session_hold
+        BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`);
+  }
+  try {
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    f.workspace.prepareSignals[0]?.addEventListener("abort", aborted);
+    if (kind === "soft-active-tool") {
+      pending.open();
+      await vi.waitFor(() => expect(f.workspace.calls).toHaveLength(1));
+    }
+    log.appendModelTurn({
+      projectId: f.project.id,
+      threadId: null,
+      actor: { kind: "coordinator", id: f.engine.system.id },
+      trust: "relay",
+      payload: { costUsd: startsSoft ? 9.5 : 10, inputTokens: 1, outputTokens: 1 },
+    });
+    if (startsSoft) expect(aborted).not.toHaveBeenCalled();
+    if (kind === "grace expiry") {
+      expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
+      f.clock.advance(65_000);
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(
+        db
+          .prepare("SELECT reason FROM project_budget_stop_phase WHERE project_id=?")
+          .get(f.project.id),
+      ).toEqual({ reason: "grace_expired" });
+    }
+    if (!startsSoft || kind === "grace expiry")
+      expect(aborted.mock.results[0]?.value).toEqual(
+        kind === "hold-write-failed" ? [] : [{ state: "requested", generation: 1 }],
+      );
+    pending.open();
+    toolPending.open();
+    await vi.waitFor(() => expect(f.matching("session.budget_send_held")).toHaveLength(1));
+    if (kind !== "soft-tool")
+      expect(rows()).toEqual(
+        kind === "hold-write-failed"
+          ? []
+          : [{ state: kind === "soft" ? "preserved" : "requested", generation: 1 }],
+      );
+    expect(f.workspace.calls).toHaveLength(kind === "soft-active-tool" ? 1 : 0);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.workspace.order).toEqual([]);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+    expect(f.matching(WORKER_FAILED)).toEqual([]);
+  } finally {
+    pending.open();
+    toolPending.open();
+    detach();
+    await f.workers.shutdown();
+  }
+});
+
+it("keeps a live read checkout fenced after reboot without a hold row or marker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
+  const databasePath = join(dir, "ledger.sqlite");
+  const pending = gate();
+  const model = deferredModel(pending.waiting);
+  const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+  try {
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    // Simulate the crash window right after the first stop committed.
+    stopProjectBudget(f.engine, f.project.id);
+    expect(f.matching("session.budget_send_held")).toEqual([]);
+    expect(
+      f.engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
+    ).toEqual([]);
+    await f.engine.close();
+
+    const stopRecoveredRead = vi.fn(async () => {
+      throw new Error("must not enter cleanup");
+    });
+    const gateway = new FakeWorkers();
+    const reopened = new Engine({
+      databasePath,
+      workers: gateway,
+      repo: unconnectedRepo,
+      recoverEphemeralReadRuntime: true,
+      stopRecoveredRead,
+      clock: f.clock,
+      models: { quiet: { model: scriptedModel([]).model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    });
+    try {
+      await reopened.recoverBoardDispatches();
+      expect(stopRecoveredRead).not.toHaveBeenCalled();
+      expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
+      expect(
+        reopened.log.list({
+          sessionId: f.row.id,
+          types: [
+            "session.read_stop_pending",
+            "session.read_runtime_interrupted",
+            "session.canceled",
+          ],
+        }),
+      ).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    pending.open();
+    await f.engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

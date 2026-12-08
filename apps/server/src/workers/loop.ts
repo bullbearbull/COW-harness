@@ -48,6 +48,7 @@ import {
   flushPendingBudgetHolds,
   isBudgetHeld,
   recordRuntimeBudgetHold,
+  requestRuntimeHold,
   WorkerBudgetHeld,
 } from "./budget-hold.js";
 import {
@@ -188,6 +189,9 @@ interface Runtime {
   deadline?: Deadline;
   runLimitReached?: true;
   budgetHeld?: true;
+  projectHold?: WorkerBudgetHeld;
+  budgetUncertain?: true;
+  publication?: AbortController;
   resultRedacted?: true;
   journalResultRedacted?: true;
   terminal?: TerminalRecord;
@@ -250,6 +254,41 @@ export class BuiltinWorkers implements WorkerGateway {
     this.#deps = deps;
   }
 
+  requestBudgetStop(projectId: string, hard: boolean): void {
+    for (const session of this.#runs.values()) {
+      if (
+        session.projectId !== projectId ||
+        session.canceled !== undefined ||
+        session.terminalCommitted
+      )
+        continue;
+      if (!session.projectHold) {
+        const preserve = requestRuntimeHold(this.#deps.log, projectId, session.row.id);
+        session.projectHold = new WorkerBudgetHeld("budget_stop_requested");
+        session.acceptingPrompts = false;
+        session.deadline?.clear();
+        this.#firstActivity(session);
+        if (session.inWorkspaceCall || session.finishing || session.controller?.signal.aborted)
+          session.budgetUncertain = true;
+        void Promise.all([session.running, session.toolTail])
+          .then(() => {
+            if (!session.budgetUncertain && !session.abandonedPreparation) preserve?.();
+          })
+          .catch(() => {
+            console.warn("The Worker budget hold remains unconfirmed.");
+          });
+      }
+      // Do not allow the already-entered finalizer to cross a new publication boundary.
+      session.publication?.abort(session.projectHold);
+      if (hard && session.controller && !session.controller.signal.aborted) {
+        session.budgetUncertain = true;
+        session.controller.abort(session.projectHold);
+      }
+      if (!session.running && !session.finishing && !session.budgetHeld)
+        this.#holdForBudget(session, session.projectHold);
+    }
+  }
+
   /** Cancel and await every in-process session, within Engine’s shared shutdown budget. */
   shutdown(): Promise<void> | undefined {
     if (!this.#shutdown.signal.aborted) flushPendingBudgetHolds(this.#deps.log);
@@ -259,7 +298,9 @@ export class BuiltinWorkers implements WorkerGateway {
       [...this.#runs.values()]
         .filter((s) => {
           try {
-            return !isBudgetHeld(this.#deps.log, s.projectId, s.row.id, s.issue.id);
+            return (
+              !s.projectHold && !isBudgetHeld(this.#deps.log, s.projectId, s.row.id, s.issue.id)
+            );
           } catch {
             console.error(
               "Could not confirm Worker budget hold at shutdown; cancellation skipped.",
@@ -278,6 +319,7 @@ export class BuiltinWorkers implements WorkerGateway {
     if (row === undefined || CLOSED.has(row.state) || this.#runs.has(row.id)) return;
     const issue = board.getIssue(row.issueId);
     if (issue === undefined) return;
+    assertWorkerBudget(board, issue.projectId);
     const callerId = this.#caller(board, row, issue);
     const session: Runtime = {
       request: { ...request },
@@ -455,6 +497,7 @@ export class BuiltinWorkers implements WorkerGateway {
     if (session === undefined || CLOSED.has(row.state)) {
       throw new ToolFailure("conflict", "The Worker session cannot be canceled.");
     }
+    if (session.projectHold) throw session.projectHold;
     if (session.finishing !== undefined) {
       await session.finishing;
       if (session.canceled === undefined && !this.#shutdown.signal.aborted) {
@@ -509,7 +552,7 @@ export class BuiltinWorkers implements WorkerGateway {
       void this.#finish(session, { kind: "canceled", reason: session.canceled }).catch(() => {
         console.error("Could not finish Worker session cancellation.");
       });
-    } else if (!session.closing && session.prompts.length > 0) {
+    } else if (!session.projectHold && !session.closing && session.prompts.length > 0) {
       this.#startTurn(session, false);
     }
   }
@@ -579,6 +622,7 @@ export class BuiltinWorkers implements WorkerGateway {
       const settings = projectSettings(project);
       const deadline = this.#deadline(session, spec);
       const checkTime = () => {
+        if (session.projectHold) throw session.projectHold;
         session.owner?.assert();
         if (!signal.aborted && clock.now() >= deadline.at) {
           session.runLimitReached = true;
@@ -591,6 +635,7 @@ export class BuiltinWorkers implements WorkerGateway {
       if (first) {
         if (row.writes)
           await this.#deps.finalizer?.pinPublication?.(row.id, request.resumeFrom, signal);
+        checkTime();
         const identifyOwner = this.#deps.workspace.preparationOwner;
         const owner = row.writes ? identifyOwner?.call(this.#deps.workspace) : undefined;
         if (row.writes && identifyOwner !== undefined && !isPreparationOwner(owner)) {
@@ -668,6 +713,12 @@ export class BuiltinWorkers implements WorkerGateway {
           : { kind: "done", result };
     } catch (error) {
       session.acceptingPrompts = false;
+      if (session.projectHold) {
+        if (error !== session.projectHold && !(error instanceof WorkerBudgetHeld))
+          session.budgetUncertain = true;
+        this.#holdForBudget(session, session.projectHold);
+        return;
+      }
       let lost = error instanceof ReadOwnershipLost ? error : undefined;
       if (lost === undefined) {
         try {
@@ -793,7 +844,10 @@ export class BuiltinWorkers implements WorkerGateway {
     preparation: Preparation,
     outcome: Outcome["kind"],
   ): Promise<void> {
-    const discard = () => this.#deps.workspace.discardPreparation(session.row.id);
+    const discard = () => {
+      if (session.projectHold) return Promise.reject(session.projectHold);
+      return this.#deps.workspace.discardPreparation(session.row.id);
+    };
     const ownedDiscard = (signal: AbortSignal) =>
       this.#withCleanupOwner(session, signal, discard, true);
     const timeout = new ToolFailure("timeout", "Could not verify that Worker preparation stopped.");
@@ -837,7 +891,7 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async #recordLateDiscardAndRelease(session: Runtime): Promise<void> {
-    if (!this.#deps.log.isOpen) return;
+    if (session.projectHold || !this.#deps.log.isOpen) return;
     const outcome = session.latePreparationDiscarded;
     if (outcome === undefined) return;
     session.lateDiscardRecord ??= this.#retryTerminalStorage(() =>
@@ -867,6 +921,7 @@ export class BuiltinWorkers implements WorkerGateway {
     const { finalizer, board } = this.#deps;
     const outcome = session.latePreparationDiscarded;
     if (
+      session.projectHold ||
       !session.writes ||
       finalizer === undefined ||
       outcome === undefined ||
@@ -1334,11 +1389,13 @@ export class BuiltinWorkers implements WorkerGateway {
         if (session.closing && !session.repairing)
           throw new ToolFailure("conflict", "The Worker session is closing.");
         const checked = checkWorkerTool(available, settings.workerCommands, name, raw);
+        if (session.projectHold) throw session.projectHold;
         const finishReceipt = beginReceipt?.(callId, name, raw);
         session.inWorkspaceCall = true;
         try {
           result = await this.#deps.workspace.call(session.row.id, checked.name, checked.input);
         } catch (error) {
+          session.budgetUncertain = true;
           finishReceipt?.();
           throw error;
         } finally {
@@ -1348,6 +1405,7 @@ export class BuiltinWorkers implements WorkerGateway {
       } catch (error) {
         result = toolFailure(error);
       }
+      if (session.projectHold) return result;
       session.owner?.assert();
       workerToolObservation(
         this.#deps.log,
@@ -1569,6 +1627,7 @@ export class BuiltinWorkers implements WorkerGateway {
       if (session.owner !== undefined) session.readTerminalIntent ??= outcome;
       session.finishing = Promise.resolve()
         .then(async () => {
+          if (session.projectHold) throw session.projectHold;
           if (session.owner !== undefined) {
             await this.#retryTerminalStorage(
               () => session.owner?.assert(),
@@ -1599,6 +1658,7 @@ export class BuiltinWorkers implements WorkerGateway {
     const outcome = session.readTerminalIntent;
     const canRetry = () =>
       !signal.aborted &&
+      !session.projectHold &&
       this.#deps.log.isOpen &&
       !session.terminalCommitted &&
       this.#runs.get(session.row.id) === session;
@@ -1647,6 +1707,7 @@ export class BuiltinWorkers implements WorkerGateway {
 
   async #collectTerminal(session: Runtime, outcome: Outcome): Promise<TerminalRecord> {
     const { log } = this.#deps;
+    if (session.projectHold) throw session.projectHold;
     let holdFailed = false;
     if (session.writes && session.resultRedacted) {
       holdFailed = !(await this.#persistRedactedHold(session, outcome.kind));
@@ -1656,6 +1717,7 @@ export class BuiltinWorkers implements WorkerGateway {
         outcome = { kind: "error", message: REDACTED_HOLD_STORAGE_NOTICE, retainOnly: true };
       }
     }
+    if (session.projectHold) throw session.projectHold;
     const abandoned = holdFailed ? undefined : session.abandonedPreparation;
     const preparationNotStarted = !session.preparationStarted;
     let stopped = false;
@@ -1698,6 +1760,7 @@ export class BuiltinWorkers implements WorkerGateway {
         session.readTerminalRetryDelay === undefined ? undefined : this.#shutdown.signal,
       );
     }
+    if (session.projectHold) throw session.projectHold;
     let finalized = false;
     let verified: undefined | FinishResult;
     let checkpointMissing = false;
@@ -1707,12 +1770,15 @@ export class BuiltinWorkers implements WorkerGateway {
       } else {
         const finalizer = this.#deps.finalizer;
         const timeout = new ToolFailure("timeout", "The Worker finalizer did not finish in time.");
+        const publication = new AbortController();
+        session.publication = publication;
         try {
           verified = await withCleanupDeadline(
             this.#deps.limits?.finalizationMs ?? FINALIZATION_MS,
             timeout,
-            (signal) =>
-              abortable(
+            (deadline) => {
+              const signal = AbortSignal.any([deadline, publication.signal]);
+              return abortable(
                 finalizer.finalize(session.row.id, outcome.kind, {
                   signal,
                   deferRelease: true,
@@ -1730,7 +1796,8 @@ export class BuiltinWorkers implements WorkerGateway {
                     : { unpushedRefs: session.request.unpushedRefs }),
                 }),
                 signal,
-              ),
+              );
+            },
           );
           finalized = true;
         } catch (error) {
@@ -1744,6 +1811,8 @@ export class BuiltinWorkers implements WorkerGateway {
             error instanceof Error ? error.message : "Worker finalization failed.",
             500,
           );
+        } finally {
+          session.publication = undefined;
         }
       }
     }
@@ -1797,6 +1866,7 @@ export class BuiltinWorkers implements WorkerGateway {
   async #stopWorkspace(session: Runtime, onAttempt?: () => void): Promise<void> {
     const stop = (signal: AbortSignal) =>
       this.#withCleanupOwner(session, signal, () => {
+        if (session.projectHold) throw session.projectHold;
         onAttempt?.();
         return this.#deps.workspace.stopAll(session.row.id);
       });
@@ -1827,6 +1897,7 @@ export class BuiltinWorkers implements WorkerGateway {
   async #recordTerminal(session: Runtime, terminal: TerminalRecord): Promise<void> {
     const signal = session.readTerminalRetryDelay === undefined ? undefined : this.#shutdown.signal;
     for (let attempt = 1; ; attempt++) {
+      if (session.projectHold) throw session.projectHold;
       signal?.throwIfAborted();
       if (!this.#deps.log.isOpen) return;
       try {
