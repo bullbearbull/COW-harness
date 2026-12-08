@@ -1089,14 +1089,20 @@ export class WorkerFinalizer {
         const seed = await git.seed(target.project.id, reset, plan.resetHead);
         control.signal?.throwIfAborted();
         this.#assertRuntimeNotHeld(target);
-        await workspace.restore({
-          sessionId: id,
-          issueId: target.issue.id,
-          branch: target.branch,
-          head: plan.resetHead,
-          recreate: persistent.rejected,
-          seed,
-        });
+        await workspace.restore(
+          {
+            sessionId: id,
+            issueId: target.issue.id,
+            branch: target.branch,
+            head: plan.resetHead,
+            recreate: persistent.rejected,
+            seed,
+          },
+          () => {
+            control.signal?.throwIfAborted();
+            this.#assertRuntimeNotHeld(target);
+          },
+        );
         control.signal?.throwIfAborted();
         const restored = await workspace.inspect(id);
         control.signal?.throwIfAborted();

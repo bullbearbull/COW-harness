@@ -5407,3 +5407,21 @@ it("does not record a recovered terminal state when a stop arrives after release
   expect(terminal).not.toHaveBeenCalled();
   expect(log.list({ types: [WORKER_COMPLETED, WORKER_FAILED] })).toHaveLength(0);
 });
+
+it("preserves the restore plan when a project stop reaches the in-flight adapter", async () => {
+  const f = await pendingWriteRestore();
+  const reset = `refs/cow/reset/${f.session}`;
+  let runnerChanges = 0;
+  vi.spyOn(f.workspace as FinalizationWorkspace, "restore").mockImplementationOnce(
+    async (_input, fence) => {
+      stopProjectBudget(f.engine, f.projectId);
+      fence?.();
+      runnerChanges++;
+    },
+  );
+  await f.finalizer.recover();
+  expect(runnerChanges).toBe(0);
+  expect(f.engine.board.getFinish(f.session)?.plan).toMatchObject({ resetHead: BASE });
+  expect(f.git.refs.get(reset)).toBe(BASE);
+  expect(f.engine.board.getSession(f.session)).toMatchObject({ finalizedAt: null });
+});

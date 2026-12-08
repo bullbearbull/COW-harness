@@ -245,7 +245,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     }
   }
 
-  async discardPreparation(sessionId: string) {
+  async discardPreparation(sessionId: string, beforeMutation?: () => void) {
     const { issue, session } = this.#load(sessionId);
     if (!session.writes) return this.deps.read.discardPreparation(sessionId);
     const local = this.#attempts.get(sessionId);
@@ -269,7 +269,9 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       return;
     }
     const scope = this.#scope(current, issue.id, sessionId);
+    beforeMutation?.();
     await checked(() => client.stopAll(sessionId, issue.id, scope.generation));
+    beforeMutation?.();
     await checked(() => client.cancelPreparation(scope));
     if (
       (await checked(() => client.preparationStatus(scope))).state !== "absent" ||
@@ -496,7 +498,10 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     });
   }
 
-  async restore(input: Parameters<FinalizationWorkspace["restore"]>[0]) {
+  async restore(
+    input: Parameters<FinalizationWorkspace["restore"]>[0],
+    beforeMutation?: () => void,
+  ) {
     const { issue, session } = this.#load(input.sessionId);
     if (
       !session.writes ||
@@ -508,7 +513,9 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
       throw unknown();
     const current = await this.#status(issue.id);
     if (current && current.sessionId !== session.id) throw unknown();
-    if (input.recreate && current !== null) await this.discardPreparation(session.id);
+    if (input.recreate && current !== null)
+      await this.discardPreparation(session.id, beforeMutation);
+    beforeMutation?.();
     const restored = await checked(() => this.deps.client.prepareBundle(input, input.seed));
     const owned = await this.#owned(session.id);
     if (

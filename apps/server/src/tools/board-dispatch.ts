@@ -797,6 +797,8 @@ export async function recoverReservedBoardDispatches(
       (retryOnly && (!rechecks.has(row.id) || !bootRecheckCandidate(row)))
     )
       continue;
+    const candidate = bootRecheckCandidate(row);
+    if (candidate) rechecks.add(row.id);
     try {
       await process(deps, row, "startup");
     } catch (error) {
@@ -804,6 +806,8 @@ export async function recoverReservedBoardDispatches(
         next.add(row.id);
         rechecks.add(row.id);
       } else console.error("The engine could not recover a board dispatch.");
+    } finally {
+      if (!next.has(row.id)) rechecks.delete(row.id);
     }
   }
   if (deps.workers.isReady?.() === false) return false;
