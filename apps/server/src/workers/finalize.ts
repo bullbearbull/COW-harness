@@ -20,7 +20,7 @@ import {
 } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { isBudgetHeld, WorkerBudgetHeld } from "./budget-hold.js";
+import { isBudgetHeld, isRuntimeBudgetHeld, WorkerBudgetHeld } from "./budget-hold.js";
 import {
   CheckpointMissing,
   type FinalizationGit,
@@ -426,9 +426,10 @@ export class WorkerFinalizer {
     if (
       budgetIssue &&
       OPEN_SESSION_STATES.some((state) => state === session.state) &&
-      isBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId) &&
-      !cancelHeld &&
-      finish?.outcome !== "canceled"
+      (isRuntimeBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId) ||
+        (!cancelHeld &&
+          finish?.outcome !== "canceled" &&
+          isBudgetHeld(log, budgetIssue.projectId, session.id, session.issueId)))
     )
       return;
     const holdNotice = resultHoldNotice(finish);
@@ -721,6 +722,7 @@ export class WorkerFinalizer {
         }
       });
     } catch (error) {
+      if (error instanceof WorkerBudgetHeld) return;
       // A bundle may return after the per-issue deadline, but its durable
       // preservation decision still needs the advisory before unwinding.
       this.#deps.lifetime?.throwIfAborted();
@@ -1037,6 +1039,7 @@ export class WorkerFinalizer {
       board.updateFinish(id, { plan: { ...plan } });
     }
 
+    this.#assertRuntimeNotHeld(target);
     if (plan.verificationRejected) {
       // Keep the rejected plan durable before cleanup so a restart between
       // cleanup and release does not need to inspect the removed workspace.
@@ -1340,6 +1343,7 @@ export class WorkerFinalizer {
           );
           continue;
         }
+        this.#assertRuntimeNotHeld(target);
         const discarded = await workspace.discard(target.row.id);
         control.signal?.throwIfAborted();
         this.#activity(
@@ -1623,6 +1627,11 @@ export class WorkerFinalizer {
     return signal === undefined ? result : untilAborted(result, signal);
   }
 
+  #assertRuntimeNotHeld(target: Target): void {
+    if (isRuntimeBudgetHeld(this.#deps.log, target.project.id, target.row.id, target.issue.id))
+      throw new WorkerBudgetHeld("budget_stop_requested");
+  }
+
   async #push(
     target: Target,
     quarantine: Quarantine,
@@ -1639,6 +1648,7 @@ export class WorkerFinalizer {
   }> {
     signal?.throwIfAborted();
     const actual = await this.#branchHead(target, target.branch, signal);
+    this.#assertRuntimeNotHeld(target);
     if (actual !== expected) {
       signal?.throwIfAborted();
       persistProposal(true);

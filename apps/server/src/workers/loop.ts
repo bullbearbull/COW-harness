@@ -263,7 +263,12 @@ export class BuiltinWorkers implements WorkerGateway {
       )
         continue;
       if (!session.projectHold) {
-        const preserve = requestRuntimeHold(this.#deps.log, projectId, session.row.id);
+        const preserve = requestRuntimeHold(
+          this.#deps.log,
+          projectId,
+          session.row.id,
+          session.row.writes,
+        );
         session.projectHold = new WorkerBudgetHeld("budget_stop_requested");
         session.acceptingPrompts = false;
         session.deadline?.clear();
@@ -272,7 +277,9 @@ export class BuiltinWorkers implements WorkerGateway {
           session.budgetUncertain = true;
         void Promise.all([session.running, session.toolTail])
           .then(() => {
-            if (!session.budgetUncertain && !session.abandonedPreparation) preserve?.();
+            // Settling local promises does not certify a write Runner stopped.
+            if (!session.row.writes && !session.budgetUncertain && !session.abandonedPreparation)
+              preserve?.();
           })
           .catch(() => {
             console.warn("The Worker budget hold remains unconfirmed.");

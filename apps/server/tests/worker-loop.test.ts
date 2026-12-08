@@ -5347,6 +5347,8 @@ it.each([
   "soft",
   "soft-tool",
   "soft-active-tool",
+  "write-soft",
+  "write-hard",
   "hard",
   "grace expiry",
   "hold-write-failed",
@@ -5364,8 +5366,10 @@ it.each([
       return answer.doGenerate(options);
     },
   });
-  const startsSoft = kind === "soft" || toolTurn || kind === "grace expiry";
-  const f = fixture(model, { role: "explore", spec: { tools: ["read_file"] } });
+  const writes = kind === "write-soft" || kind === "write-hard";
+  const startsSoft =
+    kind === "soft" || kind === "write-soft" || toolTurn || kind === "grace expiry";
+  const f = fixture(model, { role: writes ? "worker" : "explore", spec: { tools: ["read_file"] } });
   if (kind === "soft-active-tool")
     f.workspace.run = () => toolPending.waiting.then(() => ({ ok: true }));
   const { board, log, database } = f.engine;
@@ -5415,6 +5419,7 @@ it.each([
       payload: { costUsd: startsSoft ? 9.5 : 10, inputTokens: 1, outputTokens: 1 },
     });
     if (startsSoft) expect(aborted).not.toHaveBeenCalled();
+    if (writes) expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
     if (kind === "grace expiry") {
       expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
       f.clock.advance(65_000);
@@ -5506,3 +5511,77 @@ it("keeps a live read checkout fenced after reboot without a hold row or marker"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it.each(["hold-row", "workspace-proof"] as const)(
+  "refuses worker_cancel after reboot with a budget-held read (%s)",
+  async (evidence) => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-cancel-"));
+    const databasePath = join(dir, "ledger.sqlite");
+    const pending = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+    try {
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      stopProjectBudget(f.engine, f.project.id);
+      if (evidence === "hold-row") {
+        const { sqlite } = f.engine.database;
+        sqlite
+          .prepare(
+            "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+          )
+          .run(f.project.id, f.clock.iso());
+        sqlite
+          .prepare("INSERT INTO project_budget_session_hold VALUES (?, ?, 1, 'requested')")
+          .run(f.project.id, f.row.id);
+      }
+      await f.engine.close();
+
+      const stopRecoveredRead = vi.fn(async () => {});
+      const reopened = new Engine({
+        databasePath,
+        repo: unconnectedRepo,
+        recoverEphemeralReadRuntime: true,
+        stopRecoveredRead,
+        readOnlyWorkers: {
+          workspace: () => new FakeWorkspace(),
+          requireStart: () => {},
+        },
+        clock: f.clock,
+        models: { quiet: { model: scriptedModel([]).model } },
+        defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      });
+      try {
+        await reopened.recoverBoardDispatches();
+        const before = reopened.board.getSession(f.row.id);
+        expect(before).toMatchObject({ finalizedAt: null });
+        const result = await reopened.tools.run(
+          {
+            agent: { kind: "orchestrator", id: f.orchestrator.id },
+            layer: "orchestrator",
+            projectId: f.project.id,
+            threadId: f.issue.threadId,
+            triggerEventId:
+              reopened.log.list({ types: ["session.started"], sessionId: f.row.id })[0]?.line.id ??
+              reopened.ids.next("evt"),
+          },
+          "worker_cancel",
+          { sessionId: f.row.id, reason: "Fixture cancellation." },
+          "budget_held_cancel",
+        );
+        expect(result).toMatchObject({
+          ok: false,
+          error: { code: "conflict", message: "budget_stop_requested" },
+        });
+        expect(stopRecoveredRead).not.toHaveBeenCalled();
+        expect(reopened.board.getSession(f.row.id)).toEqual(before);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      pending.open();
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

@@ -32,11 +32,16 @@ export function bindBudgetHolds(log: EventLog, db: OpenedDatabase["sqlite"]): vo
   budgetDatabases.set(log, db);
 }
 
-export function requestRuntimeHold(log: EventLog, projectId: string, sessionId: string) {
+export function requestRuntimeHold(
+  log: EventLog,
+  projectId: string,
+  sessionId: string,
+  writes: boolean,
+) {
   const db = budgetDatabases.get(log);
   if (!db) return;
   const generation = `COALESCE((SELECT generation FROM read_worker_owner
-    WHERE project_id=? AND session_id=?),0)`;
+    WHERE project_id=? AND session_id=?),${writes ? 1 : 0})`;
   try {
     const requested = db
       .prepare(`INSERT INTO project_budget_session_hold
@@ -61,7 +66,12 @@ export function requestRuntimeHold(log: EventLog, projectId: string, sessionId: 
   }
 }
 
-export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string, issueId: string) {
+export function isRuntimeBudgetHeld(
+  log: EventLog,
+  projectId: string,
+  sessionId: string,
+  issueId: string,
+): boolean {
   const db = budgetDatabases.get(log);
   try {
     if (
@@ -80,14 +90,20 @@ export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string
         AND EXISTS (SELECT 1 FROM agent_session WHERE id=?
           AND state IN (${OPEN_SESSION_STATES.map(() => "?").join(",")}))
         LIMIT 1`)
-          .get(projectId, sessionId, issueId, sessionId, ...OPEN_SESSION_STATES) !== undefined ||
-        hasBudgetHoldMarker(log, projectId, sessionId, issueId)
+          .get(projectId, sessionId, issueId, sessionId, ...OPEN_SESSION_STATES) !== undefined
       );
     }
   } catch {
     return true;
   }
-  return hasBudgetHoldMarker(log, projectId, sessionId, issueId);
+  return false;
+}
+
+export function isBudgetHeld(log: EventLog, projectId: string, sessionId: string, issueId: string) {
+  return (
+    isRuntimeBudgetHeld(log, projectId, sessionId, issueId) ||
+    hasBudgetHoldMarker(log, projectId, sessionId, issueId)
+  );
 }
 
 // A later durable start supersedes a reservation marker.
