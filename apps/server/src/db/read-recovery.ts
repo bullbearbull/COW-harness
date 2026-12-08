@@ -364,8 +364,7 @@ function evaluateReadReentry(
         return hold("reentry_evidence_unverified");
       if (reservedGeneration !== undefined) {
         const steps = Math.min(proof.limits.steps, spec.limits.maxSteps);
-        const millis = Math.min(proof.limits.millis, spec.limits.maxRunMinutes * 60_000);
-        if (steps <= 0 || millis <= 0) return hold("limits_exhausted");
+        if (steps <= 0 || proof.limits.millis <= 0) return hold("limits_exhausted");
         if (proof.outcome !== "completed" && proof.cleanUnsent !== true)
           return hold("model_boundary_unconfirmed");
         const available: ReadonlySet<string> = workerToolNames(spec);
@@ -379,6 +378,12 @@ function evaluateReadReentry(
           )
         )
           return hold("tool_outcome_unconfirmed");
+        if (proof.toolMillis === undefined) return hold("allowance_unproven");
+        const millis = Math.min(
+          proof.limits.millis - proof.toolMillis,
+          spec.limits.maxRunMinutes * 60_000,
+        );
+        if (millis <= 0) return hold("limits_exhausted");
         return {
           state: "ready",
           generation: reservedGeneration,

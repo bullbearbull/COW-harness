@@ -558,6 +558,33 @@ export class ResumeStore {
         a?.finishedAt ? Math.max(0, Date.parse(a.finishedAt) - Date.parse(a.startedAt)) : 0;
       const spent = elapsed(original) + elapsed(resend);
       if (!Number.isSafeInteger(spent)) return none;
+      let toolMillis: number | undefined = 0;
+      if (inspect && calls.some((call) => call.receiptState === "candidate")) {
+        // The exact original SDK-step usage event follows tool settlement; B1 has no such step.
+        const finish = !useResendResult ? original?.finishedAt : undefined;
+        const step = this.sqlite
+          .prepare(`SELECT e.ts FROM resume_attempt_usage u JOIN event e
+          ON e.seq=u.event_seq AND e.project_id=u.project_id
+          WHERE u.project_id=? AND u.session_id=? AND u.generation=? AND u.request_key=?
+            AND u.attempt=? AND e.type='model.turn' AND e.trust='relay' AND e.actor_kind='worker'
+            AND json_type(e.payload,'$.step')='integer' AND json_type(e.payload,'$.error') IS NULL
+            AND json_extract(e.payload,'$.toolCallIds')=?`)
+          .pluck()
+          .get(
+            ...request(key),
+            key.attempt,
+            JSON.stringify(calls.map((call) => call.providerCallId)),
+          ) as string | undefined;
+        const ms = step && finish ? Date.parse(step) - Date.parse(finish) : NaN;
+        toolMillis =
+          Number.isSafeInteger(ms) &&
+          ms >= 0 &&
+          original &&
+          finish &&
+          Date.parse(finish) >= Date.parse(original.startedAt)
+            ? ms
+            : undefined;
+      }
       const disposition = inspect ? ownData(original?.result, "disposition") : undefined;
       const cleanUnsent =
         original?.outcome === "failed" &&
@@ -580,7 +607,7 @@ export class ResumeStore {
           ) !== undefined;
       return {
         kind: "found",
-        ...(inspect ? { cleanUnsent, ambiguousTools } : {}),
+        ...(inspect ? { cleanUnsent, ambiguousTools, toolMillis } : {}),
         limits: { steps, millis: Math.max(0, millis - spent) },
         requestFingerprint: boundary.fingerprint,
         checkpoint,

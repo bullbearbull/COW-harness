@@ -1575,6 +1575,7 @@ async function reentryFixture(
       | "write";
     steps?: number;
     millis?: number;
+    toolTiming?: "linked" | "wrong_call" | "backwards";
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1594,27 +1595,10 @@ async function reentryFixture(
     const input = { path: "fixture.txt" };
     const key = { ...j.key, roleId: j.binding.roleId, attempt: 1, slot: 0 };
     const hash = j.store.toolInputDigest(toolName, input);
+    if (options.toolTiming) f.clock.advance(2_000);
     j.store.finishAttempt(j.key, 1, "completed", null, f.clock.iso(), {
       content: [{ type: "tool-call", slot: 0, toolName, input, toolCallId: "provider-call" }],
     });
-    const { row } = j.session;
-    f.engine.log.appendModelTurn(
-      {
-        projectId: f.projectId,
-        threadId: null,
-        trust: "relay",
-        actor: { kind: "worker", id: row.workerId },
-        payload: {
-          role: row.roleId,
-          refs: { sessionId: row.id, issueId: row.issueId },
-          inputTokens: 2,
-          outputTokens: 1,
-        },
-      },
-      undefined,
-      false,
-      { ...j.key, attempt: 1 },
-    );
     if (
       options.receipt === "started" ||
       options.receipt === "unknown" ||
@@ -1630,8 +1614,33 @@ async function reentryFixture(
           j.store.finishToolReceipt(prior, hash, { result: { text: "different attempt" } }),
         ).toBe(true);
     }
+    if (options.toolTiming) f.clock.advance(options.toolTiming === "backwards" ? -1 : 3_000);
     if (options.receipt === "confirmed")
       expect(j.store.finishToolReceipt(key, hash, { result: { text: "saved-read" } })).toBe(true);
+    const { row } = j.session;
+    f.engine.log.appendModelTurn(
+      {
+        projectId: f.projectId,
+        threadId: null,
+        trust: "relay",
+        actor: { kind: "worker", id: row.workerId },
+        payload: {
+          role: row.roleId,
+          refs: { sessionId: row.id, issueId: row.issueId },
+          inputTokens: 2,
+          outputTokens: 1,
+          ...(options.toolTiming
+            ? {
+                step: 0,
+                toolCallIds: [options.toolTiming === "wrong_call" ? "other-call" : "provider-call"],
+              }
+            : {}),
+        },
+      },
+      undefined,
+      false,
+      { ...j.key, attempt: 1 },
+    );
   }
   const restart = async () => {
     const stop = vi.fn(async () => {});
@@ -1929,7 +1938,10 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
   ] as const)(
     "distinguishes %s without changing B2-1 or starting a Worker",
     async (receipt, decision) => {
-      const x = await reentryFixture(makeDir(), undefined, { receipt });
+      const x = await reentryFixture(makeDir(), undefined, {
+        receipt,
+        ...(receipt === "confirmed" ? { toolTiming: "linked" } : {}),
+      });
       x.approve();
       const request = { ...x.key, approval: x.approval };
       expect(x.e.inspectReadReentry(request, 3)).toEqual({
@@ -1969,6 +1981,32 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       .run(x.j.session.row.workerId);
     expect(x.e.inspectReadReentry(request, 3)).toMatchObject(result);
     x.noRun();
+  });
+
+  it.each([
+    ["confirmed", "linked", { state: "ready", limits: { millis: 5_000 } }],
+    ["confirmed", undefined, { state: "held", reason: "allowance_unproven" }],
+    ["confirmed", "wrong_call", { state: "held", reason: "allowance_unproven" }],
+    ["confirmed", "backwards", { state: "held", reason: "allowance_unproven" }],
+    ["missing", "linked", { state: "ready", limits: { millis: 8_000 } }],
+  ] as const)("bounds active tool time (%s, %s)", async (receipt, toolTiming, wanted) => {
+    const x = await reentryFixture(makeDir(), undefined, {
+      receipt,
+      millis: 10_000,
+      ...(toolTiming ? { toolTiming } : {}),
+    });
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+    x.f.clock.advance(120_000);
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    expect(store.readReentryEvidence({ ...x.j.key, attempt: 1 })).toMatchObject({
+      kind: "found",
+      limits: { millis: toolTiming ? 8_000 : 10_000 },
+    });
+    expect(x.e.inspectReadReentry(request, 3)).toMatchObject(wanted);
+    expect(x.f.workers.started).toEqual([]);
+    expect(x.f.model.doGenerateCalls).toHaveLength(0);
   });
 
   it("rechecks budget and rejects a stale, wrong-generation or restarted reservation", async () => {
