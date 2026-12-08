@@ -82,7 +82,7 @@ it("upgrades v27 without backfill or modifying the existing ledger, and can reru
     migrate(db);
     migrate(db);
     db.exec(MIGRATIONS[27] ?? "");
-    expect(db.pragma("user_version", { simple: true })).toBe(28);
+    expect(db.pragma("user_version", { simple: true })).toBe(29);
     expect(db.prepare("SELECT * FROM project_budget_stop").all()).toEqual([]);
     expect(db.prepare("SELECT * FROM event").all()).toEqual(before);
     const record = db.prepare(
@@ -106,10 +106,14 @@ it("validates project settings and keeps all omitted policy defaults temporary",
     expect(ProjectBudget.parse(budget)).toMatchObject({
       mode: "soft",
       maxPercent: 98,
+      graceMinutes: 5,
       alertPercents: [],
     });
     for (const patch of [
       { maxPercent: 101 },
+      { maxPercent: 100 },
+      { graceMinutes: -1 },
+      { graceMinutes: 0.5 },
       { maxPercent: 90, alertPercents: [50, 90] },
       { maxPercent: 90, alertPercents: [92, 20] },
       { allowance: 0 },
@@ -122,7 +126,8 @@ it("validates project settings and keeps all omitted policy defaults temporary",
       expect(() => project(s, { ...budget, ...patch })).toThrow("Invalid project budget settings.");
     }
     expect(
-      project(s, { ...budget, maxPercent: 100, alertPercents: [80, 99] }).settings.budget,
+      project(s, { ...budget, mode: "hard", maxPercent: 50, alertPercents: [80, 99] }).settings
+        .budget,
     ).toBeDefined();
   } finally {
     await s.engine.close();
@@ -503,8 +508,11 @@ it("only recovers unrecorded evidence for the current cycle on startup", async (
     const model = scriptedModel([]).model;
     const legacyV28 = new Database(databasePath);
     try {
+      legacyV28.exec(`DROP TABLE IF EXISTS project_budget_session_hold;
+        DROP TABLE IF EXISTS project_budget_stop_phase;
+        DROP TABLE project_budget_usage; DROP INDEX event_model_budget_seq;
+        PRAGMA user_version = 28`);
       expect(legacyV28.pragma("user_version", { simple: true })).toBe(28);
-      legacyV28.exec("DROP TABLE project_budget_usage; DROP INDEX event_model_budget_seq");
     } finally {
       legacyV28.close();
     }
@@ -897,5 +905,448 @@ it("counts unlinked attempts across roles without storing them or changing known
   } finally {
     active.clear();
     await engine.close();
+  }
+});
+
+function phase(engine: Engine, projectId: string) {
+  return engine.database.sqlite
+    .prepare("SELECT phase, reason FROM project_budget_stop_phase WHERE project_id=?")
+    .get(projectId);
+}
+
+it("v29 is additive to an actual v28 budget stop and does not claim runtime stopped", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-p3a-legacy-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T06:00:00Z");
+  const f = setup({ databasePath, clock });
+  let { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.8 });
+    const v28 = view(engine, p.id).stop;
+    await engine.close();
+    const old = new Database(databasePath);
+    old.exec(`DROP TABLE IF EXISTS project_budget_session_hold;
+      DROP TABLE IF EXISTS project_budget_stop_phase; PRAGMA user_version=28`);
+    old.close();
+    const model = scriptedModel([]).model;
+    const open = () =>
+      new Engine({
+        databasePath,
+        clock,
+        repo: new FakeRepo(),
+        random: counterRandom(),
+        models: { coordinator: { model }, orchestrator: { model } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+    engine = open();
+    expect(engine.database.sqlite.pragma("user_version", { simple: true })).toBe(29);
+    expect(view(engine, p.id).stop).toEqual(v28);
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    expect(
+      engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
+    ).toEqual([]);
+    expect(engine.database.sqlite.pragma("foreign_key_check")).toEqual([]);
+    await engine.close();
+    clock.advance(300_001);
+    engine = open();
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "grace_expired" });
+    expect(view(engine, p.id).stop).toEqual(v28);
+  } finally {
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps historical v28 soft-100 settings readable without accepting new soft-100 settings", async () => {
+  const f = setup();
+  const { engine } = f;
+  try {
+    const p = project(f);
+    engine.database.sqlite
+      .prepare("UPDATE project SET settings=? WHERE id=?")
+      .run(JSON.stringify({ budget: { ...budget, maxPercent: 100 } }), p.id);
+    turn(engine, p.id, { costUsd: 9.99 });
+    expect(view(engine, p.id)).toMatchObject({ status: "tracking", stop: null });
+    turn(engine, p.id, { costUsd: 0.01 });
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("promotes the known subtotal to hard without altering the first soft stop", async () => {
+  const f = setup();
+  const { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9 }, "coordinator");
+    turn(engine, p.id, { costUsd: 0.8 }, "orchestrator");
+    const first = view(engine, p.id).stop;
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    turn(engine, p.id, {});
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    turn(engine, p.id, { costUsd: 0.2 });
+    expect(view(engine, p.id)).toMatchObject({ stop: first, usage: { unknownCalls: 1 } });
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+    const hard = project(f, { ...budget, mode: "hard", maxPercent: 50, graceMinutes: 0 }, "HARD");
+    turn(engine, hard.id, { costUsd: 9.8 });
+    expect(phase(engine, hard.id)).toBeUndefined();
+    turn(engine, hard.id, { costUsd: 0.2 });
+    expect(phase(engine, hard.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+    const zero = project(f, { ...budget, maxPercent: 80, graceMinutes: 0 }, "ZERO");
+    turn(engine, zero.id, { costUsd: 8 });
+    expect(phase(engine, zero.id)).toEqual({ phase: "cancel_requested", reason: "grace_expired" });
+  } finally {
+    await engine.close();
+  }
+});
+
+it("expires grace on elapsed time despite wall-clock rollback and retains that reason", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const f = setup();
+  const { engine, clock } = f;
+  try {
+    const p = project(f, { ...budget, graceMinutes: 1 });
+    turn(engine, p.id, { costUsd: 9.8 });
+    const first = view(engine, p.id).stop;
+    expect(first?.graceUntil).toBe(new Date(clock.now() + 60_000).toISOString());
+    clock.advance(24 * 60 * 60_000);
+    vi.advanceTimersByTime(5_000);
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    clock.advance(-24 * 60 * 60_000 - 90_000);
+    vi.advanceTimersByTime(50_000);
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    vi.advanceTimersByTime(5_000);
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "grace_expired" });
+    clock.advance(24 * 60 * 60_000);
+    turn(engine, p.id, { costUsd: 10 });
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "grace_expired" });
+    expect(view(engine, p.id).stop).toEqual(first);
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("rechecks an event hidden by a clock step at its UTC cycle without a new model turn", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const clock = new ManualClock("2026-12-04T23:59:58.000Z");
+  const { engine, ...f } = setup({ clock });
+  try {
+    const p = project({ engine, ...f });
+    turn(engine, p.id, { costUsd: 9.7 });
+    clock.advance(3_000);
+    const future = clock.iso();
+    clock.advance(-2_000);
+    const eventId = "future-ledger-at-start";
+    engine.database.sqlite
+      .prepare(`INSERT INTO event
+      (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES (?,?,'model.turn','orchestrator',?,'relay',5,?,'{"costUsd":9.8}')`)
+      .run(eventId, p.id, engine.system.id, future);
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id)).toMatchObject({ status: "tracking", stop: null });
+    clock.advance(2_000);
+    vi.advanceTimersByTime(5_000);
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    expect(view(engine, p.id).stop).toMatchObject({
+      causeSeq: engine.log.get(eventId)?.seq,
+      evidence: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "9.8" },
+    });
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("rolls phase and first stop back together without notifications or pending cancellation", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const f = setup();
+  const { engine, clock } = f;
+  const p = project(f, { ...budget, graceMinutes: 0 });
+  const announced = vi.fn();
+  const unsubscribe = engine.log.subscribe(announced);
+  const detach = engine.log.subscribeBeforeCommit(() => {
+    throw new Error("abort crossing");
+  });
+  try {
+    expect(() => turn(engine, p.id, { costUsd: 10 })).toThrow("abort crossing");
+    vi.advanceTimersByTime(5_000);
+    expect(phase(engine, p.id)).toBeUndefined();
+    expect(view(engine, p.id).stop).toBeNull();
+    expect(announced).not.toHaveBeenCalled();
+    clock.advance(60_000);
+    vi.advanceTimersByTime(5_000);
+    expect(engine.board.workerBudgetBlock(p.id)).toBeUndefined();
+  } finally {
+    detach();
+    unsubscribe();
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("retains the v28 dispatch fence through a transient v29 phase write failure", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const f = setup();
+  const { engine } = f;
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const p = project(f);
+    const db = engine.database.sqlite;
+    db.exec(`CREATE TEMP TRIGGER fixture_reject_phase BEFORE INSERT ON project_budget_stop_phase
+      BEGIN SELECT RAISE(ABORT, 'fixture phase write failure'); END`);
+    turn(engine, p.id, { costUsd: 9.8 });
+    const first = view(engine, p.id).stop;
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+    expect(phase(engine, p.id)).toBeUndefined();
+    db.exec("DROP TRIGGER fixture_reject_phase");
+    vi.advanceTimersByTime(5_000);
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    expect(view(engine, p.id).stop).toEqual(first);
+  } finally {
+    warn.mockRestore();
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["legacy", "first_phase_write", "promotion_write"] as const)(
+  "keeps a proven hard crossing after a UTC reset (%s)",
+  async (variant) => {
+    const root = mkdtempSync(join(tmpdir(), "cow-p3a-hard-cycle-"));
+    const databasePath = join(root, "fixture.sqlite");
+    const clock = new ManualClock("2026-12-04T23:59:59.999Z");
+    const f = setup({ databasePath, clock });
+    let { engine } = f;
+    try {
+      const p = project(f);
+      if (variant === "promotion_write") turn(engine, p.id, { costUsd: 9.8 });
+      if (variant !== "legacy")
+        engine.database.sqlite.exec(`CREATE TEMP TRIGGER fixture_fail_phase BEFORE INSERT
+          ON project_budget_stop_phase BEGIN SELECT RAISE(ABORT, 'fixture phase failure'); END`);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        turn(engine, p.id, { costUsd: variant === "promotion_write" ? 0.2 : 10 });
+      } finally {
+        warn.mockRestore();
+      }
+      const first = view(engine, p.id).stop;
+      expect(first?.evidence.knownUsed).toBe(variant === "promotion_write" ? "9.8" : "10");
+      expect(phase(engine, p.id)).toEqual(
+        variant === "first_phase_write"
+          ? undefined
+          : variant === "legacy"
+            ? { phase: "cancel_requested", reason: "hard_threshold" }
+            : { phase: "soft_requested", reason: "soft_threshold" },
+      );
+      await engine.close();
+      if (variant === "legacy") {
+        const v28 = new Database(databasePath);
+        v28.exec(`DROP TABLE project_budget_session_hold;
+          DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
+          DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
+        v28
+          .prepare("UPDATE project SET settings=? WHERE id=?")
+          .run(JSON.stringify({ budget: { ...budget, allowance: 100 } }), p.id);
+        v28.close();
+      }
+      clock.advance(variant === "promotion_write" ? 300_001 : 1);
+      const model = scriptedModel([]).model;
+      engine = new Engine({
+        databasePath,
+        clock,
+        repo: new FakeRepo(),
+        random: counterRandom(),
+        models: { coordinator: { model }, orchestrator: { model } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+      expect(view(engine, p.id)).toMatchObject({ stop: first, usage: { knownUsed: "0" } });
+      expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+      expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+    } finally {
+      await engine.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("records a late-cycle future turn even when the first timer check is after reset", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const clock = new ManualClock("2026-12-04T23:59:57.000Z");
+  const f = setup({ clock });
+  const { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.7 });
+    clock.advance(2_999);
+    const recordedAt = clock.iso();
+    clock.advance(-4_000);
+    const crossing = turn(engine, p.id, { costUsd: 0.1 }, "orchestrator", recordedAt);
+    // The clock catches up and the turn's UTC cycle ends before the timer first runs.
+    clock.advance(4_002);
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      usage: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "0" },
+      stop: {
+        causeSeq: engine.log.get(crossing.id)?.seq,
+        evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+      },
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("retains a proven hard crossing after promotion fails and rewind refolds its rollup", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const root = mkdtempSync(join(tmpdir(), "cow-p3a-rewind-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T23:59:57.000Z");
+  const f = setup({ databasePath, clock });
+  let { engine } = f;
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.8 });
+    clock.advance(1_000);
+    engine.database.sqlite.exec(`CREATE TEMP TRIGGER fixture_fail_promotion BEFORE INSERT
+      ON project_budget_stop_phase BEGIN SELECT RAISE(ABORT, 'fixture phase failure'); END`);
+    turn(engine, p.id, { costUsd: 0.2 });
+    expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
+    clock.advance(-1_000);
+    vi.advanceTimersByTime(5_000);
+    expect(
+      engine.database.sqlite
+        .prepare(`SELECT json_extract(state, '$.usd') AS usd
+      FROM project_budget_usage WHERE project_id=?`)
+        .get(p.id),
+    ).toEqual({ usd: "9.8" });
+    const first = view(engine, p.id).stop;
+    await engine.close();
+    clock.advance(300_001);
+    const model = scriptedModel([]).model;
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    expect(view(engine, p.id)).toMatchObject({ stop: first, usage: { knownUsed: "0" } });
+    expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+  } finally {
+    warn.mockRestore();
+    await engine.close();
+    rmSync(root, { recursive: true, force: true });
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the v28 rollup repair durable at the v29 commit boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-p3a-rollup-commit-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T10:00:00.000Z");
+  const f = setup({ databasePath, clock });
+  let engine: Engine | undefined = f.engine;
+  try {
+    const p = project(f);
+    await engine.close();
+    engine = undefined;
+    const v28 = new Database(databasePath);
+    try {
+      v28.exec(`DROP TABLE project_budget_session_hold;
+        DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
+        DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
+      const transaction = v28.transaction.bind(v28);
+      const crash = vi.spyOn(v28, "transaction").mockImplementation(
+        (fn) =>
+          new Proxy(transaction(fn), {
+            apply(target, receiver, args) {
+              const result = Reflect.apply(target, receiver, args);
+              if (v28.pragma("user_version", { simple: true }) === 29)
+                throw new Error("fixture exit after v29 commit");
+              return result;
+            },
+          }),
+      );
+      try {
+        expect(() => migrate(v28)).toThrow("fixture exit after v29 commit");
+      } finally {
+        crash.mockRestore();
+      }
+    } finally {
+      v28.close();
+    }
+    const model = scriptedModel([]).model;
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    const db = engine.database.sqlite;
+    expect(db.pragma("user_version", { simple: true })).toBe(29);
+    expect(db.prepare("SELECT * FROM project_budget_usage").all()).toBeDefined();
+    const crossing = turn(engine, p.id, { costUsd: 9.8 });
+    expect(view(engine, p.id).stop).toMatchObject({
+      causeSeq: engine.log.get(crossing.id)?.seq,
+      evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+  } finally {
+    await engine?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("records a raw late-cycle turn on the timer once its timestamp is visible", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const clock = new ManualClock("2026-12-04T23:59:50.000Z");
+  const f = setup({ clock });
+  const { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.7 });
+    clock.advance(2_000);
+    const recordedAt = clock.iso();
+    clock.advance(-1_000);
+    const db = engine.database.sqlite;
+    const inserted = db
+      .prepare(`INSERT INTO event
+      (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES (?,?,'model.turn','orchestrator',?,'relay',5,?,'{"costUsd":0.1}')`)
+      .run("timer-late-cycle", p.id, engine.system.id, recordedAt);
+    expect(view(engine, p.id).stop).toBeNull();
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id).stop).toBeNull();
+    clock.advance(2_000);
+    vi.advanceTimersByTime(5_000);
+    const first = view(engine, p.id).stop;
+    expect(first).toMatchObject({
+      causeSeq: Number(inserted.lastInsertRowid),
+      evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+    });
+    clock.advance(8_000);
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      usage: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "0" },
+      stop: first,
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
   }
 });

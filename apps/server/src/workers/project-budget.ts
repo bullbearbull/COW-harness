@@ -1,14 +1,14 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Board, ProjectRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import type { OpenedDatabase } from "../db/open.js";
-import { projectBudgetStop } from "../db/schema.js";
-import type { EventLog } from "../events/log.js";
-import { ProjectBudget } from "../settings.js";
+import { projectBudgetStop, projectBudgetStopPhase } from "../db/schema.js";
+import type { EventLog, StoredEvent } from "../events/log.js";
+import { PROJECT_HARD_STOP_PERCENT, type ProjectBudget, StoredProjectBudget } from "../settings.js";
 import { budgetCycle } from "./budget-cron.js";
 import { unlinkedAttemptUnknown } from "./budgets.js";
 
-const GRACE_MS = 5 * 60_000;
+const RECHECK_MS = 5_000;
 const contributingLayers = new Set<string>(["coordinator", "orchestrator", "worker"]);
 
 type Decimal = { units: bigint; scale: number };
@@ -64,6 +64,11 @@ type Rollup = {
 } & Record<"usd" | "tokens", string> &
   Record<"unknownUsd" | "unknownTokens", number>;
 
+function usageKey(config: ProjectBudget): string {
+  const { graceMinutes: _, ...policy } = config;
+  return JSON.stringify(policy);
+}
+
 function projectCycle(config: ProjectBudget, at: number): string | null {
   try {
     return budgetCycle(config.resetCron, at, true);
@@ -82,8 +87,8 @@ function usage(
   write = false,
   rebuild = false,
 ): { latestSeq: number; firstCross: number | null; evidence: ProjectBudgetUsage } {
-  const thresholdPercent = config.mode === "soft" ? config.maxPercent : 100;
-  const settingsKey = JSON.stringify(config);
+  const thresholdPercent = config.mode === "soft" ? config.maxPercent : PROJECT_HARD_STOP_PERCENT;
+  const settingsKey = usageKey(config);
   const cached = db.sqlite
     .prepare(`SELECT latest_seq AS seq,state FROM project_budget_usage
     WHERE project_id=? AND cycle_start=?`)
@@ -193,8 +198,32 @@ function stopRow(db: OpenedDatabase, projectId: string) {
     .get();
 }
 
+function recordedHardCross(db: OpenedDatabase, stop: ReturnType<typeof stopRow>): boolean {
+  const config = StoredProjectBudget.safeParse(stop?.settings).data;
+  if (!stop || !config || stop.evidence.unit !== config.unit) return false;
+  const hard = (used: unknown) =>
+    typeof used === "string" &&
+    /^[0-9]+(?:\.[0-9]+)?$/u.test(used) &&
+    crosses(decimal(used), config.allowance, PROJECT_HARD_STOP_PERCENT);
+  if (hard(stop.evidence.knownUsed)) return true;
+  if (
+    db.sqlite
+      .prepare(`SELECT 1 FROM project_budget_stop_phase
+      WHERE project_id=? AND hard_observed=1`)
+      .get(stop.projectId)
+  )
+    return true;
+  // Phase escalation can fail after the rollup committed. Only reuse its original cycle/policy.
+  const saved = db.sqlite
+    .prepare(`SELECT state FROM project_budget_usage
+    WHERE project_id=? AND cycle_start=?`)
+    .get(stop.projectId, stop.evidence.cycleStart) as { state: string } | undefined;
+  const rollup = saved === undefined ? undefined : (JSON.parse(saved.state) as Rollup);
+  return rollup?.settingsKey === usageKey(config) && hard(rollup[config.unit]);
+}
+
 export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: number) {
-  const parsed = ProjectBudget.optional().safeParse(project.settings.budget);
+  const parsed = StoredProjectBudget.optional().safeParse(project.settings.budget);
   const config = parsed.success ? (parsed.data ?? null) : null;
   const recorded = stopRow(db, project.id);
   const stop =
@@ -247,11 +276,23 @@ export function attachProjectBudgetMonitoring(
   clock: Clock,
 ): () => void {
   const invalidSchedules = new Set<string>();
+  const grace = new Map<string, { request: string; deadline: number }>();
+  const requestKey = (stop: NonNullable<ReturnType<typeof stopRow>>) =>
+    `${stop.causeSeq}:${stop.requestedAt}`;
+  const rememberGrace = (stop: ReturnType<typeof stopRow>) => {
+    if (!stop?.graceUntil) return;
+    const request = requestKey(stop);
+    if (grace.get(stop.projectId)?.request === request) return;
+    const end = Date.parse(stop.graceUntil);
+    const left = Math.min(end - Date.parse(stop.requestedAt), end - clock.now());
+    grace.set(stop.projectId, { request, deadline: performance.now() + left });
+  };
   const evaluate = (projectId: string, at: number, through?: number) => {
     try {
-      const parsed = ProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
-      if (!parsed.success) return;
-      const config = parsed.data;
+      const prior = stopRow(db, projectId);
+      const stored = StoredProjectBudget.safeParse(board.getProject(projectId)?.settings.budget);
+      const config = stored.data ?? StoredProjectBudget.safeParse(prior?.settings).data;
+      if (!config) return;
       const cycleStart = projectCycle(config, at);
       if (cycleStart === null) {
         if (!invalidSchedules.has(projectId)) {
@@ -263,39 +304,111 @@ export function attachProjectBudgetMonitoring(
       const { evidence, latestSeq, firstCross } = log.savepoint(() =>
         usage(db, projectId, config, cycleStart, at, through, true),
       );
-      if (!evidence.thresholdReached || stopRow(db, projectId)) return;
+      if (!prior && !evidence.thresholdReached) return;
       log.savepoint(() => {
         const now = clock.now();
-        db.db
-          .insert(projectBudgetStop)
-          .values({
-            projectId,
-            causeSeq: firstCross ?? latestSeq,
-            mode: config.mode,
-            requestedAt: new Date(now).toISOString(),
-            graceUntil: config.mode === "soft" ? new Date(now + GRACE_MS).toISOString() : null,
-            settings: config,
-            evidence: firstCross === null ? { ...evidence, causeKind: "last_seen" } : evidence,
-          })
-          .onConflictDoNothing()
-          .run();
+        const requestedAt = new Date(now).toISOString();
+        const graceUntil =
+          config.mode === "soft"
+            ? new Date(Math.min(8.64e15, now + config.graceMinutes * 60_000)).toISOString()
+            : null;
+        if (!prior)
+          db.db
+            .insert(projectBudgetStop)
+            .values({
+              projectId,
+              causeSeq: firstCross ?? latestSeq,
+              mode: config.mode,
+              requestedAt,
+              graceUntil,
+              settings: config,
+              evidence: firstCross === null ? { ...evidence, causeKind: "last_seen" } : evidence,
+            })
+            .run();
+        const due = prior ? prior.graceUntil : graceUntil;
+        const remembered = grace.get(projectId);
+        const expired =
+          due !== null &&
+          (prior && remembered?.request === requestKey(prior)
+            ? performance.now() >= remembered.deadline
+            : now >= Date.parse(due));
+        const reason =
+          (prior?.mode ?? config.mode) === "hard" ||
+          crosses(decimal(evidence.knownUsed), config.allowance, PROJECT_HARD_STOP_PERCENT) ||
+          recordedHardCross(db, prior)
+            ? "hard_threshold"
+            : expired
+              ? "grace_expired"
+              : "soft_threshold";
+        if (prior && reason === "hard_threshold") {
+          try {
+            // An observed crossing survives a rejected phase promotion and later rollup rewinds.
+            log.savepoint(() =>
+              db.sqlite
+                .prepare(`UPDATE project_budget_stop_phase
+              SET hard_observed=1 WHERE project_id=? AND phase='soft_requested' AND hard_observed=0`)
+                .run(projectId),
+            );
+          } catch {
+            console.warn("The engine could not retain the project hard-stop observation.");
+          }
+        }
+        const phase = reason === "soft_threshold" ? "soft_requested" : "cancel_requested";
+        const row = {
+          phase,
+          reason,
+          changedAt: new Date(
+            Math.max(now, Date.parse(prior?.requestedAt ?? requestedAt)),
+          ).toISOString(),
+        } as const;
+        try {
+          log.savepoint(() =>
+            db.db
+              .insert(projectBudgetStopPhase)
+              .values({ projectId, ...row })
+              .onConflictDoUpdate({
+                target: projectBudgetStopPhase.projectId,
+                set: row,
+                setWhere: sql`${projectBudgetStopPhase.phase} = 'soft_requested' AND excluded.phase = 'cancel_requested'`,
+              })
+              .run(),
+          );
+        } catch {
+          // A failed phase write must not undo the existing v28 dispatch fence.
+          console.warn("The engine could not record the project budget stop phase.");
+        }
       });
     } catch {
       // Observe-only phase: never fail a legacy model turn because a derived row cannot be recorded.
       console.warn("The engine could not record project budget stop evidence.");
     }
   };
-  const startedAt = clock.now();
-  for (const project of board.listProjects()) {
-    if (project.settings.budget !== undefined) evaluate(project.id, startedAt);
-  }
-  return log.subscribeBeforeCommit(({ line, seq }) => {
-    if (
-      line.type !== "model.turn" ||
-      line.trust !== "relay" ||
-      !contributingLayers.has(line.actor.kind)
-    )
-      return;
-    evaluate(line.project, Date.parse(line.ts), seq);
+  const relevant = ({ line }: StoredEvent) =>
+    line.type === "model.turn" && line.trust === "relay" && contributingLayers.has(line.actor.kind);
+  const recheck = () => {
+    try {
+      const now = clock.now();
+      for (const { id } of board.listProjects()) {
+        evaluate(id, now);
+        rememberGrace(stopRow(db, id));
+      }
+    } catch {
+      console.warn("The engine could not recheck project budgets.");
+    }
+  };
+  recheck();
+  const timer = setInterval(recheck, RECHECK_MS).unref();
+  const detachPrepare = log.subscribeBeforeCommit((event) => {
+    if (relevant(event)) evaluate(event.line.project, Date.parse(event.line.ts), event.seq);
   });
+  // Runtime grace uses elapsed time; only restart reconstructs it from the saved wall deadline.
+  // Arm only after commit, never from a rolled-back crossing.
+  const detachCommit = log.subscribe((event) => {
+    if (relevant(event)) rememberGrace(stopRow(db, event.line.project));
+  });
+  return () => {
+    clearInterval(timer);
+    detachPrepare();
+    detachCommit();
+  };
 }
