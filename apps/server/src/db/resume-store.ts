@@ -555,9 +555,25 @@ export class ResumeStore {
       }
       // Charge only durations with both ends recorded by the same runtime, never wall-clock downtime.
       const elapsed = (a: ReturnType<ResumeStore["readAttempt"]>) =>
-        a?.finishedAt ? Math.max(0, Date.parse(a.finishedAt) - Date.parse(a.startedAt)) : 0;
-      const spent = elapsed(original) + elapsed(resend);
-      if (!Number.isSafeInteger(spent)) return none;
+        a?.finishedAt ? Date.parse(a.finishedAt) - Date.parse(a.startedAt) : undefined;
+      const originalMs = elapsed(original);
+      const resendMs = elapsed(resend);
+      const spent =
+        Math.max(0, originalMs ?? 0) +
+        (inspect && recovered?.outcome === "not_sent" ? 0 : Math.max(0, resendMs ?? 0));
+      const activeTimeProven =
+        Number.isSafeInteger(spent) &&
+        Number.isSafeInteger(originalMs) &&
+        (originalMs ?? -1) >= 0 &&
+        (recovered === undefined ||
+          (Number.isSafeInteger(resendMs) &&
+            (resendMs ?? -1) >= 0 &&
+            Date.parse(resend?.startedAt ?? "") >= Date.parse(original?.finishedAt ?? "") &&
+            ((recovered.outcome === "completed" && resend?.outcome === "completed") ||
+              (recovered.outcome === "not_sent" &&
+                resend?.outcome === "failed" &&
+                ownData(resend.result, "disposition") === "recovery_not_sent"))));
+      if (!inspect && !Number.isSafeInteger(spent)) return none;
       let toolMillis: number | undefined = 0;
       if (inspect && calls.some((call) => call.receiptState === "candidate")) {
         // The exact original SDK-step usage event follows tool settlement; B1 has no such step.
@@ -607,8 +623,8 @@ export class ResumeStore {
           ) !== undefined;
       return {
         kind: "found",
-        ...(inspect ? { cleanUnsent, ambiguousTools, toolMillis } : {}),
-        limits: { steps, millis: Math.max(0, millis - spent) },
+        ...(inspect ? { cleanUnsent, ambiguousTools, toolMillis, activeTimeProven } : {}),
+        limits: { steps, millis: Number.isSafeInteger(spent) ? Math.max(0, millis - spent) : 0 },
         requestFingerprint: boundary.fingerprint,
         checkpoint,
         outcome: model?.outcome ?? null,

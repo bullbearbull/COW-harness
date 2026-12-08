@@ -772,7 +772,7 @@ function replaySeed(
   kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
   unsentDisposition = "not_sent_deadline_or_abort",
   reentry = false,
-  options?: { tool?: string; limits?: { steps: number; millis: number } },
+  options?: { tool?: string; limits?: { steps: number; millis: number }; startedAgoMs?: number },
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -808,7 +808,7 @@ function replaySeed(
     { roleId: "explore", settingsFingerprint },
     input,
     1,
-    f.clock.iso(),
+    new Date(f.clock.now() - (options?.startedAgoMs ?? 0)).toISOString(),
     reentry ? (options?.limits ?? { steps: 4, millis: 30_000 }) : undefined,
   );
   if (kind !== "unsettled")
@@ -1576,6 +1576,7 @@ async function reentryFixture(
     steps?: number;
     millis?: number;
     toolTiming?: "linked" | "wrong_call" | "backwards";
+    startedAgoMs?: number;
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1588,6 +1589,7 @@ async function reentryFixture(
     options && {
       ...(options.receipt === "write" ? { tool: "write_file" } : {}),
       limits: { steps: options.steps ?? 4, millis: options.millis ?? 30_000 },
+      ...(options.startedAgoMs === undefined ? {} : { startedAgoMs: options.startedAgoMs }),
     },
   );
   if (options?.receipt) {
@@ -1925,7 +1927,14 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
   });
 
   it("keeps the B1 Continue receipt and exact replay when the B2-2 evidence also exists", async () => {
-    const x = await reentryFixture(makeDir());
+    const x = await reentryFixture(makeDir(), undefined, { startedAgoMs: 3 });
+    x.f.clock.advance(120_000);
+    const chosenAt = x.f.clock.now();
+    const generate = x.f.model.doGenerate.bind(x.f.model);
+    vi.spyOn(x.f.model, "doGenerate").mockImplementation(async (input) => {
+      x.f.clock.advance(5_000);
+      return generate(input);
+    });
     const app = createApi(x.e, { tokens: [{ token: owner, personId: x.approval.personId }] });
     const { sessionId, generation, checkpoint } = x.key;
     const response = await app.request(`/api/projects/${x.key.projectId}/read-recovery/choice`, {
@@ -1939,7 +1948,7 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
       generation,
       checkpoint,
       choice: "continue",
-      chosenAt: x.approval.chosenAt,
+      chosenAt,
     });
     await vi.waitFor(() =>
       expect(x.db.prepare("SELECT outcome FROM read_recovery_send").get()).toEqual({
@@ -1949,7 +1958,12 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     expect(x.f.model.doGenerateCalls).toHaveLength(1);
     const [call] = x.f.model.doGenerateCalls;
     expect(call?.prompt).toEqual(x.j.input.prompt);
-    expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    expect(store.readReentryEvidence({ ...x.j.key, attempt: 1 }, true, true)).toMatchObject({
+      kind: "found",
+      limits: { millis: 24_997 },
+    });
+    expect(x.e.reserveReadReentry({ ...x.key, approval: { ...x.approval, chosenAt } })).toEqual({
       state: "held",
       reason: "approval_already_used",
     });
@@ -2055,6 +2069,69 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     expect(x.f.workers.started).toEqual([]);
     expect(x.f.model.doGenerateCalls).toHaveLength(0);
   });
+
+  it.each(["not-a-date", "2099-01-01T00:00:00.000Z", null])(
+    "holds preparation when the origin active duration is unproved (%s)",
+    async (startedAt) => {
+      const x = await reentryFixture(makeDir());
+      x.approve();
+      const request = { ...x.key, approval: x.approval };
+      expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+      const actual = ResumeStore.prototype.readAttempt;
+      const attempt = vi.spyOn(ResumeStore.prototype, "readAttempt").mockImplementation(function (
+        this: ResumeStore,
+        key,
+        n,
+      ) {
+        const value = actual.call(this, key, n);
+        if (!value || key.requestKey !== x.j.key.requestKey || n !== 1) return value;
+        return startedAt === null ? { ...value, finishedAt: null } : { ...value, startedAt };
+      });
+      try {
+        expect(x.e.inspectReadReentry(request, 3)).toEqual({
+          state: "held",
+          reason: "allowance_unproven",
+        });
+      } finally {
+        attempt.mockRestore();
+      }
+      expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+      x.noRun();
+    },
+  );
+
+  it.each(["recovery_not_sent", "recovery_uncertain"])(
+    "charges only entered replay time (%s)",
+    async (disposition) => {
+      const x = await reentryFixture(makeDir());
+      x.approve();
+      const { projectId, sessionId, generation, checkpoint } = x.key;
+      const key = x.j.key;
+      const store = new ResumeStore(x.db, exactCredentialMask(""));
+      x.db
+        .prepare("INSERT INTO read_recovery_send VALUES (?,?,?,?,?,?,?, 'not_sent')")
+        .run(projectId, sessionId, generation, checkpoint, key.generation, key.requestKey, 1);
+      expect(store.startAttempt(key, 2, x.f.clock.iso())).toBe(true);
+      x.f.clock.advance(5_000);
+      expect(store.finishAttempt(key, 2, "failed", null, x.f.clock.iso(), { disposition })).toBe(
+        true,
+      );
+      const request = { ...x.key, approval: x.approval };
+      if (disposition === "recovery_not_sent") {
+        expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+        expect(x.e.inspectReadReentry(request, 3)).toMatchObject({
+          state: "ready",
+          limits: { steps: 4, millis: 30_000 },
+        });
+      } else {
+        expect(x.e.reserveReadReentry(request)).toEqual({
+          state: "held",
+          reason: "budget_unproven",
+        });
+      }
+      x.noRun();
+    },
+  );
 
   it("rechecks budget and rejects a stale, wrong-generation or restarted reservation", async () => {
     const x = await reentryFixture(makeDir());
