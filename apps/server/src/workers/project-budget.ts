@@ -64,6 +64,11 @@ type Rollup = {
 } & Record<"usd" | "tokens", string> &
   Record<"unknownUsd" | "unknownTokens", number>;
 
+function usageKey(config: ProjectBudget): string {
+  const { graceMinutes: _, ...policy } = config;
+  return JSON.stringify(policy);
+}
+
 function projectCycle(config: ProjectBudget, at: number): string | null {
   try {
     return budgetCycle(config.resetCron, at, true);
@@ -83,8 +88,7 @@ function usage(
   rebuild = false,
 ): { latestSeq: number; firstCross: number | null; evidence: ProjectBudgetUsage } {
   const thresholdPercent = config.mode === "soft" ? config.maxPercent : PROJECT_HARD_STOP_PERCENT;
-  const { graceMinutes: _, ...usagePolicy } = config;
-  const settingsKey = JSON.stringify(usagePolicy);
+  const settingsKey = usageKey(config);
   const cached = db.sqlite
     .prepare(`SELECT latest_seq AS seq,state FROM project_budget_usage
     WHERE project_id=? AND cycle_start=?`)
@@ -192,6 +196,23 @@ function stopRow(db: OpenedDatabase, projectId: string) {
     .from(projectBudgetStop)
     .where(eq(projectBudgetStop.projectId, projectId))
     .get();
+}
+
+function recordedHardCross(db: OpenedDatabase, stop: ReturnType<typeof stopRow>): boolean {
+  const config = StoredProjectBudget.safeParse(stop?.settings).data;
+  if (!stop || !config || stop.evidence.unit !== config.unit) return false;
+  const hard = (used: unknown) =>
+    typeof used === "string" &&
+    /^[0-9]+(?:\.[0-9]+)?$/u.test(used) &&
+    crosses(decimal(used), config.allowance, PROJECT_HARD_STOP_PERCENT);
+  if (hard(stop.evidence.knownUsed)) return true;
+  // Phase escalation can fail after the rollup committed. Only reuse its original cycle/policy.
+  const saved = db.sqlite
+    .prepare(`SELECT state FROM project_budget_usage
+    WHERE project_id=? AND cycle_start=?`)
+    .get(stop.projectId, stop.evidence.cycleStart) as { state: string } | undefined;
+  const rollup = saved === undefined ? undefined : (JSON.parse(saved.state) as Rollup);
+  return rollup?.settingsKey === usageKey(config) && hard(rollup[config.unit]);
 }
 
 export function projectBudgetView(db: OpenedDatabase, project: ProjectRow, now: number) {
@@ -306,7 +327,8 @@ export function attachProjectBudgetMonitoring(
             : now >= Date.parse(due));
         const reason =
           (prior?.mode ?? config.mode) === "hard" ||
-          crosses(decimal(evidence.knownUsed), config.allowance, PROJECT_HARD_STOP_PERCENT)
+          crosses(decimal(evidence.knownUsed), config.allowance, PROJECT_HARD_STOP_PERCENT) ||
+          recordedHardCross(db, prior)
             ? "hard_threshold"
             : expired
               ? "grace_expired"

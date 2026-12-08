@@ -1108,3 +1108,63 @@ it("retains the v28 dispatch fence through a transient v29 phase write failure",
     vi.useRealTimers();
   }
 });
+
+it.each(["legacy", "first_phase_write", "promotion_write"] as const)(
+  "keeps a proven hard crossing after a UTC reset (%s)",
+  async (variant) => {
+    const root = mkdtempSync(join(tmpdir(), "cow-p3a-hard-cycle-"));
+    const databasePath = join(root, "fixture.sqlite");
+    const clock = new ManualClock("2026-12-04T23:59:59.999Z");
+    const f = setup({ databasePath, clock });
+    let { engine } = f;
+    try {
+      const p = project(f);
+      if (variant === "promotion_write") turn(engine, p.id, { costUsd: 9.8 });
+      if (variant !== "legacy")
+        engine.database.sqlite.exec(`CREATE TEMP TRIGGER fixture_fail_phase BEFORE INSERT
+          ON project_budget_stop_phase BEGIN SELECT RAISE(ABORT, 'fixture phase failure'); END`);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        turn(engine, p.id, { costUsd: variant === "promotion_write" ? 0.2 : 10 });
+      } finally {
+        warn.mockRestore();
+      }
+      const first = view(engine, p.id).stop;
+      expect(first?.evidence.knownUsed).toBe(variant === "promotion_write" ? "9.8" : "10");
+      expect(phase(engine, p.id)).toEqual(
+        variant === "first_phase_write"
+          ? undefined
+          : variant === "legacy"
+            ? { phase: "cancel_requested", reason: "hard_threshold" }
+            : { phase: "soft_requested", reason: "soft_threshold" },
+      );
+      await engine.close();
+      if (variant === "legacy") {
+        const v28 = new Database(databasePath);
+        v28.exec(`DROP TABLE project_budget_session_hold;
+          DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
+          DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
+        v28
+          .prepare("UPDATE project SET settings=? WHERE id=?")
+          .run(JSON.stringify({ budget: { ...budget, allowance: 100 } }), p.id);
+        v28.close();
+      }
+      clock.advance(variant === "promotion_write" ? 300_001 : 1);
+      const model = scriptedModel([]).model;
+      engine = new Engine({
+        databasePath,
+        clock,
+        repo: new FakeRepo(),
+        random: counterRandom(),
+        models: { coordinator: { model }, orchestrator: { model } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+      expect(view(engine, p.id)).toMatchObject({ stop: first, usage: { knownUsed: "0" } });
+      expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+      expect(phase(engine, p.id)).toEqual({ phase: "cancel_requested", reason: "hard_threshold" });
+    } finally {
+      await engine.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
