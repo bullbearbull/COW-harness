@@ -51,6 +51,16 @@ function transientLookup(error: unknown): boolean {
   );
 }
 
+const startupRechecks = new WeakMap<WorkerCallDeps["board"], ReadonlySet<string>>();
+
+function waitingForStartupRecheck(deps: WorkerCallDeps, id: string, mode: Mode): boolean {
+  return mode !== "startup" && startupRechecks.get(deps.board)?.has(id) === true;
+}
+
+function rethrowTransientLookup(error: unknown): void {
+  if (transientLookup(error)) throw error;
+}
+
 function undeliveredStartPrompt(sessionId: string, start: "unknown" | "failed"): DispatchOutcome {
   return {
     status: "failed",
@@ -376,7 +386,8 @@ async function process(
   mode: Mode,
   drainSession = true,
 ): Promise<void> {
-  if (deps.dispatchCanSend?.() === false) return;
+  if (deps.dispatchCanSend?.() === false || waitingForStartupRecheck(deps, candidate.id, mode))
+    return;
   const before = deps.board.getBoardDispatch(candidate.id);
   if (before === undefined || before.phase !== "reserved") return;
   try {
@@ -546,7 +557,11 @@ function holdStart(
       throw new WorkerBudgetHeld(reason);
     return true;
   }
-  if (isRuntimeBudgetHeld(deps.log, post.issue.projectId, row.sessionId, post.issue.id))
+  const onLookupError =
+    mode === "startup" && bootRecheckCandidate(row) ? rethrowTransientLookup : undefined;
+  if (
+    isRuntimeBudgetHeld(deps.log, post.issue.projectId, row.sessionId, post.issue.id, onLookupError)
+  )
     return true;
   if (mode === "original") return false;
   // A reserved row is not proof of non-entry if durable runtime evidence exists.
@@ -584,6 +599,7 @@ async function claim(
       return log.transaction(() => {
         if (
           deps.dispatchCanSend?.() === false ||
+          waitingForStartupRecheck(deps, row.id, mode) ||
           (mode !== "original" && deps.workers.isReady?.() === false)
         )
           return false;
@@ -762,26 +778,30 @@ export async function recoverInterruptedBoardDispatches(deps: WorkerCallDeps): P
 export async function recoverReservedBoardDispatches(
   deps: WorkerCallDeps,
   rechecks = new Set<string>(),
+  retryOnly = false,
 ): Promise<boolean> {
+  startupRechecks.set(deps.board, rechecks);
   const next = new Set<string>();
   for (const row of deps.board.boardDispatchesToRecover()) {
     if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
     if (
       row.phase !== "reserved" ||
-      (rechecks.size > 0 && (!rechecks.has(row.id) || !bootRecheckCandidate(row)))
+      (retryOnly && (!rechecks.has(row.id) || !bootRecheckCandidate(row)))
     )
       continue;
     try {
       await process(deps, row, "startup");
     } catch (error) {
-      if (bootRecheckCandidate(row) && transientLookup(error)) next.add(row.id);
-      else console.error("The engine could not recover a board dispatch.");
+      if (bootRecheckCandidate(row) && transientLookup(error)) {
+        next.add(row.id);
+        rechecks.add(row.id);
+      } else console.error("The engine could not recover a board dispatch.");
     }
   }
   if (deps.workers.isReady?.() === false) return false;
   rechecks.clear();
   for (const id of next) rechecks.add(id);
-  return rechecks.size === 0;
+  return true;
 }
 
 /** A drain only attempts known-unsent queued work, never an uncertain send. */

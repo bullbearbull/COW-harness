@@ -1642,6 +1642,29 @@ async function reentryFixture(
       { ...j.key, attempt: 1 },
     );
   }
+  let pendingProject: string | undefined;
+  if (failure === "other_reservation_recheck") {
+    pendingProject = f.engine.createProject({
+      key: "RECHECK",
+      name: "Recheck fixture",
+      ownerId: j.session.meta.actor.id,
+      settings: { repo: "acme/app" },
+    }).id;
+    const claim = vi.spyOn(f.engine.board, "claimBoardDispatch").mockReturnValue(false);
+    try {
+      const response = await f.app.request(`/api/projects/${pendingProject}/issues`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Pending start", description: "@worker reserved" }),
+      });
+      expect(response.status).toBe(201);
+      expect(f.engine.board.boardDispatchesToRecover()).toMatchObject([
+        { phase: "reserved", recipe: { kind: "start", waits: false } },
+      ]);
+    } finally {
+      claim.mockRestore();
+    }
+  }
   const restart = async () => {
     const stop = vi.fn(async () => {});
     const engine = new Engine({
@@ -1660,6 +1683,13 @@ async function reentryFixture(
       pauseWorkerDispatch: failure === "dispatch_stopped",
     });
     engines.push(engine);
+    if (pendingProject !== undefined) {
+      const original = engine.board.workerBudgetBlock.bind(engine.board);
+      vi.spyOn(engine.board, "workerBudgetBlock").mockImplementation((id) =>
+        id === pendingProject ? "budget_stop_unconfirmed" : original(id),
+      );
+      await engine.recoverBoardDispatches();
+    }
     await engine.idle();
     return engine;
   };
@@ -1766,6 +1796,23 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     expect(x.db.prepare("SELECT * FROM resume_model_attempt").all()).toEqual(attempts);
     expect(x.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
     x.noRun();
+  });
+
+  it("reserves read recovery while another project waits for a boot recheck", async () => {
+    vi.useFakeTimers();
+    try {
+      const x = await reentryFixture(makeDir(), "other_reservation_recheck");
+      x.approve();
+      expect(x.e.board.boardDispatchesToRecover()).toMatchObject([{ phase: "reserved" }]);
+      expect(x.e.workerDispatchState).toBe("ready");
+      expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+        state: "reserved",
+        generation: x.key.generation + 1,
+      });
+      x.noRun();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reserves the next generation once and after reopening asks again without running", async () => {

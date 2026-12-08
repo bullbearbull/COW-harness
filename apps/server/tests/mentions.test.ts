@@ -19,8 +19,10 @@ import {
   WorkerStartRejected,
 } from "../src/ports.js";
 import {
+  drainBoardDispatches,
   recoverInterruptedBoardDispatches,
   recoverReservedBoardDispatches,
+  runPostDispatches,
 } from "../src/tools/board-dispatch.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
@@ -2989,6 +2991,7 @@ it("keeps a Worker slot occupied when preservation evidence belongs to the wrong
 it.each([
   "transient lookup",
   "transient budget",
+  "transient runtime hold",
   "permanent lookup",
   "preserved",
   "legacy v28 stop",
@@ -3039,6 +3042,21 @@ it.each([
         // Isolate the session fence from the ordinary project budget check.
         vi.spyOn(engine.board, "workerBudgetBlock").mockReturnValue(undefined);
       }
+      const sqlite = engine.database.sqlite;
+      const prepare = sqlite.prepare.bind(sqlite);
+      let runtimeLookups = 0;
+      const checkRuntimeHold = vi.spyOn(sqlite, "prepare").mockImplementation((sql) => {
+        if (
+          sql === "SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?"
+        ) {
+          runtimeLookups++;
+          if (condition === "transient runtime hold" && runtimeLookups === 1)
+            throw Object.assign(new Error("Fixture runtime hold lookup busy"), {
+              code: "SQLITE_BUSY",
+            });
+        }
+        return prepare(sql);
+      });
       const claim = vi.spyOn(engine.board, "claimBoardDispatch");
       vi.spyOn(engine, "boardCalls", "get").mockReturnValue({
         ...engine.boardCalls,
@@ -3047,14 +3065,23 @@ it.each([
       vi.useFakeTimers();
       await Promise.all([engine.recoverBoardDispatches(), engine.recoverBoardDispatches()]);
       expect(workers.started).toEqual([]);
-      if (condition === "transient lookup" || condition === "transient budget") {
+      if (
+        condition === "transient lookup" ||
+        condition === "transient budget" ||
+        condition === "transient runtime hold"
+      ) {
         const previousLookups = condition === "transient lookup" ? 1 : 0;
         expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
           phase: "reserved",
           outcome: null,
         });
         await engine.recoverBoardDispatches();
+        await drainBoardDispatches(engine.boardCalls);
+        await runPostDispatches(engine.boardCalls, post.comment.id, "retry");
+        expect(workers.started).toEqual([]);
+        expect(claim).not.toHaveBeenCalled();
         expect(lookup).toHaveBeenCalledTimes(previousLookups);
+        if (condition === "transient runtime hold") expect(runtimeLookups).toBe(1);
         await vi.advanceTimersByTimeAsync(100);
         await engine.idle();
         expect(workers.started).toMatchObject([{ sessionId: row.sessionId }]);
@@ -3076,6 +3103,15 @@ it.each([
         expect(lookup).not.toHaveBeenCalled();
         expect(claim).not.toHaveBeenCalled();
       }
+      if (condition === "preserved") {
+        expect(engine.workerDispatchState).toBe("ready");
+        expect(runtimeLookups).toBe(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await engine.recoverBoardDispatches();
+        expect(runtimeLookups).toBe(1);
+        expect(workers.started).toEqual([]);
+      }
+      checkRuntimeHold.mockRestore();
       const later = new FakeWorkers();
       vi.useRealTimers();
       engine = reopen({ ...s, engine }, db, later);

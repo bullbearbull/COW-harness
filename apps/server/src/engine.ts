@@ -671,9 +671,16 @@ export class Engine {
     return this.#dispatchRecovered && this.#dispatchReservationsScanned ? "ready" : "recovering";
   }
 
-  async recoverBoardDispatches(): Promise<void> {
+  recoverBoardDispatches(): Promise<void> {
+    return this.#recoverBoardDispatches(false);
+  }
+
+  async #recoverBoardDispatches(retry: boolean): Promise<void> {
     if (this.#dispatchPaused || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-    if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {
+    if (
+      !this.#dispatchReservationsScanned ||
+      (retry && this.#dispatchReservationRechecks.size > 0)
+    ) {
       // Readiness notifications and explicit calls join the existing backoff,
       // rather than starting an eager duplicate scan for the same reservation.
       if (this.#dispatchRecoveryTimer !== undefined) return;
@@ -685,10 +692,12 @@ export class Engine {
           if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
           this.#dispatchRecovered = true;
         }
-        this.#dispatchReservationsScanned = await recoverReservedBoardDispatches(
+        const scanned = await recoverReservedBoardDispatches(
           this.boardCalls,
           this.#dispatchReservationRechecks,
+          this.#dispatchReservationsScanned,
         );
+        this.#dispatchReservationsScanned ||= scanned;
       })()
         .catch(() => {
           if (!this.#dispatchClosed)
@@ -696,21 +705,28 @@ export class Engine {
         })
         .finally(() => {
           this.#dispatchRecovery = undefined;
-          if (!this.#dispatchReservationsScanned) this.#scheduleDispatchRecovery();
+          if (!this.#dispatchReservationsScanned || this.#dispatchReservationRechecks.size > 0)
+            this.#scheduleDispatchRecovery();
         });
       await this.#dispatchRecovery;
     }
     if (!this.#dispatchRecovered) return;
+    if (this.#dispatchReservationRechecks.size > 0) this.#scheduleDispatchRecovery();
     this.#requestDrain();
     await this.#drain;
   }
 
   #scheduleDispatchRecovery(): void {
-    if (this.#dispatchClosed || this.#workers.isReady?.() === false || this.#dispatchRecoveryTimer)
+    if (
+      this.#dispatchClosed ||
+      this.#workers.isReady?.() === false ||
+      this.#dispatchRecovery !== undefined ||
+      this.#dispatchRecoveryTimer !== undefined
+    )
       return;
     this.#dispatchRecoveryTimer = setTimeout(() => {
       this.#dispatchRecoveryTimer = undefined;
-      void this.recoverBoardDispatches();
+      void this.#recoverBoardDispatches(true);
     }, this.#dispatchRecoveryBackoff);
     this.#dispatchRecoveryTimer.unref();
     this.#dispatchRecoveryBackoff = Math.min(
