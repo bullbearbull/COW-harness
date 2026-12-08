@@ -2988,6 +2988,114 @@ it("keeps a Worker slot occupied when preservation evidence belongs to the wrong
   expect(readSlotFence(s, id)).toEqual(before);
 });
 
+it("keeps a reserved start when a concurrent keyed retry fails after startup schedules recheck", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-boot-recheck-race-"));
+  const db = join(dir, "board.sqlite");
+  const s = fixture(setup({ databasePath: db }));
+  const path = `/issues/${s.issue().id}/comments`;
+  const input = { body: "@worker check" };
+  let engine = s.engine;
+  try {
+    vi.spyOn(engine.board, "claimBoardDispatch").mockReturnValueOnce(false);
+    const posted = await json(s.request(path, "POST", input, "recheck-race"), 201);
+    const [row] = engine.board.listBoardDispatches(posted.comment.id);
+    if (!row) throw new Error("Missing fixture reservation");
+    const workers = new FakeWorkers();
+    engine = reopen(s, db, workers);
+    const retryRequest = fixture({ ...s, engine, workers }).request;
+    const bootEntered = deferred();
+    const retryEntered = deferred();
+    const bootFail = deferred();
+    const retryFail = deferred();
+    const unavailable = new ToolFailure("timeout", "Fixture lookup unavailable", true);
+    const lookup = vi
+      .fn(async () => ({}))
+      .mockImplementationOnce(async () => {
+        bootEntered.resolve();
+        await bootFail.promise;
+        throw unavailable;
+      })
+      .mockImplementationOnce(async () => {
+        retryEntered.resolve();
+        await retryFail.promise;
+        throw unavailable;
+      });
+    vi.spyOn(engine, "boardCalls", "get").mockReturnValue({
+      ...engine.boardCalls,
+      resumeWorker: lookup,
+    });
+    vi.useFakeTimers();
+    const startup = engine.recoverBoardDispatches();
+    await bootEntered.promise;
+    const retry = json(retryRequest(path, "POST", input, "recheck-race"), 201);
+    await retryEntered.promise;
+    bootFail.resolve();
+    await startup;
+    retryFail.resolve();
+    expect((await retry).comment.id).toBe(posted.comment.id);
+    expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+      phase: "reserved",
+      outcome: null,
+    });
+    expect(workers.started).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    await engine.idle();
+    expect(workers.started).toMatchObject([{ sessionId: row.sessionId }]);
+    expect(engine.board.getBoardDispatch(row.id)?.outcome?.status).toBe("started");
+    expect(lookup).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+    if (engines.includes(engine)) closeFixture(engine);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(["before resume", "at claim", "confirmed hold"] as const)(
+  "keeps original starts unsent and distinguishes runtime hold evidence: %s",
+  async (condition) => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/issues/${issue.id}/comments`;
+    if (condition === "confirmed hold") {
+      vi.spyOn(s.board, "workerBudgetBlock").mockReturnValue(undefined);
+      const reserve = s.board.reserveBoardDispatch.bind(s.board);
+      vi.spyOn(s.board, "reserveBoardDispatch").mockImplementationOnce((input) => {
+        const row = reserve(input);
+        seedSlotHold(s, row.sessionId, "preserved", false);
+        return row;
+      });
+    } else {
+      const db = s.engine.database.sqlite;
+      const prepare = db.prepare.bind(db);
+      let lookups = 0;
+      vi.spyOn(db, "prepare").mockImplementation((sql) => {
+        if (
+          sql === "SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?" &&
+          ++lookups === (condition === "before resume" ? 1 : 2)
+        )
+          throw Object.assign(new Error("Fixture runtime hold lookup busy"), {
+            code: "SQLITE_BUSY",
+          });
+        return prepare(sql);
+      });
+    }
+    const post = await json(s.request(path, "POST", { body: "@worker check" }), 201);
+    const [row] = s.board.listBoardDispatches(post.comment.id);
+    expect(s.workers.started).toEqual([]);
+    if (condition === "confirmed hold") {
+      expect(row).toMatchObject({ phase: "reserved", outcome: null });
+      expect(s.board.getSession(row?.sessionId ?? "")?.state).toBe("pending");
+      return;
+    }
+    expect(row).toMatchObject({ phase: "settled", outcome: { status: "failed" } });
+    expect(post.mentionDispatches).toMatchObject([{ status: "failed" }]);
+    expect(s.board.getSession(row?.sessionId ?? "")?.state).toBe("error");
+    const fresh = await json(s.request(path, "POST", { body: "@worker try again" }), 201);
+    expect(fresh.mentionDispatches).toMatchObject([{ status: "started" }]);
+    expect(s.workers.started).toMatchObject([{ sessionId: fresh.mentionDispatches[0].sessionId }]);
+  },
+);
+
 it.each([
   "transient lookup",
   "transient budget",

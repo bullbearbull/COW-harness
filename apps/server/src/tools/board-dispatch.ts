@@ -57,9 +57,7 @@ function waitingForStartupRecheck(deps: WorkerCallDeps, id: string, mode: Mode):
   return mode !== "startup" && startupRechecks.get(deps.board)?.has(id) === true;
 }
 
-function rethrowTransientLookup(error: unknown): void {
-  if (transientLookup(error)) throw error;
-}
+const originalHoldUnconfirmed = new Error("Worker runtime hold lookup was unavailable.");
 
 function undeliveredStartPrompt(sessionId: string, start: "unknown" | "failed"): DispatchOutcome {
   return {
@@ -392,6 +390,10 @@ async function process(
   if (before === undefined || before.phase !== "reserved") return;
   try {
     await processReserved(deps, before, mode);
+  } catch (error) {
+    if (error !== originalHoldUnconfirmed) throw error;
+    const post = originalPost(deps, before);
+    if (post) failResumeLookup(deps, before, post, error);
   } finally {
     if (
       drainSession &&
@@ -481,16 +483,8 @@ async function processReserved(
       resume = await resolveStartResume(deps, row.recipe.request, project, post.issue);
     } catch (error) {
       if (mode === "startup" && bootRecheckCandidate(row) && transientLookup(error)) throw error;
-      // Still before the send barrier. Only the owner of the reserved phase
-      // may release it; another replay may already have completed its lookup.
-      finish(
-        deps,
-        row,
-        "reserved",
-        workerStartNotSent(row.sessionId, error),
-        post,
-        "resume_lookup_failed",
-      );
+      if (waitingForStartupRecheck(deps, row.id, mode) && transientLookup(error)) return;
+      failResumeLookup(deps, row, post, error);
       return;
     }
     const latest = originalPost(deps, row);
@@ -543,6 +537,16 @@ async function processReserved(
   if (outcome) finish(deps, row, "sending", outcome, post);
 }
 
+function failResumeLookup(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+  error: unknown,
+) {
+  const outcome = workerStartNotSent(row.sessionId, error);
+  finish(deps, row, "reserved", outcome, post, "resume_lookup_failed");
+}
+
 function holdStart(
   deps: WorkerCallDeps,
   row: BoardDispatchRow,
@@ -557,8 +561,11 @@ function holdStart(
       throw new WorkerBudgetHeld(reason);
     return true;
   }
-  const onLookupError =
-    mode === "startup" && bootRecheckCandidate(row) ? rethrowTransientLookup : undefined;
+  const onLookupError = (error: unknown) => {
+    if (!transientLookup(error)) return;
+    if (mode === "original") throw originalHoldUnconfirmed;
+    if (mode === "startup" && bootRecheckCandidate(row)) throw error;
+  };
   if (
     isRuntimeBudgetHeld(deps.log, post.issue.projectId, row.sessionId, post.issue.id, onLookupError)
   )
@@ -647,6 +654,7 @@ async function claim(
         return board.claimBoardDispatch(row.id, deps.dispatchBootId) ? { fingerprint } : false;
       });
     } catch (error) {
+      if (error === originalHoldUnconfirmed) throw error;
       // A throwing adapter is not proof of rollback. If the barrier exists,
       // do not send through it and do not claim again.
       if (board.getBoardDispatch(row.id)?.phase !== "reserved") return false;
