@@ -1745,6 +1745,52 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     }
   });
 
+  it("rejects reentry inside an outer transaction without consuming approval", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const attempt = () => x.e.reserveReadReentry({ ...x.key, approval: x.approval });
+    const rollback = new Error("outer transaction rolled back");
+    expect(() =>
+      x.db
+        .transaction(() => {
+          expect(attempt()).toEqual({ state: "held", reason: "storage_unconfirmed" });
+          expect(x.ownerRow()).toEqual({ generation: 2, phase: "awaiting_approval" });
+          throw rollback;
+        })
+        .immediate(),
+    ).toThrow(rollback);
+    x.noRun();
+    expect(attempt()).toEqual({ state: "reserved", generation: 3 });
+  });
+
+  it("classifies a SQLite evidence lookup failure only for reentry reservation", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    expect(store.readReentryEvidence({ ...x.j.key, attempt: 1 }).kind).toBe("found");
+    const prepare = x.db.prepare.bind(x.db);
+    const lookup = vi
+      .spyOn(x.db, "prepare")
+      .mockImplementation((sql) =>
+        prepare(
+          sql.includes("snapshot_id=? AND format_version=1") ? "SELECT * FROM absent_fixture" : sql,
+        ),
+      );
+    try {
+      expect(store.readReentryEvidence({ ...x.j.key, attempt: 1 })).toEqual({
+        kind: "no_evidence",
+      });
+      expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+        state: "held",
+        reason: "storage_unconfirmed",
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+    expect(x.ownerRow()).toEqual({ generation: 2, phase: "awaiting_approval" });
+    x.noRun();
+  });
+
   it("keeps the B1 Continue receipt and exact replay when the B2-2 evidence also exists", async () => {
     const x = await reentryFixture(makeDir());
     const app = createApi(x.e, { tokens: [{ token: owner, personId: x.approval.personId }] });
@@ -1770,6 +1816,11 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     expect(x.f.model.doGenerateCalls).toHaveLength(1);
     const [call] = x.f.model.doGenerateCalls;
     expect(call?.prompt).toEqual(x.j.input.prompt);
+    expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+      state: "held",
+      reason: "approval_already_used",
+    });
+    expect(x.f.model.doGenerateCalls).toHaveLength(1);
     expect(x.ownerRow()).toEqual({ generation: 2, phase: "awaiting_approval" });
     expect(x.f.workers.started).toEqual([]);
   });

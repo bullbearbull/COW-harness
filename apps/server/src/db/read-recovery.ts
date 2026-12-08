@@ -245,6 +245,7 @@ export function reserveReadReentry(
   const hold = (reason: string) => ({ state: "held" as const, reason });
   const { projectId, sessionId, generation, checkpoint, approval } = request;
   const db = engine.database.sqlite;
+  if (db.inTransaction) return hold("storage_unconfirmed");
   try {
     return engine.log.transaction(() => {
       const t = getTicket(engine, projectId, request);
@@ -262,6 +263,7 @@ export function reserveReadReentry(
       )
         return hold("approval_unverified");
       if (!t.sameOwner || t.expiresAt <= engine.clock.now()) return hold("stale_ticket");
+      if (t.outcome === "completed") return hold("approval_already_used");
       if (!t.stopConfirmed) return hold("stop_unconfirmed");
       if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
       const block = engine.board.workerBudgetBlock(projectId);
@@ -304,7 +306,9 @@ export function reserveReadReentry(
         | undefined;
       if (!origin) return hold("reentry_evidence_unverified");
       const replay = engine.connector.prepareReadReplay(origin, row.model, row.effort);
-      const proof = replay.kind === "ready" ? replay.store.readReentryEvidence(origin) : undefined;
+      const proof =
+        replay.kind === "ready" ? replay.store.readReentryEvidence(origin, true) : undefined;
+      if (proof?.kind === "storage_unconfirmed") return hold("storage_unconfirmed");
       if (
         proof?.kind !== "found" ||
         proof.requestFingerprint !== origin.fingerprint ||
