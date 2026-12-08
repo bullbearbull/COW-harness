@@ -102,6 +102,16 @@ export class ReadOwnership {
     return this.#approve(key, 1);
   }
 
+  hasReentryReservation(key: Approval, approvedBoot: string): boolean {
+    return (
+      approvedBoot === this.bootId &&
+      this.db
+        .prepare(`SELECT 1 FROM read_worker_owner
+      WHERE ${holder} AND checkpoint = ? AND phase = 'approved' AND expires_at IS NULL`)
+        .get(...scope(key), this.bootId, key.generation, key.checkpoint) !== undefined
+    );
+  }
+
   #approve(key: Approval, generationIncrement: 0 | 1): boolean {
     return (
       this.db

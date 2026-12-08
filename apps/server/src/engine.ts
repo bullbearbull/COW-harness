@@ -22,7 +22,11 @@ import {
 import { type Clock, systemClock } from "./clock.js";
 import { type OpenedDatabase, openDatabase } from "./db/open.js";
 import { ReadOwnership } from "./db/read-ownership.js";
-import { type ReadReentryRequest, reserveReadReentry } from "./db/read-recovery.js";
+import {
+  inspectReadReentry,
+  type ReadReentryRequest,
+  reserveReadReentry,
+} from "./db/read-recovery.js";
 import { appendDecisionMemory } from "./decision-memory.js";
 import { EventLog } from "./events/log.js";
 import { IdGenerator, type IdSource, systemIdSource } from "./ids.js";
@@ -155,6 +159,10 @@ export class Engine {
   readonly reserveReadReentry: (
     request: ReadReentryRequest,
   ) => ReturnType<typeof reserveReadReentry>;
+  readonly inspectReadReentry: (
+    request: ReadReentryRequest,
+    generation: number,
+  ) => ReturnType<typeof inspectReadReentry>;
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
@@ -280,6 +288,8 @@ export class Engine {
       );
       readOwnership.recover();
       this.reserveReadReentry = (request) => reserveReadReentry(this, readOwnership, request);
+      this.inspectReadReentry = (request, generation) =>
+        inspectReadReentry(this, readOwnership, request, generation);
       if (options.recoverEphemeralReadRuntime)
         recoverEphemeralReads(
           this.board,

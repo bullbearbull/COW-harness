@@ -489,7 +489,7 @@ export class ResumeStore {
   }
 
   /** Private evidence, not authorization to replay a model call or tool. */
-  readReentryEvidence(key: ResumeAttemptKey, reportStorageError = false) {
+  readReentryEvidence(key: ResumeAttemptKey, reportStorageError = false, inspect = false) {
     const none = { kind: "no_evidence" } as const;
     try {
       const boundary = this.#reentryBoundary(key);
@@ -549,6 +549,7 @@ export class ResumeStore {
             schemaHash,
             argumentHash,
             resultRef: outcome === "candidate" ? receipt : null,
+            ...(inspect ? { receiptState: outcome } : {}),
           });
         }
       }
@@ -557,8 +558,56 @@ export class ResumeStore {
         a?.finishedAt ? Math.max(0, Date.parse(a.finishedAt) - Date.parse(a.startedAt)) : 0;
       const spent = elapsed(original) + elapsed(resend);
       if (!Number.isSafeInteger(spent)) return none;
+      let toolMillis: number | undefined = 0;
+      if (inspect && calls.some((call) => call.receiptState === "candidate")) {
+        // The exact original SDK-step usage event follows tool settlement; B1 has no such step.
+        const finish = !useResendResult ? original?.finishedAt : undefined;
+        const step = this.sqlite
+          .prepare(`SELECT e.ts FROM resume_attempt_usage u JOIN event e
+          ON e.seq=u.event_seq AND e.project_id=u.project_id
+          WHERE u.project_id=? AND u.session_id=? AND u.generation=? AND u.request_key=?
+            AND u.attempt=? AND e.type='model.turn' AND e.trust='relay' AND e.actor_kind='worker'
+            AND json_type(e.payload,'$.step')='integer' AND json_type(e.payload,'$.error') IS NULL
+            AND json_extract(e.payload,'$.toolCallIds')=?`)
+          .pluck()
+          .get(
+            ...request(key),
+            key.attempt,
+            JSON.stringify(calls.map((call) => call.providerCallId)),
+          ) as string | undefined;
+        const ms = step && finish ? Date.parse(step) - Date.parse(finish) : NaN;
+        toolMillis =
+          Number.isSafeInteger(ms) &&
+          ms >= 0 &&
+          original &&
+          finish &&
+          Date.parse(finish) >= Date.parse(original.startedAt)
+            ? ms
+            : undefined;
+      }
+      const disposition = inspect ? ownData(original?.result, "disposition") : undefined;
+      const cleanUnsent =
+        original?.outcome === "failed" &&
+        (recovered === undefined || recovered.outcome === "not_sent") &&
+        (disposition === "not_sent_deadline_or_abort" || disposition === "not_sent_budget_stop");
+      const ambiguousTools =
+        inspect &&
+        this.sqlite
+          .prepare(`SELECT 1 FROM read_worker_receipt
+          WHERE project_id=? AND role_id=? AND session_id=? AND (outcome <> 'confirmed'
+            OR (request_key=? AND (generation<>? OR attempt<>? OR slot>=?))) LIMIT 1`)
+          .get(
+            key.projectId,
+            boundary.roleId,
+            key.sessionId,
+            key.requestKey,
+            generation,
+            attempt,
+            calls.length,
+          ) !== undefined;
       return {
         kind: "found",
+        ...(inspect ? { cleanUnsent, ambiguousTools, toolMillis } : {}),
         limits: { steps, millis: Math.max(0, millis - spent) },
         requestFingerprint: boundary.fingerprint,
         checkpoint,
@@ -714,7 +763,9 @@ export class ResumeStore {
 
   startJournalAttempt(
     key: Request,
-    binding: { roleId: string; settingsFingerprint: string } | undefined,
+    binding:
+      | { roleId: string; settingsFingerprint: string; expectedGeneration?: number }
+      | undefined,
     input: unknown,
     attempt: number,
     at: string,
@@ -730,7 +781,13 @@ export class ResumeStore {
             .get(key.projectId, binding.roleId, key.sessionId) as
             | { generation: number; checkpoint: number }
             | undefined);
-        if (binding && !owner) throw new Error("missing journal checkpoint");
+        if (
+          binding &&
+          (!owner ||
+            (binding.expectedGeneration !== undefined &&
+              owner.generation !== binding.expectedGeneration))
+        )
+          throw new Error("missing journal checkpoint");
         this.createGeneration(key, at);
         const { replay } = this.recordIntent(key, input, [], at, "sdk-input");
         if (replay !== attempt > 1 || !this.startAttempt(key, attempt, at))

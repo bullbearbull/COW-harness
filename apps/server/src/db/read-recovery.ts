@@ -242,6 +242,41 @@ export function reserveReadReentry(
   ownership: ReadOwnership,
   request: ReadReentryRequest,
 ) {
+  const result = evaluateReadReentry(engine, ownership, request);
+  if (result.state === "ready") throw new Error("Unexpected read reentry inspection.");
+  return result;
+}
+
+/** Private read-only preflight. This does not consume the reservation or restore a runtime. */
+export function inspectReadReentry(
+  engine: Engine,
+  ownership: ReadOwnership,
+  request: ReadReentryRequest,
+  reservedGeneration: number,
+) {
+  // Invalid input must never fall back to the reservation path.
+  if (!Number.isSafeInteger(reservedGeneration) || reservedGeneration !== request.generation + 1)
+    return { state: "held", reason: "reservation_unverified" } as const;
+  const result = evaluateReadReentry(engine, ownership, request, reservedGeneration);
+  if (result.state === "reserved") throw new Error("Unexpected read reentry reservation.");
+  return result;
+}
+
+const reentryReads = new Set([
+  "read_file",
+  "list_dir",
+  "search_code",
+  "git_status",
+  "git_diff",
+  "git_log",
+]);
+
+function evaluateReadReentry(
+  engine: Engine,
+  ownership: ReadOwnership,
+  request: ReadReentryRequest,
+  reservedGeneration?: number,
+) {
   const hold = (reason: string) => ({ state: "held" as const, reason });
   const { projectId, sessionId, generation, checkpoint, approval } = request;
   const db = engine.database.sqlite;
@@ -262,7 +297,17 @@ export function reserveReadReentry(
         engine.board.getProject(projectId)?.ownerId !== approval.personId
       )
         return hold("approval_unverified");
-      if (!t.sameOwner || t.expiresAt <= engine.clock.now()) return hold("stale_ticket");
+      if (reservedGeneration === undefined) {
+        if (!t.sameOwner || t.expiresAt <= engine.clock.now()) return hold("stale_ticket");
+      } else if (
+        !ownership.hasReentryReservation(
+          { projectId, sessionId, roleId: t.roleId, generation: reservedGeneration, checkpoint },
+          t.bootId,
+        ) ||
+        t.expiresAt <= engine.clock.now()
+      ) {
+        return hold("reservation_unverified");
+      }
       if (t.outcome === "completed") return hold("approval_already_used");
       if (!t.stopConfirmed) return hold("stop_unconfirmed");
       if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
@@ -307,7 +352,9 @@ export function reserveReadReentry(
       if (!origin) return hold("reentry_evidence_unverified");
       const replay = engine.connector.prepareReadReplay(origin, row.model, row.effort);
       const proof =
-        replay.kind === "ready" ? replay.store.readReentryEvidence(origin, true) : undefined;
+        replay.kind === "ready"
+          ? replay.store.readReentryEvidence(origin, true, reservedGeneration !== undefined)
+          : undefined;
       if (proof?.kind === "storage_unconfirmed") return hold("storage_unconfirmed");
       if (
         proof?.kind !== "found" ||
@@ -315,6 +362,36 @@ export function reserveReadReentry(
         proof.checkpoint !== checkpoint
       )
         return hold("reentry_evidence_unverified");
+      if (reservedGeneration !== undefined) {
+        const steps = Math.min(proof.limits.steps, spec.limits.maxSteps);
+        if (steps <= 0 || proof.limits.millis <= 0) return hold("limits_exhausted");
+        if (proof.outcome !== "completed" && proof.cleanUnsent !== true)
+          return hold("model_boundary_unconfirmed");
+        const available: ReadonlySet<string> = workerToolNames(spec);
+        const calls = proof.calls ?? [];
+        if (calls.some(({ toolName }) => !reentryReads.has(toolName) || !available.has(toolName)))
+          return hold("tool_scope_changed");
+        if (
+          proof.ambiguousTools ||
+          calls.some(
+            ({ receiptState }) => receiptState !== "missing" && receiptState !== "candidate",
+          )
+        )
+          return hold("tool_outcome_unconfirmed");
+        if (proof.toolMillis === undefined) return hold("allowance_unproven");
+        const millis = Math.min(
+          proof.limits.millis - proof.toolMillis,
+          spec.limits.maxRunMinutes * 60_000,
+        );
+        if (millis <= 0) return hold("limits_exhausted");
+        return {
+          state: "ready",
+          generation: reservedGeneration,
+          limits: { steps, millis },
+          origin,
+          calls,
+        } as const;
+      }
       if (
         !ownership.reserveReentry({
           projectId,
