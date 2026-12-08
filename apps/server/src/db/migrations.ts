@@ -929,6 +929,8 @@ export function migrate(sqlite: Database.Database): void {
       `database schema version ${current} is newer than this engine (${MIGRATIONS.length})`,
     );
   }
+  // Repair earlier v28 builds before advancing the schema version.
+  if (current === 28) sqlite.transaction(() => sqlite.exec(PROJECT_BUDGET_USAGE_V28))();
   for (
     let version = recoverPreMergeLifecycle(
       sqlite,
@@ -944,6 +946,4 @@ export function migrate(sqlite: Database.Database): void {
       sqlite.pragma(`user_version = ${version + 1}`);
     })();
   }
-  // PR #249's prior v28 builds predate the additive, rebuildable rollup.
-  if (current === 28) sqlite.transaction(() => sqlite.exec(PROJECT_BUDGET_USAGE_V28))();
 }

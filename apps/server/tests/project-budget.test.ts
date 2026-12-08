@@ -1250,3 +1250,103 @@ it("retains a proven hard crossing after promotion fails and rewind refolds its 
     vi.useRealTimers();
   }
 });
+
+it("keeps the v28 rollup repair durable at the v29 commit boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cow-p3a-rollup-commit-"));
+  const databasePath = join(root, "fixture.sqlite");
+  const clock = new ManualClock("2026-12-04T10:00:00.000Z");
+  const f = setup({ databasePath, clock });
+  let engine: Engine | undefined = f.engine;
+  try {
+    const p = project(f);
+    await engine.close();
+    engine = undefined;
+    const v28 = new Database(databasePath);
+    try {
+      v28.exec(`DROP TABLE project_budget_session_hold;
+        DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
+        DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
+      const transaction = v28.transaction.bind(v28);
+      const crash = vi.spyOn(v28, "transaction").mockImplementation(
+        (fn) =>
+          new Proxy(transaction(fn), {
+            apply(target, receiver, args) {
+              const result = Reflect.apply(target, receiver, args);
+              if (v28.pragma("user_version", { simple: true }) === 29)
+                throw new Error("fixture exit after v29 commit");
+              return result;
+            },
+          }),
+      );
+      try {
+        expect(() => migrate(v28)).toThrow("fixture exit after v29 commit");
+      } finally {
+        crash.mockRestore();
+      }
+    } finally {
+      v28.close();
+    }
+    const model = scriptedModel([]).model;
+    engine = new Engine({
+      databasePath,
+      clock,
+      repo: new FakeRepo(),
+      random: counterRandom(),
+      models: { coordinator: { model }, orchestrator: { model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    const db = engine.database.sqlite;
+    expect(db.pragma("user_version", { simple: true })).toBe(29);
+    expect(db.prepare("SELECT * FROM project_budget_usage").all()).toBeDefined();
+    const crossing = turn(engine, p.id, { costUsd: 9.8 });
+    expect(view(engine, p.id).stop).toMatchObject({
+      causeSeq: engine.log.get(crossing.id)?.seq,
+      evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+  } finally {
+    await engine?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("records a raw late-cycle turn on the timer once its timestamp is visible", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const clock = new ManualClock("2026-12-04T23:59:50.000Z");
+  const f = setup({ clock });
+  const { engine } = f;
+  try {
+    const p = project(f);
+    turn(engine, p.id, { costUsd: 9.7 });
+    clock.advance(2_000);
+    const recordedAt = clock.iso();
+    clock.advance(-1_000);
+    const db = engine.database.sqlite;
+    const inserted = db
+      .prepare(`INSERT INTO event
+      (id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+      VALUES (?,?,'model.turn','orchestrator',?,'relay',5,?,'{"costUsd":0.1}')`)
+      .run("timer-late-cycle", p.id, engine.system.id, recordedAt);
+    expect(view(engine, p.id).stop).toBeNull();
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id).stop).toBeNull();
+    clock.advance(2_000);
+    vi.advanceTimersByTime(5_000);
+    const first = view(engine, p.id).stop;
+    expect(first).toMatchObject({
+      causeSeq: Number(inserted.lastInsertRowid),
+      evidence: { cycleStart: "2026-12-04T00:00:00.000Z", knownUsed: "9.8" },
+    });
+    clock.advance(8_000);
+    vi.advanceTimersByTime(5_000);
+    expect(view(engine, p.id)).toMatchObject({
+      status: "stop_requested",
+      usage: { cycleStart: "2026-12-05T00:00:00.000Z", knownUsed: "0" },
+      stop: first,
+    });
+    expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
+  } finally {
+    await engine.close();
+    vi.useRealTimers();
+  }
+});
