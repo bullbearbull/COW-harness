@@ -65,7 +65,12 @@ import {
   type WorkerCallDeps,
   type WorkerResume,
 } from "./tools/worker-dispatch.js";
-import { isBudgetHeld } from "./workers/budget-hold.js";
+import {
+  bindBudgetHolds,
+  isBudgetHeld,
+  isRuntimeBudgetHeld,
+  WorkerBudgetHeld,
+} from "./workers/budget-hold.js";
 import { attachBudgetMonitoring } from "./workers/budgets.js";
 import { EngineGit, type EngineGitOptions } from "./workers/engine-git.js";
 import type { FinalizationGit, FinalizationWorkspace } from "./workers/finalization-ports.js";
@@ -286,6 +291,7 @@ export class Engine {
       const readOwnership = new ReadOwnership(this.database.sqlite, this.#dispatchBootId, () =>
         clock.now(),
       );
+      bindBudgetHolds(this.log, this.database.sqlite);
       readOwnership.recover();
       this.reserveReadReentry = (request) => reserveReadReentry(this, readOwnership, request);
       this.inspectReadReentry = (request, generation) =>
@@ -328,7 +334,10 @@ export class Engine {
         writableWorkspace ?? (borrowedWorkspace && fenceWorkspace(borrowedWorkspace, lifetime));
       const cancelHeld = async (row: NonNullable<ReturnType<Board["getSession"]>>) => {
         const issue = this.board.getIssue(row.issueId);
-        if (!issue || !isBudgetHeld(this.log, issue.projectId, row.id, row.issueId)) return false;
+        if (!issue) return false;
+        if (isRuntimeBudgetHeld(this.log, issue.projectId, row.id, row.issueId))
+          throw new WorkerBudgetHeld("budget_stop_requested");
+        if (!isBudgetHeld(this.log, issue.projectId, row.id, row.issueId)) return false;
         if (row.writes) {
           await finish?.issueReady(row.issueId);
           await finish?.recover(row.id);
@@ -480,6 +489,10 @@ export class Engine {
         this.database,
         this.log,
         this.clock,
+        (id, hard) => {
+          finish?.requestBudgetStop(id);
+          this.#builtin?.requestBudgetStop(id, hard);
+        },
       );
       startupCleanup.push(this.#detachProjectBudget);
       const detachFailureMonitoring = attachRepeatedFailureMonitoring({

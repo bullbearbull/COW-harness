@@ -11,6 +11,7 @@ import {
   VERIFY_PREPARATION_SEAL,
 } from "../../runner/src/generation.js";
 import { MOVE_SHUTDOWN_MS } from "../src/agents/scheduler.js";
+import { WORKER_COMPLETED, WORKER_FAILED } from "../src/agents/wakes.js";
 import { createApi } from "../src/api/app.js";
 import { ManualClock } from "../src/clock.js";
 import { migrateAuditReceipts } from "../src/db/audit.js";
@@ -808,8 +809,8 @@ describe("Worker finalization", () => {
       const inspect = f.workspace.inspect.bind(f.workspace);
       vi.spyOn(f.workspace, "inspect").mockImplementation((id, attest) => {
         if (attest === false) {
-          const stop = f.engine.board.workerBudgetBlock(f.projectId);
-          if (!stop) stopProjectBudget(f.engine, f.projectId);
+          // Exercise the legacy correction-only marker, not a committed project stop.
+          vi.spyOn(f.engine.board, "workerBudgetBlock").mockReturnValue("budget_stop_unconfirmed");
         }
         return inspect(id, attest);
       });
@@ -5149,3 +5150,260 @@ it.each([
     }
   },
 );
+
+it("keeps recovered budget-held work unpublished when the stop commits during scanning", async () => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const row = board.getSession(f.session);
+  if (!row) throw new Error("Missing write fixture.");
+  const meta = {
+    ...boardMeta(f),
+    actor: { kind: "worker" as const, id: row.workerId },
+    trust: "relay" as const,
+    projectId: f.projectId,
+  };
+  board.setSessionState(f.session, "active", meta);
+  log.append({
+    ...meta,
+    type: "session.started",
+    payload: { sessionId: f.session, issueId: f.issueId },
+  });
+  board.beginFinish(f.session, "done");
+  const scanStarted = deferred<void>();
+  const scanRelease = deferred<void>();
+  const inspect = f.git.inspect.bind(f.git);
+  vi.spyOn(f.git, "inspect").mockImplementation(async (input) => {
+    const quarantine = await inspect(input);
+    return {
+      ...quarantine,
+      scan: async (sha) => {
+        scanStarted.resolve();
+        await scanRelease.promise;
+        return quarantine.scan(sha);
+      },
+    };
+  });
+  const recovery = f.finalizer.recover();
+  try {
+    await scanStarted.promise;
+    stopProjectBudget(f.engine, f.projectId);
+  } finally {
+    scanRelease.resolve();
+    await recovery;
+  }
+  expect(f.git.pushes).toEqual([]);
+  expect(f.workspace.operations).not.toContain("purge");
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+  expect(board.getFinish(f.session)?.proposal).toBeNull();
+});
+
+it("preserves uncommitted files when a stop commits during cancellation inspection", async () => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const row = board.getSession(f.session);
+  if (!row) throw new Error("Missing write fixture.");
+  const meta = {
+    ...boardMeta(f),
+    actor: { kind: "worker" as const, id: row.workerId },
+    trust: "relay" as const,
+    projectId: f.projectId,
+  };
+  board.setSessionState(f.session, "active", meta);
+  log.append({
+    ...meta,
+    type: "session.started",
+    payload: { sessionId: f.session, issueId: f.issueId },
+  });
+  f.workspace.dirty = ["src/pending.ts"];
+  const inspect = f.workspace.inspect.bind(f.workspace);
+  vi.spyOn(f.workspace, "inspect").mockImplementationOnce(async (...input) => {
+    const result = await inspect(...input);
+    stopProjectBudget(f.engine, f.projectId);
+    return result;
+  });
+  await expect(f.finalizer.finalize(f.session, "canceled")).rejects.toMatchObject({
+    error: { code: "conflict", message: "budget_stop_requested" },
+  });
+  expect(f.workspace.dirty).toEqual(["src/pending.ts"]);
+  expect(f.workspace.operations).not.toContain("discard");
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+});
+
+it("refuses worker_cancel after reboot without touching a budget-held write workspace", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "cow-budget-write-cancel-"));
+  scratch.push(dir);
+  const databasePath = path.join(dir, "held.sqlite");
+  const f = await fixture(undefined, undefined, databasePath);
+  const row = f.engine.board.getSession(f.session);
+  if (!row) throw new Error("Missing write fixture.");
+  const meta = {
+    ...boardMeta(f),
+    actor: { kind: "worker" as const, id: row.workerId },
+    trust: "relay" as const,
+    projectId: f.projectId,
+  };
+  f.engine.board.setSessionState(f.session, "active", meta);
+  f.engine.log.append({
+    ...meta,
+    type: "session.started",
+    payload: { sessionId: f.session, issueId: f.issueId },
+  });
+  f.workspace.dirty = ["src/pending.ts"];
+  stopProjectBudget(f.engine, f.projectId);
+  await f.engine.close();
+  const quiet = scriptedModel([]).model;
+  const engine = new Engine({
+    databasePath,
+    models: { quiet: { model: quiet } },
+    defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    repo: f.repo,
+    finalization: { workspace: f.workspace, git: f.git },
+  });
+  databases.push(engine);
+  await engine.recoverBoardDispatches();
+  const before = engine.board.getSession(f.session);
+  expect(before).toMatchObject({ state: "active", finalizedAt: null });
+  expect(
+    await fails({ ...f, engine }, f.call, "worker_cancel", {
+      sessionId: f.session,
+      reason: "Fixture cancellation.",
+    }),
+  ).toMatchObject({ code: "conflict", message: "budget_stop_requested" });
+  expect(f.workspace.operations).toEqual([]);
+  expect(f.workspace.dirty).toEqual(["src/pending.ts"]);
+  expect(engine.board.getSession(f.session)).toEqual(before);
+});
+
+async function pendingWriteRestore() {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const row = board.getSession(f.session);
+  if (!row) throw new Error("Missing write fixture.");
+  const meta = {
+    ...boardMeta(f),
+    actor: { kind: "worker" as const, id: row.workerId },
+    trust: "relay" as const,
+    projectId: f.projectId,
+  };
+  board.setSessionState(f.session, "active", meta);
+  log.append({
+    ...meta,
+    type: "session.started",
+    payload: { sessionId: f.session, issueId: f.issueId },
+  });
+  board.beginFinish(f.session, "error", [], true);
+  board.updateFinish(f.session, {
+    plan: { headSha: null, filesChanged: [], resetHead: BASE, unpushedSha: null, consume: false },
+  });
+  f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+  return f;
+}
+
+it("does not restore a held write when the budget stops while recovery waits for its seed", async () => {
+  const f = await pendingWriteRestore();
+  const { board } = f.engine;
+  const seedStarted = deferred<void>();
+  const seedReady = deferred<void>();
+  const seed = f.git.seed.bind(f.git);
+  vi.spyOn(f.git, "seed").mockImplementation(async (...input) => {
+    seedStarted.resolve();
+    await seedReady.promise;
+    return seed(...input);
+  });
+  const recovery = f.finalizer.recover();
+  try {
+    await seedStarted.promise;
+    stopProjectBudget(f.engine, f.projectId);
+  } finally {
+    seedReady.resolve();
+    await recovery;
+  }
+  expect(f.workspace.restores).toEqual([]);
+  expect(f.workspace.head).toBe(CLEAN);
+  expect(f.workspace.operations).not.toContain("purge");
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+});
+
+it.each(["restore", "initial quiescence", "final quiescence"] as const)(
+  "does not continue recovered finalization when the project stops during %s",
+  async (boundary) => {
+    const f = await pendingWriteRestore();
+    const { board, log } = f.engine;
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const finalize = vi.spyOn(board, "finalizeSession");
+    const pause = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    if (boundary === "restore") {
+      const restore = f.workspace.restore.bind(f.workspace);
+      vi.spyOn(f.workspace, "restore").mockImplementationOnce(async (input) => {
+        await restore(input);
+        await pause();
+      });
+    } else {
+      const stop = f.workspace.stopAll.bind(f.workspace);
+      const stopCall = boundary === "initial quiescence" ? 1 : 2;
+      let calls = 0;
+      vi.spyOn(f.workspace, "stopAll").mockImplementation(async () => {
+        const result = await stop();
+        if (++calls === stopCall) await pause();
+        return result;
+      });
+    }
+    const recovering = f.finalizer.recover();
+    await entered.promise;
+    const operations = [...f.workspace.operations];
+    try {
+      stopProjectBudget(f.engine, f.projectId);
+      f.finalizer.requestBudgetStop(f.projectId);
+    } finally {
+      release.resolve();
+      await recovering;
+    }
+    expect(finalize).not.toHaveBeenCalled();
+    expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+    expect(
+      log.list({
+        sessionId: f.session,
+        types: ["session.finalized", WORKER_COMPLETED, WORKER_FAILED],
+      }),
+    ).toHaveLength(0);
+    expect(f.workspace.operations).toEqual(operations);
+  },
+);
+
+it("does not release recovered finalization when the durable stop signal was missed", async () => {
+  const f = await pendingWriteRestore();
+  const { board, log } = f.engine;
+  const finalize = vi.spyOn(board, "finalizeSession");
+  const purge = f.git.purge.bind(f.git);
+  vi.spyOn(f.git, "purge").mockImplementationOnce(async () => {
+    await purge();
+    stopProjectBudget(f.engine, f.projectId);
+  });
+  await f.finalizer.recover();
+  expect(finalize).not.toHaveBeenCalled();
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+  expect(
+    log.list({
+      sessionId: f.session,
+      types: ["session.finalized", WORKER_COMPLETED, WORKER_FAILED],
+    }),
+  ).toHaveLength(0);
+});
+
+it("does not record a recovered terminal state when a stop arrives after release", async () => {
+  const f = await pendingWriteRestore();
+  const { board, log } = f.engine;
+  const terminal = vi.spyOn(board, "setSessionState");
+  vi.spyOn(f.finalizer, "cleanupReleasedSession").mockImplementationOnce(async () => {
+    stopProjectBudget(f.engine, f.projectId);
+  });
+  await f.finalizer.recover();
+  expect(board.getSession(f.session)?.finalizedAt).not.toBeNull();
+  expect(board.getSession(f.session)?.state).toBe("active");
+  expect(terminal).not.toHaveBeenCalled();
+  expect(log.list({ types: [WORKER_COMPLETED, WORKER_FAILED] })).toHaveLength(0);
+});

@@ -1,7 +1,7 @@
 import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import type { Board, ChangeMeta, SessionRow } from "../board.js";
 import type { EventLog } from "../events/log.js";
-import { BUDGET_SEND_HELD, isBudgetHeld } from "./budget-hold.js";
+import { BUDGET_SEND_HELD, isBudgetHeld, isRuntimeBudgetHeld } from "./budget-hold.js";
 
 type SessionMeta = ChangeMeta & { projectId: string };
 
@@ -323,6 +323,11 @@ export function recoverLostReadRuntimes(
         workspaceNeverEntered,
         failedForegroundCleanup,
       } = item;
+      const heldOpen = (row = board.getSession(sessionId)) =>
+        row !== undefined &&
+        OPEN_SESSION_STATES.some((state) => state === row.state) &&
+        isRuntimeBudgetHeld(log, meta.projectId, sessionId, issueId);
+      if (heldOpen()) continue;
       const availableStop = stop;
       if (!workspaceNeverEntered && !confirmed.has(sessionId) && availableStop === undefined) {
         try {
@@ -348,19 +353,22 @@ export function recoverLostReadRuntimes(
             timer = setTimeout(abort, STOP_TIMEOUT_MS);
             timer.unref();
           });
-          await Promise.race([
-            Promise.resolve().then(() => {
+          const stopped = await Promise.race([
+            Promise.resolve().then(async () => {
               attempt.signal.throwIfAborted();
-              return availableStop(sessionId, issueId, attempt.signal);
+              if (heldOpen()) return false;
+              await availableStop(sessionId, issueId, attempt.signal);
+              return true;
             }),
             timed,
           ]);
+          if (!stopped) continue;
         }
         if (lifetime.signal.aborted) return;
         if (attempt.signal.aborted) throw new Error("Read stop timed out.");
         awaitingStop = false;
         if (!workspaceNeverEntered) confirmed.add(sessionId);
-        log.transaction(() => {
+        const held = log.transaction(() => {
           const row = board.getSession(sessionId);
           if (!row || row.writes || row.branch !== null) return;
           const open = OPEN_SESSION_STATES.some((state) => state === row.state);
@@ -370,6 +378,7 @@ export function recoverLostReadRuntimes(
           )
             return;
           if (!isReadStopPending(log, meta.projectId, sessionId)) return;
+          if (heldOpen(row)) return true;
           if (open) board.setSessionState(row.id, row.id === cancelId ? "canceled" : "error", meta);
           board.addActivity(
             {
@@ -393,6 +402,7 @@ export function recoverLostReadRuntimes(
             },
           });
         });
+        if (held) continue;
         pending.splice(pending.indexOf(item), 1);
         failures.delete(sessionId);
         confirmed.delete(sessionId);

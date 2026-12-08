@@ -41,6 +41,7 @@ import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
 import type { SessionFinalizer } from "../src/workers/loop.js";
+import { attachProjectBudgetMonitoring } from "../src/workers/project-budget.js";
 import { inputSummary } from "../src/workers/records.js";
 import type { WorkerToolName } from "../src/workers/tools.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
@@ -5338,5 +5339,303 @@ it.each(["retry", "shutdown"] as const)(
     expect(f.state()).toBe("active");
     expect(f.workspace.order).toEqual([]);
     expect(model.doGenerateCalls).toHaveLength(1);
+  },
+);
+
+// COW-264 3B1: real budget commit with mocked Runner and model transports.
+it.each([
+  "soft",
+  "soft-tool",
+  "soft-active-tool",
+  "write-soft",
+  "write-hard",
+  "hard",
+  "grace expiry",
+  "hold-write-failed",
+] as const)("fences Worker runtime at a committed project stop (%s)", async (kind) => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const pending = gate();
+  const toolPending = gate();
+  const toolTurn = kind === "soft-tool" || kind === "soft-active-tool";
+  const answer = scriptedModel([
+    toolTurn ? { calls: [{ name: "read_file", input: { path: "src/a.ts" } }] } : { text: DONE },
+  ]).model;
+  const model = new MockLanguageModelV4({
+    doGenerate: async (options) => {
+      await pending.waiting;
+      return answer.doGenerate(options);
+    },
+  });
+  const writes = kind === "write-soft" || kind === "write-hard";
+  const startsSoft =
+    kind === "soft" || kind === "write-soft" || toolTurn || kind === "grace expiry";
+  const f = fixture(model, { role: writes ? "worker" : "explore", spec: { tools: ["read_file"] } });
+  if (kind === "soft-active-tool")
+    f.workspace.run = () => toolPending.waiting.then(() => ({ ok: true }));
+  const { board, log, database } = f.engine;
+  const db = database.sqlite;
+  const rows = () =>
+    db
+      .prepare(
+        "SELECT state, generation FROM project_budget_session_hold WHERE project_id=? AND session_id=?",
+      )
+      .all(f.project.id, f.row.id);
+  const settings = {
+    ...f.project.settings,
+    budget: {
+      mode: startsSoft ? "soft" : "hard",
+      allowance: 10,
+      unit: "usd",
+      maxPercent: 95,
+      graceMinutes: 1,
+      resetCron: "0 0 * * *",
+    },
+  };
+  db.prepare("UPDATE project SET settings=? WHERE id=?").run(
+    JSON.stringify(settings),
+    f.project.id,
+  );
+  const detach = attachProjectBudgetMonitoring(board, database, log, f.clock, (id, hard) =>
+    f.workers.requestBudgetStop(id, hard),
+  );
+  const aborted = vi.fn(() => rows());
+  if (kind === "hold-write-failed") {
+    db.exec(`CREATE TEMP TRIGGER deny_hold BEFORE INSERT ON project_budget_session_hold
+        BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`);
+  }
+  try {
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    f.workspace.prepareSignals[0]?.addEventListener("abort", aborted);
+    if (kind === "soft-active-tool") {
+      pending.open();
+      await vi.waitFor(() => expect(f.workspace.calls).toHaveLength(1));
+    }
+    log.appendModelTurn({
+      projectId: f.project.id,
+      threadId: null,
+      actor: { kind: "coordinator", id: f.engine.system.id },
+      trust: "relay",
+      payload: { costUsd: startsSoft ? 9.5 : 10, inputTokens: 1, outputTokens: 1 },
+    });
+    if (startsSoft) expect(aborted).not.toHaveBeenCalled();
+    if (writes) expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
+    if (kind === "grace expiry") {
+      expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
+      f.clock.advance(65_000);
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(
+        db
+          .prepare("SELECT reason FROM project_budget_stop_phase WHERE project_id=?")
+          .get(f.project.id),
+      ).toEqual({ reason: "grace_expired" });
+    }
+    if (!startsSoft || kind === "grace expiry")
+      expect(aborted.mock.results[0]?.value).toEqual(
+        kind === "hold-write-failed" ? [] : [{ state: "requested", generation: 1 }],
+      );
+    pending.open();
+    toolPending.open();
+    await vi.waitFor(() => expect(f.matching("session.budget_send_held")).toHaveLength(1));
+    if (kind !== "soft-tool")
+      expect(rows()).toEqual(
+        kind === "hold-write-failed"
+          ? []
+          : [{ state: kind === "soft" ? "preserved" : "requested", generation: 1 }],
+      );
+    expect(f.workspace.calls).toHaveLength(kind === "soft-active-tool" ? 1 : 0);
+    expect(f.rowNow()?.finalizedAt).toBeNull();
+    expect(f.workspace.order).toEqual([]);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+    expect(f.matching(WORKER_FAILED)).toEqual([]);
+  } finally {
+    pending.open();
+    toolPending.open();
+    detach();
+    await f.workers.shutdown();
+  }
+});
+
+it("keeps a live read checkout fenced after reboot without a hold row or marker", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
+  const databasePath = join(dir, "ledger.sqlite");
+  const pending = gate();
+  const model = deferredModel(pending.waiting);
+  const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+  try {
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    // Simulate the crash window right after the first stop committed.
+    stopProjectBudget(f.engine, f.project.id);
+    expect(f.matching("session.budget_send_held")).toEqual([]);
+    expect(
+      f.engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
+    ).toEqual([]);
+    await f.engine.close();
+
+    const stopRecoveredRead = vi.fn(async () => {
+      throw new Error("must not enter cleanup");
+    });
+    const gateway = new FakeWorkers();
+    const reopened = new Engine({
+      databasePath,
+      workers: gateway,
+      repo: unconnectedRepo,
+      recoverEphemeralReadRuntime: true,
+      stopRecoveredRead,
+      clock: f.clock,
+      models: { quiet: { model: scriptedModel([]).model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    });
+    try {
+      await reopened.recoverBoardDispatches();
+      expect(stopRecoveredRead).not.toHaveBeenCalled();
+      expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
+      expect(
+        reopened.log.list({
+          sessionId: f.row.id,
+          types: [
+            "session.read_stop_pending",
+            "session.read_runtime_interrupted",
+            "session.canceled",
+          ],
+        }),
+      ).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    pending.open();
+    await f.engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(["hold-row", "workspace-proof"] as const)(
+  "refuses worker_cancel after reboot with a budget-held read (%s)",
+  async (evidence) => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-cancel-"));
+    const databasePath = join(dir, "ledger.sqlite");
+    const pending = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+    try {
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      stopProjectBudget(f.engine, f.project.id);
+      if (evidence === "hold-row") {
+        const { sqlite } = f.engine.database;
+        sqlite
+          .prepare(
+            "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+          )
+          .run(f.project.id, f.clock.iso());
+        sqlite
+          .prepare("INSERT INTO project_budget_session_hold VALUES (?, ?, 1, 'requested')")
+          .run(f.project.id, f.row.id);
+      }
+      await f.engine.close();
+
+      const stopRecoveredRead = vi.fn(async () => {});
+      const reopened = new Engine({
+        databasePath,
+        repo: unconnectedRepo,
+        recoverEphemeralReadRuntime: true,
+        stopRecoveredRead,
+        readOnlyWorkers: {
+          workspace: () => new FakeWorkspace(),
+          requireStart: () => {},
+        },
+        clock: f.clock,
+        models: { quiet: { model: scriptedModel([]).model } },
+        defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      });
+      try {
+        await reopened.recoverBoardDispatches();
+        const before = reopened.board.getSession(f.row.id);
+        expect(before).toMatchObject({ finalizedAt: null });
+        const result = await reopened.tools.run(
+          {
+            agent: { kind: "orchestrator", id: f.orchestrator.id },
+            layer: "orchestrator",
+            projectId: f.project.id,
+            threadId: f.issue.threadId,
+            triggerEventId:
+              reopened.log.list({ types: ["session.started"], sessionId: f.row.id })[0]?.line.id ??
+              reopened.ids.next("evt"),
+          },
+          "worker_cancel",
+          { sessionId: f.row.id, reason: "Fixture cancellation." },
+          "budget_held_cancel",
+        );
+        expect(result).toMatchObject({
+          ok: false,
+          error: { code: "conflict", message: "budget_stop_requested" },
+        });
+        expect(stopRecoveredRead).not.toHaveBeenCalled();
+        expect(reopened.board.getSession(f.row.id)).toEqual(before);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      pending.open();
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(["in-flight stop", "queued retry", "before dispatch"] as const)(
+  "keeps an open read when the project stops during recovery (%s)",
+  async (mode) => {
+    const pending = gate();
+    const entered = gate();
+    const complete = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true });
+    const stop = vi.fn(async () => {
+      entered.open();
+      if (mode === "queued retry" && stop.mock.calls.length === 1)
+        throw new Error("Fixture stop not acknowledged.");
+      if (mode === "in-flight stop") await complete.waiting;
+    });
+    let recovery: ReturnType<typeof recoverLostReadRuntimes> | undefined;
+    try {
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { board, log, system } = f.engine;
+      board.setSessionState(f.row.id, "active", {
+        projectId: f.project.id,
+        threadId: f.issue.threadId,
+        actor: { kind: "worker", id: f.row.workerId },
+        trust: "relay",
+      });
+      const before = board.getSession(f.row.id);
+      expect(before?.state).toBe("active");
+      recovery = recoverLostReadRuntimes(board, log, system.id, stop);
+      if (mode !== "before dispatch") await entered.waiting;
+      if (mode === "queued retry") await recovery.firstPass;
+      stopProjectBudget(f.engine, f.project.id);
+      expect(
+        f.engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
+      ).toEqual([]);
+      complete.open();
+      await recovery.firstPass;
+      await vi.advanceTimersByTimeAsync(700);
+      expect(stop).toHaveBeenCalledTimes(mode === "before dispatch" ? 0 : 1);
+      expect(board.getSession(f.row.id)).toEqual(before);
+      expect(f.matching("session.read_stop_pending")).toHaveLength(1);
+      expect(f.matching("session.read_runtime_lost")).toEqual([]);
+      expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+      expect(f.matching(WORKER_FAILED)).toEqual([]);
+    } finally {
+      recovery?.close();
+      complete.open();
+      pending.open();
+      vi.useRealTimers();
+      await f.engine.close();
+    }
   },
 );
