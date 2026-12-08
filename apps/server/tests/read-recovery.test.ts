@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoleSpec } from "@cow-harness/protocol";
+import { wrapLanguageModel } from "ai";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
@@ -11,7 +12,10 @@ import { MIGRATIONS, migrate } from "../src/db/migrations.js";
 import { ReadOwnership } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { Engine } from "../src/engine.js";
-import { readJournalSettingsFingerprint } from "../src/models/send-journal.js";
+import {
+  readJournalSettingsFingerprint,
+  readWorkerSendJournal,
+} from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
 import { isBudgetHeld } from "../src/workers/budget-hold.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
@@ -768,6 +772,7 @@ function replaySeed(
   kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
   unsentDisposition = "not_sent_deadline_or_abort",
   reentry = false,
+  options?: { tool?: string; limits?: { steps: number; millis: number } },
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -788,14 +793,23 @@ function replaySeed(
   const settingsFingerprint = readJournalSettingsFingerprint(hash, {
     "user-agent": `ai/${version}`,
   });
-  const input = { ...j.input, provider: model.provider, model: model.modelId };
+  const input = {
+    ...j.input,
+    provider: model.provider,
+    model: model.modelId,
+    ...(options?.tool === undefined
+      ? {}
+      : {
+          tools: [{ type: "function", name: options.tool, inputSchema: { type: "object" } }],
+        }),
+  };
   j.store.startJournalAttempt(
     j.key,
     { roleId: "explore", settingsFingerprint },
     input,
     1,
     f.clock.iso(),
-    reentry ? { steps: 4, millis: 30_000 } : undefined,
+    reentry ? (options?.limits ?? { steps: 4, millis: 30_000 }) : undefined,
   );
   if (kind !== "unsettled")
     j.store.finishAttempt(
@@ -1547,15 +1561,78 @@ it("locks out another writer between the last budget check and the reservation",
   }
 });
 
-async function reentryFixture(dir: string, failure?: string) {
+async function reentryFixture(
+  dir: string,
+  failure?: string,
+  options?: {
+    receipt?:
+      | "confirmed"
+      | "missing"
+      | "started"
+      | "unknown"
+      | "other_attempt"
+      | "other_confirmed"
+      | "write";
+    steps?: number;
+    millis?: number;
+  },
+) {
   const databasePath = join(dir, "board.sqlite");
   const f = fixture({ replay: true, budget: roleBudget, databasePath });
   const j = replaySeed(
     f,
-    failure === "role_budget" ? "unknown" : "unsent",
+    options?.receipt ? "unsettled" : failure === "role_budget" ? "unknown" : "unsent",
     "not_sent_deadline_or_abort",
     failure !== "evidence",
+    options && {
+      ...(options.receipt === "write" ? { tool: "write_file" } : {}),
+      limits: { steps: options.steps ?? 4, millis: options.millis ?? 30_000 },
+    },
   );
+  if (options?.receipt) {
+    const toolName = options.receipt === "write" ? "write_file" : "read_file";
+    const input = { path: "fixture.txt" };
+    const key = { ...j.key, roleId: j.binding.roleId, attempt: 1, slot: 0 };
+    const hash = j.store.toolInputDigest(toolName, input);
+    j.store.finishAttempt(j.key, 1, "completed", null, f.clock.iso(), {
+      content: [{ type: "tool-call", slot: 0, toolName, input, toolCallId: "provider-call" }],
+    });
+    const { row } = j.session;
+    f.engine.log.appendModelTurn(
+      {
+        projectId: f.projectId,
+        threadId: null,
+        trust: "relay",
+        actor: { kind: "worker", id: row.workerId },
+        payload: {
+          role: row.roleId,
+          refs: { sessionId: row.id, issueId: row.issueId },
+          inputTokens: 2,
+          outputTokens: 1,
+        },
+      },
+      undefined,
+      false,
+      { ...j.key, attempt: 1 },
+    );
+    if (
+      options.receipt === "started" ||
+      options.receipt === "unknown" ||
+      options.receipt === "confirmed"
+    )
+      expect(j.store.startToolReceipt(key, hash)).toBe(true);
+    if (options.receipt === "unknown") expect(j.store.finishToolReceipt(key, hash)).toBe(true);
+    if (options.receipt === "other_attempt" || options.receipt === "other_confirmed") {
+      const prior = { ...key, attempt: 2 };
+      expect(j.store.startToolReceipt(prior, hash)).toBe(true);
+      if (options.receipt === "other_confirmed")
+        expect(
+          j.store.finishToolReceipt(prior, hash, { result: { text: "different attempt" } }),
+        ).toBe(true);
+    }
+    if (options.receipt === "confirmed")
+      expect(j.store.finishToolReceipt(key, hash, { result: { text: "saved-read" } })).toBe(true);
+  }
   const restart = async () => {
     const stop = vi.fn(async () => {});
     const engine = new Engine({
@@ -1824,4 +1901,147 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     expect(x.ownerRow()).toEqual({ generation: 2, phase: "awaiting_approval" });
     expect(x.f.workers.started).toEqual([]);
   });
+});
+
+describe("COW-263 B2-3a1 read-only preparation", () => {
+  const dirs: string[] = [];
+  const makeDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-b23a1-"));
+    dirs.push(dir);
+    return dir;
+  };
+  afterEach(async () => {
+    for (const engine of engines) await engine.close();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["missing", { state: "ready", calls: [{ receiptState: "missing", resultRef: null }] }],
+    [
+      "confirmed",
+      { state: "ready", calls: [{ receiptState: "candidate", resultRef: { slot: 0 } }] },
+    ],
+    ["started", { state: "held", reason: "tool_outcome_unconfirmed" }],
+    ["unknown", { state: "held", reason: "tool_outcome_unconfirmed" }],
+    ["other_attempt", { state: "held", reason: "tool_outcome_unconfirmed" }],
+    ["other_confirmed", { state: "held", reason: "tool_outcome_unconfirmed" }],
+    ["write", { state: "held", reason: "tool_scope_changed" }],
+  ] as const)(
+    "distinguishes %s without changing B2-1 or starting a Worker",
+    async (receipt, decision) => {
+      const x = await reentryFixture(makeDir(), undefined, { receipt });
+      x.approve();
+      const request = { ...x.key, approval: x.approval };
+      expect(x.e.inspectReadReentry(request, 3)).toEqual({
+        state: "held",
+        reason: "reservation_unverified",
+      });
+      expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+      const store = new ResumeStore(x.db, exactCredentialMask(""));
+      const before = x.db.prepare("SELECT * FROM read_worker_receipt").all();
+      expect(store.readReentryEvidence({ ...x.j.key, attempt: 1 })).toMatchObject({
+        kind: "found",
+        calls: [{ toolName: receipt === "write" ? "write_file" : "read_file" }],
+      });
+      expect(x.e.inspectReadReentry(request, 3)).toMatchObject(decision);
+      const proof = store.readReentryEvidence({ ...x.j.key, attempt: 1 });
+      if (proof.kind !== "found") throw new Error("Missing legacy evidence");
+      expect(proof.calls?.[0]).not.toHaveProperty("receiptState");
+      expect(x.db.prepare("SELECT * FROM read_worker_receipt").all()).toEqual(before);
+      expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+      expect(x.f.model.doGenerateCalls).toHaveLength(0);
+      expect(x.f.workers.started).toEqual([]);
+    },
+  );
+
+  it.each([
+    [4, 120_000, { state: "ready", limits: { steps: 2, millis: 60_000 } }],
+    [0, 120_000, { state: "held", reason: "limits_exhausted" }],
+    [4, 0, { state: "held", reason: "limits_exhausted" }],
+  ] as const)("uses the proven smaller limits (%s steps, %s ms)", async (steps, millis, result) => {
+    const x = await reentryFixture(makeDir(), undefined, { steps, millis });
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+    x.db
+      .prepare(`UPDATE actor SET worker_spec=json_set(worker_spec, '$.limits.maxSteps', 2,
+      '$.limits.maxRunMinutes', 1) WHERE id=?`)
+      .run(x.j.session.row.workerId);
+    expect(x.e.inspectReadReentry(request, 3)).toMatchObject(result);
+    x.noRun();
+  });
+
+  it("rechecks budget and rejects a stale, wrong-generation or restarted reservation", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+    expect(x.e.inspectReadReentry(request, 4)).toEqual({
+      state: "held",
+      reason: "reservation_unverified",
+    });
+    const dispatch = vi.spyOn(x.e, "workerDispatchState", "get").mockReturnValue("paused");
+    expect(x.e.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "dispatch_stopped",
+    });
+    dispatch.mockRestore();
+    const evidence = vi
+      .spyOn(x.e.connector, "prepareReadReplay")
+      .mockReturnValue({ kind: "missing" });
+    expect(x.e.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "reentry_evidence_unverified",
+    });
+    evidence.mockRestore();
+    stopProjectBudget(x.e, x.key.projectId);
+    expect(x.e.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "budget_stop_requested",
+    });
+    await x.e.close();
+    const next = await x.restart();
+    expect(next.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "reservation_unverified",
+    });
+    expect(x.f.workers.started).toEqual([]);
+    expect(x.f.model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "journals against the bound live generation (changed = %s)",
+    async (changed) => {
+      const f = fixture();
+      const j = journal(f);
+      const setGeneration = (generation: number) =>
+        f.db
+          .prepare("UPDATE read_worker_owner SET generation=? WHERE session_id=?")
+          .run(generation, j.key.sessionId);
+      setGeneration(3);
+      const journalHook = readWorkerSendJournal(
+        f.db,
+        f.clock,
+        j.key.sessionId,
+        j.binding.roleId,
+        undefined,
+        () => {
+          throw new Error("pre-adapter stop");
+        },
+        undefined,
+        () => {},
+        route,
+        () => ({ steps: 2, millis: 5_000 }),
+      );
+      if (changed) setGeneration(4);
+      const wrapped = wrapLanguageModel({ model: f.model, middleware: journalHook.middleware });
+      await expect(
+        wrapped.doGenerate({ prompt: [{ role: "system", content: "fixture" }] }),
+      ).rejects.toThrow();
+      expect(f.db.prepare("SELECT generation FROM resume_model_attempt").all()).toEqual(
+        changed ? [] : [{ generation: 3 }],
+      );
+      expect(f.model.doGenerateCalls).toHaveLength(0);
+    },
+  );
 });

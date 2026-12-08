@@ -178,7 +178,15 @@ export function readWorkerSendJournal(
     .get(sessionId, role) as { sessionId: string; projectId: string } | undefined;
   if (!row) throw refused();
   const store = new ResumeStore(sqlite, mask);
-  const scope = { ...row, generation: 1 };
+  const owner =
+    assertOwner === undefined
+      ? undefined
+      : (sqlite
+          .prepare(`SELECT generation FROM read_worker_owner
+      WHERE project_id = ? AND session_id = ? AND role_id = ? AND phase = 'running'`)
+          .get(row.projectId, row.sessionId, role) as { generation: number } | undefined);
+  if (assertOwner !== undefined && !owner) throw refused();
+  const scope = { ...row, generation: owner?.generation ?? 1 };
   const newStep = () => ({
     key: { ...scope, requestKey: randomUUID() },
     attempts: 0,
@@ -214,6 +222,7 @@ export function readWorkerSendJournal(
             ? undefined
             : {
                 roleId: role,
+                expectedGeneration: scope.generation,
                 settingsFingerprint: readJournalSettingsFingerprint(settingsFingerprint, headers),
               };
         store.startJournalAttempt(
