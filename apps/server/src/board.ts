@@ -2295,15 +2295,13 @@ export class Board extends BoardData {
       this.setThreadStatus(threadId, "working");
   }
 
-  countWorkerSlots(projectId: string, workerId: string, reservationId?: string): number {
-    const scope = and(
-      sql`EXISTS (SELECT 1 FROM issue i WHERE i.id = agent_session.issue_id AND i.project_id = ${projectId})`,
-      // A pending reservation cannot occupy capacity against itself. Other queued
-      // reservations are demand, not running work, while testing an existing reservation.
+  countWorkerSlots(workerId: string, reservationId?: string): number {
+    // The limit belongs to the Worker globally. Pending starts are demand, not
+    // running work, while testing an existing reservation.
+    const scope =
       reservationId === undefined
         ? undefined
-        : and(ne(t.agentSession.id, reservationId), sql`NOT (${this.#queuedWorkerStart()})`),
-    );
+        : and(ne(t.agentSession.id, reservationId), sql`NOT (${this.#queuedWorkerStart()})`);
     try {
       return this.#countSessions(
         workerId,
@@ -2317,7 +2315,8 @@ export class Board extends BoardData {
             SELECT 1 FROM project_budget_session_hold h JOIN read_worker_owner o
               ON o.project_id = h.project_id AND o.session_id = h.session_id
               AND o.generation = h.generation
-            WHERE h.project_id = ${projectId} AND h.session_id = agent_session.id
+            JOIN issue i ON i.id = agent_session.issue_id
+            WHERE h.project_id = i.project_id AND h.session_id = agent_session.id
               AND o.role_id = agent_session.role_id AND o.phase IN ('running', 'finished')
               AND h.state = 'preserved'
           )

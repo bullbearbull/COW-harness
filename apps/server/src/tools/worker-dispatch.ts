@@ -258,7 +258,7 @@ export function prepareWorkerCall(
     deps.assignments.roleChoices(row.id, spec),
     owners,
     {
-      openSessions: board.countWorkerSlots(row.id, worker.id),
+      openSessions: board.countWorkerSlots(worker.id),
       maxConcurrent: spec.limits.maxConcurrent,
     },
   );

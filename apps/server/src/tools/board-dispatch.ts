@@ -307,7 +307,7 @@ function unavailable(
   if (mode === "original") return undefined;
   const spec = roleSpec(worker);
   if (spec === undefined) return "missing_worker";
-  const occupying = board.countWorkerSlots(issue.projectId, worker.id, session.id);
+  const occupying = board.countWorkerSlots(worker.id, session.id);
   if (occupying >= spec.limits.maxConcurrent) return row.recipe.waits ? "wait" : "capacity";
   const request = row.recipe.request;
   if (row.recipe.waits) {

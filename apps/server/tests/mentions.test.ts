@@ -2584,31 +2584,19 @@ it("holds a stopped project's reserved start across startup while another projec
   try {
     const { first, pending } = await twoSearchIssues(s);
     const other = engine.createProject({ ownerId: s.ownerId, key: "NEXT", name: "Other project" });
-    const otherPath = `/projects/${other.id}/issues`;
-    // Capacity is project-local, so reserve against another active read here.
-    const otherFirst = await json(
-      s.request(otherPath, "POST", { title: "Other active", description: "@search active" }),
-      201,
-    );
-    expect(otherFirst.mentionDispatches).toMatchObject([{ status: "started" }]);
     const otherPost = await json(
-      s.request(otherPath, "POST", {
+      s.request(`/projects/${other.id}/issues`, "POST", {
         title: "Other",
         description: "@search other",
       }),
       201,
     );
-    expect(otherPost.mentionDispatches).toMatchObject([{ status: "pending" }]);
     stopProjectBudget(engine, s.projectId);
     const gateway = new FakeWorkers();
     engine = reopen(s, db, gateway);
     engine.board.setSessionState(first.mentionDispatches[0].sessionId, "complete", {
       ...s.meta,
       projectId: s.projectId,
-    });
-    engine.board.setSessionState(otherFirst.mentionDispatches[0].sessionId, "complete", {
-      ...s.meta,
-      projectId: other.id,
     });
     await engine.recoverBoardDispatches();
     await engine.idle();
@@ -2890,29 +2878,110 @@ it.each(["requested read", "requested write", "stale read", "lookup failure", "n
     const reserved = read
       ? s.board.boardDispatchesToRecover().find(({ sessionId }) => sessionId !== id)?.sessionId
       : undefined;
-    expect(s.board.countWorkerSlots(s.projectId, workerId, reserved)).toBe(1);
+    expect(s.board.countWorkerSlots(workerId, reserved)).toBe(1);
   },
 );
 
-it("does not mix dispatch capacity for the same Worker across projects", async () => {
-  const s = fixture();
-  const { first } = await twoSearchIssues(s);
+function slotProject(s: ReturnType<typeof fixture>) {
   const other = s.engine.createProject({
     ownerId: s.ownerId,
     key: "SECOND",
-    name: "Independent scope",
+    name: "Other Worker project",
     settings: { repo: "acme/other" },
   });
-  const scoped = { ...s, projectId: other.id };
-  const { call, thread } = await openThread(scoped);
-  const target = s.issue({ projectId: other.id, title: "Independent read", threadId: thread.id });
-  expect(
-    await ok(scoped, call, "worker_call", {
-      issueId: target.id,
-      role: "search",
-      directive: "Read this project's report.",
-      reason: "Review",
-    }),
-  ).not.toMatchObject({ queued: true });
+  return { ...s, projectId: other.id, issues: `/projects/${other.id}/issues` };
+}
+
+async function freshReadCall(s: ReturnType<typeof fixture>) {
+  const { call, thread } = await openThread(s);
+  const target = s.issue({
+    projectId: s.projectId,
+    title: "Read target",
+    threadId: thread.id,
+  });
+  const result = await ok(s, call, "worker_call", {
+    issueId: target.id,
+    role: "search",
+    directive: "Read this project's report.",
+    reason: "Review",
+  });
+  return { target, result };
+}
+
+it("queues a fresh Worker call when another project occupies all global slots", async () => {
+  const s = fixture();
+  const { first } = await twoSearchIssues(s);
+  const { result } = await freshReadCall(slotProject(s));
+  expect(result).toMatchObject({ queued: true });
+  expect(s.workers.started.map(({ issueId }) => issueId)).toEqual([first.issue.id]);
+});
+
+it("keeps a reserved Worker call pending when another project occupies all global slots", async () => {
+  const s = fixture();
+  const { first } = await twoSearchIssues(s);
+  const other = slotProject(s);
+  const post = await json(
+    s.request(other.issues, "POST", { title: "Other waiting", description: "@search wait" }),
+    201,
+  );
+  expect(post.mentionDispatches).toMatchObject([{ status: "pending" }]);
+  await recoverReservedBoardDispatches(s.engine.boardCalls);
+  expect(s.board.listBoardDispatches(post.issue.id)).toMatchObject([{ phase: "reserved" }]);
+  expect(s.board.getSession(post.mentionDispatches[0].sessionId)?.state).toBe("pending");
+  expect(s.workers.started.map(({ issueId }) => issueId)).toEqual([first.issue.id]);
+});
+
+it("lets another project use the global slot returned by a confirmed preserved read", async () => {
+  const s = fixture();
+  const other = slotProject(s);
+  s.engine.addWorker(
+    testRole("search", { limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 } }),
+  );
+  const first = await json(
+    s.request(other.issues, "POST", { title: "Other read", description: "@search read" }),
+    201,
+  );
+  expect(first.mentionDispatches).toMatchObject([{ status: "started" }]);
+  const id = first.mentionDispatches[0].sessionId;
+  seedSlotHold(other, id, "preserved", true);
+  const before = readSlotFence(s, id);
+  const { result, target } = await freshReadCall(s);
+  expect(result).not.toMatchObject({ queued: true });
   expect(s.workers.started.map(({ issueId }) => issueId)).toEqual([first.issue.id, target.id]);
+  expect(readSlotFence(s, id)).toEqual(before);
+});
+
+it("keeps a Worker slot occupied when preservation evidence belongs to the wrong project", async () => {
+  const s = fixture();
+  const other = slotProject(s);
+  s.engine.addWorker(
+    testRole("search", { limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 1 } }),
+  );
+  const first = await json(
+    s.request(other.issues, "POST", { title: "Other read", description: "@search read" }),
+    201,
+  );
+  expect(first.mentionDispatches).toMatchObject([{ status: "started" }]);
+  const id = first.mentionDispatches[0].sessionId;
+  seedSlotHold(other, id, "preserved", true);
+  // Shadow the evidence in this fixture only, so production INSERT/UPDATE
+  // constraints stay intact while the capacity query sees inconsistent rows.
+  const { sqlite } = s.engine.database;
+  sqlite.exec(`
+    CREATE TEMP TABLE project_budget_session_hold AS SELECT * FROM main.project_budget_session_hold;
+    CREATE TEMP TABLE read_worker_owner AS SELECT * FROM main.read_worker_owner;
+  `);
+  sqlite
+    .prepare("UPDATE temp.project_budget_session_hold SET project_id=? WHERE session_id=?")
+    .run(s.projectId, id);
+  sqlite
+    .prepare("UPDATE temp.read_worker_owner SET project_id=? WHERE session_id=?")
+    .run(s.projectId, id);
+  const before = readSlotFence(s, id);
+  expect(before.hold).toMatchObject({ project_id: s.projectId, state: "preserved" });
+  expect(before.owner).toMatchObject({ project_id: s.projectId });
+  const { result } = await freshReadCall(s);
+  expect(result).toMatchObject({ queued: true });
+  expect(s.workers.started.map(({ issueId }) => issueId)).toEqual([first.issue.id]);
+  expect(readSlotFence(s, id)).toEqual(before);
 });
