@@ -122,7 +122,12 @@ const select = `SELECT t.session_id AS sessionId, t.role_id AS roleId, t.generat
       AND source.type = 'session.read_runtime_owned' AND source.actor_kind = 'worker'
       AND source.actor_id = s.worker_id AND source.trust = 'relay'
       AND json_extract(source.payload, '$.sessionId') = s.id
-      AND json_extract(source.payload, '$.issueId') = s.issue_id)
+      AND json_extract(source.payload, '$.issueId') = s.issue_id
+      AND NOT EXISTS (SELECT 1 FROM event newer WHERE newer.seq > source.seq
+        AND newer.project_id = source.project_id AND newer.type = 'session.read_runtime_owned'
+        AND newer.actor_kind = 'worker' AND newer.actor_id = s.worker_id AND newer.trust = 'relay'
+        AND json_extract(newer.payload, '$.sessionId') = s.id
+        AND json_extract(newer.payload, '$.issueId') = s.issue_id))
     FROM event e WHERE e.project_id = t.project_id
       AND json_extract(e.payload, '$.sessionId') = s.id
       AND json_extract(e.payload, '$.issueId') = s.issue_id

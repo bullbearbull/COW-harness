@@ -182,6 +182,7 @@ export class Engine {
   #dispatchRecovery: Promise<void> | undefined;
   #dispatchRecovered = false;
   #dispatchReservationsScanned = false;
+  readonly #dispatchReservationRechecks = new Set<string>();
   readonly #dispatchRecoveryAbort = new AbortController();
   readonly #finalizationFence = new AbortController();
   #dispatchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -303,16 +304,30 @@ export class Engine {
           this.system.id,
           options.stopRecoveredRead !== undefined,
         );
+      const fenceReadStop =
+        (stop: RecoveredReadStop): RecoveredReadStop =>
+        async (sessionId, issueId, signal) => {
+          const row = this.board.getSession(sessionId);
+          const issue = this.board.getIssue(issueId);
+          if (!row || !issue || row.issueId !== issueId || row.writes || row.branch !== null)
+            throw new Error("Read stop scope is unconfirmed.");
+          const key = { projectId: issue.projectId, roleId: row.roleId, sessionId };
+          const generation = readOwnership.generationForStop(key);
+          await stop(sessionId, issueId, signal);
+          signal.throwIfAborted();
+          if (generation !== readOwnership.generationForStop(key))
+            throw new Error("Read stop generation changed.");
+        };
+      let recoveredReadStop = options.stopRecoveredRead && fenceReadStop(options.stopRecoveredRead);
       const readRecovery = recoverLostReadRuntimes(
         this.board,
         this.log,
         this.system.id,
-        options.stopRecoveredRead,
+        recoveredReadStop,
       );
-      let recoveredReadStop = options.stopRecoveredRead;
       this.registerRecoveredReadStop = (stop) => {
-        recoveredReadStop = stop;
-        readRecovery.registerStop(stop);
+        recoveredReadStop = fenceReadStop(stop);
+        readRecovery.registerStop(recoveredReadStop);
       };
       startupCleanup.push(readRecovery.close);
       recoverInterruptedDispatches(this.board, this.log, this.system.id);
@@ -656,11 +671,19 @@ export class Engine {
     return this.#dispatchRecovered && this.#dispatchReservationsScanned ? "ready" : "recovering";
   }
 
-  async recoverBoardDispatches(): Promise<void> {
+  recoverBoardDispatches(): Promise<void> {
+    return this.#recoverBoardDispatches(false);
+  }
+
+  async #recoverBoardDispatches(retry: boolean): Promise<void> {
     if (this.#dispatchPaused || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
-    if (!this.#dispatchReservationsScanned || this.#dispatchRecovery !== undefined) {
-      clearTimeout(this.#dispatchRecoveryTimer);
-      this.#dispatchRecoveryTimer = undefined;
+    if (
+      !this.#dispatchReservationsScanned ||
+      (retry && this.#dispatchReservationRechecks.size > 0)
+    ) {
+      // Readiness notifications and explicit calls join the existing backoff,
+      // rather than starting an eager duplicate scan for the same reservation.
+      if (this.#dispatchRecoveryTimer !== undefined) return;
       this.#dispatchRecovery ??= (async () => {
         await this.#recovery;
         if (this.#dispatchClosed || this.#workers.isReady?.() === false) return;
@@ -669,7 +692,12 @@ export class Engine {
           if (!settled || this.#dispatchClosed || this.#workers.isReady?.() === false) return;
           this.#dispatchRecovered = true;
         }
-        this.#dispatchReservationsScanned = await recoverReservedBoardDispatches(this.boardCalls);
+        const scanned = await recoverReservedBoardDispatches(
+          this.boardCalls,
+          this.#dispatchReservationRechecks,
+          this.#dispatchReservationsScanned,
+        );
+        this.#dispatchReservationsScanned ||= scanned;
       })()
         .catch(() => {
           if (!this.#dispatchClosed)
@@ -677,21 +705,28 @@ export class Engine {
         })
         .finally(() => {
           this.#dispatchRecovery = undefined;
-          if (!this.#dispatchReservationsScanned) this.#scheduleDispatchRecovery();
+          if (!this.#dispatchReservationsScanned || this.#dispatchReservationRechecks.size > 0)
+            this.#scheduleDispatchRecovery();
         });
       await this.#dispatchRecovery;
     }
     if (!this.#dispatchRecovered) return;
+    if (this.#dispatchReservationRechecks.size > 0) this.#scheduleDispatchRecovery();
     this.#requestDrain();
     await this.#drain;
   }
 
   #scheduleDispatchRecovery(): void {
-    if (this.#dispatchClosed || this.#workers.isReady?.() === false || this.#dispatchRecoveryTimer)
+    if (
+      this.#dispatchClosed ||
+      this.#workers.isReady?.() === false ||
+      this.#dispatchRecovery !== undefined ||
+      this.#dispatchRecoveryTimer !== undefined
+    )
       return;
     this.#dispatchRecoveryTimer = setTimeout(() => {
       this.#dispatchRecoveryTimer = undefined;
-      void this.recoverBoardDispatches();
+      void this.#recoverBoardDispatches(true);
     }, this.#dispatchRecoveryBackoff);
     this.#dispatchRecoveryTimer.unref();
     this.#dispatchRecoveryBackoff = Math.min(

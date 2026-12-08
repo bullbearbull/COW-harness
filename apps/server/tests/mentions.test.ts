@@ -19,8 +19,10 @@ import {
   WorkerStartRejected,
 } from "../src/ports.js";
 import {
+  drainBoardDispatches,
   recoverInterruptedBoardDispatches,
   recoverReservedBoardDispatches,
+  runPostDispatches,
 } from "../src/tools/board-dispatch.js";
 import { ToolFailure } from "../src/tools/errors.js";
 import { createHandlers } from "../src/tools/handlers.js";
@@ -2984,4 +2986,279 @@ it("keeps a Worker slot occupied when preservation evidence belongs to the wrong
   expect(result).toMatchObject({ queued: true });
   expect(s.workers.started.map(({ issueId }) => issueId)).toEqual([first.issue.id]);
   expect(readSlotFence(s, id)).toEqual(before);
+});
+
+it("keeps a reserved start when a concurrent keyed retry fails after startup schedules recheck", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-boot-recheck-race-"));
+  const db = join(dir, "board.sqlite");
+  const s = fixture(setup({ databasePath: db }));
+  const path = `/issues/${s.issue().id}/comments`;
+  const input = { body: "@worker check" };
+  let engine = s.engine;
+  try {
+    vi.spyOn(engine.board, "claimBoardDispatch").mockReturnValueOnce(false);
+    const posted = await json(s.request(path, "POST", input, "recheck-race"), 201);
+    const [row] = engine.board.listBoardDispatches(posted.comment.id);
+    if (!row) throw new Error("Missing fixture reservation");
+    const workers = new FakeWorkers();
+    engine = reopen(s, db, workers);
+    const retryRequest = fixture({ ...s, engine, workers }).request;
+    const bootEntered = deferred();
+    const retryEntered = deferred();
+    const bootFail = deferred();
+    const retryFail = deferred();
+    const unavailable = new ToolFailure("timeout", "Fixture lookup unavailable", true);
+    const lookup = vi
+      .fn(async () => ({}))
+      .mockImplementationOnce(async () => {
+        bootEntered.resolve();
+        await bootFail.promise;
+        throw unavailable;
+      })
+      .mockImplementationOnce(async () => {
+        retryEntered.resolve();
+        await retryFail.promise;
+        throw unavailable;
+      });
+    vi.spyOn(engine, "boardCalls", "get").mockReturnValue({
+      ...engine.boardCalls,
+      resumeWorker: lookup,
+    });
+    vi.useFakeTimers();
+    const startup = engine.recoverBoardDispatches();
+    await bootEntered.promise;
+    const retry = json(retryRequest(path, "POST", input, "recheck-race"), 201);
+    await retryEntered.promise;
+    bootFail.resolve();
+    await startup;
+    retryFail.resolve();
+    expect((await retry).comment.id).toBe(posted.comment.id);
+    expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+      phase: "reserved",
+      outcome: null,
+    });
+    expect(workers.started).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    await engine.idle();
+    expect(workers.started).toMatchObject([{ sessionId: row.sessionId }]);
+    expect(engine.board.getBoardDispatch(row.id)?.outcome?.status).toBe("started");
+    expect(lookup).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+    if (engines.includes(engine)) closeFixture(engine);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(["before resume", "at claim", "confirmed hold"] as const)(
+  "keeps original starts unsent and distinguishes runtime hold evidence: %s",
+  async (condition) => {
+    const s = fixture();
+    const issue = s.issue();
+    const path = `/issues/${issue.id}/comments`;
+    if (condition === "confirmed hold") {
+      vi.spyOn(s.board, "workerBudgetBlock").mockReturnValue(undefined);
+      const reserve = s.board.reserveBoardDispatch.bind(s.board);
+      vi.spyOn(s.board, "reserveBoardDispatch").mockImplementationOnce((input) => {
+        const row = reserve(input);
+        seedSlotHold(s, row.sessionId, "preserved", false);
+        return row;
+      });
+    } else {
+      const db = s.engine.database.sqlite;
+      const prepare = db.prepare.bind(db);
+      let lookups = 0;
+      vi.spyOn(db, "prepare").mockImplementation((sql) => {
+        if (
+          sql === "SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?" &&
+          ++lookups === (condition === "before resume" ? 1 : 2)
+        )
+          throw Object.assign(new Error("Fixture runtime hold lookup busy"), {
+            code: "SQLITE_BUSY",
+          });
+        return prepare(sql);
+      });
+    }
+    const post = await json(s.request(path, "POST", { body: "@worker check" }), 201);
+    const [row] = s.board.listBoardDispatches(post.comment.id);
+    expect(s.workers.started).toEqual([]);
+    if (condition === "confirmed hold") {
+      expect(row).toMatchObject({ phase: "reserved", outcome: null });
+      expect(s.board.getSession(row?.sessionId ?? "")?.state).toBe("pending");
+      return;
+    }
+    expect(row).toMatchObject({ phase: "settled", outcome: { status: "failed" } });
+    expect(post.mentionDispatches).toMatchObject([{ status: "failed" }]);
+    expect(s.board.getSession(row?.sessionId ?? "")?.state).toBe("error");
+    const fresh = await json(s.request(path, "POST", { body: "@worker try again" }), 201);
+    expect(fresh.mentionDispatches).toMatchObject([{ status: "started" }]);
+    expect(s.workers.started).toMatchObject([{ sessionId: fresh.mentionDispatches[0].sessionId }]);
+  },
+);
+
+it.each([
+  "transient lookup",
+  "transient budget",
+  "transient runtime hold",
+  "permanent lookup",
+  "preserved",
+  "legacy v28 stop",
+  "unknown start",
+] as const)(
+  "classifies a known-unsent reservation across successive boots: %s",
+  async (condition) => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-boot-rescan-"));
+    const db = join(dir, "board.sqlite");
+    const s = fixture(setup({ databasePath: db }));
+    const issue = s.issue();
+    let engine = s.engine;
+    try {
+      // Persist exactly what is left when the process exits before durable claim.
+      const initialClaim = vi.spyOn(engine.board, "claimBoardDispatch").mockReturnValue(false);
+      const post = await json(
+        s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker check" }),
+        201,
+      );
+      const [row] = engine.board.listBoardDispatches(post.comment.id);
+      expect(row).toMatchObject({ phase: "reserved", recipe: { kind: "start", waits: false } });
+      if (!row) throw new Error("Missing fixture reservation");
+      initialClaim.mockRestore();
+      if (condition === "unknown start") {
+        expect(engine.board.claimBoardDispatch(row.id, "previous-boot")).toBe(true);
+      }
+      const workers = new FakeWorkers();
+      engine = reopen(s, db, workers);
+      const lookup = vi.fn(async () => ({}));
+      if (condition === "transient lookup")
+        lookup.mockRejectedValueOnce(
+          new ToolFailure("timeout", "Fixture lookup unavailable", true),
+        );
+      if (condition === "transient budget")
+        vi.spyOn(engine.board, "workerBudgetBlock").mockReturnValueOnce("budget_stop_unconfirmed");
+      if (condition === "permanent lookup")
+        lookup.mockRejectedValueOnce(new ToolFailure("forbidden", "Fixture permission denied"));
+      if (condition === "legacy v28 stop") {
+        stopProjectBudget(engine, s.projectId);
+        expect(
+          engine.database.sqlite
+            .prepare("SELECT count(*) AS n FROM project_budget_stop_phase")
+            .get(),
+        ).toEqual({ n: 0 });
+      }
+      if (condition === "preserved") {
+        seedSlotHold({ ...s, engine, board: engine.board }, row.sessionId, "preserved", false);
+        // Isolate the session fence from the ordinary project budget check.
+        vi.spyOn(engine.board, "workerBudgetBlock").mockReturnValue(undefined);
+      }
+      const sqlite = engine.database.sqlite;
+      const prepare = sqlite.prepare.bind(sqlite);
+      let runtimeLookups = 0;
+      const checkRuntimeHold = vi.spyOn(sqlite, "prepare").mockImplementation((sql) => {
+        if (
+          sql === "SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?"
+        ) {
+          runtimeLookups++;
+          if (condition === "transient runtime hold" && runtimeLookups === 1)
+            throw Object.assign(new Error("Fixture runtime hold lookup busy"), {
+              code: "SQLITE_BUSY",
+            });
+        }
+        return prepare(sql);
+      });
+      const claim = vi.spyOn(engine.board, "claimBoardDispatch");
+      vi.spyOn(engine, "boardCalls", "get").mockReturnValue({
+        ...engine.boardCalls,
+        resumeWorker: lookup,
+      });
+      vi.useFakeTimers();
+      await Promise.all([engine.recoverBoardDispatches(), engine.recoverBoardDispatches()]);
+      expect(workers.started).toEqual([]);
+      if (
+        condition === "transient lookup" ||
+        condition === "transient budget" ||
+        condition === "transient runtime hold"
+      ) {
+        const previousLookups = condition === "transient lookup" ? 1 : 0;
+        expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+          phase: "reserved",
+          outcome: null,
+        });
+        await engine.recoverBoardDispatches();
+        await drainBoardDispatches(engine.boardCalls);
+        await runPostDispatches(engine.boardCalls, post.comment.id, "retry");
+        expect(workers.started).toEqual([]);
+        expect(claim).not.toHaveBeenCalled();
+        expect(lookup).toHaveBeenCalledTimes(previousLookups);
+        if (condition === "transient runtime hold") expect(runtimeLookups).toBe(1);
+        await vi.advanceTimersByTimeAsync(100);
+        await engine.idle();
+        expect(workers.started).toMatchObject([{ sessionId: row.sessionId }]);
+        expect(claim).toHaveBeenCalledOnce();
+        expect(lookup).toHaveBeenCalledTimes(previousLookups + 1);
+        expect(engine.board.getBoardDispatch(row.id)?.outcome?.status).toBe("started");
+      } else if (condition === "unknown start") {
+        expect(engine.board.getBoardDispatch(row.id)?.outcome?.status).toBe("unknown");
+        expect(lookup).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+      } else if (condition === "permanent lookup") {
+        expect(engine.board.getBoardDispatch(row.id)?.outcome?.status).toBe("failed");
+        expect(lookup).toHaveBeenCalledOnce();
+      } else {
+        expect(engine.board.getBoardDispatch(row.id)).toMatchObject({
+          phase: "reserved",
+          outcome: null,
+        });
+        expect(lookup).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+      }
+      if (condition === "preserved") {
+        expect(engine.workerDispatchState).toBe("ready");
+        expect(runtimeLookups).toBe(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await engine.recoverBoardDispatches();
+        expect(runtimeLookups).toBe(1);
+        expect(workers.started).toEqual([]);
+      }
+      checkRuntimeHold.mockRestore();
+      const later = new FakeWorkers();
+      vi.useRealTimers();
+      engine = reopen({ ...s, engine }, db, later);
+      await engine.recoverBoardDispatches();
+      expect(later.started).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      if (engines.includes(engine)) closeFixture(engine);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it("does not replay a reserved read with stop-pending and runtime evidence", async () => {
+  const s = fixture();
+  const reader = s.engine.addWorker(testRole("search"));
+  vi.spyOn(s.board, "claimBoardDispatch").mockReturnValueOnce(false);
+  const post = await json(
+    s.request(s.issues, "POST", { title: "Unconfirmed read", description: "@search check" }),
+    201,
+  );
+  const [row] = s.board.listBoardDispatches(post.issue.id);
+  if (!row) throw new Error("Missing fixture reservation");
+  const meta = { projectId: s.projectId, threadId: null, trust: "relay" as const };
+  const payload = { issueId: post.issue.id, sessionId: row.sessionId };
+  const source = s.engine.log.append({
+    ...meta,
+    actor: { kind: "worker", id: reader.id },
+    type: "session.read_runtime_owned",
+    payload,
+  });
+  s.engine.log.append({
+    ...meta,
+    actor: { kind: "system", id: s.engine.system.id },
+    type: "session.read_stop_pending",
+    causedBy: source.id,
+    payload: { ...payload, previousState: "pending" },
+  });
+  expect(await recoverReservedBoardDispatches(s.engine.boardCalls)).toBe(true);
+  expect(s.board.getBoardDispatch(row.id)).toMatchObject({ phase: "reserved", outcome: null });
+  expect(s.workers.started).toEqual([]);
 });

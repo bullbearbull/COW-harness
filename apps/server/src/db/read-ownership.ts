@@ -37,6 +37,17 @@ export class ReadOwnership {
     private readonly now: () => number,
   ) {}
 
+  generationForStop(key: Scope): number | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT project_id AS projectId, role_id AS roleId, generation FROM read_worker_owner WHERE session_id=?",
+      )
+      .get(key.sessionId) as { projectId: string; roleId: string; generation: number } | undefined;
+    if (row && (row.projectId !== key.projectId || row.roleId !== key.roleId))
+      throw new Error("Read stop ownership scope is unconfirmed.");
+    return row?.generation;
+  }
+
   recover(): void {
     // Takeover requires the existing exclusive Engine lease, never just age.
     // Approval is metadata only. Future opt-in may consider proven not-sent only.

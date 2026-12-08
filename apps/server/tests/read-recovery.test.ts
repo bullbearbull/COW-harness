@@ -17,7 +17,7 @@ import {
   readWorkerSendJournal,
 } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
-import { isBudgetHeld } from "../src/workers/budget-hold.js";
+import { isBudgetHeld, requestRuntimeHold } from "../src/workers/budget-hold.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
 import { FakeRepo, scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
@@ -1642,6 +1642,29 @@ async function reentryFixture(
       { ...j.key, attempt: 1 },
     );
   }
+  let pendingProject: string | undefined;
+  if (failure === "other_reservation_recheck") {
+    pendingProject = f.engine.createProject({
+      key: "RECHECK",
+      name: "Recheck fixture",
+      ownerId: j.session.meta.actor.id,
+      settings: { repo: "acme/app" },
+    }).id;
+    const claim = vi.spyOn(f.engine.board, "claimBoardDispatch").mockReturnValue(false);
+    try {
+      const response = await f.app.request(`/api/projects/${pendingProject}/issues`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Pending start", description: "@worker reserved" }),
+      });
+      expect(response.status).toBe(201);
+      expect(f.engine.board.boardDispatchesToRecover()).toMatchObject([
+        { phase: "reserved", recipe: { kind: "start", waits: false } },
+      ]);
+    } finally {
+      claim.mockRestore();
+    }
+  }
   const restart = async () => {
     const stop = vi.fn(async () => {});
     const engine = new Engine({
@@ -1660,6 +1683,13 @@ async function reentryFixture(
       pauseWorkerDispatch: failure === "dispatch_stopped",
     });
     engines.push(engine);
+    if (pendingProject !== undefined) {
+      const original = engine.board.workerBudgetBlock.bind(engine.board);
+      vi.spyOn(engine.board, "workerBudgetBlock").mockImplementation((id) =>
+        id === pendingProject ? "budget_stop_unconfirmed" : original(id),
+      );
+      await engine.recoverBoardDispatches();
+    }
     await engine.idle();
     return engine;
   };
@@ -1766,6 +1796,23 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     expect(x.db.prepare("SELECT * FROM resume_model_attempt").all()).toEqual(attempts);
     expect(x.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
     x.noRun();
+  });
+
+  it("reserves read recovery while another project waits for a boot recheck", async () => {
+    vi.useFakeTimers();
+    try {
+      const x = await reentryFixture(makeDir(), "other_reservation_recheck");
+      x.approve();
+      expect(x.e.board.boardDispatchesToRecover()).toMatchObject([{ phase: "reserved" }]);
+      expect(x.e.workerDispatchState).toBe("ready");
+      expect(x.e.reserveReadReentry({ ...x.key, approval: x.approval })).toEqual({
+        state: "reserved",
+        generation: x.key.generation + 1,
+      });
+      x.noRun();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reserves the next generation once and after reopening asks again without running", async () => {
@@ -2082,4 +2129,154 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       expect(f.model.doGenerateCalls).toHaveLength(0);
     },
   );
+});
+
+it("keeps stop pending for a superseded runtime source and accepts only the current causal proof", async () => {
+  const f = fixture();
+  const { key, row, issue } = f.read();
+  f.boot("restart").recover();
+  const original = f.engine.log.list({
+    sessionId: row.id,
+    types: ["session.read_runtime_owned"],
+    latest: 1,
+  })[0]?.line;
+  if (!original) throw new Error("Missing runtime source");
+  const meta = { projectId: f.projectId, threadId: null, trust: "relay" as const };
+  const payload = { sessionId: row.id, issueId: issue.id };
+  const newer = f.engine.log.append({
+    ...meta,
+    actor: original.actor,
+    type: "session.read_runtime_owned",
+    payload,
+  });
+  const proof = (causedBy: string) =>
+    f.engine.log.append({
+      ...meta,
+      causedBy,
+      actor: { kind: "system", id: f.engine.system.id },
+      type: "session.read_runtime_lost",
+      payload: { ...payload, previousState: "pending", confirmedBy: "runner_stop" },
+    });
+  const confirmed = async (want: boolean) =>
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ ...key, stopConfirmed: want }] }],
+    });
+  await confirmed(false);
+  proof(original.id);
+  await confirmed(false);
+  expect((await f.choose(key, "continue")).status).toBe(409);
+  proof(newer.id);
+  await confirmed(true);
+  proof(newer.id);
+  await confirmed(true);
+  expect((await f.choose(key, "continue")).status).toBe(200);
+  await f.noDispatch();
+});
+
+it("keeps timed-out and other-generation Runner stops pending until a fresh confirmation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-read-stop-generation-"));
+  const db = join(dir, "board.sqlite");
+  const f = fixture({ databasePath: db });
+  const { row } = f.read();
+  await f.engine.close();
+  const completions: Array<() => void> = [];
+  const stop = vi.fn(() => new Promise<void>((resolve) => completions.push(resolve)));
+  vi.useFakeTimers();
+  let restarted: Engine | undefined;
+  try {
+    restarted = new Engine({
+      databasePath: db,
+      workers: f.workers,
+      repo: new FakeRepo(),
+      clock: f.clock,
+      stopRecoveredRead: stop,
+      models: { coordinator: { model: f.model }, orchestrator: { model: f.model } },
+      defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+    });
+    const e = restarted;
+    const project = e.board.getProject(f.projectId);
+    if (!project) throw new Error("Missing fixture project.");
+    const app = createApi(e, {
+      tokens: [{ token: owner, personId: project.ownerId }],
+    });
+    const fromRunner = () =>
+      e.log.list({ sessionId: row.id, types: ["session.read_runtime_lost"] });
+    const getTickets = async () =>
+      (
+        await app.request(`/api/projects/${f.projectId}/read-recovery`, {
+          headers: { Authorization: `Bearer ${owner}` },
+        })
+      ).json();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stop).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fromRunner()).toHaveLength(0);
+    completions[0]?.();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(stop).toHaveBeenCalledTimes(2);
+    new ReadOwnership(e.database.sqlite, "another-boot", () => f.clock.now()).recover();
+    completions[1]?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fromRunner()).toHaveLength(0);
+    expect(await getTickets()).toMatchObject({
+      batches: expect.arrayContaining([
+        expect.objectContaining({
+          tickets: [expect.objectContaining({ generation: 3, stopConfirmed: false })],
+        }),
+      ]),
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(stop).toHaveBeenCalledTimes(3);
+    completions[2]?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fromRunner()).toHaveLength(1);
+    expect(await getTickets()).toMatchObject({
+      batches: expect.arrayContaining([
+        expect.objectContaining({
+          tickets: [expect.objectContaining({ generation: 3, stopConfirmed: true })],
+        }),
+      ]),
+    });
+    expect(f.workers.started).toEqual([]);
+  } finally {
+    await restarted?.close();
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("does not treat a released Worker slot as permission to continue a stop-pending read", async () => {
+  const f = fixture({ replay: true });
+  const { key, row } = f.read();
+  f.boot("restart").recover();
+  expect(f.engine.board.countWorkerSlots(row.workerId)).toBe(1);
+  stopProjectBudget(f.engine, f.projectId);
+  f.db
+    .prepare(
+      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+    )
+    .run(f.projectId, f.clock.iso());
+  const preserve = requestRuntimeHold(f.engine.log, f.projectId, row.id, false);
+  if (!preserve) throw new Error("Missing fixture hold");
+  preserve();
+  f.engine.log.append({
+    projectId: f.projectId,
+    threadId: null,
+    actor: { kind: "system", id: f.engine.system.id },
+    trust: "relay",
+    type: "session.read_stop_pending",
+    payload: { sessionId: row.id, issueId: row.issueId, previousState: "pending" },
+  });
+  // Budget preservation is independent from the B1/B2 stop-proof gate.
+  // Preserve a finished phase from the same owner epoch for the slot check;
+  // the current approval fixture still has no valid Runner stop evidence.
+  f.db
+    .prepare("UPDATE read_worker_owner SET phase='finished',expires_at=NULL WHERE session_id=?")
+    .run(row.id);
+  expect(f.engine.board.countWorkerSlots(row.workerId)).toBe(0);
+  expect(await (await f.get()).json()).toMatchObject({
+    batches: [{ tickets: [{ ...key, stopConfirmed: false }] }],
+  });
+  expect((await f.choose(key, "continue")).status).toBe(409);
+  await f.noDispatch();
 });

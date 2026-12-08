@@ -71,6 +71,7 @@ export function isRuntimeBudgetHeld(
   projectId: string,
   sessionId: string,
   issueId: string,
+  onLookupError?: (error: unknown) => void,
 ): boolean {
   const db = budgetDatabases.get(log);
   try {
@@ -93,7 +94,8 @@ export function isRuntimeBudgetHeld(
           .get(projectId, sessionId, issueId, sessionId, ...OPEN_SESSION_STATES) !== undefined
       );
     }
-  } catch {
+  } catch (error) {
+    onLookupError?.(error);
     return true;
   }
   return false;
