@@ -5272,3 +5272,47 @@ it("refuses worker_cancel after reboot without touching a budget-held write work
   expect(f.workspace.dirty).toEqual(["src/pending.ts"]);
   expect(engine.board.getSession(f.session)).toEqual(before);
 });
+
+it("does not restore a held write when the budget stops while recovery waits for its seed", async () => {
+  const f = await fixture();
+  const { board, log } = f.engine;
+  const row = board.getSession(f.session);
+  if (!row) throw new Error("Missing write fixture.");
+  const meta = {
+    ...boardMeta(f),
+    actor: { kind: "worker" as const, id: row.workerId },
+    trust: "relay" as const,
+    projectId: f.projectId,
+  };
+  board.setSessionState(f.session, "active", meta);
+  log.append({
+    ...meta,
+    type: "session.started",
+    payload: { sessionId: f.session, issueId: f.issueId },
+  });
+  board.beginFinish(f.session, "error", [], true);
+  board.updateFinish(f.session, {
+    plan: { headSha: null, filesChanged: [], resetHead: BASE, unpushedSha: null, consume: false },
+  });
+  f.git.refs.set(`refs/cow/reset/${f.session}`, BASE);
+  const seedStarted = deferred<void>();
+  const seedReady = deferred<void>();
+  const seed = f.git.seed.bind(f.git);
+  vi.spyOn(f.git, "seed").mockImplementation(async (...input) => {
+    seedStarted.resolve();
+    await seedReady.promise;
+    return seed(...input);
+  });
+  const recovery = f.finalizer.recover();
+  try {
+    await seedStarted.promise;
+    stopProjectBudget(f.engine, f.projectId);
+  } finally {
+    seedReady.resolve();
+    await recovery;
+  }
+  expect(f.workspace.restores).toEqual([]);
+  expect(f.workspace.head).toBe(CLEAN);
+  expect(f.workspace.operations).not.toContain("purge");
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+});

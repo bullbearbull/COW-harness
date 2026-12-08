@@ -1057,6 +1057,7 @@ export class WorkerFinalizer {
       try {
         const seed = await git.seed(target.project.id, reset, plan.resetHead);
         control.signal?.throwIfAborted();
+        this.#assertRuntimeNotHeld(target);
         await workspace.restore({
           sessionId: id,
           issueId: target.issue.id,

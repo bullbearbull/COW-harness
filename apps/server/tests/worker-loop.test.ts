@@ -5585,3 +5585,57 @@ it.each(["hold-row", "workspace-proof"] as const)(
     }
   },
 );
+
+it.each(["in-flight stop", "queued retry", "before dispatch"] as const)(
+  "keeps an open read when the project stops during recovery (%s)",
+  async (mode) => {
+    const pending = gate();
+    const entered = gate();
+    const complete = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true });
+    const stop = vi.fn(async () => {
+      entered.open();
+      if (mode === "queued retry" && stop.mock.calls.length === 1)
+        throw new Error("Fixture stop not acknowledged.");
+      if (mode === "in-flight stop") await complete.waiting;
+    });
+    let recovery: ReturnType<typeof recoverLostReadRuntimes> | undefined;
+    try {
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { board, log, system } = f.engine;
+      board.setSessionState(f.row.id, "active", {
+        projectId: f.project.id,
+        threadId: f.issue.threadId,
+        actor: { kind: "worker", id: f.row.workerId },
+        trust: "relay",
+      });
+      const before = board.getSession(f.row.id);
+      expect(before?.state).toBe("active");
+      recovery = recoverLostReadRuntimes(board, log, system.id, stop);
+      if (mode !== "before dispatch") await entered.waiting;
+      if (mode === "queued retry") await recovery.firstPass;
+      stopProjectBudget(f.engine, f.project.id);
+      expect(
+        f.engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
+      ).toEqual([]);
+      complete.open();
+      await recovery.firstPass;
+      await vi.advanceTimersByTimeAsync(700);
+      expect(stop).toHaveBeenCalledTimes(mode === "before dispatch" ? 0 : 1);
+      expect(board.getSession(f.row.id)).toEqual(before);
+      expect(f.matching("session.read_stop_pending")).toHaveLength(1);
+      expect(f.matching("session.read_runtime_lost")).toEqual([]);
+      expect(f.matching(WORKER_COMPLETED)).toEqual([]);
+      expect(f.matching(WORKER_FAILED)).toEqual([]);
+    } finally {
+      recovery?.close();
+      complete.open();
+      pending.open();
+      vi.useRealTimers();
+      await f.engine.close();
+    }
+  },
+);
