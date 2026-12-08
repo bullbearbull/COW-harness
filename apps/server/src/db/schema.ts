@@ -220,6 +220,31 @@ export const projectBudgetStop = sqliteTable("project_budget_stop", {
   evidence: text("evidence", { mode: "json" }).notNull().$type<ProjectBudgetUsage>(),
 });
 
+export const projectBudgetStopPhase = sqliteTable("project_budget_stop_phase", {
+  projectId: text("project_id")
+    .primaryKey()
+    .notNull()
+    .references(() => projectBudgetStop.projectId, { onDelete: "cascade" }),
+  phase: text("phase").notNull().$type<"soft_requested" | "cancel_requested">(),
+  reason: text("reason").notNull().$type<"soft_threshold" | "hard_threshold" | "grace_expired">(),
+  changedAt: text("changed_at").notNull(),
+});
+
+export const projectBudgetSessionHold = sqliteTable(
+  "project_budget_session_hold",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projectBudgetStopPhase.projectId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => agentSession.id),
+    generation: integer("generation").notNull(),
+    state: text("state").notNull().$type<"requested" | "preserved">(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.sessionId] })],
+);
+
 export const agentWake = sqliteTable(
   "agent_wake",
   {

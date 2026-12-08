@@ -763,6 +763,30 @@ WHEN NOT EXISTS (SELECT 1 FROM event WHERE seq = NEW.cause_seq AND project_id = 
   AND type = 'model.turn' AND trust = 'relay' AND actor_kind IN ('coordinator','orchestrator','worker'))
 BEGIN SELECT RAISE(ABORT, 'invalid project budget stop evidence'); END;
 ${PROJECT_BUDGET_USAGE_V28}`,
+  `
+CREATE TABLE IF NOT EXISTS project_budget_stop_phase (
+  project_id TEXT PRIMARY KEY NOT NULL REFERENCES project_budget_stop(project_id) ON DELETE CASCADE,
+  phase TEXT NOT NULL CHECK (phase IN ('soft_requested','cancel_requested')),
+  reason TEXT NOT NULL CHECK (reason IN ('soft_threshold','hard_threshold','grace_expired')),
+  changed_at TEXT NOT NULL,
+  CHECK ((phase = 'soft_requested') = (reason = 'soft_threshold'))
+);
+CREATE TABLE IF NOT EXISTS project_budget_session_hold (
+  project_id TEXT NOT NULL REFERENCES project_budget_stop_phase(project_id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  generation INTEGER NOT NULL CHECK (generation >= 1),
+  state TEXT NOT NULL CHECK (state IN ('requested','preserved')),
+  PRIMARY KEY (project_id, session_id)
+);
+CREATE TRIGGER IF NOT EXISTS project_budget_session_hold_scope BEFORE INSERT ON project_budget_session_hold
+WHEN NOT EXISTS (SELECT 1 FROM agent_session s JOIN issue i ON i.id = s.issue_id
+  WHERE s.id = NEW.session_id AND i.project_id = NEW.project_id)
+BEGIN SELECT RAISE(ABORT, 'invalid project budget session scope'); END;
+CREATE TRIGGER IF NOT EXISTS project_budget_session_hold_scope_immutable
+BEFORE UPDATE OF project_id, session_id ON project_budget_session_hold
+WHEN NEW.project_id != OLD.project_id OR NEW.session_id != OLD.session_id
+BEGIN SELECT RAISE(ABORT, 'immutable project budget session scope'); END;
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;

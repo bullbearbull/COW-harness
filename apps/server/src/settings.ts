@@ -25,20 +25,27 @@ export function isReservedServerSecretEnv(name: string): boolean {
 
 const TOGGLES = Object.keys(DEFAULT_BOUNDARY_ENABLED) as ToggleCategory[];
 
-const BudgetPercent = z.number().positive().max(100);
+export const PROJECT_HARD_STOP_PERCENT = 100;
+const BudgetPercent = z.number().positive().max(PROJECT_HARD_STOP_PERCENT);
 
 /** Optional private project-wide policy, separate from role budgets. */
-export const ProjectBudget = z
+export const StoredProjectBudget = z
   .strictObject({
     unit: z.enum(["tokens", "usd"]),
     allowance: z.number().positive().max(1e15),
     resetCron: z.string().min(1).max(128),
     alertPercents: z.array(BudgetPercent).max(100).default([]),
     maxPercent: BudgetPercent.default(98),
+    graceMinutes: z.number().int().nonnegative().default(5),
     mode: z.enum(["soft", "hard"]).default("soft"),
   })
   .superRefine((config, ctx) => {
-    if (config.alertPercents.some((alert) => alert >= config.maxPercent))
+    if (
+      config.alertPercents.some(
+        (alert) =>
+          alert >= (config.mode === "soft" ? config.maxPercent : PROJECT_HARD_STOP_PERCENT),
+      )
+    )
       ctx.addIssue({
         code: "custom",
         path: ["maxPercent"],
@@ -50,6 +57,11 @@ export const ProjectBudget = z
       ctx.addIssue({ code: "custom", path: ["resetCron"], message: "Invalid UTC reset schedule." });
     }
   });
+// Previously stored v28 soft-100 policies remain readable; new writes require a margin.
+export const ProjectBudget = StoredProjectBudget.refine(
+  (config) => config.mode === "hard" || config.maxPercent < PROJECT_HARD_STOP_PERCENT,
+  { path: ["maxPercent"], message: "Soft stop threshold must be less than 100." },
+);
 export type ProjectBudget = z.infer<typeof ProjectBudget>;
 
 /** 05 §1 `project.settings`: the parts the engine core reads. Other keys are kept as they are. */
