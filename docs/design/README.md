@@ -40,7 +40,6 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 | [10-session-resume.md](10-session-resume.md) | 재시작 후 세션 복원, 모델 결과 재조회, 자동 문맥 압축 |
 | [11-role-setup.md](11-role-setup.md) | Worker 시작 전 역할 준비, 격리·캐시·실패와 운영 한도 |
 | [12-agent-loop-guard.md](12-agent-loop-guard.md) | 진전 없는 에이전트 연쇄의 판정, 보류와 재전달 |
-| [16-direction-modes.md](16-direction-modes.md) | 범용 확장 방향: 개발모드와 일상모드, 데이터 서비스 연동, Secure Gateway의 순서와 지금부터 지킬 것 |
 
 ## 핵심 결정
 
@@ -83,4 +82,3 @@ COW-harness는 사람 한 명이 여러 AI 에이전트와 함께 저장소 하�
 - demo tester가 쓸 브라우저 실행 방식.
 - 잔액 조회를 지원할 공급자 범위. 조회 API가 없는 공급자는 COW-harness가 센 사용량으로 보여 준다.
 - Linear의 프로젝트처럼 여러 팀의 이슈를 묶는 단위: 처음 버전은 팀과 태그로 나눈다(05의 1절).
-- 코드 저장소 밖의 일(데이터 읽기와 쓰기, 답장과 보고서 작성)을 일의 단위로 다루는 방식: 지금 일의 단위는 이슈이고, 브랜치와 PR은 쓰기 세션에만 붙는다. 범용 확장(16) 전에 정한다(16의 7절).
