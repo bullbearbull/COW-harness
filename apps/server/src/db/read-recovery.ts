@@ -368,6 +368,7 @@ function evaluateReadReentry(
       )
         return hold("reentry_evidence_unverified");
       if (reservedGeneration !== undefined) {
+        if (proof.activeTimeProven !== true) return hold("allowance_unproven");
         const steps = Math.min(proof.limits.steps, spec.limits.maxSteps);
         if (steps <= 0 || proof.limits.millis <= 0) return hold("limits_exhausted");
         if (proof.outcome !== "completed" && proof.cleanUnsent !== true)
