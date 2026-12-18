@@ -46,14 +46,17 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
   /** One self-contained Git bundle of the checked branch, not a repository directory. */
   bundle(sessionId: string, branch: string): Promise<Uint8Array>;
   /** Recreate removes the old repo/worktree and all rejected objects before import. */
-  restore(input: {
-    sessionId: string;
-    issueId: string;
-    branch: string;
-    head: string;
-    recreate: boolean;
-    seed: Uint8Array;
-  }): Promise<void>;
+  restore(
+    input: {
+      sessionId: string;
+      issueId: string;
+      branch: string;
+      head: string;
+      recreate: boolean;
+      seed: Uint8Array;
+    },
+    beforeMutation?: () => void,
+  ): Promise<void>;
 }
 
 export interface CommitScan {

@@ -797,6 +797,8 @@ export async function recoverReservedBoardDispatches(
       (retryOnly && (!rechecks.has(row.id) || !bootRecheckCandidate(row)))
     )
       continue;
+    const candidate = bootRecheckCandidate(row);
+    if (candidate) rechecks.add(row.id);
     try {
       await process(deps, row, "startup");
     } catch (error) {
@@ -805,6 +807,9 @@ export async function recoverReservedBoardDispatches(
         rechecks.add(row.id);
       } else console.error("The engine could not recover a board dispatch.");
     }
+    // An interrupted scan cannot conclude that a known-unsent retry is finished.
+    if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
+    if (!next.has(row.id)) rechecks.delete(row.id);
   }
   if (deps.workers.isReady?.() === false) return false;
   rechecks.clear();

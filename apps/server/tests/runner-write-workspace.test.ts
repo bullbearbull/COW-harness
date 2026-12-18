@@ -1140,3 +1140,67 @@ it("never turns a lost preparation response into absence", async () => {
   });
   expect(f.client.preparationStatus).not.toHaveBeenCalled();
 });
+
+it.each(["process wait", "ownership wait", "stop", "discard"] as const)(
+  "checks a restore fence before each Runner change: %s",
+  async (boundary) => {
+    const f = adapterFixture();
+    const head = f.session.publicationAnchor.base;
+    const input = {
+      sessionId: f.session.id,
+      issueId: f.issue.id,
+      branch: f.issue.branch,
+      head,
+      recreate: true,
+      seed: new Uint8Array([7]),
+    };
+    let held = false;
+    let removed = false;
+    const budgetStopped = new Error("Fixture budget stopped");
+    const fence = () => {
+      if (held) throw budgetStopped;
+    };
+    const status = await f.client.status();
+    let statusCalls = 0;
+    f.client.status.mockImplementation(async () => {
+      if (++statusCalls === 3 && boundary === "ownership wait") held = true;
+      if (removed) throw new RunnerError("not_found", "Fixture absent");
+      return status;
+    });
+    f.client.terminationStatus.mockImplementationOnce(async () => {
+      if (boundary === "process wait") held = true;
+      return { state: "gone" };
+    });
+    f.client.stopAll.mockImplementationOnce(async () => {
+      if (boundary === "stop") held = true;
+      return { stopped: 0 };
+    });
+    f.client.cancelPreparation.mockImplementation(async () => {
+      removed = true;
+      if (boundary === "discard") held = true;
+      return {};
+    });
+    f.client.preparationStatus.mockImplementation(async () => ({
+      state: removed ? "absent" : "present",
+    }));
+    f.client.prepareBundle.mockImplementation(async () => {
+      removed = false;
+      return { head, generation: f.generation };
+    });
+
+    await expect(f.adapter.restore(input, fence)).rejects.toBe(budgetStopped);
+    expect(f.client.stopAll).toHaveBeenCalledTimes(
+      boundary === "stop" || boundary === "discard" ? 1 : 0,
+    );
+    expect(f.client.cancelPreparation).toHaveBeenCalledTimes(boundary === "discard" ? 1 : 0);
+    expect(f.client.prepareBundle).not.toHaveBeenCalled();
+    if (boundary === "discard") {
+      expect(removed).toBe(true);
+      held = false;
+      await f.adapter.restore(input, fence);
+      expect(f.client.cancelPreparation).toHaveBeenCalledOnce();
+      expect(f.client.prepareBundle).toHaveBeenCalledExactlyOnceWith(input, input.seed);
+      expect(removed).toBe(false);
+    }
+  },
+);
