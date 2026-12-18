@@ -806,9 +806,10 @@ export async function recoverReservedBoardDispatches(
         next.add(row.id);
         rechecks.add(row.id);
       } else console.error("The engine could not recover a board dispatch.");
-    } finally {
-      if (!next.has(row.id)) rechecks.delete(row.id);
     }
+    // An interrupted scan cannot conclude that a known-unsent retry is finished.
+    if (deps.dispatchRecoverySignal?.aborted || deps.workers.isReady?.() === false) return false;
+    if (!next.has(row.id)) rechecks.delete(row.id);
   }
   if (deps.workers.isReady?.() === false) return false;
   rechecks.clear();

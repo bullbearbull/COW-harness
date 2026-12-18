@@ -3127,6 +3127,42 @@ it.each(["before resume", "at claim", "confirmed hold"] as const)(
   },
 );
 
+it("retains an unsent recheck when Worker readiness is lost during a retry scan", async () => {
+  const s = fixture();
+  const issue = s.issue();
+  const claim = vi.spyOn(s.board, "claimBoardDispatch").mockReturnValue(false);
+  const post = await json(
+    s.request(`/issues/${issue.id}/comments`, "POST", { body: "@worker check" }),
+    201,
+  );
+  const [row] = s.board.listBoardDispatches(post.comment.id);
+  expect(row).toMatchObject({ phase: "reserved", recipe: { kind: "start", waits: false } });
+  if (!row) throw new Error("Missing fixture reservation");
+  claim.mockRestore();
+
+  let ready = true;
+  const lookup = vi
+    .fn(async () => ({}))
+    .mockImplementationOnce(async () => {
+      ready = false;
+      return {};
+    });
+  const workers = Object.assign(new FakeWorkers(), { isReady: () => ready });
+  const deps = { ...s.engine.boardCalls, resumeWorker: lookup, workers };
+  const rechecks = new Set([row.id]);
+  expect(await recoverReservedBoardDispatches(deps, rechecks, true)).toBe(false);
+  expect(rechecks.has(row.id)).toBe(true);
+  expect(s.board.getBoardDispatch(row.id)).toMatchObject({ phase: "reserved", outcome: null });
+  expect(workers.started).toEqual([]);
+
+  ready = true;
+  expect(await recoverReservedBoardDispatches(deps, rechecks, true)).toBe(true);
+  expect(await recoverReservedBoardDispatches(deps, rechecks, true)).toBe(true);
+  expect(rechecks.size).toBe(0);
+  expect(workers.started).toMatchObject([{ sessionId: row.sessionId }]);
+  expect(s.board.getBoardDispatch(row.id)?.outcome?.status).toBe("started");
+});
+
 it.each([
   "transient lookup",
   "transient budget",
