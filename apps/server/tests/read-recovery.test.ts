@@ -19,6 +19,7 @@ import {
 import { exactCredentialMask } from "../src/redaction.js";
 import { isBudgetHeld, requestRuntimeHold } from "../src/workers/budget-hold.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
+import { RunnerReadOnlyWorkspace, runnerReadCheckout } from "../src/workers/runner-workspace.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
 import { FakeRepo, scriptedModel, setup, stopProjectBudget, testRole } from "./helpers.js";
 
@@ -772,7 +773,12 @@ function replaySeed(
   kind: "unknown" | "unsent" | "completed" | "unsettled" = "unknown",
   unsentDisposition = "not_sent_deadline_or_abort",
   reentry = false,
-  options?: { tool?: string; limits?: { steps: number; millis: number }; startedAgoMs?: number },
+  options?: {
+    tool?: string;
+    limits?: { steps: number; millis: number };
+    startedAgoMs?: number;
+    checkout?: { repository: string; head: string };
+  },
 ) {
   const j = journal(f);
   j.key.requestKey = `retained-${j.key.sessionId}`;
@@ -810,6 +816,7 @@ function replaySeed(
     1,
     new Date(f.clock.now() - (options?.startedAgoMs ?? 0)).toISOString(),
     reentry ? (options?.limits ?? { steps: 4, millis: 30_000 }) : undefined,
+    options?.checkout,
   );
   if (kind !== "unsettled")
     j.store.finishAttempt(
@@ -1577,6 +1584,7 @@ async function reentryFixture(
     millis?: number;
     toolTiming?: "linked" | "wrong_call" | "backwards";
     startedAgoMs?: number;
+    noCheckout?: boolean;
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1586,10 +1594,13 @@ async function reentryFixture(
     options?.receipt ? "unsettled" : failure === "role_budget" ? "unknown" : "unsent",
     "not_sent_deadline_or_abort",
     failure !== "evidence",
-    options && {
-      ...(options.receipt === "write" ? { tool: "write_file" } : {}),
-      limits: { steps: options.steps ?? 4, millis: options.millis ?? 30_000 },
-      ...(options.startedAgoMs === undefined ? {} : { startedAgoMs: options.startedAgoMs }),
+    {
+      ...(options?.receipt === "write" ? { tool: "write_file" } : {}),
+      limits: { steps: options?.steps ?? 4, millis: options?.millis ?? 30_000 },
+      ...(options?.startedAgoMs === undefined ? {} : { startedAgoMs: options.startedAgoMs }),
+      ...(options?.noCheckout
+        ? {}
+        : { checkout: { repository: "acme/app", head: "a".repeat(64) } }),
     },
   );
   if (options?.receipt) {
@@ -2133,6 +2144,34 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     },
   );
 
+  it("does not treat a legacy reservation as a proven checkout", async () => {
+    const x = await reentryFixture(makeDir(), undefined, { noCheckout: true });
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+    expect(x.e.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "checkout_unproven",
+    });
+    expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+    x.noRun();
+  });
+
+  it("holds cached checkout evidence when the configured repository changes", async () => {
+    const x = await reentryFixture(makeDir());
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation: 3 });
+    x.db
+      .prepare("UPDATE project SET settings=json_set(settings,'$.repo','other/repo') WHERE id=?")
+      .run(x.key.projectId);
+    expect(x.e.inspectReadReentry(request, 3)).toEqual({
+      state: "held",
+      reason: "checkout_unproven",
+    });
+    x.noRun();
+  });
+
   it("rechecks budget and rejects a stale, wrong-generation or restarted reservation", async () => {
     const x = await reentryFixture(makeDir());
     x.approve();
@@ -2356,4 +2395,175 @@ it("does not treat a released Worker slot as permission to continue a stop-pendi
   });
   expect((await f.choose(key, "continue")).status).toBe(409);
   await f.noDispatch();
+});
+
+it("authenticates the detached checkout before binding a private sidecar without changing the original request", async () => {
+  const f = fixture();
+  const j = journal(f);
+  const head = "4".repeat(64);
+  const repository = "acme/app";
+  const call = vi.fn(async () => ({ result: {}, detachedHead: head }));
+  const workspace = new RunnerReadOnlyWorkspace({
+    client: { call: call as never },
+    probe: async () => ({ status: "ready", readOnlyWorkspaces: true }),
+    readHead: async () => ({ repository, head }),
+  });
+  const { row, issue } = j.session;
+  const ctx = { sessionId: row.id, issueId: issue.id, branch: null, baseRef: "main" };
+  const prepared = await workspace.prepare(ctx, new AbortController().signal);
+  const checkout = runnerReadCheckout(prepared, row.id, issue.id);
+  expect(call).toHaveBeenCalledWith(expect.objectContaining({ expectedDetachedHead: head }));
+  expect(runnerReadCheckout({ ...prepared }, row.id, issue.id)).toBeUndefined();
+  expect(runnerReadCheckout(prepared, "ses_other", issue.id)).toBeUndefined();
+  expect(checkout).toEqual({ repository, head });
+
+  const limits = { steps: 4, millis: 30_000 };
+  j.store.startJournalAttempt(j.key, j.binding, j.input, 1, f.clock.iso(), limits, checkout);
+  const compare = { ...j.key, requestKey: "legacy-compare" };
+  f.db.prepare("UPDATE read_worker_owner SET checkpoint=7 WHERE session_id=?").run(row.id);
+  j.store.startJournalAttempt(compare, j.binding, j.input, 1, f.clock.iso(), limits);
+  const fingerprints = f.db.prepare("SELECT fingerprint FROM resume_model_request").pluck().all();
+  expect(new Set(fingerprints).size).toBe(1);
+  const key = { ...j.key, attempt: 1 };
+  expect(j.store.verifyReplay(key, 1, j.config)).toEqual({ kind: "verified", input: j.input });
+  expect(j.store.readReentryEvidence(key)).not.toHaveProperty("checkout");
+  expect(j.store.readReentryEvidence(key, true, true)).toMatchObject({ checkout });
+  expect(j.store.readReentryEvidence({ ...compare, attempt: 1 }, true, true)).toMatchObject({
+    checkout: undefined,
+  });
+
+  const saved = f.db
+    .prepare(`SELECT input_json FROM resume_request_snapshot
+    WHERE snapshot_id LIKE 'read-checkout-v1:%'`)
+    .pluck()
+    .get() as string;
+  const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const snapshotId = `read-checkout-v1:${hash([
+    key.projectId,
+    key.sessionId,
+    key.generation,
+    key.requestKey,
+    key.attempt,
+  ])}`;
+  const boundary = f.db
+    .prepare(
+      "SELECT owner_generation AS generation, checkpoint FROM resume_model_boundary WHERE request_key=? AND attempt=?",
+    )
+    .get(key.requestKey, key.attempt) as { generation: number; checkpoint: number };
+  const savedDigest = (fingerprint: unknown, sha: string) =>
+    hash([snapshotId, boundary.generation, boundary.checkpoint, fingerprint, repository, sha]);
+  expect(JSON.parse(saved)).toEqual([checkout, savedDigest(fingerprints[0], head)]);
+  expect(JSON.parse(saved)[1]).not.toBe(savedDigest(fingerprints[0], "5".repeat(64)));
+  expect(JSON.parse(saved)[1]).not.toBe(savedDigest("0".repeat(64), head));
+  const add = f.db.prepare(`INSERT INTO resume_request_snapshot
+    (project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES (?,?,?,?,?)`);
+  for (const [generation, checkpoint] of [
+    [1, 1],
+    [2, 0],
+  ] as const) {
+    f.db
+      .prepare("UPDATE read_worker_owner SET generation=?, checkpoint=? WHERE session_id=?")
+      .run(generation, checkpoint, row.id);
+    const other = {
+      ...j.key,
+      generation,
+      requestKey: `copied-${generation}-${checkpoint}`,
+      attempt: 1,
+    };
+    j.store.startJournalAttempt(other, j.binding, j.input, 1, f.clock.iso(), limits);
+    const id =
+      "read-checkout-v1:" +
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            other.projectId,
+            other.sessionId,
+            other.generation,
+            other.requestKey,
+            other.attempt,
+          ]),
+        )
+        .digest("hex");
+    add.run(other.projectId, id, saved, Buffer.byteLength(saved), f.clock.iso());
+    expect(j.store.readReentryEvidence(other, true, true)).toMatchObject({ checkout: undefined });
+  }
+});
+
+it.each(["https://secret-token@example.test/team/repo", "/tmp/repo", "fixture-auth-secret/repo"])(
+  "does not persist unvalidated or credential-bearing checkout proof",
+  (repo) => {
+    const f = fixture();
+    const j = journal(f);
+    const store = new ResumeStore(f.db, exactCredentialMask("fixture-auth-secret"));
+    store.startJournalAttempt(
+      j.key,
+      j.binding,
+      j.input,
+      1,
+      f.clock.iso(),
+      { steps: 4, millis: 1_000 },
+      { repository: repo, head: "a".repeat(64) },
+    );
+    const rows = f.db
+      .prepare("SELECT input_json FROM resume_request_snapshot")
+      .pluck()
+      .all()
+      .join("");
+    expect(rows).not.toContain(repo);
+    expect(
+      f.db
+        .prepare(
+          `SELECT 1 FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-checkout-v1:%'`,
+        )
+        .get(),
+    ).toBeUndefined();
+  },
+);
+
+it("does not mint proof from a head lookup without a matching Runner confirmation", async () => {
+  const f = fixture();
+  const { row, issue } = f.read();
+  const head = "4".repeat(64);
+  for (const detachedHead of [undefined, "5".repeat(64)]) {
+    const workspace = new RunnerReadOnlyWorkspace({
+      client: {
+        call: async <T>() => ({ result: {} as T, ...(detachedHead ? { detachedHead } : {}) }),
+      },
+      probe: async () => ({ status: "ready", readOnlyWorkspaces: true }),
+      readHead: async () => ({ repository: "acme/app", head }),
+    });
+    const prepared = await workspace.prepare(
+      {
+        sessionId: row.id,
+        issueId: issue.id,
+        branch: null,
+        baseRef: "main",
+      },
+      new AbortController().signal,
+    );
+    expect(runnerReadCheckout(prepared, row.id, issue.id)).toBeUndefined();
+  }
+});
+
+it("preserves the old journal when writing optional checkout evidence fails", () => {
+  const f = fixture();
+  const j = journal(f);
+  f.db.exec(`CREATE TEMP TRIGGER deny_checkout BEFORE INSERT ON resume_request_snapshot
+    WHEN NEW.snapshot_id LIKE 'read-checkout-v1:%'
+    BEGIN SELECT RAISE(ABORT, 'sidecar fixture failure'); END`);
+  j.store.startJournalAttempt(
+    j.key,
+    j.binding,
+    j.input,
+    1,
+    f.clock.iso(),
+    { steps: 4, millis: 1_000 },
+    { repository: "acme/app", head: "a".repeat(64) },
+  );
+  const key = { ...j.key, attempt: 1 };
+  expect(j.store.verifyReplay(key, 1, j.config)).toEqual({ kind: "verified", input: j.input });
+  expect(j.store.readReentryEvidence(key, true, true)).toMatchObject({
+    kind: "found",
+    checkout: undefined,
+  });
 });

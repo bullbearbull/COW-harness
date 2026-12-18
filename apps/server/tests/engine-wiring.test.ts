@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
+import { wrapLanguageModel } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MergeNoEffectError } from "../../../packages/repo-host/src/errors.js";
 import { createApi } from "../src/api/app.js";
@@ -1343,6 +1344,100 @@ describe("runner-backed read-only Workspaces", () => {
       headSha: null,
     });
   });
+
+  it.each([40, 64] as const)(
+    "runs a verified paired read checkout and records only 64-digit proof (%s)",
+    async (digits) => {
+      const head = "4".repeat(digits);
+      const model = scriptedModel([
+        { calls: [{ name: "read_file", input: { path: "file.txt" } }] },
+        { text: JSON.stringify({ status: "done", summary: "Read fixture." }) },
+      ]);
+      const fetch = vi.fn<typeof globalThis.fetch>(async (url) =>
+        String(url).endsWith("/health")
+          ? Response.json({ ok: true, readOnlyDetachedHead: true })
+          : Response.json({
+              result: { content: "From the verified checkout" },
+              detachedHead: head,
+            }),
+      );
+      const repo = new FakeRepo();
+      repo.branches.set("acme/app:cow/paired", head);
+      const headFor = vi.spyOn(repo, "branchHead");
+      const { client, probe } = configureRunner(runnerEnv, fetch);
+      if (client === undefined || probe === undefined) throw new Error("Missing runner fixture.");
+      const { engine, ownerId, projectId } = setup({
+        repo,
+        workers: undefined,
+        journalReadWorkers: true,
+        models: {
+          coordinator: { model: scriptedModel([]).model },
+          orchestrator: { model: scriptedModel([]).model },
+          "test-model": {
+            model: model.model,
+            journalModel: (middleware) => wrapLanguageModel({ model: model.model, middleware }),
+            resumeRouteFingerprint: "paired-engine-fixture",
+          },
+        },
+        readOnlyWorkers: {
+          workspace: (board) =>
+            new RunnerReadOnlyWorkspace({
+              client,
+              probe,
+              readHead: (input) => resolveReadHead(board, repo, input),
+            }),
+          requireStart: (writes) => requireReadOnlyWorker(writes, false),
+        },
+      });
+      engines.push(engine);
+      const { id: reader } = engine.addWorker(
+        testRole("explore", { tools: ["read_file", "write_file"] }),
+      );
+      const meta = {
+        actor: { kind: "human" as const, id: ownerId },
+        trust: "principal" as const,
+        threadId: null,
+      };
+      const issue = engine.board.createIssue(
+        { projectId, threadId: null, title: "Read something" },
+        meta,
+      );
+      engine.board.updateIssue(issue.id, { branch: "cow/paired" }, meta);
+      const api = createApi(engine, { tokens: [{ token: "api-fixture", personId: ownerId }] });
+      const response = await api.request(`/api/issues/${issue.id}`, {
+        method: "PATCH",
+        headers: { authorization: "Bearer api-fixture", "content-type": "application/json" },
+        body: JSON.stringify({ delegateId: reader }),
+      });
+      expect(response.status).toBe(200);
+      await vi.waitFor(() =>
+        expect(engine.board.listSessions(issue.id)[0]?.state).toBe("complete"),
+      );
+      expect(headFor.mock.calls).toEqual([["acme/app", "cow/paired"]]);
+      expect(fetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/v1/health",
+        "/v1/tools/git_status",
+        "/v1/tools/read_file",
+      ]);
+      expect(model.prompts.at(-1)).toContain("From the verified checkout");
+      const proof = engine.database.sqlite
+        .prepare(`SELECT input_json FROM resume_request_snapshot
+      WHERE snapshot_id LIKE 'read-checkout-v1:%'`)
+        .pluck()
+        .all() as string[];
+      expect(proof.length).toBe(digits === 64 ? 2 : 0);
+      for (const json of proof) {
+        expect(JSON.parse(json)[0]).toEqual({ repository: "acme/app", head });
+        expect(json).not.toContain(READ_TOKEN);
+        expect(json).not.toContain(runnerEnv.COW_RUNNER_URL);
+      }
+      expect(engine.board.listSessions(issue.id)[0]).toMatchObject({
+        writes: false,
+        branch: null,
+        headSha: null,
+      });
+    },
+  );
 });
 
 it("binds Runner preparation to the normalized endpoint and full credential", async () => {
