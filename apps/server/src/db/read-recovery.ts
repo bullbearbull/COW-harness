@@ -7,7 +7,7 @@ import {
   ReadWorkerJournalResultRejected,
   readAttemptIdentity,
 } from "../models/send-journal.js";
-import { roleSpec } from "../settings.js";
+import { projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
@@ -390,12 +390,20 @@ function evaluateReadReentry(
           spec.limits.maxRunMinutes * 60_000,
         );
         if (millis <= 0) return hold("limits_exhausted");
+        const project = engine.board.getProject(projectId);
+        if (
+          !proof.checkout ||
+          !project ||
+          projectSettings(project).repo !== proof.checkout.repository
+        )
+          return hold("checkout_unproven");
         return {
           state: "ready",
           generation: reservedGeneration,
           limits: { steps, millis },
           origin,
           calls,
+          checkout: proof.checkout,
         } as const;
       }
       if (

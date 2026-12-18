@@ -6,6 +6,7 @@ import type { Clock } from "../clock.js";
 import { ReadOwnershipLost } from "../db/read-ownership.js";
 import {
   isReadJournalPrompt,
+  type ReadCheckoutProof,
   type ReentryLimits,
   type ResumeAttemptKey,
   ResumeStore,
@@ -170,6 +171,7 @@ export function readWorkerSendJournal(
   settingsFingerprint?: string | null,
   readLimits?: () => ReentryLimits | undefined,
   assertBudget?: () => void,
+  checkout?: ReadCheckoutProof,
 ) {
   const row = sqlite
     .prepare(`SELECT s.id AS sessionId, i.project_id AS projectId
@@ -232,6 +234,7 @@ export function readWorkerSendJournal(
           attempt,
           clock.iso(),
           readLimits?.(),
+          checkout,
         );
         if (binding) turnAttempt = { ...current.key, attempt };
       } catch {

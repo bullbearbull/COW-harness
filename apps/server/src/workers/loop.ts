@@ -26,6 +26,7 @@ import {
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import { type ReadOwner, type ReadOwnership, ReadOwnershipLost } from "../db/read-ownership.js";
+import type { ReadCheckoutProof } from "../db/resume-store.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
@@ -77,6 +78,7 @@ import {
   REDACTED_RESULT_NOTICE,
   REDACTED_RESULT_REASON,
 } from "./result-protection.js";
+import { runnerReadCheckout } from "./runner-workspace.js";
 import {
   checkWorkerTool,
   isWorkerTool,
@@ -187,6 +189,7 @@ interface Runtime {
   writes: boolean;
   startedAt: number;
   deadline?: Deadline;
+  readCheckout?: ReadCheckoutProof | undefined;
   runLimitReached?: true;
   budgetHeld?: true;
   projectHold?: WorkerBudgetHeld;
@@ -838,8 +841,10 @@ export class BuiltinWorkers implements WorkerGateway {
     };
     const done = preparing.then(confirmSettlement, confirmSettlement);
     try {
-      await abortable(preparing, signal);
+      const prepared = await abortable(preparing, signal);
       signal.throwIfAborted();
+      if (!session.writes)
+        session.readCheckout = runnerReadCheckout(prepared, input.sessionId, input.issueId);
     } catch (error) {
       session.abandonedPreparation = { settled: () => settled, done };
       throw error;
@@ -1057,6 +1062,9 @@ export class BuiltinWorkers implements WorkerGateway {
               observeWorkerPreflight: (notSent) => {
                 preflight = notSent;
               },
+              ...(session.readCheckout === undefined
+                ? {}
+                : { readWorkerCheckout: session.readCheckout }),
               readWorkerLimits: () =>
                 session.deadline === undefined
                   ? undefined

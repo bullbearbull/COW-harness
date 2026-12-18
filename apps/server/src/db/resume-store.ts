@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { z } from "zod";
+import { validateRepo } from "../../../../packages/repo-host/src/names.js";
 import {
   type CredentialMask,
   reasoningSignatureHasCredential,
@@ -36,6 +37,14 @@ const reentryId = (key: ResumeAttemptKey) =>
   `read-reentry-v1:${digest(JSON.stringify([...request(key), key.attempt]))}`;
 const reentryDigest = (key: ResumeAttemptKey, hash: string, payload: unknown) =>
   digest(JSON.stringify([reentryId(key), hash, payload]));
+
+export interface ReadCheckoutProof {
+  readonly repository: string;
+  readonly head: string;
+}
+type CheckoutBoundary = { ownerGeneration: number; checkpoint: number; fingerprint: string };
+const checkoutId = (key: ResumeAttemptKey) =>
+  `read-checkout-v1:${digest(JSON.stringify([...request(key), key.attempt]))}`;
 
 type Outcome = "completed" | "failed" | "unknown";
 type ToolReceipt = Request & { roleId: string; attempt: number; slot: number };
@@ -488,6 +497,64 @@ export class ResumeStore {
       .run(key.projectId, reentryId(key), json, Buffer.byteLength(json), at);
   }
 
+  #validCheckout(value: unknown): ReadCheckoutProof | undefined {
+    const repository = ownData(value, "repository");
+    const head = ownData(value, "head");
+    if (
+      typeof repository !== "string" ||
+      repository.length > 180 ||
+      typeof head !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(head) ||
+      redactText(repository, this.mask) !== repository ||
+      this.mask.ranges(head).length !== 0
+    )
+      return;
+    try {
+      validateRepo(repository);
+      return { repository, head };
+    } catch {
+      return;
+    }
+  }
+
+  #checkoutDigest(key: ResumeAttemptKey, boundary: CheckoutBoundary, checkout: ReadCheckoutProof) {
+    return digest(
+      JSON.stringify([
+        checkoutId(key),
+        boundary.ownerGeneration,
+        boundary.checkpoint,
+        boundary.fingerprint,
+        checkout.repository,
+        checkout.head,
+      ]),
+    );
+  }
+
+  #readCheckout(key: ResumeAttemptKey, boundary: CheckoutBoundary) {
+    const row = this.sqlite
+      .prepare(`SELECT input_json AS json FROM resume_request_snapshot
+      WHERE project_id=? AND snapshot_id=? AND format_version=1
+        AND verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=512`)
+      .get(key.projectId, checkoutId(key)) as { json: string } | undefined;
+    if (!row) return;
+    const stored: unknown = JSON.parse(row.json);
+    if (!Array.isArray(stored) || stored.length !== 2) return;
+    const [raw, hash] = stored;
+    const checkout = this.#validCheckout(raw);
+    if (checkout && hash === this.#checkoutDigest(key, boundary, checkout)) return checkout;
+  }
+
+  #saveCheckout(key: ResumeAttemptKey, proof: ReadCheckoutProof, at: string): void {
+    const checkout = this.#validCheckout(proof);
+    const boundary = this.#reentryBoundary(key);
+    if (!checkout || !boundary) return;
+    const json = JSON.stringify([checkout, this.#checkoutDigest(key, boundary, checkout)]);
+    this.sqlite
+      .prepare(`INSERT INTO resume_request_snapshot
+      (project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES (?,?,?,?,?)`)
+      .run(key.projectId, checkoutId(key), json, Buffer.byteLength(json), at);
+  }
+
   /** Private evidence, not authorization to replay a model call or tool. */
   readReentryEvidence(key: ResumeAttemptKey, reportStorageError = false, inspect = false) {
     const none = { kind: "no_evidence" } as const;
@@ -623,7 +690,15 @@ export class ResumeStore {
           ) !== undefined;
       return {
         kind: "found",
-        ...(inspect ? { cleanUnsent, ambiguousTools, toolMillis, activeTimeProven } : {}),
+        ...(inspect
+          ? {
+              cleanUnsent,
+              ambiguousTools,
+              toolMillis,
+              activeTimeProven,
+              checkout: this.#readCheckout(key, boundary),
+            }
+          : {}),
         limits: { steps, millis: Number.isSafeInteger(spent) ? Math.max(0, millis - spent) : 0 },
         requestFingerprint: boundary.fingerprint,
         checkpoint,
@@ -786,6 +861,7 @@ export class ResumeStore {
     attempt: number,
     at: string,
     limits?: ReentryLimits,
+    checkout?: ReadCheckoutProof,
   ): void {
     this.sqlite
       .transaction(() => {
@@ -823,6 +899,15 @@ export class ResumeStore {
               binding.settingsFingerprint,
             );
           if (limits) this.#saveReentry({ ...key, attempt }, limits, at);
+          if (checkout) {
+            try {
+              this.sqlite.transaction(() =>
+                this.#saveCheckout({ ...key, attempt }, checkout, at),
+              )();
+            } catch {
+              // Optional proof may fail closed without disturbing the existing send journal.
+            }
+          }
         }
       })
       .immediate();
