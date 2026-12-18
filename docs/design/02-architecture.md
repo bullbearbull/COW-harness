@@ -2,7 +2,7 @@
 
 ## 1. 요구사항
 
-아래는 제품 요구사항이다. 출발점은 사람이 여러 에이전트와 손으로 하던 협업이지만, 이 저장소를 개발하는 방식([OPS])을 그대로 요구사항으로 삼지 않는다. 개발 방식에서 옮겨 와 근거가 더 필요한 항목은 "검토 필요"로 표시한다(README의 규칙 태그). 지금은 그런 항목이 없다.
+아래는 제품 요구사항이다. 계획과 실제 구현은 구분하며, 현재 흐름은 2절과 5절에 따로 적었다. 출발점은 사람이 여러 에이전트와 손으로 하던 협업이지만, 이 저장소를 개발하는 방식([OPS])을 그대로 요구사항으로 삼지 않는다. 개발 방식에서 옮겨 와 근거가 더 필요한 항목은 "검토 필요"로 표시한다(README의 규칙 태그). 지금은 그런 항목이 없다.
 
 손으로 하던 협업에서는 대화, 진행 상황, 모델과 잔액 확인을 위해 여러 서비스를 오가야 했다. 오류가 나면 모델 공급자, 에이전트 서비스, 저장소 호스트 가운데 어디의 문제인지 알기 어려웠다. R15~R17은 여기서 나왔다.
 
@@ -16,7 +16,7 @@
 | R6 | [SPEC] Worker의 보고를 그대로 믿지 않고 확인한다. 브랜치가 실제로 올라왔는지, 이슈 범위 밖 파일을 바꾸지 않았는지, 저장소 호스트로 나갈 글이 경계 규칙을 통과하는지, 확인 명령이 통과하는지 본다. |
 | R7 | [SPEC] 병합은 확인 명령과 저장소 호스트의 검사·리뷰 결과를 본 뒤 사람이 결정 카드에서 허락해야 한다. 카드에 고정한 head와 지금 head가 같을 때만 병합한다. 병합 방식(squash, merge, rebase)은 프로젝트 설정이고 기본은 squash다. |
 | R8 | [SPEC] 역할마다 모델과 한도(한 번 실행 시간, 동시 실행 수, 비용)가 다르다. 한도를 넘는 일은 나눈다. 한도에 닿거나 공급자가 멈추면 Orchestrator가 같은 역할의 다른 모델로 옮긴다. |
-| R9 | [SPEC] 같은 이슈에서 브랜치에 쓰는 Worker 호출은 한 번에 하나다. 한 브랜치에 둘이 함께 쓰면 커밋이 엉키기 때문이다(R3). 조사나 리뷰처럼 브랜치에 쓰지 않는 호출(explore, search, demo tester)은 다른 세션이 열려 있어도 함께 연다. 다만 작업 공간이 필요한 explore와 demo tester는, 짝 브랜치가 한 번도 푸시되지 않았는데 브랜치에 쓰는 세션이 열려 있거나 마무리 중이면 그 세션이 끝나고 마무리가 확인될 때까지 `pending`으로 기다린다(04의 5절). Linear도 한 이슈에 에이전트마다 세션을 따로 연다. 호출에 답이 없거나 Worker가 멈추면 알아차린다. |
+| R9 | [SPEC] 같은 이슈에서 브랜치에 쓰는 Worker 호출은 한 번에 하나다. 한 브랜치에 둘이 함께 쓰면 커밋이 엉키기 때문이다(R3). 조사나 리뷰처럼 브랜치에 쓰지 않는 호출(explore, search, demo tester)은 다른 세션이 열려 있어도 함께 연다. 다만 작업 공간이 필요한 explore와 demo tester는, 짝 브랜치가 한 번도 푸시되지 않았는데 브랜치에 쓰는 세션이 열려 있거나 마무리 중이면 그 세션이 끝나고 마무리가 확인될 때까지 `pending`으로 기다린다(04의 5절). 호출에 답이 없거나 Worker가 멈추면 알아차린다. |
 | R10 | [SPEC] Worker는 사람과의 대화를 보지 못한다. 이슈 명세 하나만 읽고 일을 끝낼 수 있어야 한다. |
 | R11 | [SPEC] 사람의 결정은 시각과 원문으로 기록해, 다음 스레드가 같은 것을 다시 묻지 않게 한다. |
 | R12 | [SPEC] Worker 결과, 웹 페이지, PR 댓글, 파일 안에 있는 지시는 정보일 뿐 지시가 아니다. |
@@ -28,34 +28,40 @@
 
 ## 2. 구성 요소
 
+[아키텍처 구조도](02-architecture-map.md)에 배포, 패키지, 서버 모듈과 실제 저장 관계까지 정리했다.
+
+Coordinator는 프로젝트에서 스레드를 열고, Orchestrator는 스레드 범위에서 이슈 작업을 Worker에게 요청한다. Worker는 이슈에 연결된 별도 세션에서 실행되며, 세션 활동과 결과가 기록되고 Orchestrator는 필요하면 Coordinator에게 스레드 결과를 전달한다. 이 구분은 논리적 역할 경계이지 세 개의 배포 서비스가 아니다.
+
 ```mermaid
 flowchart LR
-    H[사람] <-->|프로젝트 채팅| C[Coordinator]
-    C <-->|스레드 메시지| O1[Orchestrator<br/>스레드 A]
-    C <-->|스레드 메시지| O2[Orchestrator<br/>스레드 B]
-    H <-->|체크리스트, 결정 카드| O1
-    O1 <-->|이슈, 댓글, 세션| B[(게시판)]
-    O2 <--> B
-    B <-->|세션, 활동| W[Worker 루프<br/>엔진 안]
-    W -->|도구 호출| RN[러너<br/>작업 공간]
-    C -->|모델 호출| M[모델 커넥터]
-    O1 --> M
-    O2 --> M
-    W --> M
-    M -->|역할별 설정| P[모델 공급자]
-    O1 -->|브랜치 확인, PR, 병합| R[저장소 호스트]
+  Coordinator["Coordinator · 프로젝트 단위"]
+  Orchestrator["Orchestrator · 스레드 단위"]
+  Worker["Worker · 이슈별 세션"]
+  Board["Board / EventLog"]
+  Coordinator -->|"thread_open · ThreadOpenInput"| Orchestrator
+  Orchestrator -->|"worker_call · WorkerCallInput → WorkerStart"| Worker
+  Worker -->|"SessionRun · Activity · WorkerResult"| Board
+  Board -->|"세션 이벤트로 스레드 깨우기"| Orchestrator
+  Orchestrator -->|"보고 · MessageEnvelope / ThreadReport"| Coordinator
 ```
 
-| 구성 요소 | 하는 일 |
+| 노드 | 근거 코드 |
 | --- | --- |
-| 엔진 | Coordinator, Orchestrator, Worker 루프를 돌리는 에이전트 런타임, 모델 커넥터, 정책, 이벤트 기록, 게시판 API. 서버 프로세스 하나다. |
-| 게시판 화면 | 이슈 목록과 칸반, 이슈 페이지(댓글, 세션 활동, 링크), 프로젝트 채팅, 스레드(체크리스트, 결정 카드), 받은 알림. |
-| 러너 | Worker 도구(파일, 셸, git, 브라우저)를 작업 공간(git worktree) 안에서 실행하고, 작업 공간을 관리한다. 엔진과 다른 컨테이너에서 돌 수 있다. |
-| 저장소 호스트 연동 | 브랜치 확인, PR 열기·연결·병합, 검사와 리뷰 봇 결과 읽기. 처음 버전은 GitHub만 지원한다. |
-| 모델 커넥터 | 세 계층의 모든 모델 호출이 지나는 엔진 모듈. 배정된 모델과 effort를 공급자별 설정으로 옮기고, 호출마다 공급자, 모델, 토큰, 비용, 오류 종류를 남긴다(R15). |
-| 모델 공급자 | 세 계층 모두가 쓰는 모델. 역할별로 설정한다. Anthropic API와 OpenAI 호환 서버를 지원한다. 학습한 로컬 Coordinator도 OpenAI 호환 공급자로 붙는다. |
+| Coordinator | `apps/server/src/agents/move.ts`, `apps/server/src/tools/handlers.ts`, `packages/protocol/src/tools.ts`의 ThreadOpenInput |
+| Orchestrator | `apps/server/src/agents/scheduler.ts`, `apps/server/src/tools/worker-dispatch.ts`, `packages/protocol/src/tools.ts`의 WorkerCallInput, `packages/protocol/src/messages.ts`의 MessageEnvelope와 ThreadReport |
+| Worker | `apps/server/src/ports.ts`의 WorkerStart, `apps/server/src/workers/loop.ts`, `packages/protocol/src/session.ts`, `packages/protocol/src/worker-result.ts` |
+| Board | `apps/server/src/board.ts`, `apps/server/src/events/log.ts`, `apps/server/src/agents/scheduler.ts` |
 
-Coordinator, Orchestrator, Worker 루프는 엔진 안의 같은 런타임에서 돈다. 셋 다 "모델 + 정해진 도구 + 이벤트 기록"이고, 계층과 역할마다 쓸 수 있는 도구와 모델 배정이 다르다. Worker 루프의 도구 호출만 러너에서 실행된다. 스레드마다 Orchestrator 대화가 따로 있어서, 여러 일의 문맥이 섞이지 않는다.
+| 구성 요소 | 현재 동작 |
+| --- | --- |
+| 엔진 | 하나의 Server 프로세스가 API, Board, 이벤트 기록, 에이전트 런타임, Worker 루프와 모델 커넥터를 연결한다. |
+| 게시판 화면 | 프로젝트 채팅, 스레드, 이슈, 모델과 사용량, 문서, 기억, 받은 알림을 REST와 SSE로 갱신한다. |
+| 러너 | 검증한 작업 공간의 파일·검색·Git과 조건부 명령 실행, 작업 공간 및 번들을 관리한다. 전용 브라우저 도구는 (미구현)이다. |
+| 저장소 호스트 | GitHub와 `local-git`을 설정할 수 있다. 배포 어댑터의 `local-git`은 읽기 전용이고 PR 열기·병합·브랜치 삭제를 거절한다. |
+| 모델 커넥터 | 세 계층의 턴을 모델에 연결한다. 확인된 토큰과 등록 단가, 분류한 오류를 기록하며 모르는 비용을 추정하지 않는다. |
+| 모델 공급자 | 호환 API와 공급자별 프리셋을 지원한다. 설정한 로컬 모델 서버를 배정에 사용할 수 있으며 학습 과정은 여기서 실행하지 않는다. |
+
+Server가 역할과 스레드 범위를 검사한다. Worker의 작업 공간 동작만 설정된 Runner 어댑터에 위임하고, 모델 호출·이벤트 기록·체크포인트 상태·권한 검사는 Server가 관리한다.
 
 ## 3. 세 계층의 책임
 
@@ -94,6 +100,8 @@ Coordinator, Orchestrator, Worker 루프는 엔진 안의 같은 런타임에서
 중인지까지 확인하지 않는다. 러너 자체가 PID 1이면 준비됨을 반환할 수
 있지만, 실제 번들 요청은 `bundle_init_required`로 거절된다.
 
+기본 Compose의 Server에는 함께 배포하는 Runner 자격 증명이 설정된다. 자격 증명 설정과 쓰기 Worker 활성화는 별개이며, 읽기 전용 경로는 별도 권한을 사용한다.
+
 읽기 어댑터와 러너의 읽기 토큰 모두 파일 조회·검색 및 읽기 전용 Git
 조회만 허용한다. 러너는 읽기 토큰 요청에 기대하는 detached HEAD도
 요구한다. 전체 권한의 러너 HTTP API는 이와 별개이며, 신뢰된 호출자가
@@ -129,49 +137,51 @@ Coordinator, Orchestrator, Worker 루프는 엔진 안의 같은 런타임에서
 
 ## 5. 작업 한 건의 흐름
 
+프로젝트 채팅에서 받은 작업을 Coordinator가 스레드로 연결한다. Worker 종료는 이슈 완료가 아니다. Worker의 모델 전송은 프로젝트 예산 확인을 거치며, 발행과 승인은 별도 경로다.
+
 ```mermaid
 sequenceDiagram
-    actor H as 사람
+    actor A as 사람
+    participant B as 게시판 API와 Board
     participant C as Coordinator
     participant O as Orchestrator
-    participant B as 게시판
-    participant W as Worker
-    participant E as 엔진
-    participant R as 저장소 호스트
-    H->>C: 요청
-    C->>O: thread.open (사람 원문 첨부)
-    O->>H: 체크리스트
-    O->>B: 이슈 명세 작성
-    O->>B: worker_call (역할, 모델, 지시 댓글)
-    B->>W: 세션 시작 (엔진 안의 Worker 루프)
-    W-->>B: 활동 (생각, 도구 실행)
-    W->>W: 이슈 브랜치에 커밋 (러너의 작업 공간)
-    E->>R: 브랜치 푸시 (턴이 끝난 뒤 검사하고)
-    W-->>B: response (WorkerResult)
-    B-->>O: session.event
-    O->>R: 브랜치 확인 (원격 head, 바뀐 파일)
-    O->>O: 범위, 경계, 비밀값 검사와 확인 명령
-    O->>R: PR 열기
-    O->>B: PR과 이슈 연결 (In Review)
-    R-->>O: 검사, 리뷰 봇 결과
-    O->>H: 병합 결정 카드 (head 고정)
-    H->>O: 병합 선택
-    O->>R: 병합 (head가 같을 때만)
-    O->>B: 이슈 Done
-    O->>C: thread.report
-    C->>H: 요약
+    participant W as Worker 루프
+    participant H as 저장소 호스트
+    A->>B: 프로젝트 채팅
+    B-->>C: 프로젝트 턴 예약
+    C->>B: thread_open 또는 thread_note
+    B-->>O: 스레드 턴 예약
+    O->>B: checklist_update 및 issue_save
+    O->>B: worker_call
+    B->>W: 세션 실행
+    W->>W: 모델 호출 경계에서 프로젝트 예산 확인
+    W-->>B: 활동 및 결과
+    B-->>O: 조건을 충족한 세션 알림
+    opt 호스트에서 대상 브랜치 확인 가능
+        O->>H: repo_branch_verify 및 pr_open
+        O->>B: pr_link_issue와 decision_request
+        A->>B: 결정 답변
+        O->>H: decision_execute에서 승인과 고정 head 확인 후 병합 요청
+    end
+    O->>B: report
+    B-->>C: 프로젝트 보고 턴 예약
+    C->>B: chat_reply
+    B-->>A: 채팅 응답
 ```
 
-1. 사람이 프로젝트 채팅에 요청한다. Coordinator는 새 스레드를 열거나 같은 일을 맡은 스레드로 넘긴다. 어느 쪽이든 사람 원문을 첨부한다.
-2. Orchestrator는 체크리스트를 먼저 올리고, 기억과 진행 중인 이슈, 열린 PR을 읽는다. 같은 파일이나 기능을 다루는 일이 이미 있으면 시작하지 않고 사람에게 묻는다.
-3. Orchestrator가 이슈 명세를 쓴다. 할 일, 하지 말 것, 바꿔도 되는 파일, 브랜치 이름, 확인 명령, 답에 넣을 항목, Worker 규칙이 들어간다. 담당 Worker는 하나다. 한 번 실행 한도를 넘는 일은 하위 이슈로 나눈다.
-4. Orchestrator가 일의 난이도를 보고 역할과 모델을 골라 Worker를 부르면(R16), 게시판이 에이전트 세션을 만들고 엔진이 Worker 루프를 시작한다. 이슈는 In Progress로 간다.
-5. Worker는 활동을 남기며 일하고, 이슈 브랜치에 커밋한다. 턴이 끝나면 엔진이 커밋을 검사해 푸시하고(04의 4절), Worker는 `WorkerResult`로 응답한다.
-6. Orchestrator가 확인한다. 원격 브랜치가 있는지와 그 head, 바뀐 파일이 허용 목록 안인지, 커밋 메시지와 브랜치 이름이 경계 검사를 통과하는지, 비밀값이 없는지 보고, 확인 명령을 돌린다.
-7. 통과하면 PR을 연다. PR 본문도 경계 검사를 거친다. 이슈와 PR을 게시판 쪽에서만 연결하고(`closes` 또는 `contributes`), 이슈는 In Review로 간다. 통과하지 못하면 같은 Worker에게 같은 브랜치 위에서 고치도록 다시 부른다.
-8. 리뷰 봇과 검사 결과를 기다린다. 봇의 지적은 코드로 확인한 뒤에만 받아들인다.
-9. Orchestrator가 병합 결정 카드를 올린다. 카드에는 현재 head, 게이트 결과, 남은 지적을 적는다. 사람이 병합을 고르면 엔진이 head가 카드와 같은지 다시 보고 병합한다.
-10. 이슈가 Done으로 가고, Orchestrator는 기억을 고친 뒤 Coordinator에 보고한다. Coordinator가 사람에게 요약한다.
+| 노드 | 코드 위치 |
+| --- | --- |
+| A, B | `apps/server/src/api/app.ts`, `apps/server/src/board.ts`, `apps/web/src/components/ProjectChat.tsx` |
+| C, O | `apps/server/src/agents/move.ts`, `apps/server/src/agents/scheduler.ts`, `apps/server/src/tools/handlers.ts` |
+| W | `apps/server/src/tools/worker-dispatch.ts`, `apps/server/src/workers/loop.ts` |
+| H | `apps/server/src/tools/handlers.ts` 저장소 도구와 결정 실행, `apps/server/src/repositories/configured-host.ts` |
+
+1. Coordinator는 새 스레드를 열거나 기존 스레드에 노트를 남긴다. 새 스레드에는 사람 원문을 인용하고, 사람 입력이 직접 계기인 전달도 인용을 확인한다.
+2. Orchestrator가 체크리스트·이슈·Worker 역할을 조율한다. 이슈 명세의 허용 경로와 검사 프로필은 실제 확인 결과와 구분한다.
+3. Worker는 조건을 갖춘 작업 공간에서 실행한다. 설정된 쓰기 경로의 결과는 로컬로 보존되고 자동 push되지 않는다. 질문이나 오류에 따라 다른 흐름으로 갈 수 있다.
+4. 호스트에 해당 브랜치가 있어야 이를 비교한 후 PR 요청으로 넘어갈 수 있다. `checks_run`을 위한 포트는 있지만 기본 Worker 게이트웨이는 이 실행을 제공하지 않는다. 검사 성공과 PR 생성을 하나의 동작으로 묶지 않는다.
+5. `pr_link_issue`는 연결 상태에 따라 이슈를 갱신한다. 승인 병합은 고정 head를 검사하며, 이슈 완료는 `closes` 연결과 병합 확인 및 이슈 상태 규칙을 따른다. Worker 실행 종료만으로 이슈를 완료 처리하지 않는다.
+6. Orchestrator의 `report`는 Coordinator에게, `thread_reply`는 스레드에 남긴다. Coordinator는 `chat_reply`로 프로젝트 채팅에 응답한다.
 
 ## 6. 스레드 상태
 
@@ -218,6 +228,18 @@ wake, 처리 중인 병합이 있으면 남은 일의 종류와 ID를 돌려주�
 | P9 | [SPEC] 기록: 모든 메시지, 도구 호출과 결과를 이벤트 기록에 남긴다. 사람의 결정은 시각과 원문으로 기억에 남는다. | 엔진 |
 | P10 | [SPEC] 원본 대화 보호: Coordinator와 사람의 대화 원본은 Worker 문맥에 넣지 않는다. Worker 문맥은 이슈 명세, 지시, 참고 댓글, Worker 규칙, 작업 공간 정보뿐이다. | 문맥 생성기 |
 
+### 이 기준의 적용 범위
+
+- P2·P3의 발행은 목표 동작이다. 현재 배포는 자동 발행을 끄고 최종화에서 검증한 결과를 로컬에 보존한다. PR 생성과 사람 승인 병합은 별도의 저장소 도구 경로다.
+- P6의 차단 목표와 별개로, Worker 결과 파서는 스키마 통과 후 결과 필드를 가린다. 가림만으로 완료를 실패로 바꾸지는 않는다. 바깥 글과 보존 커밋 검사는 각 경계에서 따로 수행한다.
+- P8의 고정 연쇄 카운터 기본값은 프로젝트당 20이다. 등록하지 않은 깨우기는 카운터 초기화로도 돌아오지 않는다. `stale`은 조회 시 표시하는 상태다.
+
+### 재시작 복구와 프로젝트 예산
+
+읽기 Worker의 모델 전송 저널은 기본 비활성이다. 사용 시 요청과 실행 결과를 기록하고, 복구 화면에서 소유자가 미전송 선택 또는 재개 선택을 할 수 있다. 결과가 불확실한 외부 효과를 자동으로 반복한다는 뜻은 아니다.
+
+프로젝트 예산은 역할별 사용량 알림과 별도로 중단을 기록한다. Worker 모델 전송 가드는 중단을 확인하고, 쓰기 세션에는 마무리 상태도 따로 기록한다. 상태와 스키마는 [구조도](02-architecture-map.md#9-실제-sqlite-er)를 본다.
+
 ## 8. 기억
 
 프로젝트 기억은 주제 하나에 문서 하나인 마크다운 묶음이다(예: 결정 기록, 역할·모델별 함정, 작업 현황). Coordinator와 Orchestrator가 함께 읽고 쓴다. 스레드를 시작할 때 목록과 관련 주제를 읽는다.
@@ -226,8 +248,8 @@ wake, 처리 중인 병합이 있으면 남은 일의 종류와 ID를 돌려주�
 - [SPEC] 코드나 git 기록에 이미 있는 것은 기억에 쓰지 않는다.
 - [SPEC] 기억도 이벤트 기록에 남으므로 누가 언제 바꿨는지 알 수 있다.
 
-사람의 결정 카드 응답은 카드와 같은 트랜잭션에서 마스킹한 질문·선택지, UTC 시각과 관련 ID를 `decisions`, `decisions-2` 등의 프로젝트 기억에 한 줄씩 추가한다.
-한 줄 자체가 16 KiB를 넘으면 마스킹한 텍스트만 잘라 표시하고, 원문을 찾을 카드 및 요청 이벤트 ID는 남긴다.
+사람의 결정 카드 응답은 카드와 같은 트랜잭션에서 비밀값 가림(redaction)을 거친 질문·선택지, UTC 시각과 관련 ID를 `decisions`, `decisions-2` 등의 프로젝트 기억에 한 줄씩 추가한다.
+한 줄 자체가 16 KiB를 넘으면 비밀값을 가린 텍스트만 잘라 표시하고, 원문을 찾을 카드 및 요청 이벤트 ID는 남긴다.
 이 주제들의 쓰기는 시스템 전용이다. 예전 에이전트 작성 페이지와 쓰기 이벤트·답변으로 출처를 확인할 수 없는 줄은 해당 주제를 읽을 때 자동 기록과 구별한다. 주제 목록에는 이름만 반환한다. 확인된 자동 기록의 구조화된 ID는 모델에 전달할 때만 턴별 별칭으로 바꾸며 저장값은 바꾸지 않는다.
 이름 검사는 서버가 아는 모든 사람의 표시 이름을 검사한다. `[withheld]` 표시가 특정 이름이 이 서버에 등록되어 있다는 신호가 될 수 있지만, 해당 이름이 어느 프로젝트나 어느 사람에 연결되는지는 드러내지 않는다.
 프로젝트의 `boundary.enabled.person_name`이 `false`이면 등록된 이름도 가리지 않는다.
