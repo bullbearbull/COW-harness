@@ -5,6 +5,23 @@ describe("installation token display masking", () => {
   const prefix = ["ghs", "1234567", ""].join("_");
   const token =
     prefix + [["eyJ", "H".repeat(29)].join(""), "p".repeat(134), "s".repeat(340)].join(".");
+  const oldToken = ["ghp", "a1B2".repeat(9)].join("_");
+  it.each(
+    ["x", "9", "_", "-", "prefix_", oldToken].flatMap((before) =>
+      ["", "_", ".", "/"].map((after) => [before, after] as const),
+    ),
+  )("masks the whole adjacent installation token (%j … %j)", (before, after) => {
+    const masked = reviewDisplayText(before + token + after, "");
+    expect(masked).toBe(
+      (before === oldToken ? "<SECRET>" : before) + "<SECRET>" + (after === "_" ? "" : after),
+    );
+  });
+
+  it("masks the whole installation token after an OpenAI-shaped key", () => {
+    const adjacent = ["sk", "a".repeat(21)].join("-");
+    expect(reviewDisplayText(adjacent + token, "")).toBe("<SECRET><SECRET>");
+  });
+
   it.each([
     ["", "", "<SECRET>"],
     ["a token ", " in a sentence", "a token <SECRET> in a sentence"],

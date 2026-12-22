@@ -33,12 +33,7 @@ export const ENTROPY_HEX_THRESHOLD = 3.0;
 
 /** One known format: the kind, and a global pattern whose group 1 is the value. */
 const KNOWN_FORMATS: readonly { kind: SecretKind; pattern: RegExp; valueGroup: number }[] = [
-  {
-    kind: "github_token",
-    pattern:
-      /(?:ghs_[0-9]{1,32}_eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{36,})/g,
-    valueGroup: 0,
-  },
+  { kind: "github_token", pattern: /gh[pousr]_[A-Za-z0-9]{36,}/g, valueGroup: 0 },
   { kind: "github_token", pattern: /github_pat_[A-Za-z0-9_]{22,}/g, valueGroup: 0 },
   { kind: "anthropic_key", pattern: /sk-ant-[A-Za-z0-9_-]{20,}/g, valueGroup: 0 },
   { kind: "openai_key", pattern: /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g, valueGroup: 0 },
@@ -50,6 +45,12 @@ const KNOWN_FORMATS: readonly { kind: SecretKind; pattern: RegExp; valueGroup: n
     kind: "private_key",
     pattern:
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*$)/g,
+    valueGroup: 0,
+  },
+  {
+    // Keep this after OpenAI detection so a touching token does not suppress the earlier key.
+    kind: "github_token",
+    pattern: /ghs_[0-9]{1,32}_eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,}/g,
     valueGroup: 0,
   },
   {

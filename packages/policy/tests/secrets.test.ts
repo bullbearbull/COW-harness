@@ -364,6 +364,24 @@ describe("stateless installation token masking", () => {
   const token =
     prefix + [["eyJ", "H".repeat(29)].join(""), "p".repeat(134), "s".repeat(340)].join(".");
 
+  const oldToken = ["ghp", "a1B2".repeat(9)].join("_");
+  it.each(
+    ["x", "9", "_", "-", "prefix_", oldToken].flatMap((before) =>
+      ["", "_", ".", "/"].map((after) => [before, after] as const),
+    ),
+  )("masks the whole adjacent installation token (%j … %j)", (before, after) => {
+    const { findings } = redactSecrets(before + token + after);
+    expect(
+      findings.some(
+        ({ start, end }) => start <= before.length && end >= before.length + token.length,
+      ),
+    ).toBe(true);
+  });
+
+  it("retains the full mask when an OpenAI-shaped key touches an installation token", () => {
+    expect(redactSecrets(["sk", "a".repeat(21)].join("-") + token).text).toBe("<SECRET>");
+  });
+
   it.each([
     ["", ""],
     ["a token ", " in a sentence"],
