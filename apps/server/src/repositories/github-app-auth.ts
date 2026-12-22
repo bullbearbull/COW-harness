@@ -7,7 +7,7 @@ import { configuredApi } from "./configured-host.js";
 const KEY_LIMIT = 32 * 1024;
 const BODY_LIMIT = 256 * 1024;
 const TOKEN_LIMIT = 8 * 1024;
-const TTL = 60 * 60 * 1000;
+const TTL = 65 * 60 * 1000;
 type Purpose = "push" | "pull_request";
 type Failure =
   | "invalid_config"
@@ -187,7 +187,8 @@ export function githubAppTokenIssuer(
           Accept: "application/vnd.github+json",
           Authorization: `Bearer ${bearer}`,
           "Content-Type": "application/json",
-          "X-GitHub-Api-Version": "2026-03-10",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "cow-harness",
         },
         body: JSON.stringify({
           repository_ids: [Number(repo)],

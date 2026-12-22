@@ -168,14 +168,13 @@ DB나 로그에 저장하지 않는다. 예외적으로 웹 화면에 직접 입
 
 쓰기 Worker는 전체 Git 기록이 64 MiB 이하의 자체 완결 번들에 들어가는 저장소만 지원한다. 한도를 넘는 내보내기는 해당 head와 작업 공간을 잠가 운영자 확인을 기다린다.
 
-### GitHub App token issuer (not wired to publication)
+### GitHub App 설치 토큰 발급기
 
-The optional `deploy/docker-compose.github-publish.yml` overlay sets these
-server-only values. It does not enable publication.
+발급기는 아직 운영 호출 경로나 발행에 연결하지 않았다. 네 값을 모두 비워 두면 발급기를 구성하지 않는다.
 
-| Name | Value |
-| --- | --- |
-| `COW_GITHUB_APP_ID` | Positive numeric GitHub App ID |
-| `COW_GITHUB_APP_INSTALLATION_ID` | Positive numeric installation ID |
-| `COW_GITHUB_APP_REPOSITORY_ID` | Positive numeric ID of the only allowed repository |
-| `COW_GITHUB_APP_PRIVATE_KEY_FILE` | Absolute path to the RSA private key file, never its contents |
+| 이름 | 읽는 앱 | 기본값 | 필수 여부 | 설명 |
+| --- | --- | --- | --- | --- |
+| `COW_GITHUB_APP_ID` | 서버 | 없음 | 발급기 사용 시 | GitHub App의 양의 정수 ID |
+| `COW_GITHUB_APP_INSTALLATION_ID` | 서버 | 없음 | 발급기 사용 시 | 설치의 양의 정수 ID |
+| `COW_GITHUB_APP_REPOSITORY_ID` | 서버 | 없음 | 발급기 사용 시 | 유일하게 허용할 저장소의 양의 정수 ID |
+| `COW_GITHUB_APP_PRIVATE_KEY_FILE` | 서버 | 없음 | 발급기 사용 시 | 서버 프로세스가 보는 RSA 개인 키 파일의 절대 경로. 키 내용을 환경 변수로 받지 않는다. |

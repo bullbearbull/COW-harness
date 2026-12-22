@@ -75,6 +75,8 @@ it.each(["push", "pull_request"] as const)(
     const [url, options] = fetcher.mock.calls[0] ?? [];
     expect(url).toBe("https://example.org/api/v3/app/installations/34/access_tokens");
     expect(options?.redirect).toBe("manual");
+    expect(new Headers(options?.headers).get("x-github-api-version")).toBe("2022-11-28");
+    expect(new Headers(options?.headers).get("user-agent")).toBe("cow-harness");
     expect(JSON.parse(String(options?.body))).toEqual({
       repository_ids: [56],
       permissions: { [permission]: "write" },
@@ -116,7 +118,7 @@ it.each([
   { permissions: { contents: "write", issues: "read" } },
   { permissions: { contents: "read" } },
   { expires_at: new Date(now - 1).toISOString() },
-  { expires_at: new Date(now + 3600_001).toISOString() },
+  { expires_at: new Date(now + 3900_001).toISOString() },
   { token: "" },
   { token: "a\nb" },
   { token: "x".repeat(8193) },
@@ -173,4 +175,28 @@ it("loads only valid RSA key files on demand without exposing the path", async (
     await expect(issue?.("push")).rejects.toThrow(/^invalid_key$/);
     expect(fetcher).not.toHaveBeenCalled();
   }
+});
+
+it("allows up to five minutes of installation-token clock skew", async () => {
+  const fetcher = vi.fn<typeof fetch>(async () =>
+    reply({ expires_at: new Date(now + 3660_000).toISOString() }),
+  );
+  const issue = githubAppTokenIssuer(env, fetcher, () => now);
+  expect((await issue?.("push"))?.expiresAt).toBe(now + 3660_000);
+});
+
+it.each(["EC", "oversized"] as const)("rejects %s key material with no request", async (kind) => {
+  const path = join(dir, kind);
+  const keyData =
+    kind === "EC"
+      ? generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
+          type: "pkcs8",
+          format: "pem",
+        })
+      : "x".repeat(32 * 1024 + 1);
+  await writeFile(path, keyData, { mode: 0o600 });
+  const fetcher = vi.fn<typeof fetch>();
+  const issue = githubAppTokenIssuer({ ...env, COW_GITHUB_APP_PRIVATE_KEY_FILE: path }, fetcher);
+  await expect(issue?.("push")).rejects.toThrow(/^invalid_key$/);
+  expect(fetcher).not.toHaveBeenCalled();
 });
