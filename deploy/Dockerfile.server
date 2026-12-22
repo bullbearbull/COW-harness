@@ -32,7 +32,8 @@ COPY packages/protocol/package.json ./packages/protocol/package.json
 
 RUN npm_config_build_from_source=true npm_config_nodedir=/usr/local \
     pnpm --filter @cow-harness/server... --filter @cow-harness/repo-host... install --prod --frozen-lockfile \
-      --allow-build=better-sqlite3
+      --allow-build=better-sqlite3 \
+    && chmod 0644 /app/pnpm-workspace.yaml
 
 COPY apps/server/src ./apps/server/src
 COPY apps/runner/src ./apps/runner/src
@@ -42,9 +43,11 @@ COPY packages/protocol/src ./packages/protocol/src
 
 FROM node:24-bookworm-slim AS runtime
 
+# Use the build-stage dependencies as-is; do not reinstall them at startup.
 ENV NODE_ENV=production \
     COREPACK_HOME=/opt/corepack \
-    COREPACK_ENABLE_NETWORK=0
+    COREPACK_ENABLE_NETWORK=0 \
+    pnpm_config_verify_deps_before_run=false
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
@@ -58,8 +61,10 @@ COPY --from=web-build /app/apps/web/dist /app/apps/web/dist
 USER node
 WORKDIR /app/apps/server
 
-# Fail the build if the non-root runtime cannot open the SQLite addon.
-RUN node -e 'const Database = require("better-sqlite3"); new Database(":memory:").close()'
+# Check that the non-root runtime can read pnpm configuration and load the SQLite addon.
+RUN test -r ../../pnpm-workspace.yaml \
+    && test "$(pnpm config get verify-deps-before-run)" = false \
+    && pnpm exec node -e 'const Database = require("better-sqlite3"); new Database(":memory:").close()'
 
 EXPOSE 8080
 CMD ["pnpm", "start"]
