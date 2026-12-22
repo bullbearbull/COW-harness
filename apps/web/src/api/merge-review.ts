@@ -80,7 +80,7 @@ export function newMergeAnswerKey(): string {
 // Display-only masking for untrusted source patches, file names and provider check names.
 // The web image has no server/policy sources at build time.
 const KNOWN_CREDENTIALS = [
-  /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/g,
+  /\b(?:(?:ghs_[0-9]{1,32}_eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{36,})|github_pat_[A-Za-z0-9_]{22,})/g,
   /\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\b(?:xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|lin_(?:api|oauth)_[A-Za-z0-9]{32,})/g,

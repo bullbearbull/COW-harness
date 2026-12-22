@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -352,4 +353,51 @@ it.each(["separate", "nested"] as const)("limits scanning work across %s URL pie
     line: kind === "nested" ? 1 : count,
   });
   expect(elapsed).toBeLessThan(2_500);
+});
+
+describe("stateless installation token masking", () => {
+  const prefix = ["ghs", "1234567", ""].join("_");
+  const token =
+    prefix + [["eyJ", "H".repeat(29)].join(""), "p".repeat(134), "s".repeat(340)].join(".");
+
+  it.each([
+    ["", ""],
+    ["a token ", " in a sentence"],
+    ["the trailing token ", ""],
+    ["before ", ", next"],
+    ["https://x-access-token:", "@example.test/repo"],
+    ["token=", ""],
+    ["Authorization: Bearer ", ""],
+  ])("redacts the entire credential with prefix %j and suffix %j", (before, after) => {
+    const input = before + token + after;
+    expect(redactSecrets(input).text).toBe([before, "<SECRET>", after].join(""));
+    expect(checkSecrets(input).ok).toBe(false);
+  });
+
+  it.each(["ghp", "gho", "ghu", "ghs", "ghr"])("preserves detection for %s", (kind) => {
+    const old = [kind, "a1B2".repeat(9)].join("_");
+    expect(scanSecrets(old)).toEqual(scanLegacySecrets(old));
+    expect(redactSecrets(old).text).toBe("<SECRET>");
+  });
+
+  it.each(["example", "eyJabcdefghijk"])("does not match a short lookalike %s", (suffix) => {
+    const input = ["ghs", "123", suffix].join("_");
+    expect(scanSecrets(input)).toEqual([]);
+  });
+
+  it("bounds scanning a 256 KiB prefix-only input in the GitHub rule", () => {
+    // Exercise only the production GitHub rule: the independent JWT rule is not timed here.
+    const source = readFileSync(new URL("../src/secrets.ts", import.meta.url), "utf8");
+    const rule = /kind: "github_token",\s*pattern:\s*\/([^\r\n]+)\/g/.exec(source)?.[1];
+    expect(rule).toBeDefined();
+    const matcher = new RegExp(rule ?? "(?!)", "g");
+    const prefixOnly = ["ghs", "1", "eyJaaaaaaaa"].join("_");
+    const input = prefixOnly
+      .repeat(Math.ceil((256 * 1024) / prefixOnly.length))
+      .slice(0, 256 * 1024);
+    const start = performance.now();
+    expect(matcher.test(input)).toBe(false);
+    const duration = performance.now() - start;
+    expect(duration).toBeLessThan(1_500);
+  });
 });
