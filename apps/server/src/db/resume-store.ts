@@ -490,9 +490,13 @@ export class ResumeStore {
         return (
           prompt.every((m) => m.role === "system" || m.role === "user") &&
           !this.sqlite
-            .prepare(`SELECT 1 FROM resume_model_request
-            WHERE project_id=? AND session_id=? AND (generation<>? OR request_key<>?)`)
-            .get(...request(key))
+            .prepare(`SELECT 1 FROM resume_model_request r
+            WHERE project_id=? AND session_id=? AND (generation<>? OR request_key<>?)
+              AND NOT EXISTS (SELECT 1 FROM resume_model_boundary b
+                WHERE (b.project_id,b.session_id,b.generation,b.request_key) =
+                  (r.project_id,r.session_id,r.generation,r.request_key)
+                  AND b.role_id=? AND (b.owner_generation,b.checkpoint) > (?,1))`)
+            .get(...request(key), boundary.roleId, boundary.ownerGeneration)
         );
       }
       // prepareStep increments the owner checkpoint before journaling; SDK retries share it.
