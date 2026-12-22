@@ -54,12 +54,14 @@ const KNOWN_FORMATS: readonly { kind: SecretKind; pattern: RegExp; valueGroup: n
   },
   {
     kind: "jwt",
-    pattern: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
-    valueGroup: 0,
+    // Skip an unmatched first segment once, instead of retrying every embedded eyJ.
+    pattern: /(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})|eyJ[A-Za-z0-9_-]{8,}/g,
+    valueGroup: 1,
   },
   {
     kind: "url_credentials",
-    pattern: /[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:([^\s/@]+)@/g,
+    // Find the delimiter first so a long non-URL run is not rescanned from every letter.
+    pattern: /:\/\/(?<=[a-z][a-z0-9+.-]*:\/\/)[^\s:/@]+:([^\s/@]+)@/g,
     valueGroup: 1,
   },
   {
@@ -71,7 +73,8 @@ const KNOWN_FORMATS: readonly { kind: SecretKind; pattern: RegExp; valueGroup: n
 ];
 
 const ENTROPY_CHUNK = /[A-Za-z0-9+/=_-]{20,}/g;
-const URL_START = /[a-z][a-z0-9+.-]*:\/\//gi;
+// Only the end of the scheme is needed; anchor the work at the delimiter.
+const URL_START = /:\/\/(?<=[a-z][a-z0-9+.-]*:\/\/)/gi;
 const HEX_ONLY = /^[0-9a-f]+$/;
 const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const INTEGRITY = /^sha(?:1|256|384|512)-/;

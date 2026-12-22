@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -290,6 +289,11 @@ describe("scanSecrets indexed ranges", () => {
       () => `scheme://user:${GITHUB_TOKEN}@example.test/${entropy()}`,
       () => entropy(),
       () => "plain text",
+      () => ":// user:pw@ HTTP://user:pw@host",
+      () => "1.2http://user:pw@host 12.34://user:pw@host",
+      () => "eyJaaaaaaaa.bbbbbbbb eyJaaaaaaaa.bbbbbbbb.cccccccc",
+      () => "eyJaaaaaaaa.bbbbbbbb.cccccccc.dddddddd",
+      () => "eyJaaaaaaaaeyJdddddddd.bbbbbbbb eyJaaaaaaaa.bbbbbbbb.cccccccc",
     ];
     const separators = ["", " ", " : ", "\n", "\r\n", ",", "/", "🍃", "?"];
     const inputs = [
@@ -385,19 +389,28 @@ describe("stateless installation token masking", () => {
     expect(scanSecrets(input)).toEqual([]);
   });
 
-  it("bounds scanning a 256 KiB prefix-only input in the GitHub rule", () => {
-    // Exercise only the production GitHub rule: the independent JWT rule is not timed here.
-    const source = readFileSync(new URL("../src/secrets.ts", import.meta.url), "utf8");
-    const rule = /kind: "github_token",\s*pattern:\s*\/([^\r\n]+)\/g/.exec(source)?.[1];
-    expect(rule).toBeDefined();
-    const matcher = new RegExp(rule ?? "(?!)", "g");
+  it("bounds full scanning of a 256 KiB GitHub prefix-only input", () => {
     const prefixOnly = ["ghs", "1", "eyJaaaaaaaa"].join("_");
     const input = prefixOnly
       .repeat(Math.ceil((256 * 1024) / prefixOnly.length))
       .slice(0, 256 * 1024);
     const start = performance.now();
-    expect(matcher.test(input)).toBe(false);
+    expect(scanSecrets(input).some((finding) => finding.kind === "github_token")).toBe(false);
     const duration = performance.now() - start;
     expect(duration).toBeLessThan(1_500);
   });
+});
+
+it.each([
+  ["lowercase", "a"],
+  ["lowercase hex", "0123456789abcdef"],
+  ["base64", "AbcDef456+/Z"],
+  ["JWT prefix", "eyJaaaaaaaa"],
+  ["URL delimiter", "a://"],
+])("bounds full scanning of 1 MiB of %s", (_name, unit) => {
+  const size = 1024 * 1024;
+  const input = unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const started = performance.now();
+  scanSecrets(input);
+  expect(performance.now() - started).toBeLessThan(3_000);
 });
