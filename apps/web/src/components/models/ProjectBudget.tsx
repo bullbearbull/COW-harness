@@ -11,6 +11,22 @@ const statusText = {
   threshold_reached_unrecorded: "Stop threshold reached",
 };
 
+function signature(config: ProjectBudgetConfig | null): string {
+  return JSON.stringify(Object.entries(config ?? {}).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function StopPolicy({ config }: { config: ProjectBudgetConfig | null }) {
+  if (!config)
+    return <p>Save a budget and Worker work will pause automatically as usage nears the limit.</p>;
+  return (
+    <p>
+      {config.mode === "soft"
+        ? `Soft stop: New Worker work is blocked at ${config.maxPercent}%. Active work has up to ${config.graceMinutes} minutes to finish. Cancellation is requested at 100% or when that time expires.`
+        : "Hard stop: Cancellation is requested at 100% of the budget."}
+    </p>
+  );
+}
+
 export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision: number }) {
   const [view, setView] = useState<ProjectBudgetView | null>(null);
   const [draft, setDraft] = useState<{
@@ -76,6 +92,7 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
       {view && (
         <>
           <p>{statusText[view.status]}</p>
+          {(view.config || view.status === "unconfigured") && <StopPolicy config={view.config} />}
           {view.usage && (
             <p>
               Confirmed usage: {view.usage.knownUsed} / {view.config?.allowance}{" "}
@@ -133,7 +150,7 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
                   {saveError}
                 </p>
               )}
-              {saveError && draft && draft.previous !== view.config && (
+              {saveError && draft && signature(draft.previous) !== signature(view.config) && (
                 <button type="button" onClick={() => setDraft({ ...draft, previous: view.config })}>
                   Use latest settings with my edits
                 </button>
