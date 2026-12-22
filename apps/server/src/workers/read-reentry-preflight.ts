@@ -4,23 +4,14 @@ import type { Engine } from "../engine.js";
 import type { RunnerReadOnlyWorkspace } from "./runner-workspace.js";
 
 type Dependencies = Pick<Engine, "inspectReadReentry" | "board" | "connector">;
-type Conversation = {
-  projectId: string;
-  sessionId: string;
-  generation: number;
-  checkpoint: number;
-  prompt: unknown;
-};
-
 const held = (reason: string) => ({ state: "held" as const, reason });
 
-/** Internal preflight only. The caller must supply independently verified Worker history. */
+/** Internal preflight only. Conversation evidence comes from the durable journal. */
 export async function preflightReadReentry(
   engine: Dependencies,
   workspace: Pick<RunnerReadOnlyWorkspace, "verifySavedReadCheckout">,
   request: ReadReentryRequest,
   generation: number,
-  conversation: Conversation | undefined,
   signal: AbortSignal,
 ) {
   function inspect() {
@@ -32,14 +23,8 @@ export async function preflightReadReentry(
         ? undefined
         : engine.connector.prepareReadReplay(state.origin, row.model, row.effort);
     if (
-      !conversation ||
-      conversation.projectId !== request.projectId ||
-      conversation.sessionId !== request.sessionId ||
-      conversation.generation !== request.generation ||
-      conversation.checkpoint !== request.checkpoint ||
-      !Array.isArray(conversation.prompt) ||
       replay?.kind !== "ready" ||
-      !isDeepStrictEqual(replay.input.prompt, conversation.prompt)
+      !replay.store.verifyReentryConversation(state.origin, replay.input.prompt)
     )
       return held("conversation_unverified");
     return { ...state, prompt: replay.input.prompt };

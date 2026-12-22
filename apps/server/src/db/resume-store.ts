@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { validateRepo } from "../../../../packages/repo-host/src/names.js";
@@ -478,6 +479,104 @@ export class ResumeStore {
           model: string;
         }
       | undefined;
+  }
+
+  /** Match the SDK transcript to the preceding bound snapshot, model reply, and receipts. */
+  verifyReentryConversation(key: ResumeAttemptKey, prompt: unknown): boolean {
+    try {
+      const boundary = this.#reentryBoundary(key);
+      if (!boundary || !Array.isArray(prompt) || boundary.checkpoint < 1) return false;
+      if (boundary.checkpoint === 1) {
+        return (
+          prompt.every((m) => m.role === "system" || m.role === "user") &&
+          !this.sqlite
+            .prepare(`SELECT 1 FROM resume_model_request
+            WHERE project_id=? AND session_id=? AND (generation<>? OR request_key<>?)`)
+            .get(...request(key))
+        );
+      }
+      // prepareStep increments the owner checkpoint before journaling; SDK retries share it.
+      const previous = this.sqlite
+        .prepare(`SELECT generation, request_key AS requestKey, MAX(attempt) AS attempt
+        FROM resume_model_boundary WHERE project_id=? AND session_id=? AND role_id=?
+          AND owner_generation=? AND checkpoint=? GROUP BY generation, request_key LIMIT 2`)
+        .all(
+          key.projectId,
+          key.sessionId,
+          boundary.roleId,
+          boundary.ownerGeneration,
+          boundary.checkpoint - 1,
+        ) as Array<Pick<ResumeAttemptKey, "generation" | "requestKey" | "attempt">>;
+      const [prior, ambiguous] = previous;
+      if (
+        !prior ||
+        ambiguous ||
+        prior.generation !== key.generation ||
+        prior.requestKey === key.requestKey
+      )
+        return false;
+      const priorKey = { ...key, ...prior };
+      const replay = this.verifyReplay(priorKey, prior.attempt, boundary);
+      const prefix = replay.kind === "verified" ? ownData(replay.input, "prompt") : undefined;
+      const model = this.readAttempt(priorKey, prior.attempt);
+      const content = ownData(model?.result, "content");
+      if (
+        model?.outcome !== "completed" ||
+        !Array.isArray(content) ||
+        !Array.isArray(prefix) ||
+        !isDeepStrictEqual(prefix, prompt.slice(0, prefix.length))
+      )
+        return false;
+      const assistant = [];
+      const results: Array<{ toolCallId: string } & Record<string, unknown>> = [];
+      for (const part of content) {
+        const { providerMetadata, slot, ...body } = part;
+        if (body.type === "text" && body.text === "" && providerMetadata === undefined) continue;
+        if (body.type === "tool-call") {
+          if (slot !== results.length || results.some((r) => r.toolCallId === body.toolCallId))
+            return false;
+          const receipt = this.readToolReceipt(
+            { ...priorKey, slot, roleId: boundary.roleId },
+            this.toolInputDigest(body.toolName, body.input),
+          );
+          if (receipt.kind !== "candidate") return false;
+          results.push({
+            type: "tool-result",
+            toolCallId: body.toolCallId,
+            toolName: body.toolName,
+            output: {
+              type: typeof receipt.result === "string" ? "text" : "json",
+              value: receipt.result,
+            },
+          });
+        } else if (body.type !== "text" && body.type !== "reasoning") return false;
+        assistant.push(
+          providerMetadata === undefined ? body : { ...body, providerOptions: providerMetadata },
+        );
+      }
+      let index = prefix.length;
+      if (assistant.length) {
+        const next = prompt[index++];
+        if (next?.role !== "assistant" || !Array.isArray(next.content)) return false;
+        const actual = next.content.map(({ providerExecuted, ...part }: Record<string, unknown>) =>
+          providerExecuted === false || providerExecuted === undefined
+            ? part
+            : { ...part, providerExecuted },
+        );
+        if (
+          !isDeepStrictEqual(
+            { ...next, content: actual },
+            { role: "assistant", content: assistant },
+          )
+        )
+          return false;
+      }
+      if (results.length && !isDeepStrictEqual(prompt[index++], { role: "tool", content: results }))
+        return false;
+      return prompt.slice(index).every((m) => m.role === "user");
+    } catch {
+      return false;
+    }
   }
 
   #saveReentry(key: ResumeAttemptKey, counters: ReentryLimits, at: string) {

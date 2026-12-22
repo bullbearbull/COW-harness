@@ -11,7 +11,6 @@ const request = {
   checkpoint: 2,
 };
 const prompt = [{ role: "user", content: [{ type: "text", text: "Read fixture" }] }];
-const conversation = { ...request, prompt };
 
 function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" = "proof") {
   const ready = {
@@ -39,7 +38,14 @@ function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" =
   const engine = {
     inspectReadReentry: inspect,
     board,
-    connector: { prepareReadReplay: vi.fn(() => ({ kind: "ready", input: { prompt }, send })) },
+    connector: {
+      prepareReadReplay: vi.fn(() => ({
+        kind: "ready",
+        input: { prompt },
+        send,
+        store: { verifyReentryConversation: () => true },
+      })),
+    },
   } as unknown as Parameters<typeof preflightReadReentry>[0];
   const fetch = vi.fn<typeof globalThis.fetch>(async (url, options) => {
     const path = new URL(String(url)).pathname;
@@ -65,8 +71,7 @@ function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" =
   if (!client || !probe) throw new Error("Missing runner fixture");
   const readHead = vi.fn(async () => "c".repeat(64));
   const ws = new RunnerReadOnlyWorkspace({ client, probe, readHead });
-  const run = (candidate?: typeof conversation) =>
-    preflightReadReentry(engine, ws, request, 2, candidate, new AbortController().signal);
+  const run = () => preflightReadReentry(engine, ws, request, 2, new AbortController().signal);
   return {
     readHead,
     send,
@@ -82,7 +87,7 @@ function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" =
 
 it("verifies the saved detached SHA, never looking up the moved branch or opening execution", async () => {
   const f = fixture();
-  await expect(f.run(conversation)).resolves.toMatchObject({
+  await expect(f.run()).resolves.toMatchObject({
     state: "ready",
     limits: { steps: 2, millis: 6500 },
     prompt,
@@ -97,7 +102,7 @@ it.each(["wrong", "missing", "attached", "dirty"] as const)(
   "holds without accepting a reservation when Runner proof is %s",
   async (proof) => {
     const f = fixture(proof);
-    await expect(f.run(conversation)).resolves.toEqual({
+    await expect(f.run()).resolves.toEqual({
       state: "held",
       reason: "checkout_unproven",
     });
@@ -106,25 +111,10 @@ it.each(["wrong", "missing", "attached", "dirty"] as const)(
   },
 );
 
-it("holds mismatched or missing conversation without asking Runner", async () => {
-  const f = fixture();
-  for (const candidate of [
-    undefined,
-    { ...conversation, prompt: [] },
-    { ...conversation, sessionId: "ses_other" },
-  ]) {
-    await expect(f.run(candidate)).resolves.toEqual({
-      state: "held",
-      reason: "conversation_unverified",
-    });
-  }
-  expect(f.fetch).not.toHaveBeenCalled();
-});
-
 it("holds changed checkout scope or ownership", async () => {
   const f = fixture();
   f.setRepo("owner/other");
-  await expect(f.run(conversation)).resolves.toEqual({
+  await expect(f.run()).resolves.toEqual({
     state: "held",
     reason: "checkout_unproven",
   });
@@ -134,7 +124,7 @@ it("holds changed checkout scope or ownership", async () => {
   g.inspect
     .mockReturnValueOnce(g.ready)
     .mockReturnValueOnce({ state: "held", reason: "reservation_unverified" });
-  await expect(g.run(conversation)).resolves.toEqual({
+  await expect(g.run()).resolves.toEqual({
     state: "held",
     reason: "reservation_unverified",
   });
