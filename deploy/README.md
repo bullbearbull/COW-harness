@@ -413,17 +413,30 @@ Starting with this release, Worker writes default to on; set `COW_WORKER_WRITES=
 
 Before upgrading, stop the server and take a consistent backup of its SQLite
 volume. Keep the backup and record the corresponding server image version.
-Finishing or canceling Worker sessions alone does not make a migrated database
-readable by an older server. For example, the decision-memory evidence index
-upgrade brings the database from schema v22 to v23. A server that supports only
-v22 (or earlier) refuses to open it. Stop the upgraded server, then restore the
-consistent pre-upgrade SQLite backup and its matching server image before
-restarting. In this example, restore the v22 backup with the v22-compatible
-image recorded when that backup was taken. Do not downgrade the schema in place
-or point the old image at the upgraded database. Restoring the backup loses
-database writes made after it was taken. The same rule applies to the read Worker
-ownership migration from v24 to v25: a v24 engine cannot open a v25 database.
-For that rollback, use the pre-v25 backup and its matching v24 engine.
+An older server refuses to open a database with a schema version newer than it
+supports. Finishing or canceling Worker sessions does not change that. Recent
+migrations include:
+
+| Schema | What changes |
+| --- | --- |
+| v22 → v23 | Adds the decision-memory evidence index. |
+| v23 → v24 | Records resume generations and checkpoints, request snapshots and references, and model requests and attempts. |
+| v24 → v25 | Records read Worker ownership and execution receipts. |
+| v25 → v26 | Records read recovery batches and approval tickets. |
+| v26 → v27 | Records model request boundaries, one-time recovery sends, and usage evidence. |
+| v27 → v28 | Records project budget stops and the budget usage ledger. |
+| v28 → v29 | Records budget stop phases and per-session holds. |
+
+When opening a v28 database, the newer server ensures that its budget usage
+table and index exist before advancing to v29. No manual schema repair is needed
+for this earlier v28 build difference.
+
+To roll back across any of these migrations, stop the upgraded server and
+restore the consistent pre-upgrade SQLite backup with the matching server image
+before restarting. Do not downgrade the schema in place or open the upgraded
+database with the old image. Restoring the backup loses database writes made
+after it was taken; follow the reconciliation guidance below for effects outside
+the database.
 
 A schema-compatible database can still contain Worker publication-hold records
 that an older server cannot read. A pending redacted result can have a
