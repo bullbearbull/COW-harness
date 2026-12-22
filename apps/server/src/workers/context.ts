@@ -154,13 +154,27 @@ export function workerPrompt(
   ].join("\n");
 }
 
+const FENCE = "`".repeat(3);
+
+export function stripFence(text: string): string {
+  if (!text.startsWith(FENCE) || !text.endsWith(FENCE)) return text;
+  // Preserve the optional language and nonempty capture of the previous pattern.
+  for (const start of /^json/i.test(text.slice(3, 7)) ? [7, 3] : [3]) {
+    if (start < text.length - 3) {
+      const inner = text.slice(start, -3);
+      return inner.trim() || inner.slice(-1);
+    }
+  }
+  return text;
+}
+
 export function readWorkerResult(
   text: string,
   writes: boolean,
   redact: (text: string) => string = redactText,
   rejectDecoded?: (json: string) => boolean,
 ): WorkerResult | undefined {
-  const stripped = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]+?)\s*\x60{3}$/i, "$1");
+  const stripped = stripFence(text.trim());
   // A valid JSON document is authoritative, even when its shape is invalid.
   let complete: { value: unknown } | undefined;
   try {
