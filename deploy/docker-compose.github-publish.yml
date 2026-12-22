@@ -1,0 +1,14 @@
+# Optional overlay. Compose file secrets are mounts, not encryption.
+# Ensure the container's node user can read the mounted private key file.
+services:
+  server:
+    environment:
+      COW_GITHUB_APP_ID: ${COW_GITHUB_APP_ID:?set app ID}
+      COW_GITHUB_APP_INSTALLATION_ID: ${COW_GITHUB_APP_INSTALLATION_ID:?set installation ID}
+      COW_GITHUB_APP_REPOSITORY_ID: ${COW_GITHUB_APP_REPOSITORY_ID:?set repository ID}
+      COW_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+    secrets:
+      - github_app_private_key
+secrets:
+  github_app_private_key:
+    file: ${COW_GITHUB_APP_PRIVATE_KEY_FILE:?set host private key file path}

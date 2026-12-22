@@ -167,3 +167,15 @@ DB나 로그에 저장하지 않는다. 예외적으로 웹 화면에 직접 입
 위한 설정이 아니다.
 
 쓰기 Worker는 전체 Git 기록이 64 MiB 이하의 자체 완결 번들에 들어가는 저장소만 지원한다. 한도를 넘는 내보내기는 해당 head와 작업 공간을 잠가 운영자 확인을 기다린다.
+
+### GitHub App token issuer (not wired to publication)
+
+The optional `deploy/docker-compose.github-publish.yml` overlay sets these
+server-only values. It does not enable publication.
+
+| Name | Value |
+| --- | --- |
+| `COW_GITHUB_APP_ID` | Positive numeric GitHub App ID |
+| `COW_GITHUB_APP_INSTALLATION_ID` | Positive numeric installation ID |
+| `COW_GITHUB_APP_REPOSITORY_ID` | Positive numeric ID of the only allowed repository |
+| `COW_GITHUB_APP_PRIVATE_KEY_FILE` | Absolute path to the RSA private key file, never its contents |

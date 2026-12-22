@@ -31,7 +31,7 @@ function tokenFrom(env: Environment): string {
   return token;
 }
 
-function configuredApi(
+export function configuredApi(
   value: string | undefined,
   setting: "COW_GITHUB_API_URL" | "COW_GITHUB_GRAPHQL_URL",
 ): string | undefined {
