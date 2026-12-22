@@ -2,6 +2,7 @@ import { validateBranch, validateSha } from "../../../../packages/repo-host/src/
 import { RunnerClient, validatedRunnerUrl } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { Board } from "../board.js";
+import type { ReadCheckoutProof } from "../db/resume-store.js";
 import type { EventLog } from "../events/log.js";
 import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.js";
 import { hostCall, projectRepo } from "../repositories/tools.js";
@@ -333,16 +334,26 @@ async function readRunner<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
+const readCheckouts = new WeakMap<
+  object,
+  { sessionId: string; issueId: string; proof: ReadCheckoutProof }
+>();
+
+export function runnerReadCheckout(prepared: object, sessionId: string, issueId: string) {
+  const saved = readCheckouts.get(prepared);
+  return saved?.sessionId === sessionId && saved.issueId === issueId ? saved.proof : undefined;
+}
+
 /** An existing read-only checkout is borrowed, never created, moved or removed. */
 export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
   readonly #sessions = new Map<string, Scope>();
   readonly #client: Pick<RunnerClient, "call">;
-  readonly #readHead: (input: WorkspacePrepare) => Promise<string>;
+  readonly #readHead: (input: WorkspacePrepare) => Promise<string | ReadCheckoutProof>;
   readonly #probe: () => Promise<RunnerHealth>;
 
   constructor(options: {
     client: Pick<RunnerClient, "call">;
-    readHead: (input: WorkspacePrepare) => Promise<string>;
+    readHead: (input: WorkspacePrepare) => Promise<string | ReadCheckoutProof>;
     probe: () => Promise<RunnerHealth>;
   }) {
     this.#client = options.client;
@@ -386,7 +397,8 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
       if (health.status !== "ready" || !health.readOnlyWorkspaces) {
         throw new ToolFailure("upstream", "The runner cannot verify detached read-only checkouts.");
       }
-      const head = await this.#readHead(input);
+      const read = await this.#readHead(input);
+      const head = typeof read === "string" ? read : read.head;
       check();
       try {
         validateSha(head);
@@ -395,7 +407,7 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
       }
       // The guard and read execute together on the runner. Require a proof even
       // after the health check, e.g. if the runner was downgraded meanwhile.
-      await readRunner(() =>
+      const confirmed = await readRunner(() =>
         this.#client.call({
           issueId: input.issueId,
           sessionId: input.sessionId,
@@ -406,7 +418,19 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
       );
       check();
       scope.head = head;
-      return { head };
+      const prepared = { head };
+      if (
+        typeof read !== "string" &&
+        confirmed.detachedHead === head &&
+        /^[0-9a-f]{64}$/u.test(head)
+      ) {
+        readCheckouts.set(prepared, {
+          sessionId: input.sessionId,
+          issueId: input.issueId,
+          proof: Object.freeze({ repository: read.repository, head: confirmed.detachedHead }),
+        });
+      }
+      return prepared;
     } catch (error) {
       if (this.#sessions.get(input.sessionId) === scope) this.#sessions.delete(input.sessionId);
       throw error;
@@ -456,7 +480,7 @@ export async function resolveReadHead(
   board: Board,
   repo: RepoHost,
   input: WorkspacePrepare,
-): Promise<string> {
+): Promise<ReadCheckoutProof> {
   const session = board.getSession(input.sessionId);
   const issue = board.getIssue(input.issueId);
   const project = issue === undefined ? undefined : board.getProject(issue.projectId);
@@ -486,5 +510,5 @@ export async function resolveReadHead(
   if (head === null) {
     throw new ToolFailure("not_found", "The Worker could not find the configured branch head.");
   }
-  return head;
+  return { repository, head };
 }
