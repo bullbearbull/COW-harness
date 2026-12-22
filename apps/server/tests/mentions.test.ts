@@ -2852,8 +2852,15 @@ it("drains exactly one reserved Worker call when a confirmed read returns its sl
   expect(readSlotFence(s, id)).toEqual(before);
 });
 
-it.each(["requested read", "requested write", "stale read", "lookup failure", "no hold"] as const)(
-  "keeps the Worker slot occupied for %s",
+it.each([
+  "preserved read",
+  "requested read",
+  "requested write",
+  "stale read",
+  "lookup failure",
+  "no hold",
+] as const)(
+  "applies the durable Worker slot rule for %s without an active stop",
   async (condition) => {
     const s = fixture();
     const read = condition !== "requested write";
@@ -2870,6 +2877,7 @@ it.each(["requested read", "requested write", "stale read", "lookup failure", "n
     if (condition !== "no hold")
       seedSlotHold(s, id, condition.startsWith("requested") ? "requested" : "preserved", read);
     const { sqlite } = s.engine.database;
+    sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(s.projectId);
     if (condition === "stale read")
       sqlite.prepare("UPDATE read_worker_owner SET generation=2 WHERE session_id=?").run(id);
     if (condition === "lookup failure")
@@ -2880,7 +2888,9 @@ it.each(["requested read", "requested write", "stale read", "lookup failure", "n
     const reserved = read
       ? s.board.boardDispatchesToRecover().find(({ sessionId }) => sessionId !== id)?.sessionId
       : undefined;
-    expect(s.board.countWorkerSlots(workerId, reserved)).toBe(1);
+    expect(s.board.countWorkerSlots(workerId, reserved)).toBe(
+      condition === "preserved read" ? 0 : 1,
+    );
   },
 );
 

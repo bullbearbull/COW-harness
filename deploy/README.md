@@ -426,6 +426,7 @@ migrations include:
 | v26 → v27 | Records model request boundaries, one-time recovery sends, and usage evidence. |
 | v27 → v28 | Records project budget stops and the budget usage ledger. |
 | v28 → v29 | Records budget stop phases and per-session holds. |
+| v29 → v30 | Preserves session holds independently of the active project stop and adds a private resume audit table. |
 
 When opening a v28 database, the newer server ensures that its budget usage
 table and index exist before advancing to v29. No manual schema repair is needed
@@ -436,7 +437,8 @@ restore the consistent pre-upgrade SQLite backup with the matching server image
 before restarting. Do not downgrade the schema in place or open the upgraded
 database with the old image. Restoring the backup loses database writes made
 after it was taken; follow the reconciliation guidance below for effects outside
-the database.
+the database. To roll back from v30 to v29, restore the pre-v30 backup and its
+matching v29 server image together; never remove hold records to downgrade.
 
 A schema-compatible database can still contain Worker publication-hold records
 that an older server cannot read. A pending redacted result can have a

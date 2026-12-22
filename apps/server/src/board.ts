@@ -2318,7 +2318,7 @@ export class Board extends BoardData {
             JOIN issue i ON i.id = agent_session.issue_id
             WHERE h.project_id = i.project_id AND h.session_id = agent_session.id
               AND o.role_id = agent_session.role_id AND o.phase IN ('running', 'finished')
-              AND h.state = 'preserved'
+              AND h.state = 'preserved' AND h.generation IS NOT NULL
           )
         )`,
         ),

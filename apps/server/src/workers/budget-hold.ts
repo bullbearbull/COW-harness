@@ -40,22 +40,31 @@ export function requestRuntimeHold(
 ) {
   const db = budgetDatabases.get(log);
   if (!db) return;
+  // A missing read owner is uncertain, not generation zero or proof of preservation.
   const generation = `COALESCE((SELECT generation FROM read_worker_owner
-    WHERE project_id=? AND session_id=?),${writes ? 1 : 0})`;
+    WHERE project_id=? AND session_id=?),${writes ? 1 : "NULL"})`;
   try {
     const requested = db
       .prepare(`INSERT INTO project_budget_session_hold
-      SELECT ?,?,${generation},'requested'
-      ON CONFLICT (project_id,session_id) DO NOTHING RETURNING generation`)
-      .get(projectId, sessionId, projectId, sessionId) as { generation: number } | undefined;
-    if (!requested) return;
+        (project_id,session_id,generation,state,cause_seq,requested_at)
+      SELECT s.project_id,?,${generation},'requested',s.cause_seq,s.requested_at
+      FROM project_budget_stop s JOIN project_budget_stop_phase p ON p.project_id=s.project_id
+      WHERE s.project_id=?
+      ON CONFLICT (project_id,session_id) DO NOTHING
+      RETURNING generation,cause_seq,requested_at`)
+      .get(sessionId, projectId, sessionId, projectId) as
+      | { generation: number | null; cause_seq: number; requested_at: string }
+      | undefined;
+    if (!requested || requested.generation === null) return;
     return () => {
       db.prepare(`UPDATE project_budget_session_hold SET state='preserved'
         WHERE project_id=? AND session_id=? AND state='requested'
-        AND generation=? AND generation=${generation}`).run(
+        AND generation=? AND cause_seq=? AND requested_at=? AND generation=${generation}`).run(
         projectId,
         sessionId,
         requested.generation,
+        requested.cause_seq,
+        requested.requested_at,
         projectId,
         sessionId,
       );
@@ -75,6 +84,8 @@ export function isRuntimeBudgetHeld(
 ): boolean {
   const db = budgetDatabases.get(log);
   try {
+    // The per-session fence outlives the active stop and remains closed even
+    // if its stored generation is unknown or disagrees with the live owner.
     if (
       db
         ?.prepare("SELECT 1 FROM project_budget_session_hold WHERE project_id=? AND session_id=?")
