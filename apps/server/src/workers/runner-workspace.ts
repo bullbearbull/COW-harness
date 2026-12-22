@@ -437,6 +437,54 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
     }
   }
 
+  /** Inspect the operator-staged checkout; never resolve a branch or acquire a tool borrow. */
+  async verifySavedReadCheckout(
+    board: Board,
+    input: { projectId: string; sessionId: string },
+    proof: ReadCheckoutProof,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const row = board.getSession(input.sessionId);
+    const issue = row === undefined ? undefined : board.getIssue(row.issueId);
+    const project = board.getProject(input.projectId);
+    if (
+      !row ||
+      row.writes ||
+      row.branch !== null ||
+      !issue ||
+      issue.projectId !== input.projectId ||
+      !project ||
+      projectSettings(project).repo !== proof.repository ||
+      !/^[0-9a-f]{64}$/u.test(proof.head) ||
+      this.#sessions.has(input.sessionId)
+    )
+      return false;
+    try {
+      signal.throwIfAborted();
+      checkSession(input.sessionId);
+      if (!/^iss_[0-9A-Za-z]{1,64}$/u.test(issue.id)) return false;
+      const health = await this.#probe();
+      signal.throwIfAborted();
+      if (health.status !== "ready" || !health.readOnlyWorkspaces) return false;
+      const result = await readRunner(() =>
+        this.#client.call({
+          issueId: issue.id,
+          sessionId: input.sessionId,
+          tool: "git_status",
+          input: {},
+          expectedDetachedHead: proof.head,
+        }),
+      );
+      return (
+        !signal.aborted &&
+        !this.#sessions.has(input.sessionId) &&
+        result.detachedHead === proof.head
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async discardPreparation(sessionId: string): Promise<void> {
     checkSession(sessionId);
     // Invalidate an in-flight, read-only borrow. No remote preparation was

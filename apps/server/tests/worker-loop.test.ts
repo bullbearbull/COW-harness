@@ -2751,6 +2751,129 @@ describe("read Worker send journal", () => {
     { name: "read_file", input: { path: "src/b.ts" } },
   ];
 
+  it("verifies every durable checkpoint produced by the real SDK Worker loop", async () => {
+    const directive = "Also inspect the follow-up file.";
+    const tool = { name: "read_file", input: { path: "src/c.ts" } };
+    for (const toolError of [false, true]) {
+      const scripted = scriptedModel([
+        { calls: mockTools },
+        { calls: [tool] },
+        { text: DONE },
+      ]).model;
+      const requested = gate();
+      const release = gate();
+      const signature = Buffer.concat(
+        Array.from({ length: 9 }, (_, index) =>
+          createHash("sha512").update(`SDK reasoning ${index}`).digest(),
+        ),
+      ).toString("base64");
+      const model = new MockLanguageModelV4({
+        provider: "anthropic.messages",
+        doGenerate: async (opts) => {
+          const result = await scripted.doGenerate(opts);
+          if (scripted.doGenerateCalls.length !== 1) return result;
+          requested.open();
+          await release.waiting;
+          return {
+            ...result,
+            content: [
+              { type: "text", text: "I will compare both files." },
+              { type: "text", text: "" },
+              {
+                type: "reasoning",
+                text: "Compare the fixtures.",
+                providerMetadata: { anthropic: { signature } },
+              },
+              ...result.content.map((part) =>
+                part.type === "tool-call" ? { ...part, providerExecuted: false } : part,
+              ),
+            ],
+          };
+        },
+      });
+      const f = fixture(model, reader);
+      f.workspace.run = (_name, input) => {
+        const { path } = input as { path: string };
+        if (path === "src/a.ts") return "string fixture";
+        if (path === "src/c.ts" && toolError)
+          throw new ToolFailure("upstream", "Fixture read failed.");
+        return { path, contents: "object fixture" };
+      };
+      await f.start();
+      await requested.waiting;
+      try {
+        await f.workers.prompt(f.row.id, directive);
+      } finally {
+        release.open();
+      }
+      await f.until("complete");
+      expect(model.doGenerateCalls).toHaveLength(3);
+      expect(f.workspace.calls).toHaveLength(3);
+
+      const db = f.engine.database.sqlite;
+      const store = new ResumeStore(db, exactCredentialMask(""));
+      const checkpoints = db
+        .prepare(`SELECT project_id AS projectId, session_id AS sessionId,
+        generation, request_key AS requestKey, attempt, checkpoint, settings_fingerprint AS settingsFingerprint
+        FROM resume_model_boundary WHERE session_id=? ORDER BY checkpoint, attempt`)
+        .all(f.row.id) as (Parameters<ResumeStore["verifyReentryConversation"]>[0] & {
+        checkpoint: number;
+        settingsFingerprint: string;
+      })[];
+      expect(checkpoints.map(({ checkpoint }) => checkpoint)).toEqual([1, 2, 3]);
+      const verdicts = checkpoints.map((key, i) => {
+        const replay = store.verifyReplay(key, key.attempt, {
+          provider: model.provider,
+          model: model.modelId,
+          settingsFingerprint: key.settingsFingerprint,
+        });
+        if (replay.kind !== "verified") throw new Error(`Unverified SDK input: ${replay.kind}`);
+        const { prompt } = replay.input as { prompt: unknown };
+        expect(prompt).toEqual(model.doGenerateCalls[i]?.prompt);
+        if (i === 1) {
+          expect(prompt).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                role: "assistant",
+                content: expect.arrayContaining([
+                  { type: "text", text: "I will compare both files." },
+                  expect.objectContaining({
+                    type: "reasoning",
+                    providerOptions: { anthropic: { signature } },
+                  }),
+                ]),
+              }),
+              expect.objectContaining({
+                role: "tool",
+                content: [
+                  expect.objectContaining({ output: { type: "text", value: "string fixture" } }),
+                  expect.objectContaining({
+                    output: {
+                      type: "json",
+                      value: { path: "src/b.ts", contents: "object fixture" },
+                    },
+                  }),
+                ],
+              }),
+              expect.objectContaining({
+                role: "user",
+                content: expect.arrayContaining([
+                  expect.objectContaining({
+                    type: "text",
+                    text: expect.stringContaining(directive),
+                  }),
+                ]),
+              }),
+            ]),
+          );
+          expect(JSON.stringify(prompt)).not.toContain('"text":""');
+        }
+        return store.verifyReentryConversation(key, prompt);
+      });
+      expect({ toolError, verdicts }).toEqual({ toolError, verdicts: [true, true, !toolError] });
+    }
+  }, 15_000);
+
   it.each([false, true])(
     "leaves the existing path unchanged without a journaled read (%s)",
     async (writesBranch) => {

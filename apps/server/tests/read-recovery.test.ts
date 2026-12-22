@@ -18,6 +18,7 @@ import {
 } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
 import { isBudgetHeld, requestRuntimeHold } from "../src/workers/budget-hold.js";
+import { preflightReadReentry } from "../src/workers/read-reentry-preflight.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { RunnerReadOnlyWorkspace, runnerReadCheckout } from "../src/workers/runner-workspace.js";
 import { recoverLostReadRuntimes } from "../src/workers/unstarted.js";
@@ -2565,5 +2566,133 @@ it("preserves the old journal when writing optional checkout evidence fails", ()
   expect(j.store.readReentryEvidence(key, true, true)).toMatchObject({
     kind: "found",
     checkout: undefined,
+  });
+});
+
+describe("durable read reentry conversation", () => {
+  it.each([
+    "first",
+    "linked",
+    "prefix",
+    "answer",
+    "tool-order",
+    "tool-id",
+    "tool-output",
+    "gap",
+    "unknown",
+  ])("checks %s against separate SQLite journal rows before any Runner probe", async (mode) => {
+    const f = fixture({ replay: true });
+    const j = journal(f);
+    const { key, input, binding, store } = j;
+    const first = mode === "first";
+    const prior = { ...key, requestKey: "earlier-request" };
+    const step = (checkpoint: number) =>
+      f.db
+        .prepare("UPDATE read_worker_owner SET checkpoint=? WHERE session_id=?")
+        .run(checkpoint, key.sessionId);
+    const text = (value: string) => ({ type: "text", text: value });
+    const toolCalls = ["one", "two"].map((toolCallId) => ({
+      type: "tool-call",
+      toolCallId,
+      toolName: "read_file",
+      input: { path: toolCallId },
+    }));
+    const toolResults = toolCalls.map(({ toolCallId, toolName }) => ({
+      type: "tool-result",
+      toolCallId,
+      toolName,
+      output: { type: "json", value: { contents: toolCallId } },
+    }));
+    if (!first && mode !== "gap") {
+      step(1);
+      store.startJournalAttempt(prior, binding, input, 1, f.clock.iso());
+      if (mode === "unknown") {
+        expect(store.finishAttempt(prior, 1, "unknown", null, f.clock.iso())).toBe(true);
+      } else {
+        expect(
+          store.finishAttempt(prior, 1, "completed", null, f.clock.iso(), {
+            content: [text("Answer"), ...toolCalls.map((call, slot) => ({ ...call, slot }))],
+          }),
+        ).toBe(true);
+        for (const [slot, call] of toolCalls.entries()) {
+          const receipt = { ...prior, roleId: binding.roleId, attempt: 1, slot };
+          const digest = store.toolInputDigest(call.toolName, call.input);
+          expect(store.startToolReceipt(receipt, digest)).toBe(true);
+          expect(
+            store.finishToolReceipt(receipt, digest, {
+              result: { contents: call.toolCallId },
+            }),
+          ).toBe(true);
+        }
+      }
+    }
+    const messages = [
+      mode === "prefix" ? { role: "system", content: "Different context" } : input.prompt[0],
+      ...(!first
+        ? [
+            {
+              role: "assistant",
+              content: [text(mode === "answer" ? "Different answer" : "Answer"), ...toolCalls],
+            },
+            {
+              role: "tool",
+              content:
+                mode === "tool-order"
+                  ? [...toolResults].reverse()
+                  : toolResults.map((result, i) =>
+                      i !== 0
+                        ? result
+                        : {
+                            ...result,
+                            ...(mode === "tool-id" ? { toolCallId: "wrong" } : {}),
+                            ...(mode === "tool-output"
+                              ? { output: { type: "text", value: "changed" } }
+                              : {}),
+                          },
+                    ),
+            },
+          ]
+        : []),
+      { role: "user", content: [text("Read next file")] },
+    ];
+    step(first ? 1 : 2);
+    store.startJournalAttempt(key, binding, { ...input, prompt: messages }, 1, f.clock.iso());
+    const origin = { ...key, attempt: 1 };
+    const read = () => {
+      const result = store.verifyReplay(origin, 1, j.config);
+      if (result.kind !== "verified") throw new Error("Unverified fixture");
+      return { kind: "ready", store, input: result.input };
+    };
+    const request = {
+      projectId: key.projectId,
+      sessionId: key.sessionId,
+      generation: 2,
+      checkpoint: first ? 1 : 2,
+    };
+    const verifySavedReadCheckout = vi.fn(async () => true);
+    const engine = {
+      board: f.engine.board,
+      inspectReadReentry: () => ({
+        state: "ready",
+        origin,
+        checkout: { repository: "acme/app", head: "a".repeat(64) },
+      }),
+      connector: { prepareReadReplay: read },
+    } as unknown as Parameters<typeof preflightReadReentry>[0];
+    const checked = await preflightReadReentry(
+      engine,
+      { verifySavedReadCheckout },
+      request,
+      3,
+      new AbortController().signal,
+    );
+    const passes = first || mode === "linked";
+    expect(checked).toMatchObject(
+      passes
+        ? { state: "ready", prompt: messages }
+        : { state: "held", reason: "conversation_unverified" },
+    );
+    expect(verifySavedReadCheckout).toHaveBeenCalledTimes(passes ? 1 : 0);
+    await f.noDispatch();
   });
 });
