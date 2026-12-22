@@ -43,9 +43,11 @@ COPY packages/protocol/src ./packages/protocol/src
 
 FROM node:24-bookworm-slim AS runtime
 
+# Use the build-stage dependencies as-is; do not reinstall them at startup.
 ENV NODE_ENV=production \
     COREPACK_HOME=/opt/corepack \
-    COREPACK_ENABLE_NETWORK=0
+    COREPACK_ENABLE_NETWORK=0 \
+    pnpm_config_verify_deps_before_run=false
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
@@ -61,6 +63,7 @@ WORKDIR /app/apps/server
 
 # Check that the non-root runtime can read pnpm configuration and load the SQLite addon.
 RUN test -r ../../pnpm-workspace.yaml \
+    && test "$(pnpm config get verify-deps-before-run)" = false \
     && pnpm exec node -e 'const Database = require("better-sqlite3"); new Database(":memory:").close()'
 
 EXPOSE 8080
