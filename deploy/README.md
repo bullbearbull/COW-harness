@@ -420,6 +420,7 @@ migrations include:
 | Schema | What changes |
 | --- | --- |
 | v22 → v23 | Adds the decision-memory evidence index. |
+| v23 → v24 | Records resume generations and checkpoints, request snapshots and references, and model requests and attempts. |
 | v24 → v25 | Records read Worker ownership and execution receipts. |
 | v25 → v26 | Records read recovery batches and approval tickets. |
 | v26 → v27 | Records model request boundaries, one-time recovery sends, and usage evidence. |
