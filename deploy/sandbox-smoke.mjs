@@ -4,7 +4,7 @@ import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { Engine } from "/app/src/engine.ts";
+import { Engine, sameEngine } from "/app/src/engine.ts";
 import { launch } from "/app/src/launcher.ts";
 
 const socket = "/run/cow-sandbox/launcher.sock";
@@ -32,7 +32,8 @@ function query(path, method = "GET", body, socketPath = socket) {
   });
 }
 const json = (r) => JSON.parse(r.raw.toString());
-const docker = (path) => query(path, "GET", undefined, engineSocket).then(json);
+const engineGet = (path) => query(path, "GET", undefined, engineSocket);
+const docker = (path) => engineGet(path).then(json);
 const job = (name, suffix = "", method = "GET", data) =>
   query(`/v1/jobs/${name}${suffix}`, method, data);
 async function check(name, fn) {
@@ -120,7 +121,16 @@ async function health() {
     }
   });
 }
-if (process.argv[2] === "exercise") {
+const expectedEngineId = process.argv[3];
+const engineInfo = await docker("/info").catch(() => undefined);
+if (!sameEngine(expectedEngineId, engineInfo?.ID)) {
+  console.log("BLOCKED context and launcher socket Engine IDs differ or are unavailable");
+  process.exit(2);
+}
+if (process.argv[2] === "identify") {
+  console.log("PASS context and launcher socket Engine IDs match");
+} else if (process.argv[2] === "exercise") {
+  console.log(`INFO Engine swap-limit support: ${String(engineInfo.SwapLimit ?? "unknown")}`);
   await health();
   await check("Unix socket mode 0600", async () => {
     assert.equal((await stat(socket)).mode & 0o777, 0o600);
@@ -179,11 +189,14 @@ if (process.argv[2] === "exercise") {
   await check("fixed job policy and running Engine inspection", async () => {
     await start(
       "archive",
-      String.raw`const a=require('node:assert/strict'),f=require('node:fs'),n=require('node:net');
+      String.raw`const a=require('node:assert/strict'),f=require('node:fs'),n=require('node:net'),o=require('node:os');
       a.equal(process.getuid(),1000); a.equal(f.statSync('probe.txt').uid,1000);
       const limits=['/sys/fs/cgroup/pids.max','/sys/fs/cgroup/pids/pids.max'];const limit=limits.find(x=>f.existsSync(x));a.ok(limit);a.equal(f.readFileSync(limit,'utf8').trim(),'96');
       const proc=f.readFileSync('/proc/self/status','utf8');a.match(proc,/CapEff:\s+0+\b/);a.match(proc,/NoNewPrivs:\s+1\b/);
-      a.equal(f.readFileSync('probe.txt','utf8'),'probe'); a.throws(()=>f.writeFileSync('/forbidden','x'));
+      a.equal(f.readFileSync('probe.txt','utf8'),'probe');
+      a.deepEqual(Object.keys(o.networkInterfaces()).sort(),['lo']);
+      a.equal(f.statSync('/home/node').uid,process.getuid());a.equal(f.statSync('/home/node').mode & 0o200,0o200);
+      a.throws(()=>f.writeFileSync('/home/node/read-only-probe','x'),{code:'EROFS'});
       const s=n.connect(80,'192.0.2.1');s.on('connect',()=>process.exit(3));
       s.on('error',()=>{f.writeFileSync('result.txt','isolated');a.equal(f.statSync('result.txt').uid,1000)});s.setTimeout(500,()=>process.exit(4));setTimeout(()=>{},3000)`,
       true,
@@ -191,6 +204,12 @@ if (process.argv[2] === "exercise") {
     const c = await inspect("archive");
     assert.equal(c.State.Running, true);
     assert.equal(c.HostConfig.NetworkMode, "none");
+    assert.equal(c.HostConfig.IpcMode, "private");
+    assert.equal(c.HostConfig.CgroupnsMode, "private");
+    assert.equal(c.HostConfig.ShmSize, 64 * 1024 * 1024);
+    console.log(
+      `INFO configured container MemorySwap: ${String(c.HostConfig.MemorySwap ?? "unknown")}`,
+    );
     assert.equal(c.HostConfig.ReadonlyRootfs, true);
     assert.equal(c.HostConfig.Privileged, false);
     assert.equal(c.Config.User, "1000:1000");
@@ -212,13 +231,19 @@ if (process.argv[2] === "exercise") {
     assert.ok(output.raw.includes(Buffer.from("isolated")));
   });
   const detached = `const f=require('node:fs');if(f.existsSync('probe.txt'))process.exit(9);
-    const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},60000)'],{stdio:'ignore',detached:true});
+    const c=require('node:child_process').spawn(process.execPath,['-e',"require('node:fs').writeFileSync('/workspace/detached.ready','child-started');setInterval(()=>{},60000)"],{stdio:'ignore',detached:true});
     c.unref();setInterval(()=>{},60000)`;
   await check("distinct container and workspace, detached descendant stops", async () => {
     await start("cancel", detached);
     const c = await inspect("cancel");
     assert.notEqual(c.Id, (await inspect("archive")).Id);
     assert.equal(c.State.Running, true);
+    await wait(async () => {
+      const witness = await engineGet(
+        `/containers/${c.Id}/archive?path=%2Fworkspace%2Fdetached.ready`,
+      );
+      return witness.status === 200 && witness.raw.includes(Buffer.from("child-started"));
+    });
     assert.equal((await job("cancel", "/cancel", "POST")).status, 200);
     const stopped = await inspect("cancel");
     assert.equal(stopped.State.Pid, 0);

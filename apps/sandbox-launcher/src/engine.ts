@@ -1,5 +1,5 @@
 import { type IncomingMessage, request } from "node:http";
-import { Transform } from "node:stream";
+import { type Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { archiveBytes, imageLabel, imageTag, marker } from "./policy.ts";
 
@@ -55,6 +55,20 @@ async function bytes(stream: IncomingMessage, limit: number) {
   }
   return Buffer.concat(data);
 }
+interface EngineInfo {
+  ID: string;
+  Labels?: string[];
+  SecurityOptions?: string[];
+  MemoryLimit?: boolean;
+  PidsLimit?: boolean;
+  CpuCfsQuota?: boolean;
+  CpuCfsPeriod?: boolean;
+}
+
+export function sameEngine(expected: unknown, observed: unknown) {
+  return typeof expected === "string" && expected.length > 0 && observed === expected;
+}
+
 export class Engine {
   readonly transport: Transport;
   readonly architecture: string;
@@ -68,7 +82,7 @@ export class Engine {
   async send(
     method: string,
     path: string,
-    body?: object | IncomingMessage,
+    body?: object | Readable,
     max?: number,
     timeout = 30_000,
   ) {
@@ -109,7 +123,7 @@ export class Engine {
           ),
         ),
       );
-      if (max) void pipeline(body as IncomingMessage, bounded(max), req).catch(reject);
+      if (max) void pipeline(body as Readable, bounded(max), req).catch(reject);
       else req.end(json);
     });
   }
@@ -128,13 +142,23 @@ export class Engine {
         throw new Problem(503, "engine_api_unsupported");
       this.version = "/v1.44";
     }
-    const info = await this.json<{ ID: string; Labels?: string[] }>("GET", "/info");
+    const info = await this.json<EngineInfo>("GET", "/info");
     if (!info.ID || !info.Labels?.includes(marker) || (this.identity && this.identity !== info.ID))
       throw new Problem(503, "engine_not_dedicated");
     this.identity ??= info.ID;
+    return info;
   }
   async verify() {
-    await this.dedicated();
+    const info = await this.dedicated();
+    if (
+      !Array.isArray(info.SecurityOptions) ||
+      !info.SecurityOptions.includes("name=seccomp,profile=builtin") ||
+      info.MemoryLimit !== true ||
+      info.PidsLimit !== true ||
+      info.CpuCfsQuota !== true ||
+      info.CpuCfsPeriod !== true
+    )
+      throw new Problem(503, "engine_policy_unsupported");
     const image = await this.json<{
       Id: string;
       Architecture: string;
@@ -155,7 +179,7 @@ export class Engine {
     this.image ??= image.Id;
     return image.Id;
   }
-  async upload(id: string, stream: IncomingMessage) {
+  async upload(id: string, stream: Readable) {
     const path = `/containers/${id}/archive?path=%2Fworkspace&copyUIDGID=1&noOverwriteDirNonDir=1`;
     await bytes(await this.send("PUT", path, stream, archiveBytes), 1_048_576);
   }

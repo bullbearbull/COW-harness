@@ -6,6 +6,7 @@ export const installLabel = "dev.cow-harness.sandbox-install";
 export const jobLabel = "dev.cow-harness.sandbox-job";
 export const journalLimit = 4096;
 export const activeLimit = 2;
+export const connectionLimit = 32;
 const env = ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8", "CI=1"];
 export function payload(
   image: string,
@@ -26,6 +27,9 @@ export function payload(
     OpenStdin: false,
     HostConfig: {
       NetworkMode: "none",
+      IpcMode: "private",
+      CgroupnsMode: "private",
+      ShmSize: 64 * 1024 * 1024,
       ReadonlyRootfs: true,
       CapDrop: ["ALL"],
       SecurityOpt: ["no-new-privileges"],

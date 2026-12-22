@@ -45,6 +45,12 @@ if d image inspect cow-harness-sandbox:local >/dev/null 2>&1; then
   printf 'BLOCKED sandbox image tag already exists; use a separate clean dedicated context\n'; exit 2
 fi
 
+expected_engine_id=$(d info --format '{{.ID}}') || { printf 'BLOCKED cannot read context Engine ID\n'; exit 2; }
+case "$expected_engine_id" in
+  ''|*[!a-zA-Z0-9_.:-]*) printf 'BLOCKED invalid context Engine ID\n'; exit 2 ;;
+esac
+context_matches() { [ "$(d info --format '{{.ID}}' 2>/dev/null)" = "$expected_engine_id" ]; }
+
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 sha=$(git -C "$repo" rev-parse HEAD)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cow-sandbox-test.XXXXXXXX")
@@ -56,11 +62,20 @@ c() {
   d compose --env-file "$tmp/deploy/.env" -f "$tmp/deploy/docker-compose.yml" \
     -f "$tmp/deploy/smoke-override.yml" -p "$project" "$@"
 }
-smoke() { c --profile sandbox exec -T sandbox-launcher node --input-type=module - "$1" < "$tmp/deploy/sandbox-smoke.mjs"; }
+smoke() {
+  context_matches || { printf 'BLOCKED context Engine ID changed\n'; return 2; }
+  c --profile sandbox exec -T sandbox-launcher node --input-type=module - "$1" "$expected_engine_id" \
+    < "$tmp/deploy/sandbox-smoke.mjs"
+}
 build_attempted=no
 cleanup() {
   result=$?
   trap - EXIT
+  if [ -f "$tmp/deploy/smoke-override.yml" ] && ! context_matches; then
+    printf 'BLOCKED context Engine ID changed; automatic cleanup not performed\n'
+    rm -rf -- "$tmp"
+    exit 2
+  fi
   if [ -f "$tmp/deploy/smoke-override.yml" ]; then
     smoke cleanup >/dev/null 2>&1 || true
     c --profile sandbox down --volumes >/dev/null 2>&1 || result=1
@@ -139,6 +154,7 @@ if ! c --profile sandbox up --build -d sandbox-launcher >"$tmp/start.log" 2>&1; 
   printf 'FAIL sandbox profile startup\n'; exit 1
 fi
 printf 'PASS sandbox profile startup\n'
+smoke identify
 while IFS= read -r id; do
   if [ -n "$(d inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}bind{{end}}{{end}}' "$id")" ]; then
     printf 'FAIL pre-existing bind mount on dedicated Engine\n'; exit 1

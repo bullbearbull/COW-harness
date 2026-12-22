@@ -1,11 +1,21 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { gzipSync } from "node:zlib";
 import { afterEach, expect, test } from "vitest";
-import { Engine, type Transport } from "../src/engine.ts";
+import { Engine, sameEngine, type Transport } from "../src/engine.ts";
 import { launch } from "../src/launcher.ts";
-import { archiveBytes, imageLabel, installLabel, jobLabel, marker } from "../src/policy.ts";
+import {
+  archiveBytes,
+  connectionLimit,
+  imageLabel,
+  installLabel,
+  jobLabel,
+  marker,
+} from "../src/policy.ts";
 import { productionOptions, unixPath } from "../src/production.ts";
 
 const clear: (() => void | Promise<void>)[] = [];
@@ -115,6 +125,16 @@ async function fixture() {
     disconnectStart: false,
     failCreate: false,
     failVolumeDelete: false,
+    holdUpload: undefined as Promise<void> | undefined,
+    holdStart: undefined as Promise<void> | undefined,
+    info: {
+      MemoryLimit: true,
+      PidsLimit: true,
+      CpuCfsQuota: true,
+      CpuCfsPeriod: true,
+      SecurityOptions: ["name=seccomp,profile=builtin"],
+      SwapLimit: false,
+    },
     volumes,
     containers,
   };
@@ -127,7 +147,11 @@ async function fixture() {
     for await (const b of req) raw += b;
     if (path === "/version") return send(res, { ApiVersion: "1.55", MinAPIVersion: "1.44" });
     if (path === "/info")
-      return send(res, { ID: "dedicated-fake", Labels: state.dedicated ? [state.dedicated] : [] });
+      return send(res, {
+        ID: "dedicated-fake",
+        Labels: state.dedicated ? [state.dedicated] : [],
+        ...state.info,
+      });
     if (path.startsWith("/images/") && state.image)
       return send(res, {
         Id: "sha256:" + (state.changingImage ? "c" : "b").repeat(64),
@@ -179,8 +203,13 @@ async function fixture() {
         return send(res, {});
       }
       if (op === "json") return send(res, { ...c, State: c.state });
-      if (op === "archive") return req.method === "PUT" ? send(res, {}) : res.end("archive");
+      if (op === "archive") {
+        if (req.method !== "PUT") return res.end("archive");
+        await state.holdUpload;
+        return send(res, {});
+      }
       if (op === "start") {
+        await state.holdStart;
         if (state.disconnectStart) {
           res.destroy();
           return;
@@ -315,6 +344,9 @@ test("fixed policy, validation, per-job identity and at-most-once reservation", 
     ],
     HostConfig: {
       NetworkMode: "none",
+      IpcMode: "private",
+      CgroupnsMode: "private",
+      ShmSize: 64 * 1024 * 1024,
       ReadonlyRootfs: true,
       CapDrop: ["ALL"],
       SecurityOpt: ["no-new-privileges"],
@@ -392,7 +424,7 @@ test("archives only after observed exit and keeps bounded output", async () => {
       })
     ).status,
   ).toBe(413);
-  expect((await job(endpoint, "/input", "PUT", Buffer.from("test"))).status).toBe(204);
+  expect((await job(endpoint, "/input", "PUT", rawTar())).status).toBe(204);
   expect((await job(endpoint, "/start", "POST")).status).toBe(202);
   expect((await job(endpoint, "/result")).status).toBe(409);
   finish();
@@ -587,4 +619,199 @@ test("cancel preserves deletion in progress and allows cleanup to be retried", a
   expect((await job(app.endpoint, "/cancel", "POST")).json().phase).toBe("deleting");
   state.failVolumeDelete = false;
   expect((await job(app.endpoint, "", "DELETE")).json().phase).toBe("deleted");
+});
+
+function rawTar() {
+  const tar = Buffer.alloc(1536);
+  for (const [offset, value] of [
+    [0, "fixture.txt"],
+    [100, "0000644\0"],
+    [108, "0000000\0"],
+    [116, "0000000\0"],
+    [124, "00000000000\0"],
+    [136, "00000000000\0"],
+    [156, "0"],
+    [257, "ustar\0"],
+    [263, "00"],
+  ] as const)
+    tar.write(value, offset);
+  tar.fill(32, 148, 156);
+  const sum = tar.subarray(0, 512).reduce((n, byte) => n + byte, 0);
+  tar.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  return tar;
+}
+function deferred() {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+test("smoke launch requires the selected Engine and socket to report the same non-empty ID", () => {
+  expect(sameEngine("expected-engine", "expected-engine")).toBe(true);
+  expect(sameEngine("expected-engine", "other-engine")).toBe(false);
+  expect(sameEngine("expected-engine", undefined)).toBe(false);
+  expect(sameEngine("", "")).toBe(false);
+});
+
+test("offline smoke fails if interfaces include another device or a write lacks EROFS", async () => {
+  const source = await readFile(
+    new URL("../../../deploy/sandbox-smoke.mjs", import.meta.url),
+    "utf8",
+  );
+  const script = source.match(
+    /String.raw`(const a=require[\s\S]*?setTimeout\(\(\)=>\{\},3000\))`/,
+  )?.[1];
+  expect(script).toBeTruthy();
+  async function run(interfaces: string[], error: string) {
+    const assertions = (await import("node:assert")).strict;
+    const fakeSocket = { on: (_event: string, _fn: unknown) => fakeSocket, setTimeout() {} };
+    const fs = {
+      existsSync: () => true,
+      readFileSync: (path: string) =>
+        path === "/proc/self/status"
+          ? "CapEff: 0\nNoNewPrivs: 1\n"
+          : path === "probe.txt"
+            ? "probe"
+            : "96",
+      statSync: () => ({ uid: 1000, mode: 0o755 }),
+      writeFileSync: () => {
+        throw Object.assign(Error("test"), { code: error });
+      },
+    };
+    const stubs: Record<string, unknown> = {
+      "node:assert/strict": assertions,
+      "node:fs": fs,
+      "node:net": { connect: () => fakeSocket },
+      "node:os": {
+        networkInterfaces: () => Object.fromEntries(interfaces.map((key) => [key, []])),
+      },
+    };
+    runInNewContext(script ?? "", {
+      require: (key: string) => stubs[key],
+      process: { getuid: () => 1000 },
+      setTimeout() {},
+    });
+  }
+  await expect(run(["lo"], "EROFS")).resolves.toBeUndefined();
+  await expect(run(["lo", "other"], "EROFS")).rejects.toThrow();
+  await expect(run(["lo"], "EACCES")).rejects.toThrow();
+});
+
+test("input rejects short and invalid tar headers without dispatching to the Engine", async () => {
+  const { app, calls } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  const corrupted = rawTar();
+  corrupted[0] = 0;
+  for (const invalid of [Buffer.alloc(511), Buffer.alloc(512), corrupted, gzipSync(rawTar())]) {
+    const reply = await job(app.endpoint, "/input", "PUT", invalid);
+    expect(reply.status).toBe(400);
+    expect(reply.json().error).toBe("invalid_tar_header");
+  }
+  expect(calls.filter((line) => line.startsWith("PUT "))).toHaveLength(0);
+  expect((await job(app.endpoint, "/input", "PUT", rawTar())).status).toBe(204);
+});
+
+test("Engine admission requires builtin seccomp and CPU, PID and memory limits but not swap", async () => {
+  const { app, state, calls } = await fixture();
+  expect((await reply(app.endpoint, "/v1/health")).status).toBe(200);
+  for (const key of ["MemoryLimit", "PidsLimit", "CpuCfsQuota", "CpuCfsPeriod"] as const) {
+    state.info[key] = false;
+    expect((await createJob(app.endpoint)).json().error).toBe("engine_policy_unsupported");
+    state.info[key] = true;
+  }
+  state.info.SecurityOptions = ["name=seccomp,profile=unconfined"];
+  expect((await createJob(app.endpoint)).json().error).toBe("engine_policy_unsupported");
+  expect(calls).not.toContain("POST /containers/create");
+});
+
+test("disconnected queued starts are dropped, while disconnected cancellation still runs", async () => {
+  const { app, state, calls } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  const upload = deferred();
+  state.holdUpload = upload.promise;
+  const submitted = job(app.endpoint, "/input", "PUT", rawTar());
+  await expect.poll(() => calls.some((c) => c.startsWith("PUT "))).toBe(true);
+  async function disconnect(tail: string) {
+    const req = request({
+      ...app.endpoint,
+      path: `/v1/jobs/job${tail}`,
+      method: "POST",
+      agent: false,
+      headers: fence,
+    });
+    req.on("error", () => undefined);
+    req.end();
+    await tick();
+    req.destroy();
+    await tick();
+  }
+  await disconnect("/start");
+  upload.release();
+  expect((await submitted).status).toBe(204);
+  expect((await job(app.endpoint)).json().phase).toBe("ready");
+  expect(calls.some((c) => c.endsWith("/start"))).toBe(false);
+
+  const start = deferred();
+  state.holdStart = start.promise;
+  const starting = job(app.endpoint, "/start", "POST");
+  await expect.poll(() => calls.some((c) => c.endsWith("/start"))).toBe(true);
+  await disconnect("/cancel");
+  start.release();
+  expect((await starting).status).toBe(202);
+  await expect.poll(async () => (await job(app.endpoint)).json().phase).toBe("cancelled");
+});
+
+test("listener caps simultaneous connections", async () => {
+  const { app } = await fixture();
+  const connect = () => createConnection(app.endpoint);
+  for (let i = 0; i < connectionLimit; i++) {
+    const socket = connect();
+    clear.push(() => {
+      socket.destroy();
+    });
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+  }
+  const extra = connect();
+  clear.push(() => {
+    extra.destroy();
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error("excess connection admitted")), 1000);
+    extra.on("error", () => undefined);
+    extra.on("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+});
+
+test("restart leaves deleting jobs eligible for cleanup without reserving execution slots", async () => {
+  const { app, boot, state } = await fixture();
+  for (const jobId of ["job", "second"]) {
+    const path = `/v1/jobs/${jobId}`;
+    expect((await reply(app.endpoint, "/v1/jobs", "POST", { ...spec, jobId })).status).toBe(201);
+    expect((await reply(app.endpoint, `${path}/cancel`, "POST")).status).toBe(200);
+    state.failVolumeDelete = true;
+    expect((await reply(app.endpoint, path, "DELETE")).status).toBeGreaterThanOrEqual(500);
+  }
+  app.close();
+  const current = await boot();
+  expect((await job(current.endpoint)).json().phase).toBe("deleting");
+  expect(
+    (await reply(current.endpoint, "/v1/jobs", "POST", { ...spec, jobId: "third" })).status,
+  ).toBe(201);
+  expect(
+    (await reply(current.endpoint, "/v1/jobs", "POST", { ...spec, jobId: "fourth" })).status,
+  ).toBe(201);
+  expect(
+    (await reply(current.endpoint, "/v1/jobs", "POST", { ...spec, jobId: "fifth" })).json().error,
+  ).toBe("busy");
+  state.failVolumeDelete = false;
+  expect((await job(current.endpoint, "", "DELETE")).json().phase).toBe("deleted");
 });

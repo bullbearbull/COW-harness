@@ -15,11 +15,13 @@ import {
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createConnection } from "node:net";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { bounded, Engine, type Inspection, Problem, type Transport } from "./engine.ts";
 import {
   activeLimit,
   archiveBytes,
+  connectionLimit,
   installLabel,
   jobLabel,
   journalLimit,
@@ -141,6 +143,70 @@ async function parse(req: IncomingMessage): Promise<Spec> {
   )
     fail(400, "invalid_request");
   return { jobId, sessionId, issueId, generation, argv, cwd, timeoutMs };
+}
+const compressionPrefixes = ["1f8b08", "425a68", "fd377a585a00", "28b52ffd"].map((hex) =>
+  Buffer.from(hex, "hex"),
+);
+function uncompressedTarHeader(header: Buffer) {
+  const zstdSkippable = (header.readUInt32LE(0) & 0xfffffff0) === 0x184d2a50;
+  if (
+    zstdSkippable ||
+    compressionPrefixes.some((prefix) => header.subarray(0, prefix.length).equals(prefix)) ||
+    !header.subarray(257, 263).equals(Buffer.from("ustar\0"))
+  )
+    return false;
+  const recorded = header
+    .subarray(148, 156)
+    .toString("latin1")
+    .replace(/^[ ]+|[\0 ]+$/g, "");
+  const sum = header.reduce(
+    (total, byte, offset) => total + (offset >= 148 && offset < 156 ? 32 : byte),
+    0,
+  );
+  return /^[0-7]{1,7}$/.test(recorded) && Number.parseInt(recorded, 8) === sum;
+}
+async function tarInput(req: IncomingMessage) {
+  const input = req.iterator({ destroyOnReturn: false });
+  const header = Buffer.alloc(512);
+  let seen = 0;
+  let remainder: Buffer | undefined;
+  const deadline = setTimeout(() => req.destroy(), 5000);
+  deadline.unref();
+  try {
+    while (seen < header.length) {
+      const part = await input.next();
+      if (part.done) fail(400, "invalid_tar_header");
+      const chunk = part.value as Buffer;
+      const copied = chunk.copy(header, seen);
+      seen += copied;
+      if (chunk.length > copied) remainder = chunk.subarray(copied);
+    }
+    if (!uncompressedTarHeader(header)) fail(400, "invalid_tar_header");
+  } catch (error) {
+    await input.return?.();
+    req.resume();
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
+  return Readable.from(
+    (async function* () {
+      try {
+        yield header;
+        if (remainder) yield remainder;
+        for (;;) {
+          const part = await input.next();
+          if (part.done) return;
+          yield part.value;
+        }
+      } finally {
+        await input.return?.();
+      }
+    })(),
+  );
+}
+function abandoned(req: IncomingMessage, res: ServerResponse) {
+  return req.socket.destroyed || res.destroyed;
 }
 async function stale(socket: string) {
   if (!existsSync(socket)) return;
@@ -429,10 +495,11 @@ export async function launch(opts: Options) {
     if (storageFailed) fail(503, "journal_unavailable");
     await dedicated();
   }
-  async function create(spec: Spec, res: ServerResponse) {
+  async function create(spec: Spec, req: IncomingMessage, res: ServerResponse) {
     await ready();
     await engine.verify();
     return lock(spec.jobId, async () => {
+      if (abandoned(req, res)) return;
       if (closed) fail(503, "launcher_unavailable");
       const digest = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
       const existing = jobs.get(spec.jobId);
@@ -441,7 +508,11 @@ export async function launch(opts: Options) {
         return respond(res, 200, view(existing));
       }
       if (jobs.size >= journalLimit) fail(503, "journal_full");
-      if ([...jobs.values()].filter(occupies).length >= activeLimit) fail(409, "busy");
+      if (
+        [...jobs.values()].filter((j) => occupies(j) && j.phase !== "deleting").length >=
+        activeLimit
+      )
+        fail(409, "busy");
       const { argv, cwd, ...metadata } = spec;
       const j: Job = { ...metadata, digest, name: `cow-sbx-${randomUUID()}`, phase: "allocating" };
       jobs.set(j.jobId, j);
@@ -484,7 +555,7 @@ export async function launch(opts: Options) {
       await engine.verify();
       return respond(res, 200, { ready: true });
     }
-    if (req.method === "POST" && req.url === "/v1/jobs") return create(await parse(req), res);
+    if (req.method === "POST" && req.url === "/v1/jobs") return create(await parse(req), req, res);
     const match =
       /^\/v1\/jobs\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?:\/(input|start|cancel|result))?$/.exec(
         req.url ?? "",
@@ -500,6 +571,7 @@ export async function launch(opts: Options) {
     const cancel = req.method === "POST" && match?.[2] === "cancel";
     if (!cancel) await ready();
     return lock(j.jobId, async () => {
+      if (!cancel && abandoned(req, res)) return;
       if (closed) fail(503, "launcher_unavailable");
       switch (`${req.method}:${match?.[2] ?? ""}`) {
         case "GET:":
@@ -507,17 +579,18 @@ export async function launch(opts: Options) {
             ...view(j),
             ...(j.proven ? await engine.logs((await inspect(j)).Id) : {}),
           });
-        case "PUT:input":
+        case "PUT:input": {
           if (j.phase !== "prepared") break;
           if (Number(req.headers["content-length"] ?? 0) > archiveBytes)
             fail(413, "payload_too_large");
           if ((await inspect(j)).State?.Status !== "created") break;
+          const stream = await tarInput(req);
           j.phase = "uploading";
           save();
           // Only the Engine extracts this archive. The future Runner interface
           // must validate paths and links before staging input or adopting results.
           try {
-            await engine.upload(j.cid ?? "", req);
+            await engine.upload(j.cid ?? "", stream);
             j.phase = "ready";
             save();
             res.writeHead(204).end();
@@ -527,6 +600,7 @@ export async function launch(opts: Options) {
             save();
             throw e;
           }
+        }
         case "POST:start":
           if (!["ready", "prepared"].includes(j.phase)) break;
           await engine.verify();
@@ -584,6 +658,8 @@ export async function launch(opts: Options) {
       }
     });
   });
+  srv.maxConnections = connectionLimit;
+  srv.maxRequestsPerSocket = 1;
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject);
     if ("socketPath" in opts.listen) srv.listen(opts.listen.socketPath, resolve);
