@@ -89,6 +89,53 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+  sandbox-image:
+    profiles: ["sandbox"]
+    image: cow-harness-sandbox:local
+    pull_policy: build
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "--version"]
+  sandbox-launcher:
+    profiles: ["sandbox"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.sandbox-launcher
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      COW_DOCKER_SOCKET: "${COW_DOCKER_SOCKET:-/explicit-COW_DOCKER_SOCKET-required/missing.sock}"
+    command:
+      - node
+      - --input-type=module
+      - -e
+      - >-
+        import { unixPath } from './src/production.ts';
+        unixPath(process.env.COW_DOCKER_SOCKET);
+        delete process.env.COW_DOCKER_SOCKET;
+        await import('./src/main.ts');
+    group_add: ["${COW_DOCKER_SOCKET_GID:-0}"]
+    volumes:
+      - type: bind
+        source: ${COW_DOCKER_SOCKET:-/explicit-COW_DOCKER_SOCKET-required/missing.sock}
+        target: /run/cow-engine.sock
+        bind:
+          create_host_path: false
+      - sandbox-ipc:/run/cow-sandbox
+      - sandbox-journal:/var/lib/cow-sandbox
+    restart: unless-stopped
 networks:
   default: {}
   runner-link:
@@ -96,3 +143,5 @@ networks:
 volumes:
   data: {}
   workspaces: {}
+  sandbox-ipc: {}
+  sandbox-journal: {}

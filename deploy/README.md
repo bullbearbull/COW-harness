@@ -41,6 +41,70 @@
    to dispatch Worker jobs. This snapshot does not start recovery or probe
    the runner and does not guarantee that a particular job can run.
 
+## Dedicated sandbox launcher preview
+
+The opt-in sandbox profile starts a standalone launcher. Workers still run
+commands inside the existing Runner; they do not use this launcher yet. Run
+every service of this deployment on a dedicated Docker Engine. Do not use a
+daily Docker Desktop socket, share this engine with other workloads, or mount
+host folders into it. An attacker who compromises the launcher can control the
+entire selected engine, including other containers, volumes and data, and any
+host paths shared with that engine. Socket-mount restrictions such as Enhanced
+Container Isolation are not bypassed or supported by this profile.
+
+On macOS, use a separate Colima profile (0.10 or later). Start it with no host
+mounts and no automatic context selection:
+
+```sh
+colima start --profile cow-sandbox --runtime docker --mount=none --activate=false --edit
+```
+
+Set the Docker daemon label in the profile's configuration before starting:
+
+```yaml
+docker:
+  labels:
+    - "dev.cow-harness.sandbox-engine=dedicated"
+```
+
+For Linux, configure the same Docker daemon label on a dedicated VM or host.
+Use a current patched Docker Engine that supports API v1.44. Confirm the label
+with `docker --context <dedicated-context> info`. The launcher checks it at
+startup and before accepting jobs. A label is not a substitute for physically
+separating the engine and removing host folder shares.
+
+Set `COW_DOCKER_SOCKET` explicitly to the socket path as seen by the selected
+daemon, not its forwarded client socket on the Mac. On Colima, check
+`/var/run/docker.sock` and its numeric group inside the guest. Set
+`COW_DOCKER_SOCKET_GID` to that group if it differs from the default of 0. Do
+not weaken socket permissions if the non-root launcher cannot connect.
+
+From the deployment directory, start it with the explicitly selected context:
+
+```sh
+export COW_DOCKER_SOCKET=/var/run/docker.sock # Verify inside the dedicated engine host.
+docker --context <dedicated-context> compose --profile sandbox up --build -d
+```
+
+Only the launcher receives the Docker socket. The sandbox image is built by
+Compose, and the launcher uses its checked local ID without pulling images at
+job runtime. The two archive streams and each output tail have limits, but the
+per-job named volume has no total size quota. Use a dedicated VM disk with a
+suitable capacity limit. The launcher journal keeps up to 4,096 job records
+including deleted-job tombstones; exhaustion blocks new jobs rather than
+forgetting delivery identities. Keep the journal volume across launcher
+restarts; deleting it is not a routine reset.
+
+Run the synthetic smoke checks in a separate Compose project:
+
+```sh
+./deploy/test-sandbox.sh --require-docker --context <dedicated-context>
+```
+
+The smoke command reads the current commit, not an uncommitted worktree or the
+real deployment environment file. An unavailable Docker Engine or Unix socket
+is not a passing isolation test.
+
 ## Browser security and the owner token
 
 The bundled UI and API send a same-origin Content Security Policy,

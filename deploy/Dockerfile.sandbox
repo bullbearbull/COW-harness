@@ -1,0 +1,9 @@
+FROM node:24-bookworm-slim
+LABEL dev.cow-harness.sandbox-image="1"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0750 -o node -g node /workspace \
+    && install -m 0600 -o node -g node /dev/null /workspace/.owner
+WORKDIR /workspace
+USER 1000:1000
