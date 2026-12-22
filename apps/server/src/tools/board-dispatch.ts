@@ -571,10 +571,18 @@ function holdStart(
   )
     return true;
   if (mode === "original") return false;
-  // A reserved row is not proof of non-entry if durable runtime evidence exists.
+  return !knownUnsentStart(deps, row, post);
+}
+
+// A reserved row alone is not proof of non-entry.
+function knownUnsentStart(
+  deps: WorkerCallDeps,
+  row: BoardDispatchRow,
+  post: NonNullable<ReturnType<typeof originalPost>>,
+) {
   return (
-    row.sendingBootId !== null ||
-    row.outcome !== null ||
+    row.sendingBootId === null &&
+    row.outcome === null &&
     deps.log.list({
       projectId: post.issue.projectId,
       issueId: post.issue.id,
@@ -588,7 +596,7 @@ function holdStart(
         "session.prepared",
       ],
       latest: 1,
-    }).length > 0
+    }).length === 0
   );
 }
 
@@ -818,10 +826,25 @@ export async function recoverReservedBoardDispatches(
 }
 
 /** A drain only attempts known-unsent queued work, never an uncertain send. */
-export async function drainBoardDispatches(deps: WorkerCallDeps): Promise<void> {
+export async function drainBoardDispatches(
+  deps: WorkerCallDeps,
+  projectId?: string,
+): Promise<void> {
   for (const row of deps.board.boardDispatchesToRecover()) {
-    if (row.phase !== "reserved" || (row.recipe.kind === "start" && !row.recipe.waits)) continue;
+    if (row.phase !== "reserved") continue;
     try {
+      if (projectId === undefined && row.recipe.kind === "start" && !row.recipe.waits) continue;
+      if (projectId !== undefined) {
+        const post = originalPost(deps, row);
+        if (
+          row.recipe.kind !== "start" ||
+          !post ||
+          post.issue.projectId !== projectId ||
+          post.session.startObserved ||
+          !knownUnsentStart(deps, row, post)
+        )
+          continue;
+      }
       await process(deps, row, "drain");
     } catch {
       console.error("The engine could not drain a queued Worker dispatch.");

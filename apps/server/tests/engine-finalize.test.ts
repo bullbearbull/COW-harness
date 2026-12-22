@@ -5378,27 +5378,59 @@ it.each(["restore", "initial quiescence", "final quiescence"] as const)(
   },
 );
 
-it("keeps an open write locked in finalizer recovery after the project stop is removed", async () => {
-  const f = await pendingWriteRestore();
-  const { board, log } = f.engine;
-  const { sqlite } = f.engine.database;
-  stopProjectBudget(f.engine, f.projectId);
-  sqlite
-    .prepare(
-      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
-    )
-    .run(f.projectId, f.engine.clock.iso());
-  expect(requestRuntimeHold(log, f.projectId, f.session, true)).toBeTypeOf("function");
-  sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.projectId);
+it.each(["durable hold", "API resume"])(
+  "keeps an open write locked in finalizer recovery after the project stop is removed (%s)",
+  async (mode) => {
+    const f = await pendingWriteRestore();
+    const { board, log } = f.engine;
+    const { sqlite } = f.engine.database;
+    stopProjectBudget(f.engine, f.projectId);
+    if (mode === "API resume") {
+      sqlite
+        .prepare("UPDATE project SET settings=json_set(settings,'$.budget',json(?)) WHERE id=?")
+        .run(JSON.stringify({ unit: "usd", allowance: 20, resetCron: "0 0 * * *" }), f.projectId);
+      const app = createApi(f.engine, { tokens: [{ token: "fixture", personId: f.ownerId }] });
+      const url = `/api/projects/${f.projectId}/budget`;
+      const headers = { Authorization: "Bearer fixture", "Content-Type": "application/json" };
+      const view = await (await app.request(url, { headers })).json();
+      const response = await app.request(url + "/resume", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          causeSeq: view.stop.causeSeq,
+          requestedAt: view.stop.requestedAt,
+          confirmedUnknownCalls: view.usage.unknownCalls,
+          confirmedUnconfirmedSessions: 1,
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(
+        sqlite
+          .prepare("SELECT generation,state FROM project_budget_session_hold WHERE session_id=?")
+          .get(f.session),
+      ).toEqual({ generation: 1, state: "requested" });
+    } else {
+      sqlite
+        .prepare(
+          "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+        )
+        .run(f.projectId, f.engine.clock.iso());
+      expect(requestRuntimeHold(log, f.projectId, f.session, true)).toBeTypeOf("function");
+      sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.projectId);
+    }
 
-  const before = [...f.workspace.operations];
-  const finalize = vi.spyOn(board, "finalizeSession");
-  await f.finalizer.recover();
-  expect(finalize).not.toHaveBeenCalled();
-  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
-  expect(f.workspace.operations).toEqual(before);
-  expect(f.git.pushes).toEqual([]);
-});
+    const before = [...f.workspace.operations];
+    const finalize = vi.spyOn(board, "finalizeSession");
+    await f.finalizer.recover();
+    expect(f.workspace.operations).toEqual(before);
+    await expect(f.finalizer.finalize(f.session, "done")).rejects.toBeInstanceOf(WorkerBudgetHeld);
+    expect(finalize).not.toHaveBeenCalled();
+    expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+    // The existing explicit finalizer can request quiescence, but must not clean up or publish.
+    expect(f.workspace.operations).toEqual([...before, "stop", "running"]);
+    expect(f.git.pushes).toEqual([]);
+  },
+);
 
 it("does not release recovered finalization when the durable stop signal was missed", async () => {
   const f = await pendingWriteRestore();

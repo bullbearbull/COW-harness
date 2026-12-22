@@ -5541,7 +5541,10 @@ it.each([
       trust: "relay",
       payload: { costUsd: startsSoft ? 9.5 : 10, inputTokens: 1, outputTokens: 1 },
     });
-    if (startsSoft) expect(aborted).not.toHaveBeenCalled();
+    if (startsSoft) {
+      expect(aborted).not.toHaveBeenCalled();
+      expect(f.workers.hasProjectBudgetFinishing(f.project.id)).toBe(true);
+    }
     if (writes) expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
     if (kind === "grace expiry") {
       expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
@@ -5580,77 +5583,100 @@ it.each([
   }
 });
 
-it.each(["stop proof", "persistent unknown generation hold"] as const)(
-  "keeps a live read checkout fenced after reboot with %s",
-  async (basis) => {
-    const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
-    const databasePath = join(dir, "ledger.sqlite");
-    const pending = gate();
-    const model = deferredModel(pending.waiting);
-    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
-    try {
-      await f.start();
-      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
-      // Simulate the crash window right after the first stop committed.
-      stopProjectBudget(f.engine, f.project.id);
-      expect(f.matching("session.budget_send_held")).toEqual([]);
-      const { sqlite } = f.engine.database;
-      const holds = () =>
-        sqlite.prepare("SELECT generation, state FROM project_budget_session_hold").all();
-      expect(holds()).toEqual([]);
-      if (basis === "persistent unknown generation hold") {
-        sqlite.prepare("DELETE FROM read_worker_owner WHERE session_id=?").run(f.row.id);
-        sqlite
-          .prepare(
-            "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
-          )
-          .run(f.project.id, f.clock.iso());
-        const confirm = requestRuntimeHold(f.engine.log, f.project.id, f.row.id, false);
-        confirm?.();
-        expect(holds()).toEqual([{ generation: null, state: "requested" }]);
-        sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.project.id);
-        expect(holds()).toEqual([{ generation: null, state: "requested" }]);
-      }
-      await f.engine.close();
-
-      const stopRecoveredRead = vi.fn(async () => {
-        throw new Error("must not enter cleanup");
-      });
-      const gateway = new FakeWorkers();
-      const reopened = new Engine({
-        databasePath,
-        workers: gateway,
-        repo: unconnectedRepo,
-        recoverEphemeralReadRuntime: true,
-        stopRecoveredRead,
-        clock: f.clock,
-        models: { quiet: { model: scriptedModel([]).model } },
-        defaults: { coordinator: "quiet", orchestrator: "quiet" },
-      });
-      try {
-        await reopened.recoverBoardDispatches();
-        expect(stopRecoveredRead).not.toHaveBeenCalled();
-        expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
-        expect(
-          reopened.log.list({
-            sessionId: f.row.id,
-            types: [
-              "session.read_stop_pending",
-              "session.read_runtime_interrupted",
-              "session.canceled",
-            ],
-          }),
-        ).toEqual([]);
-      } finally {
-        await reopened.close();
-      }
-    } finally {
-      pending.open();
-      await f.engine.close();
-      rmSync(dir, { recursive: true, force: true });
+it.each([
+  "stop proof",
+  "persistent unknown generation hold",
+  "API resume synthesizes hold",
+] as const)("keeps a live read checkout fenced after reboot with %s", async (basis) => {
+  const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
+  const databasePath = join(dir, "ledger.sqlite");
+  const pending = gate();
+  const model = deferredModel(pending.waiting);
+  const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+  try {
+    await f.start();
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    // Simulate the crash window right after the first stop committed.
+    stopProjectBudget(f.engine, f.project.id);
+    expect(f.matching("session.budget_send_held")).toEqual([]);
+    const { sqlite } = f.engine.database;
+    const holds = () =>
+      sqlite.prepare("SELECT generation, state FROM project_budget_session_hold").all();
+    expect(holds()).toEqual([]);
+    if (basis === "persistent unknown generation hold") {
+      sqlite.prepare("DELETE FROM read_worker_owner WHERE session_id=?").run(f.row.id);
+      sqlite
+        .prepare(
+          "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+        )
+        .run(f.project.id, f.clock.iso());
+      const confirm = requestRuntimeHold(f.engine.log, f.project.id, f.row.id, false);
+      confirm?.();
+      expect(holds()).toEqual([{ generation: null, state: "requested" }]);
+      sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.project.id);
+      expect(holds()).toEqual([{ generation: null, state: "requested" }]);
     }
-  },
-);
+    if (basis === "API resume synthesizes hold") {
+      sqlite
+        .prepare("UPDATE project SET settings=json_set(settings,'$.budget',json(?)) WHERE id=?")
+        .run(JSON.stringify({ unit: "usd", allowance: 20, resetCron: "0 0 * * *" }), f.project.id);
+      const app = createApi(f.engine, { tokens: [{ token: "fixture", personId: f.owner.id }] });
+      const url = `/api/projects/${f.project.id}/budget`;
+      const headers = { Authorization: "Bearer fixture", "Content-Type": "application/json" };
+      const view = await (await app.request(url, { headers })).json();
+      const response = await app.request(url + "/resume", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          causeSeq: view.stop.causeSeq,
+          requestedAt: view.stop.requestedAt,
+          confirmedUnknownCalls: view.usage.unknownCalls,
+          confirmedUnconfirmedSessions: 1,
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(holds()).toEqual([{ generation: 1, state: "requested" }]);
+      expect(sqlite.prepare("SELECT * FROM project_budget_stop").all()).toEqual([]);
+    }
+    await f.engine.close();
+
+    const stopRecoveredRead = vi.fn(async () => {
+      throw new Error("must not enter cleanup");
+    });
+    const gateway = new FakeWorkers();
+    const reopened = new Engine({
+      databasePath,
+      workers: gateway,
+      repo: unconnectedRepo,
+      recoverEphemeralReadRuntime: true,
+      stopRecoveredRead,
+      clock: f.clock,
+      models: { quiet: { model: scriptedModel([]).model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+    });
+    try {
+      await reopened.recoverBoardDispatches();
+      expect(stopRecoveredRead).not.toHaveBeenCalled();
+      expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
+      expect(
+        reopened.log.list({
+          sessionId: f.row.id,
+          types: [
+            "session.read_stop_pending",
+            "session.read_runtime_interrupted",
+            "session.canceled",
+          ],
+        }),
+      ).toEqual([]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    pending.open();
+    await f.engine.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it.each(["hold-row", "workspace-proof"] as const)(
   "refuses worker_cancel after reboot with a budget-held read (%s)",

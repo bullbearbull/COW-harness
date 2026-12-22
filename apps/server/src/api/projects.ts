@@ -7,6 +7,11 @@ import type { Engine } from "../engine.js";
 import { ProjectBudget, StoredProjectBudget } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import { budgetThreshold, projectBudgetView } from "../workers/project-budget.js";
+import {
+  BudgetResume,
+  resumeBudgetView,
+  resumeProjectBudget,
+} from "../workers/project-budget-resume.js";
 import type { ApiEnv } from "./app.js";
 import { parse, readJson } from "./input.js";
 
@@ -25,7 +30,19 @@ export function registerProjectRoutes(app: Hono<ApiEnv>, engine: Engine): void {
     if (project?.ownerId !== c.get("personId"))
       throw new ToolFailure("forbidden", "Only the project's owner can read project budget state.");
     c.header("Cache-Control", "no-store");
-    return c.json(projectBudgetView(engine.database, project, engine.clock.now()));
+    return c.json(resumeBudgetView(engine, project));
+  });
+  app.post("/api/projects/:projectId/budget/resume", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const id = c.req.param("projectId");
+    const owner = c.get("personId");
+    if (engine.board.getProject(id)?.ownerId !== owner)
+      throw new ToolFailure("forbidden", "Only the project's owner can resume its budget.");
+    const input = parse(BudgetResume, await readJson(c.req.raw, { maxBytes: 4096 }));
+    const result = resumeProjectBudget(engine, id, owner, input);
+    if (!result.ok) return c.json(result.view, 409);
+    engine.resumeBudgetDispatches(id);
+    return c.json(result.view);
   });
   app.put("/api/projects/:projectId/budget", async (c) => {
     c.header("Cache-Control", "no-store");
