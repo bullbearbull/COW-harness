@@ -289,6 +289,11 @@ describe("scanSecrets indexed ranges", () => {
       () => `scheme://user:${GITHUB_TOKEN}@example.test/${entropy()}`,
       () => entropy(),
       () => "plain text",
+      () => ":// user:pw@ HTTP://user:pw@host",
+      () => "1.2http://user:pw@host 12.34://user:pw@host",
+      () => "eyJaaaaaaaa.bbbbbbbb eyJaaaaaaaa.bbbbbbbb.cccccccc",
+      () => "eyJaaaaaaaa.bbbbbbbb.cccccccc.dddddddd",
+      () => "eyJaaaaaaaaeyJdddddddd.bbbbbbbb eyJaaaaaaaa.bbbbbbbb.cccccccc",
     ];
     const separators = ["", " ", " : ", "\n", "\r\n", ",", "/", "🍃", "?"];
     const inputs = [
@@ -352,4 +357,78 @@ it.each(["separate", "nested"] as const)("limits scanning work across %s URL pie
     line: kind === "nested" ? 1 : count,
   });
   expect(elapsed).toBeLessThan(2_500);
+});
+
+describe("stateless installation token masking", () => {
+  const prefix = ["ghs", "1234567", ""].join("_");
+  const token =
+    prefix + [["eyJ", "H".repeat(29)].join(""), "p".repeat(134), "s".repeat(340)].join(".");
+
+  const oldToken = ["ghp", "a1B2".repeat(9)].join("_");
+  it.each(
+    ["x", "9", "_", "-", "prefix_", oldToken].flatMap((before) =>
+      ["", "_", ".", "/"].map((after) => [before, after] as const),
+    ),
+  )("masks the whole adjacent installation token (%j … %j)", (before, after) => {
+    const { findings } = redactSecrets(before + token + after);
+    expect(
+      findings.some(
+        ({ start, end }) => start <= before.length && end >= before.length + token.length,
+      ),
+    ).toBe(true);
+  });
+
+  it("retains the full mask when an OpenAI-shaped key touches an installation token", () => {
+    expect(redactSecrets(["sk", "a".repeat(21)].join("-") + token).text).toBe("<SECRET>");
+  });
+
+  it.each([
+    ["", ""],
+    ["a token ", " in a sentence"],
+    ["the trailing token ", ""],
+    ["before ", ", next"],
+    ["https://x-access-token:", "@example.test/repo"],
+    ["token=", ""],
+    ["Authorization: Bearer ", ""],
+  ])("redacts the entire credential with prefix %j and suffix %j", (before, after) => {
+    const input = before + token + after;
+    expect(redactSecrets(input).text).toBe([before, "<SECRET>", after].join(""));
+    expect(checkSecrets(input).ok).toBe(false);
+  });
+
+  it.each(["ghp", "gho", "ghu", "ghs", "ghr"])("preserves detection for %s", (kind) => {
+    const old = [kind, "a1B2".repeat(9)].join("_");
+    expect(scanSecrets(old)).toEqual(scanLegacySecrets(old));
+    expect(redactSecrets(old).text).toBe("<SECRET>");
+  });
+
+  it.each(["example", "eyJabcdefghijk"])("does not match a short lookalike %s", (suffix) => {
+    const input = ["ghs", "123", suffix].join("_");
+    expect(scanSecrets(input)).toEqual([]);
+  });
+
+  it("bounds full scanning of a 256 KiB GitHub prefix-only input", () => {
+    const prefixOnly = ["ghs", "1", "eyJaaaaaaaa"].join("_");
+    const input = prefixOnly
+      .repeat(Math.ceil((256 * 1024) / prefixOnly.length))
+      .slice(0, 256 * 1024);
+    const start = performance.now();
+    expect(scanSecrets(input).some((finding) => finding.kind === "github_token")).toBe(false);
+    const duration = performance.now() - start;
+    expect(duration).toBeLessThan(1_500);
+  });
+});
+
+it.each([
+  ["lowercase", "a"],
+  ["lowercase hex", "0123456789abcdef"],
+  ["base64", "AbcDef456+/Z"],
+  ["JWT prefix", "eyJaaaaaaaa"],
+  ["URL delimiter", "a://"],
+])("bounds full scanning of 1 MiB of %s", (_name, unit) => {
+  const size = 1024 * 1024;
+  const input = unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const started = performance.now();
+  scanSecrets(input);
+  expect(performance.now() - started).toBeLessThan(3_000);
 });
