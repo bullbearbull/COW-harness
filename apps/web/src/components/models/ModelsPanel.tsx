@@ -14,6 +14,7 @@ import { Assignments, BulkAssignments } from "./Assignments";
 import { CoordinatorMode, ProviderAdapters } from "./CoordinatorMode";
 import { Groups } from "./Groups";
 import { PlanNotice } from "./PlanNotice";
+import { ProjectBudgetPanel } from "./ProjectBudget";
 import { RoleBudgets } from "./RoleBudgets";
 import { Usage } from "./Usage";
 import {
@@ -270,6 +271,11 @@ export function ModelsPanel({
           onSave={replaceAccount}
         />
       )}
+      <ProjectBudgetPanel
+        key={history.generation}
+        api={api}
+        revision={[...usage.values()].reduce((total, row) => total + row.calls, 0)}
+      />
       <RoleBudgets
         api={api}
         revision={[...usage.values()].reduce((revision, row) => revision + row.calls, 0)}
