@@ -1,0 +1,478 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { Engine, type Transport } from "../src/engine.ts";
+import { launch } from "../src/launcher.ts";
+import { archiveBytes, imageLabel, installLabel, jobLabel, marker } from "../src/policy.ts";
+import { productionOptions, unixPath } from "../src/production.ts";
+
+const clear: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  for (const fn of clear.splice(0).reverse()) await fn();
+});
+const host = "127.0.0.1";
+const fence = { "x-cow-session": "session", "x-cow-issue": "issue", "x-cow-generation": "1" };
+const spec = {
+  jobId: "job",
+  sessionId: "session",
+  issueId: "issue",
+  generation: 1,
+  argv: ["node", "--version"],
+  cwd: ".",
+};
+const live = {
+  Status: "running",
+  Running: true,
+  Pid: 123,
+  FinishedAt: "0001-01-01T00:00:00Z",
+  ExitCode: 0,
+};
+const dead = {
+  Status: "exited",
+  Running: false,
+  Pid: 0,
+  FinishedAt: "2026-01-01T00:00:00Z",
+  ExitCode: 17,
+};
+const fresh = {
+  Status: "created",
+  Running: false,
+  Pid: 0,
+  FinishedAt: "0001-01-01T00:00:00Z",
+  ExitCode: 0,
+};
+
+async function reply(
+  endpoint: Transport,
+  path: string,
+  method = "GET",
+  data?: object | Buffer,
+  other: Record<string, string> = {},
+) {
+  const blob =
+    data === undefined
+      ? undefined
+      : Buffer.isBuffer(data)
+        ? data
+        : Buffer.from(JSON.stringify(data));
+  return new Promise<{ status: number; body: Buffer; json: () => Record<string, unknown> }>(
+    (resolve, reject) => {
+      const req = request(
+        {
+          ...endpoint,
+          path,
+          method,
+          agent: false,
+          signal: AbortSignal.timeout(3000),
+          headers: {
+            ...fence,
+            ...(blob ? { "content-length": String(blob.length) } : {}),
+            ...other,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => {
+            chunks.push(chunk);
+          });
+          res.on("error", reject);
+          res.on("end", () => {
+            const body = Buffer.concat(chunks);
+            resolve({ status: res.statusCode ?? 0, body, json: () => JSON.parse(body.toString()) });
+          });
+        },
+      );
+      req.on("error", reject);
+      req.end(blob);
+    },
+  );
+}
+interface Resource {
+  Id: string;
+  name: string;
+  Config: { Labels?: Record<string, string> };
+  state: typeof fresh;
+}
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), "sbx-test-"));
+  clear.push(() => rm(dir, { recursive: true, force: true }));
+  const containers = new Map<string, Resource>();
+  const volumes = new Map<string, { Name: string; Labels: Record<string, string> }>();
+  const calls: string[] = [];
+  const waiters = new Map<string, ServerResponse>();
+  const policy: Record<string, unknown>[] = [];
+  const state = {
+    dedicated: marker as string | undefined,
+    image: true,
+    counter: 0,
+    arch: "arm64",
+    changingImage: false,
+    ignoreKill: false,
+    killState: dead,
+    disconnectWait: false,
+    disconnectStart: false,
+    volumes,
+    containers,
+  };
+  const send = (r: ServerResponse, x: unknown) => r.end(JSON.stringify(x));
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const url = new URL(req.url ?? "/", "http://mock");
+    const path = url.pathname.replace(/^\/v1\.44/, "");
+    calls.push(`${req.method} ${path}`);
+    let raw = "";
+    for await (const b of req) raw += b;
+    if (path === "/version") return send(res, { ApiVersion: "1.55", MinAPIVersion: "1.44" });
+    if (path === "/info")
+      return send(res, { ID: "dedicated-fake", Labels: state.dedicated ? [state.dedicated] : [] });
+    if (path.startsWith("/images/") && state.image)
+      return send(res, {
+        Id: "sha256:" + (state.changingImage ? "c" : "b").repeat(64),
+        Architecture: state.arch,
+        Os: "linux",
+        Config: { Labels: { [imageLabel]: "1" } },
+      });
+    if (path === "/volumes/create") {
+      const v = JSON.parse(raw);
+      volumes.set(v.Name, v);
+      return send(res, { Name: v.Name });
+    }
+    if (path.startsWith("/volumes/")) {
+      const name = path.split("/")[2] ?? "";
+      const v = volumes.get(name);
+      if (v) {
+        if (req.method === "DELETE") volumes.delete(name);
+        return send(res, v);
+      }
+    }
+    if (path === "/containers/create") {
+      const name = url.searchParams.get("name") ?? "";
+      const body = JSON.parse(raw);
+      policy.push(body);
+      const node = {
+        Id: String(++state.counter).padStart(64, "0"),
+        name,
+        Config: { Labels: body.Labels },
+        state: fresh,
+      };
+      containers.set(name, node);
+      return send(res, { Id: node.Id });
+    }
+    const [, , identifier, op] = path.split("/");
+    const c = [...containers.values()].find((x) => x.Id === identifier || x.name === identifier);
+    if (c) {
+      if (req.method === "DELETE") {
+        containers.delete(c.name);
+        return send(res, {});
+      }
+      if (op === "json") return send(res, { ...c, State: c.state });
+      if (op === "archive") return req.method === "PUT" ? send(res, {}) : res.end("archive");
+      if (op === "start") {
+        if (state.disconnectStart) {
+          res.destroy();
+          return;
+        }
+        c.state = live;
+        return send(res, {});
+      }
+      if (op === "stop") return send(res, {});
+      if (op === "kill") {
+        if (!state.ignoreKill) c.state = state.killState;
+        const waiter = waiters.get(c.Id);
+        if (waiter && c.state.Running === false) {
+          send(waiter, { StatusCode: c.state.ExitCode });
+          waiters.delete(c.Id);
+        }
+        return send(res, {});
+      }
+      if (op === "wait") {
+        if (state.disconnectWait) {
+          res.destroy();
+          return;
+        }
+        if (!c.state.Running) return send(res, { StatusCode: c.state.ExitCode });
+        waiters.set(c.Id, res);
+        return;
+      }
+      if (op === "logs") {
+        const header = Buffer.alloc(8);
+        header[0] = 1;
+        header.writeUInt32BE(70_000, 4);
+        return res.end(Buffer.concat([header, Buffer.alloc(70_000, 65)]));
+      }
+    }
+    res.statusCode = 404;
+    return send(res, {});
+  }
+  const mock = createServer((req, res) => {
+    void handle(req, res).catch(() => res.destroy());
+  });
+  await new Promise<void>((resolve, reject) => {
+    mock.once("error", reject);
+    mock.listen(0, host, resolve);
+  });
+  const mockAddress = mock.address();
+  if (!mockAddress || typeof mockAddress === "string") throw Error("fake address missing");
+  clear.push(() => {
+    mock.closeAllConnections();
+    mock.close();
+  });
+  const engine = { host, port: mockAddress.port } as const;
+  const boot = async () => {
+    const app = await launch({ listen: { host, port: 0 }, engine, stateDir: dir, arch: "arm64" });
+    if (!app.address || typeof app.address === "string") throw Error("launcher address missing");
+    const endpoint = { host, port: app.address.port } as const;
+    clear.push(app.close);
+    return { endpoint, close: app.close };
+  };
+  const app = await boot();
+  return {
+    app,
+    boot,
+    engine,
+    calls,
+    policy,
+    state,
+    finish() {
+      for (const c of containers.values()) {
+        c.state = dead;
+        const w = waiters.get(c.Id);
+        if (w) {
+          send(w, { StatusCode: c.state.ExitCode });
+          waiters.delete(c.Id);
+        }
+      }
+    },
+  };
+}
+function job(
+  endpoint: Transport,
+  tail = "",
+  method = "GET",
+  data?: object | Buffer,
+  other?: Record<string, string>,
+) {
+  return reply(endpoint, `/v1/jobs/job${tail}`, method, data, other);
+}
+test("production options accept only absolute Unix socket paths", () => {
+  expect(productionOptions("arm64")).toEqual({
+    listen: { socketPath: "/run/cow-sandbox/launcher.sock" },
+    engine: { socketPath: "/run/cow-engine.sock" },
+    stateDir: "/var/lib/cow-sandbox",
+    arch: "arm64",
+  });
+  for (const bad of [
+    "tcp://127.0.0.1:99",
+    "http://127.0.0.1",
+    "127.0.0.1:99",
+    "foo.sock",
+    "/tmp/../sock",
+    "//tmp/sock",
+  ])
+    expect(() => unixPath(bad)).toThrow("absolute Unix");
+});
+test("fixed policy, validation, per-job identity and at-most-once reservation", async () => {
+  const {
+    app: { endpoint },
+    calls,
+    policy,
+  } = await fixture();
+  expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, Image: "unapproved" })).status).toBe(
+    400,
+  );
+  const duplicate = await Promise.all([
+    reply(endpoint, "/v1/jobs", "POST", spec),
+    reply(endpoint, "/v1/jobs", "POST", spec),
+  ]);
+  expect(duplicate.map((r) => r.status).sort()).toEqual([200, 201]);
+  expect(policy).toHaveLength(1);
+  expect(policy[0]).toMatchObject({
+    Image: "sha256:" + "b".repeat(64),
+    User: "1000:1000",
+    Entrypoint: ["/usr/bin/env"],
+    Cmd: [
+      "-i",
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "HOME=/tmp",
+      "LANG=C.UTF-8",
+      "CI=1",
+      "node",
+      "--version",
+    ],
+    HostConfig: {
+      NetworkMode: "none",
+      ReadonlyRootfs: true,
+      CapDrop: ["ALL"],
+      SecurityOpt: ["no-new-privileges"],
+      Privileged: false,
+      Init: true,
+      AutoRemove: false,
+      RestartPolicy: { Name: "no" },
+      PidsLimit: 96,
+      Memory: 536870912,
+      MemorySwap: 536870912,
+      NanoCpus: 1000000000,
+      Mounts: [{ Type: "volume", Target: "/workspace" }],
+    },
+  });
+  expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, generation: 2 })).status).toBe(409);
+  expect((await job(endpoint, "", "GET", undefined, { "x-cow-generation": "2" })).status).toBe(409);
+  expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, jobId: "second" })).status).toBe(
+    201,
+  );
+  expect(
+    (await reply(endpoint, "/v1/jobs", "POST", { ...spec, jobId: "third" })).json().error,
+  ).toBe("busy");
+  expect(calls.filter((c) => c === "POST /containers/create")).toHaveLength(2);
+});
+test("rejects unsupported Engine operations before dispatch", async () => {
+  const f = await fixture();
+  const engine = new Engine(f.engine, "arm64");
+  const count = f.calls.length;
+  await expect(engine.send("POST", "/images/create")).rejects.toMatchObject({
+    code: "engine_route_denied",
+  });
+  await expect(engine.send("POST", "/containers/test/exec")).rejects.toMatchObject({
+    code: "engine_route_denied",
+  });
+  await expect(engine.send("POST", "/system/prune")).rejects.toMatchObject({
+    code: "engine_route_denied",
+  });
+  expect(f.calls.length).toBe(count);
+});
+test("requires dedicated label and pinned local image on every new job", async () => {
+  const {
+    app: { endpoint },
+    state,
+    policy,
+  } = await fixture();
+  expect((await reply(endpoint, "/v1/health")).status).toBe(200);
+  for (const label of [undefined, "dev.cow-harness.sandbox-engine=shared"]) {
+    state.dedicated = label;
+    expect((await reply(endpoint, "/v1/jobs", "POST", spec)).json().error).toBe(
+      "engine_not_dedicated",
+    );
+  }
+  state.dedicated = marker;
+  for (const change of [
+    { image: false },
+    { image: true, arch: "amd64" },
+    { arch: "arm64", changingImage: true },
+  ]) {
+    Object.assign(state, change);
+    expect((await reply(endpoint, "/v1/jobs", "POST", spec)).json().error).toBe("image_not_ready");
+  }
+  expect(policy).toHaveLength(0);
+});
+test("archives only after observed exit and keeps bounded output", async () => {
+  const {
+    app: { endpoint },
+    finish,
+    state,
+  } = await fixture();
+  expect((await reply(endpoint, "/v1/jobs", "POST", spec)).status).toBe(201);
+  expect(
+    (
+      await job(endpoint, "/input", "PUT", undefined, {
+        "content-length": String(archiveBytes + 1),
+      })
+    ).status,
+  ).toBe(413);
+  expect((await job(endpoint, "/input", "PUT", Buffer.from("test"))).status).toBe(204);
+  expect((await job(endpoint, "/start", "POST")).status).toBe(202);
+  expect((await job(endpoint, "/result")).status).toBe(409);
+  finish();
+  await expect
+    .poll(async () => (await job(endpoint)).json())
+    .toMatchObject({ phase: "exited", exitCode: 17 });
+  const stdout = (await job(endpoint)).json().stdout as { text: string; truncated: boolean };
+  expect(stdout.text).toHaveLength(65536);
+  expect(stdout.truncated).toBe(true);
+  expect((await job(endpoint, "/result")).body.toString()).toBe("archive");
+  expect((await job(endpoint, "", "DELETE")).status).toBe(200);
+  expect(state.containers.size + state.volumes.size).toBe(0);
+  expect((await reply(endpoint, "/v1/jobs", "POST", spec)).json().phase).toBe("deleted");
+  expect(state.counter).toBe(1);
+});
+test("cancellation remains unconfirmed without independent termination evidence", async () => {
+  const {
+    app: { endpoint },
+    state,
+    calls,
+  } = await fixture();
+  state.ignoreKill = true;
+  state.disconnectWait = true;
+  await reply(endpoint, "/v1/jobs", "POST", spec);
+  await job(endpoint, "/start", "POST");
+  expect((await job(endpoint, "/cancel", "POST")).json().phase).toBe("unconfirmed");
+  expect(calls.some((c) => c.endsWith("/kill"))).toBe(true);
+  expect((await job(endpoint, "/result")).status).toBe(409);
+  expect((await job(endpoint, "", "DELETE")).status).toBe(409);
+  expect(state.volumes.size).toBe(1);
+});
+test("restart interrupts, verifies both labels, and cannot replay a known job", async () => {
+  const f = await fixture();
+  await reply(f.app.endpoint, "/v1/jobs", "POST", spec);
+  await job(f.app.endpoint, "/start", "POST");
+  const original = [...f.state.containers.values()][0];
+  if (!original) throw Error("missing fixture container");
+  const saved = original.Config.Labels;
+  original.Config.Labels = { [installLabel]: "other-install", [jobLabel]: original.name };
+  f.app.close();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
+  expect(f.calls.some((c) => c.endsWith("/kill"))).toBe(false);
+  original.Config.Labels = saved;
+  await expect.poll(async () => (await job(restarted.endpoint)).json().phase).toBe("interrupted");
+  expect((await reply(restarted.endpoint, "/v1/jobs", "POST", spec)).json().phase).toBe(
+    "interrupted",
+  );
+  expect(f.state.counter).toBe(1);
+});
+
+test("timeout enforces cancellation, while a completed or never-started job is not killed", async () => {
+  const {
+    app: { endpoint },
+    calls,
+    state,
+  } = await fixture();
+  await reply(endpoint, "/v1/jobs", "POST", { ...spec, timeoutMs: 20 });
+  await job(endpoint, "/start", "POST");
+  await expect.poll(async () => (await job(endpoint)).json().phase).toBe("timed_out");
+  const count = calls.filter((c) => c.endsWith("/kill")).length;
+  expect(count).toBe(1);
+  expect((await job(endpoint, "/cancel", "POST")).json().phase).toBe("timed_out");
+  expect((await job(endpoint, "", "DELETE")).status).toBe(200);
+  await reply(endpoint, "/v1/jobs", "POST", { ...spec, jobId: "unused" });
+  expect((await reply(endpoint, "/v1/jobs/unused/cancel", "POST")).json().phase).toBe("cancelled");
+  expect(calls.filter((c) => c.endsWith("/kill"))).toHaveLength(count);
+  expect(state.counter).toBe(2);
+});
+
+test("wait response alone cannot prove termination when Engine reports a nonzero PID", async () => {
+  const {
+    app: { endpoint },
+    state,
+  } = await fixture();
+  state.killState = { ...dead, Pid: 123 };
+  await reply(endpoint, "/v1/jobs", "POST", spec);
+  await job(endpoint, "/start", "POST");
+  await job(endpoint, "/cancel", "POST");
+  expect((await job(endpoint)).json().phase).toBe("unconfirmed");
+  expect((await job(endpoint, "/result")).status).toBe(409);
+  expect(state.volumes.size).toBe(1);
+});
+
+test("an unacknowledged start cannot be cleaned up based on a created snapshot", async () => {
+  const f = await fixture();
+  f.state.disconnectStart = true;
+  f.state.ignoreKill = true;
+  await reply(f.app.endpoint, "/v1/jobs", "POST", spec);
+  expect((await job(f.app.endpoint, "/start", "POST")).status).toBe(503);
+  f.app.close();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
+  expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
+  expect(f.state.volumes.size).toBe(1);
+});
