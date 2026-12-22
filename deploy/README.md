@@ -59,6 +59,15 @@ mounts and no automatic context selection:
 colima start --profile cow-sandbox --runtime docker --mount=none --activate=false --edit
 ```
 
+Pass `--mount=none` **every time** this profile starts. Do not rely on
+`mounts: []` in the profile file: a start without the flag can restore the
+default host home share. After each start, check guest mounts and run the
+strict smoke check below before launching workloads:
+
+```sh
+colima ssh --profile cow-sandbox -- findmnt -o TARGET,SOURCE,FSTYPE
+```
+
 Set the Docker daemon label in the profile's configuration before starting:
 
 ```yaml

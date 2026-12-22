@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +113,8 @@ async function fixture() {
     killState: dead,
     disconnectWait: false,
     disconnectStart: false,
+    failCreate: false,
+    failVolumeDelete: false,
     volumes,
     containers,
   };
@@ -134,6 +136,10 @@ async function fixture() {
         Config: { Labels: { [imageLabel]: "1" } },
       });
     if (path === "/volumes/create") {
+      if (state.failCreate) {
+        res.statusCode = 500;
+        return send(res, {});
+      }
       const v = JSON.parse(raw);
       volumes.set(v.Name, v);
       return send(res, { Name: v.Name });
@@ -142,7 +148,13 @@ async function fixture() {
       const name = path.split("/")[2] ?? "";
       const v = volumes.get(name);
       if (v) {
-        if (req.method === "DELETE") volumes.delete(name);
+        if (req.method === "DELETE") {
+          if (state.failVolumeDelete) {
+            res.statusCode = 500;
+            return send(res, {});
+          }
+          volumes.delete(name);
+        }
         return send(res, v);
       }
     }
@@ -224,7 +236,7 @@ async function fixture() {
     if (!app.address || typeof app.address === "string") throw Error("launcher address missing");
     const endpoint = { host, port: app.address.port } as const;
     clear.push(app.close);
-    return { endpoint, close: app.close };
+    return { endpoint, close: app.close, shutdown: app.shutdown };
   };
   const app = await boot();
   return {
@@ -234,6 +246,7 @@ async function fixture() {
     calls,
     policy,
     state,
+    blockJournalWrites: () => mkdir(join(dir, "journal.json.next")),
     finish() {
       for (const c of containers.values()) {
         c.state = dead;
@@ -475,4 +488,103 @@ test("an unacknowledged start cannot be cleaned up based on a created snapshot",
   expect((await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
   expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
   expect(f.state.volumes.size).toBe(1);
+});
+
+const activePhases = ["timed_out", "cancelled", "interrupted"];
+const createJob = (endpoint: Transport, timeoutMs = 5000) =>
+  reply(endpoint, "/v1/jobs", "POST", { ...spec, timeoutMs });
+const kills = (calls: string[]) => calls.filter((call) => call.endsWith("/kill")).length;
+
+test("failed allocation releases its slot and uses the first reason", async () => {
+  const { app, state } = await fixture();
+  state.failCreate = true;
+  expect((await createJob(app.endpoint)).status).toBeGreaterThanOrEqual(500);
+  expect((await job(app.endpoint, "/cancel", "POST")).json().phase).toBe("interrupted");
+  expect((await job(app.endpoint, "", "DELETE")).json().phase).toBe("deleted");
+  state.failCreate = false;
+  expect((await reply(app.endpoint, "/v1/jobs", "POST", { ...spec, jobId: "other" })).status).toBe(
+    201,
+  );
+});
+
+test.each(["deadline", "operator cancellation", "startup recovery"])(
+  "terminal Engine confirmation is independent of journal writes: %s",
+  async (path) => {
+    const { app, boot, state, calls, blockJournalWrites } = await fixture();
+    const timeoutMs = path === "deadline" ? 150 : 5000;
+    expect((await createJob(app.endpoint, timeoutMs)).status).toBe(201);
+    expect((await job(app.endpoint, "/start", "POST")).status).toBe(202);
+    await blockJournalWrites();
+    let current = app;
+    if (path === "operator cancellation") {
+      const response = await job(current.endpoint, "/cancel", "POST");
+      expect(response.json().phase).toBe("cancelled");
+    }
+    if (path === "startup recovery") {
+      app.close();
+      current = await boot();
+    }
+    await expect.poll(() => kills(calls)).toBe(1);
+    await expect.poll(() => [...state.containers.values()][0]?.state).toMatchObject(dead);
+    expect((await createJob(current.endpoint)).status).toBe(503);
+    expect((await job(current.endpoint, "/result")).status).toBe(503);
+  },
+);
+
+test("graceful shutdown closes admission and confirms active work through the Engine", async () => {
+  const { app, calls, state } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  expect((await job(app.endpoint, "/start", "POST")).status).toBe(202);
+  expect(await app.shutdown()).toBe(true);
+  expect(kills(calls)).toBe(1);
+  expect([...state.containers.values()][0]?.state).toMatchObject(dead);
+  await expect(createJob(app.endpoint)).rejects.toThrow();
+});
+
+test("shutdown does not claim success when Engine termination is unconfirmed", async () => {
+  const { app, calls, state } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  expect((await job(app.endpoint, "/start", "POST")).status).toBe(202);
+  state.ignoreKill = true;
+  expect(await app.shutdown()).toBe(false);
+  expect(kills(calls)).toBe(1);
+});
+
+test("startup retries Engine validation without a client request", async () => {
+  const { app, boot, calls, state } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  expect((await job(app.endpoint, "/start", "POST")).status).toBe(202);
+  app.close();
+  state.dedicated = undefined;
+  const info = () => calls.filter((call) => call === "GET /info").length;
+  const before = info();
+  await boot();
+  await expect.poll(info).toBeGreaterThan(before);
+  expect(kills(calls)).toBe(0);
+  state.dedicated = marker;
+  await expect.poll(() => kills(calls)).toBe(1);
+});
+
+test("repeated cancel retains only one delayed termination retry per job", async () => {
+  const { app, calls, state } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  expect((await job(app.endpoint, "/start", "POST")).status).toBe(202);
+  state.ignoreKill = true;
+  for (let i = 0; i < 4; i++) {
+    expect((await job(app.endpoint, "/cancel", "POST")).json().phase).toBe("unconfirmed");
+  }
+  const count = kills(calls);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  expect(kills(calls)).toBe(count + 1);
+});
+
+test("cancel preserves deletion in progress and allows cleanup to be retried", async () => {
+  const { app, state } = await fixture();
+  expect((await createJob(app.endpoint)).status).toBe(201);
+  expect(activePhases).toContain((await job(app.endpoint, "/cancel", "POST")).json().phase);
+  state.failVolumeDelete = true;
+  expect((await job(app.endpoint, "", "DELETE")).status).toBeGreaterThanOrEqual(500);
+  expect((await job(app.endpoint, "/cancel", "POST")).json().phase).toBe("deleting");
+  state.failVolumeDelete = false;
+  expect((await job(app.endpoint, "", "DELETE")).json().phase).toBe("deleted");
 });

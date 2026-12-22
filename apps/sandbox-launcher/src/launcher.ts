@@ -189,6 +189,7 @@ export async function launch(opts: Options) {
   const engine = new Engine(opts.engine, opts.arch);
   const queues = new Map<string, Promise<unknown>>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  const retries = new Map<string, ReturnType<typeof setTimeout>>();
   let closed = false;
   let storageFailed = false;
   function save() {
@@ -214,7 +215,14 @@ export async function launch(opts: Options) {
       fail(503, "journal_unavailable");
     }
   }
-  save();
+  function saveBestEffort() {
+    try {
+      save();
+    } catch {
+      // Admission stays closed, but Engine termination remains available.
+    }
+  }
+  saveBestEffort();
   function lock<T>(key: string, fn: () => Promise<T>) {
     const run = (queues.get(key) ?? Promise.resolve()).catch(() => undefined).then(fn);
     queues.set(key, run);
@@ -242,13 +250,14 @@ export async function launch(opts: Options) {
     if (!Object.entries(labels(j)).every(([k, v]) => l?.[k] === v))
       fail(409, "resource_unverified");
   }
-  async function inspect(j: Job) {
+  async function inspect(j: Job, persist = true) {
     const seen = await engine.json<Inspection>("GET", `/containers/${j.cid ?? j.name}/json`);
     own(j, seen.Config?.Labels);
     if (!cid.test(seen.Id) || (j.cid && j.cid !== seen.Id)) fail(409, "resource_unverified");
     if (!j.cid) {
       j.cid = seen.Id;
-      save();
+      if (persist) save();
+      else saveBestEffort();
     }
     return seen;
   }
@@ -259,20 +268,31 @@ export async function launch(opts: Options) {
     j.phase = j.reason ?? "exited";
     j.proven = true;
     j.exitCode = s.State?.ExitCode;
-    save();
+    clearRetry(j);
+    saveBestEffort();
+  }
+  function clearRetry(j: Job) {
+    const pending = retries.get(j.jobId);
+    if (pending) {
+      clearTimeout(pending);
+      timers.delete(pending);
+      retries.delete(j.jobId);
+    }
   }
   function uncertain(j: Job, attempt = 0) {
     j.phase = "unconfirmed";
     j.proven = false;
-    save();
-    later(
+    saveBestEffort();
+    if (retries.has(j.jobId)) return;
+    const pending = later(
       () => {
         void lock(j.jobId, async () => {
-          if (j.phase !== "unconfirmed") return;
+          retries.delete(j.jobId);
+          if (closed || j.phase !== "unconfirmed") return;
           if (j.reason) await stop(j, attempt + 1);
           else
             try {
-              confirm(j, await inspect(j));
+              confirm(j, await inspect(j, false));
             } catch {
               uncertain(j, attempt + 1);
             }
@@ -280,27 +300,30 @@ export async function launch(opts: Options) {
       },
       Math.min(15_000, 250 * 2 ** Math.min(attempt, 6)),
     );
+    if (pending) retries.set(j.jobId, pending);
   }
-  async function stop(j: Job, attempt = 0) {
+  async function stop(j: Job, attempt = 0, force = false) {
     try {
-      await engine.dedicated();
-      const s = await missing(inspect(j));
-      if ((!s || (!j.startIntent && s.State?.Status === "created")) && j.reason === "interrupted") {
-        j.phase = "interrupted";
+      await dedicated();
+      const s = await missing(inspect(j, false));
+      if (!j.startIntent && (!s || s.State?.Status === "created")) {
+        j.phase = j.reason ?? "interrupted";
         j.proven = false;
-        save();
+        clearRetry(j);
+        saveBestEffort();
         return;
       }
       if (!s) return fail(409, "termination_unconfirmed");
       if (!finished(s)) {
-        if (!attempt && j.reason !== "interrupted")
+        if (!force && !attempt && j.reason !== "interrupted")
           await engine.json("POST", `${container(j)}/stop?t=5`).catch(() => undefined);
-        if (!finished(await inspect(j)))
+        if (force || !finished(await inspect(j, false)))
           await engine.json("POST", `${container(j)}/kill?signal=SIGKILL`).catch(() => undefined);
-        if ((await inspect(j)).State?.Running !== false) fail(409, "termination_unconfirmed");
+        if ((await inspect(j, false)).State?.Running !== false)
+          fail(409, "termination_unconfirmed");
         await engine.json("POST", `${container(j)}/wait?condition=not-running`, undefined, 10_000);
       }
-      confirm(j, await inspect(j));
+      confirm(j, await inspect(j, false));
     } catch {
       uncertain(j, attempt);
     }
@@ -331,8 +354,8 @@ export async function launch(opts: Options) {
     const timer = later(() => {
       void lock(j.jobId, async () => {
         if (!["starting", "running", "unconfirmed"].includes(j.phase)) return;
-        j.reason = "timed_out";
-        save();
+        j.reason ??= "timed_out";
+        saveBestEffort();
         await stop(j);
       }).catch(() => undefined);
     }, j.timeoutMs);
@@ -343,7 +366,7 @@ export async function launch(opts: Options) {
           lock(j.jobId, async () => {
             if (!closed && ["running", "unconfirmed"].includes(j.phase))
               try {
-                confirm(j, await inspect(j));
+                confirm(j, await inspect(j, false));
               } catch {
                 uncertain(j);
               }
@@ -362,29 +385,55 @@ export async function launch(opts: Options) {
       });
   }
   let recovery: Promise<void> | undefined;
-  async function ready() {
-    if (storageFailed) fail(503, "journal_unavailable");
+  async function dedicated() {
     await engine.dedicated();
     if (journal.engine && journal.engine !== engine.identity) fail(503, "engine_not_dedicated");
-    if (!journal.engine) {
-      journal.engine = engine.identity;
-      save();
-    }
-    recovery ??= Promise.all(
-      [...jobs.values()].filter(occupies).map((j) =>
-        lock(j.jobId, async () => {
-          j.reason = "interrupted";
-          save();
-          await stop(j);
-        }),
-      ),
-    ).then(() => undefined);
-    await recovery;
+  }
+  function recover() {
+    if (recovery) return recovery;
+    recovery = (async () => {
+      await dedicated();
+      if (!journal.engine) {
+        journal.engine = engine.identity;
+        saveBestEffort();
+      }
+      await Promise.all(
+        [...jobs.values()]
+          .filter((j) => occupies(j) && j.phase !== "deleting")
+          .map((j) =>
+            lock(j.jobId, async () => {
+              if (closed || !occupies(j) || j.phase === "deleting") return;
+              j.reason ??= "interrupted";
+              saveBestEffort();
+              await stop(j, 0, true);
+            }),
+          ),
+      );
+    })().catch((error) => {
+      recovery = undefined;
+      throw error;
+    });
+    return recovery;
+  }
+  function startup(attempt = 0) {
+    if (closed) return;
+    void recover().catch(() => {
+      later(() => startup(attempt + 1), Math.min(15_000, 250 * 2 ** Math.min(attempt, 6)));
+    });
+  }
+  async function ready() {
+    if (closed) fail(503, "launcher_unavailable");
+    if (storageFailed) fail(503, "journal_unavailable");
+    await recover();
+    if (closed) fail(503, "launcher_unavailable");
+    if (storageFailed) fail(503, "journal_unavailable");
+    await dedicated();
   }
   async function create(spec: Spec, res: ServerResponse) {
     await ready();
     await engine.verify();
     return lock(spec.jobId, async () => {
+      if (closed) fail(503, "launcher_unavailable");
       const digest = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
       const existing = jobs.get(spec.jobId);
       if (existing) {
@@ -422,13 +471,14 @@ export async function launch(opts: Options) {
         save();
         respond(res, 201, view(j));
       } catch (e) {
-        j.reason = "interrupted";
+        j.reason ??= "interrupted";
         uncertain(j);
         throw e;
       }
     });
   }
   async function route(req: IncomingMessage, res: ServerResponse) {
+    if (closed) fail(503, "launcher_unavailable");
     if (req.method === "GET" && req.url === "/v1/health") {
       await ready();
       await engine.verify();
@@ -447,8 +497,10 @@ export async function launch(opts: Options) {
       req.headers["x-cow-generation"] !== String(j.generation)
     )
       fail(409, "job_conflict");
-    await ready();
+    const cancel = req.method === "POST" && match?.[2] === "cancel";
+    if (!cancel) await ready();
     return lock(j.jobId, async () => {
+      if (closed) fail(503, "launcher_unavailable");
       switch (`${req.method}:${match?.[2] ?? ""}`) {
         case "GET:":
           return respond(res, 200, {
@@ -485,25 +537,19 @@ export async function launch(opts: Options) {
           try {
             await engine.json("POST", `${container(j)}/start`);
           } catch (e) {
-            j.reason = "interrupted";
+            j.reason ??= "interrupted";
             uncertain(j);
             throw e;
           }
           j.phase = "running";
-          save();
           observe(j);
+          saveBestEffort();
           return respond(res, 202, view(j));
         case "POST:cancel":
-          if (!occupies(j)) return respond(res, 200, view(j));
-          if (["prepared", "ready"].includes(j.phase)) {
-            if ((await inspect(j)).State?.Status !== "created") break;
-            j.phase = "cancelled";
-            save();
-          } else {
-            j.reason = "cancelled";
-            save();
-            await stop(j);
-          }
+          if (!occupies(j) || j.phase === "deleting") return respond(res, 200, view(j));
+          j.reason ??= "cancelled";
+          saveBestEffort();
+          await stop(j);
           return respond(res, 200, view(j));
         case "GET:result": {
           if (!j.proven || !finished(await inspect(j))) break;
@@ -544,14 +590,31 @@ export async function launch(opts: Options) {
     else srv.listen(opts.listen.port, opts.listen.host, resolve);
   });
   if ("socketPath" in opts.listen) chmodSync(opts.listen.socketPath, 0o600);
-  void ready().catch(() => undefined);
+  startup();
+  function close() {
+    closed = true;
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    retries.clear();
+    srv.close();
+    srv.closeAllConnections();
+  }
   return {
     address: srv.address(),
-    close() {
-      closed = true;
-      for (const t of timers) clearTimeout(t);
-      srv.close();
-      srv.closeAllConnections();
+    close,
+    async shutdown() {
+      close();
+      await Promise.all(
+        [...jobs.values()].filter(occupies).map((j) =>
+          lock(j.jobId, async () => {
+            if (!occupies(j) || j.phase === "deleting") return;
+            j.reason ??= "interrupted";
+            saveBestEffort();
+            await stop(j, 0, true);
+          }),
+        ),
+      );
+      return ![...jobs.values()].some((j) => occupies(j) && j.phase !== "deleting");
     },
   };
 }
