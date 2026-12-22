@@ -116,6 +116,8 @@ function fakeServer(
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     if (String(input).startsWith("/api/setup/status?")) return Response.json(COMPLETE_SETUP);
     const path = String(input).slice(API.length);
+    if (path === "/budget")
+      return Response.json({ status: "unconfigured", config: null, usage: null, stop: null });
     if (path === "/events") {
       return new Response(
         new ReadableStream<Uint8Array>({

@@ -37,10 +37,18 @@ function asText(value: Decimal): string {
   return right === "" ? digits.slice(0, -value.scale) : `${digits.slice(0, -value.scale)}.${right}`;
 }
 
-function crosses(used: Decimal, allowance: number, percent: number): boolean {
+function thresholdAt(allowance: number, percent: number): Decimal {
   const limit = decimal(allowance);
   const fraction = decimal(percent);
-  const target = { units: limit.units * fraction.units, scale: limit.scale + fraction.scale + 2 };
+  return { units: limit.units * fraction.units, scale: limit.scale + fraction.scale + 2 };
+}
+
+export function budgetThreshold(allowance: number, percent: number): string {
+  return asText(thresholdAt(allowance, percent));
+}
+
+function crosses(used: Decimal, allowance: number, percent: number): boolean {
+  const target = thresholdAt(allowance, percent);
   const scale = Math.max(used.scale, target.scale);
   return scaled(used, scale) >= scaled(target, scale);
 }

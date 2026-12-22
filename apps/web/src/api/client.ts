@@ -76,6 +76,28 @@ type ErrorResponse = {
   error?: { code?: unknown; message?: unknown; retryable?: unknown };
 };
 
+export type ProjectBudgetConfig = {
+  unit: "usd" | "tokens";
+  allowance: number;
+  resetCron: string;
+  maxPercent: number;
+  graceMinutes: number;
+  mode: "soft" | "hard";
+  alertPercents: number[];
+};
+
+export type ProjectBudgetView = {
+  status:
+    | "unconfigured"
+    | "tracking"
+    | "stop_requested"
+    | "invalid_settings"
+    | "threshold_reached_unrecorded";
+  config: ProjectBudgetConfig | null;
+  usage: { knownUsed: string; unknownCalls: number } | null;
+  stop: { requestedAt: string } | null;
+};
+
 export class ApiClient {
   private readonly mergeAnswers = new Map<string, MergeAnswerState>();
   private readonly activeMergeAnswers = new Set<string>();
@@ -340,6 +362,17 @@ export class ApiClient {
   /** Merge evidence may contain source code or untrusted provider text. */
   reviewText(value: string): string {
     return reviewDisplayText(value, this.connection.token);
+  }
+
+  projectBudget(signal?: AbortSignal): Promise<ProjectBudgetView> {
+    return this.request(this.projectEndpoint("/budget"), undefined, signal);
+  }
+
+  saveProjectBudget(
+    previous: ProjectBudgetConfig | null,
+    config: Partial<ProjectBudgetConfig>,
+  ): Promise<ProjectBudgetView> {
+    return this.request(this.projectEndpoint("/budget"), { previous, config }, undefined, "PUT");
   }
 
   async roleBudgets(signal?: AbortSignal): Promise<RoleBudgetView[]> {

@@ -1,0 +1,82 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { ApiClient } from "../src/api/client";
+import { ProjectBudgetPanel } from "../src/components/models/ProjectBudget";
+
+afterEach(cleanup);
+
+const policy = {
+  unit: "tokens",
+  allowance: 10_000,
+  resetCron: "5 4 * * 1",
+  alertPercents: [55],
+  maxPercent: 97,
+  graceMinutes: 20,
+  mode: "soft",
+};
+
+function setup(config: typeof policy | null, stopped = false) {
+  const payload = vi.fn();
+  let reject = false;
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+    if (init?.method === "PUT") {
+      const { config: proposal, previous } = JSON.parse(String(init.body));
+      payload({ config: proposal, previous });
+      if (reject) {
+        return Response.json({ error: { message: "The budget changed." } }, { status: 409 });
+      }
+      config = proposal;
+    }
+    return Response.json({
+      config,
+      status: stopped ? "stop_requested" : config ? "tracking" : "unconfigured",
+      usage: config ? { knownUsed: "42", unknownCalls: 2 } : null,
+      stop: stopped ? { requestedAt: "2026-12-22T00:00:00Z" } : null,
+    });
+  });
+  const api = new ApiClient({ baseUrl: "", projectId: "fixture", token: "fixture" }, fetch);
+  render(<ProjectBudgetPanel api={api} revision={0} />);
+  return { user: userEvent.setup(), payload, reject: () => (reject = true) };
+}
+
+it("sets the first budget with labeled keyboard controls and null previous config", async () => {
+  const s = setup(null);
+  expect(await screen.findByText("Not configured")).toBeTruthy();
+  await s.user.selectOptions(screen.getByLabelText("Unit"), "usd");
+  await s.user.type(screen.getByLabelText("Allowance per cycle"), "123.45");
+  await s.user.selectOptions(screen.getByLabelText("Reset schedule (UTC)"), "0 0 1 * *");
+  await s.user.click(screen.getByRole("button", { name: "Save project budget" }));
+  expect(s.payload).toHaveBeenCalledWith({
+    previous: null,
+    config: { unit: "usd", allowance: 123.45, resetCron: "0 0 1 * *" },
+  });
+  expect(await screen.findByText("Tracking")).toBeTruthy();
+});
+
+it("preserves the existing cron and policy when raising and does not imply automatic resume", async () => {
+  const s = setup(policy, true);
+  expect(await screen.findByText("Stop requested")).toBeTruthy();
+  expect(screen.getByText(/does not automatically restart work/u)).toBeTruthy();
+  expect(screen.getByText(/5 4 \* \* 1/u)).toBeTruthy();
+  const limit = screen.getByLabelText("Allowance per cycle");
+  await s.user.clear(limit);
+  await s.user.type(limit, "12000");
+  await s.user.click(screen.getByRole("button", { name: "Save project budget" }));
+  await waitFor(() =>
+    expect(s.payload).toHaveBeenCalledWith({
+      previous: policy,
+      config: { ...policy, allowance: 12000 },
+    }),
+  );
+});
+
+it("shows the save error without clearing the draft", async () => {
+  const s = setup(null);
+  s.reject();
+  const limit = await screen.findByLabelText("Allowance per cycle");
+  await s.user.type(limit, "150");
+  await s.user.click(screen.getByRole("button", { name: "Save project budget" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("The budget changed.");
+  expect((limit as HTMLInputElement).value).toBe("150");
+});
