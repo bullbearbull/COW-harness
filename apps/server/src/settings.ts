@@ -16,6 +16,10 @@ const RESERVED_SERVER_SECRET_ENVS: ReadonlySet<string> = new Set([
   "COW_RUNNER_TOKEN",
   "COW_RUNNER_READ_TOKEN",
   "COW_GITHUB_TOKEN",
+  "COW_GITHUB_APP_ID",
+  "COW_GITHUB_APP_INSTALLATION_ID",
+  "COW_GITHUB_APP_REPOSITORY_ID",
+  "COW_GITHUB_APP_PRIVATE_KEY_FILE",
 ]);
 
 export function isReservedServerSecretEnv(name: string): boolean {
