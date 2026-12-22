@@ -779,9 +779,14 @@ function replaySeed(
     limits?: { steps: number; millis: number };
     startedAgoMs?: number;
     checkout?: { repository: string; head: string };
+    firstCheckpoint?: boolean;
   },
 ) {
   const j = journal(f);
+  if (options?.firstCheckpoint) {
+    j.session.claim.checkpoint();
+    j.session.key.checkpoint = 1;
+  }
   j.key.requestKey = `retained-${j.key.sessionId}`;
   const { model } = f;
   const hash = createHash("sha256")
@@ -1586,6 +1591,8 @@ async function reentryFixture(
     toolTiming?: "linked" | "wrong_call" | "backwards";
     startedAgoMs?: number;
     noCheckout?: boolean;
+    firstCheckpoint?: boolean;
+    priorRecovery?: boolean;
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1597,6 +1604,7 @@ async function reentryFixture(
     failure !== "evidence",
     {
       ...(options?.receipt === "write" ? { tool: "write_file" } : {}),
+      ...(options?.firstCheckpoint ? { firstCheckpoint: true } : {}),
       limits: { steps: options?.steps ?? 4, millis: options?.millis ?? 30_000 },
       ...(options?.startedAgoMs === undefined ? {} : { startedAgoMs: options.startedAgoMs }),
       ...(options?.noCheckout
@@ -1707,6 +1715,10 @@ async function reentryFixture(
     await engine.idle();
     return engine;
   };
+  if (options?.priorRecovery) {
+    f.boot("fixture-prior-recovery").recover();
+    j.session.key.generation++;
+  }
   await f.engine.close();
   const e = await restart();
   const db = e.database.sqlite;
@@ -2157,6 +2169,240 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
     x.noRun();
   });
+
+  async function readyToConsume(x: Awaited<ReturnType<typeof reentryFixture>>) {
+    x.approve();
+    const request = { ...x.key, approval: x.approval };
+    const generation = x.key.generation + 1;
+    expect(x.e.reserveReadReentry(request)).toEqual({ state: "reserved", generation });
+    const controller = new AbortController();
+    const verifySavedReadCheckout = vi.fn(async () => true);
+    const proof = await preflightReadReentry(
+      x.e,
+      { verifySavedReadCheckout },
+      request,
+      generation,
+      controller.signal,
+    );
+    expect(proof.state).toBe("ready");
+    return { proof, controller, request, verifySavedReadCheckout };
+  }
+
+  it("consumes a checked reservation once across SQLite connections, without starting a Worker", async () => {
+    const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+    const { proof, controller, verifySavedReadCheckout } = await readyToConsume(x);
+    const rival = new Database(x.databasePath, { timeout: 0 });
+    const gate = x.e.board.workerBudgetBlock.bind(x.e.board);
+    const entered = vi.spyOn(x.e.board, "workerBudgetBlock").mockImplementation((project) => {
+      expect(x.db.inTransaction).toBe(true);
+      expect(() => rival.exec("BEGIN IMMEDIATE")).toThrow(/database is locked/);
+      return gate(project);
+    });
+    try {
+      expect(x.e.consumeReadReentry({ ...proof }, controller.signal)).toMatchObject({
+        state: "held",
+      });
+      const results = await Promise.all(
+        [1, 2].map(async () => x.e.consumeReadReentry(proof, controller.signal)),
+      );
+      expect(results).toEqual([
+        { state: "consumed", generation: 3 },
+        { state: "held", reason: "reservation_unverified" },
+      ]);
+      expect(entered).toHaveBeenCalledTimes(1);
+      expect(verifySavedReadCheckout).toHaveBeenCalledTimes(1);
+      expect(rival.prepare("SELECT generation, phase FROM read_worker_owner").get()).toEqual({
+        generation: 3,
+        phase: "running",
+      });
+      x.noRun();
+    } finally {
+      entered.mockRestore();
+      rival.close();
+    }
+  });
+
+  it.each([
+    ["expiry", "reservation_unverified"],
+    ["owner", "approval_unverified"],
+    ["budget", "budget_stop_requested"],
+    ["dispatch", "dispatch_stopped"],
+    ["role", "scope_changed"],
+    ["model", "reentry_evidence_unverified"],
+    ["repo", "checkout_unproven"],
+    ["exhausted", "limits_exhausted"],
+    ["aborted", "aborted"],
+    ["latest", "conversation_unverified"],
+    ["changed", "reentry_evidence_changed"],
+  ] as const)("does not consume after preflight when %s changes", async (change, reason) => {
+    const x = await reentryFixture(makeDir(), undefined, {
+      firstCheckpoint: true,
+      priorRecovery: change === "latest",
+    });
+    const { proof, controller } = await readyToConsume(x);
+    if (change === "expiry") x.f.clock.advance(16 * 60_000);
+    if (change === "owner")
+      x.db
+        .prepare("UPDATE project SET owner_id=(SELECT owner_id FROM project WHERE id=?) WHERE id=?")
+        .run(x.f.foreign, x.key.projectId);
+    if (change === "budget") stopProjectBudget(x.e, x.key.projectId);
+    if (change === "dispatch")
+      vi.spyOn(x.e, "workerDispatchState", "get").mockReturnValue("paused");
+    if (change === "role")
+      x.db.prepare("UPDATE actor SET disabled=1 WHERE id=?").run(x.j.session.row.workerId);
+    if (change === "model")
+      x.db.prepare("UPDATE agent_session SET model='other-model' WHERE id=?").run(x.key.sessionId);
+    if (change === "repo")
+      x.db
+        .prepare("UPDATE project SET settings=json_set(settings,'$.repo','other/repo') WHERE id=?")
+        .run(x.key.projectId);
+    if (change === "aborted") controller.abort();
+    if (change === "latest") {
+      const fp = x.db
+        .prepare("SELECT settings_fingerprint AS fp FROM resume_model_boundary")
+        .get() as { fp: string };
+      // Insert a test-only historical request at the same checkpoint, after the
+      // original owner but before the approval. Keep the real reservation intact.
+      const fresh = { ...x.j.key, requestKey: "newer-fixture-request" };
+      x.db.transaction(() => {
+        x.db.exec("UPDATE read_worker_owner SET generation=2, phase='running'");
+        const store = new ResumeStore(x.db, exactCredentialMask(""));
+        store.startJournalAttempt(
+          fresh,
+          { roleId: x.j.binding.roleId, settingsFingerprint: fp.fp },
+          x.j.input,
+          1,
+          x.f.clock.iso(),
+          { steps: 4, millis: 30_000 },
+          { repository: "acme/app", head: "a".repeat(64) },
+        );
+        store.finishAttempt(fresh, 1, "failed", null, x.f.clock.iso(), {
+          disposition: "not_sent_deadline_or_abort",
+        });
+        x.db
+          .prepare("UPDATE read_worker_owner SET generation=?, phase='approved'")
+          .run(x.key.generation + 1);
+      })();
+    }
+    if (change === "exhausted" || change === "changed") {
+      const prepare = x.e.connector.prepareReadReplay.bind(x.e.connector);
+      vi.spyOn(x.e.connector, "prepareReadReplay").mockImplementation((...args) => {
+        const replay = prepare(...args);
+        if (replay.kind === "ready") {
+          const evidence = replay.store.readReentryEvidence.bind(replay.store);
+          vi.spyOn(replay.store, "readReentryEvidence").mockImplementation((...params) => {
+            const result = evidence(...params);
+            return result.kind === "found"
+              ? { ...result, limits: { ...result.limits, millis: change === "exhausted" ? 0 : 1 } }
+              : result;
+          });
+        }
+        return replay;
+      });
+    }
+    expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({ state: "held", reason });
+    expect(x.ownerRow()).toEqual({ generation: x.key.generation + 1, phase: "approved" });
+    x.noRun();
+  });
+
+  it.each(["IGNORE", "ROLLBACK"] as const)(
+    "keeps the approval when UPDATE triggers %s",
+    async (action) => {
+      const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+      const { proof, controller } = await readyToConsume(x);
+      x.db.exec(`CREATE TEMP TRIGGER fixture_consume_failure BEFORE UPDATE ON read_worker_owner
+      WHEN NEW.phase='running' BEGIN SELECT RAISE(${action === "IGNORE" ? "IGNORE" : "ROLLBACK, 'fixture rollback'"}); END`);
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+        state: "held",
+        reason: action === "IGNORE" ? "reservation_unverified" : "storage_unconfirmed",
+      });
+      expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+      x.noRun();
+    },
+  );
+
+  it("rolls the UPDATE back when interrupted before commit", async () => {
+    const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+    const { proof, controller } = await readyToConsume(x);
+    x.db.function("fixture_consume_abort", () => {
+      controller.abort();
+      return 0;
+    });
+    x.db.exec(`CREATE TEMP TRIGGER fixture_consume_abort_after AFTER UPDATE ON read_worker_owner
+      WHEN NEW.phase='running' BEGIN SELECT fixture_consume_abort(); END`);
+    expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+      state: "held",
+      reason: "aborted",
+    });
+    expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+    x.noRun();
+  });
+
+  it.each([false, true])(
+    "asks again after consuming and restarting (send evidence = %s)",
+    async (sent) => {
+      const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+      const { proof, controller, request } = await readyToConsume(x);
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+        state: "consumed",
+        generation: 3,
+      });
+      if (sent) {
+        const fp = x.db
+          .prepare("SELECT settings_fingerprint AS fp FROM resume_model_boundary")
+          .get() as { fp: string };
+        const inFlight = { ...x.j.key, requestKey: "synthetic-in-flight" };
+        new ResumeStore(x.db, exactCredentialMask("")).startJournalAttempt(
+          inFlight,
+          { roleId: x.j.binding.roleId, settingsFingerprint: fp.fp },
+          x.j.input,
+          1,
+          x.f.clock.iso(),
+          { steps: 3, millis: 20_000 },
+          { repository: "acme/app", head: "a".repeat(64) },
+        );
+        expect(
+          x.db
+            .prepare("SELECT outcome FROM resume_model_attempt WHERE request_key=?")
+            .get(inFlight.requestKey),
+        ).toEqual({ outcome: null });
+      }
+      await x.e.close();
+      const restarted = await x.restart();
+      const db = restarted.database.sqlite;
+      expect(db.prepare("SELECT generation, phase FROM read_worker_owner").get()).toEqual({
+        generation: 4,
+        phase: "awaiting_approval",
+      });
+      expect(
+        db.prepare("SELECT generation, choice FROM read_recovery_ticket ORDER BY generation").all(),
+      ).toEqual([
+        { generation: 2, choice: "continue" },
+        { generation: 4, choice: null },
+      ]);
+      expect(
+        db
+          .prepare(`SELECT count(*) AS count FROM read_recovery_batch b
+      JOIN read_recovery_ticket t USING (project_id,boot_id) WHERE t.generation=4`)
+          .get(),
+      ).toEqual({ count: 1 });
+      expect(restarted.consumeReadReentry(proof, controller.signal)).toMatchObject({
+        state: "held",
+      });
+      expect(restarted.inspectReadReentry(request, 3)).toMatchObject({ state: "held" });
+      const fresh = { ...request, generation: 4, approval: { ...x.approval, generation: 4 } };
+      db.prepare(
+        "UPDATE read_recovery_ticket SET choice='continue',chosen_by=?,chosen_at=? WHERE generation=4",
+      ).run(x.approval.personId, x.approval.chosenAt);
+      expect(restarted.reserveReadReentry(fresh)).toEqual(
+        sent ? { state: "held", reason: "budget_unproven" } : { state: "reserved", generation: 5 },
+      );
+      if (!sent) expect(restarted.inspectReadReentry(fresh, 5)).toMatchObject({ state: "ready" });
+      expect(db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+      expect(x.f.model.doGenerateCalls).toHaveLength(0);
+      expect(x.f.workers.started).toEqual([]);
+    },
+  );
 
   it("holds cached checkout evidence when the configured repository changes", async () => {
     const x = await reentryFixture(makeDir());

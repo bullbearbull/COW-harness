@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { isClosedThread } from "@cow-harness/protocol";
 import type Database from "better-sqlite3";
 import type { Engine } from "../engine.js";
@@ -11,6 +12,10 @@ import { projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
 import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
+import {
+  getReadReentryProof,
+  withReadReentryConversation,
+} from "../workers/read-reentry-preflight.js";
 import { workerToolNames } from "../workers/tools.js";
 import type { ReadOwnership } from "./read-ownership.js";
 import type { ResumeAttemptKey } from "./resume-store.js";
@@ -267,6 +272,26 @@ export function inspectReadReentry(
   return result;
 }
 
+/** Internal consumption only. No Worker or adapter is started by this transition. */
+export function consumeReadReentry(
+  engine: Engine,
+  ownership: ReadOwnership,
+  proof: object,
+  signal: AbortSignal,
+) {
+  const verified = getReadReentryProof(engine, proof);
+  if (!verified || !isDeepStrictEqual(proof, verified.snapshot))
+    return { state: "held", reason: "reservation_unverified" } as const;
+  const aborted = () => signal.aborted || verified.signal.aborted;
+  const result = evaluateReadReentry(engine, ownership, verified.request, verified.generation, {
+    snapshot: verified.snapshot,
+    aborted,
+  });
+  if (result.state === "held") return result;
+  if (result.state !== "ready") throw new Error("Unexpected read reentry consumption.");
+  return { state: "consumed", generation: result.generation } as const;
+}
+
 const reentryReads = new Set([
   "read_file",
   "list_dir",
@@ -281,10 +306,12 @@ function evaluateReadReentry(
   ownership: ReadOwnership,
   request: ReadReentryRequest,
   reservedGeneration?: number,
+  consume?: { snapshot: unknown; aborted: () => boolean },
 ) {
   const hold = (reason: string) => ({ state: "held" as const, reason });
   const { projectId, sessionId, generation, checkpoint, approval } = request;
   const db = engine.database.sqlite;
+  if (consume?.aborted()) return hold("aborted");
   if (db.inTransaction) return hold("storage_unconfirmed");
   try {
     return engine.log.transaction(() => {
@@ -391,20 +418,49 @@ function evaluateReadReentry(
         );
         if (millis <= 0) return hold("limits_exhausted");
         const project = engine.board.getProject(projectId);
-        if (
-          !proof.checkout ||
-          !project ||
-          projectSettings(project).repo !== proof.checkout.repository
-        )
+        const settings = project && projectSettings(project);
+        if (!proof.checkout || !settings || settings.repo !== proof.checkout.repository)
           return hold("checkout_unproven");
-        return {
+        const ready = {
           state: "ready",
           generation: reservedGeneration,
           limits: { steps, millis },
           origin,
           calls,
           checkout: proof.checkout,
+          scope: {
+            workerId: row.workerId,
+            model: row.model,
+            effort: row.effort,
+            role: spec,
+            baseBranch: settings.baseBranch,
+            baseHead: settings.baseHead,
+          },
         } as const;
+        if (consume) {
+          const current = withReadReentryConversation(engine, sessionId, ready);
+          if (current.state === "held") return current;
+          if (!isDeepStrictEqual(current, consume.snapshot))
+            return hold("reentry_evidence_changed");
+          if (consume.aborted()) return hold("aborted");
+          if (
+            !ownership.consumeReentry(
+              {
+                projectId,
+                sessionId,
+                roleId: t.roleId,
+                generation: reservedGeneration,
+                checkpoint,
+              },
+              t.bootId,
+              t.expiresAt,
+            )
+          )
+            return hold("reservation_unverified");
+          // An abort observed after UPDATE must roll it back, not commit an abandoned transition.
+          if (consume.aborted()) throw new Error("Read reentry was interrupted.");
+        }
+        return ready;
       }
       if (
         !ownership.reserveReentry({
@@ -419,7 +475,7 @@ function evaluateReadReentry(
       return { state: "reserved" as const, generation: generation + 1 };
     }, "immediate");
   } catch {
-    return hold("storage_unconfirmed");
+    return hold(consume?.aborted() ? "aborted" : "storage_unconfirmed");
   }
 }
 

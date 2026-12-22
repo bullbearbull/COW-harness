@@ -123,6 +123,17 @@ export class ReadOwnership {
     );
   }
 
+  consumeReentry(key: Approval, approvedBoot: string, expiresAt: number): boolean {
+    if (!this.db.inTransaction || approvedBoot !== this.bootId || expiresAt <= this.now())
+      return false;
+    return (
+      this.db
+        .prepare(`UPDATE read_worker_owner SET phase = 'running'
+        WHERE ${holder} AND checkpoint = ? AND phase = 'approved' AND expires_at IS NULL`)
+        .run(...scope(key), this.bootId, key.generation, key.checkpoint).changes === 1
+    );
+  }
+
   #approve(key: Approval, generationIncrement: 0 | 1): boolean {
     return (
       this.db
