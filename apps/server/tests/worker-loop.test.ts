@@ -36,7 +36,7 @@ import {
 } from "../src/ports.js";
 import { type CredentialMask, exactCredentialMask } from "../src/redaction.js";
 import { ToolFailure } from "../src/tools/errors.js";
-import { recordBudgetHold } from "../src/workers/budget-hold.js";
+import { recordBudgetHold, requestRuntimeHold } from "../src/workers/budget-hold.js";
 import { roleBudgetStatus } from "../src/workers/budgets.js";
 import { readWorkerResult, workerResultJsonNeedsRedaction } from "../src/workers/context.js";
 import { CheckpointMissing, RepairCleanupFailure } from "../src/workers/finalization-ports.js";
@@ -5580,60 +5580,77 @@ it.each([
   }
 });
 
-it("keeps a live read checkout fenced after reboot without a hold row or marker", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
-  const databasePath = join(dir, "ledger.sqlite");
-  const pending = gate();
-  const model = deferredModel(pending.waiting);
-  const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
-  try {
-    await f.start();
-    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
-    // Simulate the crash window right after the first stop committed.
-    stopProjectBudget(f.engine, f.project.id);
-    expect(f.matching("session.budget_send_held")).toEqual([]);
-    expect(
-      f.engine.database.sqlite.prepare("SELECT * FROM project_budget_session_hold").all(),
-    ).toEqual([]);
-    await f.engine.close();
-
-    const stopRecoveredRead = vi.fn(async () => {
-      throw new Error("must not enter cleanup");
-    });
-    const gateway = new FakeWorkers();
-    const reopened = new Engine({
-      databasePath,
-      workers: gateway,
-      repo: unconnectedRepo,
-      recoverEphemeralReadRuntime: true,
-      stopRecoveredRead,
-      clock: f.clock,
-      models: { quiet: { model: scriptedModel([]).model } },
-      defaults: { coordinator: "quiet", orchestrator: "quiet" },
-    });
+it.each(["stop proof", "persistent unknown generation hold"] as const)(
+  "keeps a live read checkout fenced after reboot with %s",
+  async (basis) => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-budget-stop-reboot-"));
+    const databasePath = join(dir, "ledger.sqlite");
+    const pending = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
     try {
-      await reopened.recoverBoardDispatches();
-      expect(stopRecoveredRead).not.toHaveBeenCalled();
-      expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
-      expect(
-        reopened.log.list({
-          sessionId: f.row.id,
-          types: [
-            "session.read_stop_pending",
-            "session.read_runtime_interrupted",
-            "session.canceled",
-          ],
-        }),
-      ).toEqual([]);
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      // Simulate the crash window right after the first stop committed.
+      stopProjectBudget(f.engine, f.project.id);
+      expect(f.matching("session.budget_send_held")).toEqual([]);
+      const { sqlite } = f.engine.database;
+      const holds = () =>
+        sqlite.prepare("SELECT generation, state FROM project_budget_session_hold").all();
+      expect(holds()).toEqual([]);
+      if (basis === "persistent unknown generation hold") {
+        sqlite.prepare("DELETE FROM read_worker_owner WHERE session_id=?").run(f.row.id);
+        sqlite
+          .prepare(
+            "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+          )
+          .run(f.project.id, f.clock.iso());
+        const confirm = requestRuntimeHold(f.engine.log, f.project.id, f.row.id, false);
+        confirm?.();
+        expect(holds()).toEqual([{ generation: null, state: "requested" }]);
+        sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.project.id);
+        expect(holds()).toEqual([{ generation: null, state: "requested" }]);
+      }
+      await f.engine.close();
+
+      const stopRecoveredRead = vi.fn(async () => {
+        throw new Error("must not enter cleanup");
+      });
+      const gateway = new FakeWorkers();
+      const reopened = new Engine({
+        databasePath,
+        workers: gateway,
+        repo: unconnectedRepo,
+        recoverEphemeralReadRuntime: true,
+        stopRecoveredRead,
+        clock: f.clock,
+        models: { quiet: { model: scriptedModel([]).model } },
+        defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      });
+      try {
+        await reopened.recoverBoardDispatches();
+        expect(stopRecoveredRead).not.toHaveBeenCalled();
+        expect(reopened.board.getSession(f.row.id)).toMatchObject({ finalizedAt: null });
+        expect(
+          reopened.log.list({
+            sessionId: f.row.id,
+            types: [
+              "session.read_stop_pending",
+              "session.read_runtime_interrupted",
+              "session.canceled",
+            ],
+          }),
+        ).toEqual([]);
+      } finally {
+        await reopened.close();
+      }
     } finally {
-      await reopened.close();
+      pending.open();
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    pending.open();
-    await f.engine.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 it.each(["hold-row", "workspace-proof"] as const)(
   "refuses worker_cancel after reboot with a budget-held read (%s)",
@@ -5655,8 +5672,11 @@ it.each(["hold-row", "workspace-proof"] as const)(
           )
           .run(f.project.id, f.clock.iso());
         sqlite
-          .prepare("INSERT INTO project_budget_session_hold VALUES (?, ?, 1, 'requested')")
-          .run(f.project.id, f.row.id);
+          .prepare(`INSERT INTO project_budget_session_hold
+            (project_id, session_id, generation, state, cause_seq, requested_at)
+            SELECT project_id, ?, 1, 'requested', cause_seq, requested_at
+            FROM project_budget_stop WHERE project_id=?`)
+          .run(f.row.id, f.project.id);
       }
       await f.engine.close();
 

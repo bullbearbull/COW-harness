@@ -236,14 +236,42 @@ export const projectBudgetSessionHold = sqliteTable(
   {
     projectId: text("project_id")
       .notNull()
-      .references(() => projectBudgetStopPhase.projectId, { onDelete: "cascade" }),
+      .references(() => project.id),
     sessionId: text("session_id")
       .notNull()
       .references(() => agentSession.id),
-    generation: integer("generation").notNull(),
+    generation: integer("generation"),
     state: text("state").notNull().$type<"requested" | "preserved">(),
+    causeSeq: integer("cause_seq")
+      .notNull()
+      .references(() => event.seq),
+    requestedAt: text("requested_at").notNull(),
   },
   (table) => [primaryKey({ columns: [table.projectId, table.sessionId] })],
+);
+
+export const projectBudgetResumeAudit = sqliteTable(
+  "project_budget_resume_audit",
+  {
+    projectId: text("project_id")
+      .notNull()
+      .references(() => project.id),
+    causeSeq: integer("cause_seq")
+      .notNull()
+      .references(() => event.seq),
+    requestedAt: text("requested_at").notNull(),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => actor.id),
+    resumedAt: text("resumed_at").notNull(),
+    cycleStart: text("cycle_start").notNull(),
+    unit: text("unit").notNull().$type<ProjectBudget["unit"]>(),
+    threshold: text("threshold").notNull(),
+    knownUsed: text("known_used").notNull(),
+    unknownCalls: integer("unknown_calls").notNull(),
+    unconfirmedSessions: integer("unconfirmed_sessions").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.causeSeq, table.requestedAt] })],
 );
 
 export const agentWake = sqliteTable(

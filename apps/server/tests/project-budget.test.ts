@@ -82,7 +82,7 @@ it("upgrades v27 without backfill or modifying the existing ledger, and can reru
     migrate(db);
     migrate(db);
     db.exec(MIGRATIONS[27] ?? "");
-    expect(db.pragma("user_version", { simple: true })).toBe(29);
+    expect(db.pragma("user_version", { simple: true })).toBe(30);
     expect(db.prepare("SELECT * FROM project_budget_stop").all()).toEqual([]);
     expect(db.prepare("SELECT * FROM event").all()).toEqual(before);
     const record = db.prepare(
@@ -508,7 +508,8 @@ it("only recovers unrecorded evidence for the current cycle on startup", async (
     const model = scriptedModel([]).model;
     const legacyV28 = new Database(databasePath);
     try {
-      legacyV28.exec(`DROP TABLE IF EXISTS project_budget_session_hold;
+      legacyV28.exec(`DROP TABLE IF EXISTS project_budget_resume_audit;
+      DROP TABLE IF EXISTS project_budget_session_hold;
         DROP TABLE IF EXISTS project_budget_stop_phase;
         DROP TABLE project_budget_usage; DROP INDEX event_model_budget_seq;
         PRAGMA user_version = 28`);
@@ -926,7 +927,8 @@ it("v29 is additive to an actual v28 budget stop and does not claim runtime stop
     const v28 = view(engine, p.id).stop;
     await engine.close();
     const old = new Database(databasePath);
-    old.exec(`DROP TABLE IF EXISTS project_budget_session_hold;
+    old.exec(`DROP TABLE IF EXISTS project_budget_resume_audit;
+      DROP TABLE IF EXISTS project_budget_session_hold;
       DROP TABLE IF EXISTS project_budget_stop_phase; PRAGMA user_version=28`);
     old.close();
     const model = scriptedModel([]).model;
@@ -940,7 +942,7 @@ it("v29 is additive to an actual v28 budget stop and does not claim runtime stop
         defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
       });
     engine = open();
-    expect(engine.database.sqlite.pragma("user_version", { simple: true })).toBe(29);
+    expect(engine.database.sqlite.pragma("user_version", { simple: true })).toBe(30);
     expect(view(engine, p.id).stop).toEqual(v28);
     expect(engine.board.workerBudgetBlock(p.id)).toBe("budget_stop_requested");
     expect(phase(engine, p.id)).toEqual({ phase: "soft_requested", reason: "soft_threshold" });
@@ -1146,7 +1148,7 @@ it.each(["legacy", "first_phase_write", "promotion_write"] as const)(
       await engine.close();
       if (variant === "legacy") {
         const v28 = new Database(databasePath);
-        v28.exec(`DROP TABLE project_budget_session_hold;
+        v28.exec(`DROP TABLE project_budget_resume_audit; DROP TABLE project_budget_session_hold;
           DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
           DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
         v28
@@ -1263,7 +1265,7 @@ it("keeps the v28 rollup repair durable at the v29 commit boundary", async () =>
     engine = undefined;
     const v28 = new Database(databasePath);
     try {
-      v28.exec(`DROP TABLE project_budget_session_hold;
+      v28.exec(`DROP TABLE project_budget_resume_audit; DROP TABLE project_budget_session_hold;
         DROP TABLE project_budget_stop_phase; DROP TABLE project_budget_usage;
         DROP INDEX event_model_budget_seq; PRAGMA user_version=28`);
       const transaction = v28.transaction.bind(v28);
@@ -1296,7 +1298,7 @@ it("keeps the v28 rollup repair durable at the v29 commit boundary", async () =>
       defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
     });
     const db = engine.database.sqlite;
-    expect(db.pragma("user_version", { simple: true })).toBe(29);
+    expect(db.pragma("user_version", { simple: true })).toBe(30);
     expect(db.prepare("SELECT * FROM project_budget_usage").all()).toBeDefined();
     const crossing = turn(engine, p.id, { costUsd: 9.8 });
     expect(view(engine, p.id).stop).toMatchObject({
@@ -1350,3 +1352,90 @@ it("records a raw late-cycle turn on the timer once its timestamp is visible", a
     vi.useRealTimers();
   }
 });
+
+it.each(["with legacy hold", "without legacy hold", "with a valid existing audit"] as const)(
+  "migrates v29 %s to independent, idempotent v30 evidence",
+  (fixture) => {
+    const db = new Database(":memory:");
+    try {
+      db.pragma("foreign_keys=ON");
+      for (const entry of MIGRATIONS.slice(0, 29)) db.exec(entry);
+      db.pragma("user_version=29");
+      const now = "2026-12-06T00:00:00.000Z";
+      db.exec(`INSERT INTO actor (id,kind,handle,display_name,created_at)
+          VALUES ('h','human','h','Fixture','${now}');
+        INSERT INTO project (id,key,name,settings,owner_id,coordinator_id,created_at)
+          VALUES ('a','A','Fixture','{}','h','h','${now}'), ('b','B','Other','{}','h','h','${now}');
+        INSERT INTO status (project_id,id,name,type,position) VALUES ('a','start','Started','started',0);
+        INSERT INTO issue (id,project_id,number,title,status_id,created_by,created_at,updated_at)
+          VALUES ('i','a',1,'Fixture','start','h','${now}','${now}');
+        INSERT INTO agent_session (id,issue_id,worker_id,trigger,state,writes,created_at,updated_at)
+          VALUES ('s','i','h','fixture','active',0,'${now}','${now}');
+        INSERT INTO event (seq,id,project_id,type,actor_kind,actor_id,trust,schema_version,ts,payload)
+          VALUES (19,'e','a','model.turn','worker','h','relay',5,'${now}','{}'),
+                 (20,'other-event','b','model.turn','worker','h','relay',5,'${now}','{}');
+        INSERT INTO project_budget_stop VALUES ('a',19,'hard','${now}',NULL,'{}','{}');
+        INSERT INTO project_budget_stop_phase VALUES ('a','cancel_requested','hard_threshold',0,'${now}');`);
+      if (fixture === "with legacy hold")
+        db.exec("INSERT INTO project_budget_session_hold VALUES ('a','s',7,'preserved')");
+
+      const rows = () => db.prepare("SELECT * FROM project_budget_session_hold").all();
+      const before = rows();
+      db.exec("CREATE TABLE project_budget_resume_audit (unexpected TEXT)");
+      expect(() => migrate(db)).toThrow("Incompatible project budget resume audit schema.");
+      expect(db.pragma("user_version", { simple: true })).toBe(29);
+      expect(rows()).toEqual(before);
+      db.exec("DROP TABLE project_budget_resume_audit");
+      const audit = () => db.prepare("SELECT * FROM project_budget_resume_audit").all();
+      if (fixture === "with a valid existing audit") {
+        const reference = new Database(":memory:");
+        try {
+          migrate(reference);
+          const ddl = reference
+            .prepare("SELECT sql FROM sqlite_schema WHERE name='project_budget_resume_audit'")
+            .pluck()
+            .get();
+          if (typeof ddl !== "string") throw new Error("Missing audit fixture schema");
+          db.exec(ddl);
+        } finally {
+          reference.close();
+        }
+        db.prepare(`INSERT INTO project_budget_resume_audit
+          VALUES ('a',19,?,'h',?,?,'usd','10','9',1,2)`).run(now, now, now);
+      }
+      const recorded = fixture === "with a valid existing audit" ? audit() : [];
+      migrate(db);
+      const expected =
+        fixture === "with legacy hold"
+          ? [
+              {
+                project_id: "a",
+                session_id: "s",
+                generation: 7,
+                state: "preserved",
+                cause_seq: 19,
+                requested_at: now,
+              },
+            ]
+          : [];
+      expect(db.pragma("user_version", { simple: true })).toBe(30);
+      expect(rows()).toEqual(expected);
+      migrate(db);
+      expect(rows()).toEqual(expected);
+      expect(db.pragma("foreign_key_check")).toEqual([]);
+      expect(audit()).toEqual(recorded);
+      db.prepare("INSERT INTO project_budget_stop VALUES ('b',20,'hard',?,NULL,'{}','{}')").run(
+        now,
+      );
+      const copy = db.prepare(`INSERT INTO project_budget_session_hold
+        (project_id,session_id,generation,state,cause_seq,requested_at)
+        VALUES ('b','s',NULL,'requested',20,?)`);
+      expect(() => copy.run(now)).toThrow("invalid project budget session scope");
+      db.exec("DELETE FROM project_budget_stop WHERE project_id='a'");
+      expect(db.prepare("SELECT * FROM project_budget_stop_phase").all()).toEqual([]);
+      expect(rows()).toEqual(expected);
+    } finally {
+      db.close();
+    }
+  },
+);

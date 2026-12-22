@@ -31,7 +31,11 @@ import { ToolFailure } from "../src/tools/errors.js";
 import { checkOutbound } from "../src/tools/outbound.js";
 import { canonicalJson } from "../src/tools/runner.js";
 import { dispatchIssueDelegate, prepareWorkerCall } from "../src/tools/worker-dispatch.js";
-import { recordBudgetHold, WorkerBudgetHeld } from "../src/workers/budget-hold.js";
+import {
+  recordBudgetHold,
+  requestRuntimeHold,
+  WorkerBudgetHeld,
+} from "../src/workers/budget-hold.js";
 import { trustedRemote } from "../src/workers/engine-git.js";
 import {
   type CommitScan,
@@ -5373,6 +5377,28 @@ it.each(["restore", "initial quiescence", "final quiescence"] as const)(
     expect(f.workspace.operations).toEqual(operations);
   },
 );
+
+it("keeps an open write locked in finalizer recovery after the project stop is removed", async () => {
+  const f = await pendingWriteRestore();
+  const { board, log } = f.engine;
+  const { sqlite } = f.engine.database;
+  stopProjectBudget(f.engine, f.projectId);
+  sqlite
+    .prepare(
+      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+    )
+    .run(f.projectId, f.engine.clock.iso());
+  expect(requestRuntimeHold(log, f.projectId, f.session, true)).toBeTypeOf("function");
+  sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.projectId);
+
+  const before = [...f.workspace.operations];
+  const finalize = vi.spyOn(board, "finalizeSession");
+  await f.finalizer.recover();
+  expect(finalize).not.toHaveBeenCalled();
+  expect(board.getSession(f.session)).toMatchObject({ state: "active", finalizedAt: null });
+  expect(f.workspace.operations).toEqual(before);
+  expect(f.git.pushes).toEqual([]);
+});
 
 it("does not release recovered finalization when the durable stop signal was missed", async () => {
   const f = await pendingWriteRestore();

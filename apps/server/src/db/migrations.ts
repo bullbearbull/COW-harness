@@ -14,6 +14,21 @@ CREATE INDEX IF NOT EXISTS event_model_budget_seq ON event(project_id, seq) WHER
   type = 'model.turn' AND trust = 'relay' AND actor_kind IN ('coordinator','orchestrator','worker');
 `;
 
+const PROJECT_BUDGET_RESUME_AUDIT_V30 = `CREATE TABLE project_budget_resume_audit (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  cause_seq INTEGER NOT NULL REFERENCES event(seq),
+  requested_at TEXT NOT NULL,
+  owner_id TEXT NOT NULL REFERENCES actor(id),
+  resumed_at TEXT NOT NULL,
+  cycle_start TEXT NOT NULL,
+  unit TEXT NOT NULL CHECK (unit IN ('usd','tokens')),
+  threshold TEXT NOT NULL,
+  known_used TEXT NOT NULL,
+  unknown_calls INTEGER NOT NULL CHECK (unknown_calls >= 0),
+  unconfirmed_sessions INTEGER NOT NULL CHECK (unconfirmed_sessions >= 0),
+  PRIMARY KEY (project_id,cause_seq,requested_at)
+)`;
+
 export const MIGRATIONS: readonly string[] = [
   `
 CREATE TABLE project (
@@ -788,6 +803,40 @@ BEFORE UPDATE OF project_id, session_id ON project_budget_session_hold
 WHEN NEW.project_id != OLD.project_id OR NEW.session_id != OLD.session_id
 BEGIN SELECT RAISE(ABORT, 'immutable project budget session scope'); END;
 `,
+  `
+ALTER TABLE project_budget_session_hold RENAME TO project_budget_session_hold_v29;
+DROP TRIGGER project_budget_session_hold_scope;
+DROP TRIGGER project_budget_session_hold_scope_immutable;
+CREATE TABLE project_budget_session_hold (
+  project_id TEXT NOT NULL REFERENCES project(id),
+  session_id TEXT NOT NULL REFERENCES agent_session(id),
+  generation INTEGER CHECK (generation >= 1),
+  state TEXT NOT NULL CHECK (state IN ('requested','preserved')),
+  cause_seq INTEGER NOT NULL REFERENCES event(seq),
+  requested_at TEXT NOT NULL,
+  CHECK (generation IS NOT NULL OR state = 'requested'),
+  PRIMARY KEY (project_id, session_id)
+);
+-- Copy the original hold unchanged and attach the identity of its stop.
+INSERT INTO project_budget_session_hold
+SELECT h.project_id,h.session_id,h.generation,h.state,s.cause_seq,s.requested_at
+FROM project_budget_session_hold_v29 h LEFT JOIN project_budget_stop s ON s.project_id=h.project_id;
+DROP TABLE project_budget_session_hold_v29;
+CREATE TRIGGER project_budget_session_hold_scope BEFORE INSERT ON project_budget_session_hold
+WHEN NOT EXISTS (SELECT 1 FROM agent_session s JOIN issue i ON i.id=s.issue_id
+  JOIN project_budget_stop b ON b.project_id=i.project_id
+  WHERE s.id=NEW.session_id AND i.project_id=NEW.project_id
+  AND b.cause_seq=NEW.cause_seq AND b.requested_at=NEW.requested_at)
+BEGIN SELECT RAISE(ABORT, 'invalid project budget session scope'); END;
+CREATE TRIGGER project_budget_session_hold_identity
+BEFORE UPDATE OF project_id,session_id,generation,cause_seq,requested_at ON project_budget_session_hold
+WHEN NEW.project_id IS NOT OLD.project_id OR NEW.session_id IS NOT OLD.session_id
+  OR NEW.generation IS NOT OLD.generation OR NEW.cause_seq IS NOT OLD.cause_seq
+  OR NEW.requested_at IS NOT OLD.requested_at
+BEGIN SELECT RAISE(ABORT, 'immutable project budget session identity'); END;
+
+${PROJECT_BUDGET_RESUME_AUDIT_V30.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")};
+`,
 ];
 
 const AUDIT_RECEIPTS_VERSION = 14;
@@ -941,6 +990,13 @@ export function migrate(sqlite: Database.Database): void {
   ) {
     const sql = MIGRATIONS[version] ?? "";
     sqlite.transaction(() => {
+      if (version === 29) {
+        const audit = sqlite
+          .prepare("SELECT sql FROM sqlite_schema WHERE name='project_budget_resume_audit'")
+          .get() as { sql: string | null } | undefined;
+        if (audit !== undefined && audit.sql !== PROJECT_BUDGET_RESUME_AUDIT_V30)
+          throw new Error("Incompatible project budget resume audit schema.");
+      }
       sqlite.exec(sql);
       if (version + 1 === AUDIT_RECEIPTS_VERSION) migrateAuditReceipts(sqlite);
       sqlite.pragma(`user_version = ${version + 1}`);
