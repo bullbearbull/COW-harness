@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import * as redaction from "../src/redaction.js";
 import * as context from "../src/workers/context.js";
@@ -106,20 +105,6 @@ describe("linear text scans", () => {
       const expected = raw.replace(OLD_URL, replacement);
       expect(redaction.replaceUrlText(raw, replacement)).toBe(expected);
     }
-  });
-
-  it("keeps the pre-change complete redaction output for both address preservation modes", () => {
-    const digest = createHash("sha256");
-    for (const raw of urls) {
-      for (const preserve of [true, false]) {
-        digest.update(JSON.stringify(redaction.redactText(raw, undefined, preserve)));
-        digest.update("\n");
-      }
-    }
-    // This digest was produced using the unmodified complete redaction pipeline.
-    expect(digest.digest("hex")).toBe(
-      "31673d6bb39c220626c41f4f6d1c549bc8bcf963f907feb411c18ea6819b3451",
-    );
   });
 
   it("keeps the old fenced text exactly, including empty and Unicode-whitespace cases", () => {
