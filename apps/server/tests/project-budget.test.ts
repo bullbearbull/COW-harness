@@ -1610,12 +1610,17 @@ it.each([
 });
 
 it.each(["finishing", "expired", "cancel requested"])(
-  "only waits for finishing during active grace (%s)",
+  "only waits for finishing until cancellation is requested (%s)",
   async (mode) => {
     const f = resumeFixture();
     try {
-      await f.raise();
       vi.spyOn(f.engine, "hasProjectBudgetFinishing").mockReturnValue(true);
+      const previous = view(f.engine, f.p.id).config;
+      const raised = await f.request("PUT", { config: { ...budget, allowance: 20 }, previous });
+      expect(raised.status).toBe(200);
+      expect(await raised.json()).toMatchObject({
+        stop: { preservedSessions: 0, unconfirmedSessions: 0, finishing: true },
+      });
       if (mode === "expired") f.clock.advance(300_001);
       if (mode === "cancel requested")
         f.db
@@ -1624,8 +1629,8 @@ it.each(["finishing", "expired", "cancel requested"])(
           )
           .run(f.p.id);
       const response = await f.resume();
-      expect(response.status).toBe(mode === "finishing" ? 409 : 200);
-      if (mode === "finishing") {
+      expect(response.status).toBe(mode === "cancel requested" ? 200 : 409);
+      if (mode !== "cancel requested") {
         expect(await response.json()).toMatchObject({
           reason: "grace_finishing",
           stop: { graceUntil: expect.any(String) },
@@ -1661,5 +1666,27 @@ it("resumes in the next cycle and does not stop again at the periodic recheck", 
   } finally {
     await f.engine.close();
     vi.useRealTimers();
+  }
+});
+
+it("logs only a fixed diagnostic for unexpected resume storage failure", async () => {
+  const f = resumeFixture();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await f.raise();
+    expect((await f.resume({ causeSeq: f.body.causeSeq + 1 })).status).toBe(409);
+    expect(warn).not.toHaveBeenCalled();
+    f.db.exec(
+      "CREATE TRIGGER fail_resume_audit BEFORE INSERT ON project_budget_resume_audit BEGIN SELECT RAISE(ABORT, 'untrusted synthetic error'); END",
+    );
+    const response = await f.resume();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "storage_unconfirmed" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("The engine could not resume a project budget.");
+    expect(f.rows("project_budget_stop")).toHaveLength(1);
+    expect(f.rows("project_budget_resume_audit")).toEqual([]);
+  } finally {
+    warn.mockRestore();
+    await f.engine.close();
   }
 });

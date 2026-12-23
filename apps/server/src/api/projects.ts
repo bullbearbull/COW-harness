@@ -83,7 +83,7 @@ export function registerProjectRoutes(app: Hono<ApiEnv>, engine: Engine): void {
         .set({ settings })
         .where(eq(projectTable.id, id))
         .run();
-      return c.json(view);
+      return c.json(resumeBudgetView(engine, { ...project, settings }));
     }, "immediate");
   });
 }

@@ -62,8 +62,10 @@ export function resumeProjectBudget(
 ) {
   const db = engine.database.sqlite;
   let reason = "storage_unconfirmed";
+  let rejected = false;
   const reject = (why: string): never => {
     reason = why;
+    rejected = true;
     throw new Error("Budget resume rejected.");
   };
   const threshold = (view: ReturnType<typeof resumeBudgetView>) =>
@@ -83,13 +85,7 @@ export function resumeProjectBudget(
       const phase = db
         .prepare("SELECT phase FROM project_budget_stop_phase WHERE project_id=?")
         .get(id) as { phase: string } | undefined;
-      if (
-        stop.mode === "soft" &&
-        stop.graceUntil &&
-        engine.clock.now() < Date.parse(stop.graceUntil) &&
-        phase?.phase !== "cancel_requested" &&
-        stop.finishing
-      )
+      if (stop.mode === "soft" && phase?.phase !== "cancel_requested" && stop.finishing)
         return reject("grace_finishing");
       for (const session of enteredSessions(engine, id)) {
         if (session.state !== null) continue;
@@ -141,6 +137,7 @@ export function resumeProjectBudget(
     return { ok: true as const, view };
   } catch (error) {
     if (error instanceof ToolFailure) throw error;
+    if (!rejected) console.warn("The engine could not resume a project budget.");
     const view = resumeBudgetView(engine, requireOwner(engine, id, owner));
     return {
       ok: false as const,

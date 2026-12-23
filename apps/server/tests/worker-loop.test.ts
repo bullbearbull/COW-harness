@@ -5548,13 +5548,42 @@ it.each([
     if (writes) expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
     if (kind === "grace expiry") {
       expect(rows()).toEqual([{ state: "requested", generation: 1 }]);
+      vi.spyOn(f.engine, "hasProjectBudgetFinishing").mockImplementation((id) =>
+        f.workers.hasProjectBudgetFinishing(id),
+      );
+      const app = createApi(f.engine, { tokens: [{ token: "fixture", personId: f.owner.id }] });
+      const path = `/api/projects/${f.project.id}/budget`;
+      const headers = { Authorization: "Bearer fixture", "Content-Type": "application/json" };
+      const before = await (await app.request(path, { headers })).json();
+      const raised = await app.request(path, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          config: { ...settings.budget, allowance: 20 },
+          previous: before.config,
+        }),
+      });
+      expect(raised.status).toBe(200);
+      const body = JSON.stringify({
+        causeSeq: before.stop.causeSeq,
+        requestedAt: before.stop.requestedAt,
+        confirmedUnknownCalls: before.usage.unknownCalls,
+        confirmedUnconfirmedSessions: 1,
+      });
+      const resume = () => app.request(path + "/resume", { method: "POST", headers, body });
       f.clock.advance(65_000);
+      const early = await resume();
+      expect(early.status).toBe(409);
+      expect(await early.json()).toMatchObject({ reason: "grace_finishing" });
+      expect(aborted).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(65_000);
       expect(
         db
           .prepare("SELECT reason FROM project_budget_stop_phase WHERE project_id=?")
           .get(f.project.id),
       ).toEqual({ reason: "grace_expired" });
+      expect(aborted).toHaveBeenCalledOnce();
+      expect((await resume()).status).toBe(200);
     }
     if (!startsSoft || kind === "grace expiry")
       expect(aborted.mock.results[0]?.value).toEqual(
