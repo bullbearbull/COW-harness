@@ -16,7 +16,8 @@ const TOKEN_LIMIT_KEYS = new Set([
 // fields), but remove an unquoted cookie header through the end of its line.
 const COOKIE_HEADER =
   /\b(?:set[-_ ]?)?cookie["']?[ \t]*:[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^"'\r\n][^\r\n]*)/gi;
-const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
+// Consume non-URL scheme-like words once, instead of retrying every later word boundary.
+const URL_TEXT = /\b[a-z][a-z0-9+.-]*(:\/\/[^\s<>"'`]+)?/gi;
 const DATA_URL = /\bdata:[^\s<>"'`]+/gi;
 const INLINE_AUTH =
   /\b(?:authorization|proxy[-_ ]?authorization|cookies?|set[-_ ]?cookie|api[-_ ]?key|access[-_ ]?(?:token|key)|refresh[-_ ]?token|client[-_ ]?secret|private[-_ ]?key|password|passwd|credentials?)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:bearer|basic)\s+[^\s<>"'`]+|[^\s,;]+)|\b(?:bearer|basic)\s+[^\s<>"'`]+/gi;
@@ -215,16 +216,21 @@ function stripUrlMetadata(
   }
 }
 
+export function replaceUrlText(text: string, replaceUrl: (url: string) => string): string {
+  return text.replace(URL_TEXT, (url, suffix: string | undefined) =>
+    suffix === undefined ? url : replaceUrl(url),
+  );
+}
+
 export function redactText(
   text: string,
   mask?: CredentialMask,
   preserveCleanAddress = true,
 ): string {
   const token = mcpTokenPattern();
-  const transportSafe = text
-    .replace(COOKIE_HEADER, "<SECRET>")
-    .replace(URL_TEXT, (url) => stripUrlMetadata(url, mask, preserveCleanAddress, token))
-    .replace(DATA_URL, "<DATA>");
+  const transportSafe = replaceUrlText(text.replace(COOKIE_HEADER, "<SECRET>"), (url) =>
+    stripUrlMetadata(url, mask, preserveCleanAddress, token),
+  ).replace(DATA_URL, "<DATA>");
   const credentialsSafe = maskRanges(
     transportSafe,
     credentialRanges(transportSafe, token, mask),
