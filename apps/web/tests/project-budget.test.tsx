@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api/client";
@@ -132,4 +132,254 @@ it("does not offer stale recovery when an immediate-stop rejection rereads the s
   expect(await screen.findByText(/Confirmed usage: 43 \/ 10000/u)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Use latest settings with my edits" })).toBeNull();
   expect((limit as HTMLInputElement).value).toBe("41");
+});
+
+const stoppedView = {
+  config: policy,
+  status: "stop_requested",
+  usage: {
+    knownUsed: "7500",
+    unknownCalls: 2,
+    thresholdPercent: 97,
+    thresholdReached: false,
+    truncated: false,
+  },
+  stop: {
+    causeSeq: 42,
+    requestedAt: "2026-12-22T00:00:00Z",
+    mode: "soft",
+    finishing: false,
+    preservedSessions: 1,
+    unconfirmedSessions: 2,
+  },
+  heldSessions: [
+    {
+      sessionId: "read",
+      issueId: "issue",
+      roleId: "review",
+      writes: false,
+      state: "preserved",
+      causeSeq: 42,
+      requestedAt: "2026-12-22T00:00:00Z",
+    },
+    {
+      sessionId: "write",
+      issueId: "issue",
+      roleId: "writer",
+      writes: true,
+      state: "requested",
+      causeSeq: 42,
+      requestedAt: "2026-12-22T00:00:00Z",
+    },
+  ],
+  heldSessionsTruncated: true,
+};
+type TestBudgetView = Omit<typeof stoppedView, "usage" | "stop"> & {
+  usage: typeof stoppedView.usage | null;
+  stop: typeof stoppedView.stop | null;
+};
+function stoppedSetup(initial: TestBudgetView = stoppedView) {
+  let current = structuredClone(initial);
+  let rejection: string | null = null;
+  const sent = vi.fn();
+  const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    if (init?.method === "POST") {
+      sent(String(url), JSON.parse(String(init.body)));
+      if (rejection)
+        return Response.json(
+          { reason: rejection, error: { code: "conflict", message: "Conflict" } },
+          { status: 409 },
+        );
+      if (String(url).endsWith("/resume")) current = { ...current, status: "tracking", stop: null };
+      else
+        current = {
+          ...current,
+          heldSessions: current.heldSessions.filter((h) => h.sessionId !== "read"),
+        };
+    }
+    return Response.json(current);
+  });
+  const api = new ApiClient({ baseUrl: "", projectId: "fixture", token: "fixture" }, fetch);
+  render(<ProjectBudgetPanel api={api} revision={0} />);
+  return {
+    user: userEvent.setup(),
+    sent,
+    fetch,
+    reject: (reason: string) => {
+      rejection = reason;
+    },
+  };
+}
+
+it("requires matching confirmation before resume and keeps draft and held sessions after resume", async () => {
+  const s = stoppedSetup();
+  const resume = await screen.findByRole("button", { name: "Resume project" });
+  expect((resume as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/Preserved sessions: 1/)).toBeTruthy();
+  expect(screen.getByText(/Unconfirmed sessions: 2/)).toBeTruthy();
+  expect(screen.getByText(/Current threshold: 97%/)).toBeTruthy();
+  const input = screen.getByLabelText("Allowance per cycle");
+  await s.user.clear(input);
+  await s.user.type(input, "14000");
+  await s.user.click(screen.getByRole("checkbox", { name: /confirm the displayed counts/i }));
+  await s.user.dblClick(resume);
+  expect(s.sent).toHaveBeenCalledTimes(1);
+  expect(s.sent).toHaveBeenCalledWith("/api/projects/fixture/budget/resume", {
+    causeSeq: 42,
+    requestedAt: stoppedView.stop.requestedAt,
+    confirmedUnknownCalls: 2,
+    confirmedUnconfirmedSessions: 2,
+  });
+  expect(await screen.findByText("Tracking")).toBeTruthy();
+  expect((input as HTMLInputElement).value).toBe("14000");
+  expect(screen.getByRole("button", { name: "Cancel held read session read" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Cancel.*write/i })).toBeNull();
+  expect(screen.getByText(/More held sessions/)).toBeTruthy();
+});
+
+it("blocks resume during grace finishing or above threshold", async () => {
+  const soft = { ...stoppedView, stop: { ...stoppedView.stop, finishing: true } };
+  const s = stoppedSetup(soft);
+  const button = await screen.findByRole("button", { name: "Resume project" });
+  await s.user.click(screen.getByRole("checkbox", { name: /confirm the displayed counts/i }));
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/still finishing/i)).toBeTruthy();
+  cleanup();
+  stoppedSetup({ ...stoppedView, usage: { ...stoppedView.usage, thresholdReached: true } });
+  expect(
+    ((await screen.findByRole("button", { name: "Resume project" })) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  expect(screen.getByText(/raise the budget first/i)).toBeTruthy();
+});
+
+it.each([
+  ["stop_missing", /already resumed/i],
+  ["stop_changed", /different stop/i],
+  ["usage_unverified", /usage cannot be verified/i],
+  ["threshold_reached", /raise the budget first/i],
+  ["grace_finishing", /still finishing/i],
+  ["unknown_calls_changed", /unknown call count changed/i],
+  ["unconfirmed_sessions_changed", /unconfirmed session count changed/i],
+  ["storage_unconfirmed", /could not confirm storage/i],
+])("shows a friendly conflict for %s, rereads, and never resends", async (reason, message) => {
+  const s = stoppedSetup();
+  s.reject(reason);
+  await screen.findByRole("button", { name: "Resume project" });
+  await s.user.click(screen.getByRole("checkbox", { name: /confirm the displayed counts/i }));
+  await s.user.click(screen.getByRole("button", { name: "Resume project" }));
+  expect((await screen.findByRole("alert")).textContent).toMatch(message);
+  await waitFor(() =>
+    expect(s.fetch.mock.calls.filter(([, i]) => i?.method === "GET").length).toBeGreaterThanOrEqual(
+      2,
+    ),
+  );
+  expect(s.sent).toHaveBeenCalledTimes(1);
+  expect(
+    (screen.getByRole("button", { name: "Resume project" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+});
+
+it("asks before canceling only a reading session, then reloads its removal", async () => {
+  const s = stoppedSetup({ ...stoppedView, status: "tracking", stop: null });
+  const action = await screen.findByRole("button", { name: "Cancel held read session read" });
+  const confirmation = vi
+    .spyOn(window, "confirm")
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(true);
+  try {
+    await s.user.click(action);
+    expect(s.sent).not.toHaveBeenCalled();
+    await s.user.dblClick(action);
+    expect(s.sent).toHaveBeenCalledTimes(1);
+    expect(s.sent).toHaveBeenCalledWith("/api/projects/fixture/budget/held/read/cancel", {
+      causeSeq: 42,
+      requestedAt: stoppedView.stop.requestedAt,
+      state: "preserved",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Cancel held read session read" })).toBeNull(),
+    );
+  } finally {
+    confirmation.mockRestore();
+  }
+});
+
+it("does not expose budget controls after an owner-only denial", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+    Response.json({ error: { message: "Forbidden." } }, { status: 403 }),
+  );
+  render(
+    <ProjectBudgetPanel
+      api={new ApiClient({ baseUrl: "", projectId: "fixture", token: "fixture" }, fetch)}
+      revision={0}
+    />,
+  );
+  expect((await screen.findByRole("alert")).textContent).toContain("Forbidden.");
+  expect(screen.queryByRole("button", { name: "Resume project" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save project budget" })).toBeNull();
+});
+it("ignores a late action response after the project panel is remounted", async () => {
+  let release: (response: Response) => void = () => {
+    throw new Error("Missing fixture response");
+  };
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const oldFetch = vi.fn<typeof globalThis.fetch>(async (_url, init) =>
+    init?.method === "POST" ? pending : Response.json(stoppedView),
+  );
+  const newFetch = vi.fn<typeof globalThis.fetch>(async () =>
+    Response.json({
+      ...stoppedView,
+      stop: null,
+      status: "tracking",
+      heldSessions: [],
+      heldSessionsTruncated: false,
+    }),
+  );
+  const oldApi = new ApiClient({ baseUrl: "", projectId: "old", token: "fixture" }, oldFetch);
+  const newApi = new ApiClient({ baseUrl: "", projectId: "new", token: "fixture" }, newFetch);
+  const ui = render(<ProjectBudgetPanel key="old" api={oldApi} revision={0} />);
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: "Resume project" });
+  await user.click(screen.getByRole("checkbox", { name: /confirm the displayed counts/i }));
+  await user.click(screen.getByRole("button", { name: "Resume project" }));
+  expect(oldFetch.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(1);
+  ui.rerender(<ProjectBudgetPanel key="new" api={newApi} revision={0} />);
+  expect(await screen.findByText("Tracking")).toBeTruthy();
+  await act(async () => release(Response.json({ ...stoppedView, status: "stop_requested" })));
+  expect(screen.queryByRole("button", { name: "Resume project" })).toBeNull();
+  expect(newFetch.mock.calls.some(([, i]) => i?.method === "POST")).toBe(false);
+});
+
+it("shows held session counts and blocks resume when current usage is unverified", async () => {
+  const s = stoppedSetup({ ...stoppedView, usage: null });
+  expect(await screen.findByText(/Preserved sessions: 1/)).toBeTruthy();
+  expect(screen.getByText(/Current usage cannot be verified/)).toBeTruthy();
+  expect(
+    (screen.getByRole("button", { name: "Resume project" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  expect(s.sent).not.toHaveBeenCalled();
+});
+
+it("retains the held read session after a cancel conflict and rereads without repeating the request", async () => {
+  const s = stoppedSetup({ ...stoppedView, status: "tracking", stop: null });
+  s.reject("stop_unconfirmed");
+  const action = await screen.findByRole("button", { name: "Cancel held read session read" });
+  const confirmation = vi.spyOn(window, "confirm").mockReturnValue(true);
+  try {
+    await s.user.click(action);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Termination could not be confirmed.",
+    );
+    expect(screen.getByRole("button", { name: "Cancel held read session read" })).toBeTruthy();
+    expect(s.sent).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(
+        s.fetch.mock.calls.filter(([, i]) => i?.method === "GET").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+  } finally {
+    confirmation.mockRestore();
+  }
 });
