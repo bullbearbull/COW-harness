@@ -4317,6 +4317,140 @@ describe("read Worker send journal", () => {
     }
   });
 
+  it("restores only verified call values and distinguishes missing receipts without writes", async () => {
+    const calls = [...mockTools, { name: "read_file", input: { path: "src/c.ts" } }];
+    const model = scriptedModel([{ calls }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    f.workspace.run = (_name, input) => ({ value: input });
+    const start = ResumeStore.prototype.startToolReceipt;
+    vi.spyOn(ResumeStore.prototype, "startToolReceipt").mockImplementation(function (
+      this: ResumeStore,
+      key,
+      digest,
+    ) {
+      return key.slot !== 2 && start.call(this, key, digest);
+    });
+    await f.start();
+    await f.until("complete");
+    const db = f.engine.database.sqlite;
+    const receipts = toolReceiptRows(f);
+    expect(receipts).toHaveLength(2);
+    const [key] = receipts;
+    if (!key) throw new Error("Missing fixture receipt.");
+    const store = new ResumeStore(db, exactCredentialMask(""));
+    const resultJson = rows(f)[0]?.result_json;
+    if (!resultJson) throw new Error("Missing fixture model result.");
+    const modelCalls = JSON.parse(resultJson).content;
+    const evidence = store.readReentryEvidence(key, false, true);
+    if (evidence.kind !== "found" || !evidence.calls) throw new Error("Missing fixture evidence.");
+    const expected = { ...evidence, calls: evidence.calls };
+    const before = db.prepare("SELECT total_changes() AS count").get();
+    db.pragma("query_only=ON");
+    const restored = store.restoreReentryCalls(key, expected);
+    db.pragma("query_only=OFF");
+    expect(restored).toEqual({
+      kind: "restored",
+      calls: calls.map((call, slot) => ({
+        logicalId: [f.row.id, 1, slot],
+        providerCallId: modelCalls[slot].toolCallId,
+        toolName: call.name,
+        input: call.input,
+        receipt:
+          slot === 2 ? { kind: "missing" } : { kind: "candidate", result: { value: call.input } },
+      })),
+    });
+    expect(db.prepare("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(f.workspace.calls).toHaveLength(2);
+    expect(store.restoreReentryCalls({ ...key, sessionId: "other" }, expected)).toEqual({
+      kind: "held",
+    });
+    expect(
+      store.restoreReentryCalls(key, { ...expected, requestFingerprint: "f".repeat(64) }),
+    ).toEqual({ kind: "held" });
+    expect(
+      store.restoreReentryCalls(key, {
+        ...expected,
+        calls: expected.calls.map((call, i) =>
+          i === 0 ? { ...call, argumentHash: "f".repeat(64) } : call,
+        ),
+      }),
+    ).toEqual({ kind: "held" });
+    const third = expected.calls[2];
+    if (!third) throw new Error("Missing third call.");
+    for (const changed of [
+      { ...third, toolName: "another_tool" },
+      { ...third, argumentHash: "f".repeat(64) },
+      { ...third, schemaHash: "f".repeat(64) },
+      { ...third, providerCallId: "different" },
+      { ...third, logicalId: [f.row.id, 1, 3] as const },
+    ]) {
+      expect(
+        store.restoreReentryCalls(key, {
+          ...expected,
+          calls: [...expected.calls.slice(0, 2), changed],
+        }),
+      ).toEqual({ kind: "held" });
+    }
+    expect(store.restoreReentryCalls(key, { ...expected, checkpoint: 2 })).toEqual({
+      kind: "held",
+    });
+    expect(store.restoreReentryCalls({ ...key, generation: 99 }, expected)).toEqual({
+      kind: "held",
+    });
+    // Canonical bytes and masking are checked even for a confirmed receipt.
+    const confirmed = db
+      .prepare("SELECT result_json AS json FROM read_worker_receipt WHERE slot=0")
+      .get() as { json: string };
+    db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE slot=0").run(
+      ` ${confirmed.json}`,
+    );
+    expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
+    db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE slot=0").run(confirmed.json);
+    db.prepare("UPDATE read_worker_receipt SET input_digest=? WHERE slot=0").run("f".repeat(64));
+    expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
+    db.prepare(
+      "UPDATE read_worker_receipt SET input_digest=?, outcome='started', result_json=NULL WHERE slot=0",
+    ).run(key.digest);
+    const ambiguous = store.readReentryEvidence(key, false, true);
+    if (ambiguous.kind !== "found" || !ambiguous.calls)
+      throw new Error("Missing ambiguous fixture evidence.");
+    expect(store.restoreReentryCalls(key, { ...ambiguous, calls: ambiguous.calls })).toEqual({
+      kind: "held",
+    });
+    db.prepare("UPDATE read_worker_receipt SET outcome='unknown' WHERE slot=0").run();
+    const unknown = store.readReentryEvidence(key, false, true);
+    if (unknown.kind !== "found" || !unknown.calls)
+      throw new Error("Missing unknown fixture evidence.");
+    expect(store.restoreReentryCalls(key, { ...unknown, calls: unknown.calls })).toEqual({
+      kind: "held",
+    });
+    const fixtureCredential = "synthetic-cow-credential-fixture";
+    db.prepare(
+      "UPDATE read_worker_receipt SET outcome='confirmed', result_json=? WHERE slot=0",
+    ).run(JSON.stringify(fixtureCredential));
+    const maskedStore = new ResumeStore(db, exactCredentialMask(fixtureCredential));
+    expect(maskedStore.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
+    db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE slot=0").run(confirmed.json);
+    expect(store.restoreReentryCalls(key, expected).kind).toBe("restored");
+
+    // Model/request rows normally reject modification; deliberately corrupt the fixture.
+    db.exec("DROP TRIGGER resume_attempt_final");
+    db.prepare(
+      "UPDATE resume_model_attempt SET result_json=json_set(result_json,'$.content[2].input.path','src/changed.ts') WHERE request_key=? AND attempt=?",
+    ).run(key.requestKey, key.attempt);
+    expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
+    db.prepare(
+      "UPDATE resume_model_attempt SET result_json=? WHERE request_key=? AND attempt=?",
+    ).run(resultJson, key.requestKey, key.attempt);
+    expect(store.restoreReentryCalls(key, expected).kind).toBe("restored");
+    db.exec("DROP TRIGGER resume_request_immutable");
+    db.prepare("UPDATE resume_model_request SET fingerprint=? WHERE request_key=?").run(
+      "f".repeat(64),
+      key.requestKey,
+    );
+    expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
+  });
+
   it("records exact started and confirmed tool receipts without replay", async () => {
     const model = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
     const f = fixture(model, reader);

@@ -815,6 +815,101 @@ export class ResumeStore {
     }
   }
 
+  /** Internal read-only reconstruction from an exact, previously inspected boundary. */
+  restoreReentryCalls(
+    key: ResumeAttemptKey,
+    expected: Pick<
+      Extract<ReturnType<ResumeStore["readReentryEvidence"]>, { kind: "found" }>,
+      "requestFingerprint" | "checkpoint" | "calls"
+    >,
+  ) {
+    const held = { kind: "held" } as const;
+    try {
+      return this.sqlite
+        .transaction(() => {
+          const current = this.readReentryEvidence(key, false, true);
+          if (
+            current.kind !== "found" ||
+            current.outcome !== "completed" ||
+            current.ambiguousTools ||
+            current.calls === null ||
+            current.requestFingerprint !== expected.requestFingerprint ||
+            current.checkpoint !== expected.checkpoint ||
+            !isDeepStrictEqual(current.calls, expected.calls)
+          )
+            return held;
+          const boundary = this.#reentryBoundary(key);
+          if (!boundary) return held;
+          const recovered = this.sqlite
+            .prepare(`SELECT origin_attempt+1 AS attempt FROM read_recovery_send
+          WHERE project_id=? AND session_id=? AND origin_generation=? AND request_key=?
+          AND origin_attempt=? AND outcome='completed'`)
+            .get(...request(key), key.attempt) as { attempt: number } | undefined;
+          const attempt = recovered?.attempt ?? key.attempt;
+          const row = this.sqlite
+            .prepare(`SELECT result_json AS json FROM resume_model_attempt
+          WHERE project_id=? AND session_id=? AND generation=? AND request_key=? AND attempt=?
+          AND outcome='completed' AND length(CAST(result_json AS BLOB))<=?`)
+            .get(...request(key), attempt, RESUME_MAX_BYTES) as { json: string } | undefined;
+          if (!row) return held;
+          const model = JSON.parse(row.json);
+          if (serialize(model, this.mask, "sdk-result", boundary.provider) !== row.json)
+            return held;
+          const content = ownData(model, "content");
+          if (!Array.isArray(content)) return held;
+          const parts = content.filter((part) => part?.type === "tool-call");
+          if (parts.length !== current.calls.length) return held;
+          const ids = new Set<string>();
+          const calls = [];
+          for (const [slot, part] of parts.entries()) {
+            const call = current.calls[slot];
+            if (
+              !call ||
+              part.slot !== slot ||
+              typeof part.toolCallId !== "string" ||
+              part.toolCallId.length === 0 ||
+              ids.has(part.toolCallId) ||
+              part.toolCallId !== call.providerCallId ||
+              part.toolName !== call.toolName ||
+              part.input === undefined ||
+              this.toolInputDigest(part.toolName, part.input) !== call.argumentHash
+            )
+              return held;
+            ids.add(part.toolCallId);
+            const receiptKeyData = {
+              ...key,
+              generation: boundary.ownerGeneration,
+              roleId: boundary.roleId,
+              attempt,
+              slot,
+            };
+            const receipt = this.readToolReceipt(receiptKeyData, call.argumentHash);
+            if (receipt.kind !== call.receiptState) return held;
+            if (receipt.kind !== "missing" && receipt.kind !== "candidate") return held;
+            if (receipt.kind === "candidate") {
+              const stored = this.sqlite
+                .prepare(
+                  `SELECT result_json AS json FROM read_worker_receipt WHERE ${toolReceiptWhere}`,
+                )
+                .get(...receiptKey(receiptKeyData)) as { json: string } | undefined;
+              if (!stored || serialize(receipt.result, this.mask) !== stored.json) return held;
+            }
+            calls.push({
+              logicalId: call.logicalId,
+              providerCallId: call.providerCallId,
+              toolName: call.toolName,
+              input: part.input as unknown,
+              receipt,
+            });
+          }
+          return { kind: "restored", calls } as const;
+        })
+        .deferred();
+    } catch {
+      return held;
+    }
+  }
+
   startToolReceipt(key: ToolReceipt, inputDigest: string): boolean {
     if (!this.#runningToolOwner(key)) return false;
     return (
