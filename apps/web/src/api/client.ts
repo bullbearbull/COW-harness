@@ -56,6 +56,7 @@ export class ApiError extends Error {
     message: string,
     readonly retryable: boolean,
     readonly blockers: ThreadBlocker[] = [],
+    readonly reason?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -72,6 +73,7 @@ export function projectPath(connection: Connection): string {
 
 type MessageReceipt = { messageId: string };
 type ErrorResponse = {
+  reason?: unknown;
   blockers?: unknown;
   error?: { code?: unknown; message?: unknown; retryable?: unknown };
 };
@@ -94,8 +96,35 @@ export type ProjectBudgetView = {
     | "invalid_settings"
     | "threshold_reached_unrecorded";
   config: ProjectBudgetConfig | null;
-  usage: { knownUsed: string; unknownCalls: number } | null;
-  stop: { requestedAt: string } | null;
+  usage: {
+    knownUsed: string;
+    unknownCalls: number;
+    thresholdPercent: number;
+    thresholdReached: boolean;
+    truncated: boolean;
+  } | null;
+  stop:
+    | (StopIdentity & {
+        mode: "soft" | "hard";
+        finishing: boolean;
+        preservedSessions: number;
+        unconfirmedSessions: number;
+      })
+    | null;
+  heldSessions: HeldBudgetSession[];
+  heldSessionsTruncated: boolean;
+};
+
+type StopIdentity = { causeSeq: number; requestedAt: string };
+type ResumeBudgetInput = StopIdentity & {
+  confirmedUnknownCalls: number;
+  confirmedUnconfirmedSessions: number;
+};
+type HeldBudgetSession = StopIdentity & {
+  sessionId: string;
+  roleId: string;
+  writes: boolean;
+  state: "requested" | "preserved";
 };
 
 export class ApiClient {
@@ -375,6 +404,22 @@ export class ApiClient {
     return this.request(this.projectEndpoint("/budget"), { previous, config }, undefined, "PUT");
   }
 
+  resumeProjectBudget(input: ResumeBudgetInput): Promise<ProjectBudgetView> {
+    return this.request(this.projectEndpoint("/budget/resume"), input);
+  }
+
+  cancelHeldBudgetSession({
+    sessionId,
+    causeSeq,
+    requestedAt,
+    state,
+  }: HeldBudgetSession): Promise<ProjectBudgetView> {
+    return this.request(
+      this.projectEndpoint(`/budget/held/${encodeURIComponent(sessionId)}/cancel`),
+      { causeSeq, requestedAt, state },
+    );
+  }
+
   async roleBudgets(signal?: AbortSignal): Promise<RoleBudgetView[]> {
     const data = await this.request<{ budgets: RoleBudgetView[] }>(
       this.projectEndpoint("/role-budgets"),
@@ -532,6 +577,7 @@ export class ApiClient {
             return parsed.success ? [parsed.data] : [];
           })
         : [],
+      typeof result?.reason === "string" ? result.reason : undefined,
     );
   }
 }

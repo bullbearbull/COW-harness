@@ -1990,6 +1990,14 @@ it.runIf(process.platform === "linux")(
       await vi.waitFor(async () => {
         await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "live" });
       });
+      const staleTracker = vi
+        .spyOn(ProcessTracker.prototype, "terminationResult")
+        .mockResolvedValueOnce({ state: "gone" });
+      try {
+        await expect(first.client.terminationStatus(scope)).resolves.toEqual({ state: "unknown" });
+      } finally {
+        staleTracker.mockRestore();
+      }
       await expect(first.client.cancelPreparation(scope)).rejects.toMatchObject({
         error: { code: "conflict" },
       });
@@ -2319,6 +2327,8 @@ it("retries only the exact orphaned marker with independent termination evidence
   const nextRepo = (await client.ensureRepo(issueId, "sha1")).path;
   git(path.join(root, "source"), "push", "--quiet", nextRepo, "HEAD:refs/heads/main");
   const next = await client.prepare({ issueId, sessionId, branch, start: first.start });
+  expect(next.generation).not.toBe(first.generation);
+  await expect(client.terminationStatus(scope)).resolves.toEqual({ state: "unknown" });
   await expect(client.cancelPreparation(scope)).rejects.toMatchObject({
     error: { code: "conflict" },
   });

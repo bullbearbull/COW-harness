@@ -1,5 +1,10 @@
-import { type FormEvent, useEffect, useState } from "react";
-import type { ApiClient, ProjectBudgetConfig, ProjectBudgetView } from "../../api/client";
+import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+  type ApiClient,
+  ApiError,
+  type ProjectBudgetConfig,
+  type ProjectBudgetView,
+} from "../../api/client";
 import { errorMessage } from "../MessageForm";
 
 const schedules = { "0 0 * * *": "Daily", "0 0 * * 1": "Weekly", "0 0 1 * *": "Monthly" };
@@ -10,6 +15,25 @@ const statusText = {
   invalid_settings: "Invalid settings",
   threshold_reached_unrecorded: "Stop threshold reached",
 };
+
+const conflictText = new Map(
+  Object.entries({
+    stop_missing: "The project was already resumed.",
+    stop_changed: "A different stop is now recorded.",
+    usage_unverified: "Current usage cannot be verified.",
+    threshold_reached: "Raise the budget first.",
+    grace_finishing: "Workers are still finishing.",
+    unknown_calls_changed: "The unknown call count changed.",
+    unconfirmed_sessions_changed: "The unconfirmed session count changed.",
+    storage_unconfirmed: "Could not confirm storage.",
+    project_stopped: "Resume the project before canceling a held session.",
+    hold_changed: "The held session changed.",
+    write_cancel_unavailable: "Write sessions cannot be canceled here yet.",
+    owner_unconfirmed: "Session ownership could not be verified.",
+    stop_unavailable: "Proof of termination is unavailable.",
+    stop_unconfirmed: "Termination could not be confirmed.",
+  }),
+);
 
 function signature(config: ProjectBudgetConfig | null): string {
   return JSON.stringify(Object.entries(config ?? {}).sort(([a], [b]) => a.localeCompare(b)));
@@ -39,6 +63,42 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
   const [saveError, setSaveError] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [confirmed, setConfirmed] = useState("");
+  const [actionError, setActionError] = useState("");
+  const action = useRef(false);
+  const stop = view?.stop;
+  const usage = view?.usage;
+  const resumeInput = stop &&
+    usage && {
+      causeSeq: stop.causeSeq,
+      requestedAt: stop.requestedAt,
+      confirmedUnknownCalls: usage.unknownCalls,
+      confirmedUnconfirmedSessions: stop.unconfirmedSessions,
+    };
+  const confirmation = JSON.stringify(resumeInput);
+  const canResume =
+    resumeInput && usage && !usage.thresholdReached && !usage.truncated && !stop?.finishing;
+  async function change(send: () => Promise<ProjectBudgetView>) {
+    if (busy || action.current) return;
+    action.current = true;
+    setBusy(true);
+    setConfirmed("");
+    setActionError("");
+    try {
+      setView(await send());
+    } catch (failure) {
+      setActionError(
+        failure instanceof ApiError && failure.status === 409
+          ? (conflictText.get(failure.reason ?? "") ??
+              "The state changed. Review it and try again.")
+          : errorMessage(failure),
+      );
+    } finally {
+      action.current = false;
+      setBusy(false);
+      setReload((count) => count + 1);
+    }
+  }
   // biome-ignore lint/correctness/useExhaustiveDependencies: refresh on usage revision and retry
   useEffect(() => {
     if (busy) return;
@@ -50,7 +110,9 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
         setLoadError("");
       },
       (failure) => {
-        if (!abort.signal.aborted) setLoadError(errorMessage(failure));
+        if (abort.signal.aborted) return;
+        if (failure instanceof ApiError && failure.status === 403) setView(null);
+        setLoadError(errorMessage(failure));
       },
     );
     return () => abort.abort();
@@ -64,7 +126,7 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
   }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || action.current) return;
     setBusy(true);
     setSaveError("");
     try {
@@ -100,7 +162,71 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
               {view.usage.unknownCalls}.
             </p>
           )}
-          {view.stop && <p>Raising the budget does not automatically restart work.</p>}
+          {actionError && <p role="alert">{actionError}</p>}
+          {stop && <p>Raising the budget does not automatically restart work.</p>}
+          {stop && (
+            <fieldset disabled={busy}>
+              <legend>Project stop</legend>
+              <p>
+                Budget threshold reached ({stop.mode} stop requested at {stop.requestedAt}). Current
+                threshold: {usage ? `${usage.thresholdPercent}% of the allowance.` : "unavailable."}
+              </p>
+              <p>
+                Preserved sessions: {stop.preservedSessions}. Unconfirmed sessions:{" "}
+                {stop.unconfirmedSessions}.
+              </p>
+              {stop.finishing && <p>Workers are still finishing.</p>}
+              {usage?.thresholdReached && <p>Raise the budget first.</p>}
+              {(!usage || usage.truncated) && <p>Current usage cannot be verified.</p>}
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!resumeInput && confirmed === confirmation}
+                  onChange={(event) => setConfirmed(event.target.checked ? confirmation : "")}
+                />
+                Confirm the displayed counts: {usage?.unknownCalls ?? "unavailable"} unknown calls
+                and {stop.unconfirmedSessions} unconfirmed sessions.
+              </label>
+              <button
+                type="button"
+                disabled={!canResume || confirmed !== confirmation}
+                onClick={() =>
+                  resumeInput && void change(() => api.resumeProjectBudget(resumeInput))
+                }
+              >
+                Resume project
+              </button>
+            </fieldset>
+          )}
+          <p>
+            Resume only unblocks new Worker work. Held sessions do not restart automatically. Other
+            conversations continue and may incur costs.
+          </p>
+          {!!view.heldSessions?.length && (
+            <ul aria-label="Held sessions">
+              {view.heldSessions.map((held) => (
+                <li key={held.sessionId}>
+                  {held.roleId}: {held.sessionId} ({held.state})
+                  {held.writes ? (
+                    " — Write cancellation is not available yet."
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy || !!stop}
+                      aria-label={`Cancel held read session ${held.sessionId}`}
+                      onClick={() => {
+                        if (!action.current && window.confirm("Cancel this held reading session?"))
+                          void change(() => api.cancelHeldBudgetSession(held));
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {view.heldSessionsTruncated && <p>More held sessions exist.</p>}
           {(view.status !== "invalid_settings" || view.config !== null) && (
             <form onSubmit={(event) => void save(event)}>
               <fieldset disabled={busy} aria-describedby={saveError ? "budget-error" : undefined}>
