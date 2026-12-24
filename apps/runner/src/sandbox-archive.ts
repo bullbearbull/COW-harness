@@ -1,9 +1,19 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { type FileHandle, lstat, open, readlink, realpath, rm } from "node:fs/promises";
+import {
+  type FileHandle,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readlink,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import {
+  isInside,
   NO_FOLLOW,
   resolveWorkspacePath,
   verifyWorkspaceHandle,
@@ -40,7 +50,7 @@ function decode(bytes: Buffer): string {
     return fail("Invalid UTF-8 archive name");
   }
 }
-function checkName(name: string) {
+function checkName(name: string, allowGit = false) {
   if (
     Buffer.byteLength(name) > MAX_PATH ||
     path.posix.isAbsolute(name) ||
@@ -50,7 +60,11 @@ function checkName(name: string) {
       .split("/")
       .some(
         (x) =>
-          !x || x === "." || x === ".." || x.toLowerCase() === ".git" || Buffer.byteLength(x) > 255,
+          !x ||
+          x === "." ||
+          x === ".." ||
+          (!allowGit && x.toLowerCase() === ".git") ||
+          Buffer.byteLength(x) > 255,
       )
   )
     fail("Unsafe archive path", name);
@@ -358,6 +372,345 @@ export async function createSandboxArchive(
       } finally {
         await rm(output, { force: true });
       }
+    }
+  }
+}
+interface ReceivedEntry {
+  path: string;
+  type: string;
+  target: string;
+  size: number;
+  mode: number;
+  offset: number;
+  xattr: boolean;
+}
+interface PaxFields {
+  path?: string;
+  linkpath?: string;
+  xattr: boolean;
+}
+async function readAt(file: FileHandle, position: number, length: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(length);
+  for (let i = 0; i < length; ) {
+    const { bytesRead } = await file.read(bytes, i, length - i, position + i);
+    if (!bytesRead) fail("Truncated archive");
+    i += bytesRead;
+  }
+  return bytes;
+}
+function zero(bytes: Buffer): boolean {
+  return bytes.every((x) => x === 0);
+}
+function tarText(bytes: Buffer): string {
+  const end = bytes.indexOf(0);
+  if (end < 0) return decode(bytes);
+  if (!zero(bytes.subarray(end))) fail("Invalid tar string padding");
+  return decode(bytes.subarray(0, end));
+}
+function tarNumber(bytes: Buffer, empty = false): number {
+  const raw = bytes.toString("latin1");
+  if (empty && /^[\0 ]+$/.test(raw)) return 0;
+  if (!/^ *[0-7]+[\0 ]*$/.test(raw)) fail("Invalid tar numeric field");
+  const result = Number.parseInt(raw.trimStart(), 8);
+  if (!Number.isSafeInteger(result)) fail("Invalid tar numeric field");
+  return result;
+}
+function tarHeader(bytes: Buffer) {
+  if (!bytes.subarray(257, 265).equals(Buffer.from("ustar\0" + "00")))
+    fail("Unsupported tar format");
+  const checksum = tarNumber(bytes.subarray(148, 156));
+  const computed = bytes.reduce((sum, b, i) => sum + (i >= 148 && i < 156 ? 32 : b), 0);
+  if (checksum !== computed) fail("Invalid tar checksum");
+  const name = tarText(bytes.subarray(0, 100));
+  const prefix = tarText(bytes.subarray(345, 500));
+  const mode = tarNumber(bytes.subarray(100, 108));
+  for (const [start, end] of [
+    [108, 116],
+    [116, 124],
+    [136, 148],
+    [329, 337],
+    [337, 345],
+  ] as const)
+    tarNumber(bytes.subarray(start, end), true);
+  const size = tarNumber(bytes.subarray(124, 136));
+  const type = String.fromCharCode(bytes[156] || 48);
+  if (!["0", "1", "2", "3", "4", "5", "6", "7", "x"].includes(type))
+    fail("Unsupported tar type", name);
+  return {
+    name: prefix ? prefix + "/" + name : name,
+    type,
+    size,
+    mode: mode & 0o111 ? 0o755 : 0o644,
+    target: tarText(bytes.subarray(157, 257)),
+  };
+}
+// PAX body is metadata, not a file. Scan by bounded record prefix/key, skip xattr value.
+async function parsePax(file: FileHandle, start: number, size: number): Promise<PaxFields> {
+  const result: PaxFields = { xattr: false };
+  const keys = new Set<string>();
+  for (let cursor = 0; cursor < size; ) {
+    const prefix = await readAt(file, start + cursor, Math.min(12, size - cursor));
+    const space = prefix.indexOf(32);
+    if (space < 1 || !/^[1-9][0-9]*$/.test(prefix.subarray(0, space).toString("latin1")))
+      fail("Invalid PAX record length");
+    const length = Number(prefix.subarray(0, space).toString("latin1"));
+    if (length <= space + 2 || length > size - cursor) fail("Invalid PAX record length");
+    const valueStart = cursor + space + 1;
+    const last = cursor + length - 1;
+    if ((await readAt(file, start + last, 1))[0] !== 10) fail("Invalid PAX record end");
+    const keyBytes = await readAt(file, start + valueStart, Math.min(1024, last - valueStart));
+    const equal = keyBytes.indexOf(61);
+    if (equal < 1) fail("Invalid PAX key");
+    const key = decode(keyBytes.subarray(0, equal));
+    if (/[\0\n=]/.test(key) || keys.has(key) || keys.size >= 1024)
+      fail("Invalid or duplicate PAX key");
+    keys.add(key);
+    const valueOffset = valueStart + equal + 1;
+    const valueLength = last - valueOffset;
+    if (key === "path" || key === "linkpath") {
+      if (valueLength > MAX_PATH + 11) fail("PAX path limit exceeded");
+      result[key] = decode(await readAt(file, start + valueOffset, valueLength));
+    } else if (key.startsWith("SCHILY.xattr.") && key.length > 13) result.xattr = true;
+    else fail("Unsupported PAX key");
+    cursor += length;
+  }
+  return result;
+}
+function receivedName(raw: string, type: string): string {
+  const name = type === "5" && raw.endsWith("/") ? raw.slice(0, -1) : raw;
+  if (!name.startsWith("workspace/")) fail("Archive path is outside workspace", raw);
+  const relative = name.slice("workspace/".length);
+  checkName(relative, true);
+  if (process.platform === "win32" && relative.includes("\\"))
+    fail("Invalid workspace path", relative);
+  return relative;
+}
+async function readReceived(
+  file: FileHandle,
+  total: number,
+  maxEntries: number,
+): Promise<Map<string, ReceivedEntry>> {
+  const entries = new Map<string, ReceivedEntry>();
+  let pending: PaxFields | undefined;
+  let root = false;
+  let count = 0;
+  for (let position = 0; position < total; ) {
+    const block = await readAt(file, position, BLOCK);
+    if (zero(block)) {
+      if (!root || pending || total - position < 2 * BLOCK || (total - position) % BLOCK)
+        fail("Invalid archive end");
+      for (let offset = position; offset < total; offset += 64 * 1024) {
+        if (!zero(await readAt(file, offset, Math.min(64 * 1024, total - offset))))
+          fail("Nonzero archive trailing bytes");
+      }
+      for (const name of entries.keys()) {
+        const parts = name.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          const parent = entries.get(parts.slice(0, i).join("/"));
+          if (parent && parent.type !== "5") fail("Archive parent is not a directory", name);
+        }
+      }
+      return entries;
+    }
+    if (++count > maxEntries) throw new RunnerError("limit", "Archive entry limit exceeded.");
+    const h = tarHeader(block);
+    const offset = position + BLOCK;
+    const padded = Math.ceil(h.size / BLOCK) * BLOCK;
+    if (h.size > total - offset || padded > total - offset) fail("Truncated archive entry", h.name);
+    if (padded > h.size && !zero(await readAt(file, offset + h.size, padded - h.size)))
+      fail("Nonzero archive padding", h.name);
+    position = offset + padded;
+    if (h.type === "x") {
+      if (!root || pending) fail("Unexpected PAX header", h.name);
+      pending = await parsePax(file, offset, h.size);
+      continue;
+    }
+    if (h.type !== "0" && h.type !== "7" && h.size !== 0)
+      fail("Invalid archive entry size", h.name);
+    const name = pending?.path ?? h.name;
+    const target = pending?.linkpath ?? h.target;
+    if (h.type !== "1" && h.type !== "2" && target) fail("Unexpected link target", name);
+    if (!root) {
+      if (h.type !== "5" || name !== "workspace/") fail("Missing workspace root");
+      root = true;
+      continue;
+    }
+    const relative = receivedName(name, h.type);
+    if (entries.has(relative)) fail("Duplicate archive path", relative);
+    entries.set(relative, {
+      path: relative,
+      type: h.type,
+      target,
+      size: h.size,
+      mode: h.mode,
+      offset,
+      xattr: pending?.xattr ?? false,
+    });
+    pending = undefined;
+  }
+  return fail("Missing archive terminator");
+}
+export interface ArchiveDiff {
+  directory: string;
+  changed: Array<ArchiveEntry & { source: string }>;
+  modes: Array<{ path: string; mode: number }>;
+  deleted: string[];
+  ignored: number;
+}
+async function archiveHash(
+  file: FileHandle,
+  entry: ReceivedEntry,
+  output?: ArchiveWriter,
+): Promise<string> {
+  const sha = createHash("sha256");
+  for (let i = 0; i < entry.size; i += 64 * 1024) {
+    const chunk = await readAt(file, entry.offset + i, Math.min(64 * 1024, entry.size - i));
+    sha.update(chunk);
+    if (output) await output.write(chunk);
+  }
+  return sha.digest("hex");
+}
+async function ignoredPaths(
+  ws: Workspaces,
+  issueId: string,
+  entries: Map<string, ReceivedEntry>,
+  baseline: Map<string, ArchiveEntry>,
+) {
+  const candidates = new Map<string, string>();
+  for (const entry of entries.values()) {
+    if (!baseline.has(entry.path))
+      candidates.set("./" + entry.path + (entry.type === "5" ? "/" : ""), entry.path);
+  }
+  const result = new Set<string>();
+  const ignored = await ws.checkArchiveIgnores(issueId, [...candidates.keys()]);
+  for (const bytes of records(ignored)) {
+    const name = candidates.get(decode(bytes));
+    if (!name || result.has(name)) fail("Invalid Git ignore result");
+    result.add(name);
+  }
+  return result;
+}
+function validateReceived(
+  entries: Map<string, ReceivedEntry>,
+  baseline: Map<string, ArchiveEntry>,
+  ignored: Set<string>,
+) {
+  for (const entry of entries.values()) {
+    if (ignored.has(entry.path)) continue;
+    if (entry.path.split("/").some((x) => x.toLowerCase() === ".git"))
+      fail("Git metadata in archive", entry.path);
+    if (entry.xattr || !["0", "2", "5"].includes(entry.type))
+      fail("Unsupported archive entry", entry.path);
+    const old = baseline.get(entry.path);
+    if (entry.type === "2") {
+      checkTarget(entry.path, entry.target);
+      if (old?.kind !== "symlink" || old.target !== entry.target)
+        fail("Symbolic link changed", entry.path);
+    } else if (old?.kind === "symlink") fail("Symbolic link replaced", entry.path);
+  }
+}
+export async function inspectSandboxArchive(
+  ws: Workspaces,
+  issueId: string,
+  input: string,
+  baselineEntries: readonly ArchiveEntry[],
+  tempRoot: string,
+  limits: ArchiveLimits = {},
+): Promise<ArchiveDiff> {
+  const maxBytes = Math.min(limits.bytes ?? 256 * 1024 * 1024, 256 * 1024 * 1024);
+  const maxEntries = Math.min(limits.entries ?? 100000, 100000);
+  if (
+    !Number.isSafeInteger(maxBytes) ||
+    maxBytes < 0 ||
+    !Number.isSafeInteger(maxEntries) ||
+    maxEntries < 0
+  )
+    fail("Invalid archive limits");
+  const baseline = new Map(baselineEntries.map((x) => [x.path, x]));
+  if (baseline.size !== baselineEntries.length) fail("Duplicate baseline entry");
+  for (const name of baseline.keys()) checkName(name);
+  let file: FileHandle | undefined;
+  let directory: string | undefined;
+  let complete = false;
+  try {
+    const expected = await lstat(input);
+    if (!expected.isFile()) fail("Archive input is not a file");
+    file = await open(input, constants.O_RDONLY | constants.O_NONBLOCK | NO_FOLLOW);
+    const initial = await file.stat();
+    if (!same(expected, initial) || !initial.isFile()) fail("Archive input changed");
+    if (initial.size > maxBytes) throw new RunnerError("limit", "Archive byte limit exceeded.");
+    const entries = await readReceived(file, initial.size, maxEntries);
+    const ignored = await ignoredPaths(ws, issueId, entries, baseline);
+    validateReceived(entries, baseline, ignored);
+    const physical = await realpath(tempRoot);
+    if (isInside(await realpath(await ws.requireWorktree(issueId)), physical))
+      fail("Quarantine is inside workspace");
+    directory = await mkdtemp(path.join(physical, "sandbox-result-"));
+    const result: ArchiveDiff = {
+      directory,
+      changed: [],
+      modes: [],
+      deleted: [],
+      ignored: ignored.size,
+    };
+    for (const name of [...entries.keys()].sort()) {
+      const entry = entries.get(name);
+      if (!entry || ignored.has(name) || entry.type !== "0") continue;
+      const old = baseline.get(name);
+      const sha256 = await archiveHash(file, entry);
+      if (old?.kind === "file" && old.size === entry.size && old.sha256 === sha256) {
+        if (old.mode !== entry.mode) result.modes.push({ path: name, mode: entry.mode });
+        continue;
+      }
+      const source = path.join(directory, name);
+      await mkdir(path.dirname(source), { recursive: true, mode: 0o700 });
+      const target = await open(source, "wx", 0o600);
+      try {
+        if (
+          (await archiveHash(file, entry, new ArchiveWriter(target, maxBytes, maxEntries))) !==
+          sha256
+        )
+          fail("Archive contents changed", name);
+        await target.chmod(entry.mode);
+      } finally {
+        await target.close();
+      }
+      result.changed.push({
+        path: name,
+        kind: "file",
+        mode: entry.mode,
+        size: entry.size,
+        sha256,
+        source,
+      });
+    }
+    for (const name of [...baseline.keys()].sort()) {
+      const old = baseline.get(name);
+      const entry = entries.get(name);
+      const kind =
+        entry?.type === "0"
+          ? "file"
+          : entry?.type === "2"
+            ? "symlink"
+            : entry?.type === "5"
+              ? "directory"
+              : undefined;
+      if (old?.kind !== kind) result.deleted.push(name);
+    }
+    if (!same(initial, await file.stat()) || !same(initial, await lstat(input)))
+      fail("Archive input changed");
+    await file.close();
+    file = undefined;
+    complete = true;
+    return result;
+  } catch (e) {
+    if (e instanceof RunnerError) throw e;
+    return fail("Archive inspection failed");
+  } finally {
+    try {
+      await file?.close();
+    } finally {
+      if (directory && !complete) await rm(directory, { recursive: true, force: true });
     }
   }
 }
