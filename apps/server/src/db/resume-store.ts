@@ -52,6 +52,8 @@ type ConsumedOwner = Scope & { roleId: string; bootId: string; checkpoint: numbe
 type ReentryCall = { slot: number; toolName: string; input: unknown };
 const consumedId = (owner: Scope & { roleId: string }) =>
   `read-consumed-v1:${digest(JSON.stringify([...scope(owner), owner.roleId]))}`;
+const settlementId = (owner: Scope & { roleId: string }) =>
+  `read-settlement-v1:${digest(consumedId(owner))}`;
 const consumedBinding = z.tuple([
   z.string().min(1),
   z.number().int().nonnegative(),
@@ -1245,9 +1247,18 @@ export class ResumeStore {
                 Date.parse(timestamp(priorAttempt.finishedAt)) > consumedAt
               )
                 return;
+              const settlement = this.#readReentrySettlement(
+                { ...owner, generation: g },
+                prior,
+                parsed.data,
+                consumedAt,
+              );
               const priorLimits = chain(prior, missingSlots);
               const elapsed = Date.parse(attempt.startedAt) - consumedAt;
               if (
+                settlement === null ||
+                (settlement !== undefined &&
+                  Date.parse(attempt.startedAt) < settlement.settledAt) ||
                 !priorLimits ||
                 !Number.isSafeInteger(elapsed) ||
                 elapsed < 0 ||
@@ -1374,6 +1385,150 @@ export class ResumeStore {
       (project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES (?,?,?,?,?)`)
       .run(owner.projectId, id, json, Buffer.byteLength(json), timestamp(at));
     if (inserted.changes !== 1) throw new Error("Unconfirmed consumed read binding.");
+  }
+
+  #reentryTiming(owner: ConsumedOwner, origin: ResumeAttemptKey) {
+    const id = consumedId(owner);
+    const row = this.sqlite
+      .prepare(`SELECT input_json AS json,created_at AS at FROM resume_request_snapshot
+      WHERE project_id=? AND snapshot_id=? AND format_version=1
+      AND verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=16384`)
+      .get(owner.projectId, id) as { json: string; at: string } | undefined;
+    if (!row || origin.projectId !== owner.projectId || origin.sessionId !== owner.sessionId)
+      return;
+    const value = JSON.parse(row.json);
+    if (!Array.isArray(value) || value.length !== 2) return;
+    const [data, hash] = value;
+    const binding = consumedBinding.parse(data);
+    const [, , , , , generation, requestKey, attempt, lineage] = binding;
+    const proof = this.#consumedLineage(origin);
+    if (
+      hash !== digest(JSON.stringify([id, binding])) ||
+      !this.#matchesConsumedOwner(owner, binding) ||
+      origin.generation !== generation ||
+      origin.requestKey !== requestKey ||
+      origin.attempt !== attempt ||
+      proof?.lineage !== lineage ||
+      proof.boundary.roleId !== owner.roleId ||
+      proof.boundary.checkpoint !== owner.checkpoint
+    )
+      return;
+    const consumedAt = Date.parse(timestamp(row.at));
+    const prior = this.readAttempt(origin, proof.attempt);
+    if (
+      !prior?.finishedAt ||
+      Date.parse(timestamp(prior.finishedAt)) > consumedAt ||
+      binding[4] > consumedAt
+    )
+      return;
+    return { binding, consumedAt };
+  }
+
+  #settlementPayload(
+    owner: Scope & { roleId: string },
+    origin: ResumeAttemptKey,
+    binding: ConsumedBinding,
+    consumedAt: number,
+    settledAt: number,
+  ) {
+    const proof = this.#consumedLineage(origin);
+    if (
+      !proof ||
+      proof.lineage !== binding[8] ||
+      proof.boundary.roleId !== owner.roleId ||
+      !proof.evidence.activeTimeProven ||
+      (proof.evidence.outcome !== "completed" && !proof.evidence.cleanUnsent) ||
+      proof.evidence.ambiguousTools ||
+      new Set(binding[9]).size !== binding[9].length ||
+      binding[9].some((slot) => slot >= proof.calls.length) ||
+      settledAt < consumedAt ||
+      proof.calls.some((c) => c.receiptState !== "candidate")
+    )
+      return;
+    const originalMillis =
+      proof.evidence.toolMillis ?? (binding[9].length === proof.calls.length ? 0 : undefined);
+    if (originalMillis === undefined) return;
+    const cumulativeMillis = originalMillis + settledAt - consumedAt;
+    if (!Number.isSafeInteger(cumulativeMillis) || cumulativeMillis < 0) return;
+    const resultHashes = proof.calls.map((call) => {
+      if (!call.resultRef) throw new Error("Missing settled read result.");
+      const receipt = this.readToolReceipt(call.resultRef, call.argumentHash);
+      if (receipt.kind !== "candidate") throw new Error("Unconfirmed settled read result.");
+      return digest(serialize(receipt.result, this.mask));
+    });
+    return [
+      digest(JSON.stringify([consumedId(owner), binding])),
+      consumedAt,
+      settledAt,
+      originalMillis,
+      resultHashes,
+      cumulativeMillis,
+    ] as const;
+  }
+
+  #readReentrySettlement(
+    owner: Scope & { roleId: string },
+    origin: ResumeAttemptKey,
+    binding: ConsumedBinding,
+    consumedAt: number,
+  ): { settledAt: number; cumulativeMillis: number } | null | undefined {
+    const id = settlementId(owner);
+    const row = this.sqlite
+      .prepare(`SELECT CASE WHEN format_version=1 AND
+      verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=16384 THEN input_json END AS json,
+      created_at AS at FROM resume_request_snapshot WHERE project_id=? AND snapshot_id=?`)
+      .get(owner.projectId, id) as { json: string | null; at: string } | undefined;
+    if (!row) return;
+    const settledAt = Date.parse(timestamp(row.at));
+    const payload = this.#settlementPayload(owner, origin, binding, consumedAt, settledAt);
+    return payload && row.json === JSON.stringify([payload, digest(JSON.stringify([id, payload]))])
+      ? { settledAt, cumulativeMillis: payload[5] }
+      : null;
+  }
+
+  readReentryTiming(owner: ConsumedOwner, origin: ResumeAttemptKey) {
+    try {
+      const timing = this.#reentryTiming(owner, origin);
+      if (!timing) return;
+      const { binding, consumedAt } = timing;
+      const settlement = this.#readReentrySettlement(owner, origin, binding, consumedAt);
+      if (settlement === null) return;
+      return { consumedAt, ...settlement };
+    } catch {
+      return;
+    }
+  }
+
+  /** One immutable, fully settled receipt batch; no clock reconstruction after restart. */
+  settleReentryTools(owner: ConsumedOwner, origin: ResumeAttemptKey, at: string): boolean {
+    try {
+      return this.sqlite
+        .transaction(() => {
+          const timing = this.#reentryTiming(owner, origin);
+          if (!timing) return false;
+          const payload = this.#settlementPayload(
+            owner,
+            origin,
+            timing.binding,
+            timing.consumedAt,
+            Date.parse(timestamp(at)),
+          );
+          if (!payload) return false;
+          const id = settlementId(owner);
+          const json = JSON.stringify([payload, digest(JSON.stringify([id, payload]))]);
+          if (Buffer.byteLength(json) > 16384) return false;
+          return (
+            this.sqlite
+              .prepare(`INSERT INTO resume_request_snapshot
+          (project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES (?,?,?,?,?)
+          ON CONFLICT DO NOTHING`)
+              .run(owner.projectId, id, json, Buffer.byteLength(json), at).changes === 1
+          );
+        })
+        .immediate();
+    } catch {
+      return false;
+    }
   }
 
   #reentryReceipt(owner: ConsumedOwner, origin: ResumeAttemptKey, call: ReentryCall) {

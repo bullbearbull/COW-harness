@@ -1608,6 +1608,7 @@ async function reentryFixture(
     noCheckout?: boolean;
     firstCheckpoint?: boolean;
     priorRecovery?: boolean;
+    twoMissing?: boolean;
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1634,7 +1635,20 @@ async function reentryFixture(
     const hash = j.store.toolInputDigest(toolName, input);
     if (options.toolTiming) f.clock.advance(2_000);
     j.store.finishAttempt(j.key, 1, "completed", null, f.clock.iso(), {
-      content: [{ type: "tool-call", slot: 0, toolName, input, toolCallId: "provider-call" }],
+      content: [
+        { type: "tool-call", slot: 0, toolName, input, toolCallId: "provider-call" },
+        ...(options.twoMissing
+          ? [
+              {
+                type: "tool-call",
+                slot: 1,
+                toolName,
+                input: { path: "second.txt" },
+                toolCallId: "provider-second",
+              },
+            ]
+          : []),
+      ],
     });
     if (
       options.receipt === "started" ||
@@ -2334,6 +2348,8 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       const store = new ResumeStore(x.db, exactCredentialMask(""));
       const origin = { ...x.j.key, attempt: 1 };
       const call = { slot: 0, toolName: "read_file", input: { path: "fixture.txt" } };
+      expect(store.readReentryTiming(key, origin)).toEqual({ consumedAt: x.f.clock.now() });
+      expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(false);
       expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(true);
       x.f.clock.advance(200);
       expect(
@@ -2345,6 +2361,26 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       expect(store.readReentryEvidence(origin, false, true)).toMatchObject({
         kind: "found",
         toolMillis: undefined,
+      });
+      expect(store.settleReentryTools({ ...key, bootId: "wrong" }, origin, x.f.clock.iso())).toBe(
+        false,
+      );
+      expect(
+        store.settleReentryTools(key, origin, new Date(x.f.clock.now() - 201).toISOString()),
+      ).toBe(false);
+      expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(true);
+      expect(() =>
+        x.db
+          .prepare(
+            "UPDATE resume_request_snapshot SET created_at=? WHERE snapshot_id LIKE 'read-settlement-v1:%'",
+          )
+          .run(x.f.clock.iso()),
+      ).toThrow();
+      expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(false);
+      expect(store.readReentryTiming(key, origin)).toEqual({
+        consumedAt: x.f.clock.now() - 200,
+        settledAt: x.f.clock.now(),
+        cumulativeMillis: 200,
       });
       x.db.prepare("UPDATE read_worker_owner SET checkpoint=checkpoint+1").run();
       const next = {
@@ -2382,6 +2418,10 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
             },
       );
       if (!overclaim) {
+        x.db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE slot=0").run('"changed"');
+        expect(store.readReentryChain(next, 4)).toEqual({ kind: "held" });
+        x.db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE slot=0").run('"saved"');
+        expect(store.readReentryChain(next, 4).kind).toBe("verified");
         // Alter historical binding only in this corruption fixture to model originally confirmed without timing evidence.
         x.db.exec("DROP TRIGGER resume_snapshot_immutable");
         const row = x.db
@@ -2406,6 +2446,55 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       }
     },
   );
+
+  it("settles only the complete receipt batch and refuses a lost owner", async () => {
+    const x = await reentryFixture(makeDir(), undefined, {
+      receipt: "missing",
+      firstCheckpoint: true,
+      twoMissing: true,
+    });
+    const { proof, controller } = await readyToConsume(x);
+    if (proof.state !== "ready") throw new Error("Missing approved proof.");
+    expect(x.e.consumeReadReentry(proof, controller.signal).state).toBe("consumed");
+    const owner = x.db
+      .prepare(
+        "SELECT boot_id AS bootId,role_id AS roleId,generation,checkpoint FROM read_worker_owner",
+      )
+      .get() as { bootId: string; roleId: string; generation: number; checkpoint: number };
+    const key = { ...owner, projectId: x.key.projectId, sessionId: x.key.sessionId };
+    const origin = { ...x.j.key, attempt: 1 };
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    const first = { slot: 0, toolName: "read_file", input: { path: "fixture.txt" } };
+    const second = { slot: 1, toolName: "read_file", input: { path: "second.txt" } };
+    const start = x.f.clock.now();
+    expect(store.writeReentryReceipt(key, origin, first, { kind: "start" })).toBe(true);
+    x.f.clock.advance(100);
+    expect(
+      store.writeReentryReceipt(key, origin, first, {
+        kind: "finish",
+        record: { result: "first" },
+      }),
+    ).toBe(true);
+    expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(false);
+    expect(store.readReentryTiming(key, origin)).toEqual({ consumedAt: start });
+    expect(store.writeReentryReceipt(key, origin, second, { kind: "start" })).toBe(true);
+    x.f.clock.advance(200);
+    expect(
+      store.writeReentryReceipt(key, origin, second, {
+        kind: "finish",
+        record: { result: "second" },
+      }),
+    ).toBe(true);
+    expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(true);
+    expect(store.readReentryTiming(key, origin)).toEqual({
+      consumedAt: start,
+      settledAt: start + 300,
+      cumulativeMillis: 300,
+    });
+    x.db.prepare("UPDATE read_worker_owner SET generation=generation+1").run();
+    expect(store.readReentryTiming(key, origin)).toBeUndefined();
+    expect(store.settleReentryTools(key, origin, x.f.clock.iso())).toBe(false);
+  });
 
   it.each(["IGNORE", "ABORT"])(
     "rolls back consumption if durable binding insert is %s",
