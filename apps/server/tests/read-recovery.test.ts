@@ -9,7 +9,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApi } from "../src/api/app.js";
 import { MIGRATIONS, migrate } from "../src/db/migrations.js";
-import { ReadOwnership } from "../src/db/read-ownership.js";
+import { ReadOwnership, ReadOwnershipLost } from "../src/db/read-ownership.js";
 import { RESUME_MAX_BYTES, ResumeStore } from "../src/db/resume-store.js";
 import { Engine } from "../src/engine.js";
 import {
@@ -2215,6 +2215,7 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
       state: "consumed",
       generation: 3,
+      owner: expect.any(Object),
     });
     const owner = x.db
       .prepare(
@@ -2345,6 +2346,7 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
         state: "consumed",
         generation: 3,
+        owner: expect.any(Object),
       });
       const owner = x.db
         .prepare(
@@ -2389,6 +2391,128 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     },
   );
 
+  it("reopens a recovered error only through the consumed approval and returns a fenced owner", async () => {
+    const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+    const { proof, controller } = await readyToConsume(x);
+    const row = x.e.board.getSession(x.key.sessionId);
+    expect(row?.state).toBe("error");
+    if (!row) throw new Error("Missing session fixture.");
+    const issue = x.e.board.getIssue(row.issueId);
+    if (!issue) throw new Error("Missing issue fixture.");
+    expect(() =>
+      x.e.board.setSessionState(x.key.sessionId, "active", {
+        projectId: x.key.projectId,
+        threadId: issue.threadId,
+        actor: { kind: "system", id: x.e.system.id },
+        trust: "relay",
+      }),
+    ).toThrow();
+    const consumed = x.e.consumeReadReentry(proof, controller.signal);
+    expect(consumed).toMatchObject({ state: "consumed", generation: 3, owner: expect.any(Object) });
+    if (consumed.state !== "consumed") throw new Error("Missing consumed owner.");
+    expect(x.e.board.getSession(x.key.sessionId)?.state).toBe("active");
+    expect(
+      x.e.log.list({ sessionId: x.key.sessionId, types: ["activity.created"], latest: 1 })[0]?.line,
+    ).toMatchObject({
+      actor: { kind: "system", id: x.e.system.id },
+      payload: { type: "action", action: "read_reentry" },
+    });
+    expect(consumed.owner).toMatchObject({
+      projectId: x.key.projectId,
+      sessionId: x.key.sessionId,
+      checkout: { repository: "acme/app", head: "a".repeat(64) },
+    });
+    expect(Object.isFrozen(consumed.owner)).toBe(true);
+    expect(Object.isFrozen(consumed.owner.checkout)).toBe(true);
+    expect(() => consumed.owner.assert()).not.toThrow();
+    x.db.exec("UPDATE read_worker_owner SET generation=generation+1");
+    expect(() => consumed.owner.assert()).toThrow(ReadOwnershipLost);
+    x.db.exec("UPDATE read_worker_owner SET generation=3,boot_id='other-boot'");
+    expect(() => consumed.owner.assert()).toThrow(ReadOwnershipLost);
+    x.noRun();
+  });
+
+  it.each(["role_busy", "capacity", "later_terminal", "canceled", "complete", "reopen_ignored"])(
+    "holds the consumed approval atomically for %s",
+    async (mode) => {
+      const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+      const { proof, controller } = await readyToConsume(x);
+      const row = x.e.board.getSession(x.key.sessionId);
+      if (!row) throw new Error("Missing fixture row.");
+      const meta = {
+        projectId: x.key.projectId,
+        threadId: null,
+        actor: { kind: "system" as const, id: x.e.system.id },
+        trust: "relay" as const,
+      };
+      if (mode === "role_busy") {
+        x.e.board.createSession(
+          {
+            issueId: row.issueId,
+            workerId: row.workerId,
+            roleId: row.roleId,
+            model: row.model ?? "test-model",
+            effort: row.effort,
+            trigger: "worker_call",
+            directiveCommentId: row.directiveCommentId,
+            writes: false,
+            branch: null,
+            state: "active",
+          },
+          meta,
+        );
+      }
+      if (mode === "capacity") vi.spyOn(x.e.board, "countWorkerSlots").mockReturnValue(2);
+      if (mode === "later_terminal")
+        x.e.log.append({
+          ...meta,
+          type: "session.updated",
+          payload: {
+            sessionId: row.id,
+            issueId: row.issueId,
+            state: { from: "active", to: "error" },
+          },
+        });
+      if (mode === "canceled" || mode === "complete") x.e.board.setSessionState(row.id, mode, meta);
+      if (mode === "reopen_ignored")
+        x.db.exec(
+          "CREATE TEMP TRIGGER refuse_reopen BEFORE UPDATE ON agent_session WHEN NEW.state='active' BEGIN SELECT RAISE(IGNORE); END",
+        );
+      const before = x.e.board.getSession(row.id)?.state;
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toMatchObject({ state: "held" });
+      expect(x.e.board.getSession(row.id)?.state).toBe(before);
+      expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+      expect(
+        x.db
+          .prepare(
+            "SELECT count(*) AS n FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+          )
+          .get(),
+      ).toEqual({ n: 0 });
+      x.noRun();
+    },
+  );
+
+  it.each(["pending", "active", "awaitingInput"] as const)(
+    "keeps the existing open state %s without reopening",
+    async (state) => {
+      const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+      // An already open, stopped session remains in its current state.
+      x.db.prepare("UPDATE agent_session SET state=? WHERE id=?").run(state, x.key.sessionId);
+      const { proof, controller } = await readyToConsume(x);
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toMatchObject({ state: "consumed" });
+      expect(x.e.board.getSession(x.key.sessionId)?.state).toBe(state);
+      x.noRun();
+      await x.e.close();
+      const restarted = await x.restart();
+      expect(
+        restarted.database.sqlite.prepare("SELECT generation,phase FROM read_worker_owner").get(),
+      ).toEqual({ generation: 4, phase: "awaiting_approval" });
+      expect(x.f.workers.started).toEqual([]);
+      expect(x.f.model.doGenerateCalls).toHaveLength(0);
+    },
+  );
+
   it("consumes a checked reservation once across SQLite connections, without starting a Worker", async () => {
     const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
     const { proof, controller, verifySavedReadCheckout } = await readyToConsume(x);
@@ -2407,7 +2531,7 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
         [1, 2].map(async () => x.e.consumeReadReentry(proof, controller.signal)),
       );
       expect(results).toEqual([
-        { state: "consumed", generation: 3 },
+        { state: "consumed", generation: 3, owner: expect.any(Object) },
         { state: "held", reason: "reservation_unverified" },
       ]);
       expect(entered).toHaveBeenCalledTimes(1);
@@ -2555,7 +2679,9 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
         state: "consumed",
         generation: 3,
+        owner: expect.any(Object),
       });
+      expect(x.e.board.getSession(x.key.sessionId)?.state).toBe("active");
       if (sent) {
         const fp = x.db
           .prepare("SELECT settings_fingerprint AS fp FROM resume_model_boundary")
@@ -2579,6 +2705,7 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       await x.e.close();
       const restarted = await x.restart();
       const db = restarted.database.sqlite;
+      expect(restarted.board.getSession(x.key.sessionId)?.state).toBe("error");
       expect(db.prepare("SELECT generation, phase FROM read_worker_owner").get()).toEqual({
         generation: 4,
         phase: "awaiting_approval",

@@ -17,6 +17,27 @@ const where = "project_id = ? AND role_id = ? AND session_id = ?";
 const holder = `${where} AND boot_id = ? AND generation = ?`;
 const approvalWindowMs = 15 * 60_000;
 
+const reentryEligible = `AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = read_worker_owner.session_id
+            AND (s.state IN ('pending', 'active', 'awaitingInput') OR (s.state = 'error' AND (
+              SELECT EXISTS (SELECT 1 FROM event recovery
+                WHERE recovery.project_id = terminal.project_id AND recovery.thread_id IS terminal.thread_id
+                  AND recovery.actor_kind = 'system' AND terminal.actor_kind = 'system'
+                  AND recovery.actor_id = terminal.actor_id
+                  AND terminal.trust = 'relay' AND recovery.trust = 'relay'
+                  AND recovery.caused_by = terminal.caused_by AND recovery.seq > terminal.seq
+                  AND recovery.type IN ('session.read_runtime_interrupted', 'session.read_runtime_lost')
+                  AND json_extract(recovery.payload, '$.sessionId') = s.id
+                  AND json_extract(recovery.payload, '$.issueId') = s.issue_id
+                  AND json_extract(recovery.payload, '$.previousState') = json_extract(terminal.payload, '$.state.from')
+                  AND json_extract(terminal.payload, '$.state.from') IN ('pending', 'active', 'awaitingInput')
+                  AND json_extract(terminal.payload, '$.state.to') = 'error')
+              FROM event terminal
+              WHERE terminal.project_id = read_worker_owner.project_id AND terminal.type = 'session.updated'
+                AND json_extract(terminal.payload, '$.sessionId') = s.id
+                AND json_extract(terminal.payload, '$.issueId') = s.issue_id
+                AND json_type(terminal.payload, '$.state.to') = 'text'
+              ORDER BY terminal.seq DESC LIMIT 1))))`;
+
 export class ReadOwnershipLost extends Error {
   constructor() {
     super("This runtime no longer owns the read Worker.");
@@ -74,8 +95,11 @@ export class ReadOwnership {
           AND s.writes = 0 AND s.branch IS NULL AND s.state IN ('pending', 'active', 'awaitingInput')
         ON CONFLICT DO NOTHING`)
       .run(this.bootId, ...scope(key));
-    if (changes !== 1) return;
-    const values = [...scope(key), this.bootId, 1];
+    return changes === 1 ? this.#owner(key, 1) : undefined;
+  }
+
+  #owner(key: Scope, generation: number): ReadOwner {
+    const values = [...scope(key), this.bootId, generation];
     const change = (set: string) => {
       if (
         this.db
@@ -123,15 +147,14 @@ export class ReadOwnership {
     );
   }
 
-  consumeReentry(key: Approval, approvedBoot: string, expiresAt: number): boolean {
-    if (!this.db.inTransaction || approvedBoot !== this.bootId || expiresAt <= this.now())
-      return false;
-    return (
-      this.db
-        .prepare(`UPDATE read_worker_owner SET phase = 'running'
-        WHERE ${holder} AND checkpoint = ? AND phase = 'approved' AND expires_at IS NULL`)
-        .run(...scope(key), this.bootId, key.generation, key.checkpoint).changes === 1
-    );
+  consumeReentry(key: Approval, approvedBoot: string, expiresAt: number): ReadOwner | undefined {
+    if (!this.db.inTransaction || approvedBoot !== this.bootId || expiresAt <= this.now()) return;
+    const changed = this.db
+      .prepare(`UPDATE read_worker_owner SET phase = 'running'
+        WHERE ${holder} AND checkpoint = ? AND phase = 'approved' AND expires_at IS NULL
+        ${reentryEligible}`)
+      .run(...scope(key), this.bootId, key.generation, key.checkpoint).changes;
+    return changed === 1 ? this.#owner(key, key.generation) : undefined;
   }
 
   #approve(key: Approval, generationIncrement: 0 | 1): boolean {
@@ -139,26 +162,7 @@ export class ReadOwnership {
       this.db
         .prepare(`UPDATE read_worker_owner SET phase = 'approved', expires_at = NULL, generation = generation + ?
         WHERE ${holder} AND checkpoint = ? AND phase = 'awaiting_approval' AND expires_at > ?
-          AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = read_worker_owner.session_id
-            AND (s.state IN ('pending', 'active', 'awaitingInput') OR (s.state = 'error' AND (
-              SELECT EXISTS (SELECT 1 FROM event recovery
-                WHERE recovery.project_id = terminal.project_id AND recovery.thread_id IS terminal.thread_id
-                  AND recovery.actor_kind = 'system' AND terminal.actor_kind = 'system'
-                  AND recovery.actor_id = terminal.actor_id
-                  AND terminal.trust = 'relay' AND recovery.trust = 'relay'
-                  AND recovery.caused_by = terminal.caused_by AND recovery.seq > terminal.seq
-                  AND recovery.type IN ('session.read_runtime_interrupted', 'session.read_runtime_lost')
-                  AND json_extract(recovery.payload, '$.sessionId') = s.id
-                  AND json_extract(recovery.payload, '$.issueId') = s.issue_id
-                  AND json_extract(recovery.payload, '$.previousState') = json_extract(terminal.payload, '$.state.from')
-                  AND json_extract(terminal.payload, '$.state.from') IN ('pending', 'active', 'awaitingInput')
-                  AND json_extract(terminal.payload, '$.state.to') = 'error')
-              FROM event terminal
-              WHERE terminal.project_id = read_worker_owner.project_id AND terminal.type = 'session.updated'
-                AND json_extract(terminal.payload, '$.sessionId') = s.id
-                AND json_extract(terminal.payload, '$.issueId') = s.issue_id
-                AND json_type(terminal.payload, '$.state.to') = 'text'
-              ORDER BY terminal.seq DESC LIMIT 1))))`)
+          ${reentryEligible}`)
         .run(
           generationIncrement,
           ...scope(key),
