@@ -36,6 +36,8 @@ export function fenceFinalizationWorkspace(
   signal: AbortSignal,
 ): FinalizationWorkspace {
   const run = guarded(signal);
+  const check = workspace.budgetCancelCheck?.bind(workspace);
+  const bundle = workspace.budgetCancelBundle?.bind(workspace);
   return {
     ...fenceWorkspace(workspace, signal),
     inspect: (...args) => run(() => workspace.inspect(...args)),
@@ -63,6 +65,13 @@ export function fenceFinalizationWorkspace(
                 Promise.resolve(false),
             ),
         }),
+    ...(check && {
+      budgetCancelCheck: (id: string, generation: string) => run(() => check(id, generation)),
+    }),
+    ...(bundle && {
+      budgetCancelBundle: (id: string, generation: string, head: string) =>
+        run(() => bundle(id, generation, head)),
+    }),
     running: (...args) => run(() => workspace.running(...args)),
     discard: (...args) => run(() => workspace.discard(...args)),
     bundle: (...args) => run(() => workspace.bundle(...args)),

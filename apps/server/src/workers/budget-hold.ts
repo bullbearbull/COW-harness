@@ -35,6 +35,27 @@ export function bindBudgetHolds(log: EventLog, db: OpenedDatabase["sqlite"]): vo
   budgetDatabases.set(log, db);
 }
 
+/** Read the persistent hold and stop/resume identity without touching either. */
+export function budgetCancelSnapshot(log: EventLog, projectId: string, sessionId: string) {
+  return budgetDatabases
+    .get(log)
+    ?.prepare(`SELECT h.generation,h.state,
+    h.cause_seq AS causeSeq,h.requested_at AS requestedAt,
+    EXISTS (SELECT 1 FROM project_budget_stop WHERE project_id=h.project_id) AS stopped,
+    (SELECT max(rowid) FROM project_budget_resume_audit WHERE project_id=h.project_id) AS resume
+    FROM project_budget_session_hold h WHERE h.project_id=? AND h.session_id=?`)
+    .get(projectId, sessionId) as
+    | {
+        generation: number | null;
+        state: "requested" | "preserved";
+        causeSeq: number;
+        requestedAt: string;
+        stopped: number;
+        resume: number | null;
+      }
+    | undefined;
+}
+
 export function requestRuntimeHold(
   log: EventLog,
   projectId: string,
