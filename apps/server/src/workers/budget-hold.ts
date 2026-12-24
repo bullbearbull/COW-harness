@@ -4,6 +4,9 @@ import type { OpenedDatabase } from "../db/open.js";
 import type { EventLog } from "../events/log.js";
 import { ToolFailure } from "../tools/errors.js";
 
+export const RUNTIME_BUDGET_ENTRY_TYPES =
+  "'session.started','session.read_runtime_owned','session.preparing','session.prepared'";
+
 export const BUDGET_SEND_HELD = "session.budget_send_held";
 
 export class WorkerBudgetHeld extends ToolFailure {
@@ -97,7 +100,7 @@ export function isRuntimeBudgetHeld(
       return (
         db
           .prepare(`SELECT 1 FROM event WHERE project_id=? AND trust='relay'
-        AND type IN ('session.started','session.read_runtime_owned','session.preparing','session.prepared')
+        AND type IN (${RUNTIME_BUDGET_ENTRY_TYPES})
         AND json_extract(payload,'$.sessionId')=? AND json_extract(payload,'$.issueId')=?
         AND EXISTS (SELECT 1 FROM agent_session WHERE id=?
           AND state IN (${OPEN_SESSION_STATES.map(() => "?").join(",")}))

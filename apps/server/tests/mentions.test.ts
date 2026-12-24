@@ -3339,3 +3339,89 @@ it("does not replay a reserved read with stop-pending and runtime evidence", asy
   expect(s.board.getBoardDispatch(row.id)).toMatchObject({ phase: "reserved", outcome: null });
   expect(s.workers.started).toEqual([]);
 });
+
+it.each(["normal queue", "startup recovery"])(
+  "resumes only this project's proven-unsent start reservations through the %s",
+  async (mode) => {
+    const s = fixture();
+    const other = s.engine.createProject({ ownerId: s.ownerId, key: "OTHER", name: "Other" });
+    const db = s.engine.database.sqlite;
+    s.engine.addWorker(
+      testRole("search", { limits: { maxRunMinutes: 30, maxSteps: 20, maxConcurrent: 5 } }),
+    );
+    const ids = [s.projectId, other.id];
+    const settings = JSON.stringify({
+      budget: { unit: "usd", allowance: 10, resetCron: "0 0 * * *" },
+    });
+    for (const id of ids) db.prepare("UPDATE project SET settings=? WHERE id=?").run(settings, id);
+    const claim = s.board.claimBoardDispatch.bind(s.board);
+    const gate = vi.spyOn(s.board, "claimBoardDispatch").mockImplementation((id, ...args) => {
+      const won = claim(id, ...args);
+      const reservation = s.board.getBoardDispatch(id);
+      const session = reservation && s.board.getSession(reservation.sessionId);
+      const issue = session && s.board.getIssue(session.issueId);
+      if (
+        won &&
+        issue &&
+        !db.prepare("SELECT 1 FROM project_budget_stop WHERE project_id=?").get(issue.projectId)
+      )
+        stopProjectBudget(s.engine, issue.projectId);
+      return won;
+    });
+    const reserve = async (projectId: string) => {
+      const issue = s.issue({ projectId });
+      const post = await json(
+        s.request(`/issues/${issue.id}/comments`, "POST", { body: "@search do work" }),
+        201,
+      );
+      const [row] = s.board.listBoardDispatches(post.comment.id);
+      if (!row) throw new Error("Missing reservation.");
+      expect(row).toMatchObject({ phase: "reserved", sendingBootId: null, outcome: null });
+      return { row, issue };
+    };
+    const target = await reserve(s.projectId);
+    const unrelated = await reserve(other.id);
+    db.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(s.projectId);
+    const entered = await reserve(s.projectId);
+    gate.mockRestore();
+    if (!db.prepare("SELECT 1 FROM project_budget_stop WHERE project_id=?").get(s.projectId))
+      stopProjectBudget(s.engine, s.projectId);
+    s.engine.log.append({
+      projectId: s.projectId,
+      threadId: null,
+      actor: { kind: "system", id: s.engine.system.id },
+      trust: "relay",
+      type: "session.start_unknown",
+      payload: { sessionId: entered.row.sessionId, issueId: entered.issue.id },
+    });
+    if (mode === "normal queue")
+      db.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(other.id);
+    const pause =
+      mode === "startup recovery"
+        ? vi.spyOn(s.engine, "resumeBudgetDispatches").mockImplementation(() => {})
+        : undefined;
+    const { stop, usage } = await json(s.request(`/projects/${s.projectId}/budget`));
+    expect(
+      await json(
+        s.request(`/projects/${s.projectId}/budget/resume`, "POST", {
+          causeSeq: stop.causeSeq,
+          requestedAt: stop.requestedAt,
+          confirmedUnknownCalls: usage.unknownCalls,
+          confirmedUnconfirmedSessions: stop.unconfirmedSessions,
+        }),
+      ),
+    ).toMatchObject({ stop: null });
+    if (mode === "startup recovery") {
+      expect(s.workers.started).toEqual([]);
+      pause?.mockRestore();
+      expect(await recoverReservedBoardDispatches(s.engine.boardCalls)).toBe(true);
+    }
+    await s.engine.idle();
+    expect(s.workers.started.map((r) => r.sessionId)).toEqual([target.row.sessionId]);
+    expect(s.board.getBoardDispatch(unrelated.row.id)?.phase).toBe("reserved");
+    expect(s.board.getBoardDispatch(entered.row.id)?.phase).toBe("reserved");
+    s.engine.resumeBudgetDispatches(s.projectId);
+    await s.engine.idle();
+    expect(s.workers.started.map((r) => r.sessionId)).toEqual([target.row.sessionId]);
+  },
+);

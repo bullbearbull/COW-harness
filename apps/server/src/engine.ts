@@ -194,6 +194,7 @@ export class Engine {
   #dispatchRecoveryBackoff = DISPATCH_RECOVERY_RETRY_MIN_MS;
   #drain: Promise<void> | undefined;
   #drainRequested = false;
+  readonly #budgetDrainProjects = new Set<string>();
   #dispatchClosed = false;
   #closing: Promise<void> | undefined;
 
@@ -742,19 +743,40 @@ export class Engine {
     );
   }
 
+  hasProjectBudgetFinishing(projectId: string): boolean {
+    return this.#builtin?.hasProjectBudgetFinishing(projectId) ?? false;
+  }
+
+  resumeBudgetDispatches(projectId: string): void {
+    if (this.#dispatchPaused || this.#dispatchClosed) return;
+    this.#budgetDrainProjects.add(projectId);
+    this.#beginDrain();
+  }
+
   #requestDrain(): void {
     if (this.#dispatchPaused || this.#dispatchClosed) return;
     this.#drainRequested = true;
+    this.#beginDrain();
+  }
+
+  #beginDrain(): void {
     if (!this.#dispatchRecovered || this.#workers.isReady?.() === false || this.#drain) return;
     this.#drain = Promise.resolve()
       .then(async () => {
         while (
-          this.#drainRequested &&
+          (this.#drainRequested || this.#budgetDrainProjects.size > 0) &&
           !this.#dispatchClosed &&
           this.#workers.isReady?.() !== false
         ) {
-          this.#drainRequested = false;
-          await drainBoardDispatches(this.boardCalls);
+          if (this.#drainRequested) {
+            this.#drainRequested = false;
+            await drainBoardDispatches(this.boardCalls);
+          }
+          for (const id of this.#budgetDrainProjects) {
+            if (this.#dispatchClosed || this.#workers.isReady?.() === false) break;
+            this.#budgetDrainProjects.delete(id);
+            await drainBoardDispatches(this.boardCalls, id);
+          }
         }
       })
       .catch(() => {
@@ -762,7 +784,8 @@ export class Engine {
       })
       .finally(() => {
         this.#drain = undefined;
-        if (this.#drainRequested && !this.#dispatchClosed) this.#requestDrain();
+        if ((this.#drainRequested || this.#budgetDrainProjects.size > 0) && !this.#dispatchClosed)
+          this.#beginDrain();
       });
   }
 

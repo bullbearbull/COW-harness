@@ -1431,19 +1431,34 @@ it("reports policy rejection without persisting rejected data or replaying again
   expect(f.db.prepare("SELECT attempt FROM resume_attempt_usage").all()).toEqual([]);
 });
 
-it("holds B1 Continue under a project stop without consuming its reservation", async () => {
-  const f = fixture({ replay: true });
-  const j = replaySeed(f);
-  await stopBeforeReplay(f);
-  stopProjectBudget(f.engine, f.projectId);
-  for (let i = 0; i < 2; i++) expect((await f.choose(j.session.key, "continue")).status).toBe(200);
-  expect(await (await f.get()).json()).toMatchObject({
-    batches: [{ tickets: [{ recovery: { state: "held", reason: "budget_stop_requested" } }] }],
-  });
-  expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
-  expect(j.store.readAttempt(j.key, 2)).toBeUndefined();
-  await f.noDispatch();
-});
+function retainBudgetSession(engine: Engine, projectId: string, sessionId: string) {
+  const db = engine.database.sqlite;
+  db.prepare(`INSERT INTO project_budget_session_hold
+    SELECT project_id,?,NULL,'requested',cause_seq,requested_at FROM project_budget_stop WHERE project_id=?`).run(
+    sessionId,
+    projectId,
+  );
+  db.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(projectId);
+}
+
+it.each(["active stop", "released stop"])(
+  "holds B1 Continue under a %s without consuming its reservation",
+  async (mode) => {
+    const f = fixture({ replay: true });
+    const j = replaySeed(f);
+    await stopBeforeReplay(f);
+    stopProjectBudget(f.engine, f.projectId);
+    if (mode === "released stop") retainBudgetSession(f.engine, f.projectId, j.key.sessionId);
+    for (let i = 0; i < 2; i++)
+      expect((await f.choose(j.session.key, "continue")).status).toBe(200);
+    expect(await (await f.get()).json()).toMatchObject({
+      batches: [{ tickets: [{ recovery: { state: "held", reason: "budget_stop_requested" } }] }],
+    });
+    expect(f.db.prepare("SELECT * FROM read_recovery_send").all()).toEqual([]);
+    expect(j.store.readAttempt(j.key, 2)).toBeUndefined();
+    await f.noDispatch();
+  },
+);
 
 it.each(["stop", "lookup_failure"] as const)(
   "audits a %s after replay preparation without consuming the next attempt",
@@ -1755,6 +1770,7 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
   it.each([
     ["dispatch_stopped", "dispatch_stopped"],
     ["project_stop", "budget_stop_requested"],
+    ["persistent_hold", "budget_stop_requested"],
     ["project_lookup", "budget_stop_unconfirmed"],
     ["role_budget", "budget_unproven"],
     ["evidence", "reentry_evidence_unverified"],
@@ -1768,9 +1784,11 @@ describe("COW-263 B2-2 explicit read reentry reservation", () => {
     ["wrong_session", "approval_unverified"],
     ["wrong_generation", "approval_unverified"],
   ] as const)("holds %s without reservation, model, or tool calls", async (failure, reason) => {
-    const x = await reentryFixture(makeDir(), failure);
+    const x = await reentryFixture(makeDir(), failure === "persistent_hold" ? undefined : failure);
     if (failure !== "missing_approval") x.approve();
-    if (failure === "project_stop") stopProjectBudget(x.e, x.key.projectId);
+    if (failure === "project_stop" || failure === "persistent_hold")
+      stopProjectBudget(x.e, x.key.projectId);
+    if (failure === "persistent_hold") retainBudgetSession(x.e, x.key.projectId, x.key.sessionId);
     if (failure === "project_lookup") {
       const prepare = x.db.prepare.bind(x.db);
       vi.spyOn(x.db, "prepare").mockImplementation((sql) => {
@@ -2226,6 +2244,7 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     ["expiry", "reservation_unverified"],
     ["owner", "approval_unverified"],
     ["budget", "budget_stop_requested"],
+    ["persistent_hold", "budget_stop_requested"],
     ["dispatch", "dispatch_stopped"],
     ["role", "scope_changed"],
     ["model", "reentry_evidence_unverified"],
@@ -2245,7 +2264,14 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
       x.db
         .prepare("UPDATE project SET owner_id=(SELECT owner_id FROM project WHERE id=?) WHERE id=?")
         .run(x.f.foreign, x.key.projectId);
-    if (change === "budget") stopProjectBudget(x.e, x.key.projectId);
+    if (change === "budget" || change === "persistent_hold")
+      stopProjectBudget(x.e, x.key.projectId);
+    if (change === "persistent_hold") {
+      retainBudgetSession(x.e, x.key.projectId, x.key.sessionId);
+      expect(
+        x.e.inspectReadReentry({ ...x.key, approval: x.approval }, x.key.generation + 1),
+      ).toEqual({ state: "held", reason });
+    }
     if (change === "dispatch")
       vi.spyOn(x.e, "workerDispatchState", "get").mockReturnValue("paused");
     if (change === "role")

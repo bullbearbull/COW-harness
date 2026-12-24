@@ -257,6 +257,18 @@ export class BuiltinWorkers implements WorkerGateway {
     this.#deps = deps;
   }
 
+  hasProjectBudgetFinishing(projectId: string): boolean {
+    return [...this.#runs.values()].some(
+      (session) =>
+        session.projectId === projectId &&
+        !session.terminalCommitted &&
+        session.canceled === undefined &&
+        (session.running !== undefined ||
+          session.finishing !== undefined ||
+          session.inWorkspaceCall),
+    );
+  }
+
   requestBudgetStop(projectId: string, hard: boolean): void {
     for (const session of this.#runs.values()) {
       if (

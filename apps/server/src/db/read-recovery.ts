@@ -10,7 +10,7 @@ import {
 } from "../models/send-journal.js";
 import { projectSettings, roleSpec } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { BUDGET_SEND_HELD } from "../workers/budget-hold.js";
+import { BUDGET_SEND_HELD, isRuntimeBudgetHeld } from "../workers/budget-hold.js";
 import { roleBudgetStatus } from "../workers/budgets.js";
 import {
   getReadReentryProof,
@@ -346,6 +346,8 @@ function evaluateReadReentry(
       const block = engine.board.workerBudgetBlock(projectId);
       if (block) return hold(block);
       const row = engine.board.getSession(sessionId);
+      if (row && isRuntimeBudgetHeld(engine.log, projectId, sessionId, row.issueId))
+        return hold("budget_stop_requested");
       const actor = row === undefined ? undefined : engine.board.getActor(row.workerId);
       const spec = actor?.kind === "worker" && !actor.disabled ? roleSpec(actor) : undefined;
       const thread = t.threadId === null ? undefined : engine.board.getThread(t.threadId);
@@ -505,6 +507,8 @@ function preflight(engine: Engine, project: string, t: Ticket) {
   if (engine.workerDispatchState !== "ready") return hold("dispatch_stopped");
   const budgetBlock = engine.board.workerBudgetBlock(project);
   if (budgetBlock) return hold(budgetBlock);
+  if (isRuntimeBudgetHeld(engine.log, project, row.id, row.issueId))
+    return hold("budget_stop_requested");
   if (
     db
       .prepare(`SELECT 1 FROM read_worker_receipt WHERE project_id = ? AND session_id = ?
@@ -601,7 +605,12 @@ async function sendRecoveredRead(engine: Engine, project: string, key: TicketKey
     if (check.kind === "hold") return;
     const { origin, replay } = check;
     // Keep the last gate and the attempt reservation under the same write lock.
-    const block = engine.board.workerBudgetBlock(project);
+    const row = engine.board.getSession(key.sessionId);
+    const block =
+      engine.board.workerBudgetBlock(project) ??
+      (row && isRuntimeBudgetHeld(engine.log, project, row.id, row.issueId)
+        ? "budget_stop_requested"
+        : undefined);
     if (block) {
       engine.log.append({
         projectId: project,

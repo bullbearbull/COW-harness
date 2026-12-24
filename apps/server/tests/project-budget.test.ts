@@ -1439,3 +1439,254 @@ it.each(["with legacy hold", "without legacy hold", "with a valid existing audit
     }
   },
 );
+
+function resumeFixture() {
+  const s = setup();
+  const { engine } = s;
+  const p = project(s);
+  const foreign = engine.addPerson({ handle: "foreign-resume", displayName: "Foreign" });
+  const app = createApi(engine, {
+    tokens: [
+      { token: "owner", personId: s.ownerId },
+      { token: "foreign", personId: foreign.id },
+    ],
+  });
+  const path = `/api/projects/${p.id}/budget`;
+  const request = (method: string, body?: unknown, token = "owner", suffix = "") =>
+    app.request(path + suffix, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  turn(engine, p.id, { costUsd: 9.8 });
+  const stop = view(engine, p.id).stop;
+  if (!stop) throw new Error("Missing fixture stop.");
+  const body = {
+    causeSeq: stop.causeSeq,
+    requestedAt: stop.requestedAt,
+    confirmedUnknownCalls: 0,
+    confirmedUnconfirmedSessions: 0,
+  };
+  const resume = (patch: Partial<typeof body> = {}, token = "owner") =>
+    request("POST", { ...body, ...patch }, token, "/resume");
+  const raise = async () => {
+    const previous = view(engine, p.id).config;
+    expect((await request("PUT", { config: { ...budget, allowance: 20 }, previous })).status).toBe(
+      200,
+    );
+  };
+  const db = engine.database.sqlite;
+  const rows = (
+    table: "project_budget_stop" | "project_budget_session_hold" | "project_budget_resume_audit",
+  ) => db.prepare(`SELECT * FROM ${table} WHERE project_id=?`).all(p.id);
+  const worker = engine.addWorker(testRole("explore"));
+  const meta = {
+    projectId: p.id,
+    threadId: null,
+    actor: { kind: "human" as const, id: s.ownerId },
+    trust: "principal" as const,
+  };
+  const entry = (type: "session.preparing" | "session.started") => {
+    const issue = engine.board.createIssue(
+      { projectId: p.id, threadId: null, title: "Resume fixture" },
+      meta,
+    );
+    const row = engine.board.createSession(
+      {
+        state: "pending",
+        issueId: issue.id,
+        workerId: worker.id,
+        roleId: "explore",
+        model: "test-model",
+        effort: null,
+        trigger: "delegate",
+        directiveCommentId: null,
+        writes: false,
+        branch: null,
+        runtime: "ephemeral_read",
+      },
+      meta,
+    );
+    engine.log.append({
+      ...meta,
+      actor: { kind: "system", id: engine.system.id },
+      trust: "relay",
+      type,
+      payload: { sessionId: row.id, issueId: issue.id },
+    });
+    return row;
+  };
+  return { ...s, p, request, body, resume, raise, db, rows, entry };
+}
+
+it("resumes a matching stop only once, checking current usage and owner", async () => {
+  const f = resumeFixture();
+  try {
+    expect((await f.resume({}, "foreign")).status).toBe(403);
+    const blocked = await f.resume();
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({
+      reason: "threshold_reached",
+      threshold: "9.8",
+      usage: { knownUsed: "9.8" },
+    });
+    await f.raise();
+    expect((await f.request("POST", { ...f.body, extra: true }, "owner", "/resume")).status).toBe(
+      400,
+    );
+    expect((await f.resume({ causeSeq: f.body.causeSeq + 1 })).status).toBe(409);
+    expect(f.rows("project_budget_resume_audit")).toEqual([]);
+    expect(f.rows("project_budget_stop")).toHaveLength(1);
+    const results = await Promise.all([f.resume(), f.resume()]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const success = results.find((r) => r.status === 200);
+    if (!success) throw new Error("Missing successful resume.");
+    expect(success.headers.get("cache-control")).toBe("no-store");
+    expect(await success.json()).toMatchObject({
+      status: "tracking",
+      stop: null,
+      usage: { knownUsed: "9.8" },
+    });
+    expect(f.rows("project_budget_stop")).toEqual([]);
+    expect(f.rows("project_budget_resume_audit")).toEqual([
+      expect.objectContaining({ cause_seq: f.body.causeSeq, known_used: "9.8", threshold: "19.6" }),
+    ]);
+    turn(f.engine, f.p.id, { costUsd: 9.8 });
+    expect(view(f.engine, f.p.id).stop?.causeSeq).not.toBe(f.body.causeSeq);
+    expect((await f.resume()).status).toBe(409);
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it("confirms latest unknown usage and unconfirmed runtime evidence before removing the stop", async () => {
+  const f = resumeFixture();
+  try {
+    const first = f.entry("session.preparing");
+    f.entry("session.started");
+    turn(f.engine, f.p.id, {});
+    await f.raise();
+    const read = await f.request("GET");
+    expect(await read.json()).toMatchObject({
+      stop: { preservedSessions: 0, unconfirmedSessions: 2, finishing: false },
+    });
+    for (const patch of [{ confirmedUnknownCalls: 1 }, { confirmedUnconfirmedSessions: 2 }]) {
+      expect((await f.resume(patch)).status).toBe(409);
+      expect(f.rows("project_budget_session_hold")).toEqual([]);
+      expect(f.rows("project_budget_resume_audit")).toEqual([]);
+    }
+    expect(
+      (await f.resume({ confirmedUnknownCalls: 1, confirmedUnconfirmedSessions: 2 })).status,
+    ).toBe(200);
+    expect(f.rows("project_budget_session_hold")).toHaveLength(2);
+    expect(f.rows("project_budget_session_hold")).toContainEqual(
+      expect.objectContaining({ session_id: first.id, state: "requested", generation: null }),
+    );
+    expect(f.rows("project_budget_resume_audit")).toContainEqual(
+      expect.objectContaining({ unknown_calls: 1, unconfirmed_sessions: 2 }),
+    );
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it.each([
+  "INSERT ON project_budget_session_hold",
+  "INSERT ON project_budget_resume_audit",
+  "DELETE ON project_budget_stop",
+])("rolls back a failed %s", async (operation) => {
+  const f = resumeFixture();
+  try {
+    f.entry("session.preparing");
+    await f.raise();
+    f.db.exec(`CREATE TRIGGER fail_resume BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    expect((await f.resume({ confirmedUnconfirmedSessions: 1 })).status).toBe(409);
+    expect(f.rows("project_budget_session_hold")).toEqual([]);
+    expect(f.rows("project_budget_resume_audit")).toEqual([]);
+    expect(f.rows("project_budget_stop")).toHaveLength(1);
+  } finally {
+    await f.engine.close();
+  }
+});
+
+it.each(["finishing", "expired", "cancel requested"])(
+  "only waits for finishing until cancellation is requested (%s)",
+  async (mode) => {
+    const f = resumeFixture();
+    try {
+      vi.spyOn(f.engine, "hasProjectBudgetFinishing").mockReturnValue(true);
+      const previous = view(f.engine, f.p.id).config;
+      const raised = await f.request("PUT", { config: { ...budget, allowance: 20 }, previous });
+      expect(raised.status).toBe(200);
+      expect(await raised.json()).toMatchObject({
+        stop: { preservedSessions: 0, unconfirmedSessions: 0, finishing: true },
+      });
+      if (mode === "expired") f.clock.advance(300_001);
+      if (mode === "cancel requested")
+        f.db
+          .prepare(
+            "UPDATE project_budget_stop_phase SET phase='cancel_requested', reason='hard_threshold' WHERE project_id=?",
+          )
+          .run(f.p.id);
+      const response = await f.resume();
+      expect(response.status).toBe(mode === "cancel requested" ? 200 : 409);
+      if (mode !== "cancel requested") {
+        expect(await response.json()).toMatchObject({
+          reason: "grace_finishing",
+          stop: { graceUntil: expect.any(String) },
+        });
+        expect(f.rows("project_budget_resume_audit")).toEqual([]);
+      }
+    } finally {
+      await f.engine.close();
+    }
+  },
+);
+
+it("resumes in the next cycle and does not stop again at the periodic recheck", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  const f = resumeFixture();
+  try {
+    f.clock.advance(86_400_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.rows("project_budget_stop")).toHaveLength(1);
+    expect((await f.resume()).status).toBe(200);
+    f.clock.advance(5_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.rows("project_budget_stop")).toEqual([]);
+    turn(f.engine, f.p.id, { costUsd: 9.8 });
+    const next = view(f.engine, f.p.id).stop;
+    if (!next) throw new Error("Second stop missing.");
+    expect(next.causeSeq).not.toBe(f.body.causeSeq);
+    await f.raise();
+    expect(
+      (await f.resume({ causeSeq: next.causeSeq, requestedAt: next.requestedAt })).status,
+    ).toBe(200);
+    expect(f.rows("project_budget_resume_audit")).toHaveLength(2);
+  } finally {
+    await f.engine.close();
+    vi.useRealTimers();
+  }
+});
+
+it("logs only a fixed diagnostic for unexpected resume storage failure", async () => {
+  const f = resumeFixture();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await f.raise();
+    expect((await f.resume({ causeSeq: f.body.causeSeq + 1 })).status).toBe(409);
+    expect(warn).not.toHaveBeenCalled();
+    f.db.exec(
+      "CREATE TRIGGER fail_resume_audit BEFORE INSERT ON project_budget_resume_audit BEGIN SELECT RAISE(ABORT, 'untrusted synthetic error'); END",
+    );
+    const response = await f.resume();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ reason: "storage_unconfirmed" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("The engine could not resume a project budget.");
+    expect(f.rows("project_budget_stop")).toHaveLength(1);
+    expect(f.rows("project_budget_resume_audit")).toEqual([]);
+  } finally {
+    warn.mockRestore();
+    await f.engine.close();
+  }
+});
