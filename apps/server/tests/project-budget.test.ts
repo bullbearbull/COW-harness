@@ -287,6 +287,8 @@ it("limits the no-store read to the owner and isolates projects", async () => {
     });
     expect(await (await get(s.projectId, "owner-budget")).json()).toEqual({
       status: "unconfigured",
+      heldSessions: [],
+      heldSessionsTruncated: false,
       config: null,
       usage: null,
       stop: null,

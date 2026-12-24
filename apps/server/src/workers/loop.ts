@@ -257,6 +257,21 @@ export class BuiltinWorkers implements WorkerGateway {
     this.#deps = deps;
   }
 
+  async settleBudgetRead(id: string, signal: AbortSignal): Promise<void> {
+    const session = this.#runs.get(id);
+    if (!session) return;
+    if (session.row.writes || !session.projectHold)
+      throw new WorkerBudgetHeld("budget_stop_requested");
+    await abortable(Promise.all([session.running, session.toolTail, session.finishing]), signal);
+    if (session.running || session.finishing || session.inWorkspaceCall)
+      throw new WorkerBudgetHeld("budget_stop_requested");
+  }
+
+  forgetBudgetRead(id: string): void {
+    this.#runs.delete(id);
+    this.#waitingPrompts.delete(id);
+  }
+
   hasProjectBudgetFinishing(projectId: string): boolean {
     return [...this.#runs.values()].some(
       (session) =>

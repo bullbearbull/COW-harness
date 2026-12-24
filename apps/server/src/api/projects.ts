@@ -8,6 +8,7 @@ import { ProjectBudget, StoredProjectBudget } from "../settings.js";
 import { ToolFailure } from "../tools/errors.js";
 import { budgetThreshold, projectBudgetView } from "../workers/project-budget.js";
 import {
+  BudgetHeldCancel,
   BudgetResume,
   resumeBudgetView,
   resumeProjectBudget,
@@ -43,6 +44,21 @@ export function registerProjectRoutes(app: Hono<ApiEnv>, engine: Engine): void {
     if (!result.ok) return c.json(result.view, 409);
     engine.resumeBudgetDispatches(id);
     return c.json(result.view);
+  });
+  app.post("/api/projects/:projectId/budget/held/:sessionId/cancel", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const id = c.req.param("projectId"),
+      owner = c.get("personId");
+    if (engine.board.getProject(id)?.ownerId !== owner)
+      throw new ToolFailure("forbidden", "Only the project's owner can cancel its held session.");
+    const input = parse(BudgetHeldCancel, await readJson(c.req.raw, { maxBytes: 4096 }));
+    const result = await engine.cancelBudgetHeldRead({
+      id,
+      sessionId: c.req.param("sessionId"),
+      owner,
+      input,
+    });
+    return c.json(result.view, result.ok ? 200 : 409);
   });
   app.put("/api/projects/:projectId/budget", async (c) => {
     c.header("Cache-Control", "no-store");

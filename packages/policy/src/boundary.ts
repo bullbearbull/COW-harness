@@ -65,7 +65,8 @@ export const SCHEDULE_PATTERNS: readonly RegExp[] = [
 
 const MENTION = /@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g;
 // An email address: its local part and domain. The `@` inside is not a mention.
-const EMAIL = /[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+// Consume plain words once rather than retrying each suffix as an email.
+const EMAIL = /[A-Za-z0-9_.+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?/g;
 const CODE_FENCE_LINE = /^\s*```/;
 const INLINE_CODE = /`[^`]*`/g;
 const ASCII_NAME = /^[A-Za-z0-9 .-]+$/;
@@ -174,6 +175,7 @@ function findMentions(text: string): Range[] {
   // The `@` of an email address is not a mention.
   const inEmail = new Set<number>();
   for (const match of text.matchAll(EMAIL)) {
+    if (match[1] === undefined) continue;
     const from = match.index ?? 0;
     for (let index = from; index < from + match[0].length; index += 1) inEmail.add(index);
   }
