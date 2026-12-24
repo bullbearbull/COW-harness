@@ -31,6 +31,11 @@ export interface FinalizationWorkspace extends WorkerWorkspace {
     sessionId: string,
     attestIndex?: boolean,
   ): Promise<{ branch: string | null; head: string; dirtyPaths: string[] } | null>;
+  budgetCancelCheck?(
+    sessionId: string,
+    generation: string,
+  ): Promise<{ head: string; dirty: boolean }>;
+  budgetCancelBundle?(sessionId: string, generation: string, head: string): Promise<Uint8Array>;
   /** An authenticated generation-aware check; status/404 alone is not proof. */
   preparationAbsent?(sessionId: string): Promise<boolean>;
   /** Read-only positive evidence; never retire work on a newly trusted Runner. */
@@ -96,6 +101,9 @@ export interface FinalizationGit {
     head: string;
     bundle: Uint8Array;
   }): Promise<Quarantine>;
+  inspectTemporary?(
+    input: Parameters<FinalizationGit["inspect"]>[0],
+  ): Promise<Pick<Quarantine, "commits" | "scan" | "close">>;
   retained(
     projectId: string,
     ref: string,

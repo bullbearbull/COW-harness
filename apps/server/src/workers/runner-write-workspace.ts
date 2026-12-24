@@ -404,6 +404,55 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
     };
   }
 
+  async #budgetOwned(sessionId: string, generation: string, attestIndex: boolean) {
+    const { session, issue } = this.#load(sessionId);
+    const status = await this.#status(issue.id, true, attestIndex);
+    if (
+      !session.writes ||
+      !session.branch ||
+      issue.branch !== session.branch ||
+      this.#attempts.get(sessionId)?.pending ||
+      !status ||
+      status.worktreeMissing ||
+      status.prepareComplete !== true ||
+      status.branch !== session.branch ||
+      status.sessionId !== sessionId ||
+      status.generation !== generation
+    )
+      throw unknown();
+    return { session, status, scope: this.#scope(status, issue.id, sessionId) };
+  }
+
+  async budgetCancelCheck(sessionId: string, generation: string) {
+    const first = await this.#budgetOwned(sessionId, generation, false);
+    if (!first.status.clean || first.status.changed.length)
+      return { head: first.status.head, dirty: true };
+    const result = await checked(() => this.deps.client.terminationStatus(first.scope));
+    if (result.state !== "gone") throw unknown();
+    const after = await this.#budgetOwned(sessionId, generation, true);
+    if (first.status.head !== after.status.head) throw unknown();
+    return {
+      head: after.status.head,
+      dirty: !after.status.clean || after.status.changed.length > 0,
+    };
+  }
+
+  async budgetCancelBundle(sessionId: string, generation: string, head: string) {
+    const { session, status, scope } = await this.#budgetOwned(sessionId, generation, true);
+    const base = session.publicationAnchor?.base;
+    if (!base || !session.branch || head !== status.head || !status.clean || status.changed.length)
+      throw unknown();
+    return checked(() =>
+      this.deps.client.exportBundle({
+        ...scope,
+        branch: session.branch ?? "",
+        base,
+        head,
+        selfContained: true,
+      }),
+    );
+  }
+
   async preparationAbsent(sessionId: string) {
     const { issue, session } = this.#load(sessionId);
     if (!session.writes || this.#attempts.get(sessionId)?.pending) return false;

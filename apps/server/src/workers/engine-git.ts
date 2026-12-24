@@ -225,12 +225,25 @@ export class EngineGit implements FinalizationGit {
   }
 
   async inspect(input: Parameters<FinalizationGit["inspect"]>[0]): Promise<Quarantine> {
+    return this.#inspect(input, false);
+  }
+
+  async inspectTemporary(input: Parameters<FinalizationGit["inspect"]>[0]) {
+    return this.#inspect(input, true);
+  }
+
+  async #inspect(
+    input: Parameters<FinalizationGit["inspect"]>[0],
+    temporary: boolean,
+  ): Promise<Quarantine> {
     const from = sha(input.from);
     const head = sha(input.head);
     const branch = branchRef(input.branch);
-    const root = this.#sessionPath(input.sessionId);
-    await this.purge(input.sessionId);
-    await mkdir(root, { recursive: true, mode: 0o700 });
+    const root = temporary ? await this.#temp() : this.#sessionPath(input.sessionId);
+    if (!temporary) {
+      await this.purge(input.sessionId);
+      await mkdir(root, { recursive: true, mode: 0o700 });
+    }
     const dir = path.join(root, "objects.git");
     try {
       const file = await this.#file(root, input.bundle);

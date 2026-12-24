@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { checkSecrets, OPEN_SESSION_STATES, redactSecrets } from "@cow-harness/policy";
 import { Activity } from "@cow-harness/protocol";
 import { z } from "zod";
@@ -20,7 +21,12 @@ import {
 } from "../repositories/tools.js";
 import { projectSettings } from "../settings.js";
 import { notFound, ToolFailure } from "../tools/errors.js";
-import { isBudgetHeld, isRuntimeBudgetHeld, WorkerBudgetHeld } from "./budget-hold.js";
+import {
+  budgetCancelSnapshot,
+  isBudgetHeld,
+  isRuntimeBudgetHeld,
+  WorkerBudgetHeld,
+} from "./budget-hold.js";
 import {
   CheckpointMissing,
   type FinalizationGit,
@@ -115,6 +121,132 @@ export class WorkerFinalizer {
 
   constructor(deps: FinalizerOptions) {
     this.#deps = deps;
+  }
+
+  /** Human cancel preflight only; never call for a view or periodic polling. */
+  async preflightBudgetCancel(
+    id: string,
+    expected: { causeSeq: number; requestedAt: string; state: "requested" | "preserved" },
+    settle: (id: string, signal: AbortSignal) => Promise<void>,
+    parent: AbortSignal,
+  ) {
+    const { board, log, workspace, git } = this.#deps;
+    const signal = this.#signal(parent) ?? parent;
+    const reject = (reason: string) => ({ ok: false as const, reason });
+    try {
+      signal.throwIfAborted();
+      const target = this.#target(id);
+      const base = target.row.publicationAnchor?.base;
+      const snapshot = () => ({
+        hold: budgetCancelSnapshot(log, target.project.id, id),
+        row: board.getSession(id),
+        issue: board.getIssue(target.issue.id),
+        project: board.getProject(target.project.id),
+        people: board.listActors("human"),
+        finish: board.getFinish(id),
+        proof: board.getExternal(`worker-runner-preparation:${id}`),
+      });
+      const before = snapshot();
+      const hold = before.hold;
+      if (
+        !hold ||
+        hold.stopped ||
+        board.workerBudgetBlock(target.project.id) ||
+        !isBudgetHeld(log, target.project.id, id, target.issue.id) ||
+        hold.generation !== 1 ||
+        hold.causeSeq !== expected.causeSeq ||
+        hold.requestedAt !== expected.requestedAt ||
+        hold.state !== expected.state ||
+        target.row.finalizedAt !== null ||
+        !OPEN_SESSION_STATES.some((s) => s === target.row.state)
+      )
+        return reject("hold_changed");
+      const finish = before.finish;
+      if (
+        finish?.proposal ||
+        finish?.plan ||
+        finish?.rejected ||
+        finish?.publicationRefusal ||
+        finish?.consumed.length ||
+        finish?.checkpointsPending
+      )
+        return reject("previous_publication");
+      const proof = before.proof?.result;
+      if (
+        !base ||
+        before.proof?.projectId !== target.project.id ||
+        !proof ||
+        proof.sessionId !== id ||
+        proof.issueId !== target.issue.id ||
+        !isGeneration(proof.generation) ||
+        !isPreparationOwner(proof.owner) ||
+        proof.owner !== workspace.preparationOwner?.()
+      )
+        return reject("preparation_missing");
+      const generation = proof.generation;
+      if (!workspace.budgetCancelCheck || !workspace.budgetCancelBundle || !git.inspectTemporary)
+        return reject("stop_unconfirmed");
+      const unchanged = () =>
+        !this.#inFlight.has(id) &&
+        !this.#recovering.has(id) &&
+        !board.workerBudgetBlock(target.project.id) &&
+        proof.owner === workspace.preparationOwner?.() &&
+        isDeepStrictEqual(before, snapshot());
+      const checked = async () => {
+        signal.throwIfAborted();
+        await settle(id, signal);
+        if (!unchanged()) throw new ToolFailure("conflict", "Held session changed.");
+        const result = await workspace.budgetCancelCheck?.(id, generation);
+        signal.throwIfAborted();
+        if (!result || !unchanged()) throw new ToolFailure("conflict", "Held session changed.");
+        return result;
+      };
+      const first = await checked();
+      if (first.dirty) return reject("uncommitted_files");
+      if (first.head === base) {
+        const second = await checked();
+        if (second.dirty || second.head !== base) return reject("workspace_changed");
+        return { ok: true as const, head: base, generation };
+      }
+      const bundle = await workspace.budgetCancelBundle(id, generation, first.head);
+      const second = await checked();
+      if (second.dirty || second.head !== first.head) return reject("workspace_changed");
+      const quarantine = await git.inspectTemporary({
+        projectId: target.project.id,
+        sessionId: id,
+        branch: target.branch,
+        from: base,
+        head: first.head,
+        bundle,
+      });
+      try {
+        signal.throwIfAborted();
+        let accepted = base;
+        for (const sha of await quarantine.commits()) {
+          signal.throwIfAborted();
+          const commit = await quarantine.scan(sha);
+          signal.throwIfAborted();
+          const problem = this.#check(target, commit);
+          if (problem)
+            return reject(problem.rule === "blob_limit" ? "verification_limit" : "rejected_tail");
+          if (commit.descendsFromBase) accepted = sha;
+        }
+        if (accepted !== first.head) return reject("rejected_tail");
+        const last = await checked();
+        if (last.dirty || last.head !== first.head) return reject("workspace_changed");
+      } finally {
+        await quarantine.close();
+      }
+      signal.throwIfAborted();
+      if (!unchanged()) return reject("hold_changed");
+      return { ok: true as const, head: first.head, generation };
+    } catch (error) {
+      return reject(
+        error instanceof ToolFailure && error.error.code === "limit"
+          ? "verification_limit"
+          : "stop_unconfirmed",
+      );
+    }
   }
 
   requestBudgetStop(projectId: string): void {
