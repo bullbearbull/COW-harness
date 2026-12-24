@@ -4451,6 +4451,117 @@ describe("read Worker send journal", () => {
     expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
   });
 
+  it("allows only originally missing calls from a real Worker journal under a consumed owner", async () => {
+    const calls = [...mockTools, { name: "read_file", input: { path: "src/c.ts" } }];
+    const model = scriptedModel([{ calls }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    f.workspace.run = (_name, input) => ({ value: input });
+    const start = ResumeStore.prototype.startToolReceipt;
+    vi.spyOn(ResumeStore.prototype, "startToolReceipt").mockImplementation(function (
+      this: ResumeStore,
+      key,
+      digest,
+    ) {
+      return key.slot !== 2 && start.call(this, key, digest);
+    });
+    await f.start();
+    await f.until("complete");
+    const db = f.engine.database.sqlite;
+    const [receipt] = toolReceiptRows(f);
+    if (!receipt) throw new Error("Missing Worker receipt.");
+    const origin = {
+      projectId: f.project.id,
+      sessionId: f.row.id,
+      generation: receipt.generation,
+      requestKey: receipt.requestKey,
+      attempt: receipt.attempt,
+    };
+    const store = new ResumeStore(db, exactCredentialMask(""));
+    const owner = {
+      projectId: f.project.id,
+      sessionId: f.row.id,
+      roleId: receipt.roleId,
+      bootId: "consumed-fixture",
+      generation: 3,
+      checkpoint: 1,
+    };
+    // The journal is real; install only the successor approval metadata in this fixture.
+    db.transaction(() => {
+      db.prepare(
+        "UPDATE read_worker_owner SET generation=3,boot_id=?,checkpoint=1,phase='running'",
+      ).run(owner.bootId);
+      db.prepare("INSERT INTO read_recovery_batch VALUES (?,?,?,?)").run(
+        f.project.id,
+        owner.bootId,
+        "fixture-notice",
+        f.clock.now(),
+      );
+      db.prepare(`INSERT INTO read_recovery_ticket(project_id,boot_id,role_id,session_id,generation,checkpoint,expires_at,choice,chosen_by,chosen_at)
+        VALUES (?,?,?,?,2,1,?,'continue',?,?)`).run(
+        f.project.id,
+        owner.bootId,
+        owner.roleId,
+        owner.sessionId,
+        f.clock.now() + 1000,
+        f.owner.id,
+        f.clock.now(),
+      );
+      store.saveConsumedBinding(
+        owner,
+        origin,
+        { generation: 2, personId: f.owner.id, chosenAt: f.clock.now() },
+        f.clock.iso(),
+      );
+    }).immediate();
+    const callAt = (slot: number) => {
+      const call = calls[slot];
+      if (!call) throw new Error("Missing Worker call.");
+      return { slot, toolName: call.name, input: call.input };
+    };
+    const startCall = (slot: number) =>
+      store.writeReentryReceipt(owner, origin, callAt(slot), { kind: "start" });
+    const originalModel = rows(f)[0]?.result_json;
+    expect(originalModel).toBeDefined();
+    db.exec("DROP TRIGGER resume_attempt_final");
+    db.prepare(
+      "UPDATE resume_model_attempt SET result_json=json_set(result_json,'$.content[2].input.path','src/changed.ts') WHERE request_key=? AND attempt=?",
+    ).run(origin.requestKey, origin.attempt);
+    expect(
+      store.writeReentryReceipt(
+        owner,
+        origin,
+        { slot: 2, toolName: "read_file", input: { path: "src/changed.ts" } },
+        { kind: "start" },
+      ),
+    ).toBe(false);
+    db.prepare(
+      "UPDATE resume_model_attempt SET result_json=? WHERE request_key=? AND attempt=?",
+    ).run(originalModel, origin.requestKey, origin.attempt);
+    expect(startCall(0)).toBe(false);
+    expect(startCall(1)).toBe(false);
+    expect(startCall(2)).toBe(true);
+    expect(startCall(2)).toBe(false);
+    const target = callAt(2);
+    const hold = store.readReentryEvidence(origin, false, true);
+    expect(hold).toMatchObject({ kind: "found", ambiguousTools: true });
+    expect(
+      store.writeReentryReceipt(owner, origin, target, {
+        kind: "finish",
+        record: { result: "saved" },
+      }),
+    ).toBe(true);
+    expect(store.readReentryEvidence(origin, false, true)).toMatchObject({
+      kind: "found",
+      ambiguousTools: false,
+      calls: [
+        { receiptState: "candidate" },
+        { receiptState: "candidate" },
+        { receiptState: "candidate" },
+      ],
+    });
+    expect(f.workspace.calls).toHaveLength(2);
+  });
+
   it("records exact started and confirmed tool receipts without replay", async () => {
     const model = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
     const f = fixture(model, reader);
