@@ -38,6 +38,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { checkpointAlias, MAX_CHECKPOINTS } from "../../runner/src/bundles.js";
+import { isGeneration } from "../../runner/src/generation.js";
 import { BoardData, DEFAULT_STATUSES, defaultTeamId, type LinkRow } from "./board/data.js";
 import type { DispatchOutcome } from "./board/dispatch-record.js";
 import { afterInboxBoundary, type InboxPageQuery } from "./board/inbox.js";
@@ -53,6 +54,7 @@ import { effectKey, projectRepo } from "./repositories/tools.js";
 import { ProjectBudget } from "./settings.js";
 import { ActorHandleConflict, ToolFailure } from "./tools/errors.js";
 import { maskValue } from "./tools/redact.js";
+import { isPreparationOwner } from "./workers/workspace.js";
 
 export class RepositoryChangeConflict extends ToolFailure {
   constructor(
@@ -1446,6 +1448,41 @@ export class Board extends BoardData {
     });
   }
 
+  /** Private append-only evidence, recorded inside the prepared event transaction. */
+  recordRunnerPreparation(
+    projectId: string,
+    sessionId: string,
+    issueId: string,
+    owner: string,
+    generation: string,
+  ): void {
+    const session = this.getSession(sessionId);
+    const issue = this.getIssue(issueId);
+    const key = `worker-runner-preparation:${sessionId}`;
+    if (
+      !session?.writes ||
+      session.issueId !== issueId ||
+      issue?.projectId !== projectId ||
+      !isPreparationOwner(owner) ||
+      !isGeneration(generation) ||
+      this.getExternal(key)
+    )
+      throw new ToolFailure(
+        "conflict",
+        "The Runner preparation evidence is invalid or already exists.",
+      );
+    this.#db
+      .insert(t.externalEffect)
+      .values({
+        key,
+        projectId,
+        inputHash: createHash("sha256").update(key).digest("hex"),
+        result: { sessionId, issueId, owner, generation },
+        createdAt: this.#clock.iso(),
+      })
+      .run();
+  }
+
   claimExternal(
     key: string,
     inputHash: string,
@@ -1457,6 +1494,8 @@ export class Board extends BoardData {
       expectedHead?: string;
     },
   ) {
+    if (key.startsWith("worker-runner-preparation:"))
+      throw new ToolFailure("conflict", "Preparation evidence is immutable.");
     return this.#log.transaction(() => {
       if (repository !== undefined) {
         const project = this.getProject(repository.projectId);
@@ -1538,6 +1577,8 @@ export class Board extends BoardData {
   }
 
   finishExternal(key: string, result: Record<string, unknown>) {
+    if (key.startsWith("worker-runner-preparation:"))
+      throw new ToolFailure("conflict", "Preparation evidence is immutable.");
     this.#db.update(t.externalEffect).set({ result }).where(eq(t.externalEffect.key, key)).run();
   }
 

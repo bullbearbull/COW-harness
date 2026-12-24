@@ -750,7 +750,10 @@ it("only offers checkpoint tools to an authorized write role with corresponding 
 it("uses trusted scope and does not apply the checkpoint during preparation or inspection", async () => {
   const f = adapterFixture();
   const alias = checkpointAlias(f.session.id, 0);
-  await expect(f.prepare([f.ref])).resolves.toEqual({ head: f.session.publicationAnchor.base });
+  await expect(f.prepare([f.ref])).resolves.toEqual({
+    head: f.session.publicationAnchor.base,
+    runnerGeneration: f.generation,
+  });
   expect(f.client.applyWorkspaceCheckpoint).not.toHaveBeenCalled();
   await expect(
     f.adapter.call(f.session.id, "inspect_checkpoint", { alias }),

@@ -308,6 +308,71 @@ it("durably records the configured Runner fingerprint before starting write prep
   ]);
 });
 
+it("commits one private preparation generation with the prepared event", async () => {
+  const f = fixture(scriptedModel([{ text: DONE }]).model);
+  const generation = "87654321-4321-4321-8765-876543218765";
+  const owner = "b".repeat(64);
+  Object.assign(f.workspace, { preparationOwner: () => owner });
+  const prepare = f.workspace.prepare.bind(f.workspace);
+  vi.spyOn(f.workspace, "prepare").mockImplementation(async (...args) => ({
+    ...(await prepare(...args)),
+    runnerGeneration: generation,
+  }));
+  await f.start();
+  await f.until("complete");
+  const key = `worker-runner-preparation:${f.row.id}`;
+  expect(f.engine.board.getExternal(key)?.result).toEqual({
+    sessionId: f.row.id,
+    issueId: f.issue.id,
+    owner,
+    generation,
+  });
+  expect(f.engine.board.getExternal(key)?.projectId).toBe(f.project.id);
+  expect(JSON.stringify(f.matching("session.prepared"))).not.toContain(generation);
+  expect(() => f.engine.board.claimExternal(key, "fake")).toThrow();
+  expect(() => f.engine.board.finishExternal(key, { generation: "fake" })).toThrow();
+  f.engine.board.releaseExternal(key);
+  expect(() =>
+    f.engine.board.recordRunnerPreparation(
+      f.project.id,
+      f.row.id,
+      f.issue.id,
+      owner,
+      "12345678-1234-4234-8234-123456789abc",
+    ),
+  ).toThrow();
+  expect(f.engine.board.getExternal(key)?.result?.generation).toBe(generation);
+});
+
+it.each(["missing", "prepare_error", "prepared_event_failed"])(
+  "does not retain a private generation when preparation lacks proof (%s)",
+  async (failure) => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model);
+    const generation = "87654321-4321-4321-8765-876543218765";
+    Object.assign(f.workspace, { preparationOwner: () => "b".repeat(64) });
+    if (failure !== "missing") {
+      const prepare = f.workspace.prepare.bind(f.workspace);
+      vi.spyOn(f.workspace, "prepare").mockImplementation(async (...args) => ({
+        ...(await prepare(...args)),
+        runnerGeneration: generation,
+      }));
+    }
+    if (failure === "prepare_error")
+      f.workspace.prepareError = new Error("test preparation failure");
+    if (failure === "prepared_event_failed") {
+      const append = f.engine.log.append.bind(f.engine.log);
+      vi.spyOn(f.engine.log, "append").mockImplementation((input) => {
+        if (input.type === "session.prepared") throw new Error("test append failure");
+        return append(input);
+      });
+    }
+    await f.start();
+    await f.until(failure === "missing" ? "complete" : "error");
+    expect(f.engine.board.getExternal(`worker-runner-preparation:${f.row.id}`)).toBeUndefined();
+    expect(f.matching("session.prepared")).toHaveLength(failure === "missing" ? 1 : 0);
+  },
+);
+
 it.each([undefined, "", "a".repeat(129), "bad owner", "bad\nowner"])(
   "does not start bound write preparation if owner evidence cannot be recorded (%#)",
   async (owner) => {
@@ -1021,6 +1086,12 @@ describe("BuiltinWorkers", () => {
     const { model } = scriptedModel([{ text: DONE }]);
     const f = fixture(model, { prepareCleanupMs: 15 });
     f.workspace.waitPreparation = prep.waiting;
+    Object.assign(f.workspace, { preparationOwner: () => "b".repeat(64) });
+    const prepare = f.workspace.prepare.bind(f.workspace);
+    vi.spyOn(f.workspace, "prepare").mockImplementation(async (...args) => ({
+      ...(await prepare(...args)),
+      runnerGeneration: "87654321-4321-4321-8765-876543218765",
+    }));
     await f.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(f.workspace.prepared).toHaveLength(1);
@@ -1048,6 +1119,7 @@ describe("BuiltinWorkers", () => {
     ]);
     expect(f.rowNow()?.finalizedAt).not.toBeNull();
     expect(model.doGenerateCalls).toHaveLength(0);
+    expect(f.engine.board.getExternal(`worker-runner-preparation:${f.row.id}`)).toBeUndefined();
   });
 
   it("records a confirmed late discard even when that discard finishes after the cleanup deadline", async () => {

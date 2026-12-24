@@ -672,7 +672,15 @@ export function createRunnerHandler({
           if (path === TERMINATION_STATUS) {
             if ((await workspaces.preparationState(scope)) !== "present")
               return { state: "unknown" };
-            return tracker.terminationResult(session, work, generation);
+            const result = await tracker.terminationResult(session, work, generation);
+            if (result.state !== "gone") return result;
+            if (
+              (await workspaces.preparationState(scope)) !== "present" ||
+              pendingUploads.has(issueId) ||
+              runningChildren.has(issueId)
+            )
+              return { state: "unknown" };
+            return result;
           }
           requireNotRemoving(issueId);
           if (
