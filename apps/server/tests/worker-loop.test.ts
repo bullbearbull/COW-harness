@@ -4451,6 +4451,47 @@ describe("read Worker send journal", () => {
     expect(store.restoreReentryCalls(key, expected)).toEqual({ kind: "held" });
   });
 
+  it("recovers SDK history with the exact next prompt using confirmed receipts", async () => {
+    const model = scriptedModel([{ calls: mockTools }, { text: DONE }]).model;
+    const f = fixture(model, reader);
+    f.workspace.run = (_name, input) => ({ value: input });
+    await f.start();
+    await f.until("complete");
+    const [key] = toolReceiptRows(f);
+    if (!key) throw new Error("Missing Worker receipt.");
+    const store = new ResumeStore(f.engine.database.sqlite, exactCredentialMask(""));
+    const evidence = store.readReentryEvidence(key, false, true);
+    if (evidence.kind !== "found") throw new Error("Missing evidence.");
+    const recover = await store.restoreReentryHistory(key, evidence);
+    expect(recover?.kind).toBe("restored");
+    if (recover?.kind !== "restored") throw new Error("Missing restored history.");
+    const next = model.doGenerateCalls[1]?.prompt;
+    expect(recover.nextPrompt).toEqual(JSON.parse(JSON.stringify(next)));
+    expect(recover.history[0]).toMatchObject({ role: "user", content: expect.any(String) });
+    expect(recover.history.some((m) => m.role === "system")).toBe(false);
+    const db = f.engine.database.sqlite;
+    const receipt = db
+      .prepare("SELECT result_json AS json FROM read_worker_receipt WHERE request_key=? AND slot=0")
+      .get(key.requestKey) as { json: string };
+    db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE request_key=? AND slot=0").run(
+      JSON.stringify({ value: { path: "src/tampered.ts" } }),
+      key.requestKey,
+    );
+    expect(await store.restoreReentryHistory(key, evidence)).toEqual({ kind: "held" });
+    db.prepare("UPDATE read_worker_receipt SET result_json=? WHERE request_key=? AND slot=0").run(
+      receipt.json,
+      key.requestKey,
+    );
+    expect(
+      await store.restoreReentryHistory(key, { ...evidence, requestFingerprint: "f".repeat(64) }),
+    ).toEqual({ kind: "held" });
+    db.exec("DROP TRIGGER resume_attempt_final");
+    db.prepare(
+      "UPDATE resume_model_attempt SET result_json=json_set(result_json,'$.content[0].unsupported',true) WHERE request_key=? AND attempt=?",
+    ).run(key.requestKey, key.attempt);
+    expect(await store.restoreReentryHistory(key, evidence)).toEqual({ kind: "held" });
+  });
+
   it("allows only originally missing calls from a real Worker journal under a consumed owner", async () => {
     const calls = [...mockTools, { name: "read_file", input: { path: "src/c.ts" } }];
     const model = scriptedModel([{ calls }, { text: DONE }]).model;

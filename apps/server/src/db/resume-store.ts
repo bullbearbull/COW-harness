@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { generateText, type ModelMessage, modelMessageSchema } from "ai";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { validateRepo } from "../../../../packages/repo-host/src/names.js";
@@ -924,6 +925,177 @@ export class ResumeStore {
           return { kind: "restored", calls } as const;
         })
         .deferred();
+    } catch {
+      return held;
+    }
+  }
+
+  /** Restore SDK messages without invoking an actual provider or executing tools. */
+  async restoreReentryHistory(
+    key: ResumeAttemptKey,
+    expected: Parameters<ResumeStore["restoreReentryCalls"]>[1],
+  ) {
+    const held = { kind: "held" } as const;
+    try {
+      const restored = this.restoreReentryCalls(key, expected);
+      const boundary = this.#reentryBoundary(key);
+      if (restored.kind !== "restored" || !boundary) return held;
+      const replay = this.verifyReplay(key, key.attempt, boundary);
+      if (replay.kind !== "verified") return held;
+      const prompt = ownData(replay.input, "prompt");
+      const history = z.array(modelMessageSchema).parse(prompt);
+      const [system, first, ...tail] = history;
+      if (
+        system?.role !== "system" ||
+        !isDeepStrictEqual(system, { role: "system", content: system.content }) ||
+        first?.role !== "user" ||
+        !Array.isArray(first.content) ||
+        first.content.length !== 1 ||
+        first.content[0]?.type !== "text" ||
+        !isDeepStrictEqual(first, {
+          role: "user",
+          content: [{ type: "text", text: first.content[0].text }],
+        }) ||
+        tail.some((m) => m.role === "system")
+      )
+        return held;
+      const workerHistory: ModelMessage[] = [
+        { role: "user", content: first.content[0].text },
+        ...tail,
+      ];
+      // Use a local adapter that only captures the normalized prompt. It has no network
+      // or tool execution capability; the sentinel aborts before any result handling.
+      const capture = async (messages: ModelMessage[]) => {
+        const sentinel = new Error("capture");
+        let result: unknown;
+        const refuse = async () => {
+          throw sentinel;
+        };
+        await generateText({
+          model: {
+            specificationVersion: "v4",
+            provider: boundary.provider,
+            modelId: boundary.model,
+            supportedUrls: {},
+            doStream: refuse,
+            doGenerate: async (options) => {
+              result = options.prompt;
+              throw sentinel;
+            },
+          },
+          messages,
+          allowSystemInMessages: true,
+          maxRetries: 0,
+        }).catch((error: unknown) => {
+          if (error !== sentinel) throw error;
+        });
+        return result;
+      };
+      const normalized = await capture([system, ...workerHistory]);
+      if (
+        this.verifyReplay(key, key.attempt, {
+          ...boundary,
+          input: { ...(replay.input as object), prompt: normalized },
+        }).kind !== "verified"
+      )
+        return held;
+      const recovered = this.sqlite
+        .prepare(`SELECT origin_attempt+1 AS attempt FROM read_recovery_send
+        WHERE project_id=? AND session_id=? AND origin_generation=? AND request_key=?
+        AND origin_attempt=? AND outcome='completed'`)
+        .pluck()
+        .get(...request(key), key.attempt) as number | undefined;
+      const model = this.readAttempt(key, recovered ?? key.attempt);
+      const content = ownData(model?.result, "content");
+      if (!Array.isArray(content)) return held;
+      const assistant = [];
+      for (const part of content) {
+        const { providerMetadata, slot: _slot, ...body } = part;
+        if (body.type === "text" && body.text === "" && providerMetadata === undefined) continue;
+        if (body.type !== "text" && body.type !== "reasoning" && body.type !== "tool-call")
+          return held;
+        assistant.push(
+          providerMetadata === undefined ? body : { ...body, providerOptions: providerMetadata },
+        );
+      }
+      const reply = modelMessageSchema.parse({ role: "assistant", content: assistant });
+      if (!isDeepStrictEqual(reply, { role: "assistant", content: assistant })) return held;
+      const calls = restored.calls;
+      const pending = calls.some((c) => c.receipt.kind === "missing");
+      const next = assistant.length ? [...history, reply] : [...history];
+      if (!pending && calls.length) {
+        next.push(
+          modelMessageSchema.parse({
+            role: "tool",
+            content: calls.map((c) => ({
+              type: "tool-result",
+              toolCallId: c.providerCallId,
+              toolName: c.toolName,
+              output:
+                c.receipt.kind === "candidate"
+                  ? {
+                      type: typeof c.receipt.result === "string" ? "text" : "json",
+                      value: c.receipt.result,
+                    }
+                  : undefined,
+            })),
+          }),
+        );
+      }
+      const workerNext = [...workerHistory, ...next.slice(history.length)];
+      const nextPrompt = pending ? null : await capture([system, ...workerNext]);
+      if (!pending && !isReadJournalPrompt(nextPrompt)) return held;
+      if (
+        !pending &&
+        serialize({ prompt: nextPrompt }, this.mask, "sdk-input", boundary.provider) !==
+          serialize({ prompt: next }, this.mask, "sdk-input", boundary.provider)
+      )
+        return held;
+      const successor = this.sqlite
+        .prepare(`SELECT generation,request_key AS requestKey,attempt FROM resume_model_boundary
+        WHERE project_id=? AND session_id=? AND role_id=? AND owner_generation=? AND checkpoint=? AND attempt=1`)
+        .get(
+          key.projectId,
+          key.sessionId,
+          boundary.roleId,
+          boundary.ownerGeneration,
+          boundary.checkpoint + 1,
+        ) as Pick<ResumeAttemptKey, "generation" | "requestKey" | "attempt"> | undefined;
+      if (successor) {
+        const after = { ...key, ...successor };
+        const verified = this.verifyReplay(after, after.attempt, boundary);
+        const saved = verified.kind === "verified" ? ownData(verified.input, "prompt") : undefined;
+        if (
+          !Array.isArray(saved) ||
+          !Array.isArray(nextPrompt) ||
+          saved.length < nextPrompt.length ||
+          serialize(
+            { prompt: saved.slice(0, nextPrompt.length) },
+            this.mask,
+            "sdk-input",
+            boundary.provider,
+          ) !== serialize({ prompt: nextPrompt }, this.mask, "sdk-input", boundary.provider) ||
+          saved.slice(nextPrompt.length).some((m) => m.role !== "user")
+        )
+          return held;
+      }
+      // No async SDK work inside SQLite transaction; verify evidence again before returning.
+      if (
+        !isDeepStrictEqual(this.restoreReentryCalls(key, expected), restored) ||
+        !isDeepStrictEqual(this.readAttempt(key, recovered ?? key.attempt), model) ||
+        this.verifyReplay(key, key.attempt, { ...boundary, input: replay.input }).kind !==
+          "verified"
+      )
+        return held;
+      return {
+        kind: "restored",
+        system: system.content,
+        history: workerHistory,
+        reply,
+        calls,
+        next: workerNext,
+        nextPrompt,
+      } as const;
     } catch {
       return held;
     }
