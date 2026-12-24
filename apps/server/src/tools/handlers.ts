@@ -64,6 +64,7 @@ import {
   updateLinkedIssue,
 } from "../repositories/tools.js";
 import { mergeMethods, projectSettings, roleSpec } from "../settings.js";
+import { isRuntimeBudgetHeld, WorkerBudgetHeld } from "../workers/budget-hold.js";
 import { assertWorkerCallNotRepeated, callFingerprint } from "../workers/repeated-failures.js";
 import {
   cancelUnstartedWorker,
@@ -1091,8 +1092,12 @@ export function createHandlers(deps: HandlerDeps): ToolHandlers {
 
     worker_cancel: async (input, call) => {
       let session = ownSession(input.sessionId, call);
+      if (isRuntimeBudgetHeld(log, call.projectId, session.id, session.issueId))
+        throw new WorkerBudgetHeld("budget_stop_requested");
       await deps.workerReady?.(session.issueId);
       session = ownSession(input.sessionId, call);
+      if (isRuntimeBudgetHeld(log, call.projectId, session.id, session.issueId))
+        throw new WorkerBudgetHeld("budget_stop_requested");
       if (isReadStopPending(log, call.projectId, session.id)) {
         if (await deps.cancelHeld?.(session)) return { sessionId: session.id, state: "canceled" };
         throw new ToolFailure(
