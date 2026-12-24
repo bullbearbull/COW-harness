@@ -79,6 +79,7 @@ import { WorkerFinalizer } from "./workers/finalize.js";
 import { BuiltinWorkers } from "./workers/loop.js";
 import { PreservedRefs } from "./workers/preserved-refs.js";
 import { attachProjectBudgetMonitoring } from "./workers/project-budget.js";
+import { cancelBudgetHeldRead, type HeldCancelRequest } from "./workers/project-budget-resume.js";
 import { recoverEphemeralReads } from "./workers/read-runtime-recovery.js";
 import { attachRepeatedFailureMonitoring } from "./workers/repeated-failures.js";
 import {
@@ -173,6 +174,9 @@ export class Engine {
     proof: object,
     signal: AbortSignal,
   ) => ReturnType<typeof consumeReadReentry>;
+  readonly cancelBudgetHeldRead: (
+    request: HeldCancelRequest,
+  ) => ReturnType<typeof cancelBudgetHeldRead>;
   readonly registerRecoveredReadStop: (stop: RecoveredReadStop) => void;
   readonly #resumeWorker: WorkerResume | undefined;
   readonly #repo: RepoHost;
@@ -423,6 +427,8 @@ export class Engine {
             : (builtin ?? unconnectedWorkers));
       this.#workers = workers;
       this.#builtin = options.workers === undefined ? builtin : undefined;
+      this.cancelBudgetHeldRead = (request) =>
+        cancelBudgetHeldRead(this, request, this.#dispatchBootId, recoveredReadStop, this.#builtin);
       // A fresh database has nothing for a startup scan to reconcile. Any
       // existing reservations must be classified before event-driven draining.
       this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;

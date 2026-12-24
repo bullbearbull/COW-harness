@@ -6082,3 +6082,424 @@ it.each(["in-flight stop", "queued retry", "before dispatch"] as const)(
     }
   },
 );
+
+it.each([
+  "requested",
+  "preserved",
+  "old finished",
+  "stale",
+  "no handler",
+  "failed stop",
+  "changed generation",
+  "approved",
+  "running",
+  "missing owner",
+  "smaller generation",
+  "null generation",
+  "timeout",
+  "new stop",
+] as const)(
+  "owner cancels a budget-held read across two restarts only with proven stop (%s)",
+  async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), "cow-held-owner-cancel-"));
+    const databasePath = join(dir, "ledger.sqlite");
+    const pending = gate();
+    const model = deferredModel(pending.waiting);
+    const f = fixture(model, { role: "explore", ephemeralReadRuntime: true, databasePath });
+    let reopened: Engine | undefined;
+    try {
+      await f.start();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      stopProjectBudget(f.engine, f.project.id);
+      const { sqlite } = f.engine.database;
+      sqlite
+        .prepare(
+          "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+        )
+        .run(f.project.id, f.clock.iso());
+      if (mode === "null generation")
+        sqlite.prepare("DELETE FROM read_worker_owner WHERE session_id=?").run(f.row.id);
+      if (mode === "smaller generation")
+        sqlite
+          .prepare("UPDATE read_worker_owner SET generation=2 WHERE session_id=?")
+          .run(f.row.id);
+      const confirm = requestRuntimeHold(f.engine.log, f.project.id, f.row.id, false);
+      if (mode === "preserved" || mode === "old finished") confirm?.();
+      if (mode === "old finished")
+        sqlite
+          .prepare("UPDATE read_worker_owner SET phase='finished' WHERE session_id=?")
+          .run(f.row.id);
+      sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.project.id);
+      await f.engine.close();
+      const stop = vi.fn(async () => {
+        if (mode === "failed stop") throw new Error("unconfirmed");
+        if (mode === "timeout") await new Promise<void>(() => {});
+        if (mode === "new stop" && reopened) stopProjectBudget(reopened, f.project.id);
+        if (mode === "changed generation")
+          reopened?.database.sqlite
+            .prepare("UPDATE read_worker_owner SET generation=generation+1 WHERE session_id=?")
+            .run(f.row.id);
+      });
+      const workspace = new FakeWorkspace();
+      const nextModel = scriptedModel([{ text: DONE }]).model;
+      const options = {
+        databasePath,
+        repo: unconnectedRepo,
+        recoverEphemeralReadRuntime: true,
+        ...(mode === "no handler" ? {} : { stopRecoveredRead: stop }),
+        readOnlyWorkers: { workspace: () => workspace, requireStart: () => {} },
+        clock: f.clock,
+        models: { quiet: { model: scriptedModel([]).model }, "test-model": { model: nextModel } },
+        defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      };
+      reopened = new Engine(options);
+      await reopened.close();
+      reopened = new Engine(options);
+      await reopened.recoverBoardDispatches();
+      const db = reopened.database.sqlite;
+      if (mode === "approved")
+        db.prepare(
+          "UPDATE read_worker_owner SET phase='approved',expires_at=NULL WHERE session_id=?",
+        ).run(f.row.id);
+      if (mode === "stale")
+        reopened.board.setSessionState(f.row.id, "stale", {
+          projectId: f.project.id,
+          threadId: f.issue.threadId,
+          actor: { kind: "system", id: reopened.system.id },
+          trust: "relay",
+        });
+      const hold = db.prepare("SELECT * FROM project_budget_session_hold").get() as {
+        state: string;
+        cause_seq: number;
+        requested_at: string;
+        generation: number;
+      };
+      expect(hold.generation).toBe(
+        mode === "null generation" ? null : mode === "smaller generation" ? 2 : 1,
+      );
+      expect(
+        db.prepare("SELECT generation FROM read_worker_owner WHERE session_id=?").get(f.row.id),
+      ).toEqual(
+        mode === "null generation"
+          ? undefined
+          : { generation: mode === "smaller generation" ? 4 : mode === "old finished" ? 1 : 3 },
+      );
+      if (mode === "running")
+        db.prepare(
+          "UPDATE read_worker_owner SET phase='running',expires_at=NULL WHERE session_id=?",
+        ).run(f.row.id);
+      if (mode === "missing owner") {
+        // Synthetic malformed fixture only; normal SQLite foreign keys forbid this change.
+        db.pragma("foreign_keys = OFF");
+        db.prepare("DELETE FROM read_worker_owner WHERE session_id=?").run(f.row.id);
+        db.pragma("foreign_keys = ON");
+      }
+      if (mode === "smaller generation")
+        db.prepare("UPDATE read_worker_owner SET generation=1 WHERE session_id=?").run(f.row.id);
+
+      const foreign = reopened.addPerson({ handle: "other", displayName: "Other" });
+      const app = createApi(reopened, {
+        tokens: [
+          { token: "owner", personId: f.owner.id },
+          { token: "other", personId: foreign.id },
+        ],
+      });
+      const path = `/api/projects/${f.project.id}/budget`;
+      const headers = { Authorization: "Bearer owner", "Content-Type": "application/json" };
+      const body = JSON.stringify({
+        causeSeq: hold.cause_seq,
+        requestedAt: hold.requested_at,
+        state: hold.state,
+      });
+      const cancel = (token = "owner", payload = body) =>
+        app.request(path + `/held/${f.row.id}/cancel`, {
+          method: "POST",
+          headers: { ...headers, Authorization: `Bearer ${token}` },
+          body: payload,
+        });
+      const listed = await (await app.request(path, { headers })).json();
+      expect(listed.heldSessions).toContainEqual(
+        expect.objectContaining({ sessionId: f.row.id, state: hold.state, writes: false }),
+      );
+      expect((await cancel("other")).status).toBe(403);
+      expect(
+        (
+          await cancel(
+            "owner",
+            JSON.stringify({ ...JSON.parse(body), causeSeq: hold.cause_seq + 1 }),
+          )
+        ).status,
+      ).toBe(409);
+      expect(stop).not.toHaveBeenCalled();
+      const before = reopened.board.getSession(f.row.id);
+      const shouldCancel = ["requested", "preserved", "stale", "old finished"].includes(mode);
+      if (shouldCancel) {
+        const statuses = (await Promise.all([cancel(), cancel()])).map((r) => r.status).sort();
+        expect(statuses).toEqual([200, 409]);
+      } else expect((await cancel()).status).toBe(409);
+      if (shouldCancel) {
+        expect(reopened.board.getSession(f.row.id)?.state).toBe("canceled");
+        if (mode === "old finished") expect(stop).not.toHaveBeenCalled();
+        expect(
+          db.prepare("SELECT phase FROM read_worker_owner WHERE session_id=?").get(f.row.id),
+        ).toEqual({ phase: "finished" });
+        const tool = await reopened.tools.run(
+          {
+            agent: { kind: "orchestrator", id: f.orchestrator.id },
+            layer: "orchestrator",
+            projectId: f.project.id,
+            threadId: f.issue.threadId,
+            triggerEventId:
+              reopened.log.list({ types: ["session.started"], sessionId: f.row.id })[0]?.line.id ??
+              reopened.ids.next("evt"),
+          },
+          "worker_cancel",
+          { sessionId: f.row.id, reason: "Fixture cancellation." },
+          "held_cancel_after_owner",
+        );
+        expect(tool).toMatchObject({
+          ok: false,
+          error: { code: "conflict", message: "budget_stop_requested" },
+        });
+      } else expect(reopened.board.getSession(f.row.id)).toEqual(before);
+      expect(db.prepare("SELECT * FROM project_budget_session_hold").get()).toEqual(hold);
+      expect(workspace.calls).toEqual([]);
+      expect(workspace.order).toEqual([]);
+      expect(
+        reopened.log.list({ sessionId: f.row.id, types: [WORKER_COMPLETED, WORKER_FAILED] }),
+      ).toEqual([]);
+      if (["timeout", "no handler", "failed stop"].includes(mode)) {
+        const retry = vi.fn(async () => {});
+        reopened.registerRecoveredReadStop(retry);
+        expect((await cancel()).status).toBe(200);
+        expect(retry).toHaveBeenCalledOnce();
+        expect(reopened.board.getSession(f.row.id)?.state).toBe("canceled");
+      }
+      if (shouldCancel) {
+        const meta = {
+          projectId: f.project.id,
+          threadId: f.issue.threadId,
+          actor: { kind: "human" as const, id: f.owner.id },
+          trust: "principal" as const,
+        };
+        await reopened.prepareIssueDelegate(f.issue, f.row.workerId, meta).run();
+        await vi.waitFor(() => expect(nextModel.doGenerateCalls).toHaveLength(1));
+        expect(reopened.board.listSessions(f.issue.id)).toHaveLength(2);
+        expect(reopened.board.getSession(f.row.id)?.state).toBe("canceled");
+      }
+    } finally {
+      pending.open();
+      await reopened?.close();
+      await f.engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(["preserved", "requested"] as const)(
+  "cancels a same-boot held read and starts a fresh Worker (%s)",
+  async (kind) => {
+    const pending = gate(),
+      workspace = new FakeWorkspace();
+    const answer = scriptedModel([{ text: DONE }, { text: DONE }]).model;
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        await pending.waiting;
+        return answer.doGenerate(options);
+      },
+    });
+    const stop = vi.fn(async () => {});
+    const engine = new Engine({
+      databasePath: ":memory:",
+      repo: unconnectedRepo,
+      clock: new ManualClock("2026-01-01T00:00:00Z"),
+      models: { quiet: { model: scriptedModel([]).model }, "test-model": { model } },
+      defaults: { coordinator: "quiet", orchestrator: "quiet" },
+      readOnlyWorkers: { workspace: () => workspace, requireStart: () => {} },
+      stopRecoveredRead: stop,
+    });
+    const owner = engine.addPerson({ handle: "owner", displayName: "Owner" });
+    const budget = {
+      unit: "usd",
+      allowance: 10,
+      mode: kind === "preserved" ? "soft" : "hard",
+      resetCron: "0 0 * * *",
+    } as const;
+    const project = engine.createProject({
+      key: "HELD",
+      name: "Held",
+      ownerId: owner.id,
+      settings: { budget, repo: "example/workspace" },
+    });
+    const worker = engine.addWorker(testRole("explore"));
+    const meta = {
+      projectId: project.id,
+      threadId: null,
+      actor: { kind: "human" as const, id: owner.id },
+      trust: "principal" as const,
+    };
+    const issue = engine.board.createIssue(
+      { projectId: project.id, threadId: null, title: "Held read", description: "Read." },
+      meta,
+    );
+    const app = createApi(engine, { tokens: [{ token: "owner", personId: owner.id }] });
+    const path = `/api/projects/${project.id}/budget`,
+      headers = { Authorization: "Bearer owner", "Content-Type": "application/json" };
+    const req = (method: string, suffix = "", body?: unknown) =>
+      app.request(path + suffix, {
+        method,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    try {
+      await engine.recoverBoardDispatches();
+      await engine.prepareIssueDelegate(issue, worker.id, meta).run();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+      const first = engine.board.listSessions(issue.id)[0];
+      if (!first) throw new Error("Missing fixture session");
+      engine.log.appendModelTurn({
+        ...meta,
+        actor: { kind: "coordinator", id: engine.system.id },
+        trust: "relay",
+        payload: { costUsd: kind === "preserved" ? 9.8 : 10 },
+      });
+      pending.open();
+      const db = engine.database.sqlite;
+      await vi.waitFor(() =>
+        expect(db.prepare("SELECT state FROM project_budget_session_hold").get()).toEqual({
+          state: kind,
+        }),
+      );
+      await vi.waitFor(() => expect(engine.hasProjectBudgetFinishing(project.id)).toBe(false));
+      const view = await (await req("GET")).json();
+      const held = view.heldSessions[0];
+      const cancelBody = {
+        causeSeq: held.causeSeq,
+        requestedAt: held.requestedAt,
+        state: held.state,
+      };
+      const suffix = `/held/${first.id}/cancel`;
+      expect((await req("POST", suffix, cancelBody)).status).toBe(409);
+      expect(stop).not.toHaveBeenCalled();
+      expect(
+        (await req("PUT", "", { config: { ...budget, allowance: 20 }, previous: view.config }))
+          .status,
+      ).toBe(200);
+      expect(
+        (
+          await req("POST", "/resume", {
+            causeSeq: view.stop.causeSeq,
+            requestedAt: view.stop.requestedAt,
+            confirmedUnknownCalls: view.usage.unknownCalls,
+            confirmedUnconfirmedSessions: kind === "requested" ? 1 : 0,
+          })
+        ).status,
+      ).toBe(200);
+      expect((await req("POST", suffix, cancelBody)).status).toBe(200);
+      expect(stop).toHaveBeenCalledTimes(kind === "requested" ? 1 : 0);
+      expect(engine.board.getSession(first.id)?.state).toBe("canceled");
+      expect(engine.board.countWorkerSlots(worker.id)).toBe(0);
+      expect(workspace.order).toEqual([]);
+      await engine.prepareIssueDelegate(issue, worker.id, meta).run();
+      await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(2));
+      expect(engine.board.listSessions(issue.id)).toHaveLength(2);
+      expect(engine.board.getSession(first.id)?.state).toBe("canceled");
+    } finally {
+      pending.open();
+      await engine.close();
+    }
+  },
+);
+
+it("lists held writes but rejects owner cancellation and cross-project sessions", async () => {
+  const pending = gate(),
+    f = fixture(deferredModel(pending.waiting), { role: "worker" });
+  try {
+    await f.start();
+    stopProjectBudget(f.engine, f.project.id);
+    const db = f.engine.database.sqlite;
+    db.prepare(
+      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+    ).run(f.project.id, f.clock.iso());
+    requestRuntimeHold(f.engine.log, f.project.id, f.row.id, true);
+    db.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.project.id);
+    const another = f.engine.createProject({ key: "SECOND", name: "Second", ownerId: f.owner.id });
+    const api = createApi(f.engine, { tokens: [{ token: "owner", personId: f.owner.id }] });
+    const path = `/api/projects/${f.project.id}/budget`,
+      headers = { Authorization: "Bearer owner", "Content-Type": "application/json" };
+    const view = await (await api.request(path, { headers })).json();
+    const held = view.heldSessions[0];
+    expect(held).toMatchObject({ sessionId: f.row.id, writes: true, state: "requested" });
+    const body = JSON.stringify({
+      causeSeq: held.causeSeq,
+      requestedAt: held.requestedAt,
+      state: held.state,
+    });
+    const cancel = (projectId: string) =>
+      api.request(`/api/projects/${projectId}/budget/held/${f.row.id}/cancel`, {
+        method: "POST",
+        headers,
+        body,
+      });
+    const before = f.engine.board.getSession(f.row.id);
+    expect(await (await cancel(f.project.id)).json()).toMatchObject({
+      reason: "write_cancel_unavailable",
+    });
+    expect((await cancel(another.id)).status).toBe(409);
+    expect(f.engine.board.getSession(f.row.id)).toEqual(before);
+    expect(f.workspace.order).toEqual([]);
+  } finally {
+    pending.open();
+    await f.engine.close();
+  }
+});
+
+it("bounds the held sessions list and excludes closed and foreign sessions", async () => {
+  const f = fixture(scriptedModel([]).model, { role: "explore" });
+  const { engine, project } = f,
+    db = engine.database.sqlite;
+  try {
+    stopProjectBudget(engine, project.id);
+    db.prepare(
+      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+    ).run(project.id, f.clock.iso());
+    // Simulate a large set of sessions with runtime-entry evidence but no owner proof.
+    const meta = {
+      projectId: project.id,
+      threadId: f.issue.threadId,
+      actor: { kind: "human" as const, id: f.owner.id },
+      trust: "principal" as const,
+    };
+    for (let n = 0; n < 102; n++) {
+      const row = engine.board.createSession(
+        {
+          issueId: f.issue.id,
+          workerId: f.row.workerId,
+          roleId: "explore",
+          model: "assigned-model",
+          effort: "high",
+          trigger: "delegate",
+          directiveCommentId: null,
+          writes: false,
+          branch: null,
+          state: "pending",
+        },
+        meta,
+      );
+      requestRuntimeHold(engine.log, project.id, row.id, false);
+      if (n === 0) engine.board.setSessionState(row.id, "canceled", meta);
+    }
+    const foreign = engine.createProject({ key: "FOREIGN", name: "Foreign", ownerId: f.owner.id });
+    const api = createApi(engine, { tokens: [{ token: "owner", personId: f.owner.id }] });
+    const read = (id: string) =>
+      api.request(`/api/projects/${id}/budget`, { headers: { Authorization: "Bearer owner" } });
+    const view = await (await read(project.id)).json();
+    expect(view.heldSessions).toHaveLength(100);
+    expect(view.heldSessionsTruncated).toBe(true);
+    expect((await (await read(foreign.id)).json()).heldSessions).toEqual([]);
+    db.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(project.id);
+    expect((await (await read(project.id)).json()).heldSessions).toEqual(view.heldSessions);
+  } finally {
+    await engine.close();
+  }
+});
