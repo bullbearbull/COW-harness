@@ -17,7 +17,10 @@ import {
   readWorkerSendJournal,
 } from "../src/models/send-journal.js";
 import { exactCredentialMask } from "../src/redaction.js";
+import { roleSpec } from "../src/settings.js";
 import { isBudgetHeld, requestRuntimeHold } from "../src/workers/budget-hold.js";
+import { workerSystem } from "../src/workers/context.js";
+import { BuiltinWorkers } from "../src/workers/loop.js";
 import { preflightReadReentry } from "../src/workers/read-reentry-preflight.js";
 import { recoverEphemeralReads } from "../src/workers/read-runtime-recovery.js";
 import { RunnerReadOnlyWorkspace, runnerReadCheckout } from "../src/workers/runner-workspace.js";
@@ -780,6 +783,7 @@ function replaySeed(
     startedAgoMs?: number;
     checkout?: { repository: string; head: string };
     firstCheckpoint?: boolean;
+    fullHistory?: boolean;
   },
 ) {
   const j = journal(f);
@@ -805,8 +809,22 @@ function replaySeed(
   const settingsFingerprint = readJournalSettingsFingerprint(hash, {
     "user-agent": `ai/${version}`,
   });
+  const actor = f.engine.board.getActor(j.session.row.workerId);
+  const spec = actor && roleSpec(actor);
+  if (!spec) throw new Error("Missing fixture role.");
   const input = {
     ...j.input,
+    ...(options?.fullHistory
+      ? {
+          prompt: [
+            {
+              role: "system",
+              content: workerSystem(spec),
+            },
+            { role: "user", content: [{ type: "text", text: "Fixture read." }] },
+          ],
+        }
+      : {}),
     provider: model.provider,
     model: model.modelId,
     ...(options?.tool === undefined
@@ -1609,6 +1627,7 @@ async function reentryFixture(
     firstCheckpoint?: boolean;
     priorRecovery?: boolean;
     twoMissing?: boolean;
+    fullHistory?: boolean;
   },
 ) {
   const databasePath = join(dir, "board.sqlite");
@@ -1621,6 +1640,7 @@ async function reentryFixture(
     {
       ...(options?.receipt === "write" ? { tool: "write_file" } : {}),
       ...(options?.firstCheckpoint ? { firstCheckpoint: true } : {}),
+      ...(options?.fullHistory ? { fullHistory: true } : {}),
       limits: { steps: options?.steps ?? 4, millis: options?.millis ?? 30_000 },
       ...(options?.startedAgoMs === undefined ? {} : { startedAgoMs: options.startedAgoMs }),
       ...(options?.noCheckout
@@ -1683,7 +1703,10 @@ async function reentryFixture(
           ...(options.toolTiming
             ? {
                 step: 0,
-                toolCallIds: [options.toolTiming === "wrong_call" ? "other-call" : "provider-call"],
+                toolCallIds: [
+                  options.toolTiming === "wrong_call" ? "other-call" : "provider-call",
+                  ...(options.twoMissing ? ["provider-second"] : []),
+                ],
               }
             : {}),
         },
@@ -2219,6 +2242,189 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     expect(proof.state).toBe("ready");
     return { proof, controller, request, verifySavedReadCheckout };
   }
+
+  it.each([
+    "all",
+    "partial",
+    "moved",
+    "lost-before",
+    "lost-during",
+    "crash",
+    "budget",
+    "cancel",
+    "expired",
+  ] as const)("registers a consumed read generation and fences replay (%s)", async (mode) => {
+    const x = await reentryFixture(makeDir(), undefined, {
+      receipt: mode === "partial" ? "confirmed" : "missing",
+      firstCheckpoint: true,
+      fullHistory: true,
+      twoMissing: true,
+      ...(mode === "partial" ? { toolTiming: "linked" as const } : {}),
+    });
+    const { proof, controller } = await readyToConsume(x);
+    if (proof.state !== "ready") throw new Error("Missing approved proof.");
+    const consumed = x.e.consumeReadReentry(proof, controller.signal);
+    if (consumed.state !== "consumed") throw new Error("Missing consumed owner.");
+    const identity = x.db
+      .prepare(
+        "SELECT boot_id AS bootId,role_id AS roleId,generation,checkpoint FROM read_worker_owner",
+      )
+      .get() as { bootId: string; roleId: string; generation: number; checkpoint: number };
+    const owner = consumed.owner;
+    const binding = { ...identity, projectId: owner.projectId, sessionId: owner.sessionId };
+    const row = x.e.board.getSession(owner.sessionId);
+    if (!row || row.model === null) throw new Error("Missing consumed session.");
+    const request = {
+      sessionId: row.id,
+      issueId: row.issueId,
+      workerId: row.workerId,
+      role: row.roleId,
+      model: row.model,
+      effort: row.effort,
+      directive: "",
+      branch: null,
+      baseRef: proof.checkout.head,
+    };
+    const blocking = ["lost-during", "crash", "budget", "cancel"].includes(mode);
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const calls = vi.fn(async (call: { tool: string; input: unknown }) => {
+      if (call.tool === "read_file" && blocking) {
+        entered();
+        await wait;
+      }
+      return {
+        result: { text: "file" },
+        detachedHead: mode === "moved" ? "b".repeat(64) : proof.checkout.head,
+      };
+    });
+    const workspace = new RunnerReadOnlyWorkspace({
+      client: { call: calls as never },
+      probe: async () => ({ status: "ready", readOnlyWorkspaces: true }),
+      readHead: async () => {
+        throw new Error("Unexpected branch lookup");
+      },
+    });
+    const workers = new BuiltinWorkers({
+      board: x.e.board,
+      log: x.e.log,
+      ids: x.e.ids,
+      clock: x.f.clock,
+      connector: x.e.connector,
+      workspace,
+    });
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    const origin = { ...x.j.key, attempt: 1 };
+    const evidence = store.readReentryEvidence(origin, false, true);
+    if (evidence.kind !== "found") throw new Error("No evidence.");
+    if (mode === "lost-before")
+      x.db.prepare("UPDATE read_worker_owner SET generation=generation+1").run();
+    if (mode === "expired") x.f.clock.advance(proof.limits.millis);
+    const running = workers.resumeConsumedRead(request, {
+      owner,
+      binding,
+      store,
+      origin,
+      expected: evidence,
+      limits: proof.limits,
+    });
+    let canceled: Promise<void> | undefined;
+    if (blocking) {
+      await inside;
+      if (mode === "lost-during")
+        x.db.prepare("UPDATE read_worker_owner SET generation=generation+1").run();
+      if (mode === "crash") await x.e.close();
+      if (mode === "budget") workers.requestBudgetStop(owner.projectId, true);
+      if (mode === "cancel") canceled = workers.cancel(row.id, "fixture cancel");
+      release();
+    }
+    const ready = mode === "all" || mode === "partial";
+    expect(await running).toEqual({ state: ready ? "ready" : "held" });
+    await canceled;
+    const readCalls = calls.mock.calls.filter(([call]) => call.tool === "read_file");
+    if (mode !== "crash") {
+      const owned = x.e.log.list({
+        projectId: owner.projectId,
+        types: ["session.read_runtime_owned"],
+      });
+      expect(owned.filter(({ line }) => line.payload.sessionId === row.id)).toHaveLength(
+        mode === "lost-before" ? 1 : 2,
+      );
+    }
+
+    expect(readCalls).toHaveLength(mode === "all" ? 2 : mode === "partial" || blocking ? 1 : 0);
+    if (mode === "partial") expect(readCalls[0]?.[0].input).toEqual({ path: "second.txt" });
+    expect(x.f.model.doGenerateCalls).toHaveLength(0);
+    if (mode === "crash") {
+      const restarted = await x.restart();
+      const db = restarted.database.sqlite;
+      expect(db.prepare("SELECT outcome FROM read_worker_receipt WHERE slot=0").pluck().get()).toBe(
+        "started",
+      );
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-settlement-v1:%'",
+          )
+          .get(),
+      ).toBeUndefined();
+      expect(db.prepare("SELECT generation FROM read_worker_owner").pluck().get()).toBeGreaterThan(
+        binding.generation,
+      );
+      return;
+    }
+    if (mode === "moved") {
+      expect(x.e.board.getSession(row.id)?.state).toBe("error");
+      expect(
+        x.db
+          .prepare(
+            "SELECT 1 FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+          )
+          .get(),
+      ).toBeDefined();
+      expect(x.db.prepare("SELECT choice FROM read_recovery_ticket").pluck().get()).toBe(
+        "continue",
+      );
+    }
+    if (ready) {
+      expect(store.readReentryTiming(binding, origin)).toMatchObject({
+        settledAt: x.f.clock.now(),
+      });
+      expect(x.e.board.getSession(row.id)?.state).not.toBe("complete");
+      expect(
+        await workers.resumeConsumedRead(request, {
+          owner,
+          binding,
+          store,
+          origin,
+          expected: evidence,
+          limits: proof.limits,
+        }),
+      ).toEqual({ state: "held" });
+      expect(calls.mock.calls.filter(([call]) => call.tool === "read_file")).toHaveLength(
+        readCalls.length,
+      );
+      await expect(workers.prompt(row.id, "must not run")).rejects.toThrow();
+      await workers.cancel(row.id, "fixture complete");
+    } else {
+      expect(
+        x.db
+          .prepare(
+            "SELECT 1 FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-settlement-v1:%'",
+          )
+          .get(),
+      ).toBeUndefined();
+    }
+    if (mode === "budget")
+      expect(isBudgetHeld(x.e.log, owner.projectId, row.id, row.issueId)).toBe(true);
+    if (mode === "cancel") expect(x.e.board.getSession(row.id)?.state).toBe("canceled");
+  });
 
   it("binds consumed approval to its exact prior call and settles only a missing receipt", async () => {
     const x = await reentryFixture(makeDir(), undefined, {

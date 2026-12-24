@@ -1,3 +1,6 @@
+import type { Board } from "../board.js";
+import type { ReadOwner } from "../db/read-ownership.js";
+import type { ReadCheckoutProof } from "../db/resume-store.js";
 import { ToolFailure } from "../tools/errors.js";
 import type { WorkerToolName } from "./tools.js";
 
@@ -17,6 +20,12 @@ export function isPreparationOwner(value: unknown): value is string {
 }
 
 export interface WorkerWorkspace {
+  borrowSavedReadCheckout?(
+    board: Board,
+    owner: ReadOwner & { projectId: string; sessionId: string; checkout: ReadCheckoutProof },
+    signal: AbortSignal,
+  ): Promise<{ head: string }>;
+
   /** Durable equality evidence for the configured write Runner, if supported. */
   preparationOwner?: () => string | undefined;
   /** Stop preparation when the engine aborts this signal. */

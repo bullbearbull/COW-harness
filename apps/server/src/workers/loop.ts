@@ -26,7 +26,12 @@ import {
 import type { Board, IssueRow, SessionRow } from "../board.js";
 import type { Clock } from "../clock.js";
 import { type ReadOwner, type ReadOwnership, ReadOwnershipLost } from "../db/read-ownership.js";
-import type { ReadCheckoutProof } from "../db/resume-store.js";
+import type {
+  ReadCheckoutProof,
+  ReentryLimits,
+  ResumeAttemptKey,
+  ResumeStore,
+} from "../db/resume-store.js";
 import type { EventLog } from "../events/log.js";
 import type { IdGenerator } from "../ids.js";
 import type { ModelConnector } from "../models/connector.js";
@@ -111,7 +116,8 @@ interface WorkerDeps {
   log: EventLog;
   ids: IdGenerator;
   clock: Clock;
-  connector: Pick<ModelConnector, "run"> & Partial<Pick<ModelConnector, "redactOutputText">>;
+  connector: Pick<ModelConnector, "run"> &
+    Partial<Pick<ModelConnector, "redactOutputText" | "readReplayEnabled">>;
   workspace: WorkerWorkspace;
   readOwnership?: ReadOwnership;
   legacyWriteWorkspaceAbsent?: (sessionId: string) => Promise<boolean>;
@@ -180,8 +186,21 @@ interface QueuedPrompt {
   deferredActivity?: string;
 }
 
+type WorkerRunRequest = Omit<WorkerStart, "effort"> & { effort: WorkerStart["effort"] | null };
+
+interface ConsumedRead {
+  owner: ReadOwner & { projectId: string; sessionId: string; checkout: ReadCheckoutProof };
+  binding: Parameters<ResumeStore["readReentryTiming"]>[0];
+  store: ResumeStore;
+  origin: ResumeAttemptKey;
+  expected: Parameters<ResumeStore["restoreReentryHistory"]>[1];
+  limits: ReentryLimits;
+}
+
 interface Runtime {
-  request: WorkerStart;
+  reentry?: ConsumedRead;
+  reentryReady?: true;
+  request: WorkerRunRequest;
   row: SessionRow;
   issue: IssueRow;
   projectId: string;
@@ -350,6 +369,59 @@ export class BuiltinWorkers implements WorkerGateway {
   }
 
   async start(request: WorkerStart): Promise<void> {
+    this.#register(request);
+  }
+
+  /** Internal staged replay only; no next provider attempt or public gateway entry. */
+  async resumeConsumedRead(
+    request: WorkerRunRequest,
+    reentry: ConsumedRead,
+  ): Promise<{ state: "ready" } | { state: "held" }> {
+    try {
+      const owner = reentry.owner;
+      owner.assert();
+      const timing = reentry.store.readReentryTiming(reentry.binding, reentry.origin);
+      const row = this.#deps.board.getSession(request.sessionId);
+      if (
+        this.#deps.connector.readReplayEnabled !== true ||
+        !timing ||
+        timing.settledAt !== undefined ||
+        row?.writes !== false ||
+        owner.sessionId !== request.sessionId ||
+        owner.projectId !== reentry.binding.projectId ||
+        owner.sessionId !== reentry.binding.sessionId ||
+        reentry.binding.roleId !== row.roleId ||
+        this.#deps.workspace.borrowSavedReadCheckout === undefined ||
+        this.#waitingPrompts.has(row.id) ||
+        this.#runs.has(row.id) ||
+        !Number.isSafeInteger(reentry.limits.millis) ||
+        reentry.limits.millis <= 0 ||
+        !Number.isSafeInteger(reentry.limits.steps) ||
+        reentry.limits.steps <= 0
+      )
+        return { state: "held" };
+      const runtime = this.#register(request, { reentry, startedAt: timing.consumedAt });
+      if (!runtime) return { state: "held" };
+      await runtime.running;
+      owner.assert();
+      return runtime.reentryReady === true &&
+        this.#runs.get(row.id) === runtime &&
+        !runtime.closing &&
+        !runtime.projectHold &&
+        runtime.canceled === undefined &&
+        runtime.deadline !== undefined &&
+        this.#deps.clock.now() < runtime.deadline.at
+        ? { state: "ready" }
+        : { state: "held" };
+    } catch {
+      return { state: "held" };
+    }
+  }
+
+  #register(
+    request: WorkerRunRequest,
+    saved?: { reentry: ConsumedRead; startedAt: number },
+  ): Runtime | undefined {
     if (this.#shutdown.signal.aborted) throw new WorkerStartRejected();
     const { board } = this.#deps;
     const row = board.getSession(request.sessionId);
@@ -365,7 +437,8 @@ export class BuiltinWorkers implements WorkerGateway {
       projectId: issue.projectId,
       callerId,
       writes: row.writes,
-      startedAt: this.#deps.clock.now(),
+      startedAt: saved?.startedAt ?? this.#deps.clock.now(),
+      ...(saved ? { reentry: saved.reentry } : {}),
       history: [],
       // The dispatch directive is initial context, not a separately admitted steering prompt.
       prompts: this.#waitingPrompts.get(row.id) ?? [],
@@ -380,7 +453,7 @@ export class BuiltinWorkers implements WorkerGateway {
       preparationStarted: false,
       canceled: undefined,
       closing: false,
-      acceptingPrompts: true,
+      acceptingPrompts: saved === undefined,
       repairing: false,
     };
     if (!row.writes) {
@@ -388,7 +461,10 @@ export class BuiltinWorkers implements WorkerGateway {
       // wrapper (for example the read-only runner binding) delegates to it.
       try {
         this.#deps.log.savepoint(() => {
-          if (this.#deps.readOwnership !== undefined) {
+          if (saved) {
+            if (saved.reentry.owner.projectId !== issue.projectId) throw new WorkerStartRejected();
+            session.owner = saved.reentry.owner;
+          } else if (this.#deps.readOwnership !== undefined) {
             const owner = this.#deps.readOwnership.claim({
               projectId: issue.projectId,
               roleId: row.roleId,
@@ -407,6 +483,7 @@ export class BuiltinWorkers implements WorkerGateway {
     this.#waitingPrompts.delete(row.id);
     this.#runs.set(row.id, session);
     this.#startTurn(session, true);
+    return session;
   }
 
   async prompt(
@@ -622,7 +699,7 @@ export class BuiltinWorkers implements WorkerGateway {
           phase: "before_prepare",
           unpushedRefs: request.unpushedRefs ?? [],
         });
-        if (!request.initialPromptRecorded) {
+        if (!session.reentry && !request.initialPromptRecorded) {
           this.#emit(session, {
             type: "prompt",
             body: mask(request.directive, Number.MAX_SAFE_INTEGER),
@@ -657,6 +734,23 @@ export class BuiltinWorkers implements WorkerGateway {
       const project = board.getProject(projectId);
       if (project === undefined) throw notFound("The project");
       const settings = projectSettings(project);
+      if (session.reentry) {
+        const { store, origin, expected, limits } = session.reentry;
+        const proof = store.readReentryEvidence(origin, false, true);
+        if (
+          proof.kind !== "found" ||
+          !proof.checkout ||
+          proof.toolMillis === undefined ||
+          proof.requestFingerprint !== expected.requestFingerprint ||
+          proof.checkpoint !== expected.checkpoint ||
+          limits.steps > Math.min(proof.limits.steps, spec.limits.maxSteps) ||
+          limits.millis >
+            Math.min(proof.limits.millis - proof.toolMillis, spec.limits.maxRunMinutes * MINUTE) ||
+          proof.checkout.head !== session.reentry.owner.checkout.head ||
+          proof.checkout.repository !== settings.repo
+        )
+          throw new ToolFailure("conflict", "Consumed read evidence changed.");
+      }
       const deadline = this.#deadline(session, spec);
       const checkTime = () => {
         if (session.projectHold) throw session.projectHold;
@@ -706,6 +800,10 @@ export class BuiltinWorkers implements WorkerGateway {
           this.#event(session, "session.prepared", {});
         });
         checkTime();
+        if (session.reentry) {
+          await this.#replayReadTools(session, spec, settings, available, checkTime);
+          return;
+        }
         const checkpoints = board.listVerifiedRunnerCheckpoints(row.id);
         available = workerToolNames(spec, checkpoints.length > 0);
         session.history = [
@@ -823,7 +921,9 @@ export class BuiltinWorkers implements WorkerGateway {
 
   #deadline(session: Runtime, spec: RoleSpec): Deadline {
     if (session.deadline !== undefined) return session.deadline;
-    const at = session.startedAt + spec.limits.maxRunMinutes * MINUTE;
+    const at =
+      session.startedAt +
+      Math.min(session.reentry?.limits.millis ?? Infinity, spec.limits.maxRunMinutes * MINUTE);
     const failure = new ToolFailure(
       "timeout",
       `The run exceeded ${spec.limits.maxRunMinutes} minutes.`,
@@ -862,6 +962,11 @@ export class BuiltinWorkers implements WorkerGateway {
     try {
       preparing = this.#deps.board.withWorkspacePreparation(session.issue.id, () => {
         session.owner?.assert();
+        if (session.reentry) {
+          const borrow = this.#deps.workspace.borrowSavedReadCheckout;
+          if (!borrow) throw new ToolFailure("conflict", "Saved read checkout cannot be borrowed.");
+          return borrow.call(this.#deps.workspace, this.#deps.board, session.reentry.owner, signal);
+        }
         return this.#deps.workspace.prepare(input, signal);
       });
     } catch (error) {
@@ -877,6 +982,12 @@ export class BuiltinWorkers implements WorkerGateway {
       signal.throwIfAborted();
       if (!session.writes)
         session.readCheckout = runnerReadCheckout(prepared, input.sessionId, input.issueId);
+      if (
+        session.reentry &&
+        (session.readCheckout?.head !== session.reentry.owner.checkout.head ||
+          session.readCheckout.repository !== session.reentry.owner.checkout.repository)
+      )
+        throw new ToolFailure("conflict", "Saved read checkout changed.");
       return prepared.runnerGeneration;
     } catch (error) {
       session.abandonedPreparation = { settled: () => settled, done };
@@ -1021,6 +1132,64 @@ export class BuiltinWorkers implements WorkerGateway {
       throw error;
     });
     await session.lateFinalization;
+  }
+
+  async #replayReadTools(
+    session: Runtime,
+    spec: RoleSpec,
+    settings: ProjectSettings,
+    available: ReadonlySet<WorkerToolName>,
+    checkTime: () => void,
+  ): Promise<void> {
+    const resume = session.reentry;
+    if (!resume) throw new Error("Missing consumed read.");
+    const { store, origin, binding, expected } = resume;
+    const unverified = () =>
+      new ToolFailure("conflict", "Read replay evidence could not be confirmed.");
+    const history = await store.restoreReentryHistory(origin, expected);
+    checkTime();
+    if (history.kind !== "restored" || history.system !== workerSystem(spec)) throw unverified();
+    for (const [slot, call] of history.calls.entries()) {
+      if (!isWorkerTool(call.toolName) || !available.has(call.toolName)) throw unverified();
+      if (call.receipt.kind === "candidate") continue;
+      const input = { slot, toolName: call.toolName, input: call.input };
+      let confirmed = false;
+      await this.#queueTool(
+        session,
+        settings,
+        available,
+        call.toolName,
+        call.input,
+        call.providerCallId,
+        checkTime,
+        () => {
+          if (!store.writeReentryReceipt(binding, origin, input, { kind: "start" }))
+            throw unverified();
+          return (record) => {
+            checkTime();
+            confirmed = store.writeReentryReceipt(binding, origin, input, {
+              kind: "finish",
+              record,
+            });
+            if (!confirmed) throw unverified();
+          };
+        },
+      );
+      checkTime();
+      if (!confirmed) throw unverified();
+    }
+    const evidence = store.readReentryEvidence(origin, false, true);
+    if (evidence.kind !== "found") throw unverified();
+    const restored = await store.restoreReentryHistory(origin, evidence);
+    checkTime();
+    if (
+      restored.kind !== "restored" ||
+      restored.nextPrompt === null ||
+      !store.settleReentryTools(binding, origin, this.#deps.clock.iso())
+    )
+      throw unverified();
+    session.history = restored.next;
+    session.reentryReady = true;
   }
 
   async #generate(

@@ -110,7 +110,7 @@ export function workerPrompt(
   issue: IssueRow,
   spec: RoleSpec,
   settings: ProjectSettings,
-  request: WorkerStart,
+  request: Omit<WorkerStart, "effort"> & { effort: WorkerStart["effort"] | null },
   checkpoints: readonly VerifiedCheckpointAlias[] = [],
 ): string {
   const issueSpec = IssueSpec.safeParse(issue.spec);

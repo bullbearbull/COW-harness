@@ -15,6 +15,7 @@ function guarded(signal: AbortSignal) {
 
 export function fenceWorkspace(workspace: WorkerWorkspace, signal: AbortSignal): WorkerWorkspace {
   const run = guarded(signal);
+  const borrow = workspace.borrowSavedReadCheckout;
   return {
     ...(workspace.preparationOwner === undefined
       ? {}
@@ -23,6 +24,13 @@ export function fenceWorkspace(workspace: WorkerWorkspace, signal: AbortSignal):
             signal.throwIfAborted();
             return workspace.preparationOwner?.();
           },
+        }),
+    ...(borrow === undefined
+      ? {}
+      : {
+          borrowSavedReadCheckout: (
+            ...args: Parameters<NonNullable<WorkerWorkspace["borrowSavedReadCheckout"]>>
+          ) => run(() => borrow.call(workspace, ...args)),
         }),
     prepare: (...args) => run(() => workspace.prepare(...args)),
     discardPreparation: (...args) => run(() => workspace.discardPreparation(...args)),
