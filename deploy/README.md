@@ -104,6 +104,15 @@ including deleted-job tombstones; exhaustion blocks new jobs rather than
 forgetting delivery identities. Keep the journal volume across launcher
 restarts; deleting it is not a routine reset.
 
+The private job API takes a lowercase UUID v4 generation, matched exactly
+by the `x-cow-generation` header. Journals with the older numeric generation
+format are not accepted on startup. Job state responses include `started`,
+which is true once the launcher records the Engine start intent, not a
+guarantee that the command ran. The working directory is relative to
+`/workspace`, with a 1,024-byte UTF-8 limit. Root `.` is allowed; other
+paths cannot contain empty, dot, parent, or case-insensitive `.git`
+components, control characters, or backslashes.
+
 Run the synthetic smoke checks in a separate Compose project:
 
 ```sh

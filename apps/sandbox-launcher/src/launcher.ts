@@ -30,6 +30,27 @@ import {
 
 const id = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const cid = /^[a-f0-9]{64}$/;
+const generationPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+function isGeneration(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && generationPattern.test(value);
+}
+function validCwd(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    Buffer.byteLength(value) <= 1024 &&
+    (value === "." ||
+      value
+        .split("/")
+        .every(
+          (part) =>
+            part !== "" &&
+            part !== "." &&
+            part !== ".." &&
+            part.toLowerCase() !== ".git" &&
+            !/[\\\p{Cc}]/u.test(part),
+        ))
+  );
+}
 const specKeys = ["jobId", "sessionId", "issueId", "generation", "argv", "cwd", "timeoutMs"];
 type Phase =
   | "allocating"
@@ -50,7 +71,7 @@ interface Spec {
   jobId: string;
   sessionId: string;
   issueId: string;
-  generation: number;
+  generation: string;
   argv: string[];
   cwd: string;
   timeoutMs: number;
@@ -125,8 +146,7 @@ async function parse(req: IncomingMessage): Promise<Spec> {
   } = input as Spec;
   if (
     ![jobId, sessionId, issueId].every((x) => typeof x === "string" && id.test(x)) ||
-    !Number.isSafeInteger(generation) ||
-    generation < 1 ||
+    !isGeneration(generation) ||
     !Number.isSafeInteger(timeoutMs) ||
     timeoutMs < 1 ||
     timeoutMs > 600_000 ||
@@ -137,9 +157,7 @@ async function parse(req: IncomingMessage): Promise<Spec> {
     !id.test(argv[0] ?? "") ||
     ["sh", "bash", "dash", "ash", "zsh", "ksh", "fish", "csh", "tcsh"].includes(argv[0] ?? "") ||
     Buffer.byteLength(JSON.stringify(argv)) > 8192 ||
-    typeof cwd !== "string" ||
-    cwd.length > 1024 ||
-    (cwd !== "." && cwd.split("/").some((part) => !id.test(part)))
+    !validCwd(cwd)
   )
     fail(400, "invalid_request");
   return { jobId, sessionId, issueId, generation, argv, cwd, timeoutMs };
@@ -248,7 +266,8 @@ export async function launch(opts: Options) {
   if (
     !/^[a-f0-9-]{36}$/.test(journal.installation) ||
     !Array.isArray(journal.jobs) ||
-    journal.jobs.length > journalLimit
+    journal.jobs.length > journalLimit ||
+    journal.jobs.some((j) => !j || !isGeneration(j.generation))
   )
     throw new Error("invalid journal");
   const jobs = new Map(journal.jobs.map((j) => [j.jobId, j]));
@@ -328,7 +347,12 @@ export async function launch(opts: Options) {
     return seen;
   }
   const container = (j: Job) => `/containers/${j.cid}`;
-  const view = (j: Job) => ({ jobId: j.jobId, phase: j.phase, exitCode: j.exitCode });
+  const view = (j: Job) => ({
+    jobId: j.jobId,
+    phase: j.phase,
+    exitCode: j.exitCode,
+    started: j.startIntent === true,
+  });
   function confirm(j: Job, s: Inspection) {
     if (!finished(s)) fail(409, "termination_unconfirmed");
     j.phase = j.reason ?? "exited";
@@ -565,7 +589,7 @@ export async function launch(opts: Options) {
     if (
       req.headers["x-cow-session"] !== j.sessionId ||
       req.headers["x-cow-issue"] !== j.issueId ||
-      req.headers["x-cow-generation"] !== String(j.generation)
+      req.headers["x-cow-generation"] !== j.generation
     )
       fail(409, "job_conflict");
     const cancel = req.method === "POST" && match?.[2] === "cancel";

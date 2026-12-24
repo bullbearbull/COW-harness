@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,12 +23,18 @@ afterEach(async () => {
   for (const fn of clear.splice(0).reverse()) await fn();
 });
 const host = "127.0.0.1";
-const fence = { "x-cow-session": "session", "x-cow-issue": "issue", "x-cow-generation": "1" };
+const generation = "12345678-abcd-4abc-8abc-123456789abc";
+const otherGeneration = "12345678-abcd-4abc-8abc-123456789abd";
+const fence = {
+  "x-cow-session": "session",
+  "x-cow-issue": "issue",
+  "x-cow-generation": generation,
+};
 const spec = {
   jobId: "job",
   sessionId: "session",
   issueId: "issue",
-  generation: 1,
+  generation,
   argv: ["node", "--version"],
   cwd: ".",
 };
@@ -275,6 +281,7 @@ async function fixture() {
     calls,
     policy,
     state,
+    journalFile: join(dir, "journal.json"),
     blockJournalWrites: () => mkdir(join(dir, "journal.json.next")),
     finish() {
       for (const c of containers.values()) {
@@ -361,8 +368,12 @@ test("fixed policy, validation, per-job identity and at-most-once reservation", 
       Mounts: [{ Type: "volume", Target: "/workspace" }],
     },
   });
-  expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, generation: 2 })).status).toBe(409);
-  expect((await job(endpoint, "", "GET", undefined, { "x-cow-generation": "2" })).status).toBe(409);
+  expect(
+    (await reply(endpoint, "/v1/jobs", "POST", { ...spec, generation: otherGeneration })).status,
+  ).toBe(409);
+  expect(
+    (await job(endpoint, "", "GET", undefined, { "x-cow-generation": otherGeneration })).status,
+  ).toBe(409);
   expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, jobId: "second" })).status).toBe(
     201,
   );
@@ -371,6 +382,98 @@ test("fixed policy, validation, per-job identity and at-most-once reservation", 
   ).toBe("busy");
   expect(calls.filter((c) => c === "POST /containers/create")).toHaveLength(2);
 });
+test("generation accepts only the exact lowercase UUID v4 format", async () => {
+  const {
+    app: { endpoint },
+    policy,
+  } = await fixture();
+  for (const invalid of [
+    1,
+    generation.toUpperCase(),
+    generation.replace("-4abc-", "-3abc-"),
+    generation.replace("-8abc-", "-7abc-"),
+    `${generation}\n`,
+  ]) {
+    const r = await reply(endpoint, "/v1/jobs", "POST", { ...spec, generation: invalid });
+    expect([r.status, r.json().error]).toEqual([400, "invalid_request"]);
+  }
+  expect(policy).toHaveLength(0);
+  const created = await reply(endpoint, "/v1/jobs", "POST", spec);
+  expect(created.status).toBe(201);
+  for (const invalid of [otherGeneration, "1", generation.toUpperCase()]) {
+    const r = await job(endpoint, "", "GET", undefined, { "x-cow-generation": invalid });
+    expect([r.status, r.json().error]).toEqual([409, "job_conflict"]);
+  }
+});
+
+test("old integer generation journal refuses startup without Engine calls", async () => {
+  const f = await fixture();
+  await expect.poll(async () => (await reply(f.app.endpoint, "/v1/health")).status).toBe(200);
+  f.app.close();
+  const journal = JSON.parse(await readFile(f.journalFile, "utf8"));
+  journal.jobs = [{ ...spec, generation: 1 }];
+  const legacy = JSON.stringify(journal);
+  await writeFile(f.journalFile, legacy);
+  const count = f.calls.length;
+  await expect(f.boot()).rejects.toThrow("invalid journal");
+  expect(f.calls).toHaveLength(count);
+  expect(await readFile(f.journalFile, "utf8")).toBe(legacy);
+});
+
+test("cwd paths are strictly relative, byte-bounded and preserve valid folder names", async () => {
+  const {
+    app: { endpoint },
+    policy,
+  } = await fixture();
+  for (const cwd of [
+    "",
+    "..",
+    "a//b",
+    ".git",
+    ".GIT/x",
+    "a/.git/x",
+    "a/./b",
+    "/a",
+    "a/",
+    "a\\b",
+    "a/\u0000b",
+    "a/\u0085b",
+    "한".repeat(342),
+  ]) {
+    const r = await reply(endpoint, "/v1/jobs", "POST", { ...spec, cwd });
+    expect([r.status, r.json().error]).toEqual([400, "invalid_request"]);
+  }
+  expect(policy).toHaveLength(0);
+  for (const [index, cwd] of [
+    ".",
+    "apps/_shared",
+    "packages/@scope/x",
+    ".github",
+    "한글 폴더",
+    `${"한".repeat(341)}x`,
+  ].entries()) {
+    const jobId = `cwd${index}`;
+    expect((await reply(endpoint, "/v1/jobs", "POST", { ...spec, jobId, cwd })).status).toBe(201);
+    expect(policy.at(-1)?.WorkingDir).toBe(`/workspace/${cwd}`);
+    expect((await reply(endpoint, `/v1/jobs/${jobId}/cancel`, "POST")).status).toBe(200);
+  }
+});
+
+test("started remains false through never-started cancellation, deletion and restart", async () => {
+  const f = await fixture();
+  expect((await reply(f.app.endpoint, "/v1/jobs", "POST", spec)).json().started).toBe(false);
+  expect((await job(f.app.endpoint)).json().started).toBe(false);
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json().started).toBe(false);
+  expect((await job(f.app.endpoint, "", "DELETE")).json().started).toBe(false);
+  f.app.close();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint)).json()).toMatchObject({
+    phase: "deleted",
+    started: false,
+  });
+  expect((await reply(restarted.endpoint, "/v1/jobs", "POST", spec)).json().started).toBe(false);
+});
+
 test("rejects unsupported Engine operations before dispatch", async () => {
   const f = await fixture();
   const engine = new Engine(f.engine, "arm64");
@@ -425,17 +528,22 @@ test("archives only after observed exit and keeps bounded output", async () => {
     ).status,
   ).toBe(413);
   expect((await job(endpoint, "/input", "PUT", rawTar())).status).toBe(204);
-  expect((await job(endpoint, "/start", "POST")).status).toBe(202);
+  const started = await job(endpoint, "/start", "POST");
+  expect(started.status).toBe(202);
+  expect(started.json().started).toBe(true);
   expect((await job(endpoint, "/result")).status).toBe(409);
   finish();
   await expect
     .poll(async () => (await job(endpoint)).json())
-    .toMatchObject({ phase: "exited", exitCode: 17 });
+    .toMatchObject({ phase: "exited", exitCode: 17, started: true });
   const stdout = (await job(endpoint)).json().stdout as { text: string; truncated: boolean };
   expect(stdout.text).toHaveLength(65536);
   expect(stdout.truncated).toBe(true);
   expect((await job(endpoint, "/result")).body.toString()).toBe("archive");
-  expect((await job(endpoint, "", "DELETE")).status).toBe(200);
+  expect((await job(endpoint, "", "DELETE")).json()).toMatchObject({
+    phase: "deleted",
+    started: true,
+  });
   expect(state.containers.size + state.volumes.size).toBe(0);
   expect((await reply(endpoint, "/v1/jobs", "POST", spec)).json().phase).toBe("deleted");
   expect(state.counter).toBe(1);
@@ -450,7 +558,10 @@ test("cancellation remains unconfirmed without independent termination evidence"
   state.disconnectWait = true;
   await reply(endpoint, "/v1/jobs", "POST", spec);
   await job(endpoint, "/start", "POST");
-  expect((await job(endpoint, "/cancel", "POST")).json().phase).toBe("unconfirmed");
+  expect((await job(endpoint, "/cancel", "POST")).json()).toMatchObject({
+    phase: "unconfirmed",
+    started: true,
+  });
   expect(calls.some((c) => c.endsWith("/kill"))).toBe(true);
   expect((await job(endpoint, "/result")).status).toBe(409);
   expect((await job(endpoint, "", "DELETE")).status).toBe(409);
@@ -470,9 +581,10 @@ test("restart interrupts, verifies both labels, and cannot replay a known job", 
   expect(f.calls.some((c) => c.endsWith("/kill"))).toBe(false);
   original.Config.Labels = saved;
   await expect.poll(async () => (await job(restarted.endpoint)).json().phase).toBe("interrupted");
-  expect((await reply(restarted.endpoint, "/v1/jobs", "POST", spec)).json().phase).toBe(
-    "interrupted",
-  );
+  expect((await reply(restarted.endpoint, "/v1/jobs", "POST", spec)).json()).toMatchObject({
+    phase: "interrupted",
+    started: true,
+  });
   expect(f.state.counter).toBe(1);
 });
 
@@ -515,9 +627,13 @@ test("an unacknowledged start cannot be cleaned up based on a created snapshot",
   f.state.ignoreKill = true;
   await reply(f.app.endpoint, "/v1/jobs", "POST", spec);
   expect((await job(f.app.endpoint, "/start", "POST")).status).toBe(503);
+  expect((await job(f.app.endpoint)).json().started).toBe(true);
   f.app.close();
   const restarted = await f.boot();
-  expect((await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
+  expect((await job(restarted.endpoint)).json()).toMatchObject({
+    phase: "unconfirmed",
+    started: true,
+  });
   expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
   expect(f.state.volumes.size).toBe(1);
 });

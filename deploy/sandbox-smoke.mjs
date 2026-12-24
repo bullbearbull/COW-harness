@@ -9,7 +9,12 @@ import { launch } from "/app/src/launcher.ts";
 
 const socket = "/run/cow-sandbox/launcher.sock";
 const engineSocket = "/run/cow-engine.sock";
-const fence = { "x-cow-session": "synthetic", "x-cow-issue": "synthetic", "x-cow-generation": "1" };
+const generation = "12345678-abcd-4abc-8abc-123456789abc";
+const fence = {
+  "x-cow-session": "synthetic",
+  "x-cow-issue": "synthetic",
+  "x-cow-generation": generation,
+};
 const label = "dev.cow-harness.sandbox-install";
 const arch = process.arch === "x64" ? "amd64" : process.arch;
 const stateDir = "/var/lib/cow-sandbox";
@@ -104,7 +109,7 @@ async function start(jobId, code, copy = false) {
     jobId,
     sessionId: "synthetic",
     issueId: "synthetic",
-    generation: 1,
+    generation,
     argv: ["node", "-e", code],
     cwd: ".",
   };
