@@ -2312,6 +2312,101 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     ).toEqual({ kind: "candidate", result: "saved" });
   });
 
+  it.each([false, true])(
+    "charges later missing receipt time from consumption, overclaim=%s",
+    async (overclaim) => {
+      const x = await reentryFixture(makeDir(), undefined, {
+        receipt: "missing",
+        firstCheckpoint: true,
+      });
+      const { proof, controller } = await readyToConsume(x);
+      if (proof.state !== "ready") throw new Error("Missing approved proof.");
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toMatchObject({
+        state: "consumed",
+        generation: 3,
+      });
+      const owner = x.db
+        .prepare(
+          "SELECT boot_id AS bootId,role_id AS roleId,generation,checkpoint FROM read_worker_owner",
+        )
+        .get() as { bootId: string; roleId: string; generation: number; checkpoint: number };
+      const key = { ...owner, projectId: x.key.projectId, sessionId: x.key.sessionId };
+      const store = new ResumeStore(x.db, exactCredentialMask(""));
+      const origin = { ...x.j.key, attempt: 1 };
+      const call = { slot: 0, toolName: "read_file", input: { path: "fixture.txt" } };
+      expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(true);
+      x.f.clock.advance(200);
+      expect(
+        store.writeReentryReceipt(key, origin, call, {
+          kind: "finish",
+          record: { result: "saved" },
+        }),
+      ).toBe(true);
+      expect(store.readReentryEvidence(origin, false, true)).toMatchObject({
+        kind: "found",
+        toolMillis: undefined,
+      });
+      x.db.prepare("UPDATE read_worker_owner SET checkpoint=checkpoint+1").run();
+      const next = {
+        projectId: key.projectId,
+        sessionId: key.sessionId,
+        generation: 3,
+        requestKey: "next-fixture",
+        attempt: 1,
+      };
+      const intent = store.readIntent(origin);
+      if (!intent) throw new Error("Missing origin.");
+      store.startJournalAttempt(
+        next,
+        {
+          roleId: key.roleId,
+          settingsFingerprint: x.j.binding.settingsFingerprint,
+          expectedGeneration: 3,
+        },
+        intent.input,
+        1,
+        x.f.clock.iso(),
+        { steps: proof.limits.steps - 1, millis: proof.limits.millis - 200 + (overclaim ? 1 : 0) },
+      );
+      x.f.clock.advance(100);
+      store.finishAttempt(next, 1, "completed", null, x.f.clock.iso(), {
+        content: [{ type: "text", text: "done" }],
+        finishReason: "stop",
+      });
+      expect(store.readReentryChain(next, 4)).toEqual(
+        overclaim
+          ? { kind: "held" }
+          : {
+              kind: "verified",
+              limits: { steps: proof.limits.steps - 1, millis: proof.limits.millis - 300 },
+            },
+      );
+      if (!overclaim) {
+        // Alter historical binding only in this corruption fixture to model originally confirmed without timing evidence.
+        x.db.exec("DROP TRIGGER resume_snapshot_immutable");
+        const row = x.db
+          .prepare(
+            "SELECT snapshot_id AS id,input_json AS json FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+          )
+          .get() as { id: string; json: string };
+        const [binding] = JSON.parse(row.json);
+        binding[9] = [];
+        const json = JSON.stringify([
+          binding,
+          createHash("sha256")
+            .update(JSON.stringify([row.id, binding]))
+            .digest("hex"),
+        ]);
+        x.db
+          .prepare(
+            "UPDATE resume_request_snapshot SET input_json=?,verified_bytes=? WHERE snapshot_id=?",
+          )
+          .run(json, Buffer.byteLength(json), row.id);
+        expect(store.readReentryChain(next, 4)).toEqual({ kind: "held" });
+      }
+    },
+  );
+
   it.each(["IGNORE", "ABORT"])(
     "rolls back consumption if durable binding insert is %s",
     async (kind) => {

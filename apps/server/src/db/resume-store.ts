@@ -50,7 +50,7 @@ const checkoutId = (key: ResumeAttemptKey) =>
 
 type ConsumedOwner = Scope & { roleId: string; bootId: string; checkpoint: number };
 type ReentryCall = { slot: number; toolName: string; input: unknown };
-const consumedId = (owner: ConsumedOwner) =>
+const consumedId = (owner: Scope & { roleId: string }) =>
   `read-consumed-v1:${digest(JSON.stringify([...scope(owner), owner.roleId]))}`;
 const consumedBinding = z.tuple([
   z.string().min(1),
@@ -1116,6 +1116,202 @@ export class ResumeStore {
     const stable = calls.map(({ resultRef: _ref, receiptState: _state, ...call }) => call);
     const lineage = digest(JSON.stringify([boundary, attempt, stable]));
     return { boundary, evidence, calls, lineage, attempt };
+  }
+  /** Bound the complete chain; a consumed generation without a proven send is never free. */
+  readReentryChain(key: ResumeAttemptKey, approvalGeneration: number) {
+    const held = { kind: "held" } as const;
+    try {
+      return this.sqlite
+        .transaction(() => {
+          const latest = this.#consumedLineage(key);
+          if (
+            !latest ||
+            !Number.isSafeInteger(approvalGeneration) ||
+            approvalGeneration > 64 ||
+            approvalGeneration <= latest.boundary.ownerGeneration
+          )
+            return held;
+          const owner = { ...key, roleId: latest.boundary.roleId };
+          const snapshot = (generation: number) =>
+            this.sqlite
+              .prepare(`SELECT CASE WHEN format_version=1 AND verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=16384 THEN input_json END AS json, created_at AS at
+          FROM resume_request_snapshot WHERE project_id=? AND snapshot_id=?`)
+              .get(key.projectId, consumedId({ ...owner, generation })) as
+              | { json: string | null; at: string }
+              | undefined;
+          const hasGap = (from: number, to: number) => {
+            for (let g = from; g < to; g++) if (snapshot(g)) return true;
+            return (
+              this.sqlite
+                .prepare(
+                  `SELECT 1 FROM resume_model_request WHERE project_id=? AND session_id=? AND generation>=? AND generation<? LIMIT 1`,
+                )
+                .get(key.projectId, key.sessionId, from, to) !== undefined
+            );
+          };
+          if (hasGap(latest.boundary.ownerGeneration + 1, approvalGeneration + 1)) return held;
+          const chain = (
+            current: ResumeAttemptKey,
+            missing?: readonly number[],
+          ): ReentryLimits | undefined => {
+            const info = this.#consumedLineage(current);
+            if (
+              !info ||
+              info.boundary.roleId !== owner.roleId ||
+              !info.evidence.activeTimeProven ||
+              info.evidence.ambiguousTools ||
+              (info.evidence.outcome !== "completed" && !info.evidence.cleanUnsent)
+            )
+              return;
+            const { ownerGeneration: g, checkpoint } = info.boundary;
+            if (g !== current.generation || g > 64) return;
+            const attempt = this.readAttempt(current, current.attempt);
+            if (!attempt) return;
+            const raw = this.sqlite
+              .prepare(
+                "SELECT input_json FROM resume_request_snapshot WHERE project_id=? AND snapshot_id=?",
+              )
+              .pluck()
+              .get(current.projectId, reentryId(current)) as string;
+            const [, , steps, millis] = JSON.parse(raw)[0];
+            const toolMillis =
+              info.evidence.toolMillis ?? (missing?.length === info.calls.length ? 0 : undefined);
+            if (toolMillis === undefined) return;
+            const remaining = {
+              steps: info.evidence.limits.steps,
+              millis: info.evidence.limits.millis - toolMillis,
+            };
+            if (remaining.millis < 0) return;
+            const saved = snapshot(g);
+            let firstCheckpoint = 1;
+            if (saved) {
+              if (saved.json === null) return;
+              const id = consumedId({ ...owner, generation: g });
+              const [data, hash] = JSON.parse(saved.json);
+              const parsed = consumedBinding.safeParse(data);
+              if (!parsed.success || hash !== digest(JSON.stringify([id, parsed.data]))) return;
+              const [
+                boot,
+                bound,
+                approved,
+                person,
+                time,
+                previousGen,
+                requestKey,
+                attemptNo,
+                lineage,
+                missingSlots,
+              ] = parsed.data;
+              if (
+                approved + 1 !== g ||
+                previousGen >= approved ||
+                hasGap(previousGen + 1, g) ||
+                bound >= checkpoint
+              )
+                return;
+              const consumedAt = Date.parse(timestamp(saved.at));
+              const ticket = this.sqlite
+                .prepare(`SELECT 1 FROM read_recovery_ticket t JOIN project p ON p.id=t.project_id
+              WHERE t.project_id=? AND t.session_id=? AND t.role_id=? AND t.generation=? AND t.checkpoint=?
+              AND t.boot_id=? AND t.choice='continue' AND t.chosen_by=? AND t.chosen_at=? AND p.owner_id=t.chosen_by
+              AND t.expires_at>?`)
+                .get(
+                  current.projectId,
+                  current.sessionId,
+                  owner.roleId,
+                  approved,
+                  bound,
+                  boot,
+                  person,
+                  time,
+                  consumedAt,
+                );
+              const prior = { ...current, generation: previousGen, requestKey, attempt: attemptNo };
+              const priorProof = this.#consumedLineage(prior);
+              if (
+                !ticket ||
+                consumedAt < time ||
+                !priorProof ||
+                priorProof.lineage !== lineage ||
+                priorProof.boundary.roleId !== owner.roleId ||
+                priorProof.boundary.checkpoint !== bound ||
+                new Set(missingSlots).size !== missingSlots.length ||
+                missingSlots.some((slot) => slot >= priorProof.calls.length)
+              )
+                return;
+              const priorAttempt = this.readAttempt(prior, priorProof.attempt);
+              if (
+                !priorAttempt?.finishedAt ||
+                Date.parse(timestamp(priorAttempt.finishedAt)) > consumedAt
+              )
+                return;
+              const priorLimits = chain(prior, missingSlots);
+              const elapsed = Date.parse(attempt.startedAt) - consumedAt;
+              if (
+                !priorLimits ||
+                !Number.isSafeInteger(elapsed) ||
+                elapsed < 0 ||
+                millis > priorLimits.millis - elapsed ||
+                steps > priorLimits.steps - (checkpoint - bound)
+              )
+                return;
+              firstCheckpoint = bound + 1;
+              const first = this.sqlite
+                .prepare(`SELECT a.started_at AS at FROM resume_model_boundary b JOIN resume_model_attempt a
+              USING(project_id,session_id,generation,request_key,attempt)
+              WHERE b.project_id=? AND b.session_id=? AND b.role_id=? AND b.owner_generation=? AND b.checkpoint=? AND b.generation=? AND b.attempt=1`)
+                .get(current.projectId, current.sessionId, owner.roleId, g, firstCheckpoint, g) as
+                | { at: string }
+                | undefined;
+              if (
+                !first ||
+                Date.parse(timestamp(first.at)) < consumedAt ||
+                Date.parse(first.at) > Date.parse(attempt.startedAt)
+              )
+                return;
+            } else if (g !== 1) return;
+            const count = this.sqlite
+              .prepare(`SELECT COUNT(*) FROM resume_model_boundary
+            WHERE project_id=? AND session_id=? AND role_id=? AND owner_generation=? AND generation=?
+            AND checkpoint BETWEEN ? AND ? AND attempt=1`)
+              .pluck()
+              .get(
+                current.projectId,
+                current.sessionId,
+                owner.roleId,
+                g,
+                g,
+                firstCheckpoint,
+                checkpoint,
+              );
+            if (
+              count !== checkpoint - firstCheckpoint + 1 ||
+              this.sqlite
+                .prepare(`SELECT 1 FROM resume_model_boundary
+              WHERE project_id=? AND session_id=? AND role_id=? AND owner_generation=? AND
+              (checkpoint NOT BETWEEN ? AND ? OR generation<>? OR (checkpoint=? AND attempt>?)) LIMIT 1`)
+                .get(
+                  current.projectId,
+                  current.sessionId,
+                  owner.roleId,
+                  g,
+                  firstCheckpoint,
+                  checkpoint,
+                  g,
+                  checkpoint,
+                  info.attempt,
+                )
+            )
+              return;
+            return remaining;
+          };
+          const limits = chain(key);
+          return limits ? ({ kind: "verified", limits } as const) : held;
+        })
+        .deferred();
+    } catch {
+      return held;
+    }
   }
   #matchesConsumedOwner(owner: ConsumedOwner, binding: ConsumedBinding) {
     const [boot, checkpoint, generation, person, time] = binding;

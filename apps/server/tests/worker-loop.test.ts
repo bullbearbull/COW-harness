@@ -4492,6 +4492,172 @@ describe("read Worker send journal", () => {
     expect(await store.restoreReentryHistory(key, evidence)).toEqual({ kind: "held" });
   });
 
+  it("charges successive consumed generations through exact journal boundaries and refuses a missing first send", async () => {
+    const f = fixture(scriptedModel([{ text: DONE }]).model, reader);
+    await f.start();
+    await f.until("complete");
+    const db = f.engine.database.sqlite;
+    const store = new ResumeStore(db, exactCredentialMask(""));
+    const [first] = rows(f);
+    if (!first) throw new Error("Missing original boundary.");
+    const scope = { projectId: f.project.id, sessionId: f.row.id };
+    const roleId = db.prepare("SELECT role_id FROM read_worker_owner").pluck().get() as string;
+    const origin = {
+      ...scope,
+      generation: 1,
+      requestKey: first.request_key,
+      attempt: first.attempt,
+    };
+    const intent = store.readIntent(origin);
+    if (!intent) throw new Error("Missing intent.");
+    const proof = store.readReentryEvidence(origin, false, true);
+    if (proof.kind !== "found") throw new Error("Missing evidence.");
+    const settingsFingerprint = db
+      .prepare("SELECT settings_fingerprint FROM resume_model_boundary")
+      .pluck()
+      .get() as string;
+    const consume = (prior: typeof origin, generation: number, checkpoint: number) => {
+      const owner = { ...scope, roleId, generation, checkpoint, bootId: `boot-${generation}` };
+      db.transaction(() => {
+        db.prepare(
+          "UPDATE read_worker_owner SET generation=?,boot_id=?,checkpoint=?,phase='running'",
+        ).run(generation, owner.bootId, checkpoint);
+        db.prepare("INSERT INTO read_recovery_batch VALUES (?,?,?,?)").run(
+          scope.projectId,
+          owner.bootId,
+          `notice-${generation}`,
+          f.clock.now(),
+        );
+        db.prepare(`INSERT INTO read_recovery_ticket(project_id,boot_id,role_id,session_id,generation,checkpoint,expires_at,choice,chosen_by,chosen_at)
+          VALUES (?,?,?,?,?,?,?,'continue',?,?)`).run(
+          scope.projectId,
+          owner.bootId,
+          roleId,
+          scope.sessionId,
+          generation - 1,
+          checkpoint,
+          f.clock.now() + 10000,
+          f.owner.id,
+          f.clock.now(),
+        );
+        store.saveConsumedBinding(
+          owner,
+          prior,
+          { generation: generation - 1, personId: f.owner.id, chosenAt: f.clock.now() },
+          f.clock.iso(),
+        );
+      }).immediate();
+      return owner;
+    };
+    const next = (
+      owner: ReturnType<typeof consume>,
+      steps: number,
+      millis: number,
+      wait: number,
+    ) => {
+      f.clock.advance(wait);
+      db.prepare("UPDATE read_worker_owner SET checkpoint=checkpoint+1").run();
+      const key = {
+        ...scope,
+        generation: owner.generation,
+        requestKey: `request-${owner.generation}`,
+        attempt: 1,
+      };
+      store.startJournalAttempt(
+        key,
+        { roleId, settingsFingerprint, expectedGeneration: owner.generation },
+        intent.input,
+        1,
+        f.clock.iso(),
+        { steps, millis },
+      );
+      f.clock.advance(100);
+      store.finishAttempt(key, 1, "completed", null, f.clock.iso(), {
+        content: [{ type: "text", text: "done" }],
+        finishReason: "stop",
+      });
+      return key;
+    };
+    f.clock.advance(10000);
+    const two = consume(origin, 3, 1);
+    expect(store.readReentryChain?.(origin, 4)).toEqual({ kind: "held" });
+    const key2 = next(two, proof.limits.steps - 1, proof.limits.millis - 200, 200);
+    expect(store.readReentryChain(key2, 4)).toMatchObject({
+      kind: "verified",
+      limits: { steps: proof.limits.steps - 1, millis: proof.limits.millis - 300 },
+    });
+    f.clock.advance(10000);
+    const three = consume(key2, 5, 2);
+    const key3 = next(three, proof.limits.steps - 2, proof.limits.millis - 600, 300);
+    expect(store.readReentryChain(key3, 6)).toMatchObject({
+      kind: "verified",
+      limits: { steps: proof.limits.steps - 2, millis: proof.limits.millis - 700 },
+    });
+    db.prepare("UPDATE read_recovery_ticket SET chosen_at=chosen_at+1 WHERE generation=4").run();
+    expect(store.readReentryChain(key3, 6)).toEqual({ kind: "held" });
+    db.prepare("UPDATE read_recovery_ticket SET chosen_at=chosen_at-1 WHERE generation=4").run();
+    expect(store.readReentryChain(key3, 6).kind).toBe("verified");
+    const binding = db
+      .prepare(
+        "SELECT snapshot_id AS id,input_json AS json,created_at AS at FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%' ORDER BY created_at DESC LIMIT 1",
+      )
+      .get() as { id: string; json: string; at: string };
+    db.exec("DROP TRIGGER resume_snapshot_immutable");
+    for (const generation of [5, 4]) {
+      const [data] = JSON.parse(binding.json);
+      data[5] = generation;
+      const json = JSON.stringify([
+        data,
+        createHash("sha256")
+          .update(JSON.stringify([binding.id, data]))
+          .digest("hex"),
+      ]);
+      db.prepare(
+        "UPDATE resume_request_snapshot SET input_json=?,verified_bytes=? WHERE snapshot_id=?",
+      ).run(json, Buffer.byteLength(json), binding.id);
+      expect(store.readReentryChain(key3, 6)).toEqual({ kind: "held" });
+    }
+    db.prepare(
+      "UPDATE resume_request_snapshot SET input_json=?,verified_bytes=? WHERE snapshot_id=?",
+    ).run(binding.json, Buffer.byteLength(binding.json), binding.id);
+    expect(store.readReentryChain(key3, 6).kind).toBe("verified");
+    db.prepare("UPDATE resume_request_snapshot SET created_at=? WHERE snapshot_id=?").run(
+      new Date(Date.parse(binding.at) + 500).toISOString(),
+      binding.id,
+    );
+    expect(store.readReentryChain(key3, 6)).toEqual({ kind: "held" });
+    db.prepare("UPDATE resume_request_snapshot SET created_at=? WHERE snapshot_id=?").run(
+      binding.at,
+      binding.id,
+    );
+    expect(store.readReentryChain(key3, 6).kind).toBe("verified");
+    const before = db
+      .prepare(
+        "SELECT snapshot_id AS id,input_json AS json,verified_bytes AS bytes,created_at AS at FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%' ORDER BY created_at LIMIT 1",
+      )
+      .get() as { id: string; json: string; bytes: number; at: string };
+
+    db.exec(
+      "DELETE FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%' AND created_at=(SELECT MIN(created_at) FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%')",
+    );
+    expect(store.readReentryChain(key3, 6)).toEqual({ kind: "held" });
+    db.prepare(
+      "INSERT INTO resume_request_snapshot(project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES(?,?,?,?,?)",
+    ).run(scope.projectId, before.id, before.json, before.bytes, before.at);
+    expect(store.readReentryChain(key3, 6).kind).toBe("verified");
+    db.prepare("UPDATE read_worker_owner SET checkpoint=checkpoint+1").run();
+    const later = { ...scope, generation: 5, requestKey: "later-fixture", attempt: 1 };
+    store.startJournalAttempt(
+      later,
+      { roleId, settingsFingerprint, expectedGeneration: 5 },
+      intent.input,
+      1,
+      f.clock.iso(),
+      { steps: proof.limits.steps - 3, millis: proof.limits.millis - 700 },
+    );
+    expect(store.readReentryChain(key3, 6)).toEqual({ kind: "held" });
+  });
+
   it("allows only originally missing calls from a real Worker journal under a consumed owner", async () => {
     const calls = [...mockTools, { name: "read_file", input: { path: "src/c.ts" } }];
     const model = scriptedModel([{ calls }, { text: DONE }]).model;
