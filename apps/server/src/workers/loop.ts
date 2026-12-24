@@ -684,7 +684,7 @@ export class BuiltinWorkers implements WorkerGateway {
           owner === undefined ? {} : { runnerOwnerFingerprint: owner },
         );
         session.preparationStarted = true;
-        await this.#prepareWorkspace(
+        const generation = await this.#prepareWorkspace(
           session,
           {
             sessionId: row.id,
@@ -699,7 +699,12 @@ export class BuiltinWorkers implements WorkerGateway {
           },
           signal,
         );
-        this.#event(session, "session.prepared", {});
+        checkTime();
+        this.#deps.log.transaction(() => {
+          if (row.writes && owner !== undefined && generation !== undefined)
+            board.recordRunnerPreparation(projectId, row.id, issue.id, owner, generation);
+          this.#event(session, "session.prepared", {});
+        });
         checkTime();
         const checkpoints = board.listVerifiedRunnerCheckpoints(row.id);
         available = workerToolNames(spec, checkpoints.length > 0);
@@ -851,9 +856,9 @@ export class BuiltinWorkers implements WorkerGateway {
     session: Runtime,
     input: WorkspacePrepare,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     // Normalize a synchronous adapter exception to the same preparation path.
-    let preparing: Promise<{ head: string }>;
+    let preparing: Promise<{ head: string; runnerGeneration?: string }>;
     try {
       preparing = this.#deps.board.withWorkspacePreparation(session.issue.id, () => {
         session.owner?.assert();
@@ -872,6 +877,7 @@ export class BuiltinWorkers implements WorkerGateway {
       signal.throwIfAborted();
       if (!session.writes)
         session.readCheckout = runnerReadCheckout(prepared, input.sessionId, input.issueId);
+      return prepared.runnerGeneration;
     } catch (error) {
       session.abandonedPreparation = { settled: () => settled, done };
       throw error;

@@ -239,7 +239,7 @@ export class RunnerWriteWorkspace implements FinalizationWorkspace {
         );
       }
       signal.throwIfAborted();
-      return { head };
+      return { head, runnerGeneration: owned.scope.generation };
     } finally {
       attempt.pending = false;
     }

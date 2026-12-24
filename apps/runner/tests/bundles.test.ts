@@ -1198,6 +1198,9 @@ it("preserves the admitted owner's bundle across a rejected stale removal", asyn
       });
     try {
       await awaitAdmitted();
+      await expect(
+        client.terminationStatus({ issueId: receiverId, sessionId, generation }),
+      ).resolves.toEqual({ state: "unknown" });
       gate.mockRejectedValueOnce(
         new RunnerError("conflict", "Fixture reconciliation after upload."),
       );
