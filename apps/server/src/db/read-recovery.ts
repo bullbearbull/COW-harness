@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import { isClosedThread } from "@cow-harness/protocol";
 import type Database from "better-sqlite3";
 import type { Engine } from "../engine.js";
@@ -17,7 +18,7 @@ import {
   withReadReentryConversation,
 } from "../workers/read-reentry-preflight.js";
 import { workerToolNames } from "../workers/tools.js";
-import type { ReadOwnership } from "./read-ownership.js";
+import type { ReadOwner, ReadOwnership } from "./read-ownership.js";
 import type { ResumeAttemptKey } from "./resume-store.js";
 
 export type RecoveredRead = {
@@ -289,7 +290,17 @@ export function consumeReadReentry(
   });
   if (result.state === "held") return result;
   if (result.state !== "ready") throw new Error("Unexpected read reentry consumption.");
-  return { state: "consumed", generation: result.generation } as const;
+  if (!("readOwner" in result) || !result.readOwner) throw new Error("Missing read owner.");
+  return {
+    state: "consumed",
+    generation: result.generation,
+    owner: Object.freeze({
+      ...(result.readOwner as ReadOwner),
+      projectId: verified.request.projectId,
+      sessionId: verified.request.sessionId,
+      checkout: Object.freeze({ ...result.checkout }),
+    }),
+  } as const;
 }
 
 const reentryReads = new Set([
@@ -446,19 +457,24 @@ function evaluateReadReentry(
             return hold("reentry_evidence_changed");
           if (consume.aborted()) return hold("aborted");
           if (
-            !ownership.consumeReentry(
-              {
-                projectId,
-                sessionId,
-                roleId: t.roleId,
-                generation: reservedGeneration,
-                checkpoint,
-              },
-              t.bootId,
-              t.expiresAt,
-            )
+            engine.board
+              .listSessions(row.issueId)
+              .some(
+                (other) =>
+                  other.id !== row.id &&
+                  other.roleId === row.roleId &&
+                  OPEN_SESSION_STATES.some((state) => state === other.state),
+              )
           )
-            return hold("reservation_unverified");
+            return hold("role_busy");
+          if (engine.board.countWorkerSlots(row.workerId, row.id) >= spec.limits.maxConcurrent)
+            return hold("capacity");
+          const readOwner = ownership.consumeReentry(
+            { projectId, sessionId, roleId: t.roleId, generation: reservedGeneration, checkpoint },
+            t.bootId,
+            t.expiresAt,
+          );
+          if (!readOwner) return hold("reservation_unverified");
           if (replay.kind !== "ready") throw new Error("Unconfirmed consumed read binding.");
           const owner = {
             ...request,
@@ -467,8 +483,41 @@ function evaluateReadReentry(
             bootId: t.bootId,
           };
           replay.store.saveConsumedBinding(owner, origin, approval, engine.clock.iso());
+          if (row.state === "error") {
+            const meta = {
+              projectId,
+              threadId: t.threadId,
+              actor: { kind: "system" as const, id: engine.system.id },
+              trust: "relay" as const,
+            };
+            if (
+              db
+                .prepare(
+                  "UPDATE agent_session SET state='active',updated_at=? WHERE id=? AND state='error'",
+                )
+                .run(engine.clock.iso(), row.id).changes !== 1
+            )
+              throw new Error("Read session reopening failed.");
+            engine.board.addActivity(
+              {
+                sessionId,
+                authorId: engine.system.id,
+                type: "action",
+                action: "read_reentry",
+                result: "Stored read session reopened by approval.",
+              },
+              meta,
+              "flat",
+            );
+            engine.log.append({
+              ...meta,
+              type: "session.updated",
+              payload: { sessionId, issueId: row.issueId, state: { from: "error", to: "active" } },
+            });
+          }
           // An abort observed after UPDATE must roll it back, not commit an abandoned transition.
           if (consume.aborted()) throw new Error("Read reentry was interrupted.");
+          return { ...ready, readOwner };
         }
         return ready;
       }

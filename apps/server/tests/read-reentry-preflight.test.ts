@@ -26,6 +26,7 @@ function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" =
   const board = {
     getSession: () => ({
       issueId: "iss_fixture",
+      state: "active",
       writes: false,
       branch: null,
       model: "fixture",
@@ -74,6 +75,8 @@ function fixture(outcome: "proof" | "wrong" | "missing" | "attached" | "dirty" =
   const run = () => preflightReadReentry(engine, ws, request, 2, new AbortController().signal);
   return {
     readHead,
+    ws,
+    board: engine.board,
     send,
     run,
     fetch,
@@ -129,4 +132,70 @@ it("holds changed checkout scope or ownership", async () => {
     reason: "reservation_unverified",
   });
   expect(g.send).not.toHaveBeenCalled();
+});
+
+it.each(["proof", "wrong", "missing", "attached", "dirty"] as const)(
+  "borrows exact saved SHA only (%s)",
+  async (mode) => {
+    const f = fixture(mode);
+    const owner = { assert: vi.fn(), checkpoint: vi.fn(), finish: vi.fn() };
+    const borrow = f.ws.borrowSavedReadCheckout(
+      f.board,
+      { ...request, ...owner, checkout: f.ready.checkout },
+      new AbortController().signal,
+    );
+    if (mode === "proof") await expect(borrow).resolves.toEqual({ head: sha });
+    else await expect(borrow).rejects.toThrow();
+    expect(f.readHead).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects a borrow when ownership or repository changes during health verification", async () => {
+  for (const mode of ["owner", "repo"] as const) {
+    const f = fixture();
+    const owner = {
+      assert: vi
+        .fn()
+        .mockImplementationOnce(() => {})
+        .mockImplementation(() => {
+          if (mode === "owner") throw new Error("Fixture ownership lost.");
+          f.setRepo("owner/changed");
+        }),
+      checkpoint: vi.fn(),
+      finish: vi.fn(),
+    };
+    await expect(
+      f.ws.borrowSavedReadCheckout(
+        f.board,
+        { ...request, ...owner, checkout: f.ready.checkout },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow();
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+    expect(f.readHead).not.toHaveBeenCalled();
+  }
+});
+
+it("rejects a mismatched detached head even if a transport adapter returns it", async () => {
+  const f = fixture();
+  const bad = new RunnerReadOnlyWorkspace({
+    client: { call: async <T>() => ({ result: {} as T, detachedHead: "b".repeat(64) }) },
+    probe: async () => ({ status: "ready", readOnlyWorkspaces: true }),
+    readHead: f.readHead,
+  });
+  await expect(
+    bad.borrowSavedReadCheckout(
+      f.board,
+      {
+        ...request,
+        checkout: f.ready.checkout,
+        assert: () => {},
+        checkpoint: () => {},
+        finish: () => {},
+      },
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow();
+  expect(f.readHead).not.toHaveBeenCalled();
 });

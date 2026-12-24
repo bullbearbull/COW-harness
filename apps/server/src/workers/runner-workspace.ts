@@ -1,7 +1,9 @@
+import { OPEN_SESSION_STATES } from "@cow-harness/policy";
 import { validateBranch, validateSha } from "../../../../packages/repo-host/src/names.js";
 import { RunnerClient, validatedRunnerUrl } from "../../../runner/src/client.js";
 import { RunnerError } from "../../../runner/src/errors.js";
 import type { Board } from "../board.js";
+import type { ReadOwner } from "../db/read-ownership.js";
 import type { ReadCheckoutProof } from "../db/resume-store.js";
 import type { EventLog } from "../events/log.js";
 import { type RepoHost, unconnectedWorkers, type WorkerGateway } from "../ports.js";
@@ -362,6 +364,49 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
   }
 
   async prepare(input: WorkspacePrepare, signal: AbortSignal): Promise<{ head: string }> {
+    return this.#prepare(input, signal);
+  }
+
+  async borrowSavedReadCheckout(
+    board: Board,
+    owner: ReadOwner & { projectId: string; sessionId: string; checkout: ReadCheckoutProof },
+    signal: AbortSignal,
+  ): Promise<{ head: string }> {
+    const { projectId, sessionId, checkout } = owner;
+    const proof = { ...checkout };
+    const row = board.getSession(sessionId);
+    const check = () => {
+      owner.assert();
+      const current = board.getSession(sessionId);
+      const issue = current && board.getIssue(current.issueId);
+      const project = board.getProject(projectId);
+      if (
+        !current ||
+        current.issueId !== row?.issueId ||
+        current.writes ||
+        !OPEN_SESSION_STATES.some((state) => state === current.state) ||
+        current.branch !== null ||
+        issue?.projectId !== projectId ||
+        !project ||
+        projectSettings(project).repo !== proof.repository ||
+        !/^[0-9a-f]{64}$/u.test(proof.head)
+      )
+        throw new ToolFailure("conflict", "Saved read checkout scope changed.");
+    };
+    check();
+    if (!row) throw new ToolFailure("conflict", "Saved read checkout scope changed.");
+    return this.#prepare(
+      { sessionId, issueId: row.issueId, branch: null, baseRef: proof.head },
+      signal,
+      { proof, check },
+    );
+  }
+
+  async #prepare(
+    input: WorkspacePrepare,
+    signal: AbortSignal,
+    saved?: { proof: ReadCheckoutProof; check: () => void },
+  ): Promise<{ head: string }> {
     checkSession(input.sessionId);
     if (!/^iss_[0-9A-Za-z]{1,64}$/u.test(input.issueId)) {
       throw new ToolFailure("invalid_input", "Invalid Worker issue ID.");
@@ -384,6 +429,7 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
     this.#sessions.set(input.sessionId, scope);
     const check = () => {
       signal.throwIfAborted();
+      saved?.check();
       if (this.#sessions.get(input.sessionId) !== scope) {
         throw new ToolFailure(
           "conflict",
@@ -397,7 +443,7 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
       if (health.status !== "ready" || !health.readOnlyWorkspaces) {
         throw new ToolFailure("upstream", "The runner cannot verify detached read-only checkouts.");
       }
-      const read = await this.#readHead(input);
+      const read = saved?.proof ?? (await this.#readHead(input));
       const head = typeof read === "string" ? read : read.head;
       check();
       try {
@@ -417,6 +463,8 @@ export class RunnerReadOnlyWorkspace implements WorkerWorkspace {
         }),
       );
       check();
+      if (saved && confirmed.detachedHead !== head)
+        throw new ToolFailure("conflict", "Stored detached checkout could not be verified.");
       scope.head = head;
       const prepared = { head };
       if (

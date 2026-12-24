@@ -1345,6 +1345,8 @@ export class Board extends BoardData {
       const before = this.getSession(id);
       if (before === undefined) throw new Error("session disappeared");
       if (before.state === state) return;
+      if (!OPEN_SESSION_STATES.some((open) => open === before.state) && isOpenSession(state))
+        throw new ToolFailure("conflict", "Terminal sessions cannot be reopened.");
       this.#db
         .update(t.agentSession)
         .set({
