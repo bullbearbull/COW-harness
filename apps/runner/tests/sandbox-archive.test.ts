@@ -691,3 +691,75 @@ it("consults Git for root metadata ignore rules without inspecting the metadata 
   expect(result.ignored).toBe(2);
   expect(result.changed).toEqual([]);
 });
+
+it.each(["file", "directory"])(
+  "rejects a tracked file replaced by a nested Git repository with .git %s",
+  async (kind) => {
+    const { work, dir, archive } = await fixture();
+    const conf = path.join(work, "conf");
+    await writeFile(conf, "tracked");
+    git(work, "add", "conf");
+    git(
+      work,
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "-m",
+      "fixture",
+    );
+    await rm(conf);
+    await mkdir(conf);
+    if (kind === "file") git(conf, "init", "--separate-git-dir", path.join(dir, "metadata"));
+    else git(conf, "init");
+    await writeFile(path.join(conf, "index.ts"), "nested");
+    await expect(archive()).rejects.toMatchObject({
+      name: "RunnerError",
+      error: { message: expect.stringContaining("Nested Git repository") },
+    });
+    expect(await readdir(dir)).not.toContain("data.tar");
+  },
+);
+
+it("rejects a nested repository below a tracked file replaced by a directory", async () => {
+  const { work, archive } = await fixture();
+  const conf = path.join(work, "conf");
+  await writeFile(conf, "tracked");
+  git(work, "add", "conf");
+  git(
+    work,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-m",
+    "fixture",
+  );
+  await rm(conf);
+  await mkdir(path.join(conf, "sub"), { recursive: true });
+  git(path.join(conf, "sub"), "init");
+  await writeFile(path.join(conf, "sub", "index.ts"), "nested");
+  await expect(archive()).rejects.toMatchObject({ name: "RunnerError" });
+});
+
+it("keeps original ignore decisions for absent nested paths", async () => {
+  const { work, dir, archive, ws, issueId } = await fixture();
+  await writeFile(path.join(work, ".gitignore"), "dist/\n");
+  const baseline = await archive();
+  const input = path.join(dir, "received.tar");
+  await writeFile(
+    input,
+    tarOutput([
+      { name: "workspace/dist/", type: "5" },
+      { name: "workspace/dist/deep/child", body: Buffer.from("discard") },
+      { name: "workspace/dist/deep/sibling", body: Buffer.from("discard") },
+      { name: "workspace/new/deep/child", body: Buffer.from("keep") },
+      { name: "workspace/new/deep/sibling", body: Buffer.from("keep") },
+    ]),
+  );
+  const result = await inspectSandboxArchive(ws, issueId, input, baseline, dir);
+  expect(result.ignored).toBe(3);
+  expect(result.changed.map((x) => x.path)).toEqual(["new/deep/child", "new/deep/sibling"]);
+});

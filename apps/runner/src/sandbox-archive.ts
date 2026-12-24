@@ -376,7 +376,21 @@ export async function createSandboxArchive(
               return null;
             });
             if (!info) continue;
-            if (info.isDirectory() && tracked.has(name)) continue;
+            if (info.isDirectory() && tracked.has(name)) {
+              await withWorkspaceDirectory(root, physical, false, async (directory) => {
+                const metadata = path.join(directory, ".git");
+                const expected = path.join(physical, ".git");
+                await verifyParent(metadata, expected);
+                try {
+                  await lstat(metadata);
+                  fail("Nested Git repository", name);
+                } catch (e) {
+                  if (errorCode(e) !== "ENOENT") throw e;
+                }
+                await verifyParent(metadata, expected);
+              });
+              continue;
+            }
             if (info.isDirectory()) fail("Nested repository or directory in Git listing", name);
             if (!info.isFile() && !info.isSymbolicLink())
               fail("Special file cannot be archived", name);
@@ -627,6 +641,7 @@ async function ignoredPaths(
   const work = await realpath(await ws.requireWorktree(issueId));
   const candidates = new Map<string, { names: string[]; link?: string }>();
   const links = new Map<string, string | null>();
+  const missing = new Set<string>();
   for (const entry of entries.values()) {
     if (baseline.has(entry.path)) continue;
     const parts = entry.path.split("/");
@@ -634,14 +649,17 @@ async function ignoredPaths(
     // Never inspect root Git metadata; only the original ignore rule may discard it.
     for (let i = 1; i <= parts.length && parts[0]?.toLowerCase() !== ".git"; i++) {
       const prefix = parts.slice(0, i).join("/");
+      if (missing.has(prefix)) break;
       if (!links.has(prefix)) {
         try {
           links.set(prefix, (await statNoFollow(work, prefix)).isSymbolicLink() ? prefix : null);
         } catch (e) {
           if (!["ENOENT", "ENOTDIR"].includes(errorCode(e) ?? "")) throw e;
+          if (errorCode(e) === "ENOENT") missing.add(prefix);
           links.set(prefix, null);
         }
       }
+      if (missing.has(prefix)) break;
       link = links.get(prefix) ?? undefined;
       if (link) break;
     }
