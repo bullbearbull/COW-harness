@@ -459,6 +459,14 @@ function evaluateReadReentry(
             )
           )
             return hold("reservation_unverified");
+          if (replay.kind !== "ready") throw new Error("Unconfirmed consumed read binding.");
+          const owner = {
+            ...request,
+            roleId: t.roleId,
+            generation: reservedGeneration,
+            bootId: t.bootId,
+          };
+          replay.store.saveConsumedBinding(owner, origin, approval, engine.clock.iso());
           // An abort observed after UPDATE must roll it back, not commit an abandoned transition.
           if (consume.aborted()) throw new Error("Read reentry was interrupted.");
         }

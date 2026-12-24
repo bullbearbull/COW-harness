@@ -47,6 +47,25 @@ type CheckoutBoundary = { ownerGeneration: number; checkpoint: number; fingerpri
 const checkoutId = (key: ResumeAttemptKey) =>
   `read-checkout-v1:${digest(JSON.stringify([...request(key), key.attempt]))}`;
 
+type ConsumedOwner = Scope & { roleId: string; bootId: string; checkpoint: number };
+type ReentryCall = { slot: number; toolName: string; input: unknown };
+const consumedId = (owner: ConsumedOwner) =>
+  `read-consumed-v1:${digest(JSON.stringify([...scope(owner), owner.roleId]))}`;
+const consumedBinding = z.tuple([
+  z.string().min(1),
+  z.number().int().nonnegative(),
+  z.number().int().positive(),
+  z.string().min(1),
+  z.number().int(),
+  z.number().int().positive(),
+  z.string().min(1),
+  z.number().int().positive(),
+  z.string().regex(/^[0-9a-f]{64}$/),
+  z.array(z.number().int().nonnegative()),
+]);
+type ConsumedBinding = z.infer<typeof consumedBinding>;
+const readTools = new Set("read_file list_dir search_code git_status git_diff git_log".split(" "));
+
 type Outcome = "completed" | "failed" | "unknown";
 type ToolReceipt = Request & { roleId: string; attempt: number; slot: number };
 const toolReceiptWhere = `project_id = ? AND session_id = ? AND generation = ?
@@ -910,8 +929,155 @@ export class ResumeStore {
     }
   }
 
+  #consumedLineage(origin: ResumeAttemptKey) {
+    const boundary = this.#reentryBoundary(origin);
+    const evidence = this.readReentryEvidence(origin, false, true);
+    if (!boundary || evidence.kind !== "found") return;
+    const calls = evidence.calls ?? [];
+    const recovered = this.sqlite
+      .prepare(`SELECT origin_attempt+1 AS attempt FROM read_recovery_send
+      WHERE project_id=? AND session_id=? AND origin_generation=? AND request_key=?
+      AND origin_attempt=? AND outcome='completed'`)
+      .pluck()
+      .get(...request(origin), origin.attempt) as number | undefined;
+    const attempt = recovered ?? origin.attempt;
+    const stable = calls.map(({ resultRef: _ref, receiptState: _state, ...call }) => call);
+    const lineage = digest(JSON.stringify([boundary, attempt, stable]));
+    return { boundary, evidence, calls, lineage, attempt };
+  }
+  #matchesConsumedOwner(owner: ConsumedOwner, binding: ConsumedBinding) {
+    const [boot, checkpoint, generation, person, time] = binding;
+    if (
+      boot !== owner.bootId ||
+      checkpoint !== owner.checkpoint ||
+      generation + 1 !== owner.generation
+    )
+      return false;
+    const query = `SELECT 1 FROM read_worker_owner o JOIN read_recovery_ticket t
+      USING(project_id,role_id,session_id,boot_id,checkpoint) JOIN project p ON p.id=o.project_id
+      WHERE o.project_id=? AND o.session_id=? AND o.generation=? AND o.role_id=?
+      AND o.boot_id=? AND o.checkpoint=? AND o.phase='running' AND t.generation=?
+      AND t.choice='continue' AND t.chosen_by=? AND t.chosen_at=? AND p.owner_id=t.chosen_by`;
+    const args = [...scope(owner), owner.roleId, boot, checkpoint, generation, person, time];
+    return this.sqlite.prepare(query).get(...args) !== undefined;
+  }
+
+  /** Save only inside the consumption transaction, from its freshly checked origin. */
+  saveConsumedBinding(
+    owner: ConsumedOwner,
+    origin: ResumeAttemptKey,
+    approval: { generation: number; personId: string; chosenAt: number },
+    at: string,
+  ): void {
+    const info = this.#consumedLineage(origin);
+    if (
+      !this.sqlite.inTransaction ||
+      !info ||
+      info.boundary.roleId !== owner.roleId ||
+      origin.projectId !== owner.projectId ||
+      origin.sessionId !== owner.sessionId ||
+      info.boundary.checkpoint !== owner.checkpoint ||
+      info.evidence.ambiguousTools ||
+      info.calls.some(
+        (c) =>
+          !readTools.has(c.toolName) ||
+          (c.receiptState !== "missing" && c.receiptState !== "candidate"),
+      )
+    )
+      throw new Error("Unconfirmed consumed read binding.");
+    const binding = consumedBinding.parse([
+      owner.bootId,
+      owner.checkpoint,
+      approval.generation,
+      approval.personId,
+      approval.chosenAt,
+      origin.generation,
+      origin.requestKey,
+      origin.attempt,
+      info.lineage,
+      info.calls.flatMap((c, i) => (c.receiptState === "missing" ? [i] : [])),
+    ]);
+    const id = consumedId(owner);
+    const json = serialize([binding, digest(JSON.stringify([id, binding]))], this.mask);
+    if (Buffer.byteLength(json) > 16_384 || !this.#matchesConsumedOwner(owner, binding))
+      throw new Error("Unconfirmed consumed read binding.");
+    const inserted = this.sqlite
+      .prepare(`INSERT INTO resume_request_snapshot
+      (project_id,snapshot_id,input_json,verified_bytes,created_at) VALUES (?,?,?,?,?)`)
+      .run(owner.projectId, id, json, Buffer.byteLength(json), timestamp(at));
+    if (inserted.changes !== 1) throw new Error("Unconfirmed consumed read binding.");
+  }
+
+  #reentryReceipt(owner: ConsumedOwner, origin: ResumeAttemptKey, call: ReentryCall) {
+    const id = consumedId(owner);
+    const json = this.sqlite
+      .prepare(`SELECT input_json FROM resume_request_snapshot
+      WHERE project_id=? AND snapshot_id=? AND format_version=1
+      AND verified_bytes=length(CAST(input_json AS BLOB)) AND verified_bytes<=16384`)
+      .pluck()
+      .get(owner.projectId, id) as string | undefined;
+    if (!json || owner.projectId !== origin.projectId || owner.sessionId !== origin.sessionId)
+      return;
+    const value = JSON.parse(json);
+    if (!Array.isArray(value) || value.length !== 2) return;
+    const parsed = consumedBinding.safeParse(value[0]);
+    if (!parsed.success) return;
+    const binding = parsed.data;
+    const [, , , , , generation, requestKey, attempt, lineage, missing] = binding;
+    if (
+      value[1] !== digest(JSON.stringify([id, binding])) ||
+      !this.#matchesConsumedOwner(owner, binding) ||
+      origin.generation !== generation ||
+      origin.requestKey !== requestKey ||
+      origin.attempt !== attempt ||
+      !missing.includes(call.slot)
+    )
+      return;
+    const info = this.#consumedLineage(origin);
+    const entry = info?.calls[call.slot];
+    if (
+      !info ||
+      info.lineage !== lineage ||
+      !entry ||
+      entry.toolName !== call.toolName ||
+      !readTools.has(call.toolName) ||
+      this.toolInputDigest(call.toolName, call.input) !== entry.argumentHash
+    )
+      return;
+    const key = {
+      ...origin,
+      roleId: owner.roleId,
+      generation: info.boundary.ownerGeneration,
+      attempt: info.attempt,
+      slot: call.slot,
+    };
+    return { key, hash: entry.argumentHash };
+  }
+  writeReentryReceipt(
+    owner: ConsumedOwner,
+    origin: ResumeAttemptKey,
+    call: ReentryCall,
+    action: { kind: "start" } | { kind: "finish"; record?: { result: unknown } },
+  ): boolean {
+    try {
+      return this.sqlite
+        .transaction(() => {
+          const proof = this.#reentryReceipt(owner, origin, call);
+          if (!proof) return false;
+          if (action.kind === "start") return this.#startReceipt(proof.key, proof.hash);
+          return this.#finishReceipt(proof.key, proof.hash, action.record);
+        })
+        .immediate();
+    } catch {
+      return false;
+    }
+  }
+
   startToolReceipt(key: ToolReceipt, inputDigest: string): boolean {
-    if (!this.#runningToolOwner(key)) return false;
+    return this.#runningToolOwner(key) && this.#startReceipt(key, inputDigest);
+  }
+
+  #startReceipt(key: ToolReceipt, inputDigest: string): boolean {
     return (
       this.sqlite
         .prepare(`INSERT INTO read_worker_receipt
@@ -922,7 +1088,10 @@ export class ResumeStore {
   }
 
   finishToolReceipt(key: ToolReceipt, inputDigest: string, record?: { result: unknown }): boolean {
-    if (!this.#runningToolOwner(key)) return false;
+    return this.#runningToolOwner(key) && this.#finishReceipt(key, inputDigest, record);
+  }
+
+  #finishReceipt(key: ToolReceipt, inputDigest: string, record?: { result: unknown }): boolean {
     const json = record === undefined ? null : serialize(record.result, this.mask);
     return (
       this.sqlite

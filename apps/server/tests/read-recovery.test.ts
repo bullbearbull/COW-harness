@@ -2206,6 +2206,189 @@ describe("COW-263 B2-3a1 read-only preparation", () => {
     return { proof, controller, request, verifySavedReadCheckout };
   }
 
+  it("binds consumed approval to its exact prior call and settles only a missing receipt", async () => {
+    const x = await reentryFixture(makeDir(), undefined, {
+      receipt: "missing",
+      firstCheckpoint: true,
+    });
+    const { proof, controller } = await readyToConsume(x);
+    expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+      state: "consumed",
+      generation: 3,
+    });
+    const owner = x.db
+      .prepare(
+        "SELECT boot_id AS bootId, role_id AS roleId, generation, checkpoint FROM read_worker_owner",
+      )
+      .get() as {
+      bootId: string;
+      roleId: string;
+      generation: number;
+      checkpoint: number;
+    };
+    const key = { ...owner, projectId: x.key.projectId, sessionId: x.key.sessionId };
+    const store = new ResumeStore(x.db, exactCredentialMask(""));
+    const origin = { ...x.j.key, attempt: 1 };
+    const input = { path: "fixture.txt" };
+    const call = { slot: 0, toolName: "read_file", input };
+    expect(
+      x.db
+        .prepare(
+          "SELECT count(*) AS n FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+        )
+        .get(),
+    ).toEqual({ n: 1 });
+    expect(
+      store.writeReentryReceipt({ ...key, bootId: "stale" }, origin, call, { kind: "start" }),
+    ).toBe(false);
+    expect(
+      store.writeReentryReceipt(key, { ...origin, requestKey: "wrong" }, call, { kind: "start" }),
+    ).toBe(false);
+    expect(
+      store.writeReentryReceipt(
+        key,
+        origin,
+        { ...call, input: { path: "different" } },
+        { kind: "start" },
+      ),
+    ).toBe(false);
+    expect(
+      store.writeReentryReceipt(
+        key,
+        origin,
+        { ...call, toolName: "write_file" },
+        { kind: "start" },
+      ),
+    ).toBe(false);
+    const binding = x.db
+      .prepare(
+        "SELECT input_json AS json, snapshot_id AS id FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+      )
+      .get() as { json: string; id: string };
+    expect(() =>
+      x.db
+        .prepare("UPDATE resume_request_snapshot SET input_json=? WHERE snapshot_id=?")
+        .run("[]", binding.id),
+    ).toThrow();
+    x.db.exec("DROP TRIGGER resume_snapshot_immutable");
+    x.db
+      .prepare(
+        "UPDATE resume_request_snapshot SET input_json=?, verified_bytes=2 WHERE snapshot_id=?",
+      )
+      .run("[]", binding.id);
+    expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(false);
+    x.db
+      .prepare(
+        "UPDATE resume_request_snapshot SET input_json=?,verified_bytes=? WHERE snapshot_id=?",
+      )
+      .run(binding.json, Buffer.byteLength(binding.json), binding.id);
+    expect(
+      store.writeReentryReceipt({ ...key, sessionId: "other" }, origin, call, { kind: "start" }),
+    ).toBe(false);
+    expect(
+      store.writeReentryReceipt({ ...key, generation: 2 }, origin, call, { kind: "start" }),
+    ).toBe(false);
+    expect(x.db.prepare("SELECT count(*) AS n FROM read_worker_receipt").get()).toEqual({ n: 0 });
+    expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(true);
+    expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(false);
+    expect(
+      store.writeReentryReceipt({ ...key, generation: 4 }, origin, call, {
+        kind: "finish",
+        record: { result: "saved" },
+      }),
+    ).toBe(false);
+    expect(
+      store.writeReentryReceipt(key, origin, call, { kind: "finish", record: { result: "saved" } }),
+    ).toBe(true);
+    expect(
+      store.writeReentryReceipt(key, origin, call, { kind: "finish", record: { result: "saved" } }),
+    ).toBe(false);
+    expect(
+      store.readToolReceipt(
+        { ...origin, generation: 1, roleId: key.roleId, slot: 0 },
+        store.toolInputDigest("read_file", input),
+      ),
+    ).toEqual({ kind: "candidate", result: "saved" });
+  });
+
+  it.each(["IGNORE", "ABORT"])(
+    "rolls back consumption if durable binding insert is %s",
+    async (kind) => {
+      const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
+      const { proof, controller } = await readyToConsume(x);
+      x.db.exec(`CREATE TEMP TRIGGER reject_consumed_binding BEFORE INSERT ON resume_request_snapshot
+      WHEN NEW.snapshot_id LIKE 'read-consumed-v1:%' BEGIN SELECT RAISE(${kind === "IGNORE" ? "IGNORE" : "ABORT, 'fixture refusal'"}); END;`);
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+        state: "held",
+        reason: "storage_unconfirmed",
+      });
+      expect(x.ownerRow()).toEqual({ generation: 3, phase: "approved" });
+      expect(
+        x.db
+          .prepare(
+            "SELECT count(*) AS n FROM resume_request_snapshot WHERE snapshot_id LIKE 'read-consumed-v1:%'",
+          )
+          .get(),
+      ).toEqual({ n: 0 });
+    },
+  );
+
+  it.each([false, true])(
+    "retains prior-key receipt outcome after restart, settled=%s",
+    async (settled) => {
+      const x = await reentryFixture(makeDir(), undefined, {
+        receipt: "missing",
+        firstCheckpoint: true,
+        toolTiming: "linked",
+      });
+      const { proof, controller, request } = await readyToConsume(x);
+      expect(x.e.consumeReadReentry(proof, controller.signal)).toEqual({
+        state: "consumed",
+        generation: 3,
+      });
+      const owner = x.db
+        .prepare(
+          "SELECT boot_id AS bootId,role_id AS roleId,generation,checkpoint FROM read_worker_owner",
+        )
+        .get() as { bootId: string; roleId: string; generation: number; checkpoint: number };
+      const key = { ...owner, projectId: x.key.projectId, sessionId: x.key.sessionId };
+      const origin = { ...x.j.key, attempt: 1 };
+      const call = { slot: 0, toolName: "read_file", input: { path: "fixture.txt" } };
+      const store = new ResumeStore(x.db, exactCredentialMask(""));
+      expect(store.writeReentryReceipt(key, origin, call, { kind: "start" })).toBe(true);
+      if (settled)
+        expect(
+          store.writeReentryReceipt(key, origin, call, {
+            kind: "finish",
+            record: { result: "saved" },
+          }),
+        ).toBe(true);
+      await x.e.close();
+      const restarted = await x.restart();
+      const db = restarted.database.sqlite;
+      const reopened = new ResumeStore(db, exactCredentialMask(""));
+      expect(
+        reopened.writeReentryReceipt(key, origin, call, {
+          kind: "finish",
+          record: { result: "late" },
+        }),
+      ).toBe(false);
+      expect(reopened.readReentryEvidence(origin, false, true)).toMatchObject({
+        kind: "found",
+        ambiguousTools: !settled,
+        calls: [{ receiptState: settled ? "candidate" : "hold" }],
+      });
+      const fresh = { ...request, generation: 4, approval: { ...x.approval, generation: 4 } };
+      db.prepare(
+        "UPDATE read_recovery_ticket SET choice='continue',chosen_by=?,chosen_at=? WHERE generation=4",
+      ).run(x.approval.personId, x.approval.chosenAt);
+      expect(restarted.reserveReadReentry(fresh)).toEqual({ state: "reserved", generation: 5 });
+      expect(restarted.inspectReadReentry(fresh, 5)).toMatchObject(
+        settled ? { state: "ready" } : { state: "held", reason: "tool_outcome_unconfirmed" },
+      );
+    },
+  );
+
   it("consumes a checked reservation once across SQLite connections, without starting a Worker", async () => {
     const x = await reentryFixture(makeDir(), undefined, { firstCheckpoint: true });
     const { proof, controller, verifySavedReadCheckout } = await readyToConsume(x);
