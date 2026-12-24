@@ -51,7 +51,7 @@ function decode(bytes: Buffer): string {
     return fail("Invalid UTF-8 archive name");
   }
 }
-function checkName(name: string, allowGit = false) {
+export function checkName(name: string, allowGit = false) {
   if (
     Buffer.byteLength(name) > MAX_PATH ||
     path.posix.isAbsolute(name) ||
