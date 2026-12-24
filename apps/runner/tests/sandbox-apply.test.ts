@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { planSandboxApply, sandboxApplyDirectory } from "../src/sandbox-apply.js";
+import {
+  executeArchivePlan,
+  planSandboxApply,
+  sandboxApplyDirectory,
+} from "../src/sandbox-apply.js";
 import { type ArchiveDiff, createSandboxArchive } from "../src/sandbox-archive.js";
 import { makeFixture } from "./fixture.js";
 
@@ -61,4 +65,19 @@ it("rejects drift, tampered source and unlisted destinations", async () => {
   await f.add("unlisted", "new");
   await symlink("tracked.txt", path.join(f.work, "unlisted"));
   await expect(f.plan()).rejects.toMatchObject({ error: { code: "conflict" } });
+});
+
+it("restores originals and removes installed files through the reversible plan", async () => {
+  const f = await fixture();
+  await chmod(path.join(f.work, "tracked.txt"), 0o640);
+  await f.add("tracked.txt", "updated");
+  await f.add("nested/child", "new");
+  const plan = await f.plan();
+  await executeArchivePlan(f.work, plan, false);
+  expect(await readFile(path.join(f.work, "tracked.txt"), "utf8")).toBe("updated");
+  await executeArchivePlan(f.work, plan, true);
+  await executeArchivePlan(f.work, plan, true);
+  expect(await readFile(path.join(f.work, "tracked.txt"), "utf8")).toBe("First revision\n");
+  expect((await lstat(path.join(f.work, "tracked.txt"))).mode & 0o777).toBe(0o640);
+  await expect(lstat(path.join(f.work, "nested"))).rejects.toMatchObject({ code: "ENOENT" });
 });

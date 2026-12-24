@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rename,
+  rmdir,
+} from "node:fs/promises";
 import path from "node:path";
 import { errorCode, RunnerError } from "./errors.js";
 import {
@@ -243,4 +253,138 @@ export async function planSandboxApply(
     installed,
     modes: modeChanges,
   };
+}
+
+async function syncDirectory(directory: string) {
+  const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+function backupDirectory(plan: Plan) {
+  return `${plan.directory}.backup`;
+}
+async function move(fromRoot: string, from: string, toRoot: string, to: string) {
+  await inPath(fromRoot, from, async (source) =>
+    inPath(toRoot, to, async (destination) => {
+      if (await info(destination)) conflict("Archive destination occupied");
+      await rename(source, destination);
+      await syncDirectory(path.dirname(source));
+      await syncDirectory(path.dirname(destination));
+    }),
+  );
+}
+async function chmodFile(root: string, name: string, mode: number) {
+  await inPath(root, name, async (entry, physical) => {
+    const fd = await open(entry, constants.O_RDONLY | constants.O_NONBLOCK | NO_FOLLOW);
+    try {
+      await verifyWorkspaceHandle(root, fd, physical);
+      if (!(await fd.stat()).isFile()) conflict("Archive mode target is not a file");
+      await fd.chmod(mode);
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
+  });
+}
+async function makeDirectory(root: string, name: string, mode: number) {
+  await inPath(root, name, async (entry) => {
+    await mkdir(entry, { mode });
+    await syncDirectory(path.dirname(entry));
+  });
+}
+async function removeDirectory(root: string, name: string, allowNonempty: boolean) {
+  await inPath(root, name, async (entry) => {
+    try {
+      await rmdir(entry);
+    } catch (e) {
+      if (allowNonempty && errorCode(e) === "ENOTEMPTY") return;
+      throw e;
+    }
+    await syncDirectory(path.dirname(entry));
+  });
+}
+function requireEntry(actual: ArchiveEntry | undefined, expected: ArchiveEntry) {
+  if (!equivalent(actual, expected, true)) conflict("Archive entry differs from recorded content");
+}
+
+// Reversals infer progress from the original, backup and quarantined file locations.
+export async function executeArchivePlan(root: string, plan: Plan, reverse: boolean) {
+  const { dev } = await directoryIdentity(root);
+  const backup = backupDirectory(plan);
+  const inspect = (base: string, name: string) => fingerprint(base, name, dev);
+  const oldPaths = new Set(plan.removed.map((x) => x.path));
+  if (!reverse) {
+    await mkdir(backup, { mode: 0o700 });
+    await syncDirectory(path.dirname(backup));
+    for (const [i, item] of plan.removed.entries()) {
+      requireEntry(await inspect(root, item.path), item);
+      await move(root, item.path, backup, String(i));
+    }
+    for (const item of plan.removedDirs) {
+      requireEntry(await inspect(root, item.path), item);
+      await removeDirectory(root, item.path, true);
+    }
+    for (const name of plan.addedDirs) await makeDirectory(root, name, 0o755);
+    for (const item of plan.installed) {
+      requireEntry(await fingerprint(plan.directory, item.path, dev, true), item);
+      await move(plan.directory, item.path, root, item.path);
+    }
+    for (const { old, mode } of plan.modes) {
+      requireEntry(await inspect(root, old.path), old);
+      await chmodFile(root, old.path, mode);
+    }
+    return;
+  }
+  if (await info(backup)) await directoryIdentity(backup, true);
+  for (const { old, mode } of [...plan.modes].reverse()) {
+    const current = await inspect(root, old.path);
+    if (equivalent(current, old, true)) continue;
+    requireEntry(current, { ...old, mode });
+    await chmodFile(root, old.path, old.mode);
+  }
+  for (const item of [...plan.installed].reverse()) {
+    const source = await inspect(plan.directory, item.path);
+    if (source) {
+      requireEntry(source, item);
+      continue;
+    }
+    requireEntry(await inspect(root, item.path), item);
+    await move(root, item.path, plan.directory, item.path);
+  }
+  for (const name of [...plan.addedDirs].reverse()) {
+    const current = await inspect(root, name);
+    if (!current || (current.kind !== "directory" && oldPaths.has(name))) continue;
+    if (current.kind !== "directory") conflict("Unexpected archive directory replacement");
+    await removeDirectory(root, name, false);
+  }
+  for (const item of [...plan.removedDirs].reverse()) {
+    const current = await inspect(root, item.path);
+    if (current) {
+      requireEntry(current, item);
+      continue;
+    }
+    if (!(await info(backup))) conflict("Missing archive backup");
+    const temporary = `directory-${plan.removedDirs.indexOf(item)}`;
+    const target = path.join(backup, temporary);
+    if (!(await info(target))) await mkdir(target, { mode: 0o700 });
+    await directoryIdentity(target);
+    await chmod(target, item.mode);
+    await syncDirectory(target);
+    await syncDirectory(backup);
+    await move(backup, temporary, root, item.path);
+  }
+  for (const [i, item] of [...plan.removed.entries()].reverse()) {
+    const saved = (await info(backup)) ? await inspect(backup, String(i)) : undefined;
+    if (saved) {
+      requireEntry(saved, item);
+      await move(backup, String(i), root, item.path);
+    } else requireEntry(await inspect(root, item.path), item);
+  }
+  for (const item of plan.installed)
+    if (!oldPaths.has(item.path) && !plan.removedDirs.some((d) => d.path === item.path)) {
+      if (await inspect(root, item.path)) conflict("Unexpected file during archive reversal");
+    }
 }
