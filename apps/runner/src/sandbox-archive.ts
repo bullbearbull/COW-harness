@@ -17,6 +17,7 @@ import {
   NO_FOLLOW,
   resolveWorkspacePath,
   verifyWorkspaceHandle,
+  withWorkspaceDirectory,
   withWorkspaceEntry,
 } from "./paths.js";
 import type { Workspaces } from "./workspaces.js";
@@ -276,6 +277,10 @@ async function parents(
   const components = name.split("/");
   for (let i = 1; i < components.length; i++) {
     const parent = components.slice(0, i).join("/");
+    const previous = seen.get(parent);
+    if (previous && previous.kind !== "directory")
+      fail("Archive parent is not a directory", parent);
+    if (previous) continue;
     const target = await resolveWorkspacePath(work, parent, false);
     await withWorkspaceEntry(target, false, async (entry) => {
       await verifyParent(entry, target.physical);
@@ -287,13 +292,36 @@ async function parents(
       } catch (e) {
         if (errorCode(e) !== "ENOENT") throw e;
       }
-      if (!seen.has(parent)) {
-        await writer.entry(parent, 0o755, 0, "5");
-        seen.set(parent, { path: parent, kind: "directory", mode: 0o755, size: 0 });
-      }
+      await writer.entry(parent, 0o755, 0, "5");
+      seen.set(parent, { path: parent, kind: "directory", mode: 0o755, size: 0 });
       await verifyParent(entry, target.physical);
     });
   }
+}
+async function statNoFollow(work: string, name: string) {
+  const target = await resolveWorkspacePath(work, name, false);
+  return withWorkspaceEntry(target, false, async (entry) => {
+    await verifyParent(entry, target.physical);
+    const info = await lstat(entry);
+    await verifyParent(entry, target.physical);
+    return info;
+  });
+}
+async function deletedParent(work: string, parent: string, leaf = false) {
+  const parts = parent.split("/");
+  for (let i = 1; i <= parts.length; i++) {
+    const name = parts.slice(0, i).join("/");
+    try {
+      const info = await statNoFollow(work, name);
+      if (info.isSymbolicLink()) fail("Unsafe parent symbolic link", name);
+      if (info.isFile()) return !leaf || i < parts.length;
+      if (!info.isDirectory()) fail("Unsafe parent directory", name);
+    } catch (e) {
+      if (errorCode(e) === "ENOENT") return true;
+      throw e;
+    }
+  }
+  return false;
 }
 export async function createSandboxArchive(
   ws: Workspaces,
@@ -311,7 +339,12 @@ export async function createSandboxArchive(
     (limits.entries ?? 0) < 0
   )
     fail("Invalid archive limits");
-  const fd = await open(output, "wx", 0o600).catch(() => fail("Cannot create archive output"));
+  const fd = await open(output, "wx", 0o600).catch((e) => {
+    throw new RunnerError(
+      errorCode(e) === "EEXIST" ? "invalid_input" : "upstream",
+      "Cannot create archive output",
+    );
+  });
   let complete = false;
   try {
     const writer = new ArchiveWriter(
@@ -319,43 +352,50 @@ export async function createSandboxArchive(
       Math.min(limits.bytes ?? 256 * 1024 * 1024, 256 * 1024 * 1024),
       Math.min(limits.entries ?? 100000, 100000),
     );
-    for (const name of names) {
-      checkName(name);
-      const target = await resolveWorkspacePath(work, name, false);
-      let observed = false;
+    const root = await realpath(work);
+    for (const name of names) checkName(name);
+    for (let i = 0; i < names.length; ) {
+      const parent = path.dirname(names[i] ?? "");
+      const physicalParent = path.join(root, parent);
+      let j = i + 1;
+      while (path.dirname(names[j] ?? "") === parent && j < names.length) j++;
+      const batch = names.slice(i, j);
+      i = j;
+      let entered = false;
       try {
-        await withWorkspaceEntry(target, false, async (entry) => {
-          await verifyParent(entry, target.physical);
-          const info = await lstat(entry);
-          observed = true;
-          if (info.isDirectory()) fail("Nested repository or directory in Git listing", name);
-          if (!info.isFile() && !info.isSymbolicLink())
-            fail("Special file cannot be archived", name);
-          await parents(writer, work, name, seen);
-          await verifyParent(entry, target.physical);
-          if (info.isSymbolicLink()) {
-            const link = decode(await readlink(entry, { encoding: "buffer" }));
-            checkTarget(name, link);
-            if (!same(info, await lstat(entry))) fail("Symbolic link changed", name);
-            await writer.entry(name, 0o755, 0, "2", link);
-            seen.set(name, { path: name, kind: "symlink", mode: 0o755, size: 0, target: link });
-          } else {
-            seen.set(
-              name,
-              await archiveFile(writer, entry, target.root, target.physical, name, info),
-            );
+        await withWorkspaceDirectory(root, physicalParent, false, async (directory) => {
+          entered = true;
+          for (const name of batch) {
+            const entry = path.join(directory, path.basename(name));
+            const physical = path.join(root, name);
+            await verifyParent(entry, physical);
+            const info = await lstat(entry).catch(async (e) => {
+              if (errorCode(e) !== "ENOENT" || !tracked.has(name)) throw e;
+              await verifyParent(entry, physical);
+              if (!(await deletedParent(work, name, true))) fail("Workspace path changed", name);
+              return null;
+            });
+            if (!info) continue;
+            if (info.isDirectory() && tracked.has(name)) continue;
+            if (info.isDirectory()) fail("Nested repository or directory in Git listing", name);
+            if (!info.isFile() && !info.isSymbolicLink())
+              fail("Special file cannot be archived", name);
+            await parents(writer, work, name, seen);
+            await verifyParent(entry, physical);
+            if (info.isSymbolicLink()) {
+              const link = decode(await readlink(entry, { encoding: "buffer" }));
+              checkTarget(name, link);
+              if (!same(info, await lstat(entry))) fail("Symbolic link changed", name);
+              await writer.entry(name, 0o755, 0, "2", link);
+              seen.set(name, { path: name, kind: "symlink", mode: 0o755, size: 0, target: link });
+            } else seen.set(name, await archiveFile(writer, entry, root, physical, name, info));
+            await verifyParent(entry, physical);
           }
-          await verifyParent(entry, target.physical);
         });
       } catch (e) {
-        if (errorCode(e) !== "ENOENT") throw e; // Only deleted tracked paths can be omitted; disappearance after a header is fatal.
-        if (observed || !tracked.has(name)) fail("File disappeared", name);
-        try {
-          await lstat(target.physical);
-          fail("Workspace path changed", name);
-        } catch (err) {
-          if (errorCode(err) !== "ENOENT") throw err;
-        }
+        if (entered || !["ENOENT", "ENOTDIR"].includes(errorCode(e) ?? "")) throw e;
+        if (!batch.every((name) => tracked.has(name)) || !(await deletedParent(work, parent)))
+          throw e;
       }
     }
     await writer.write(Buffer.alloc(BLOCK * 2));
@@ -364,7 +404,7 @@ export async function createSandboxArchive(
     return [...seen.values()];
   } catch (e) {
     if (e instanceof RunnerError) throw e;
-    return fail("Workspace archive could not be created");
+    throw new RunnerError("upstream", "Workspace archive could not be created");
   } finally {
     if (!complete) {
       try {
@@ -470,6 +510,14 @@ async function parsePax(file: FileHandle, start: number, size: number): Promise<
     if (key === "path" || key === "linkpath") {
       if (valueLength > MAX_PATH + 11) fail("PAX path limit exceeded");
       result[key] = decode(await readAt(file, start + valueOffset, valueLength));
+    } else if (key === "mtime") {
+      if (
+        valueLength > 64 ||
+        !/^-?[0-9]+(?:\.[0-9]+)?$/.test(
+          decode(await readAt(file, start + valueOffset, valueLength)),
+        )
+      )
+        fail("Invalid PAX time");
     } else if (key.startsWith("SCHILY.xattr.") && key.length > 13) result.xattr = true;
     else fail("Unsupported PAX key");
     cursor += length;
@@ -576,18 +624,42 @@ async function ignoredPaths(
   entries: Map<string, ReceivedEntry>,
   baseline: Map<string, ArchiveEntry>,
 ) {
-  const candidates = new Map<string, string>();
+  const work = await realpath(await ws.requireWorktree(issueId));
+  const candidates = new Map<string, { names: string[]; link?: string }>();
+  const links = new Map<string, string | null>();
   for (const entry of entries.values()) {
-    if (!baseline.has(entry.path))
-      candidates.set("./" + entry.path + (entry.type === "5" ? "/" : ""), entry.path);
+    if (baseline.has(entry.path)) continue;
+    const parts = entry.path.split("/");
+    let link: string | undefined;
+    // Never inspect root Git metadata; only the original ignore rule may discard it.
+    for (let i = 1; i <= parts.length && parts[0]?.toLowerCase() !== ".git"; i++) {
+      const prefix = parts.slice(0, i).join("/");
+      if (!links.has(prefix)) {
+        try {
+          links.set(prefix, (await statNoFollow(work, prefix)).isSymbolicLink() ? prefix : null);
+        } catch (e) {
+          if (!["ENOENT", "ENOTDIR"].includes(errorCode(e) ?? "")) throw e;
+          links.set(prefix, null);
+        }
+      }
+      link = links.get(prefix) ?? undefined;
+      if (link) break;
+    }
+    const key = "./" + (link ?? entry.path) + (link === undefined && entry.type === "5" ? "/" : "");
+    const group = candidates.get(key) ?? { names: [], link };
+    group.names.push(entry.path);
+    candidates.set(key, group);
   }
   const result = new Set<string>();
   const ignored = await ws.checkArchiveIgnores(issueId, [...candidates.keys()]);
   for (const bytes of records(ignored)) {
-    const name = candidates.get(decode(bytes));
-    if (!name || result.has(name)) fail("Invalid Git ignore result");
-    result.add(name);
+    const group = candidates.get(decode(bytes));
+    if (!group || group.names.some((name) => result.has(name))) fail("Invalid Git ignore result");
+    for (const name of group.names) result.add(name);
   }
+  for (const group of candidates.values())
+    if (group.link && !group.names.every((name) => result.has(name)))
+      fail("Result crosses nonignored symbolic link", group.link);
   return result;
 }
 function validateReceived(
@@ -705,7 +777,7 @@ export async function inspectSandboxArchive(
     return result;
   } catch (e) {
     if (e instanceof RunnerError) throw e;
-    return fail("Archive inspection failed");
+    throw new RunnerError("upstream", "Archive inspection failed");
   } finally {
     try {
       await file?.close();

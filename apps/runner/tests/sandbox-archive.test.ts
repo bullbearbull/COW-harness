@@ -514,3 +514,180 @@ it("accepts unchanged long PAX symlink target", async () => {
   const result = await inspectSandboxArchive(f.ws, f.issueId, input, baseline, f.dir);
   expect(result.deleted).not.toContain("soft");
 });
+
+it("archives both uncommitted file and directory replacements", async () => {
+  const { work, archive, ws, issueId, dir } = await fixture();
+  await mkdir(path.join(work, "a"));
+  await writeFile(path.join(work, "a", "b.txt"), "old");
+  await writeFile(path.join(work, "a", "c.txt"), "old");
+  await writeFile(path.join(work, "conf"), "old");
+  git(work, "add", "a", "conf");
+  git(
+    work,
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "-m",
+    "fixture",
+  );
+  const baseline = await archive("before.tar");
+  const input = path.join(dir, "received.tar");
+  await writeFile(
+    input,
+    tarOutput([
+      { name: "workspace/a", body: Buffer.from("replacement") },
+      { name: "workspace/conf/", type: "5" },
+      { name: "workspace/conf/index.ts", body: Buffer.from("replacement") },
+    ]),
+  );
+  const inspected = await inspectSandboxArchive(ws, issueId, input, baseline, dir);
+  expect(inspected.deleted).toEqual(expect.arrayContaining(["a", "a/b.txt", "a/c.txt", "conf"]));
+  const contents = new Map(
+    await Promise.all(
+      inspected.changed.map(async (e) => [e.path, await readFile(e.source)] as const),
+    ),
+  );
+  await rm(path.join(work, "a"), { recursive: true });
+  await writeFile(path.join(work, "a"), contents.get("a") ?? Buffer.alloc(0));
+  await rm(path.join(work, "conf"));
+  await mkdir(path.join(work, "conf"));
+  await writeFile(
+    path.join(work, "conf", "index.ts"),
+    contents.get("conf/index.ts") ?? Buffer.alloc(0),
+  );
+  const result = await archive();
+  expect(
+    result
+      .filter(
+        (x) =>
+          x.path === "a" ||
+          x.path.startsWith("a/") ||
+          x.path === "conf" ||
+          x.path.startsWith("conf/"),
+      )
+      .map((x) => [x.path, x.kind]),
+  ).toEqual([
+    ["a", "file"],
+    ["conf", "directory"],
+    ["conf/index.ts", "file"],
+  ]);
+  expect(await archive("again.tar")).toEqual(result);
+});
+
+it.each([false, true])(
+  "checks ignored symlink instead of result directory (child=%s)",
+  async (child) => {
+    const { work, dir, archive, ws, issueId } = await fixture();
+    await writeFile(path.join(work, ".gitignore"), "node_modules\n");
+    await symlink("outside", path.join(work, "node_modules"));
+    const baseline = await archive();
+    const input = path.join(dir, "received.tar");
+    await writeFile(
+      input,
+      tarOutput([
+        { name: "workspace/node_modules/", type: "5" },
+        ...(child ? [{ name: "workspace/node_modules/pkg", body: Buffer.from("x") }] : []),
+      ]),
+    );
+    const result = await inspectSandboxArchive(ws, issueId, input, baseline, dir);
+    expect(result.ignored).toBe(child ? 2 : 1);
+    expect(result.changed).toEqual([]);
+  },
+);
+it("rejects nonignored symlink ancestor without following it", async () => {
+  const { work, dir, archive, ws, issueId } = await fixture();
+  await symlink("missing", path.join(work, "alias"));
+  const baseline = await archive();
+  const input = path.join(dir, "received.tar");
+  await writeFile(input, tarOutput([{ name: "workspace/alias/child", body: Buffer.from("x") }]));
+  await expect(inspectSandboxArchive(ws, issueId, input, baseline, dir)).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+});
+it("reports disk write errors as upstream and cleans partial output", async () => {
+  const { dir, archive } = await fixture();
+  const original = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises"))
+    .open;
+  const wrapped = vi.mocked(open);
+  wrapped.mockImplementation(async (...args) => {
+    const fd = await original(...args);
+    if (String(args[0]).endsWith("data.tar"))
+      fd.write = vi.fn(async () => {
+        throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      }) as typeof fd.write;
+    return fd;
+  });
+  try {
+    await expect(archive()).rejects.toMatchObject({ error: { code: "upstream" } });
+    expect(await readdir(dir)).toEqual([]);
+  } finally {
+    wrapped.mockImplementation(original);
+  }
+});
+
+it("accepts numeric PAX timestamps without using them, rejects malformed time", async () => {
+  const f = await inspectionFixture();
+  const make = (value: string) =>
+    tarOutput([
+      { name: "PaxHeader", type: "x", body: paxBody("mtime", value) },
+      { name: "workspace/mtime", body: Buffer.from("new") },
+    ]);
+  const result = await f.inspect(make("-1.123"));
+  expect(result.changed.map((x) => x.path)).toEqual(["mtime"]);
+  await expect(f.inspect(make("NaN"))).rejects.toMatchObject({ error: { code: "invalid_input" } });
+});
+
+it("does not follow an ancestor changed to a symlink during ignore checks", async () => {
+  const { work, dir, archive, ws, issueId } = await fixture();
+  await mkdir(path.join(work, "alias"));
+  await writeFile(path.join(work, ".gitignore"), "alias\n");
+  const baseline = await archive();
+  const outside = path.join(dir, "outside");
+  await mkdir(outside);
+  await writeFile(path.join(outside, "child"), "outside");
+  const input = path.join(dir, "received.tar");
+  await writeFile(input, tarOutput([{ name: "workspace/alias/child", body: Buffer.from("new") }]));
+  const original = (await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises"))
+    .open;
+  const wrapped = vi.mocked(open);
+  let swapped = false;
+  wrapped.mockImplementation(async (...args) => {
+    if (!swapped && String(args[0]).endsWith("/alias")) {
+      swapped = true;
+      await rename(path.join(work, "alias"), path.join(dir, "saved-alias"));
+      await symlink(outside, path.join(work, "alias"));
+    }
+    return original(...args);
+  });
+  try {
+    await expect(inspectSandboxArchive(ws, issueId, input, baseline, dir)).rejects.toMatchObject({
+      name: "RunnerError",
+    });
+    expect(swapped).toBe(true);
+    expect(await readFile(path.join(outside, "child"), "utf8")).toBe("outside");
+  } finally {
+    wrapped.mockImplementation(original);
+  }
+});
+
+it("consults Git for root metadata ignore rules without inspecting the metadata path", async () => {
+  const { work, dir, archive, ws, issueId } = await fixture();
+  const input = path.join(dir, "received.tar");
+  await writeFile(
+    input,
+    tarOutput([
+      { name: "workspace/.git/", type: "5" },
+      { name: "workspace/.git/HEAD", body: Buffer.from("new") },
+    ]),
+  );
+  const baseline = await archive();
+  await expect(inspectSandboxArchive(ws, issueId, input, baseline, dir)).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+  await writeFile(path.join(work, ".gitignore"), ".git\n");
+  const result = await inspectSandboxArchive(ws, issueId, input, baseline, dir);
+  expect(result.ignored).toBe(2);
+  expect(result.changed).toEqual([]);
+});
