@@ -203,6 +203,11 @@ export class WorkerFinalizer {
       };
       const first = await checked();
       if (first.dirty) return reject("uncommitted_files");
+      if (first.head === base) {
+        const second = await checked();
+        if (second.dirty || second.head !== base) return reject("workspace_changed");
+        return { ok: true as const, head: base, generation };
+      }
       const bundle = await workspace.budgetCancelBundle(id, generation, first.head);
       const second = await checked();
       if (second.dirty || second.head !== first.head) return reject("workspace_changed");

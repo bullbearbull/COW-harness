@@ -5607,9 +5607,13 @@ it.each([
   }
 });
 
-it.runIf(process.platform === "linux").each([true, false])(
-  "checks actual Runner and temporary Git quarantine without altering held artifacts (gone=%s)",
-  async (gone) => {
+it
+  .runIf(process.platform === "linux")
+  .each(["committed", "running", "base", "base-head", "base-dirty"])(
+  "checks actual Runner and temporary Git quarantine without altering held artifacts (%s)",
+  async (mode) => {
+    const gone = mode !== "running";
+    const committed = mode === "committed" || mode === "running";
     const f = await fixture();
     const { board, log, database } = f.engine;
     const { sqlite } = database;
@@ -5672,9 +5676,11 @@ it.runIf(process.platform === "linux").each([true, false])(
       const work = workspaces.worktreePath(f.issueId);
       testGit(work, "config", "user.name", "Fixture");
       testGit(work, "config", "user.email", "fixture@example.test");
-      await writeFile(path.join(work, "src/file.ts"), "changed\n");
-      testGit(work, "add", ".");
-      testGit(work, "commit", "-qm", "Checked fixture");
+      if (committed) {
+        await writeFile(path.join(work, "src/file.ts"), "changed\n");
+        testGit(work, "add", ".");
+        testGit(work, "commit", "-qm", "Checked fixture");
+      }
       const head = testGit(work, "rev-parse", "HEAD");
       board.pinSessionPublication(f.session, { expected: null, base });
       board.recordRunnerPreparation(f.projectId, f.session, f.issueId, "fixture-owner", generation);
@@ -5724,22 +5730,45 @@ it.runIf(process.platform === "linux").each([true, false])(
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
             .all() as { name: string }[]
         ).map(({ name }) => [name, sqlite.prepare(`SELECT * FROM "${name}"`).all()]);
-      const refsBefore = testGit(work, "for-each-ref");
+      let refsExpected = testGit(work, "for-each-ref");
+      let headExpected = head;
+      let contentsExpected = committed ? "changed\n" : "base\n";
       const before = snapshot();
       const termination = vi.spyOn(client, "terminationStatus");
       const exported = vi.spyOn(client, "exportBundle");
+      const inspected = vi.spyOn(git, "inspectTemporary");
+      let settlements = 0;
       const result = await finalizer.preflightBudgetCancel(
         f.session,
         hold,
-        async () => {},
+        async () => {
+          if (++settlements === 2 && (mode === "base-head" || mode === "base-dirty")) {
+            contentsExpected = "independent edit\n";
+            await writeFile(path.join(work, "src/file.ts"), contentsExpected);
+            if (mode === "base-head") {
+              testGit(work, "add", ".");
+              testGit(work, "commit", "-qm", "Independent fixture commit");
+            }
+            refsExpected = testGit(work, "for-each-ref");
+            headExpected = testGit(work, "rev-parse", "HEAD");
+          }
+        },
         new AbortController().signal,
       );
-      expect(result.ok).toBe(gone);
-      expect(termination).toHaveBeenCalledTimes(gone ? 3 : 1);
+      expect(result).toEqual(
+        mode === "committed" || mode === "base"
+          ? { ok: true, head, generation }
+          : { ok: false, reason: mode === "running" ? "stop_unconfirmed" : "workspace_changed" },
+      );
+      expect(settlements).toBe(mode === "committed" ? 3 : gone ? 2 : 1);
+      expect(termination).toHaveBeenCalledTimes(
+        mode === "committed" ? 3 : mode === "base" || mode === "base-head" ? 2 : 1,
+      );
       for (const args of termination.mock.calls)
         expect(args[0]).toEqual({ issueId: f.issueId, sessionId: f.session, generation });
-      expect(exported).toHaveBeenCalledTimes(gone ? 1 : 0);
-      if (gone)
+      expect(exported).toHaveBeenCalledTimes(mode === "committed" ? 1 : 0);
+      expect(inspected).toHaveBeenCalledTimes(mode === "committed" ? 1 : 0);
+      if (mode === "committed")
         expect(exported).toHaveBeenCalledWith({
           issueId: f.issueId,
           sessionId: f.session,
@@ -5750,9 +5779,9 @@ it.runIf(process.platform === "linux").each([true, false])(
           selfContained: true,
         });
       expect(snapshot()).toEqual(before);
-      expect(testGit(work, "for-each-ref")).toBe(refsBefore);
-      expect(testGit(work, "rev-parse", "HEAD")).toBe(head);
-      expect(await readFile(path.join(work, "src/file.ts"), "utf8")).toBe("changed\n");
+      expect(testGit(work, "for-each-ref")).toBe(refsExpected);
+      expect(testGit(work, "rev-parse", "HEAD")).toBe(headExpected);
+      expect(await readFile(path.join(work, "src/file.ts"), "utf8")).toBe(contentsExpected);
       expect(await readFile(path.join(permanent, "marker"), "utf8")).toBe("retain me");
       expect((await readdir(dataRoot)).filter((name) => name.startsWith("quarantine-"))).toEqual(
         [],
