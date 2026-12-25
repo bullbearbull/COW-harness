@@ -20,6 +20,7 @@ export interface Inspection {
     Status?: string;
     Running?: boolean;
     Pid?: number;
+    StartedAt?: string;
     FinishedAt?: string;
     ExitCode?: number;
   };
@@ -85,6 +86,7 @@ export class Engine {
     body?: object | Readable,
     max?: number,
     timeout = 30_000,
+    cancel?: AbortSignal,
   ) {
     if (!paths.some((p) => p.test(`${method} ${path.split("?")[0]}`)))
       throw new Problem(500, "engine_route_denied");
@@ -96,7 +98,9 @@ export class Engine {
           agent: false,
           method,
           path: (path === "/version" ? "" : this.version) + path,
-          signal: AbortSignal.timeout(timeout),
+          signal: cancel
+            ? AbortSignal.any([cancel, AbortSignal.timeout(timeout)])
+            : AbortSignal.timeout(timeout),
           headers: max
             ? { "content-type": "application/x-tar" }
             : json
@@ -179,13 +183,20 @@ export class Engine {
     this.image ??= image.Id;
     return image.Id;
   }
-  async upload(id: string, stream: Readable) {
+  async upload(id: string, stream: Readable, cancel?: AbortSignal) {
     const path = `/containers/${id}/archive?path=%2Fworkspace&copyUIDGID=1&noOverwriteDirNonDir=1`;
-    await bytes(await this.send("PUT", path, stream, archiveBytes), 1_048_576);
+    await bytes(await this.send("PUT", path, stream, archiveBytes, 30_000, cancel), 1_048_576);
   }
-  async logs(id: string) {
+  async logs(id: string, cancel?: AbortSignal) {
     const raw = await bytes(
-      await this.send("GET", `/containers/${id}/logs?stdout=1&stderr=1`),
+      await this.send(
+        "GET",
+        `/containers/${id}/logs?stdout=1&stderr=1`,
+        undefined,
+        undefined,
+        30_000,
+        cancel,
+      ),
       4_194_304,
     );
     const tail = (channel: number) => {

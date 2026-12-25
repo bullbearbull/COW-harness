@@ -231,6 +231,11 @@ if (process.argv[2] === "identify") {
       return s.phase === "exited" && s;
     });
     assert.equal(j.exitCode, 0);
+    assert.equal(j.evidence, "stopped");
+    assert.ok(Number.isFinite(Date.parse(j.startedAt)));
+    assert.ok(Number.isFinite(Date.parse(j.finishedAt)));
+    assert.equal(Object.hasOwn(j, "stdout"), false);
+    assert.equal((await job("archive", "/logs")).status, 200);
     const output = await job("archive", "/result");
     assert.equal(output.status, 200);
     assert.ok(output.raw.includes(Buffer.from("isolated")));
@@ -250,6 +255,7 @@ if (process.argv[2] === "identify") {
       return witness.status === 200 && witness.raw.includes(Buffer.from("child-started"));
     });
     assert.equal((await job("cancel", "/cancel", "POST")).status, 200);
+    await wait(async () => json(await job("cancel")).evidence === "stopped");
     const stopped = await inspect("cancel");
     assert.equal(stopped.State.Pid, 0);
     assert.equal(stopped.State.Running, false);
@@ -268,6 +274,7 @@ if (process.argv[2] === "identify") {
       return s.phase === "interrupted" && s;
     });
     assert.equal(current.phase, "interrupted");
+    assert.equal(current.evidence, "stopped");
     const c = await inspect("restart");
     assert.equal(c.State.Running, false);
     assert.equal(c.State.Pid, 0);

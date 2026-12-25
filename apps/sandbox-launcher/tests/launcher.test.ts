@@ -49,6 +49,7 @@ const dead = {
   Status: "exited",
   Running: false,
   Pid: 0,
+  StartedAt: "2025-12-31T23:59:59Z",
   FinishedAt: "2026-01-01T00:00:00Z",
   ExitCode: 17,
 };
@@ -133,6 +134,9 @@ async function fixture() {
     failVolumeDelete: false,
     holdUpload: undefined as Promise<void> | undefined,
     holdStart: undefined as Promise<void> | undefined,
+    holdResult: undefined as Promise<void> | undefined,
+    holdLogs: undefined as Promise<void> | undefined,
+    holdInspect: undefined as Promise<void> | undefined,
     info: {
       MemoryLimit: true,
       PidsLimit: true,
@@ -208,9 +212,15 @@ async function fixture() {
         containers.delete(c.name);
         return send(res, {});
       }
-      if (op === "json") return send(res, { ...c, State: c.state });
+      if (op === "json") {
+        await state.holdInspect;
+        return send(res, { ...c, State: c.state });
+      }
       if (op === "archive") {
-        if (req.method !== "PUT") return res.end("archive");
+        if (req.method !== "PUT") {
+          await state.holdResult;
+          return res.end("archive");
+        }
         await state.holdUpload;
         return send(res, {});
       }
@@ -243,6 +253,7 @@ async function fixture() {
         return;
       }
       if (op === "logs") {
+        await state.holdLogs;
         const header = Buffer.alloc(8);
         header[0] = 1;
         header.writeUInt32BE(70_000, 4);
@@ -463,13 +474,20 @@ test("started remains false through never-started cancellation, deletion and res
   const f = await fixture();
   expect((await reply(f.app.endpoint, "/v1/jobs", "POST", spec)).json().started).toBe(false);
   expect((await job(f.app.endpoint)).json().started).toBe(false);
-  expect((await job(f.app.endpoint, "/cancel", "POST")).json().started).toBe(false);
-  expect((await job(f.app.endpoint, "", "DELETE")).json().started).toBe(false);
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json()).toMatchObject({
+    started: false,
+    evidence: "never_started",
+  });
+  expect((await job(f.app.endpoint, "", "DELETE")).json()).toMatchObject({
+    started: false,
+    evidence: "never_started",
+  });
   f.app.close();
   const restarted = await f.boot();
   expect((await job(restarted.endpoint)).json()).toMatchObject({
     phase: "deleted",
     started: false,
+    evidence: "never_started",
   });
   expect((await reply(restarted.endpoint, "/v1/jobs", "POST", spec)).json().started).toBe(false);
 });
@@ -536,13 +554,25 @@ test("archives only after observed exit and keeps bounded output", async () => {
   await expect
     .poll(async () => (await job(endpoint)).json())
     .toMatchObject({ phase: "exited", exitCode: 17, started: true });
-  const stdout = (await job(endpoint)).json().stdout as { text: string; truncated: boolean };
+  expect((await job(endpoint)).json()).toMatchObject({
+    evidence: "stopped",
+    startedAt: dead.StartedAt,
+    finishedAt: dead.FinishedAt,
+  });
+  expect((await job(endpoint)).json()).not.toHaveProperty("stdout");
+  const stdout = (await job(endpoint, "/logs")).json().stdout as {
+    text: string;
+    truncated: boolean;
+  };
   expect(stdout.text).toHaveLength(65536);
   expect(stdout.truncated).toBe(true);
   expect((await job(endpoint, "/result")).body.toString()).toBe("archive");
   expect((await job(endpoint, "", "DELETE")).json()).toMatchObject({
     phase: "deleted",
     started: true,
+    evidence: "stopped",
+    startedAt: dead.StartedAt,
+    finishedAt: dead.FinishedAt,
   });
   expect(state.containers.size + state.volumes.size).toBe(0);
   expect((await reply(endpoint, "/v1/jobs", "POST", spec)).json().phase).toBe("deleted");
@@ -577,7 +607,7 @@ test("restart interrupts, verifies both labels, and cannot replay a known job", 
   original.Config.Labels = { [installLabel]: "other-install", [jobLabel]: original.name };
   f.app.close();
   const restarted = await f.boot();
-  expect((await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
+  await expect.poll(async () => (await job(restarted.endpoint)).json().phase).toBe("unconfirmed");
   expect(f.calls.some((c) => c.endsWith("/kill"))).toBe(false);
   original.Config.Labels = saved;
   await expect.poll(async () => (await job(restarted.endpoint)).json().phase).toBe("interrupted");
@@ -630,10 +660,13 @@ test("an unacknowledged start cannot be cleaned up based on a created snapshot",
   expect((await job(f.app.endpoint)).json().started).toBe(true);
   f.app.close();
   const restarted = await f.boot();
-  expect((await job(restarted.endpoint)).json()).toMatchObject({
-    phase: "unconfirmed",
-    started: true,
-  });
+  await expect
+    .poll(async () => (await job(restarted.endpoint)).json())
+    .toMatchObject({
+      phase: "unconfirmed",
+      started: true,
+      evidence: "unknown",
+    });
   expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
   expect(f.state.volumes.size).toBe(1);
 });
@@ -676,6 +709,7 @@ test.each(["deadline", "operator cancellation", "startup recovery"])(
     await expect.poll(() => [...state.containers.values()][0]?.state).toMatchObject(dead);
     expect((await createJob(current.endpoint)).status).toBe(503);
     expect((await job(current.endpoint, "/result")).status).toBe(503);
+    expect((await job(current.endpoint)).json().evidence).toBe("unknown");
   },
 );
 
@@ -930,4 +964,147 @@ test("restart leaves deleting jobs eligible for cleanup without reserving execut
   ).toBe("busy");
   state.failVolumeDelete = false;
   expect((await job(current.endpoint, "", "DELETE")).json().phase).toBe("deleted");
+});
+
+test("status and cancellation bypass upload awaiting Engine response", async () => {
+  const { app, state, calls } = await fixture();
+  await createJob(app.endpoint);
+  const upload = deferred();
+  state.holdUpload = upload.promise;
+  const pending = job(app.endpoint, "/input", "PUT", rawTar()).catch(() => undefined);
+  try {
+    await expect.poll(() => calls.some((line) => line.startsWith("PUT "))).toBe(true);
+    expect((await job(app.endpoint)).json().phase).toBe("uploading");
+    expect((await job(app.endpoint, "/cancel", "POST")).status).toBe(200);
+    // The Engine response is still blocked: aborting the stream must not wait for it.
+    await pending;
+    await expect
+      .poll(async () => (await job(app.endpoint)).json())
+      .toMatchObject({ phase: "cancelled", evidence: "never_started" });
+    expect((await job(app.endpoint, "/start", "POST")).status).toBe(409);
+    expect(calls.some((line) => line.endsWith("/start"))).toBe(false);
+  } finally {
+    upload.release();
+  }
+});
+test("cancel intent during pre-start inspection prevents Engine start", async () => {
+  const { app, state, calls } = await fixture();
+  await createJob(app.endpoint);
+  const inspect = deferred();
+  state.holdInspect = inspect.promise;
+  const before = calls.filter((c) => c.endsWith("/json")).length;
+  const starting = job(app.endpoint, "/start", "POST").catch(() => undefined);
+  try {
+    await expect
+      .poll(() => calls.filter((c) => c.endsWith("/json")).length)
+      .toBeGreaterThan(before);
+    expect((await job(app.endpoint, "/cancel", "POST")).status).toBe(200);
+    inspect.release();
+    expect((await starting)?.status).toBe(409);
+    expect(calls.some((line) => line.endsWith("/start"))).toBe(false);
+    await expect
+      .poll(async () => (await job(app.endpoint)).json())
+      .toMatchObject({ phase: "cancelled", evidence: "never_started" });
+  } finally {
+    inspect.release();
+  }
+});
+test("cancel while Engine start is awaiting acknowledgement returns before start completes", async () => {
+  const { app, state, calls } = await fixture();
+  await createJob(app.endpoint);
+  const start = deferred();
+  state.holdStart = start.promise;
+  const starting = job(app.endpoint, "/start", "POST").catch(() => undefined);
+  try {
+    await expect.poll(() => calls.some((line) => line.endsWith("/start"))).toBe(true);
+    expect((await job(app.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
+    expect((await job(app.endpoint)).json().evidence).toBe("unknown");
+    expect(calls.some((line) => line.endsWith("/kill"))).toBe(false);
+    start.release();
+    await starting;
+    await expect
+      .poll(async () => (await job(app.endpoint)).json())
+      .toMatchObject({ phase: "cancelled", evidence: "stopped" });
+  } finally {
+    start.release();
+  }
+});
+test.each(["result", "logs"] as const)(
+  "status and cancel do not wait for a stalled %s",
+  async (kind) => {
+    const { app, state, calls, finish } = await fixture();
+    await createJob(app.endpoint);
+    await job(app.endpoint, "/start", "POST");
+    finish();
+    await expect.poll(async () => (await job(app.endpoint)).json().phase).toBe("exited");
+    const hold = deferred();
+    if (kind === "result") state.holdResult = hold.promise;
+    else state.holdLogs = hold.promise;
+    const waiting = job(app.endpoint, `/${kind}`).catch(() => undefined);
+    try {
+      await expect
+        .poll(() =>
+          calls.some(
+            (line) =>
+              line.startsWith("GET ") && line.endsWith(kind === "result" ? "/archive" : "/logs"),
+          ),
+        )
+        .toBe(true);
+      expect((await job(app.endpoint)).json().evidence).toBe("stopped");
+      expect((await job(app.endpoint, "/cancel", "POST")).status).toBe(200);
+      await waiting;
+    } finally {
+      hold.release();
+    }
+  },
+);
+
+test("terminal proof and Engine timestamps survive deletion and a restart", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  await job(f.app.endpoint, "/start", "POST");
+  f.finish();
+  const wanted = { evidence: "stopped", startedAt: dead.StartedAt, finishedAt: dead.FinishedAt };
+  await expect.poll(async () => (await job(f.app.endpoint)).json()).toMatchObject(wanted);
+  expect((await job(f.app.endpoint, "", "DELETE")).json()).toMatchObject(wanted);
+  f.app.close();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint)).json()).toMatchObject({ ...wanted, phase: "deleted" });
+});
+test("missing container after an accepted start is not proof", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  await job(f.app.endpoint, "/start", "POST");
+  f.state.containers.clear();
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json()).toMatchObject({
+    phase: "unconfirmed",
+    evidence: "unknown",
+  });
+  expect((await job(f.app.endpoint, "", "DELETE")).status).toBe(409);
+});
+
+test("cancellation interrupts an incomplete tar header without waiting for the sender", async () => {
+  const { app, calls } = await fixture();
+  await createJob(app.endpoint);
+  const partial = request({
+    ...app.endpoint,
+    path: "/v1/jobs/job/input",
+    method: "PUT",
+    agent: false,
+    headers: fence,
+  });
+  partial.on("error", () => undefined);
+  clear.push(() => {
+    partial.destroy();
+  });
+  partial.write(rawTar().subarray(0, 32));
+  const before = calls.filter((line) => line.endsWith("/json")).length;
+  await expect
+    .poll(() => calls.filter((line) => line.endsWith("/json")).length)
+    .toBeGreaterThan(before);
+  expect((await job(app.endpoint, "/cancel", "POST")).status).toBe(200);
+  await expect
+    .poll(async () => (await job(app.endpoint)).json())
+    .toMatchObject({ phase: "cancelled", evidence: "never_started" });
+  expect(calls.some((line) => line.startsWith("PUT "))).toBe(false);
 });

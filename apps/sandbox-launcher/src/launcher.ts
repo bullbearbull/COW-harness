@@ -66,6 +66,7 @@ type Phase =
   | "interrupted"
   | "deleting"
   | "deleted";
+type Evidence = "never_started" | "stopped" | "unknown";
 type Reason = "cancelled" | "timed_out" | "interrupted";
 interface Spec {
   jobId: string;
@@ -83,6 +84,9 @@ interface Job extends Omit<Spec, "argv" | "cwd"> {
   cid?: string;
   exitCode?: number;
   proven?: boolean;
+  evidence?: Evidence;
+  startedAt?: string;
+  finishedAt?: string;
   startIntent?: boolean;
   reason?: Reason;
 }
@@ -99,6 +103,8 @@ interface Options {
 }
 const occupies = (job: Job) =>
   !["exited", "cancelled", "timed_out", "interrupted", "deleted"].includes(job.phase);
+const validTime = (value: unknown): value is string =>
+  typeof value === "string" && !value.startsWith("0001-") && Number.isFinite(Date.parse(value));
 const finished = (inspection: Inspection) => {
   const s = inspection.State;
   return (
@@ -106,9 +112,7 @@ const finished = (inspection: Inspection) => {
     s.Running === false &&
     s.Pid === 0 &&
     ["exited", "dead"].includes(s.Status ?? "") &&
-    !!s.FinishedAt &&
-    !s.FinishedAt.startsWith("0001-") &&
-    Number.isFinite(Date.parse(s.FinishedAt))
+    validTime(s.FinishedAt)
   );
 };
 const fail = (status: number, code: string): never => {
@@ -275,6 +279,8 @@ export async function launch(opts: Options) {
   const queues = new Map<string, Promise<unknown>>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const retries = new Map<string, ReturnType<typeof setTimeout>>();
+  const transfers = new Map<string, AbortController>();
+  const cancellations = new Map<string, Promise<void>>();
   let closed = false;
   let storageFailed = false;
   function save() {
@@ -352,12 +358,28 @@ export async function launch(opts: Options) {
     phase: j.phase,
     exitCode: j.exitCode,
     started: j.startIntent === true,
+    evidence: storageFailed ? "unknown" : (j.evidence ?? "unknown"),
+    ...(!storageFailed && j.evidence === "stopped"
+      ? { startedAt: j.startedAt, finishedAt: j.finishedAt }
+      : {}),
   });
+  async function transfer<T>(j: Job, action: (signal: AbortSignal) => Promise<T>) {
+    const controller = new AbortController();
+    transfers.set(j.jobId, controller);
+    try {
+      return await action(controller.signal);
+    } finally {
+      transfers.delete(j.jobId);
+    }
+  }
   function confirm(j: Job, s: Inspection) {
     if (!finished(s)) fail(409, "termination_unconfirmed");
     j.phase = j.reason ?? "exited";
     j.proven = true;
     j.exitCode = s.State?.ExitCode;
+    j.evidence = "stopped";
+    j.startedAt = validTime(s.State?.StartedAt) ? s.State.StartedAt : undefined;
+    j.finishedAt = s.State?.FinishedAt;
     clearRetry(j);
     saveBestEffort();
   }
@@ -372,6 +394,7 @@ export async function launch(opts: Options) {
   function uncertain(j: Job, attempt = 0) {
     j.phase = "unconfirmed";
     j.proven = false;
+    j.evidence = "unknown";
     saveBestEffort();
     if (retries.has(j.jobId)) return;
     const pending = later(
@@ -399,6 +422,9 @@ export async function launch(opts: Options) {
       if (!j.startIntent && (!s || s.State?.Status === "created")) {
         j.phase = j.reason ?? "interrupted";
         j.proven = false;
+        // A durable no-start intent and serialized admission are the evidence,
+        // not absence of a resource on a possibly failed Engine.
+        j.evidence = "never_started";
         clearRetry(j);
         saveBestEffort();
         return;
@@ -572,6 +598,25 @@ export async function launch(opts: Options) {
       }
     });
   }
+  async function cancelJob(j: Job, res: ServerResponse) {
+    transfers.get(j.jobId)?.abort();
+    if (!occupies(j) || j.phase === "deleting") return respond(res, 200, view(j));
+    j.reason ??= "cancelled";
+    saveBestEffort();
+    const busy = queues.has(j.jobId);
+    let task = cancellations.get(j.jobId);
+    if (!task) {
+      task = lock(j.jobId, async () => {
+        if (!closed && occupies(j) && j.phase !== "deleting") await stop(j);
+      }).finally(() => cancellations.delete(j.jobId));
+      cancellations.set(j.jobId, task);
+      void task.catch(() => undefined);
+    }
+    // Starting and stopping stay serialized; do not wait for upload, start
+    // acknowledgement, download, or log operations before acknowledging intent.
+    if (!busy) await task;
+    return respond(res, 200, view(j));
+  }
   async function route(req: IncomingMessage, res: ServerResponse) {
     if (closed) fail(503, "launcher_unavailable");
     if (req.method === "GET" && req.url === "/v1/health") {
@@ -581,7 +626,7 @@ export async function launch(opts: Options) {
     }
     if (req.method === "POST" && req.url === "/v1/jobs") return create(await parse(req), req, res);
     const match =
-      /^\/v1\/jobs\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?:\/(input|start|cancel|result))?$/.exec(
+      /^\/v1\/jobs\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?:\/(input|start|cancel|result|logs))?$/.exec(
         req.url ?? "",
       );
     const jobId = match?.[1];
@@ -592,43 +637,51 @@ export async function launch(opts: Options) {
       req.headers["x-cow-generation"] !== j.generation
     )
       fail(409, "job_conflict");
-    const cancel = req.method === "POST" && match?.[2] === "cancel";
-    if (!cancel) await ready();
+    if (req.method === "GET" && match?.[2] === undefined) return respond(res, 200, view(j));
+    if (req.method === "POST" && match?.[2] === "cancel") return cancelJob(j, res);
+    await ready();
     return lock(j.jobId, async () => {
-      if (!cancel && abandoned(req, res)) return;
+      if (abandoned(req, res)) return;
       if (closed) fail(503, "launcher_unavailable");
       switch (`${req.method}:${match?.[2] ?? ""}`) {
-        case "GET:":
-          return respond(res, 200, {
-            ...view(j),
-            ...(j.proven ? await engine.logs((await inspect(j)).Id) : {}),
-          });
         case "PUT:input": {
-          if (j.phase !== "prepared") break;
+          if (j.phase !== "prepared" || j.reason) break;
           if (Number(req.headers["content-length"] ?? 0) > archiveBytes)
             fail(413, "payload_too_large");
-          if ((await inspect(j)).State?.Status !== "created") break;
-          const stream = await tarInput(req);
-          j.phase = "uploading";
-          save();
-          // Only the Engine extracts this archive. The future Runner interface
-          // must validate paths and links before staging input or adopting results.
-          try {
-            await engine.upload(j.cid ?? "", stream);
-            j.phase = "ready";
-            save();
-            res.writeHead(204).end();
-            return;
-          } catch (e) {
-            j.phase = "interrupted";
-            save();
-            throw e;
-          }
+          if ((await inspect(j)).State?.Status !== "created" || j.reason) break;
+          return transfer(j, async (signal) => {
+            const abort = () => {
+              if (!req.complete) req.destroy();
+            };
+            signal.addEventListener("abort", abort, { once: true });
+            try {
+              const stream = await tarInput(req);
+              if (signal.aborted || j.reason) fail(409, "job_state_conflict");
+              j.phase = "uploading";
+              save();
+              try {
+                await engine.upload(j.cid ?? "", stream, signal);
+                if (signal.aborted || j.reason) fail(409, "job_state_conflict");
+                j.phase = "ready";
+                save();
+                res.writeHead(204).end();
+              } catch (e) {
+                if (!j.reason) {
+                  j.reason = "interrupted";
+                  // Let stop determine and durably record no-start evidence.
+                  await stop(j);
+                }
+                throw e;
+              }
+            } finally {
+              signal.removeEventListener("abort", abort);
+            }
+          });
         }
         case "POST:start":
-          if (!["ready", "prepared"].includes(j.phase)) break;
+          if (!["ready", "prepared"].includes(j.phase) || j.reason) break;
           await engine.verify();
-          if ((await inspect(j)).State?.Status !== "created") break;
+          if ((await inspect(j)).State?.Status !== "created" || j.reason) break;
           j.startIntent = true;
           j.phase = "starting";
           save();
@@ -643,22 +696,33 @@ export async function launch(opts: Options) {
           observe(j);
           saveBestEffort();
           return respond(res, 202, view(j));
-        case "POST:cancel":
-          if (!occupies(j) || j.phase === "deleting") return respond(res, 200, view(j));
-          j.reason ??= "cancelled";
-          saveBestEffort();
-          await stop(j);
-          return respond(res, 200, view(j));
+        case "GET:logs":
         case "GET:result": {
-          if (!j.proven || !finished(await inspect(j))) break;
-          const stream = await engine.send("GET", `${container(j)}/archive?path=%2Fworkspace`);
-          if (Number(stream.headers["content-length"] ?? 0) > archiveBytes) {
-            stream.destroy();
-            return fail(413, "payload_too_large");
-          }
-          res.setHeader("content-type", "application/x-tar");
-          await pipeline(stream, bounded(archiveBytes), res);
-          return;
+          if (!j.proven || j.phase === "deleted") break;
+          if (storageFailed) fail(503, "journal_unavailable");
+          return transfer(j, async (signal) => {
+            if (!finished(await inspect(j)) || signal.aborted) fail(409, "job_state_conflict");
+            if (storageFailed) fail(503, "journal_unavailable");
+            if (match?.[2] === "logs") {
+              const logs = await engine.logs(j.cid ?? "", signal);
+              if (signal.aborted) fail(409, "job_state_conflict");
+              return respond(res, 200, logs);
+            }
+            const stream = await engine.send(
+              "GET",
+              `${container(j)}/archive?path=%2Fworkspace`,
+              undefined,
+              undefined,
+              30_000,
+              signal,
+            );
+            if (Number(stream.headers["content-length"] ?? 0) > archiveBytes) {
+              stream.destroy();
+              return fail(413, "payload_too_large");
+            }
+            res.setHeader("content-type", "application/x-tar");
+            await pipeline(stream, bounded(archiveBytes), res, { signal });
+          });
         }
         case "DELETE:":
           if (j.phase === "deleted") return respond(res, 200, view(j));
@@ -696,6 +760,7 @@ export async function launch(opts: Options) {
     for (const t of timers) clearTimeout(t);
     timers.clear();
     retries.clear();
+    for (const transfer of transfers.values()) transfer.abort();
     srv.close();
     srv.closeAllConnections();
   }
