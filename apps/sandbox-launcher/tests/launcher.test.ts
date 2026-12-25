@@ -680,8 +680,14 @@ test("failed allocation releases its slot and uses the first reason", async () =
   const { app, state } = await fixture();
   state.failCreate = true;
   expect((await createJob(app.endpoint)).status).toBeGreaterThanOrEqual(500);
-  expect((await job(app.endpoint, "/cancel", "POST")).json().phase).toBe("interrupted");
-  expect((await job(app.endpoint, "", "DELETE")).json().phase).toBe("deleted");
+  expect((await job(app.endpoint, "/cancel", "POST")).json()).toMatchObject({
+    phase: "interrupted",
+    evidence: "never_started",
+  });
+  expect((await job(app.endpoint, "", "DELETE")).json()).toMatchObject({
+    phase: "deleted",
+    evidence: "never_started",
+  });
   state.failCreate = false;
   expect((await reply(app.endpoint, "/v1/jobs", "POST", { ...spec, jobId: "other" })).status).toBe(
     201,
@@ -1141,15 +1147,15 @@ test("contradictory created snapshot invalidates no-start proof before delete", 
   expect(f.state.containers.size).toBe(1);
 });
 
-test("a missing never-started container does not itself prove stop", async () => {
+test("durable no-start intent and missing container prove never started", async () => {
   const f = await fixture();
   await createJob(f.app.endpoint);
   f.state.containers.clear();
   expect((await job(f.app.endpoint, "/cancel", "POST")).json()).toMatchObject({
-    evidence: "unknown",
+    evidence: "never_started",
     started: false,
   });
-  expect((await job(f.app.endpoint, "", "DELETE")).json().evidence).toBe("unknown");
+  expect((await job(f.app.endpoint, "", "DELETE")).json().evidence).toBe("never_started");
 });
 test("a contradictory created snapshot remains unconfirmed after restart and absence", async () => {
   const f = await fixture();
@@ -1164,4 +1170,26 @@ test("a contradictory created snapshot remains unconfirmed after restart and abs
   const restarted = await f.boot();
   expect((await job(restarted.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
   expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
+});
+
+test("failed creation retains no-start proof after delete and restart", async () => {
+  const f = await fixture();
+  f.state.failCreate = true;
+  expect((await createJob(f.app.endpoint)).status).toBeGreaterThanOrEqual(500);
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json().evidence).toBe("never_started");
+  expect((await job(f.app.endpoint, "", "DELETE")).json().evidence).toBe("never_started");
+  f.app.close();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint)).json()).toMatchObject({
+    phase: "deleted",
+    evidence: "never_started",
+    started: false,
+  });
+});
+test("missing container after durable start intent remains unknown", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  await job(f.app.endpoint, "/start", "POST");
+  f.state.containers.clear();
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
 });

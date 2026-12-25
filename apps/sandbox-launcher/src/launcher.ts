@@ -445,11 +445,12 @@ export async function launch(opts: Options) {
       await dedicated();
       const s = await missing(inspect(j, false));
       if (!j.startIntent && !j.startUnverified && (!s || neverStarted(s))) {
-        j.phase = j.reason ?? "interrupted";
+        j.reason ??= "interrupted";
+        j.phase = j.reason;
         j.proven = false;
-        // Durable admission closure AND an inspected, consistent created state
-        // are required. A missing resource alone is not termination evidence.
-        j.evidence = s ? "never_started" : "unknown";
+        // Only this launcher can start, after persisting startIntent. Persist
+        // the closing reason and proof together; absence alone proves nothing.
+        j.evidence = "never_started";
         clearRetry(j);
         saveBestEffort();
         return;
