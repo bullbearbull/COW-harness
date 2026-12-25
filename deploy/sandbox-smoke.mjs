@@ -20,9 +20,10 @@ const arch = process.arch === "x64" ? "amd64" : process.arch;
 const stateDir = "/var/lib/cow-sandbox";
 const names = ["archive", "cancel", "restart", "bad-cwd"];
 
-function query(path, method = "GET", body, socketPath = socket) {
+function query(path, method = "GET", body, socketPath = socket, contentType) {
   return new Promise((resolve, reject) => {
     const headers = body ? { ...fence, "content-length": body.length } : fence;
+    if (contentType) headers["content-type"] = contentType;
     const req = request(
       { socketPath, path, method, headers, agent: false, signal: AbortSignal.timeout(16000) },
       (res) => {
@@ -271,7 +272,22 @@ if (process.argv[2] === "identify") {
       cwd: "probe.txt",
     };
     assert.equal((await query("/v1/jobs", "POST", Buffer.from(JSON.stringify(bad)))).status, 201);
-    assert.equal((await job("bad-cwd", "/input", "PUT", tarFile())).status, 204);
+    // Docker creates the working directory at allocation. Only this smoke
+    // fixture bypasses the launcher's noOverwriteDirNonDir archive protection.
+    const { Id: cid } = await inspect("bad-cwd");
+    assert.ok(/^[0-9a-f]{64}$/.test(cid));
+    assert.equal(
+      (
+        await query(
+          `/containers/${cid}/archive?path=%2Fworkspace`,
+          "PUT",
+          tarFile(),
+          engineSocket,
+          "application/x-tar",
+        )
+      ).status,
+      200,
+    );
     assert.equal((await job("bad-cwd", "/start", "POST")).status, 502);
     await job("bad-cwd", "/cancel", "POST");
     const proof = await wait(async () => {
