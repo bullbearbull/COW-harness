@@ -353,7 +353,7 @@ export class EngineGit implements FinalizationGit {
           },
         );
       },
-      keep: async (name, hash) => {
+      keep: async (name, hash, createOnly = false) => {
         const known = ref(name);
         await this.#run(dir, ["update-ref", known, sha(hash)]);
         const transfer = path.join(root, "clean.bundle");
@@ -370,10 +370,13 @@ export class EngineGit implements FinalizationGit {
             "--no-auto-maintenance",
             "--",
             transfer,
-            `${known}:${known}`,
+            createOnly ? known : `${known}:${known}`,
           ],
           { file: true },
         );
+        if (createOnly) {
+          await this.#run(vault, ["update-ref", known, sha(hash), "0".repeat(hash.length)]);
+        }
       },
       close: () => rm(root, { recursive: true, force: true }),
     };

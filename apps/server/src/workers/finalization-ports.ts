@@ -88,7 +88,7 @@ export interface Quarantine {
     repository: RepositoryIdentity | undefined,
   ): Promise<void>;
   /** Bundle reachable checked objects into an engine-only durable ref. */
-  keep(ref: string, sha: string): Promise<void>;
+  keep(ref: string, sha: string, createOnly?: boolean): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -103,7 +103,7 @@ export interface FinalizationGit {
   }): Promise<Quarantine>;
   inspectTemporary?(
     input: Parameters<FinalizationGit["inspect"]>[0],
-  ): Promise<Pick<Quarantine, "commits" | "scan" | "close">>;
+  ): Promise<Pick<Quarantine, "commits" | "scan" | "close" | "keep">>;
   retained(
     projectId: string,
     ref: string,

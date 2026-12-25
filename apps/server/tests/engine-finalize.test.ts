@@ -4514,6 +4514,8 @@ describe("engine-owned Git", () => {
       expect(await git.retained(projectId, ref)).toBeNull();
       await inspected.keep(ref, checked);
       expect(await git.retained(projectId, ref)).toBe(checked);
+      await expect(inspected.keep(ref, head, true)).rejects.toBeDefined();
+      expect(await git.retained(projectId, ref)).toBe(checked);
       expect(await git.isAncestor(projectId, from, checked)).toBe(true);
       const f = await fixture();
       const row = f.engine.board.getProject(f.projectId);

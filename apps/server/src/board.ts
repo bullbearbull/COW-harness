@@ -2100,9 +2100,81 @@ export class Board extends BoardData {
     this.#assertNotCleaning(issueId);
   }
 
+  /** Private terminal receipt, committed together with the held session release. */
+  recordBudgetWriteCancel(
+    projectId: string,
+    sessionId: string,
+    hold: { causeSeq: number; requestedAt: string; state: string; generation: number | null },
+    head: string,
+    generation: string,
+  ) {
+    const row = this.getSession(sessionId);
+    if (!row?.writes || row.state !== "canceled" || row.finalizedAt === null)
+      throw new ToolFailure("conflict", "The held session is not finalized.");
+    const key = `worker-budget-canceled:${sessionId}`;
+    this.#db
+      .insert(t.externalEffect)
+      .values({
+        key,
+        projectId,
+        inputHash: createHash("sha256").update(key).digest("hex"),
+        result: {
+          ...hold,
+          head,
+          runnerGeneration: generation,
+          issueId: row.issueId,
+          finalizedAt: row.finalizedAt,
+        },
+        createdAt: this.#clock.iso(),
+      })
+      .run();
+  }
+
+  #isBudgetCanceledRef(issue: IssueRow, ref: string, sha: string): boolean {
+    const prefix = "refs/cow/unpushed/";
+    if (!ref.startsWith(prefix)) return false;
+    const id = ref.slice(prefix.length);
+    const row = this.getSession(id);
+    const receipt = this.getExternal(`worker-budget-canceled:${id}`);
+    const proof = receipt?.result;
+    const preparation = this.getExternal(`worker-runner-preparation:${id}`);
+    const hold = this.#db
+      .select()
+      .from(t.projectBudgetSessionHold)
+      .where(
+        and(
+          eq(t.projectBudgetSessionHold.projectId, issue.projectId),
+          eq(t.projectBudgetSessionHold.sessionId, id),
+        ),
+      )
+      .get();
+    return Boolean(
+      row?.writes &&
+        row.issueId === issue.id &&
+        row.state === "canceled" &&
+        row.finalizedAt !== null &&
+        row.headSha === null &&
+        receipt?.projectId === issue.projectId &&
+        proof?.issueId === issue.id &&
+        proof?.head === sha &&
+        proof?.finalizedAt === row.finalizedAt &&
+        preparation?.projectId === issue.projectId &&
+        preparation.result?.issueId === issue.id &&
+        isGeneration(proof?.runnerGeneration) &&
+        preparation.result?.generation === proof.runnerGeneration &&
+        this.listUnpushed(issue.id).some((entry) => entry.ref === ref && entry.sha === sha) &&
+        hold &&
+        proof?.causeSeq === hold.causeSeq &&
+        proof?.requestedAt === hold.requestedAt &&
+        proof?.state === hold.state &&
+        proof?.generation === hold.generation,
+    );
+  }
+
   /** The owner may keep an exact ref even after closing the issue. */
   protectsPreservedRefFromClosedCleanup(issue: IssueRow, ref: string, sha: string): boolean {
     if (this.preservedDiscardState(issue.projectId, issue.id, ref, sha) !== "none") return true;
+    if (this.#isBudgetCanceledRef(issue, ref, sha)) return true;
     if (issue.threadId === null) return false;
     const owner = this.getProject(issue.projectId)?.ownerId;
     return this.listDecisions(issue.threadId).some((card) => {
