@@ -35,6 +35,20 @@ const conflictText = new Map(
   }),
 );
 
+const writeConflictText = new Map(
+  Object.entries({
+    stop_unconfirmed: "We couldn't confirm that this session is safe to cancel. It is still held.",
+    uncommitted_files: "The workspace has uncommitted files.",
+    workspace_changed: "The workspace changed.",
+    previous_publication: "Previous publication activity must be resolved first.",
+    preparation_missing: "The original preparation could not be verified.",
+    rejected_tail: "The saved commits did not pass verification.",
+    verification_limit: "Verification exceeded its limit.",
+    retained_ref_changed: "The retained reference changed.",
+    cancel_in_progress: "Cancellation is already in progress.",
+  }),
+);
+
 function signature(config: ProjectBudgetConfig | null): string {
   return JSON.stringify(Object.entries(config ?? {}).sort(([a], [b]) => a.localeCompare(b)));
 }
@@ -66,6 +80,7 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
   const [confirmed, setConfirmed] = useState("");
   const [actionError, setActionError] = useState("");
   const action = useRef(false);
+  const [cancelingWrite, setCancelingWrite] = useState("");
   const stop = view?.stop;
   const usage = view?.usage;
   const resumeInput = stop &&
@@ -78,23 +93,26 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
   const confirmation = JSON.stringify(resumeInput);
   const canResume =
     resumeInput && usage && !usage.thresholdReached && !usage.truncated && !stop?.finishing;
-  async function change(send: () => Promise<ProjectBudgetView>) {
+  async function change(send: () => Promise<ProjectBudgetView>, writeSession = "") {
     if (busy || action.current) return;
     action.current = true;
     setBusy(true);
     setConfirmed("");
+    setCancelingWrite(writeSession);
     setActionError("");
     try {
       setView(await send());
     } catch (failure) {
       setActionError(
         failure instanceof ApiError && failure.status === 409
-          ? (conflictText.get(failure.reason ?? "") ??
+          ? ((writeSession ? writeConflictText.get(failure.reason ?? "") : undefined) ??
+              conflictText.get(failure.reason ?? "") ??
               "The state changed. Review it and try again.")
           : errorMessage(failure),
       );
     } finally {
       action.current = false;
+      setCancelingWrite("");
       setBusy(false);
       setReload((count) => count + 1);
     }
@@ -207,21 +225,27 @@ export function ProjectBudgetPanel({ api, revision }: { api: ApiClient; revision
               {view.heldSessions.map((held) => (
                 <li key={held.sessionId}>
                   {held.roleId}: {held.sessionId} ({held.state})
-                  {held.writes ? (
-                    " — Write cancellation is not available yet."
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busy || !!stop}
-                      aria-label={`Cancel held read session ${held.sessionId}`}
-                      onClick={() => {
-                        if (!action.current && window.confirm("Cancel this held reading session?"))
-                          void change(() => api.cancelHeldBudgetSession(held));
-                      }}
-                    >
-                      Cancel
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={busy || !!stop}
+                    aria-label={`Cancel held ${held.writes ? "write" : "read"} session ${held.sessionId}`}
+                    onClick={() => {
+                      if (
+                        !action.current &&
+                        window.confirm(
+                          held.writes
+                            ? "Cancel this held write session? Its commits are kept and nothing is pushed."
+                            : "Cancel this held reading session?",
+                        )
+                      )
+                        void change(
+                          () => api.cancelHeldBudgetSession(held),
+                          held.writes ? held.sessionId : "",
+                        );
+                    }}
+                  >
+                    {cancelingWrite === held.sessionId ? "Canceling…" : "Cancel"}
+                  </button>
                 </li>
               ))}
             </ul>

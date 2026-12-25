@@ -194,7 +194,9 @@ function stoppedSetup(initial: TestBudgetView = stoppedView) {
       else
         current = {
           ...current,
-          heldSessions: current.heldSessions.filter((h) => h.sessionId !== "read"),
+          heldSessions: current.heldSessions.filter(
+            (h) => !String(url).endsWith(`/held/${h.sessionId}/cancel`),
+          ),
         };
     }
     return Response.json(current);
@@ -233,7 +235,7 @@ it("requires matching confirmation before resume and keeps draft and held sessio
   expect(await screen.findByText("Tracking")).toBeTruthy();
   expect((input as HTMLInputElement).value).toBe("14000");
   expect(screen.getByRole("button", { name: "Cancel held read session read" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /Cancel.*write/i })).toBeNull();
+  expect(screen.getByRole("button", { name: "Cancel held write session write" })).toBeTruthy();
   expect(screen.getByText(/More held sessions/)).toBeTruthy();
 });
 
@@ -379,6 +381,100 @@ it("retains the held read session after a cancel conflict and rereads without re
         s.fetch.mock.calls.filter(([, i]) => i?.method === "GET").length,
       ).toBeGreaterThanOrEqual(2),
     );
+  } finally {
+    confirmation.mockRestore();
+  }
+});
+
+const writeView = {
+  ...stoppedView,
+  status: "tracking",
+  stop: null,
+  heldSessions: stoppedView.heldSessions.map((h) => ({ ...h, state: "preserved" })),
+};
+
+it("asks before write cancellation and sends once only after confirming", async () => {
+  const s = stoppedSetup(writeView);
+  const button = await screen.findByRole("button", { name: "Cancel held write session write" });
+  const confirmation = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+  try {
+    await s.user.click(button);
+    expect(confirmation).toHaveBeenCalledWith(
+      "Cancel this held write session? Its commits are kept and nothing is pushed.",
+    );
+    expect(s.sent).not.toHaveBeenCalled();
+    await s.user.dblClick(button);
+    expect(s.sent).toHaveBeenCalledTimes(1);
+    expect(s.sent).toHaveBeenCalledWith("/api/projects/fixture/budget/held/write/cancel", {
+      causeSeq: 42,
+      requestedAt: stoppedView.stop.requestedAt,
+      state: "preserved",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Cancel held write session write" })).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: "Cancel held read session read" })).toBeTruthy();
+  } finally {
+    confirmation.mockRestore();
+  }
+});
+
+it.each([
+  [
+    "stop_unconfirmed",
+    "We couldn't confirm that this session is safe to cancel. It is still held.",
+  ],
+  ["uncommitted_files", "The workspace has uncommitted files."],
+  ["workspace_changed", "The workspace changed."],
+  ["previous_publication", "Previous publication activity must be resolved first."],
+  ["preparation_missing", "The original preparation could not be verified."],
+  ["rejected_tail", "The saved commits did not pass verification."],
+  ["verification_limit", "Verification exceeded its limit."],
+  ["retained_ref_changed", "The retained reference changed."],
+  ["cancel_in_progress", "Cancellation is already in progress."],
+  ["hold_changed", "The held session changed."],
+  ["project_stopped", "Resume the project before canceling a held session."],
+  ["unknown_reason", "The state changed. Review it and try again."],
+])("shows the write cancellation conflict %s without resending", async (reason, message) => {
+  const s = stoppedSetup(writeView);
+  s.reject(reason);
+  const confirmation = vi.spyOn(window, "confirm").mockReturnValue(true);
+  try {
+    await s.user.click(
+      await screen.findByRole("button", { name: "Cancel held write session write" }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toContain(message);
+    expect(s.sent).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Cancel held write session write" })).toBeTruthy();
+  } finally {
+    confirmation.mockRestore();
+  }
+});
+
+it("keeps a pending write cancel disabled without an early client timeout", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) =>
+    init?.method === "POST" ? pending : Response.json(writeView),
+  );
+  const confirmation = vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(
+    <ProjectBudgetPanel
+      api={new ApiClient({ baseUrl: "", projectId: "fixture", token: "fixture" }, fetch)}
+      revision={0}
+    />,
+  );
+  try {
+    const button = await screen.findByRole("button", { name: "Cancel held write session write" });
+    await userEvent.setup().dblClick(button);
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(button.textContent).toContain("Canceling");
+    const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.[1]?.signal).toBeUndefined();
+    await act(async () => release(Response.json({ ...writeView, heldSessions: [] })));
   } finally {
     confirmation.mockRestore();
   }
