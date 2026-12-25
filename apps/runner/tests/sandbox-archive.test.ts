@@ -763,3 +763,81 @@ it("keeps original ignore decisions for absent nested paths", async () => {
   expect(result.ignored).toBe(3);
   expect(result.changed.map((x) => x.path)).toEqual(["new/deep/child", "new/deep/sibling"]);
 });
+
+it.each([0, 1])("rejects a truncated Git listing %i with the bounded list error", async (which) => {
+  const { ws, archive, dir } = await fixture();
+  const git = vi.spyOn(ws, "runWorktreeGit");
+  if (which === 1) git.mockResolvedValueOnce({ stdout: Buffer.alloc(0), truncated: false });
+  git.mockResolvedValueOnce({ stdout: Buffer.from("a\0"), truncated: true });
+  await expect(archive()).rejects.toMatchObject({
+    error: { code: "limit", message: "Workspace file list limit exceeded." },
+  });
+  expect(git).toHaveBeenCalledTimes(which + 1);
+  for (const call of git.mock.calls)
+    expect(call[2]).toMatchObject({
+      maxBuffer: 32 * 1024 * 1024,
+      allowTruncated: true,
+      guarded: true,
+    });
+  expect(await readdir(dir)).toEqual([]);
+});
+
+it.each([0, 1])("counts raw NUL records in Git listing %i before decoding", async (which) => {
+  const { ws, archive, dir } = await fixture();
+  const git = vi.spyOn(ws, "runWorktreeGit");
+  if (which === 1) git.mockResolvedValueOnce({ stdout: Buffer.alloc(0), truncated: false });
+  git.mockResolvedValueOnce({ stdout: Buffer.from([0xff, 0, 0xff, 0]), truncated: false });
+  await expect(archive("bounded.tar", { entries: 1 })).rejects.toMatchObject({
+    error: { code: "limit", message: "Workspace file list limit exceeded." },
+  });
+  expect(git).toHaveBeenCalledTimes(which + 1);
+  expect(await readdir(dir)).toEqual([]);
+});
+
+it("rejects a link that traverses another name before a parent segment", async () => {
+  const { work, archive, dir } = await fixture();
+  await symlink(".", path.join(work, "a"));
+  await symlink("a/../outer", path.join(work, "b"));
+  await expect(archive()).rejects.toMatchObject({ error: { code: "invalid_input" } });
+  expect(await readdir(dir)).toEqual([]);
+});
+
+it("preserves leading parent segments in safe links during creation and inspection", async () => {
+  const { work, dir, archive, ws, issueId } = await fixture();
+  await mkdir(path.join(work, "lib"));
+  await writeFile(path.join(work, "lib", "x"), "file");
+  await mkdir(path.join(work, "links"));
+  await symlink("../lib/x", path.join(work, "links", "safe"));
+  const baseline = await archive();
+  expect(baseline.find((e) => e.path === "links/safe")).toMatchObject({
+    kind: "symlink",
+    target: "../lib/x",
+  });
+  const input = path.join(dir, "received.tar");
+  await writeFile(
+    input,
+    tarOutput([{ name: "workspace/links/safe", type: "2", target: "../lib/x" }]),
+  );
+  const result = await inspectSandboxArchive(ws, issueId, input, baseline, dir);
+  expect(result.deleted).not.toContain("links/safe");
+  expect(result.changed).toEqual([]);
+});
+
+it("rejects a formerly accepted traversing link during inspection as well", async () => {
+  const { dir, ws, issueId } = await fixture();
+  const input = path.join(dir, "received.tar");
+  await writeFile(
+    input,
+    tarOutput([
+      { name: "workspace/a", type: "2", target: "." },
+      { name: "workspace/b", type: "2", target: "a/../outer" },
+    ]),
+  );
+  const baseline = [
+    { path: "a", kind: "symlink" as const, mode: 0o755, size: 0, target: "." },
+    { path: "b", kind: "symlink" as const, mode: 0o755, size: 0, target: "a/../outer" },
+  ];
+  await expect(inspectSandboxArchive(ws, issueId, input, baseline, dir)).rejects.toMatchObject({
+    error: { code: "invalid_input" },
+  });
+});

@@ -80,10 +80,11 @@ function checkTarget(name: string, target: string) {
   )
     fail("Unsafe symbolic link", name);
   const stack = name.split("/").slice(0, -1);
+  let named = false;
   for (const part of target.split("/")) {
-    if (part === ".." && stack.pop() === undefined) fail("Link escapes workspace", name);
+    if (part === ".." && (named || stack.pop() === undefined)) fail("Link escapes workspace", name);
     if (part.toLowerCase() === ".git") fail("Link enters Git metadata", name);
-    if (part && part !== "." && part !== "..") stack.push(part);
+    if (part && part !== "." && part !== "..") named = true;
   }
 }
 function records(bytes: Buffer): Buffer[] {
@@ -251,10 +252,21 @@ async function archiveFile(
     await fd.close();
   }
 }
+function checkListLimit(stdout: Buffer, truncated: boolean, maxEntries: number) {
+  const exceeded = () => {
+    throw new RunnerError("limit", "Workspace file list limit exceeded.");
+  };
+  if (truncated || stdout.length > 32 * 1024 * 1024) exceeded();
+  let count = 0;
+  for (let offset = stdout.indexOf(0); offset >= 0; offset = stdout.indexOf(0, offset + 1)) {
+    if (++count > maxEntries) exceeded();
+  }
+}
 // Untracked special files omitted by Git are intentionally not enumerated.
-async function listedPaths(ws: Workspaces, issueId: string) {
-  const opts = { guarded: true, maxBuffer: 256 * 1024 * 1024 };
+async function listedPaths(ws: Workspaces, issueId: string, maxEntries: number) {
+  const opts = { guarded: true, maxBuffer: 32 * 1024 * 1024, allowTruncated: true };
   const stage = await ws.runWorktreeGit(issueId, ["ls-files", "--stage", "-z", "--cached"], opts);
+  checkListLimit(stage.stdout, stage.truncated, maxEntries);
   const tracked = new Set<string>();
   for (const item of records(stage.stdout)) {
     tracked.add(decode(item.subarray(item.indexOf(9) + 1)));
@@ -266,6 +278,7 @@ async function listedPaths(ws: Workspaces, issueId: string) {
     ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     opts,
   );
+  checkListLimit(listed.stdout, listed.truncated, maxEntries);
   return { names: [...new Set(records(listed.stdout).map(decode))].sort(), tracked };
 }
 async function parents(
@@ -330,7 +343,6 @@ export async function createSandboxArchive(
   limits: ArchiveLimits = {},
 ): Promise<ArchiveEntry[]> {
   const work = await ws.requireWorktree(issueId);
-  const { names, tracked } = await listedPaths(ws, issueId);
   const seen = new Map<string, ArchiveEntry>();
   if (
     !Number.isSafeInteger(limits.bytes ?? 0) ||
@@ -339,6 +351,11 @@ export async function createSandboxArchive(
     (limits.entries ?? 0) < 0
   )
     fail("Invalid archive limits");
+  const { names, tracked } = await listedPaths(
+    ws,
+    issueId,
+    Math.min(limits.entries ?? 100000, 100000),
+  );
   const fd = await open(output, "wx", 0o600).catch((e) => {
     throw new RunnerError(
       errorCode(e) === "EEXIST" ? "invalid_input" : "upstream",
