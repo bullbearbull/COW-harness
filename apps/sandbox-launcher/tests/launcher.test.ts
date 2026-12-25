@@ -110,7 +110,7 @@ interface Resource {
   Id: string;
   name: string;
   Config: { Labels?: Record<string, string> };
-  state: typeof fresh;
+  state: typeof fresh & { StartedAt?: string };
 }
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "sbx-test-"));
@@ -1107,4 +1107,61 @@ test("cancellation interrupts an incomplete tar header without waiting for the s
     .poll(async () => (await job(app.endpoint)).json())
     .toMatchObject({ phase: "cancelled", evidence: "never_started" });
   expect(calls.some((line) => line.startsWith("PUT "))).toBe(false);
+});
+
+test.each([
+  { ...fresh, Running: true },
+  { ...fresh, Pid: 123 },
+  { ...fresh, StartedAt: dead.StartedAt },
+  { ...fresh, FinishedAt: dead.FinishedAt },
+])(
+  "contradictory created snapshot cannot prove never-started or admit a start",
+  async (snapshot) => {
+    const f = await fixture();
+    await createJob(f.app.endpoint);
+    const resource = [...f.state.containers.values()][0];
+    if (!resource) throw Error("missing fixture container");
+    resource.state = snapshot;
+    f.state.ignoreKill = true;
+    expect((await job(f.app.endpoint, "/start", "POST")).status).toBe(409);
+    expect(f.calls.some((line) => line.endsWith("/start"))).toBe(false);
+    expect((await job(f.app.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
+    expect((await job(f.app.endpoint, "", "DELETE")).status).toBe(409);
+  },
+);
+test("contradictory created snapshot invalidates no-start proof before delete", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json().evidence).toBe("never_started");
+  const resource = [...f.state.containers.values()][0];
+  if (!resource) throw Error("missing fixture container");
+  resource.state = { ...fresh, Running: true, Pid: 123 };
+  expect((await job(f.app.endpoint, "", "DELETE")).status).toBe(409);
+  expect((await job(f.app.endpoint)).json().evidence).toBe("unknown");
+  expect(f.state.containers.size).toBe(1);
+});
+
+test("a missing never-started container does not itself prove stop", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  f.state.containers.clear();
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json()).toMatchObject({
+    evidence: "unknown",
+    started: false,
+  });
+  expect((await job(f.app.endpoint, "", "DELETE")).json().evidence).toBe("unknown");
+});
+test("a contradictory created snapshot remains unconfirmed after restart and absence", async () => {
+  const f = await fixture();
+  await createJob(f.app.endpoint);
+  const resource = [...f.state.containers.values()][0];
+  if (!resource) throw Error("missing fixture container");
+  resource.state = { ...fresh, Pid: 123 };
+  f.state.ignoreKill = true;
+  expect((await job(f.app.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
+  f.app.close();
+  f.state.containers.clear();
+  const restarted = await f.boot();
+  expect((await job(restarted.endpoint, "/cancel", "POST")).json().evidence).toBe("unknown");
+  expect((await job(restarted.endpoint, "", "DELETE")).status).toBe(409);
 });

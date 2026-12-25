@@ -88,6 +88,7 @@ interface Job extends Omit<Spec, "argv" | "cwd"> {
   startedAt?: string;
   finishedAt?: string;
   startIntent?: boolean;
+  startUnverified?: boolean;
   reason?: Reason;
 }
 interface Journal {
@@ -105,6 +106,18 @@ const occupies = (job: Job) =>
   !["exited", "cancelled", "timed_out", "interrupted", "deleted"].includes(job.phase);
 const validTime = (value: unknown): value is string =>
   typeof value === "string" && !value.startsWith("0001-") && Number.isFinite(Date.parse(value));
+const neverStarted = (inspection: Inspection) => {
+  const s = inspection.State;
+  const zero = (value: unknown) =>
+    value === undefined || (typeof value === "string" && value.startsWith("0001-"));
+  return (
+    s?.Status === "created" &&
+    s.Running === false &&
+    s.Pid === 0 &&
+    zero(s.StartedAt) &&
+    zero(s.FinishedAt)
+  );
+};
 const finished = (inspection: Inspection) => {
   const s = inspection.State;
   return (
@@ -372,6 +385,18 @@ export async function launch(opts: Options) {
       transfers.delete(j.jobId);
     }
   }
+  function questionStart(j: Job) {
+    j.startUnverified = true;
+    j.evidence = "unknown";
+    j.proven = false;
+    saveBestEffort();
+  }
+  async function requireCreated(j: Job) {
+    if (j.startUnverified || !neverStarted(await inspect(j))) {
+      questionStart(j);
+      fail(409, "job_state_conflict");
+    }
+  }
   function confirm(j: Job, s: Inspection) {
     if (!finished(s)) fail(409, "termination_unconfirmed");
     j.phase = j.reason ?? "exited";
@@ -419,17 +444,18 @@ export async function launch(opts: Options) {
     try {
       await dedicated();
       const s = await missing(inspect(j, false));
-      if (!j.startIntent && (!s || s.State?.Status === "created")) {
+      if (!j.startIntent && !j.startUnverified && (!s || neverStarted(s))) {
         j.phase = j.reason ?? "interrupted";
         j.proven = false;
-        // A durable no-start intent and serialized admission are the evidence,
-        // not absence of a resource on a possibly failed Engine.
-        j.evidence = "never_started";
+        // Durable admission closure AND an inspected, consistent created state
+        // are required. A missing resource alone is not termination evidence.
+        j.evidence = s ? "never_started" : "unknown";
         clearRetry(j);
         saveBestEffort();
         return;
       }
       if (!s) return fail(409, "termination_unconfirmed");
+      if (!j.startIntent) questionStart(j);
       if (!finished(s)) {
         if (!force && !attempt && j.reason !== "interrupted")
           await engine.json("POST", `${container(j)}/stop?t=5`).catch(() => undefined);
@@ -447,8 +473,13 @@ export async function launch(opts: Options) {
   async function remove(j: Job) {
     const s = await missing(inspect(j));
     if (s) {
-      if ((j.startIntent || s.State?.Status !== "created") && !finished(s))
+      if (
+        ((j.startIntent || j.startUnverified || !neverStarted(s)) && !finished(s)) ||
+        (j.evidence === "never_started" && !neverStarted(s))
+      ) {
+        questionStart(j);
         fail(409, "termination_unconfirmed");
+      }
       await engine.json("DELETE", container(j));
       if (await missing(inspect(j))) fail(409, "removal_unconfirmed");
     }
@@ -648,7 +679,8 @@ export async function launch(opts: Options) {
           if (j.phase !== "prepared" || j.reason) break;
           if (Number(req.headers["content-length"] ?? 0) > archiveBytes)
             fail(413, "payload_too_large");
-          if ((await inspect(j)).State?.Status !== "created" || j.reason) break;
+          await requireCreated(j);
+          if (j.reason) break;
           return transfer(j, async (signal) => {
             const abort = () => {
               if (!req.complete) req.destroy();
@@ -681,7 +713,8 @@ export async function launch(opts: Options) {
         case "POST:start":
           if (!["ready", "prepared"].includes(j.phase) || j.reason) break;
           await engine.verify();
-          if ((await inspect(j)).State?.Status !== "created" || j.reason) break;
+          await requireCreated(j);
+          if (j.reason) break;
           j.startIntent = true;
           j.phase = "starting";
           save();
