@@ -41,6 +41,7 @@ import {
   RepositoryIdentityMismatch,
   type TerminalOutcome,
 } from "./finalization-ports.js";
+import type { HeldCancelRequest } from "./project-budget-resume.js";
 import {
   PRESERVATION_BLOCKED_NOTICE,
   REDACTED_RESULT_NOTICE,
@@ -123,12 +124,51 @@ export class WorkerFinalizer {
     this.#deps = deps;
   }
 
+  readonly #budgetCancels = new Set<string>();
+
+  async cancelBudgetWrite(
+    request: HeldCancelRequest,
+    settle: (id: string, signal: AbortSignal) => Promise<void>,
+  ) {
+    const { id, sessionId, owner, input } = request;
+    const reject = (reason: string) => ({ ok: false as const, reason });
+    if (this.#budgetCancels.has(sessionId)) return reject("cancel_in_progress");
+    const signal = this.#signal(AbortSignal.timeout(30_000)) ?? AbortSignal.timeout(30_000);
+    this.#budgetCancels.add(sessionId);
+    const task = this.#budgetCancel(sessionId, input, settle, signal, { id, owner }).finally(() =>
+      this.#budgetCancels.delete(sessionId),
+    );
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        task,
+        new Promise<ReturnType<typeof reject>>((resolve) => {
+          onAbort = () => resolve(reject("stop_unconfirmed"));
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   /** Human cancel preflight only; never call for a view or periodic polling. */
   async preflightBudgetCancel(
     id: string,
     expected: { causeSeq: number; requestedAt: string; state: "requested" | "preserved" },
     settle: (id: string, signal: AbortSignal) => Promise<void>,
     parent: AbortSignal,
+  ) {
+    return this.#budgetCancel(id, expected, settle, parent);
+  }
+
+  async #budgetCancel(
+    id: string,
+    expected: { causeSeq: number; requestedAt: string; state: "requested" | "preserved" },
+    settle: (id: string, signal: AbortSignal) => Promise<void>,
+    parent: AbortSignal,
+    release?: { id: string; owner: string },
   ) {
     const { board, log, workspace, git } = this.#deps;
     const signal = this.#signal(parent) ?? parent;
@@ -137,6 +177,8 @@ export class WorkerFinalizer {
       signal.throwIfAborted();
       const target = this.#target(id);
       const base = target.row.publicationAnchor?.base;
+      if (release && (release.id !== target.project.id || release.owner !== target.project.ownerId))
+        return reject("hold_changed");
       const snapshot = () => ({
         hold: budgetCancelSnapshot(log, target.project.id, id),
         row: board.getSession(id),
@@ -145,6 +187,7 @@ export class WorkerFinalizer {
         people: board.listActors("human"),
         finish: board.getFinish(id),
         proof: board.getExternal(`worker-runner-preparation:${id}`),
+        ...(release ? { unpushed: board.listUnpushed(target.issue.id) } : {}),
       });
       const before = snapshot();
       const hold = before.hold;
@@ -163,6 +206,7 @@ export class WorkerFinalizer {
         return reject("hold_changed");
       const finish = before.finish;
       if (
+        target.row.headSha !== null ||
         finish?.proposal ||
         finish?.plan ||
         finish?.rejected ||
@@ -188,7 +232,7 @@ export class WorkerFinalizer {
         return reject("stop_unconfirmed");
       const unchanged = () =>
         !this.#inFlight.has(id) &&
-        !this.#recovering.has(id) &&
+        !this.#recovering.has(target.issue.id) &&
         !board.workerBudgetBlock(target.project.id) &&
         proof.owner === workspace.preparationOwner?.() &&
         isDeepStrictEqual(before, snapshot());
@@ -201,12 +245,73 @@ export class WorkerFinalizer {
         if (!result || !unchanged()) throw new ToolFailure("conflict", "Held session changed.");
         return result;
       };
+      // Ordinary finalization can create these refs before its SQL plan is written.
+      const noPriorCheckpoints = async () => {
+        for (const ref of [target.reset, target.candidate]) {
+          if ((await git.retained(target.project.id, ref)) !== null) return false;
+          signal.throwIfAborted();
+          if (!unchanged()) return false;
+        }
+        return true;
+      };
+      const retain = async (head: string, quarantine?: Pick<Quarantine, "keep">) => {
+        if (!release) return { ok: true as const };
+        if (!(await noPriorCheckpoints())) return reject("previous_publication");
+        const hasCommits = head !== base;
+        const current = await git.retained(target.project.id, target.unpushed);
+        signal.throwIfAborted();
+        if (!unchanged()) return reject("hold_changed");
+        if (board.listUnpushed(target.issue.id).some(({ ref }) => ref === target.unpushed))
+          return reject("previous_publication");
+        if (current !== null && (!hasCommits || current !== head))
+          return reject("retained_ref_changed");
+        if (hasCommits && current === null) {
+          if (!quarantine) return reject("verification_limit");
+          await quarantine.keep(target.unpushed, head, true);
+          signal.throwIfAborted();
+          if (!unchanged()) return reject("hold_changed");
+        }
+        if ((await git.retained(target.project.id, target.unpushed)) !== (hasCommits ? head : null))
+          return reject("retained_ref_changed");
+        return { ok: true as const };
+      };
+      const complete = async (head: string) => {
+        if (!release) return { ok: true as const, head, generation };
+        const hasCommits = head !== base;
+        if (!(await noPriorCheckpoints())) return reject("previous_publication");
+        const last = await checked();
+        if (last.dirty || last.head !== head) return reject("workspace_changed");
+        if ((await git.retained(target.project.id, target.unpushed)) !== (hasCommits ? head : null))
+          return reject("retained_ref_changed");
+        signal.throwIfAborted();
+        const committed = log.transaction(() => {
+          signal.throwIfAborted();
+          if (!unchanged() || board.getProject(release.id)?.ownerId !== release.owner) return false;
+          if (hasCommits) board.recordUnpushed(target.issue.id, target.unpushed, head);
+          board.setSessionState(id, "canceled", {
+            projectId: target.project.id,
+            threadId: target.issue.threadId,
+            actor: { kind: "human", id: release.owner },
+            trust: "principal",
+          });
+          board.finalizeSession(id, this.#meta(target), {
+            headSha: null,
+            filesChanged: [],
+            ...(hasCommits ? { unpushedRef: target.unpushed } : {}),
+          });
+          board.recordBudgetWriteCancel(target.project.id, id, hold, head, generation);
+          return true;
+        }, "immediate");
+        return committed ? { ok: true as const, head, generation } : reject("hold_changed");
+      };
       const first = await checked();
       if (first.dirty) return reject("uncommitted_files");
       if (first.head === base) {
         const second = await checked();
         if (second.dirty || second.head !== base) return reject("workspace_changed");
-        return { ok: true as const, head: base, generation };
+        const saved = await retain(base);
+        if (!saved.ok) return saved;
+        return await complete(base);
       }
       const bundle = await workspace.budgetCancelBundle(id, generation, first.head);
       const second = await checked();
@@ -234,12 +339,14 @@ export class WorkerFinalizer {
         if (accepted !== first.head) return reject("rejected_tail");
         const last = await checked();
         if (last.dirty || last.head !== first.head) return reject("workspace_changed");
+        const saved = await retain(first.head, quarantine);
+        if (!saved.ok) return saved;
       } finally {
         await quarantine.close();
       }
       signal.throwIfAborted();
       if (!unchanged()) return reject("hold_changed");
-      return { ok: true as const, head: first.head, generation };
+      return await complete(first.head);
     } catch (error) {
       return reject(
         error instanceof ToolFailure && error.error.code === "limit"

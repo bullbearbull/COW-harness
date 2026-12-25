@@ -50,6 +50,7 @@ import {
   RepairCleanupFailure,
   RepositoryIdentityMismatch,
 } from "../src/workers/finalization-ports.js";
+import { PreservedRefs } from "../src/workers/preserved-refs.js";
 import {
   PRESERVATION_BLOCKED_NOTICE,
   REDACTED_HOLD_STORAGE_NOTICE,
@@ -4514,6 +4515,8 @@ describe("engine-owned Git", () => {
       expect(await git.retained(projectId, ref)).toBeNull();
       await inspected.keep(ref, checked);
       expect(await git.retained(projectId, ref)).toBe(checked);
+      await expect(inspected.keep(ref, head, true)).rejects.toBeDefined();
+      expect(await git.retained(projectId, ref)).toBe(checked);
       expect(await git.isAncestor(projectId, from, checked)).toBe(true);
       const f = await fixture();
       const row = f.engine.board.getProject(f.projectId);
@@ -5609,11 +5612,11 @@ it.each([
 
 it
   .runIf(process.platform === "linux")
-  .each(["committed", "running", "base", "base-head", "base-dirty"])(
+  .each(["committed", "running", "base", "base-head", "base-dirty", "discard"])(
   "checks actual Runner and temporary Git quarantine without altering held artifacts (%s)",
   async (mode) => {
     const gone = mode !== "running";
-    const committed = mode === "committed" || mode === "running";
+    const committed = mode === "committed" || mode === "running" || mode === "discard";
     const f = await fixture();
     const { board, log, database } = f.engine;
     const { sqlite } = database;
@@ -5756,19 +5759,23 @@ it
         new AbortController().signal,
       );
       expect(result).toEqual(
-        mode === "committed" || mode === "base"
+        mode === "committed" || mode === "discard" || mode === "base"
           ? { ok: true, head, generation }
           : { ok: false, reason: mode === "running" ? "stop_unconfirmed" : "workspace_changed" },
       );
-      expect(settlements).toBe(mode === "committed" ? 3 : gone ? 2 : 1);
+      expect(settlements).toBe(mode === "committed" || mode === "discard" ? 3 : gone ? 2 : 1);
       expect(termination).toHaveBeenCalledTimes(
-        mode === "committed" ? 3 : mode === "base" || mode === "base-head" ? 2 : 1,
+        mode === "committed" || mode === "discard"
+          ? 3
+          : mode === "base" || mode === "base-head"
+            ? 2
+            : 1,
       );
       for (const args of termination.mock.calls)
         expect(args[0]).toEqual({ issueId: f.issueId, sessionId: f.session, generation });
-      expect(exported).toHaveBeenCalledTimes(mode === "committed" ? 1 : 0);
-      expect(inspected).toHaveBeenCalledTimes(mode === "committed" ? 1 : 0);
-      if (mode === "committed")
+      expect(exported).toHaveBeenCalledTimes(mode === "committed" || mode === "discard" ? 1 : 0);
+      expect(inspected).toHaveBeenCalledTimes(mode === "committed" || mode === "discard" ? 1 : 0);
+      if (mode === "committed" || mode === "discard")
         expect(exported).toHaveBeenCalledWith({
           issueId: f.issueId,
           sessionId: f.session,
@@ -5794,8 +5801,332 @@ it
         expect(await readFile(temp, "utf8")).toBe("temporary");
         expect(records.intents).toEqual([expect.objectContaining({ id: intent })]);
       }
+      if (mode === "committed" || mode === "discard" || mode === "base") {
+        const ref = `refs/cow/unpushed/${f.session}`;
+        expect(
+          await finalizer.cancelBudgetWrite(
+            { id: f.projectId, sessionId: f.session, owner: f.ownerId, input: hold },
+            async () => {},
+          ),
+        ).toEqual({ ok: true, head, generation });
+        expect(board.getSession(f.session)).toMatchObject({ state: "canceled", headSha: null });
+        expect(await git.retained(f.projectId, ref)).toBe(committed ? head : null);
+        expect(testGit(work, "for-each-ref")).toBe(refsExpected);
+        expect(testGit(work, "rev-parse", "HEAD")).toBe(head);
+        expect(await readFile(path.join(work, "src/file.ts"), "utf8")).toBe(contentsExpected);
+        expect((await client.status(f.issueId)).generation).toBe(generation);
+        if (mode === "discard") {
+          const issue = board.getIssue(f.issueId);
+          if (!issue) throw new Error("Fixture issue missing.");
+          const refs = new PreservedRefs(
+            board,
+            log,
+            f.engine.ids,
+            f.engine.messages,
+            f.engine.system.id,
+            { workspace, git },
+          );
+          const decision = refs.request(issue, f.ownerId, ref, head);
+          refs.choose(board.getIssue(f.issueId) ?? issue, f.ownerId, decision, 1);
+          expect(
+            await refs.execute(board.getIssue(f.issueId) ?? issue, f.ownerId, decision),
+          ).toEqual({ discarded: true });
+          expect(await git.retained(f.projectId, ref)).toBeNull();
+          expect(board.listUnpushed(f.issueId)).toEqual([]);
+          return;
+        }
+        const next = await ok(f, f.call, "worker_call", {
+          issueId: f.issueId,
+          role: "worker",
+          directive: "Continue the fixture.",
+          reason: "Test next worker.",
+        });
+        const nextId = String(next.sessionId);
+        expect(nextId).not.toBe(f.session);
+        f.repo.branches.set(`${REPO}:main`, base);
+        board.pinSessionPublication(nextId, { expected: null, base });
+        const request = {
+          issueId: f.issueId,
+          sessionId: nextId,
+          branch: BRANCH,
+          baseRef: "main",
+          unpushedRefs: committed ? [ref] : [],
+        };
+        const dirty = path.join(work, "new.tmp");
+        await writeFile(dirty, "do not overwrite");
+        await expect(
+          workspace.prepare(request, new AbortController().signal),
+        ).rejects.toBeDefined();
+        expect(await readFile(dirty, "utf8")).toBe("do not overwrite");
+        expect(await git.retained(f.projectId, ref)).toBe(committed ? head : null);
+        await rm(dirty);
+        const result = await workspace.prepare(request, new AbortController().signal);
+        expect(result.head).toBe(base);
+        expect(result.runnerGeneration).not.toBe(generation);
+        expect(testGit(work, "rev-parse", "HEAD")).toBe(base);
+        expect(await readFile(path.join(work, "src/file.ts"), "utf8")).toBe("base\n");
+        if (committed) {
+          expect(board.listVerifiedRunnerCheckpoints(nextId)).toEqual([
+            expect.objectContaining({ source: ref, sha: head, slot: 0 }),
+          ]);
+        }
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   },
 );
+
+it.each([
+  "committed",
+  "base",
+  "conflicting-ref",
+  "changed-after-retain",
+  "retry",
+  "db-failure",
+  "ref-readback",
+  "budget-stop",
+  "old-reset",
+  "old-candidate",
+  "owner-changed",
+  "generation-changed",
+  "timeout",
+] as const)(
+  "cancels only an exact stopped held write, retaining its checked ref without touching the worktree (%s)",
+  async (mode) => {
+    const f = await fixture();
+    const { board, log, database } = f.engine;
+    const generation = "10000000-0000-4000-8000-000000000000";
+    const runnerOwner = "fixture-runner-owner";
+    const head = mode === "base" ? BASE : CLEAN;
+    board.pinSessionPublication(f.session, { expected: null, base: BASE });
+    board.recordRunnerPreparation(f.projectId, f.session, f.issueId, runnerOwner, generation);
+    stopProjectBudget(f.engine, f.projectId);
+    database.sqlite
+      .prepare(
+        "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+      )
+      .run(f.projectId, f.engine.clock.iso());
+    requestRuntimeHold(log, f.projectId, f.session, true)?.();
+    database.sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.projectId);
+    const hold = database.sqlite
+      .prepare(
+        "SELECT cause_seq AS causeSeq, requested_at AS requestedAt,state FROM project_budget_session_hold WHERE session_id=?",
+      )
+      .get(f.session) as { causeSeq: number; requestedAt: string; state: "preserved" };
+    const ref = `refs/cow/unpushed/${f.session}`;
+    if (mode === "conflicting-ref") f.git.refs.set(ref, OTHER);
+    if (mode === "retry") f.git.refs.set(ref, CLEAN);
+    if (mode === "old-reset" || mode === "old-candidate") {
+      f.git.refs.set(`refs/cow/${mode === "old-reset" ? "reset" : "candidate"}/${f.session}`, BASE);
+      f.git.refs.set(ref, CLEAN);
+    }
+    const otherOwner = f.engine.addPerson({ handle: "other-owner", displayName: "Other Owner" });
+    const deadline = new AbortController();
+    if (mode === "timeout") vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    const workspace = Object.assign(f.workspace, {
+      preparationOwner: () => runnerOwner,
+      budgetCancelCheck: async (_id: string, exact: string) => {
+        expect(exact).toBe(generation);
+        if (mode === "generation-changed" && f.git.refs.has(ref))
+          throw new ToolFailure("conflict", "Generation changed.");
+        return {
+          head: mode === "changed-after-retain" && f.git.refs.has(ref) ? OTHER : head,
+          dirty: false,
+        };
+      },
+      budgetCancelBundle: async () => new Uint8Array([1]),
+    });
+    const git = Object.assign(f.git, { inspectTemporary: f.git.inspect.bind(f.git) });
+    const retained = git.retained.bind(git);
+    if (mode === "ref-readback") {
+      vi.spyOn(git, "retained").mockImplementation(async (project, name) => {
+        const value = await retained(project, name);
+        return value === CLEAN ? OTHER : value;
+      });
+    }
+    const finalize =
+      mode === "db-failure"
+        ? vi.spyOn(board, "finalizeSession").mockImplementationOnce(() => {
+            throw Error("fixture transaction failure");
+          })
+        : undefined;
+    if (["budget-stop", "owner-changed", "timeout"].includes(mode)) {
+      vi.spyOn(git, "retained").mockImplementation(async (project, name) => {
+        const value = await retained(project, name);
+        if (value === CLEAN && name === ref) {
+          if (mode === "budget-stop") stopProjectBudget(f.engine, f.projectId);
+          if (mode === "owner-changed")
+            database.sqlite
+              .prepare("UPDATE project SET owner_id=? WHERE id=?")
+              .run(otherOwner.id, f.projectId);
+          if (mode === "timeout") deadline.abort();
+        }
+        return value;
+      });
+    }
+    const finalizer = new WorkerFinalizer({
+      board,
+      log,
+      workspace,
+      git,
+      repo: f.repo,
+      ids: f.engine.ids,
+      systemActorId: f.engine.system.id,
+    });
+    const result = await finalizer.cancelBudgetWrite(
+      { id: f.projectId, sessionId: f.session, owner: f.ownerId, input: hold },
+      async () => {},
+    );
+    const accepted = mode === "committed" || mode === "base" || mode === "retry";
+    expect(result.ok).toBe(accepted);
+    const row = board.getSession(f.session);
+    expect(row?.state === "canceled").toBe(accepted);
+    expect(row?.finalizedAt !== null).toBe(accepted);
+    expect(f.git.refs.get(ref)).toBe(
+      mode === "base" ? undefined : mode === "conflicting-ref" ? OTHER : CLEAN,
+    );
+    if (mode === "old-reset" || mode === "old-candidate") {
+      expect(result).toEqual({ ok: false, reason: "previous_publication" });
+      expect(
+        f.git.refs.get(`refs/cow/${mode === "old-reset" ? "reset" : "candidate"}/${f.session}`),
+      ).toBe(BASE);
+    }
+    if (accepted && mode !== "base") {
+      expect(board.listUnpushed(f.issueId)).toEqual([{ issueId: f.issueId, ref, sha: CLEAN }]);
+      const issue = board.getIssue(f.issueId);
+      if (!issue) throw new Error("Fixture issue missing.");
+      expect(board.protectsPreservedRefFromClosedCleanup(issue, ref, CLEAN)).toBe(true);
+      expect(board.protectsPreservedRefFromClosedCleanup(issue, ref, OTHER)).toBe(false);
+      board.updateIssue(f.issueId, { statusId: "done" }, boardMeta(f));
+      await finalizer.cleanupClosed(f.issueId);
+      expect(f.git.refs.get(ref)).toBe(CLEAN);
+    } else expect(board.listUnpushed(f.issueId)).toEqual([]);
+    expect(f.git.pushes).toEqual([]);
+    expect(
+      f.workspace.operations.every((op) => ["git-inspect", "close-quarantine"].includes(op)),
+    ).toBe(true);
+    if (mode === "db-failure" || mode === "ref-readback") {
+      finalize?.mockRestore();
+      vi.restoreAllMocks();
+      const dir = await mkdtemp(path.join(tmpdir(), "cow-release-crash-"));
+      scratch.push(dir);
+      const databasePath = path.join(dir, "reopened.sqlite");
+      await database.sqlite.backup(databasePath);
+      await f.engine.close();
+      const quiet = scriptedModel([]).model;
+      const reopened = new Engine({
+        databasePath,
+        clock: f.clock,
+        repo: f.repo,
+        workers: new FakeWorkers(),
+        models: { coordinator: { model: quiet }, orchestrator: { model: quiet } },
+        defaults: { coordinator: "coordinator", orchestrator: "orchestrator" },
+      });
+      databases.push(reopened);
+      const recovered = new WorkerFinalizer({
+        board: reopened.board,
+        log: reopened.log,
+        workspace,
+        git,
+        repo: f.repo,
+        ids: reopened.ids,
+        systemActorId: reopened.system.id,
+      });
+      await recovered.recover();
+      expect(reopened.board.getSession(f.session)?.finalizedAt).toBeNull();
+      expect(
+        await recovered.cancelBudgetWrite(
+          { id: f.projectId, sessionId: f.session, owner: f.ownerId, input: hold },
+          async () => {},
+        ),
+      ).toMatchObject({ ok: true });
+      expect(reopened.board.getSession(f.session)?.state).toBe("canceled");
+    }
+  },
+);
+
+it("routes owner-only held write cancellation through the API exactly once", async () => {
+  const workspace = new TestWorkspace();
+  const git = new TestGit(new FakeRepo(), workspace.operations);
+  const generation = "10000000-0000-4000-8000-000000000000";
+  const runnerOwner = "fixture-runner-owner";
+  const entered = deferred<void>();
+  const proceed = deferred<void>();
+  let checks = 0;
+  Object.assign(workspace, {
+    preparationOwner: () => runnerOwner,
+    budgetCancelCheck: async () => {
+      if (++checks === 1) {
+        entered.resolve();
+        await proceed.promise;
+      }
+      return { head: CLEAN, dirty: false };
+    },
+    budgetCancelBundle: async () => new Uint8Array([1]),
+  });
+  Object.assign(git, { inspectTemporary: git.inspect.bind(git) });
+  const f = setup({ finalization: { workspace, git } });
+  databases.push(f.engine);
+  const { board, log, database } = f.engine;
+  const { call } = await openThread(f);
+  const issue = await ok(f, call, "issue_save", {
+    title: "Held fixture",
+    spec: { allowedPaths: ["src/**"] },
+  });
+  const started = await ok(f, call, "worker_call", {
+    issueId: issue.id,
+    role: "worker",
+    branchSlug: "ship",
+    directive: "Implement.",
+    reason: "Test.",
+  });
+  const sessionId = String(started.sessionId);
+  board.pinSessionPublication(sessionId, { expected: null, base: BASE });
+  board.recordRunnerPreparation(f.projectId, sessionId, String(issue.id), runnerOwner, generation);
+  stopProjectBudget(f.engine, f.projectId);
+  database.sqlite
+    .prepare(
+      "INSERT INTO project_budget_stop_phase VALUES (?, 'cancel_requested', 'hard_threshold', 0, ?)",
+    )
+    .run(f.projectId, f.engine.clock.iso());
+  requestRuntimeHold(log, f.projectId, sessionId, true)?.();
+  database.sqlite.prepare("DELETE FROM project_budget_stop WHERE project_id=?").run(f.projectId);
+  const hold = database.sqlite
+    .prepare(
+      "SELECT cause_seq AS causeSeq, requested_at AS requestedAt,state FROM project_budget_session_hold WHERE session_id=?",
+    )
+    .get(sessionId);
+  const outsider = f.engine.addPerson({ handle: "outsider", displayName: "Outsider" });
+  const api = createApi(f.engine, {
+    tokens: [
+      { token: "owner", personId: f.ownerId },
+      { token: "outsider", personId: outsider.id },
+    ],
+  });
+  const send = (token: string, project = f.projectId) =>
+    api.request(`/api/projects/${project}/budget/held/${sessionId}/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(hold),
+    });
+  expect((await send("outsider")).status).toBe(403);
+  const other = f.engine.createProject({ key: "OTHER", name: "Other", ownerId: f.ownerId });
+  expect((await send("owner", other.id)).status).toBe(409);
+  const one = send("owner");
+  try {
+    await entered.promise;
+    const two = await send("owner");
+    expect(two.status).toBe(409);
+    expect(await two.json()).toMatchObject({ reason: "cancel_in_progress" });
+  } finally {
+    proceed.resolve();
+  }
+  const response = await one;
+  expect(response.status).toBe(200);
+  expect((await response.json()).heldSessions).toEqual([]);
+  expect((await send("owner")).status).toBe(409);
+  expect(board.getSession(sessionId)).toMatchObject({ state: "canceled", headSha: null });
+  expect(board.listUnpushed(String(issue.id))).toMatchObject([{ sha: CLEAN }]);
+  expect(git.pushes).toEqual([]);
+});
