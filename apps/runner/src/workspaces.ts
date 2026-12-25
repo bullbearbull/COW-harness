@@ -214,10 +214,11 @@ function execute(
     allowTruncated?: boolean;
     timeoutMs?: number;
     boundWorktree?: boolean;
+    checkIgnoreInput?: Buffer;
   },
 ) {
   return new Promise<GitExecution>((resolve, reject) => {
-    execFile(
+    const child = execFile(
       program,
       [
         "-c",
@@ -227,7 +228,7 @@ function execute(
         "-c",
         "commit.gpgsign=false",
         "--no-pager",
-        "--literal-pathspecs",
+        ...(opts?.checkIgnoreInput === undefined ? ["--literal-pathspecs"] : []),
         ...(opts?.boundWorktree ? [`--work-tree=${cwd}`] : []),
         ...args,
       ],
@@ -248,7 +249,7 @@ function execute(
         maxBuffer: opts?.maxBuffer ?? 16 * 1024 * 1024,
       },
       (error, stdout) => {
-        if (!error) {
+        if (!error || (opts?.checkIgnoreInput !== undefined && Number(error.code) === 1)) {
           resolve({ stdout, truncated: false });
         } else if (
           opts?.allowTruncated &&
@@ -264,6 +265,12 @@ function execute(
         }
       },
     );
+    if (opts?.checkIgnoreInput !== undefined) {
+      child.stdin?.on("error", () =>
+        reject(new RunnerError("upstream", "Workspace ignore check failed.")),
+      );
+      child.stdin?.end(opts.checkIgnoreInput);
+    }
   });
 }
 
@@ -464,6 +471,27 @@ export class Workspaces {
       ...options,
       ...(options?.guarded ? { timeoutMs: this.guardedGitTimeoutMs, boundWorktree: true } : {}),
     });
+  }
+
+  async checkArchiveIgnores(issueId: string, names: readonly string[]): Promise<Buffer> {
+    if (!names.length) return Buffer.alloc(0);
+    if (names.some((name) => !name.startsWith("./") || name.includes("\0")))
+      throw new RunnerError("invalid_input", "Invalid archive ignore query.");
+    const work = await this.requireWorktree(issueId);
+    return (
+      await execute(
+        this.program,
+        await realpath(work),
+        this.homePath(issueId),
+        ["check-ignore", "-z", "--stdin"],
+        {
+          boundWorktree: true,
+          timeoutMs: this.guardedGitTimeoutMs,
+          maxBuffer: 256 * 1024 * 1024,
+          checkIgnoreInput: Buffer.from(names.join("\0") + "\0"),
+        },
+      )
+    ).stdout;
   }
 
   async requireWorktree(
