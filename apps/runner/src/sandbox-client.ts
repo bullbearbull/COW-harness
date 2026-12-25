@@ -12,7 +12,7 @@ const phases =
   "allocating prepared uploading ready starting running unconfirmed exited cancelled timed_out interrupted deleting deleted".split(
     " ",
   );
-const evidence = ["never_started", "stopped", "unknown"] as const;
+const evidence = ["never_started", "stopped", "removed", "unknown"] as const;
 type Transport = { socketPath: string } | { host: "127.0.0.1"; port: number };
 export type SandboxScope = SessionGeneration & { jobId: string };
 export type SandboxSpec = SandboxScope & { argv: string[]; cwd: string; timeoutMs: number };
@@ -66,6 +66,11 @@ function parseStatus(value: unknown, scope: SandboxScope): SandboxStatus {
     typeof r.started !== "boolean" ||
     (r.exitCode !== undefined && !Number.isSafeInteger(r.exitCode)) ||
     (r.evidence === "never_started" && r.started) ||
+    (r.evidence === "removed" &&
+      (!r.started ||
+        !["interrupted", "cancelled", "timed_out", "deleting", "deleted"].includes(
+          r.phase as string,
+        ))) ||
     (r.evidence === "stopped"
       ? !validTime(r.finishedAt) ||
         (r.startedAt !== undefined && !validTime(r.startedAt)) ||

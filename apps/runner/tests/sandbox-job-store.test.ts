@@ -437,3 +437,67 @@ it.each([
     expect(reopened.scan().records[0]?.phase).toBe("cancel_intent");
   },
 );
+
+it("accepts removed evidence only along cancellation and cleanup, never result or apply", () => {
+  const { store } = fresh();
+  const first = record();
+  store.create(first);
+  const created = { ...first, phase: "created" } as const;
+  store.advance(first, created);
+  const start = { ...created, phase: "start_intent" } as const;
+  store.advance(created, start);
+  const removed = { ...start, phase: "cancel_intent", evidence: "removed" } as const;
+  store.advance(start, removed);
+  for (const phase of ["result_intent", "inspected", "apply_intent", "applied", "running"] as const)
+    expect(() => store.advance(removed, { ...removed, phase })).toThrow();
+  const cleanup = { ...removed, phase: "cleanup_intent" } as const;
+  store.advance(removed, cleanup);
+  const done = { ...cleanup, phase: "settled" } as const;
+  store.advance(cleanup, done);
+  store.remove(done);
+  expect(store.scan().records).toEqual([]);
+});
+it("pre-start journal cancellation can prove no start even when launcher never admitted the job", () => {
+  const { store } = fresh();
+  for (const phase of ["create_intent", "created", "upload_intent", "uploaded"] as const) {
+    let r = record();
+    store.create(r);
+    for (const next of ["created", "upload_intent", "uploaded"] as const) {
+      if (r.phase === phase) break;
+      const n = { ...r, phase: next };
+      store.advance(r, n);
+      r = n;
+    }
+    const cancel = { ...r, phase: "cancel_intent", evidence: "never_started" } as const;
+    store.advance(r, cancel);
+    const cleanup = { ...cancel, phase: "cleanup_intent" } as const;
+    store.advance(cancel, cleanup);
+    const done = { ...cleanup, phase: "settled" } as const;
+    store.advance(cleanup, done);
+    store.remove(done);
+  }
+});
+
+it("running work cannot use removed to receive result and a removed record cannot carry apply state", async () => {
+  const { store } = fresh();
+  const first = record();
+  store.create(first);
+  const created = { ...first, phase: "created" } as const;
+  store.advance(first, created);
+  const starting = { ...created, phase: "start_intent" } as const;
+  store.advance(created, starting);
+  const running = { ...starting, phase: "running" } as const;
+  store.advance(starting, running);
+  expect(() =>
+    store.advance(running, { ...running, phase: "result_intent", evidence: "removed" }),
+  ).toThrow();
+  expect(() =>
+    store.advance(running, {
+      ...running,
+      phase: "cancel_intent",
+      evidence: "removed",
+      applyState: "pending",
+      applyJournalId: randomUUID(),
+    }),
+  ).toThrow();
+});

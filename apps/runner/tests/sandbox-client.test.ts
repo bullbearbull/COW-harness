@@ -191,3 +191,19 @@ it("stalled result after headers times out and removes the partial file", async 
   });
   await expect(readFile(f.output)).rejects.toMatchObject({ code: "ENOENT" });
 });
+it("accepts removed with a durable start intent and no timestamps", async () => {
+  const removed = { ...status, phase: "interrupted", started: true, evidence: "removed" };
+  const client = await fixture((_req, res) => json(res, removed));
+  expect(await client.status(scope, opts)).toEqual(removed);
+});
+it.each([
+  { started: false },
+  { startedAt: "2026-01-01T00:00:01Z" },
+  { finishedAt: "2026-01-01T00:00:01Z" },
+  { phase: "running" },
+])("rejects contradictory removed evidence %j", async (bad) => {
+  const client = await fixture((_req, res) =>
+    json(res, { ...status, phase: "interrupted", started: true, evidence: "removed", ...bad }),
+  );
+  await expect(client.status(scope, opts)).rejects.toMatchObject({ kind: "indeterminate" });
+});

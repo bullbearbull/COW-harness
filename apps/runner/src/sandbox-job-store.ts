@@ -36,7 +36,7 @@ export interface SandboxJobRecord {
   cwdDigest: string;
   timeoutMs: number;
   phase: Phase;
-  evidence: "unknown" | "never_started" | "stopped";
+  evidence: "unknown" | "never_started" | "stopped" | "removed";
   applyJournalId: string | null;
   applyState: "none" | "pending" | "applied" | "rolled_back";
 }
@@ -71,7 +71,7 @@ function encode(input: unknown): string {
     r.timeoutMs > 600_000 ||
     typeof r.phase !== "string" ||
     !Object.hasOwn(phases, r.phase) ||
-    !["unknown", "never_started", "stopped"].includes(r.evidence) ||
+    !["unknown", "never_started", "stopped", "removed"].includes(r.evidence) ||
     !["none", "pending", "applied", "rolled_back"].includes(r.applyState) ||
     (r.applyState === "none" ? r.applyJournalId !== null : !isGeneration(r.applyJournalId))
   )
