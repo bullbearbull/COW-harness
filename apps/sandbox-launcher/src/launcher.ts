@@ -66,7 +66,7 @@ type Phase =
   | "interrupted"
   | "deleting"
   | "deleted";
-type Evidence = "never_started" | "stopped" | "unknown";
+type Evidence = "never_started" | "stopped" | "removed" | "unknown";
 type Reason = "cancelled" | "timed_out" | "interrupted";
 interface Spec {
   jobId: string;
@@ -88,6 +88,7 @@ interface Job extends Omit<Spec, "argv" | "cwd"> {
   startedAt?: string;
   finishedAt?: string;
   startIntent?: boolean;
+  removalIntent?: boolean;
   startUnverified?: boolean;
   reason?: Reason;
 }
@@ -440,6 +441,14 @@ export async function launch(opts: Options) {
     );
     if (pending) retries.set(j.jobId, pending);
   }
+  function confirmRemoved(j: Job) {
+    j.reason ??= "interrupted";
+    j.phase = j.reason;
+    j.proven = false;
+    j.evidence = "removed";
+    clearRetry(j);
+    saveBestEffort();
+  }
   async function stop(j: Job, attempt = 0, force = false) {
     try {
       await dedicated();
@@ -455,15 +464,28 @@ export async function launch(opts: Options) {
         saveBestEffort();
         return;
       }
-      if (!s) return fail(409, "termination_unconfirmed");
+      if (!s) {
+        if (j.startIntent && j.removalIntent === true && !j.startUnverified)
+          return confirmRemoved(j);
+        return fail(409, "termination_unconfirmed");
+      }
       if (!j.startIntent) questionStart(j);
       if (!finished(s)) {
         if (!force && !attempt && j.reason !== "interrupted")
           await engine.json("POST", `${container(j)}/stop?t=5`).catch(() => undefined);
         if (force || !finished(await inspect(j, false)))
           await engine.json("POST", `${container(j)}/kill?signal=SIGKILL`).catch(() => undefined);
-        if ((await inspect(j, false)).State?.Running !== false)
-          fail(409, "termination_unconfirmed");
+        const after = await inspect(j, false);
+        // A late start and non-force Engine deletion serialize at the container.
+        if (j.startIntent && neverStarted(after)) {
+          j.reason ??= "interrupted";
+          j.removalIntent = true;
+          save();
+          await engine.json("DELETE", container(j));
+          if (await missing(inspect(j, false))) fail(409, "removal_unconfirmed");
+          return confirmRemoved(j);
+        }
+        if (after.State?.Running !== false) fail(409, "termination_unconfirmed");
         await engine.json("POST", `${container(j)}/wait?condition=not-running`, undefined, 10_000);
       }
       confirm(j, await inspect(j, false));
@@ -476,7 +498,8 @@ export async function launch(opts: Options) {
     if (s) {
       if (
         ((j.startIntent || j.startUnverified || !neverStarted(s)) && !finished(s)) ||
-        (j.evidence === "never_started" && !neverStarted(s))
+        (j.evidence === "never_started" && !neverStarted(s)) ||
+        j.evidence === "removed"
       ) {
         questionStart(j);
         fail(409, "termination_unconfirmed");

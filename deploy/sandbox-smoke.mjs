@@ -18,7 +18,7 @@ const fence = {
 const label = "dev.cow-harness.sandbox-install";
 const arch = process.arch === "x64" ? "amd64" : process.arch;
 const stateDir = "/var/lib/cow-sandbox";
-const names = ["archive", "cancel", "restart"];
+const names = ["archive", "cancel", "restart", "bad-cwd"];
 
 function query(path, method = "GET", body, socketPath = socket) {
   return new Promise((resolve, reject) => {
@@ -260,6 +260,28 @@ if (process.argv[2] === "identify") {
     assert.equal(stopped.State.Pid, 0);
     assert.equal(stopped.State.Running, false);
     assert.notEqual(stopped.State.FinishedAt, "0001-01-01T00:00:00Z");
+  });
+  await check("rejected file cwd start releases its slot with removed evidence", async () => {
+    const bad = {
+      jobId: "bad-cwd",
+      sessionId: "synthetic",
+      issueId: "synthetic",
+      generation,
+      argv: ["node", "--version"],
+      cwd: "probe.txt",
+    };
+    assert.equal((await query("/v1/jobs", "POST", Buffer.from(JSON.stringify(bad)))).status, 201);
+    assert.equal((await job("bad-cwd", "/input", "PUT", tarFile())).status, 204);
+    assert.equal((await job("bad-cwd", "/start", "POST")).status, 502);
+    await job("bad-cwd", "/cancel", "POST");
+    const proof = await wait(async () => {
+      const s = json(await job("bad-cwd"));
+      return s.evidence === "removed" && s;
+    });
+    assert.equal(proof.started, true);
+    assert.equal(Object.hasOwn(proof, "startedAt") || Object.hasOwn(proof, "finishedAt"), false);
+    assert.equal((await job("bad-cwd", "", "DELETE")).status, 200);
+    assert.equal(json(await job("bad-cwd")).evidence, "removed");
   });
   await check("third distinct job staged for launcher restart", async () => {
     await start("restart", detached);
