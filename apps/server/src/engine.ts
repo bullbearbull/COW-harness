@@ -428,7 +428,14 @@ export class Engine {
       this.#workers = workers;
       this.#builtin = options.workers === undefined ? builtin : undefined;
       this.cancelBudgetHeldRead = (request) =>
-        cancelBudgetHeldRead(this, request, this.#dispatchBootId, recoveredReadStop, this.#builtin);
+        cancelBudgetHeldRead(
+          this,
+          request,
+          this.#dispatchBootId,
+          recoveredReadStop,
+          this.#builtin,
+          finish,
+        );
       // A fresh database has nothing for a startup scan to reconcile. Any
       // existing reservations must be classified before event-driven draining.
       this.#dispatchRecovered = this.board.boardDispatchesToRecover().length === 0;

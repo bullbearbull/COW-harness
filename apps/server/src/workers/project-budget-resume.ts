@@ -5,6 +5,7 @@ import type { ProjectRow } from "../board.js";
 import type { Engine } from "../engine.js";
 import { ToolFailure } from "../tools/errors.js";
 import { RUNTIME_BUDGET_ENTRY_TYPES } from "./budget-hold.js";
+import type { WorkerFinalizer } from "./finalize.js";
 import type { BuiltinWorkers } from "./loop.js";
 import { budgetThreshold, projectBudgetView } from "./project-budget.js";
 import type { RecoveredReadStop } from "./unstarted.js";
@@ -188,6 +189,7 @@ export async function cancelBudgetHeldRead(
   boot: string,
   stop: RecoveredReadStop | undefined,
   builtin: BuiltinWorkers | undefined,
+  finalizer?: WorkerFinalizer,
 ) {
   const db = engine.database.sqlite;
   const read = () =>
@@ -231,7 +233,18 @@ export async function cancelBudgetHeldRead(
     before.state !== input.state
   )
     return reject("hold_changed");
-  if (before.writes || before.branch !== null) return reject("write_cancel_unavailable");
+  if (before.writes || before.branch !== null) {
+    if (!before.writes || before.branch === null || !finalizer)
+      return reject("write_cancel_unavailable");
+    const result = await finalizer.cancelBudgetWrite(
+      { id, sessionId, owner, input },
+      async (session, signal) => builtin?.settleBudgetWrite(session, signal),
+    );
+    if (!result.ok) return reject(result.reason);
+    // The runtime is already stopped; this drops only the local run and queued prompts.
+    builtin?.forgetBudgetRead(sessionId);
+    return { ok: true as const, view: resumeBudgetView(engine, requireOwner(engine, id, owner)) };
+  }
   if (
     before.heldGeneration === null ||
     before.generation === null ||
