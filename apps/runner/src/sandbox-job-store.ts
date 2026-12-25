@@ -35,8 +35,6 @@ export interface SandboxJobRecord {
   argvDigest: string;
   cwdDigest: string;
   timeoutMs: number;
-  // The launcher uses a numeric generation; never substitute the Runner UUID.
-  launcherGeneration: number;
   phase: Phase;
   evidence: "unknown" | "never_started" | "stopped";
   applyJournalId: string | null;
@@ -44,7 +42,7 @@ export interface SandboxJobRecord {
 }
 const immutable = [
   ...(["version", "requestId", "issueId", "sessionId", "generation"] as const),
-  ...(["baselineHead", "argvDigest", "cwdDigest", "timeoutMs", "launcherGeneration"] as const),
+  ...(["baselineHead", "argvDigest", "cwdDigest", "timeoutMs"] as const),
 ] as const;
 const keys = [...immutable, "phase", "evidence", "applyJournalId", "applyState"] as const;
 
@@ -71,8 +69,6 @@ function encode(input: unknown): string {
     !Number.isSafeInteger(r.timeoutMs) ||
     r.timeoutMs < 1 ||
     r.timeoutMs > 600_000 ||
-    !Number.isSafeInteger(r.launcherGeneration) ||
-    r.launcherGeneration < 1 ||
     typeof r.phase !== "string" ||
     !Object.hasOwn(phases, r.phase) ||
     !["unknown", "never_started", "stopped"].includes(r.evidence) ||
@@ -202,7 +198,7 @@ function read(dir: string, dev: number): SandboxJobRecord {
     if (count !== opened.size || fs.fstatSync(fd).size !== count) fail();
     const raw = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, count));
     const record = JSON.parse(raw) as SandboxJobRecord;
-    if (encode(record) !== raw || record.requestId !== path.basename(dir)) fail();
+    if (encode(record) !== raw || record.issueId !== path.basename(dir)) fail();
     return record;
   } finally {
     fs.closeSync(fd);
@@ -235,6 +231,9 @@ export class SandboxJobStore {
   constructor(private readonly root: string) {}
   private location(create: boolean): { jobs: string; dev: number; exists: boolean } {
     const root = this.root;
+    const base = path.join(root, ".runner-sandbox");
+    const jobs = path.join(base, "jobs");
+    if (!create && !info(base)) return { jobs, dev: 0, exists: false };
     const s = fs.lstatSync(root);
     if (
       !s.isDirectory() ||
@@ -243,10 +242,13 @@ export class SandboxJobStore {
       fs.realpathSync(root) !== root
     )
       fail();
-    const base = path.join(root, ".runner-sandbox");
-    const jobs = path.join(base, "jobs");
     const exists = ensureDir(base, s.dev, create) && ensureDir(jobs, s.dev, create);
     return { jobs, dev: s.dev, exists };
+  }
+  private issueNames(jobs: string) {
+    const entries = names(jobs, MAX_JOBS);
+    if (entries.some((name) => !matches(name, issuePattern))) fail();
+    return entries;
   }
   scan() {
     const records: SandboxJobRecord[] = [];
@@ -255,12 +257,13 @@ export class SandboxJobStore {
     try {
       const { jobs, dev, exists } = this.location(false);
       if (exists) {
-        for (const name of names(jobs, MAX_JOBS)) {
-          if (!isGeneration(name)) fail();
-          const record = read(path.join(jobs, name), dev);
-          if (issues.has(record.issueId)) fail();
-          issues.add(record.issueId);
-          records.push(record);
+        for (const name of this.issueNames(jobs)) {
+          issues.add(name);
+          try {
+            records.push(read(path.join(jobs, name), dev));
+          } catch {
+            /* Block only this issue. */
+          }
         }
       }
     } catch {
@@ -272,31 +275,52 @@ export class SandboxJobStore {
       blockedAll,
     };
   }
+  // Startup only: missing record means no create was acknowledged or settled was removed.
+  cleanupIncomplete(): void {
+    try {
+      const { jobs, dev, exists } = this.location(false);
+      if (!exists) return;
+      for (const name of this.issueNames(jobs)) {
+        const dir = path.join(jobs, name);
+        try {
+          directory(dir, dev);
+          const entries = names(dir, 2);
+          if (entries.some((entry) => entry !== ".pending")) continue;
+          const pending = path.join(dir, ".pending");
+          if (info(pending)) {
+            owned(fs.lstatSync(pending), dev, 0o600, false);
+            fs.unlinkSync(pending);
+          }
+          fs.rmdirSync(dir);
+          syncDir(jobs, dev);
+        } catch {
+          /* Preserve unsafe entries; scan will report the issue. */
+        }
+      }
+    } catch {
+      /* Preserve unsafe root/names; scan will block all. */
+    }
+  }
   create(record: SandboxJobRecord): void {
     checked(() => {
       const raw = encode(record);
       if (record.phase !== "create_intent") fail();
-      const scan = this.scan();
-      if (
-        scan.blockedAll ||
-        scan.records.length >= MAX_JOBS ||
-        scan.blockedIssues.includes(record.issueId)
-      )
-        fail();
       const { jobs, dev } = this.location(true);
-      const dir = path.join(jobs, record.requestId);
+      if (this.issueNames(jobs).length >= MAX_JOBS) fail();
+      const dir = path.join(jobs, record.issueId);
       fs.mkdirSync(dir, { mode: 0o700 });
       syncDir(jobs, dev);
       write(dir, dev, raw);
     });
   }
   private existing(expected: SandboxJobRecord) {
-    const scan = this.scan();
-    if (scan.blockedAll) fail();
-    const old = scan.records.find((r) => r.requestId === expected.requestId);
-    if (!old || encode(old) !== encode(expected)) fail();
-    const { jobs, dev } = this.location(false);
-    return { old, dir: path.join(jobs, old.requestId), jobs, dev };
+    const raw = encode(expected);
+    const { jobs, dev, exists } = this.location(false);
+    if (!exists) fail();
+    const dir = path.join(jobs, expected.issueId);
+    const old = read(dir, dev);
+    if (encode(old) !== raw) fail();
+    return { old, dir, jobs, dev };
   }
   advance(expected: SandboxJobRecord, next: SandboxJobRecord): void {
     checked(() => {

@@ -38,7 +38,6 @@ function record(overrides: Partial<SandboxJobRecord> = {}): SandboxJobRecord {
     argvDigest: "b".repeat(64),
     cwdDigest: "c".repeat(64),
     timeoutMs: 600_000,
-    launcherGeneration: 1,
     phase: "create_intent",
     evidence: "unknown",
     applyJournalId: null,
@@ -47,7 +46,7 @@ function record(overrides: Partial<SandboxJobRecord> = {}): SandboxJobRecord {
   };
 }
 function jobDir(root: string, job: SandboxJobRecord) {
-  return path.join(root, ".runner-sandbox", "jobs", job.requestId);
+  return path.join(root, ".runner-sandbox", "jobs", job.issueId);
 }
 function primary(root: string, job: SandboxJobRecord) {
   return path.join(jobDir(root, job), "record.json");
@@ -85,7 +84,7 @@ it("rejects unknown or raw fields and unsafe identities without saving them", ()
     { ...record(), output: "fixture" },
     record({ issueId: "../outside" }),
     record({ requestId: "../outside" }),
-    record({ launcherGeneration: 0 }),
+    { ...record(), launcherGeneration: 1 },
     record({ argvDigest: "raw fixture" }),
     record({ timeoutMs: 600001 }),
     record({ phase: "settled" }),
@@ -167,7 +166,7 @@ it("preserves apply journal identity and cannot clean up while application is pe
   store.advance(cleanup, done);
   store.remove(done);
 });
-it.each(["broken JSON", "unknown version", "extra field", "wrong UUID", "oversize"] as const)(
+it.each(["broken JSON", "unknown version", "extra field", "wrong issue", "oversize"] as const)(
   "fails closed on %s and retains the unreadable record",
   (kind) => {
     const { root, store } = fresh();
@@ -177,13 +176,19 @@ it.each(["broken JSON", "unknown version", "extra field", "wrong UUID", "oversiz
       "broken JSON": "{",
       "unknown version": `${JSON.stringify({ ...first, version: 2 })}\n`,
       "extra field": `${JSON.stringify({ ...first, argv: ["fixture"] })}\n`,
-      "wrong UUID": `${JSON.stringify({ ...first, requestId: randomUUID() })}\n`,
+      "wrong issue": `${JSON.stringify({ ...first, issueId: "iss_wrong" })}\n`,
       oversize: "x".repeat(100_000),
     }[kind];
     fs.writeFileSync(primary(root, first), damaged, { mode: 0o600 });
     const reopened = new SandboxJobStore(root);
-    expect(reopened.scan().blockedAll).toBe(true);
-    expect(() => reopened.create(record({ issueId: "iss_other" }))).toThrow();
+    expect(reopened.scan()).toMatchObject({
+      blockedAll: false,
+      blockedIssues: [first.issueId],
+      records: [],
+    });
+    const other = record({ issueId: "iss_other" });
+    reopened.create(other);
+    reopened.advance(other, { ...other, phase: "created" });
     expect(() => reopened.remove(first)).toThrow();
     expect(fs.readFileSync(primary(root, first), "utf8")).toBe(damaged);
   },
@@ -220,17 +225,22 @@ it.each([
     if (kind === "file link") fs.symlinkSync(path.join(root, "outside"), file);
     else fs.linkSync(path.join(root, "outside"), file);
   }
-  expect(new SandboxJobStore(target).scan().blockedAll).toBe(true);
+  expect(new SandboxJobStore(target).scan().blockedAll).toBe(
+    kind === "root alias" || kind === "private parent mode",
+  );
 });
-it("never clears a failed or ambiguous creation; no other issue can be admitted", () => {
+it("cleans only safe incomplete creation on startup", () => {
   const { root, store } = fresh();
   const first = record();
   vi.mocked(fs.writeFileSync).mockImplementationOnce(() => {
     throw new Error("crash");
   });
   expect(() => store.create(first)).toThrow();
-  expect(new SandboxJobStore(root).scan().blockedAll).toBe(true);
+  expect(store.scan().blockedIssues).toEqual([first.issueId]);
   expect(fs.existsSync(jobDir(root, first))).toBe(true);
+  store.cleanupIncomplete();
+  expect(store.scan()).toEqual({ records: [], blockedIssues: [], blockedAll: false });
+  store.create(first);
 });
 it.each(["write", "file fsync", "rename", "directory fsync"] as const)(
   "on interrupted update at %s recovers old or new record without releasing issue",
@@ -283,29 +293,51 @@ it("recognizes a different folder owner as untrusted without deleting it", async
   const dir = jobDir(root, first);
   const s = actual.lstatSync(dir);
   s.uid = s.uid + 1;
-  vi.mocked(fs.lstatSync)
-    .mockImplementationOnce(actual.lstatSync)
-    .mockImplementationOnce(actual.lstatSync)
-    .mockImplementationOnce(actual.lstatSync)
-    .mockImplementationOnce(actual.lstatSync)
-    .mockImplementationOnce(actual.lstatSync)
-    .mockImplementationOnce(() => s);
-  expect(new SandboxJobStore(root).scan().blockedAll).toBe(true);
+  vi.mocked(fs.lstatSync).mockImplementation(((file: fs.PathLike, options?: unknown) =>
+    file === dir ? s : actual.lstatSync(file, options as never)) as typeof fs.lstatSync);
+  expect(new SandboxJobStore(root).scan()).toMatchObject({
+    blockedAll: false,
+    blockedIssues: [first.issueId],
+  });
   expect(actual.existsSync(primary(root, first))).toBe(true);
 });
 
-it("rejects a duplicate issue on disk without trusting either record", () => {
+it("blocks all on invalid folder name, preserves unknown content", () => {
   const { root, store } = fresh();
   const first = record();
   store.create(first);
-  const duplicate = record();
-  fs.mkdirSync(jobDir(root, duplicate), { mode: 0o700 });
-  fs.writeFileSync(primary(root, duplicate), `${JSON.stringify(duplicate)}\n`, { mode: 0o600 });
+  const bad = path.join(path.dirname(jobDir(root, first)), "bad");
+  fs.mkdirSync(bad, { mode: 0o700 });
   expect(store.scan().blockedAll).toBe(true);
-  expect(() => store.remove(first)).toThrow();
-  expect(fs.existsSync(primary(root, duplicate))).toBe(true);
+  expect(() => store.create(record({ issueId: "iss_other" }))).toThrow();
+  store.cleanupIncomplete();
+  expect(fs.existsSync(bad)).toBe(true);
 });
-
+it("clears only empty or owned pending-only directories on startup, with no side effects in scan", () => {
+  const { root, store } = fresh();
+  const first = record();
+  store.create(first);
+  const base = path.dirname(jobDir(root, first));
+  for (const name of ["iss_empty", "iss_pending", "iss_unknown", "iss_link"])
+    fs.mkdirSync(path.join(base, name), { mode: 0o700 });
+  fs.writeFileSync(path.join(base, "iss_pending/.pending"), "partial", { mode: 0o600 });
+  fs.writeFileSync(path.join(base, "iss_unknown/other"), "keep", { mode: 0o600 });
+  fs.symlinkSync(primary(root, first), path.join(base, "iss_link/.pending"));
+  expect(store.scan().blockedIssues).toContain("iss_empty");
+  expect(fs.existsSync(path.join(base, "iss_empty"))).toBe(true);
+  store.cleanupIncomplete();
+  expect(store.scan()).toEqual({
+    records: [first],
+    blockedAll: false,
+    blockedIssues: ["iss_fixture", "iss_link", "iss_unknown"],
+  });
+});
+it("empty disabled store accepts 0775 root but create rejects it", () => {
+  const { root, store } = fresh();
+  fs.chmodSync(root, 0o775);
+  expect(store.scan()).toEqual({ records: [], blockedIssues: [], blockedAll: false });
+  expect(() => store.create(record())).toThrow();
+});
 it("bounds the number of job entries before reading them and rejects over-cap admission", () => {
   const { root, store } = fresh();
   const first = record();
