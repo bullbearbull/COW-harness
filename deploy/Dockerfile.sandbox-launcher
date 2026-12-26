@@ -1,0 +1,8 @@
+FROM node:24-bookworm-slim
+WORKDIR /app
+RUN install -d -m 0700 -o node -g node /run/cow-sandbox /var/lib/cow-sandbox \
+    && install -m 0600 -o node -g node /dev/null /run/cow-sandbox/.owner \
+    && install -m 0600 -o node -g node /dev/null /var/lib/cow-sandbox/.owner
+COPY --chown=node:node apps/sandbox-launcher/src ./src
+USER node
+CMD ["node", "src/main.ts"]

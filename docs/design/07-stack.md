@@ -55,6 +55,10 @@ docs/design/     이 문서
 
 Worker 루프는 엔진 안(`apps/server`)에 둔다. 러너와 함께 쓸 코드가 생기면 `packages/worker`로 옮긴다.
 
+`apps/sandbox-launcher/`는 독립적인 Unix 소켓 실행기와 시험을 담는다.
+`deploy/Dockerfile.sandbox{,-launcher}`와 선택형 `sandbox` 프로필은 전용
+Engine에만 쓰며, 기존 러너의 Worker 실행 경로는 바뀌지 않는다.
+
 ## 4. 확인 명령
 
 [OPS] 이 저장소의 PR은 병합하기 전에 head에서 아래 명령이 모두 통과해야 한다. 코드가 생기는 PR부터 해당 줄을 쓴다. 제품이 사용자 프로젝트에서 돌리는 확인 명령은 이것과 별개로, 프로젝트 설정의 확인 명령 묶음(05의 `IssueSpec.checkProfile`)으로 정한다.
